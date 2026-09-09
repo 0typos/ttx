@@ -209,6 +209,7 @@ Decided in round 3, card 1. `[DEC]`
 
 - Rendering rule for the search text: policy for alternate-screen content (sequence of screens versus committed lines). See E6.
 - Confirm the default permission modes for human-started and agent-owned terminals (see Actors).
+- From the May design's open questions, still unresolved: search scaling for very large histories; grant signature format, key rotation, and revocation list specification once signing arrives; how expired queued submissions are reauthorised; how exit status is obtained for builtins on unintegrated shells (currently: not available, recorded as unknown).
 
 ## Assumptions requiring validation
 
@@ -220,6 +221,22 @@ Decided in round 3, card 1. `[DEC]`
 - Setting the proxy non-dumpable blocks same-uid ptrace on this kernel without breaking anything the proxy needs (core dumps for debugging become opt-in).
 
 ## Candidate features
+
+Carried over from the May 2026 design at ~/work/unsorted/ttx (a prior attempt under the other identity; compared 2026-09-09). These were absent from, not rejected by, the approved model. None is decided.
+
+- Queryable activity state per terminal (`idle`, `command_running`, `waiting_for_input`, `disconnected`) that agents consult before submitting; a natural companion to the arbiter and the relay-foreground refusal.
+- Mutable human-friendly alias per terminal alongside the id.
+- `ttx status`: spool usage, daemon connectivity, degraded paths in use (which hooks failed to load).
+- Idempotency keys on mutating API calls and a response taxonomy (`accepted`, `queued`, `rejected`, `cancelled`, `already_applied`).
+- One correlation id spanning grant, submission, resulting execution, and assertions.
+- Durable record of every rejected mutating request, not only privacy-control refusals.
+- Portable export bundle (evidence, derived text, asciicast, assertions) with replay fidelity modes and a complete-versus-filtered declaration.
+- Subreaper fallback: `ttx shell` as child subreaper so exit statuses survive when eBPF is unavailable.
+- Minimum capability set for `ttxd` instead of full root (CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN for some hooks, CAP_DAC_READ_SEARCH for spool ingest).
+- Optional `prev_event_hash` chaining per segment for tamper evidence; not a guarantee under the threat model, cheap to add to the frame format later.
+
+May decisions the approved model deliberately reverses, recorded so they are not re-proposed by accident: optional daemon and unprivileged edge sessions; eBPF limited to exit codes of registered sessions; recording only `ttx shell` terminals; NATS as the command plane; SurrealDB metadata store; content-addressed 16 KiB chunks as the base storage; roles with team scope instead of `rwx`; sessions visible by default to team role holders; indefinite retention until final storage; no deletion ever; redaction as a non-goal; `actor.kind: human` labelling.
+
 
 - Live streaming of a terminal to an authorised observer.
 - Annotations and tags.
@@ -286,6 +303,7 @@ Decided in round 3, card 1. `[DEC]`
 - E1 Burst-loss measurement on observed terminals across emulators with a starved daemon. Disposable. Establishes whether observed recordings feel trustworthy; cannot establish worst-case behaviour under every scheduler configuration.
 - E2 Driver-level TTY write hook (`pty_write` or flip-buffer insert) with fd recovered from a per-task map set at the write-family syscall entry; destination kind for non-TTY writes from the syscall-level file type. Test: `ssh localhost 'cat /usr/share/dict/words'` and `cat` typed in canonical mode, diffed byte-for-byte against `script` output, including echo and OPOST translation. Disposable.
 - E3 Pinned programs, links, and ring buffer survive SIGKILL of the daemon with events accumulating; drop counter in a map; event struct version bump drained by a newer daemon. Disposable.
+  - Status 2026-09-09: built at spikes/e3-pinned, awaiting a root run (protocol in its README). Established at build time: aya 0.14 with aya-build 0.2 compiles a BPF object carrying BTF, a `sched_process_exec` tracepoint, and an `fentry` on `pty_write` on this kernel, using nightly-2026-06-17 (has rust-src) and bpf-linker from crates.io. Gotcha recorded: building an event struct on the BPF stack or zero-initialising a byte array makes LLVM emit memset/memcpy calls the BPF backend rejects; fill the reserved ring buffer slot in place through raw pointers instead. Typed link wrappers pin only after conversion to `FdLink`.
 - E8 Foreground handoff via `sys_enter_ioctl` filtered on `TIOCSPGRP`; confirm process context and the bash parent-plus-child double issue. Part of the phase exit criterion, since kernel handoffs are Essential.
 - E9 Nested PTY census: `ttx shell`, `sudo true`, tmux pane, `ssh localhost`, `podman run -it`; confirm each produces the expected relay relations and that innermost-only listing hides duplicates. Disposable.
 - E4 Rendered-line-at-Enter reconstruction quality across bash, zsh, fish, and a remote shell. Disposable.
