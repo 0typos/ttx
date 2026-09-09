@@ -3,17 +3,18 @@
 //!   e2-ptywrite offsets          print the BTF-resolved struct offsets
 //!   e2-ptywrite run <outdir>     capture until Ctrl-C, writing per-PTY streams
 //!
-//! Output files: <outdir>/pts<index>.slave (output as the emulator reads it),
-//! <outdir>/pts<index>.master (input as the shell reads it), and
-//! <outdir>/events.tsv with one line per event.
+//! Output files: <outdir>/pts<index>-<n>.slave (output as the emulator reads
+//! it), <outdir>/pts<index>-<n>.master (input as the shell reads it), where
+//! <n> counts lifetimes of a reused index, and <outdir>/events.tsv with one
+//! line per event. Kernel-side counters are printed at exit.
 
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::Write,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
 };
 
 use anyhow::{Context, bail};
@@ -25,12 +26,14 @@ use aya::{
 
 mod btf;
 
-// Shared with the eBPF crate; the chunking constants and Event are used only
-// on the kernel side.
+// Shared with the eBPF crate; the size classes and Event are used only on
+// the kernel side.
 #[allow(dead_code)]
 #[path = "../common.rs"]
 mod common;
-use common::{EVENT_VERSION, FD_UNKNOWN, Header, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
+use common::{
+    EVENT_VERSION, FD_UNKNOWN, Header, PTY_TYPE_MASTER, PTY_TYPE_SLAVE, STAT_COUNT, STAT_NAMES,
+};
 
 struct Offsets {
     tty_index: u32,
@@ -45,6 +48,27 @@ fn resolve_offsets() -> anyhow::Result<Offsets> {
         tty_driver: btf.member_offset("tty_struct", "driver")?,
         drv_subtype: btf.member_offset("tty_driver", "subtype")?,
     })
+}
+
+/// One output file per (pts index, side, kernel tty object).
+struct Streams {
+    outdir: PathBuf,
+    files: HashMap<(i32, u16, u64), File>,
+    lifetimes: HashMap<(i32, u16), u32>,
+}
+
+impl Streams {
+    fn file_for(&mut self, h: &Header, side: &str) -> anyhow::Result<&mut File> {
+        let key = (h.tty_index, h.subtype, h.tty_ptr);
+        if !self.files.contains_key(&key) {
+            let n = self.lifetimes.entry((h.tty_index, h.subtype)).or_insert(0);
+            *n += 1;
+            let name = format!("pts{}-{}.{side}", h.tty_index, *n);
+            let file = File::create(self.outdir.join(name))?;
+            self.files.insert(key, file);
+        }
+        Ok(self.files.get_mut(&key).expect("invariant: inserted above"))
+    }
 }
 
 fn run(outdir: &Path) -> anyhow::Result<()> {
@@ -82,59 +106,76 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
     pty.attach()?;
 
     let mut ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS")?)?;
-    let drops: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(ebpf.take_map("DROPS").context("DROPS")?)?;
+    let stats: PerCpuArray<_, u64> =
+        PerCpuArray::try_from(ebpf.take_map("STATS").context("STATS")?)?;
 
     install_sigint();
 
-    let mut streams: HashMap<(i32, u16), File> = HashMap::new();
+    let mut streams = Streams {
+        outdir: outdir.to_path_buf(),
+        files: HashMap::new(),
+        lifetimes: HashMap::new(),
+    };
     let mut index = File::create(outdir.join("events.tsv"))?;
-    writeln!(index, "ts_ns\ttgid\tpid\tfd\tpts\tside\tseq\tlen\ttotal")?;
+    writeln!(
+        index,
+        "ts_ns\ttgid\tpid\tcomm\tfd\tpts\tside\tseq\tlen\ttotal"
+    )?;
     let mut events = 0u64;
     let mut bytes = 0u64;
+    let mut pollfd = libc::pollfd {
+        fd: ring.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     println!("capturing to {}; Ctrl-C to stop", outdir.display());
     while !STOP.load(Ordering::SeqCst) {
-        let Some(item) = ring.next() else {
-            std::thread::sleep(Duration::from_millis(2));
-            continue;
-        };
-        if item.len() < size_of::<Header>() {
-            continue;
-        }
-        // SAFETY: length checked; Header is repr(C) plain data.
-        let h: Header = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
-        if h.version != EVENT_VERSION {
-            continue;
-        }
-        let data = &item[size_of::<Header>()..size_of::<Header>() + h.len as usize];
-        let side = match h.subtype {
-            PTY_TYPE_MASTER => "master",
-            PTY_TYPE_SLAVE => "slave",
-            _ => "other",
-        };
-        let fd = if h.fd == FD_UNKNOWN {
-            -1
-        } else {
-            i64::from(h.fd)
-        };
-        writeln!(
-            index,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            h.ts_ns, h.tgid, h.pid, fd, h.tty_index, side, h.seq, h.len, h.total
-        )?;
-        let file = match streams.entry((h.tty_index, h.subtype)) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let name = format!("pts{}.{side}", h.tty_index);
-                e.insert(File::create(outdir.join(name))?)
+        // SAFETY: pollfd is a valid, initialised struct for the duration.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 200) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
-        };
-        file.write_all(data)?;
-        events += 1;
-        bytes += u64::from(h.len);
+            return Err(err).context("poll");
+        }
+        while let Some(item) = ring.next() {
+            if item.len() < size_of::<Header>() {
+                continue;
+            }
+            // SAFETY: length checked; Header is repr(C) plain data.
+            let h: Header = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+            if h.version != EVENT_VERSION {
+                continue;
+            }
+            let data = &item[size_of::<Header>()..size_of::<Header>() + h.len as usize];
+            let side = match h.subtype {
+                PTY_TYPE_MASTER => "master",
+                PTY_TYPE_SLAVE => "slave",
+                _ => "other",
+            };
+            let fd = if h.fd == FD_UNKNOWN {
+                -1
+            } else {
+                i64::from(h.fd)
+            };
+            let comm_end = h.comm.iter().position(|&b| b == 0).unwrap_or(16);
+            let comm = String::from_utf8_lossy(&h.comm[..comm_end]);
+            writeln!(
+                index,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                h.ts_ns, h.tgid, h.pid, comm, fd, h.tty_index, side, h.seq, h.len, h.total
+            )?;
+            streams.file_for(&h, side)?.write_all(data)?;
+            events += 1;
+            bytes += u64::from(h.len);
+        }
     }
-    let dropped: u64 = drops.get(&0, 0)?.iter().sum();
-    println!("events {events}  bytes {bytes}  drops {dropped}");
+    println!("events {events}  bytes {bytes}");
+    for i in 0..STAT_COUNT {
+        let total: u64 = stats.get(&i, 0)?.iter().sum();
+        println!("  {:<20} {total}", STAT_NAMES[i as usize]);
+    }
     Ok(())
 }
 
