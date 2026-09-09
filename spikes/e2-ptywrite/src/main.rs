@@ -81,12 +81,11 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
         .override_global("OFF_TTY_INDEX", &off.tty_index, true)
         .override_global("OFF_TTY_DRIVER", &off.tty_driver, true)
         .override_global("OFF_DRV_SUBTYPE", &off.drv_subtype, true);
-    let mut ebpf = loader
-        .load(aya::include_bytes_aligned!(concat!(
-            env!("OUT_DIR"),
-            "/e2-ptywrite-ebpf"
-        )))
-        .context("load object")?;
+    let object = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/e2-ptywrite-ebpf"));
+    let mut ebpf = match loader.load(object) {
+        Ok(ebpf) => ebpf,
+        Err(err) => return Err(report_load_failure(outdir, &err)),
+    };
 
     for (prog, category, name) in [
         ("on_enter_write", "syscalls", "sys_enter_write"),
@@ -177,6 +176,22 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
         println!("  {:<20} {total}", STAT_NAMES[i as usize]);
     }
     Ok(())
+}
+
+/// Verifier logs run to tens of thousands of lines; keep the whole thing in a
+/// file and show only the verdict.
+fn report_load_failure(outdir: &Path, err: &aya::EbpfError) -> anyhow::Error {
+    let text = format!("{err:?}");
+    let path = outdir.join("load-error.txt");
+    let _ = fs::write(&path, &text);
+    let tail: Vec<&str> = text.lines().rev().take(12).collect();
+    let mut tail: Vec<&str> = tail.into_iter().rev().collect();
+    tail.retain(|l| !l.trim().is_empty());
+    anyhow::anyhow!(
+        "load failed; full verifier log in {}\n--- last lines ---\n{}",
+        path.display(),
+        tail.join("\n")
+    )
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
