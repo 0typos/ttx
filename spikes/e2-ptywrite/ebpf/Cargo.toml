@@ -1,0 +1,12 @@
+[package]
+name = "e2-ptywrite-ebpf"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.2"
+
+[[bin]]
+name = "e2-ptywrite-ebpf"
+path = "src/main.rs"
