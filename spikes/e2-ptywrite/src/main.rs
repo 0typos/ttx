@@ -25,9 +25,12 @@ use aya::{
 
 mod btf;
 
+// Shared with the eBPF crate; the chunking constants and Event are used only
+// on the kernel side.
+#[allow(dead_code)]
 #[path = "../common.rs"]
 mod common;
-use common::{EVENT_VERSION, Header, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
+use common::{EVENT_VERSION, FD_UNKNOWN, Header, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 
 struct Offsets {
     tty_index: u32,
@@ -109,10 +112,15 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
             PTY_TYPE_SLAVE => "slave",
             _ => "other",
         };
+        let fd = if h.fd == FD_UNKNOWN {
+            -1
+        } else {
+            i64::from(h.fd)
+        };
         writeln!(
             index,
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            h.ts_ns, h.tgid, h.pid, h.fd as i64, h.tty_index, side, h.seq, h.len, h.total
+            h.ts_ns, h.tgid, h.pid, fd, h.tty_index, side, h.seq, h.len, h.total
         )?;
         let file = match streams.entry((h.tty_index, h.subtype)) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -137,8 +145,9 @@ extern "C" fn on_sigint(_: libc::c_int) {
 }
 
 fn install_sigint() {
+    let handler: extern "C" fn(libc::c_int) = on_sigint;
     // SAFETY: on_sigint only touches an atomic.
-    unsafe { libc::signal(libc::SIGINT, on_sigint as usize) };
+    unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
 }
 
 fn main() -> anyhow::Result<()> {

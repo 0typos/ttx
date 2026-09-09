@@ -45,8 +45,8 @@ Pass criteria:
    so the hook sees post-processing bytes and kernel echo.
 2. The master stream for the `cat` session contains the typed text: input
    direction is distinguished by `tty_driver.subtype`.
-3. Descriptors in events.tsv are 1 and 2 for process output (not
-   4294967295) and 4294967295 for kernel echo, which has no syscall.
+3. Descriptors in events.tsv are 1 and 2 for process output and -1 for
+   kernel echo, which has no syscall.
 4. `offsets` matched BTF without any compiled-in kernel layout.
 
 Ctrl-C prints the event, byte, and kernel-side drop counts at exit.

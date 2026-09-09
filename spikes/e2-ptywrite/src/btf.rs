@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, bail};
 
-const MAGIC: u16 = 0xeB9F;
+const MAGIC: u16 = 0xEB9F;
 
 const KIND_INT: u32 = 1;
 const KIND_ARRAY: u32 = 3;
