@@ -1,0 +1,104 @@
+# ttx / ttxd implementation proposal, draft 1
+
+Status: approved by the user 2026-09-09 with three changes (0typos repository, aya, Ghostty terminal core). Builds on the approved model in DISCOVERY.md and DELIVERABLES.md. Anything here that contradicts those files is a mistake in this file.
+
+## 1. Phases
+
+| Phase | Goal | Exit |
+|---|---|---|
+| 0. Spikes | Answer E1 through E9 with disposable code | Results recorded in DISCOVERY.md; no decision contradicted, or the contradicted decision reopened |
+| 1. MVP-0 | Decision 21: observed capture, proxy with input-source tags and arbiter, rendered text with crude search, marker and Enter boundaries, minimal derived commands with assertion-based correction, `untrack` | Two weeks of daily use by the user; DW-1 reviewed; acceptance criteria 1, 2 (untrack), 5, 6 (daemon crash), 9 |
+| 2. Full MVP | Everything in DELIVERABLES.md section 14 | All nine acceptance criteria |
+| 3. Fleet foundations | Shipper from the local logs, signed grants, cross-host ids exercised | Deferred; not planned in detail here |
+
+Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are needed by the spikes that keep their output, so they are built first and kept.
+
+## 2. Build order inside phase 1
+
+Each step is usable on its own and is the smallest thing that lets the next step be tested against real data.
+
+1. **Ids and log format.** 128-bit time-sortable ids with host prefix. Segment files: header with format version and terminal id, length-prefixed frames with a CRC each, rotation by time or size, tombstone files. Reader tolerates a truncated final frame. This is the foundation everything writes to, so it is first and it is tested hardest.
+2. **Observed capture.** BPF programs for exec, exit, session change, TIOCSPGRP, termios and resize ioctls, driver-level TTY write with fd stash, master-side Enter timing gated on ECHO. Pinned programs, links, maps, ring buffer, map-based drop counter, versioned event struct. Daemon drains to per-terminal segments and a per-host process segment. `ttx list` and `ttx tree` read the daemon.
+3. **Proxy.** `ttx shell`: PTY pair, raw mode on the outer side, resize and signal forwarding, bidirectional capture with direction and source tags, local spool in the same segment format, non-dumpable, reconnects to the daemon. Relay relation recorded so the outer observed terminal is marked relayed.
+4. **Rendered text and index.** Ingest replays output through a terminal emulator, emits committed lines, chunks and hashes them into the derived-text log, and loads SQLite with FTS. `ttx search` over text.
+5. **Boundaries and derived commands.** OSC 133 and OSC 7 parsing, kernel handoff boundaries, Enter-after-quiet with rendered-line text and the relay foreground list. Derivation function with precedence, provenance, start-boundary ids. `ttx commands`, `ttx assert` for merge, split, and reject boundary.
+6. **Arbiter and `untrack`.** Input arbiter in the proxy with a harness-driven submitter; `ttx untrack` and re-track with markers and keyboard-side attestation in its simplest form (invoking execution is in the foreground of an owned terminal whose last input was keyboard side).
+
+## 3. Technology choices
+
+Each is a recommendation with the alternative that was considered. Nothing here is final until the user says so.
+
+| Concern | Recommendation | Alternative and why not |
+|---|---|---|
+| Language | Rust for daemon, CLI, and proxy | Go: weaker fit for the proxy's byte-level hot path and for BPF skeleton tooling |
+| BPF toolchain | aya: BPF programs and userspace both in Rust, CO-RE via kernel BTF, no clang or libbpf at build time. User's choice 2026-09-09. | libbpf-rs with C programs: more mileage for fentry on driver functions and link pinning. E3 and E2 are the spikes that verify aya covers fentry, link pinning, and ring buffer drop accounting on this kernel; if either fails in aya specifically, that is the trigger to revisit. |
+| Kernel hook points | tracepoints for exec, exit, and ioctl; fentry on the pty driver write for TTY bytes; fentry on the flip-buffer insert as fallback | kprobes on syscall wrappers: the E2 finding rules them out for bytes |
+| Event transport from kernel | BPF ring buffer, pinned, sized in tens of MB, drained by a memory-locked high-priority thread | perf buffer: per-CPU, no ordering guarantee, more copies |
+| Terminal emulator for rendered text | Ghostty's terminal core (libghostty-vt), bound from Rust over its C ABI. User's choice 2026-09-09: more modern and more compliant. Cost: a Zig toolchain in the build and an FFI boundary. Mitigation: the renderer sits behind one small trait so the emulator can be swapped without touching ingest. | `avt` (asciinema's own): pure Rust, and search text would agree with the player by construction. Kept as the fallback if the libghostty-vt binding proves unstable. Playback compliance is verified externally against asciinema 2.4 and agg regardless of which emulator produces search text. |
+| Asciicast | Write v2, tested against asciinema 2.4 and agg on this host | v3: not readable by the installed player; can be added as a second exporter |
+| Frame and API schema | Protocol Buffers via prost; one schema for log frames, daemon API, and later shipping | postcard: smaller and Rust-only, which fleet readers would regret; JSON: no binary bytes without encoding |
+| Daemon API | gRPC via tonic over a Unix socket; peer credentials for uid eligibility; grants in request metadata | Hand-rolled framing: less code now, a second implementation when a network transport arrives, which decision 23 forbids |
+| Index | SQLite via rusqlite with bundled FTS5, WAL mode, rebuildable from the logs | Tantivy: faster full text, one more moving part before search is proven necessary at scale |
+| Hashing | BLAKE3 for raw events and text chunks | SHA-256: slower with no benefit under this threat model |
+| PTY and terminal control | rustix for openpty, termios, ioctls | nix: equivalent; rustix has the narrower unsafe surface |
+| Async runtime | tokio in the daemon; the proxy is a small blocking event loop on poll | Fully async proxy: more machinery in the one process that must never delay the keyboard |
+| Grants | Opaque random tokens in a daemon table with expiry, revocation, and issuer chain | Signed tokens now: no second verifier exists until fleet; the schema records issuer chain so signing can be added without changing semantics |
+| Notifications | D-Bus desktop notification via notify-rust; terminal notice only when the foreground is a shell at prompt | Terminal-only: the alternate-screen corruption problem from the critique |
+| Service management | systemd unit for `ttxd` with hardening appropriate to a root eBPF daemon; proxy runs as the user | Socket activation: the daemon must be up before terminals appear, so it runs at boot |
+
+## 4. Repository structure
+
+Single Cargo workspace in the 0typos namespace, trunk-based, `just` for tasks, initialised through `repo-guard init` so identity and destination are explicit before the first push.
+
+```
+ttx/
+  Cargo.toml            workspace
+  justfile
+  DISCOVERY.md          living model
+  DELIVERABLES.md       approved model
+  IMPLEMENTATION.md     this file
+  proto/                protobuf schemas: log frames, kernel events, API
+  crates/
+    ttx-id/             128-bit ids, host prefix, ordering
+    ttx-log/            segment writer and reader, rotation, tombstones, CRC
+    ttx-bpf/            aya BPF programs (separate no_std crate), loader, pinning, drain thread
+    ttx-model/          entities, boundaries, derivation, provenance
+    ttx-render/         renderer trait, libghostty-vt binding, chunking, hashing
+    ttx-index/          SQLite schema, FTS, rebuild
+    ttx-api/            tonic service definitions and client
+    ttxd/               daemon binary
+    ttx/                CLI and proxy binary
+  spikes/               phase 0 experiments, excluded from default workspace members
+  tests/                acceptance harness: headless terminal that answers capability queries, asciinema and agg round trips, E5 sweep
+```
+
+The proxy and CLI share one binary so `ttx shell` needs no second executable, and the proxy code stays small enough to fuzz.
+
+## 5. Spike plan for phase 0
+
+Ordered so each result feeds the next.
+
+1. E3 pinned survival, because everything about observed capture depends on it.
+2. E2 driver-level write hook with fd stash, diffed against `script` output.
+3. E8 handoff via ioctl tracepoint.
+4. E1 burst loss with the drain thread privileged and the daemon starved.
+5. E9 nested PTY census.
+6. E5 proxy transparency sweep, including fish startup queries and the soak run.
+7. E6 rendered text over line output, progress bars, and alternate screen with libghostty-vt, including the cost of building and binding it.
+8. E4 rendered-line-at-Enter versus fish's command-line marker as ground truth.
+9. E7 asciicast round trip through asciinema 2.4 and agg.
+
+Spikes that produce a keeper, the log format and the harness, are written to keep. The rest are disposable.
+
+## 6. Risks specific to this plan
+
+- **Hook stability across kernels.** fentry on a driver function needs that function present in BTF on every target kernel. Mitigation: a fallback hook and a startup self-test that reports which facts are unavailable.
+- **BPF verifier limits on variable-size copies.** TTY writes can be large; the program must copy in bounded loops. Mitigation: E2 measures the largest chunk the driver hands over.
+- **Proxy defects kill terminals.** Mitigation: minimal code, non-dumpable, soak and fuzz in E5, and the proxy never blocks on the spool.
+- **libghostty-vt binding.** The library is Zig with a C ABI that is still settling; the binding may need to track upstream. Mitigation: renderer trait, avt as fallback, E6 measures build and binding cost before ingest depends on it.
+- **aya coverage.** fentry on driver functions and link pinning are the least-travelled aya paths this design needs. Mitigation: E3 and E2 run first and are the explicit revisit trigger.
+- **tonic over a Unix socket in the proxy's path.** The proxy must not depend on the daemon; it spools locally and reconnects. Mitigation: the proxy's daemon client is optional at runtime by design.
+
+## 7. What is not in this proposal
+
+Fleet transport, signed grants, encryption, `ttx ignore`, pipe bytes, hide state, global locks, web UI, and any network transport. Each is in DISCOVERY.md under deferred.

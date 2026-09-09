@@ -1,0 +1,10 @@
+[package]
+name = "ttx-id"
+version = "0.1.0"
+description = "128-bit time-sortable identifiers for ttx entities"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true

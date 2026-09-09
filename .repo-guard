@@ -1,0 +1,6 @@
+[repo-guard]
+    trunk = main
+    delivery = trunk
+    check = cargo fmt --all --check
+    check = cargo clippy --all-targets -- -D warnings
+    check = cargo test --all-targets

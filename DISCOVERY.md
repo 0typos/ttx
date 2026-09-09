@@ -1,0 +1,293 @@
+# ttx / ttxd living requirements model
+
+Status: model and implementation proposal approved by the user 2026-09-09. Repository in the 0typos namespace; aya for BPF; Ghostty terminal core for rendered text. Phase 0 spikes may begin.
+Last updated: 2026-09-09 at approval. Corrections applied; items needing the user's decision are listed under 'Critique items awaiting decision'.
+
+Provenance tags:
+
+- `[REQ]` stated by the user as a firm requirement
+- `[DEC]` decision made together, with rationale
+- `[PROV]` provisional decision the user accepted without full confidence; listed in Divergence watch
+- `[INF]` inferred by the assistant from the user's answers, awaiting challenge
+- `[EXP]` still being explored
+- `[OPT]` an implementation option, not a requirement
+- `[DEF]` deferred, planned
+- `[NG]` explicit non-goal
+
+## Divergence watch
+
+Points where the user has said "this makes sense but I am not fully confident." Revisit each before it becomes load-bearing.
+
+- DW-1 test scheduled: MVP-0 dogfooding (decision 21) is the checkpoint.
+- DW-1 `[PROV]` Commands are derived, recomputable records materialised from an evidence log and an assertion log, rather than primary objects created and edited at capture time. Accepted 2026-09-08. Risk: the model may feel indirect in practice, or the recompute machinery may be more than the first trials need. Test: when the first search UI exists, check whether correcting a boundary feels natural and whether the rebuild path was actually exercised.
+
+## Critique items awaiting decision
+
+From the adversarial review of DELIVERABLES.md draft 1. All resolved 2026-09-09; kept for the record.
+
+- C-3 Resolved 2026-09-08 by the grant model and keyboard-side attestation (decision 19). Residual: input arriving via `tmux send-keys`, `kitty @ send-text`, or `xdotool` is keyboard side and indistinguishable from the human; mitigated by making `ttx shell` tmux's default command and documented as a limitation. The record never labels input "human", only "keyboard side" or a grant principal.
+- C-4 Resolved 2026-09-08: privacy controls (private, untrack, pause) are honoured only from keyboard-side input on an owned terminal, or from the owner uid with no submission pending on that terminal. A submitted privacy control is refused with a reason and the refusal is recorded. The same-uid path remains C-3.
+- C-6 Resolved 2026-09-08: `ttx private` starts an untracked subshell on the same TTY (see decision 8). Hold window removed. `ttx ignore` deferred pending the user's confirmation.
+- C-12 Resolved 2026-09-09: retention evicts oldest segments; deletion is per segment or per recording, tombstoned; no edits inside a committed segment. Segment rotation length is a tuning knob for the experiments.
+- C-13 Resolved 2026-09-08: see decision 18.
+- C-14 Resolved 2026-09-09: a bit set per grant, not per group; `r` split into history and live observation. Live split is Essential unless it proves difficult in the first design, in which case it may be deferred with the user's agreement.
+- C-15 Resolved 2026-09-09: MVP-0 phase accepted (decision 21).
+- C-store Resolved 2026-09-09: single root daemon (decision 22).
+
+## Confirmed goals
+
+Ranked by the user:
+
+1. Search across all terminal history, especially "find the command whose output contained this error" without knowing which terminal, day, or host. `[REQ]`
+1. Attributable agent activity: know afterwards exactly what an agent did, and never have it type over a human. `[REQ]` (tied with 1)
+2. Faithful replay of what happened in a terminal, including full-screen programs. `[REQ]` close second
+3. Audit of a host. `[REQ]` distant last
+
+Product category `[INF]`: observability and agent coordination helper. Not a security product.
+
+## User problems and jobs to be done
+
+- Recover an error or output seen long ago with no memory of where it came from.
+- Understand what an agent or automation actually did in a terminal, including descendant processes.
+- Replay a terminal to show or re-examine what happened.
+- Later: do the above across a fleet with central shipping. `[DEF]`
+
+## Firm requirements
+
+- eBPF is a core component observing shell creation and termination, fork, exec, exit, shell-to-descendant relationships, TTY input and output where appropriate, and process identity and timing. `[REQ]`
+- All shells on the host are tracked by default with no wrapper required. `[REQ]`
+- Asciinema-compatible playback, proven by acceptance tests against an existing player or format implementation. `[REQ]`
+- Interactive and full-screen programs cannot defeat capture, and capture must not alter terminal behaviour, break programs, change signal handling, or require commands to be rewritten. `[REQ]`
+- Historical commands and output are queryable across all recording and session boundaries. `[REQ]`
+- The baseline must work with zero cooperation from any shell, local, nested, or remote. `[REQ]` (round 2)
+- A human can pause and resume recording of a tracked session, untrack a session entirely, and run individual commands as private or ignored. `[REQ]` (round 2)
+- Capture-health problems (gap, spool growth, disk full, eBPF load failure) reach a human immediately through a notification path. `[REQ]` (round 2)
+
+## Actors and trust relationships
+
+- Local human at the keyboard: ultimate source of control on their own terminal. `[REQ]`
+- Local root: trusted, sees everything. `[REQ]`
+- Other local users: must not see each other's terminals; ownership by uid. `[INF]` important once fleet arrives
+- AI agent: authenticated principal; may inject into a human's terminal when the line is clear, or own a terminal of its own. `[DEC]`
+- Remote human, script, API client: authenticated principals subject to the terminal permission model. `[DEC]`
+
+Terminal permission model `[DEC]`: Unix-style `rwx` per terminal, with owner, admitted group, and others; root bypasses.
+
+Grants and attestation `[DEC]` (decision 19):
+
+- Every socket client presents a grant: principal, terminal scope, bits held, expiry, issuer chain. The daemon checks revocation on every request. Uid alone confers nothing except eligibility to be issued a grant. Actions are attributed to the grant's principal, never the uid, so two agents under one uid are two actors.
+- Grants are attenuable: a holder may issue a narrower, shorter grant to a sub-agent, recorded in the issuer chain.
+- The human's authority is attested by the proxy, not carried as a token: a privileged `ttx` command (untrack, pause, admit, delete, issue grant) is honoured when the invoking execution is in the foreground of an owned terminal whose most recent input was keyboard side. Agents in their own terminals and background agents fail this test and must hold a grant.
+- Theft of a bearer grant by a same-uid process yields only that grant's scope and expiry, attributed to the victim principal and revocable.
+- Representation: semantics fixed now; an opaque token table suffices while the daemon is the sole verifier. Signed tokens are the expected form once there is more than one verifier (fleet) or offline checking. `[OPT]`
+- Residual: kernel.yama.ptrace_scope is 0 on this host (verified 2026-09-08), so a same-uid process can attach to the proxy and forge keyboard-side attestation. The proxy should set itself non-dumpable (PR_SET_DUMPABLE 0), which blocks same-uid ptrace regardless of Yama, and the deployment guide should recommend scope 1. Not an enforcement boundary against a determined same-uid process.
+
+- `r`: replay, search, and read derived commands for the recording (history). Live observation of bytes as they arrive is a separate bit, spelling to be chosen, because it exposes what the human has not yet decided to pause or delete. Default admitted-agent grant is history plus submit; live and raw input are deliberate grants. `[DEC]` Live split may be deferred only if it proves difficult in the first design.
+- `w`: send raw input as this actor (keystrokes, control characters, escape sequences). The dangerous bit; granted deliberately.
+- `x`: submit commands through the queue. On an agent-owned terminal the proxy executes the submission directly as a child on the PTY with exact argv, cwd, and environment, giving an exact execution link. On a human's terminal the submission is typed only when the line is clear, and is refused with a recorded reason when the foreground is a relay or a non-shell, so nothing is typed blind. Shell constructs must be explicit (`sh -c "..."`). `x` without `w` is the normal agent grant. `[DEC]`
+- Bits are held per grant, so two agents admitted to one terminal can differ. `[DEC]`
+- Defaults `[INF]`: human-started terminal is owner `rwx` plus live, admitted actors `r-x` (history, submit), others `---`. Agent-owned terminal is owned by the human principal the agent acts for (`rwx`), agent admitted with `rwx`, others `---`. Every terminal on the host has a human owner.
+- Session controls outside the bits (untrack, pause, resume, admit, preempt) are owner and root only.
+- Privacy controls (private, untrack, pause) are honoured only from keyboard-side input on an owned terminal, or from the owner uid with no submission pending on that terminal. Submitted privacy controls are refused with a recorded reason. `[DEC]`
+- Locks `[DEC]`: a temporary exclusive hold on `w` and `x` by one admitted actor. Never covers the human keyboard or observation. Named owner, timed expiry with renewal. Human owner and root always preempt; higher trust may preempt lower, recorded as a marker with the loser notified. No global locks in the first version.
+- Central fleet collector: network trust boundary, transport authentication. `[DEF]`
+
+## Candidate core entities
+
+| Entity | Identity | Source |
+|---|---|---|
+| Host | stable host id across reboots | configured |
+| Actor | local uid, agent principal, or remote principal, host-scoped. Humanness is an attribute of the actor, not of terminal ownership. | observed or authenticated |
+| Process execution | host, boot id, pid, start time | observed (eBPF) |
+| Session | root execution plus its TTY; the kernel session | observed |
+| Terminal | host, boot id, kernel-opaque tty identity (devpts superblock plus index, or tty struct address plus boot). Device number alone collides across devpts mounts, so a container's `/dev/pts/0` and the host's share a number. | observed |
+| Recording | one terminal's byte stream over its life, with capability class (owned or observed) and gap, pause, and excluded segments | captured |
+| Output chunk | bytes, writer execution, file descriptor, terminal, time | observed |
+| Input event | source actor, time, bytes or byte count only | observed on owned terminals |
+| Boundary | demarcation point with source and confidence | observed, inferred, or asserted |
+| Command | derived: boundary pair, text, associated executions, attributed output with provenance, confidence | derived `[PROV]` DW-1 |
+| Submission | external request: submitter, execution mode, approval state, outcome, linked command | control layer |
+| Assertion | append-only statement by an actor about other entities | asserted |
+| Marker | pause, resume, untrack, private interval, gap, system notice | system |
+| Relay | terminal A relays terminal B via execution X: the process holding B's master is a descendant on A. Covers the ttx proxy itself, tmux, sudo (own pty by default), script, ssh to localhost, container exec. | observed (master fd holder) |
+
+"Shell" is a role a process plays (owns a controlling TTY and performs foreground handoffs, or was started as the shell of a proxied terminal), not an entity. `[DEC]`
+
+Terminal ownership: owner is the uid of the slave node at creation. Terminals created by systemd services, cron, CI runners, or `expect` have no human; their owner is whatever uid created them, usually root. `[DEC]` (corrected from "every terminal has a human owner")
+
+Nested PTYs: every `ttx shell` produces an outer observed terminal (writer is the proxy), an inner observed terminal (writers are the real processes), and the proxy's owned recording of the inner terminal. The relay relation links them; eBPF observation of a terminal whose master is held by a ttx proxy is suppressed or marked relayed; the query default is innermost only; command derivation never runs on a relay's composite outer stream. `[DEC]`
+
+There is no central object. Recording belongs to terminal; session belongs to process tree; commands relate to both, joined by terminal and time. `[DEC]`
+
+## Directly observed relationships
+
+- Process parent, session, controlling TTY, exec argv and cwd, exit status, timing.
+- Which execution wrote which bytes to which descriptor on which terminal.
+- Foreground process-group handoffs on local terminals.
+- Termios changes, including echo off, and window resizes.
+- A process leaving its session (setsid, daemonise, tmux server) and where it went.
+- Input source on owned terminals: keyboard side versus authenticated actor. "Keyboard side" is not proof of a human; `tmux send-keys`, `kitty @ send-text`, and `xdotool` arrive there too.
+- Input timing on observed terminals: eBPF sees master-side writes into the slave. Only Enter timestamps and byte counts are stored, gated on the slave's ECHO flag, never the bytes. This is what makes the Enter-after-quiet heuristic available on terminals not started via ttx.
+- Which process holds a terminal's master (relay relation).
+- Shell integration markers, where a shell emits them, attributed to the emitting process by writer pid. Ingested when present, never required. `[DEC]`
+  - Verified 2026-09-08 on this host: fish 4.6.0 emits OSC 133 natively with no config: `A` prompt start, `B` prompt end, `C;cmdline_url=<url-encoded command line>` at command start, `D;<exit status>` at command end. User config adds OSC 7 directory reports; kitty's fish integration adds more. Ghostty not installed on this host, its integration unverified.
+  - Harness finding: fish 4 sends terminal capability queries (DA, XTVERSION, OSC 11, XTGETTCAP) at startup and waits for replies before drawing a prompt. The transparent proxy passes replies through naturally; any headless acceptance harness must answer them.
+
+## Inferred relationships
+
+- Command boundary from Enter-after-quiet on the input stream, with approximate text from the rendered screen line at that moment. Weak confidence. Only signal available for remote and nested unmanaged shells. Enter is treated as a boundary when the local foreground is a shell or a known relay (ssh, tmux client, container exec, and similar), and not when it is any other program such as vim or a REPL; the relay list is explicit and configurable.
+- Output attributed to a command by foreground interval.
+- Cross-host ordering (unknown clock skew). `[DEF]`
+- Link between a local ssh execution and a remote session, by peer address, port, and time. `[DEF]`
+
+## Ambiguous or unknowable relationships
+
+- Which command a background job's output "belongs to" from the user's point of view. Both relations are stored; the query layer applies a visible, overridable default policy.
+- Whether an Enter keystroke inside a remote raw-mode program is a boundary. Confidence is lowered from byte-stream clues only.
+- Content of input typed with echo off (deliberately not stored).
+- Anything inside a remote host without a coordinating ttxd.
+
+## Functional requirements
+
+- Discover every session and terminal on the host at daemon start and live thereafter.
+- Proxy path: `ttx shell`, `ttx exec -- cmd`, transparent PTY proxy that forwards bytes, resizes, and signals; records both directions losslessly with input source attribution.
+- Observed path: eBPF capture of every PTY's output with writer attribution, loss accounted by gap events with byte counts.
+- `ttx attach` on an observed terminal is observe-only and can never gain `w` or `x`; the CLI says so rather than failing silently.
+- Session controls: untrack, re-track, pause, resume, each leaving a marker. Policy inherits to all descendants unless a node is explicitly granted its own state.
+- `ttx private`: starts a subshell on the current TTY that the ttx machinery does not track. The daemon flags the subshell's process subtree as excluded in the BPF maps, so no process facts or TTY writes leave the kernel, and pauses the terminal's recording for the subshell's lifetime; on an owned terminal the proxy keeps forwarding bytes but records and spools nothing. Exit resumes recording and closes an opaque "private interval" marker. Fails closed: if exclusion cannot be confirmed, no shell is started. `[DEC]`
+- `ttx ignore -- cmd` (command record kept, output bytes not stored): deferred pending user confirmation; see Deferred ideas.
+- Output kinds: TTY output captured as bytes with descriptor number; non-TTY output (pipe, file, socket) recorded as fact only: process, descriptor, destination kind, byte count, file path for files, reading process for pipes. No pipe bytes in the first version. `[DEC]`
+- Search: command text, output text, stderr, exit status, executable, argv, cwd, actor, session, terminal, host, pid, ancestry, time range, duration, interactive flag, tags, regex, full text, success or failure.
+- Playback and export to asciicast.
+- Control layer on owned terminals: submit, queue, review, remove, notify, locks. Two execution modes: inject into a human's terminal only when the line is clear; agent-owned tracked terminal.
+- Human and agent assertions to correct boundaries, merge or split commands, tag and annotate.
+- Notification path for capture-health events.
+
+## Nonfunctional requirements
+
+- Observed-terminal drop rate under burst load: target zero, measured, with privileged drain thread and large pinned ring buffer.
+- Daemon restart within seconds loses nothing on observed terminals (pinned maps).
+- Owned terminals lose nothing across any daemon outage while the proxy's spool is writable; on a slow or full disk the proxy never blocks the keyboard and records a storage gap instead.
+- Globally unique identities; dual monotonic and wall-clock timestamps with boot id.
+- Append-only local log shippable by cursor; index rebuildable from logs.
+- Derivation rebuild path exists from the first version.
+
+## Security and privacy requirements
+
+- Bytes never stored for untracked sessions, paused intervals, private commands, or echo-off input.
+- Private subshell: no argv, bytes, or descendant details for anything under it; only an opaque interval marker remains. Nothing sensitive is ever typed on a recorded line.
+- Store is root-owned and laid out per uid; users and agents reach their history only through the daemon socket with a grant or keyboard-side attestation; root reads all; users can discover that root can. `[DEC]`
+- Raw capture is immutable from the moment of write. No hold window.
+- At-rest protection: file permissions in the first version. `[EXP]` encryption later
+- No tamper resistance against local root. `[NG]`
+
+## Failure-mode expectations
+
+| Failure | Keyboard experience | Record |
+|---|---|---|
+| Daemon crash, observed terminal | none | pinned ring buffer holds events; long outage yields gap event with byte count |
+| Daemon crash, owned terminal | none; shell continues | proxy spools locally, daemon ingests on return; complete |
+| Disk full | none; terminal keeps running | "storage unavailable T1 to T2" gap; resume when space returns; eviction only as configured retention |
+| Index or event backend failure | none | raw capture continues; index and shippers catch up from cursor |
+| eBPF fails to load | none | owned terminals still recorded; observed terminals not; loud notification |
+| Any of the above | notification sent to human immediately | system notice marker attributed to ttx, never as shell output |
+
+## Storage and query model (conceptual)
+
+Decided in round 3, card 1. `[DEC]`
+
+- Evidence log: append-only, framed, per-terminal segment files rotated by time or size. One writer per file. The proxy writes its own segment in the same framing; the daemon adopts it. Immutable once committed. Retention and per-recording deletion are file-level operations.
+- Assertion log: append-only, per host.
+- Raw bytes are authoritative and stay inline in segments. Each output event carries a hash of its raw bytes, kept as the future content-address key rather than for integrity, which the threat model does not need. Asciicast is an export from the evidence log, lossless for what asciicast can express, proven by round-trip tests.
+- Rendered text is the search surface. At ingest, output is rendered through a headless terminal emulator into the text a human would have seen, with redraws collapsed. That text is chunked and content-hashed and written to a third append-only log at ingest, alongside boundary evidence, so that raw expiry removes replay only and the index remains rebuildable after eviction. Full-text search, exact-output lookup, and the identical-output fact operate on rendered-text chunk hashes.
+- Derived tables and full-text indexes live in SQLite (or equivalent) and are rebuildable from the two logs at any time.
+- Retention is tiered `[DEC]`: raw segments age out by size cap (oldest segments first, across all terminals, so a long-lived window cannot pin the cap) or age cap; rendered text, command records, and process facts are kept much longer or indefinitely. A recording whose raw bytes expired is marked "raw expired": search works, replay is reported unavailable rather than silently absent. "Keep until shipped" is layered on when fleet arrives. `[DEF]`
+- Deletion `[DEC]`: the owner may delete a whole recording. Files are removed and the identity is tombstoned in the index so derived records and hashes referencing it resolve to "deleted by owner at T". The owner may also delete any set of a recording's segments, each tombstoned, which removes a bounded time range without rewriting anything. No edits inside a committed segment. `[NG]` Segment rotation length (time or size, whichever first) is tuned in the experiments.
+- Content-addressed storage of raw bytes is deferred until dedup rates are measured or fleet shipping arrives; the log record then changes from inline bytes to a hash reference with nothing above storage noticing. `[DEF]`
+
+## Open questions
+
+- Rendering rule for the search text: policy for alternate-screen content (sequence of screens versus committed lines). See E6.
+- Confirm the default permission modes for human-started and agent-owned terminals (see Actors).
+
+## Assumptions requiring validation
+
+- Observed TTY output is captured at the terminal driver's write operation (`pty_write` or the master-side flip-buffer insert), not at the write syscall. The syscall sees the requested buffer, not accepted bytes (EAGAIN retries duplicate output), is pre-OPOST (no `\r\n` translation, so replay staircases), misses kernel-generated echo entirely, and misses `writev`, `splice`, and io_uring paths. The driver hook runs in the writer's task context so attribution survives and sees exactly what the emulator reads. Descriptor number is recovered by stashing the fd in a per-task map at the write-family syscall entry and reading it in the driver hook.
+- Pinned ring buffers survive daemon death only if the program links are pinned too; with map-only pinning the programs detach and nothing is counted. The ring buffer has no kernel drop counter; the program maintains one in a map on failed reserve. The event struct is versioned so an upgraded daemon can drain an old pinned map.
+- Foreground handoff is observed via the `sys_enter_ioctl` tracepoint filtered on `TIOCSPGRP`, which is more portable than a kprobe on the driver function. Builtins and the first command of a fresh shell produce no handoff; bash issues it from both parent and child.
+- The rendered-line-at-Enter reconstruction is good enough to be useful as weak command text.
+- A per-terminal proxy has no visible compatibility problems beyond `tty` reporting the inner device.
+- Setting the proxy non-dumpable blocks same-uid ptrace on this kernel without breaking anything the proxy needs (core dumps for debugging become opt-in).
+
+## Candidate features
+
+- Live streaming of a terminal to an authorised observer.
+- Annotations and tags.
+- OSC 133 and OSC 7 marker ingestion as enrichment.
+- Desktop notification channel.
+
+## Explicit non-goals
+
+- Keystroke injection into terminals the proxy does not own. `[NG]`
+- Reconstructing exact command text from raw keystrokes. `[NG]`
+- Tamper resistance against local root. `[NG]`
+- Listing a remote shell as a shell without a coordinating ttxd on the far side. `[NG]`
+- Editing inside a committed segment. `[NG]`
+- Treating every `/bin/sh -c` under a build as a tracked shell with its own history. `[NG]`
+
+## Deferred ideas
+
+- Fleet with central shipping; host as the unit; retention "keep until shipped." Core but deferred. `[DEF]`
+- Cross-host linking of ssh sessions, inferred by peer and time or observed via a marker carrying remote identifiers. `[DEF]`
+- Remote command semantics. `[DEF]`
+- Hide-but-keep-capturing session state. `[DEF]`
+- Encryption at rest. `[DEF]`
+- `ttx ignore -- cmd`: a normal command record (command line, exit status, duration, process facts) with output bytes not stored, marked as ignored noise. Deferred because per-segment retention and rendered-text dedup cover most noise, and a second similar command invites using the leaky form for secrets. `[DEF]` pending user confirmation
+- Pipe byte capture between tracked processes, capped head-and-tail by default with per-command opt-in for full capture; never enters the asciicast. `[DEF]`
+
+## Conflicts and tradeoffs
+
+- "Never drop bytes" versus eBPF's inability to apply backpressure: resolved as "never drop without a recorded gap, never drop on owned terminals while the spool is writable."
+- "Keyboard never delayed" versus "owned terminals never lose bytes": the proxy never blocks on spool writes, so a full or stalled disk produces a storage gap on owned terminals too.
+- Capture-health notices on the terminal versus alternate-screen programs: a notice written mid-vim corrupts the screen until redraw and makes replay diverge from what was seen. Resolved: desktop notification is the default channel; the terminal notice is written only when the foreground is a shell at a prompt.
+- "Immutable raw capture" versus "private command must not leave the echoed line on disk": resolved by making private a subshell so the sensitive line is never on a recorded terminal; immutability starts at write.
+- "Declare gaps honestly" versus "private leaves no trace": resolved with an opaque interval marker.
+- Capture-health notices written to the terminal versus "capture must not alter terminal behaviour": resolved by writing on the outer side of the proxy and recording it as a system message.
+
+## Decisions and rationale
+
+1. Hybrid capture: eBPF observation of every PTY, loss-accounted; lossless proxy for terminals started via ttx; capability recorded per recording. Rationale: coverage without wrappers, and lossless where control happens.
+2. Output is a first-class searchable object; attribution to writer process is observed, to command is observed via ancestry or inferred via foreground interval, always labelled; no unqualified ownership in the core; default policy in the query layer. Rationale: background jobs and tmux make interval attribution wrong.
+3. Fleet is core but deferred; identities global, host a core entity, storage shippable, event stream is the transport. Rationale: identities cannot be retrofitted.
+4. Baseline independent of shell cooperation; integration is optional enrichment. Rationale: remote and nested unmanaged shells.
+5. Evidence, inference, and assertion are separate layers; commands derived and materialised. `[PROV]` DW-1.
+6. Control in the first version on owned terminals only, with injection-when-line-clear and agent-owned terminals.
+7. Session is the kernel session anchored to a TTY; distinct from recording. Shell is a role.
+8. Privacy controls with distinct markers: untrack session, pause and resume, and `ttx private` as an untracked subshell enforced by eBPF exclusion plus a scoped pause, failing closed. Revised 2026-09-08 after critique C-6; the earlier per-command `ttx private -- cmd` with a hold window is withdrawn because the command line leaked through exec argv, fish's command-line marker, fish history, and live observers.
+9. Per-terminal proxy process with local spool; daemon ingests and indexes; pinned eBPF; stop-with-gap on disk full.
+10. Capture-health events notify a human immediately.
+11. `rwx` permission model per terminal with owner, admitted group, others; `x` is queued submission distinct from raw input `w`; locks are timed exclusive holds on `w` and `x`, always preemptable by the human owner and root. Rationale: keeps a human as ultimate owner of every terminal and makes the dangerous capability an explicit grant.
+12. Storage: append-only per-terminal evidence segments with inline raw bytes as authority, assertion log, rebuildable SQLite-class index; rendered text chunks are content-hashed and are the search surface; content-addressed raw storage deferred. Rationale: keeps the hot path a sequential write, gives exact-output lookup and identical-output facts now, defers the garbage collector until dedup is measured.
+13. Retention tiered (raw ages out by oldest segment across all terminals; search text and command records persist) and deletion by owner of whole recordings or individual segments, each tombstoned; revised 2026-09-09 after critique C-12. Rationale: search outranks replay; deletion is the escape hatch that makes always-on capture acceptable.
+14. Shell integration in the first version is ingestion of standard markers (OSC 133, OSC 7) where a shell already emits them; no ttx snippet shipped. Rationale: free on the user's fish setup, and withholding the snippet forces the first trials to exercise the no-cooperation path that remote and nested shells depend on.
+15. Non-TTY output is facts only in the first version. Rationale: pipes flow at memory speed and would overflow kernel buffers; facts answer "where did the output go" and byte capture can be added with a cap once terminal capture is proven.
+16. Derived records carry derivation provenance (rule version, assertion cursor) and command ids are derived from the start boundary evidence only (a running command has no end boundary, and an id that changes when the end arrives breaks every live query). Assertions and submission links target evidence coordinates (terminal, time, input event id), never command ids, so they cannot dangle across rule changes. Unchanged commands keep identity across rebuilds; old generations are reproducible from the logs but not stored. Rationale: citations can explain their changes without paying for versioned history.
+17. Privacy controls cannot be invoked through the submission queue; only keyboard-side input or the owner uid with no pending submission may go dark. Rationale: closes the path by which an agent with `x` erases its own record; the same-uid socket path stays a documented limitation.
+18. `x` is direct execution on agent-owned terminals and typing-when-clear on a human's terminal, refused when the foreground is a relay or non-shell. Rationale: typing is lossy (keyboard protocol, abbreviations, paste modes, unknowable line state under ssh); direct execution gives an exact execution link, which is the point of an agent-owned terminal.
+19. Permissions are enforced through daemon-issued grants (principal, scope, bits, expiry, revocation, attenuation) for socket clients, and through proxy attestation of keyboard-side input for the human's own privileged commands. Rationale: separates identity from authority so same-uid agents are bound by the model when they use the API; bounds bearer-token theft to the stolen grant's scope; leaves only keyboard-side spoofing via multiplexer remote control as a documented residual.
+20. Permission bits are held per grant rather than per admitted group, and `r` is split into history and live observation, with history plus submit as the default agent grant. Rationale: two agents on one terminal can need different rights; live bytes are more sensitive than surviving history. Live split is Essential, deferrable only with the user's agreement if it proves difficult.
+21. MVP-0 precedes the full MVP: observed capture with pinned buffers and loss accounting, proxy with input-source tags and submit-when-clear arbiter, rendered text with crude CLI search, marker ingestion and Enter-after-quiet boundaries, minimal derived commands with boundary corrections, and `untrack`. Dogfooded for a couple of weeks before privacy controls, export, grants, locks, retention, deletion, and notifications. Rationale: DW-1 gets tested in daily use before storage and permission code hardens around it.
+22. Single root daemon owns a root-only store laid out per uid from day one; users and agents reach history only through the socket. Rationale: the grant and attestation model (decision 19) governs everything only if files are not reachable by uid alone; per-uid layout keeps a later split to per-user daemons a file move rather than a migration.
+23. Ids are 128-bit time-sortable with a host prefix when printed; MVP transport is Unix socket only; the proxy-versus-daemon boundary is the real split, control is a daemon module, orchestration above it is out of scope. Approved with the model 2026-09-09.
+24. Implementation proposal approved with aya for BPF (E2 and E3 are the revisit trigger if fentry, link pinning, or drop accounting fail there), Ghostty's terminal core behind a renderer trait with avt as fallback, and the repository in the 0typos namespace. 2026-09-09.
+
+## Experiments queued
+
+- E1 Burst-loss measurement on observed terminals across emulators with a starved daemon. Disposable. Establishes whether observed recordings feel trustworthy; cannot establish worst-case behaviour under every scheduler configuration.
+- E2 Driver-level TTY write hook (`pty_write` or flip-buffer insert) with fd recovered from a per-task map set at the write-family syscall entry; destination kind for non-TTY writes from the syscall-level file type. Test: `ssh localhost 'cat /usr/share/dict/words'` and `cat` typed in canonical mode, diffed byte-for-byte against `script` output, including echo and OPOST translation. Disposable.
+- E3 Pinned programs, links, and ring buffer survive SIGKILL of the daemon with events accumulating; drop counter in a map; event struct version bump drained by a newer daemon. Disposable.
+- E8 Foreground handoff via `sys_enter_ioctl` filtered on `TIOCSPGRP`; confirm process context and the bash parent-plus-child double issue. Part of the phase exit criterion, since kernel handoffs are Essential.
+- E9 Nested PTY census: `ttx shell`, `sudo true`, tmux pane, `ssh localhost`, `podman run -it`; confirm each produces the expected relay relations and that innermost-only listing hides duplicates. Disposable.
+- E4 Rendered-line-at-Enter reconstruction quality across bash, zsh, fish, and a remote shell. Disposable.
+- E6 Rendered-text extraction quality: run captured streams through a headless terminal emulator and compare committed-line text against what a human saw, for line-oriented output, progress bars, and alternate-screen programs. Establishes whether search text is trustworthy and what the alternate-screen policy should be. Disposable.
+- E5 Proxy transparency sweep: vim, less, htop, sudo, ssh, tmux, zellij, resize, alternate screen, Ctrl-Z and fg, kitty keyboard protocol, fish startup queries, plus a soak and fuzz run, since a proxy crash kills the window while a daemon crash kills nothing. Reusable as acceptance tests.

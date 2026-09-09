@@ -1,0 +1,11 @@
+[package]
+name = "ttx-log"
+version = "0.1.0"
+description = "Append-only evidence segments: framed, checksummed, truncation-tolerant"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+ttx-id = { path = "../ttx-id" }
