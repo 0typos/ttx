@@ -115,8 +115,12 @@ struct Meta {
 /// 4096-byte copy into the 512-byte slot.
 #[inline(never)]
 fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
-    // A branch, not a clamp: the verifier tracks the bound precisely.
-    if len > N as u32 {
+    // The compiler can prove this check redundant from the call sites and
+    // delete it, which it did; the verifier then cannot tie the copy length
+    // to the reservation. A volatile read hides the call-site knowledge so
+    // the compare survives and sits right before the copy.
+    let len = unsafe { core::ptr::read_volatile(&len) };
+    if len == 0 || len > N as u32 {
         return false;
     }
     let Some(mut entry) = EVENTS.reserve::<Event<N>>(0) else {
