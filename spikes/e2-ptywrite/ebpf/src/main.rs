@@ -108,14 +108,21 @@ struct Meta {
 
 /// Reserve an event of payload class `N`, fill it in place, submit it.
 /// Returns false when the ring is full or the source is unreadable.
-#[inline(always)]
+///
+/// Never inlined: each class must stay a separate function so the verifier
+/// sees one reservation size paired with one bounded copy. Inlined, the
+/// compiler merged the three copy calls and the verifier rejected a
+/// 4096-byte copy into the 512-byte slot.
+#[inline(never)]
 fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
+    // A branch, not a clamp: the verifier tracks the bound precisely.
+    if len > N as u32 {
+        return false;
+    }
     let Some(mut entry) = EVENTS.reserve::<Event<N>>(0) else {
         stat(STAT_DROP);
         return false;
     };
-    // Bound len against this class so the verifier can prove the copy fits.
-    let len = if len > N as u32 { N as u32 } else { len };
     let slot: *mut Event<N> = entry.as_mut_ptr();
     unsafe {
         let h = &raw mut (*slot).header;
