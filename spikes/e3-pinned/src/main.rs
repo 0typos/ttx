@@ -57,7 +57,7 @@ fn load() -> anyhow::Result<()> {
         .try_into()?;
     exec.load()?;
     let id = exec.attach("sched", "sched_process_exec")?;
-    let link: FdLink = exec.take_link(id)?.try_into()?;
+    let link: FdLink = exec.take_link(id)?.into();
     link.pin(pin(LINKS[0]))?;
 
     let pty: &mut FEntry = ebpf
@@ -66,7 +66,7 @@ fn load() -> anyhow::Result<()> {
         .try_into()?;
     pty.load("pty_write", &btf)?;
     let id = pty.attach()?;
-    let link: FdLink = pty.take_link(id)?.try_into()?;
+    let link: FdLink = pty.take_link(id)?.into();
     link.pin(pin(LINKS[1]))?;
 
     println!("loaded; maps and links pinned under {PIN_DIR}; exiting now");
