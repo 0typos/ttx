@@ -57,7 +57,7 @@ fn load() -> anyhow::Result<()> {
         .try_into()?;
     exec.load()?;
     let id = exec.attach("sched", "sched_process_exec")?;
-    let link: FdLink = exec.take_link(id)?.into();
+    let link: FdLink = exec.take_link(id)?.try_into()?;
     link.pin(pin(LINKS[0]))?;
 
     let pty: &mut FEntry = ebpf
