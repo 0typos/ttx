@@ -41,9 +41,9 @@ exit
 
 Then Ctrl-C in terminal A. Every line is one ioctl: relative time, SPGRP or
 SCTTY, pts, caller comm and pid with the caller's own pgrp and sid, the
-target group and its leader's comm, the return value, and a note when the
-caller is the target group itself (child side) or is handing back to its
-own group (shell reclaiming).
+target group and its leader's comm, the return value, and a note saying whether the target group is the
+caller's own pid (a child claiming the terminal before exec, or a shell
+reclaiming it), the caller's current group, or another group.
 
 Pass criteria:
 
@@ -54,3 +54,24 @@ Pass criteria:
 3. Ctrl-Z and fg show the group leaving and returning to the foreground.
 4. The pipeline shows one group for both processes.
 5. Return values are 0; the pts is the fish terminal's inner pts throughout.
+
+Run 2026-09-11 (user, root, fish 4.6 and bash 5.3 on kernel 7.1.9): the hook
+saw every handoff in caller context with return 0 and a stable pts. What
+the shells actually do, from `/tmp/e8.tsv`:
+
+- fish hands the terminal to a job from the shell process only (no child
+  side), and reclaims it with two calls a few microseconds apart. Ctrl-Z
+  and `fg` show the group leaving and returning; the `sleep 5` interval is
+  5.002 s wall clock across the stop.
+- fish made no forward handoff at all for `ls | wc -l`, only the reclaim.
+  The pipeline completed before fish reached its handoff, which fish skips
+  for a job that is already done. Criterion 1 therefore fails for short jobs
+  under fish, and the daemon cannot infer foreground intervals from
+  TIOCSPGRP alone.
+- bash's forward handoff comes from the child before exec (comm still
+  `bash`, pid equal to the new group); the parent checks the current owner
+  and skips when the child won. The second pipeline member also calls in
+  from the child with the leader's group. Reclaims come from the shell.
+- bash's command substitutions and prompt commands (starship) call from a
+  child into the shell's own group before every prompt, a free
+  prompt-drawn marker under bash.

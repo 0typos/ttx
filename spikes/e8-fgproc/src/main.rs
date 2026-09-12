@@ -107,12 +107,14 @@ fn run(outfile: &Path) -> anyhow::Result<()> {
             } else {
                 (format!("flag={}", e.arg), "-".into())
             };
-            let note = if e.cmd == TIOCSPGRP && e.arg == e.pid as i32 {
-                "self (child side)"
-            } else if e.cmd == TIOCSPGRP && e.arg == cpgrp {
-                "own group (shell reclaiming)"
-            } else {
+            let note = if e.cmd != TIOCSPGRP {
                 ""
+            } else if e.arg == e.pid as i32 {
+                "target is caller's own pid"
+            } else if e.arg == cpgrp {
+                "target is caller's group"
+            } else {
+                "target is another group"
             };
             let line = format!(
                 "{}\t{cmd}\t{}\t{comm}\t{}\t{cpgrp}\t{csid}\t{target}\t{target_comm}\t{}\t{note}",
