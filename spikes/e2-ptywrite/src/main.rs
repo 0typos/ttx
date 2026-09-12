@@ -21,7 +21,7 @@ use anyhow::{Context, bail};
 use aya::{
     EbpfLoader,
     maps::{PerCpuArray, RingBuf},
-    programs::{FEntry, TracePoint},
+    programs::{FEntry, FExit, TracePoint},
 };
 
 mod btf;
@@ -107,12 +107,23 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
         tp.load()?;
         tp.attach(category, name)?;
     }
-    let pty: &mut FEntry = ebpf
-        .program_mut("on_pty_write")
-        .context("on_pty_write")?
-        .try_into()?;
-    pty.load("pty_write", &kbtf)?;
-    pty.attach()?;
+    for (prog, func) in [
+        ("on_ksys_write", "ksys_write"),
+        ("on_do_writev", "do_writev"),
+        ("on_pty_write", "pty_write"),
+    ] {
+        let f: &mut FEntry = ebpf.program_mut(prog).context(prog)?.try_into()?;
+        f.load(func, &kbtf)?;
+        f.attach()?;
+    }
+    for (prog, func) in [
+        ("on_ksys_write_ret", "ksys_write"),
+        ("on_do_writev_ret", "do_writev"),
+    ] {
+        let f: &mut FExit = ebpf.program_mut(prog).context(prog)?.try_into()?;
+        f.load(func, &kbtf)?;
+        f.attach()?;
+    }
 
     let mut ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS")?)?;
     let stats: PerCpuArray<_, u64> =

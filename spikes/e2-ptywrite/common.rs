@@ -35,12 +35,14 @@ pub const STAT_DROP: u32 = 7;
 pub const STAT_READ_ERR: u32 = 8;
 pub const STAT_TRUNCATED: u32 = 9;
 pub const STAT_MARK_ERR: u32 = 10;
-pub const STAT_COUNT: u32 = 11;
+pub const STAT_FENTRY: u32 = 11;
+pub const STAT_FEXIT: u32 = 12;
+pub const STAT_COUNT: u32 = 13;
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
-    "write enter",
+    "tp write enter",
     "enter arg read err",
     "stash insert err",
-    "write exit",
+    "tp write exit",
     "stash remove err",
     "fd lookup hit",
     "fd lookup miss",
@@ -48,6 +50,8 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "probe read err",
     "write truncated",
     "mark insert err",
+    "fentry ksys_write+",
+    "fexit ksys_write+",
 ];
 
 #[repr(C)]

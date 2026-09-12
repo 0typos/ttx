@@ -77,3 +77,11 @@ small size class. The drain is now buffered. The same run showed `cat` fd
 hits and misses in long alternating phases not aligned to 128 KiB syscall
 boundaries; the header now carries the task's last write enter/exit
 timestamps so misses can be classified.
+
+Fourth run (2026-09-11) passed the byte comparison for both sessions with
+zero drops. The counters showed the cause of the descriptor misses: the
+`sys_enter_write` tracepoint program ran about one time in fourteen relative
+to `sys_exit_write`, system-wide, in two runs. The stash now comes from
+fentry/fexit on `ksys_write` and `do_writev`; the tracepoints stay attached
+as counters (`tp write enter` / `tp write exit`) next to the fentry counters
+so one run shows both.

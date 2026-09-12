@@ -8,17 +8,18 @@ use aya_ebpf::{
         bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, generated,
     },
-    macros::{fentry, map, tracepoint},
+    macros::{fentry, fexit, map, tracepoint},
     maps::{HashMap, PerCpuArray, RingBuf},
-    programs::{FEntryContext, TracePointContext},
+    programs::{FEntryContext, FExitContext, TracePointContext},
 };
 
 #[path = "../../common.rs"]
 mod common;
 use common::{
     EVENT_VERSION, Event, FD_UNKNOWN, LARGE, MAX_CHUNKS, MID, SMALL, STAT_COUNT, STAT_DROP,
-    STAT_ENTER, STAT_ENTER_READ_ERR, STAT_EXIT, STAT_INSERT_ERR, STAT_LOOKUP_HIT, STAT_LOOKUP_MISS,
-    STAT_MARK_ERR, STAT_READ_ERR, STAT_REMOVE_ERR, STAT_TRUNCATED,
+    STAT_ENTER, STAT_ENTER_READ_ERR, STAT_EXIT, STAT_FENTRY, STAT_FEXIT, STAT_INSERT_ERR,
+    STAT_LOOKUP_HIT, STAT_LOOKUP_MISS, STAT_MARK_ERR, STAT_READ_ERR, STAT_REMOVE_ERR,
+    STAT_TRUNCATED,
 };
 
 // Struct member offsets resolved from the running kernel's BTF by userspace
@@ -59,7 +60,12 @@ fn stat(index: u32) {
 // write and writev.
 const ARG0: usize = 16;
 
-fn stash_fd(ctx: &TracePointContext) -> u32 {
+// The syscall tracepoints no longer feed the stash: on kernel 7.1.9 the
+// sys_enter_write program ran for about one write in fourteen while
+// sys_exit_write ran for every one (two runs, 2026-09-11). They stay
+// attached as counters and per-task marks so the next run can compare them
+// against the fentry path.
+fn mark_enter(ctx: &TracePointContext) -> u32 {
     stat(STAT_ENTER);
     let key = bpf_get_current_pid_tgid();
     if LAST_ENTER
@@ -68,17 +74,13 @@ fn stash_fd(ctx: &TracePointContext) -> u32 {
     {
         stat(STAT_MARK_ERR);
     }
-    let Ok(fd) = (unsafe { ctx.read_at::<u64>(ARG0) }) else {
+    if unsafe { ctx.read_at::<u64>(ARG0) }.is_err() {
         stat(STAT_ENTER_READ_ERR);
-        return 0;
-    };
-    if FDS.insert(&key, &(fd as u32), 0).is_err() {
-        stat(STAT_INSERT_ERR);
     }
     0
 }
 
-fn drop_fd() -> u32 {
+fn mark_exit() -> u32 {
     stat(STAT_EXIT);
     let key = bpf_get_current_pid_tgid();
     if LAST_EXIT
@@ -87,30 +89,70 @@ fn drop_fd() -> u32 {
     {
         stat(STAT_MARK_ERR);
     }
-    if FDS.remove(&key).is_err() {
+    0
+}
+
+/// Stash the descriptor for the duration of the kernel write entry point.
+/// ksys_write(fd, buf, count) serves write(2); do_writev(fd, vec, vlen,
+/// flags) serves writev(2). Both take fd as the first argument.
+fn stash_fd(fd: u32) {
+    stat(STAT_FENTRY);
+    if FDS.insert(&bpf_get_current_pid_tgid(), &fd, 0).is_err() {
+        stat(STAT_INSERT_ERR);
+    }
+}
+
+fn drop_fd() {
+    stat(STAT_FEXIT);
+    if FDS.remove(&bpf_get_current_pid_tgid()).is_err() {
         stat(STAT_REMOVE_ERR);
     }
+}
+
+#[fentry(function = "ksys_write")]
+pub fn on_ksys_write(ctx: FEntryContext) -> u32 {
+    let fd: u32 = ctx.arg(0);
+    stash_fd(fd);
+    0
+}
+
+#[fexit(function = "ksys_write")]
+pub fn on_ksys_write_ret(_ctx: FExitContext) -> u32 {
+    drop_fd();
+    0
+}
+
+#[fentry(function = "do_writev")]
+pub fn on_do_writev(ctx: FEntryContext) -> u32 {
+    let fd: u32 = ctx.arg(0);
+    stash_fd(fd);
+    0
+}
+
+#[fexit(function = "do_writev")]
+pub fn on_do_writev_ret(_ctx: FExitContext) -> u32 {
+    drop_fd();
     0
 }
 
 #[tracepoint(category = "syscalls", name = "sys_enter_write")]
 pub fn on_enter_write(ctx: TracePointContext) -> u32 {
-    stash_fd(&ctx)
+    mark_enter(&ctx)
 }
 
 #[tracepoint(category = "syscalls", name = "sys_enter_writev")]
 pub fn on_enter_writev(ctx: TracePointContext) -> u32 {
-    stash_fd(&ctx)
+    mark_enter(&ctx)
 }
 
 #[tracepoint(category = "syscalls", name = "sys_exit_write")]
 pub fn on_exit_write(_ctx: TracePointContext) -> u32 {
-    drop_fd()
+    mark_exit()
 }
 
 #[tracepoint(category = "syscalls", name = "sys_exit_writev")]
 pub fn on_exit_writev(_ctx: TracePointContext) -> u32 {
-    drop_fd()
+    mark_exit()
 }
 
 /// Per-write scalars gathered once, then copied into each chunk's header.
