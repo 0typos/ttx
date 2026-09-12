@@ -85,3 +85,10 @@ to `sys_exit_write`, system-wide, in two runs. The stash now comes from
 fentry/fexit on `ksys_write` and `do_writev`; the tracepoints stay attached
 as counters (`tp write enter` / `tp write exit`) next to the fentry counters
 so one run shows both.
+
+Fifth run (2026-09-11), fentry stash: all five criteria pass. 1,093,355 of
+1,093,366 driver writes carried a descriptor; the 11 without were kworker
+echo. fentry/fexit counts matched `sys_exit_write` exactly while the
+`sys_enter_write` BPF program ran 21,712 times, and `perf stat` without BPF
+saw enter and exit equal, so the skip is specific to BPF on the enter
+tracepoint. Spike complete.
