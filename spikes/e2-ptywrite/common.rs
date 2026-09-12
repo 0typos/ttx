@@ -1,6 +1,6 @@
 // Shared between the eBPF program and userspace via #[path] include.
 
-pub const EVENT_VERSION: u32 = 2;
+pub const EVENT_VERSION: u32 = 3;
 
 /// Payload size classes. The pty driver is called once per line and once per
 /// `\r\n`, so most events carry a handful of bytes; reserving a fixed 4 KiB
@@ -34,7 +34,8 @@ pub const STAT_LOOKUP_MISS: u32 = 6;
 pub const STAT_DROP: u32 = 7;
 pub const STAT_READ_ERR: u32 = 8;
 pub const STAT_TRUNCATED: u32 = 9;
-pub const STAT_COUNT: u32 = 10;
+pub const STAT_MARK_ERR: u32 = 10;
+pub const STAT_COUNT: u32 = 11;
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "write enter",
     "enter arg read err",
@@ -46,6 +47,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "ring drop",
     "probe read err",
     "write truncated",
+    "mark insert err",
 ];
 
 #[repr(C)]
@@ -65,6 +67,13 @@ pub struct Header {
     pub len: u32,
     pub total: u32,
     pub comm: [u8; 16],
+    /// Timestamps of the task's most recent write-family syscall enter and
+    /// exit as seen by the tracepoints, 0 if none. Diagnoses fd misses:
+    /// enter > exit means the tracepoints believe the task is inside a
+    /// write, so an absent stash is a map problem; exit > enter means the
+    /// driver write happened outside any write syscall the tracepoints saw.
+    pub last_enter_ns: u64,
+    pub last_exit_ns: u64,
 }
 
 #[repr(C)]

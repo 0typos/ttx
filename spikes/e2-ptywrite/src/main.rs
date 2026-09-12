@@ -11,7 +11,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::Write,
+    io::{BufWriter, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -50,24 +50,34 @@ fn resolve_offsets() -> anyhow::Result<Offsets> {
     })
 }
 
-/// One output file per (pts index, side, kernel tty object).
+/// One output file per (pts index, side, kernel tty object). Buffered: the
+/// first full run lost the race against `cat` with two write syscalls per
+/// event, and the ring filled.
 struct Streams {
     outdir: PathBuf,
-    files: HashMap<(i32, u16, u64), File>,
+    files: HashMap<(i32, u16, u64), BufWriter<File>>,
     lifetimes: HashMap<(i32, u16), u32>,
 }
 
 impl Streams {
-    fn file_for(&mut self, h: &Header, side: &str) -> anyhow::Result<&mut File> {
+    fn file_for(&mut self, h: &Header, side: &str) -> anyhow::Result<&mut BufWriter<File>> {
         let key = (h.tty_index, h.subtype, h.tty_ptr);
         if !self.files.contains_key(&key) {
             let n = self.lifetimes.entry((h.tty_index, h.subtype)).or_insert(0);
             *n += 1;
             let name = format!("pts{}-{}.{side}", h.tty_index, *n);
             let file = File::create(self.outdir.join(name))?;
-            self.files.insert(key, file);
+            self.files
+                .insert(key, BufWriter::with_capacity(1 << 20, file));
         }
         Ok(self.files.get_mut(&key).expect("invariant: inserted above"))
+    }
+
+    fn flush(&mut self) -> anyhow::Result<()> {
+        for f in self.files.values_mut() {
+            f.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -115,10 +125,10 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
         files: HashMap::new(),
         lifetimes: HashMap::new(),
     };
-    let mut index = File::create(outdir.join("events.tsv"))?;
+    let mut index = BufWriter::with_capacity(1 << 20, File::create(outdir.join("events.tsv"))?);
     writeln!(
         index,
-        "ts_ns\ttgid\tpid\tcomm\tfd\tpts\tside\tseq\tlen\ttotal"
+        "ts_ns\ttgid\tpid\tcomm\tfd\tpts\tside\tseq\tlen\ttotal\tlast_enter_ns\tlast_exit_ns"
     )?;
     let mut events = 0u64;
     let mut bytes = 0u64;
@@ -162,14 +172,27 @@ fn run(outdir: &Path) -> anyhow::Result<()> {
             let comm = String::from_utf8_lossy(&h.comm[..comm_end]);
             writeln!(
                 index,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                h.ts_ns, h.tgid, h.pid, comm, fd, h.tty_index, side, h.seq, h.len, h.total
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                h.ts_ns,
+                h.tgid,
+                h.pid,
+                comm,
+                fd,
+                h.tty_index,
+                side,
+                h.seq,
+                h.len,
+                h.total,
+                h.last_enter_ns,
+                h.last_exit_ns
             )?;
             streams.file_for(&h, side)?.write_all(data)?;
             events += 1;
             bytes += u64::from(h.len);
         }
     }
+    index.flush()?;
+    streams.flush()?;
     println!("events {events}  bytes {bytes}");
     for i in 0..STAT_COUNT {
         let total: u64 = stats.get(&i, 0)?.iter().sum();

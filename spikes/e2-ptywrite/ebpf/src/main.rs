@@ -18,7 +18,7 @@ mod common;
 use common::{
     EVENT_VERSION, Event, FD_UNKNOWN, LARGE, MAX_CHUNKS, MID, SMALL, STAT_COUNT, STAT_DROP,
     STAT_ENTER, STAT_ENTER_READ_ERR, STAT_EXIT, STAT_INSERT_ERR, STAT_LOOKUP_HIT, STAT_LOOKUP_MISS,
-    STAT_READ_ERR, STAT_REMOVE_ERR, STAT_TRUNCATED,
+    STAT_MARK_ERR, STAT_READ_ERR, STAT_REMOVE_ERR, STAT_TRUNCATED,
 };
 
 // Struct member offsets resolved from the running kernel's BTF by userspace
@@ -41,6 +41,13 @@ static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
 #[map]
 static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
 
+/// pid_tgid -> timestamp of the last write-family enter / exit. Never
+/// removed; diagnostic only.
+#[map]
+static LAST_ENTER: HashMap<u64, u64> = HashMap::with_max_entries(65536, 0);
+#[map]
+static LAST_EXIT: HashMap<u64, u64> = HashMap::with_max_entries(65536, 0);
+
 fn stat(index: u32) {
     if let Some(slot) = STATS.get_ptr_mut(index) {
         unsafe { *slot += 1 };
@@ -54,14 +61,18 @@ const ARG0: usize = 16;
 
 fn stash_fd(ctx: &TracePointContext) -> u32 {
     stat(STAT_ENTER);
+    let key = bpf_get_current_pid_tgid();
+    if LAST_ENTER
+        .insert(&key, &unsafe { bpf_ktime_get_ns() }, 0)
+        .is_err()
+    {
+        stat(STAT_MARK_ERR);
+    }
     let Ok(fd) = (unsafe { ctx.read_at::<u64>(ARG0) }) else {
         stat(STAT_ENTER_READ_ERR);
         return 0;
     };
-    if FDS
-        .insert(&bpf_get_current_pid_tgid(), &(fd as u32), 0)
-        .is_err()
-    {
+    if FDS.insert(&key, &(fd as u32), 0).is_err() {
         stat(STAT_INSERT_ERR);
     }
     0
@@ -69,7 +80,14 @@ fn stash_fd(ctx: &TracePointContext) -> u32 {
 
 fn drop_fd() -> u32 {
     stat(STAT_EXIT);
-    if FDS.remove(&bpf_get_current_pid_tgid()).is_err() {
+    let key = bpf_get_current_pid_tgid();
+    if LAST_EXIT
+        .insert(&key, &unsafe { bpf_ktime_get_ns() }, 0)
+        .is_err()
+    {
+        stat(STAT_MARK_ERR);
+    }
+    if FDS.remove(&key).is_err() {
         stat(STAT_REMOVE_ERR);
     }
     0
@@ -104,6 +122,8 @@ struct Meta {
     tty_index: i32,
     subtype: u16,
     total: u32,
+    last_enter_ns: u64,
+    last_exit_ns: u64,
 }
 
 /// Reserve an event of payload class `N`, fill it in place, submit it.
@@ -142,6 +162,8 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
         (&raw mut (*h).len).write(len);
         (&raw mut (*h).total).write(m.total);
         generated::bpf_get_current_comm((&raw mut (*h).comm).cast(), 16);
+        (&raw mut (*h).last_enter_ns).write(m.last_enter_ns);
+        (&raw mut (*h).last_exit_ns).write(m.last_exit_ns);
 
         let data = (&raw mut (*slot).data).cast::<u8>();
         let dst = core::slice::from_raw_parts_mut(data, len as usize);
@@ -202,6 +224,8 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
         tty_index,
         subtype,
         total: total.min(u64::from(u32::MAX)) as u32,
+        last_enter_ns: unsafe { LAST_ENTER.get(&pid_tgid) }.copied().unwrap_or(0),
+        last_exit_ns: unsafe { LAST_EXIT.get(&pid_tgid) }.copied().unwrap_or(0),
     };
 
     let mut offset: u32 = 0;

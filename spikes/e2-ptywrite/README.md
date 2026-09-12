@@ -22,8 +22,9 @@ sudo target/release/e2-ptywrite offsets       # sanity: 4, 16, 60 on kernel 7.1
 sudo target/release/e2-ptywrite run /tmp/e2   # leave running
 ```
 
-Terminal B, each on its own line. `-q` matters: without it script writes a
-header into the file that the capture never sees.
+Terminal B, each on its own line. util-linux script always writes a
+"Script started" header line and a "Script done" trailer into the file (`-q`
+only silences the terminal), so the comparison strips them.
 
 ```sh
 script -q -c 'tty; cat /usr/share/dict/words' /tmp/script1.out   # prints the inner pts
@@ -35,8 +36,9 @@ second session, so the two captures are `ptsN-1.slave` and `ptsN-2.slave`:
 
 ```sh
 ls -la /tmp/e2/
-cmp /tmp/e2/ptsN-1.slave /tmp/script1.out && echo "output identical to script"
-cmp /tmp/e2/ptsN-2.slave /tmp/script2.out && echo "echo identical to script"
+body() { sed '1d;$d' "$1" | head -c -1; }   # drop header and trailer lines
+cmp /tmp/e2/ptsN-1.slave <(body /tmp/script1.out) && echo "output identical to script"
+cmp /tmp/e2/ptsN-2.slave <(body /tmp/script2.out) && echo "echo identical to script"
 strings /tmp/e2/ptsN-2.master | head           # the typed lines, as input
 awk -F'\t' 'NR>1 && $7=="slave" {print $4, "fd="$5}' /tmp/e2/events.tsv | sort | uniq -c | sort -rn | head
 ```
@@ -65,3 +67,13 @@ offset range widening each pass, is too many states. The driver never sees
 more than the tty core's 2 KiB split (max 2048 in the first run's data), so
 the bound is now 2 chunks and a `write truncated` counter reports anything
 larger.
+
+Third run (2026-09-11) loaded and captured. The inner slave stream matched
+script byte for byte for the first 2.37 MB (215k lines), then single events
+went missing at random: the drain used two unbuffered write syscalls per
+event and lost the race with `cat`, which pushed 5.4 MB through in under a
+second; total events captured (499k) equalled the ring's capacity at the
+small size class. The drain is now buffered. The same run showed `cat` fd
+hits and misses in long alternating phases not aligned to 128 KiB syscall
+boundaries; the header now carries the task's last write enter/exit
+timestamps so misses can be classified.
