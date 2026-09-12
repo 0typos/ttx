@@ -1,0 +1,12 @@
+[package]
+name = "e8-fgproc-ebpf"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.2"
+
+[[bin]]
+name = "e8-fgproc-ebpf"
+path = "src/main.rs"
