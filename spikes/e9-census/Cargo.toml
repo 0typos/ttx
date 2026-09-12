@@ -1,0 +1,11 @@
+[workspace]
+
+[package]
+name = "e9-census"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike E9: nested PTY census from /proc, deriving relay relations"
+
+[dependencies]
+anyhow = "1"
