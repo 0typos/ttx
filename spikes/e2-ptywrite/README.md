@@ -58,3 +58,10 @@ reserved 4 KiB although the driver is called once per line, so an 8 MiB ring
 held ~2000 events and dropped nearly all of a 5 MB burst. Events are now
 size-classed and the ring is 64 MiB. The same run showed `cat` with fd -1
 while `script` had fd 1; the counters exist to explain that.
+
+Second run (2026-09-11) got past the memory checks but exceeded the verifier's
+instruction budget: 16 chunk iterations times three size classes, with the
+offset range widening each pass, is too many states. The driver never sees
+more than the tty core's 2 KiB split (max 2048 in the first run's data), so
+the bound is now 2 chunks and a `write truncated` counter reports anything
+larger.

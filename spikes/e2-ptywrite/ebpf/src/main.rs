@@ -18,7 +18,7 @@ mod common;
 use common::{
     EVENT_VERSION, Event, FD_UNKNOWN, LARGE, MAX_CHUNKS, MID, SMALL, STAT_COUNT, STAT_DROP,
     STAT_ENTER, STAT_ENTER_READ_ERR, STAT_EXIT, STAT_INSERT_ERR, STAT_LOOKUP_HIT, STAT_LOOKUP_MISS,
-    STAT_READ_ERR, STAT_REMOVE_ERR,
+    STAT_READ_ERR, STAT_REMOVE_ERR, STAT_TRUNCATED,
 };
 
 // Struct member offsets resolved from the running kernel's BTF by userspace
@@ -227,6 +227,9 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
             return 0;
         }
         offset += len;
+    }
+    if offset < m.total {
+        stat(STAT_TRUNCATED);
     }
     0
 }

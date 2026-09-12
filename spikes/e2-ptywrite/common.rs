@@ -9,8 +9,12 @@ pub const SMALL: usize = 64;
 pub const MID: usize = 512;
 pub const LARGE: usize = 4096;
 
-/// Upper bound on chunks per write; the verifier needs a constant loop bound.
-pub const MAX_CHUNKS: u32 = 16;
+/// Upper bound on chunks per write; the verifier needs a constant loop bound
+/// and explores every size class on every iteration, so keep it small. The
+/// tty core splits userspace writes at 2 KiB before the driver sees them
+/// (observed max 2048 in the first run); anything past MAX_CHUNKS * LARGE is
+/// counted as truncated.
+pub const MAX_CHUNKS: u32 = 2;
 
 /// tty_driver.subtype values for the pty driver (include/linux/tty_driver.h).
 pub const PTY_TYPE_MASTER: u16 = 1;
@@ -29,7 +33,8 @@ pub const STAT_LOOKUP_HIT: u32 = 5;
 pub const STAT_LOOKUP_MISS: u32 = 6;
 pub const STAT_DROP: u32 = 7;
 pub const STAT_READ_ERR: u32 = 8;
-pub const STAT_COUNT: u32 = 9;
+pub const STAT_TRUNCATED: u32 = 9;
+pub const STAT_COUNT: u32 = 10;
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "write enter",
     "enter arg read err",
@@ -40,6 +45,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "fd lookup miss",
     "ring drop",
     "probe read err",
+    "write truncated",
 ];
 
 #[repr(C)]
