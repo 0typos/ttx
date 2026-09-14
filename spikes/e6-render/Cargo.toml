@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "e6-render"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike E6: rendered-text extraction through libghostty-vt"
+
+[dependencies]
+anyhow = "1"
+
+[build-dependencies]
+bindgen = "0.72"
