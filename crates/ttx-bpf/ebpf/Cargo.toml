@@ -1,0 +1,33 @@
+# Detached workspace: this crate is built for bpfel-unknown-none with a
+# nightly toolchain by ttx-bpf's build.rs, so it is not a member of the main
+# workspace.
+[workspace]
+
+[package]
+name = "ttx-bpf-ebpf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.2"
+ttx-bpf-event = { path = "../../ttx-bpf-event" }
+
+[[bin]]
+name = "ttx-bpf-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = true
+panic = "abort"
+incremental = false
+codegen-units = 1
+
+[profile.release]
+lto = true
+panic = "abort"
+codegen-units = 1

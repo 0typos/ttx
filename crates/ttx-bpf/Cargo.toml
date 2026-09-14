@@ -1,10 +1,16 @@
 [package]
 name = "ttx-bpf"
 version = "0.1.0"
-description = "Kernel-facing pieces of ttx: BTF offset resolution and (later) the eBPF loader"
+description = "ttx observed-capture loader: BTF offset resolution, eBPF load and attach"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+# No build.rs and no eBPF build here on purpose: the loader library builds and
+# tests without the BPF toolchain. The eBPF object under `ebpf/` is compiled by
+# the binary that includes it (see the ttx-capture crate).
+
 [dependencies]
 thiserror.workspace = true
+ttx-bpf-event = { path = "../ttx-bpf-event" }
+aya = "0.14"

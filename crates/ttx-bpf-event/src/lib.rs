@@ -1,0 +1,134 @@
+//! Wire types shared between ttx's eBPF programs and the daemon.
+//!
+//! `no_std` and dependency-free so the same definitions compile for the BPF
+//! target and for the userspace loader. Every type is `repr(C)` plain data
+//! read out of a ring buffer with an unaligned load, so field order and size
+//! are the contract; bump [`EVENT_VERSION`] on any change.
+//!
+//! There are two event streams. Byte events ([`ByteEvent`]) carry the TTY
+//! bytes seen at the pty driver, size-classed because the driver is called
+//! once per line and would otherwise starve the ring (E1, E2). Meta events
+//! ([`MetaEvent`]) carry the low-rate kernel facts: exec, exit, and the
+//! foreground handoff (E3, E8).
+
+#![no_std]
+
+/// Bump on any layout or meaning change to either event type.
+pub const EVENT_VERSION: u32 = 1;
+
+// ---- Meta event kinds ----
+
+pub const KIND_EXEC: u32 = 1;
+pub const KIND_EXIT: u32 = 2;
+pub const KIND_HANDOFF: u32 = 3;
+
+// ---- Byte event size classes ----
+//
+// The pty driver is called once per line segment and once per `\r\n`, so most
+// events are a handful of bytes; a reservation is the smallest class that
+// holds the chunk. The chunk loop is bounded because the tty core never hands
+// the driver more than 2 KiB at once (E2).
+
+pub const SMALL: usize = 64;
+pub const MID: usize = 512;
+pub const LARGE: usize = 4096;
+pub const MAX_CHUNKS: u32 = 2;
+
+/// `tty_driver.subtype` for the pty driver: which side of the pair was
+/// written. Master means input the shell will read; slave means output the
+/// emulator will read.
+pub const PTY_TYPE_MASTER: u16 = 1;
+pub const PTY_TYPE_SLAVE: u16 = 2;
+
+/// Descriptor value when no write-family syscall was in flight for the task.
+pub const FD_UNKNOWN: u32 = u32::MAX;
+
+/// `TIOCSPGRP`: set the tty's foreground process group. `TIOCSCTTY`: acquire
+/// the tty as controlling.
+pub const TIOCSPGRP: u32 = 0x5410;
+pub const TIOCSCTTY: u32 = 0x540e;
+
+// ---- Kernel-side counters (one slot each in the STATS per-CPU array) ----
+
+pub const STAT_PTY_CALLS: u32 = 0;
+pub const STAT_BYTE_DROP: u32 = 1;
+pub const STAT_BYTE_READ_ERR: u32 = 2;
+pub const STAT_FD_HIT: u32 = 3;
+pub const STAT_FD_MISS: u32 = 4;
+pub const STAT_FD_INSERT_ERR: u32 = 5;
+pub const STAT_META_DROP: u32 = 6;
+pub const STAT_EXEC: u32 = 7;
+pub const STAT_EXIT: u32 = 8;
+pub const STAT_HANDOFF: u32 = 9;
+pub const STAT_COUNT: u32 = 10;
+
+pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
+    "pty_write calls",
+    "byte ring drop",
+    "byte probe read err",
+    "fd stash hit",
+    "fd stash miss",
+    "fd stash insert err",
+    "meta ring drop",
+    "exec",
+    "exit",
+    "handoff",
+];
+
+/// Header on every byte event; the payload follows in [`ByteEvent::data`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ByteHeader {
+    pub version: u32,
+    pub pid: u32,
+    pub tgid: u32,
+    /// Writer's descriptor for this write, or [`FD_UNKNOWN`] (kernel echo has
+    /// no syscall behind it).
+    pub fd: u32,
+    pub ts_ns: u64,
+    /// Kernel tty object address: distinguishes lifetimes of a reused pts
+    /// index within one boot (E2).
+    pub tty_ptr: u64,
+    pub tty_index: i32,
+    /// [`PTY_TYPE_MASTER`] or [`PTY_TYPE_SLAVE`].
+    pub subtype: u16,
+    /// Chunk ordinal within one driver call.
+    pub seq: u16,
+    /// Bytes in this chunk's [`ByteEvent::data`].
+    pub len: u32,
+    /// Bytes the driver was handed in the whole call.
+    pub total: u32,
+    pub comm: [u8; 16],
+}
+
+/// A byte event of payload class `N` (`SMALL`, `MID`, or `LARGE`).
+#[repr(C)]
+pub struct ByteEvent<const N: usize> {
+    pub header: ByteHeader,
+    pub data: [u8; N],
+}
+
+/// A low-rate kernel fact. `kind` says which fields are meaningful:
+/// exec sets `ppid`/`pgid`/`sid`/`tty_index`; exit sets `exit_code`; handoff
+/// sets `tty_index`/`target_pgrp`/`ret`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetaEvent {
+    pub version: u32,
+    pub kind: u32,
+    pub ts_ns: u64,
+    pub pid: u32,
+    pub tgid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    /// Controlling or affected pts index, or -1.
+    pub tty_index: i32,
+    /// Handoff: the process group being made foreground.
+    pub target_pgrp: i32,
+    /// Exit: the process exit code.
+    pub exit_code: i32,
+    /// Handoff: the ioctl's return value.
+    pub ret: i64,
+    pub comm: [u8; 16],
+}

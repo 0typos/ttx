@@ -1,0 +1,21 @@
+[package]
+name = "ttx-capture"
+version = "0.1.0"
+description = "Root smoke test for ttx observed capture: load the eBPF object and drain it"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ttx-bpf = { path = "../ttx-bpf" }
+ttx-bpf-event = { path = "../ttx-bpf-event" }
+aya = "0.14"
+anyhow = "1"
+libc = "0.2"
+
+[build-dependencies]
+aya-build = "0.2"
+
+[[bin]]
+name = "ttx-capture"
+path = "src/main.rs"

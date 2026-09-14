@@ -1,0 +1,11 @@
+# Standalone (no workspace inheritance) so the detached eBPF crate can depend
+# on it by path across a workspace boundary without resolving inheritance.
+[package]
+name = "ttx-bpf-event"
+version = "0.1.0"
+description = "Wire types shared between ttx's eBPF programs and the daemon that drains them"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[dependencies]
