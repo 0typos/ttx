@@ -52,6 +52,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttx-bpf"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "ttx-id"
 version = "0.1.0"
 dependencies = [

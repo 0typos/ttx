@@ -1,0 +1,265 @@
+//! Minimal BTF reader: the byte offset of a named member in a named struct,
+//! read from `/sys/kernel/btf/vmlinux`. This is the runtime substitute for
+//! compile-time CO-RE field relocations, which Rust-built BPF objects do not
+//! carry, and which aya's BTF API does not expose as member offsets.
+//!
+//! Only what ttx needs is parsed: struct member offsets. Every other type
+//! kind is skipped by its encoded length so the type section can be walked.
+//! A missing struct or member is an error the loader turns into a startup
+//! self-test failure, not a silent wrong read.
+
+use std::collections::HashMap;
+use std::io;
+
+const MAGIC: u16 = 0xeb9f;
+
+const KIND_INT: u32 = 1;
+const KIND_ARRAY: u32 = 3;
+const KIND_STRUCT: u32 = 4;
+const KIND_UNION: u32 = 5;
+const KIND_ENUM: u32 = 6;
+const KIND_FUNC_PROTO: u32 = 13;
+const KIND_VAR: u32 = 14;
+const KIND_DATASEC: u32 = 15;
+const KIND_DECL_TAG: u32 = 17;
+const KIND_ENUM64: u32 = 19;
+
+/// Path to the kernel's own BTF, present when the kernel is built with
+/// `CONFIG_DEBUG_INFO_BTF`.
+pub const VMLINUX_BTF: &str = "/sys/kernel/btf/vmlinux";
+
+#[derive(Debug, thiserror::Error)]
+pub enum BtfError {
+    #[error("reading kernel BTF")]
+    Io(#[from] io::Error),
+    #[error("not BTF data (magic {0:#06x})")]
+    BadMagic(u16),
+    #[error("BTF truncated at byte {0}")]
+    Truncated(usize),
+    #[error("struct {0} not in BTF")]
+    NoStruct(String),
+    #[error("{0}.{1} not in BTF")]
+    NoMember(String, String),
+}
+
+/// A parsed BTF blob, indexed for struct member lookups only.
+pub struct Btf {
+    /// (struct name) -> [(member name, byte offset)].
+    structs: HashMap<String, Vec<(String, u32)>>,
+}
+
+fn u32_at(b: &[u8], at: usize) -> Result<u32, BtfError> {
+    let s = b.get(at..at + 4).ok_or(BtfError::Truncated(at))?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+impl Btf {
+    /// Reads and parses the running kernel's BTF.
+    pub fn from_sys_fs() -> Result<Btf, BtfError> {
+        Btf::parse(&std::fs::read(VMLINUX_BTF)?)
+    }
+
+    /// Parses a raw BTF blob (header, type section, string section).
+    pub fn parse(raw: &[u8]) -> Result<Btf, BtfError> {
+        let lead = raw.get(0..2).ok_or(BtfError::Truncated(0))?;
+        let magic = u16::from_le_bytes([lead[0], lead[1]]);
+        if magic != MAGIC {
+            return Err(BtfError::BadMagic(magic));
+        }
+        let hdr_len = u32_at(raw, 4)? as usize;
+        let type_off = u32_at(raw, 8)? as usize;
+        let type_len = u32_at(raw, 12)? as usize;
+        let str_off = u32_at(raw, 16)? as usize;
+        let str_len = u32_at(raw, 20)? as usize;
+        let types = raw
+            .get(hdr_len + type_off..hdr_len + type_off + type_len)
+            .ok_or(BtfError::Truncated(hdr_len + type_off))?;
+        let strings = raw
+            .get(hdr_len + str_off..hdr_len + str_off + str_len)
+            .ok_or(BtfError::Truncated(hdr_len + str_off))?;
+        Ok(Btf {
+            structs: index_structs(types, strings)?,
+        })
+    }
+
+    /// Byte offset of `member` within `struct_name`.
+    pub fn member_offset(&self, struct_name: &str, member: &str) -> Result<u32, BtfError> {
+        let members = self
+            .structs
+            .get(struct_name)
+            .ok_or_else(|| BtfError::NoStruct(struct_name.to_owned()))?;
+        members
+            .iter()
+            .find(|(n, _)| n == member)
+            .map(|(_, off)| *off)
+            .ok_or_else(|| BtfError::NoMember(struct_name.to_owned(), member.to_owned()))
+    }
+}
+
+/// The name at `off` in the string section, empty on any malformed offset.
+fn string_at(strings: &[u8], off: u32) -> &str {
+    let start = off as usize;
+    let Some(rest) = strings.get(start..) else {
+        return "";
+    };
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).unwrap_or("")
+}
+
+/// Walk the type section, collecting every named struct's members. Non-struct
+/// kinds are skipped by the byte length their encoding adds after the common
+/// 12-byte type header.
+fn index_structs(
+    types: &[u8],
+    strings: &[u8],
+) -> Result<HashMap<String, Vec<(String, u32)>>, BtfError> {
+    let mut at = 0usize;
+    let mut found = HashMap::new();
+    while at + 12 <= types.len() {
+        let name_off = u32_at(types, at)?;
+        let info = u32_at(types, at + 4)?;
+        let kind = (info >> 24) & 0x1f;
+        let vlen = (info & 0xffff) as usize;
+        let kind_flag = info >> 31 == 1;
+        at += 12;
+        let extra = match kind {
+            KIND_INT | KIND_VAR | KIND_DECL_TAG => 4,
+            KIND_ARRAY => 12,
+            KIND_STRUCT | KIND_UNION => 12 * vlen,
+            KIND_ENUM | KIND_FUNC_PROTO => 8 * vlen,
+            KIND_DATASEC | KIND_ENUM64 => 12 * vlen,
+            _ => 0,
+        };
+        if kind == KIND_STRUCT && name_off != 0 {
+            let mut members = Vec::with_capacity(vlen);
+            for i in 0..vlen {
+                let m = at + 12 * i;
+                let m_name = string_at(strings, u32_at(types, m)?).to_owned();
+                let raw_off = u32_at(types, m + 8)?;
+                // With kind_flag set, the low 24 bits are the member's bit
+                // offset and the high 8 the bitfield size; without it the
+                // whole word is the bit offset.
+                let bit_off = if kind_flag {
+                    raw_off & 0x00ff_ffff
+                } else {
+                    raw_off
+                };
+                members.push((m_name, bit_off / 8));
+            }
+            found.insert(string_at(strings, name_off).to_owned(), members);
+        }
+        at += extra;
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Assemble a one-struct BTF blob by hand so the parser is tested without
+    /// a live kernel. `myst` has two u32 members: `index` at byte 4 and
+    /// `driver` at byte 16, exactly the shape ttx resolves on `tty_struct`.
+    fn synthetic_btf() -> Vec<u8> {
+        // String section: offsets are byte positions of each name.
+        //   0 "" | 1 "int" | 5 "myst" | 10 "index" | 16 "driver"
+        let mut strings = Vec::new();
+        strings.push(0); // empty name at offset 0
+        let str_off = |s: &str, strings: &mut Vec<u8>| -> u32 {
+            let off = strings.len() as u32;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let int_name = str_off("int", &mut strings);
+        let myst_name = str_off("myst", &mut strings);
+        let index_name = str_off("index", &mut strings);
+        let driver_name = str_off("driver", &mut strings);
+
+        let mut types = Vec::new();
+        let put = |types: &mut Vec<u8>, v: u32| types.extend_from_slice(&v.to_le_bytes());
+        // Type 1: INT "int", 4 bytes. header + one extra word.
+        put(&mut types, int_name);
+        put(&mut types, KIND_INT << 24);
+        put(&mut types, 4); // size
+        put(&mut types, 0); // int encoding word
+        // Type 2: STRUCT "myst", vlen 2, size 24. header + two member records.
+        put(&mut types, myst_name);
+        put(&mut types, (KIND_STRUCT << 24) | 2);
+        put(&mut types, 24); // struct size
+        put(&mut types, index_name);
+        put(&mut types, 1); // member type = INT
+        put(&mut types, 32); // bit offset 32 -> byte 4
+        put(&mut types, driver_name);
+        put(&mut types, 1);
+        put(&mut types, 128); // bit offset 128 -> byte 16
+
+        let hdr_len = 24u32;
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&MAGIC.to_le_bytes());
+        blob.push(1); // version
+        blob.push(0); // flags
+        blob.extend_from_slice(&hdr_len.to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes()); // type_off
+        blob.extend_from_slice(&(types.len() as u32).to_le_bytes()); // type_len
+        blob.extend_from_slice(&(types.len() as u32).to_le_bytes()); // str_off (after types)
+        blob.extend_from_slice(&(strings.len() as u32).to_le_bytes()); // str_len
+        blob.extend_from_slice(&types);
+        blob.extend_from_slice(&strings);
+        blob
+    }
+
+    #[test]
+    fn member_offsets_come_out_in_bytes() {
+        let btf = Btf::parse(&synthetic_btf()).unwrap();
+        assert_eq!(btf.member_offset("myst", "index").unwrap(), 4);
+        assert_eq!(btf.member_offset("myst", "driver").unwrap(), 16);
+    }
+
+    #[test]
+    fn missing_struct_and_member_are_distinct_errors() {
+        let btf = Btf::parse(&synthetic_btf()).unwrap();
+        assert!(matches!(
+            btf.member_offset("nope", "index"),
+            Err(BtfError::NoStruct(_))
+        ));
+        assert!(matches!(
+            btf.member_offset("myst", "nope"),
+            Err(BtfError::NoMember(_, _))
+        ));
+    }
+
+    #[test]
+    fn wrong_magic_is_rejected() {
+        let mut blob = synthetic_btf();
+        blob[0] = 0;
+        blob[1] = 0;
+        assert!(matches!(Btf::parse(&blob), Err(BtfError::BadMagic(_))));
+    }
+
+    #[test]
+    fn truncated_header_does_not_panic() {
+        assert!(matches!(
+            Btf::parse(&[0x9f, 0xeb]),
+            Err(BtfError::Truncated(_))
+        ));
+    }
+
+    /// On a kernel with BTF, the real `tty_struct` must expose the fields the
+    /// pty hook reads. Skipped where the file is absent so the suite still
+    /// runs off Linux or on a kernel without BTF.
+    #[test]
+    fn live_kernel_tty_struct_has_the_fields_the_hook_reads() {
+        if !std::path::Path::new(VMLINUX_BTF).exists() {
+            eprintln!("skipping: {VMLINUX_BTF} absent");
+            return;
+        }
+        let btf = Btf::from_sys_fs().expect("parse live BTF");
+        btf.member_offset("tty_struct", "index")
+            .expect("tty_struct.index");
+        btf.member_offset("tty_struct", "driver")
+            .expect("tty_struct.driver");
+        btf.member_offset("tty_driver", "subtype")
+            .expect("tty_driver.subtype");
+    }
+}

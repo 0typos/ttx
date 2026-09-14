@@ -1,0 +1,10 @@
+[package]
+name = "ttx-bpf"
+version = "0.1.0"
+description = "Kernel-facing pieces of ttx: BTF offset resolution and (later) the eBPF loader"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true

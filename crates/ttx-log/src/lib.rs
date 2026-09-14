@@ -12,18 +12,20 @@
 //! stops, because nothing after a corrupt frame can be trusted.
 
 mod crc32c;
+mod index;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use ttx_id::Id;
 
 pub use crc32c::crc32c;
+pub use index::{Index, IndexWriter};
 
 const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;
-const HEADER_LEN: u64 = 6 + 2 + 16;
+pub(crate) const HEADER_LEN: u64 = 6 + 2 + 16;
 const FRAME_PREFIX_LEN: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +45,7 @@ pub enum ReadError {
 #[derive(Debug)]
 pub struct Writer {
     file: BufWriter<File>,
+    position: u64,
 }
 
 impl Writer {
@@ -54,7 +57,10 @@ impl Writer {
         file.write_all(MAGIC)?;
         file.write_all(&VERSION.to_le_bytes())?;
         file.write_all(&stream.to_bytes())?;
-        Ok(Writer { file })
+        Ok(Writer {
+            file,
+            position: HEADER_LEN,
+        })
     }
 
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -62,7 +68,16 @@ impl Writer {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds u32 length"))?;
         self.file.write_all(&len.to_le_bytes())?;
         self.file.write_all(&crc32c(payload).to_le_bytes())?;
-        self.file.write_all(payload)
+        self.file.write_all(payload)?;
+        self.position += FRAME_PREFIX_LEN as u64 + u64::from(len);
+        Ok(())
+    }
+
+    /// Byte offset one past the last frame written, i.e. where the next frame
+    /// will start. Take this before an [`append`](Self::append) to record a
+    /// checkpoint into an [`IndexWriter`]: the value is that frame's start.
+    pub fn position(&self) -> u64 {
+        self.position
     }
 
     /// Flushes buffered frames and asks the OS to persist them.
@@ -82,23 +97,28 @@ pub struct Reader {
 impl Reader {
     pub fn open(path: &Path) -> Result<Reader, ReadError> {
         let mut file = BufReader::new(File::open(path)?);
-        let mut magic = [0u8; 6];
-        read_fully(&mut file, &mut magic).map_err(|_| ReadError::BadMagic)?;
-        if &magic != MAGIC {
-            return Err(ReadError::BadMagic);
-        }
-        let mut version = [0u8; 2];
-        read_fully(&mut file, &mut version).map_err(|_| ReadError::Truncated { offset: 6 })?;
-        let version = u16::from_le_bytes(version);
-        if version != VERSION {
-            return Err(ReadError::UnsupportedVersion(version));
-        }
-        let mut stream = [0u8; 16];
-        read_fully(&mut file, &mut stream).map_err(|_| ReadError::Truncated { offset: 8 })?;
+        let stream = read_header(&mut file)?;
         Ok(Reader {
-            stream: Id::from_bytes(stream),
+            stream,
             file,
             offset: HEADER_LEN,
+            done: false,
+        })
+    }
+
+    /// Opens a segment and begins reading at `offset`, which must be a frame
+    /// boundary from an [`Index`] checkpoint. An offset that lands mid-frame
+    /// surfaces as a checksum or truncation error on the next frame, never as
+    /// a wrong read. Offsets below the header are clamped to the first frame.
+    pub fn open_at(path: &Path, offset: u64) -> Result<Reader, ReadError> {
+        let mut file = BufReader::new(File::open(path)?);
+        let stream = read_header(&mut file)?;
+        let offset = offset.max(HEADER_LEN);
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Reader {
+            stream,
+            file,
+            offset,
             done: false,
         })
     }
@@ -160,6 +180,25 @@ impl Iterator for Reader {
     fn next(&mut self) -> Option<Self::Item> {
         self.next_frame()
     }
+}
+
+/// Validates a segment header and leaves `file` positioned at the first
+/// frame, returning the stream id.
+fn read_header(file: &mut BufReader<File>) -> Result<Id, ReadError> {
+    let mut magic = [0u8; 6];
+    read_fully(file, &mut magic).map_err(|_| ReadError::BadMagic)?;
+    if &magic != MAGIC {
+        return Err(ReadError::BadMagic);
+    }
+    let mut version = [0u8; 2];
+    read_fully(file, &mut version).map_err(|_| ReadError::Truncated { offset: 6 })?;
+    let version = u16::from_le_bytes(version);
+    if version != VERSION {
+        return Err(ReadError::UnsupportedVersion(version));
+    }
+    let mut stream = [0u8; 16];
+    read_fully(file, &mut stream).map_err(|_| ReadError::Truncated { offset: 8 })?;
+    Ok(Id::from_bytes(stream))
 }
 
 struct Partial;
@@ -295,6 +334,66 @@ mod tests {
             matches!(items.as_slice(), [Ok(_), Err(ReadError::Corrupt { .. })]),
             "corruption must stop the reader: {items:?}"
         );
+    }
+
+    #[test]
+    fn index_checkpoints_seek_open_at_to_the_right_frame() {
+        let seg = temp_path("indexed.seg");
+        let idx = temp_path("indexed.idx");
+        let _ = fs::remove_file(&seg);
+        let _ = fs::remove_file(&idx);
+
+        // Each frame's payload is its own key, and a checkpoint is recorded
+        // for every frame, so the index maps key -> that frame's start.
+        let stream = Id::from_parts(1_700_000_000_000, 7);
+        let mut w = Writer::create(&seg, stream).unwrap();
+        let mut iw = IndexWriter::create(&idx).unwrap();
+        for key in 0u64..10 {
+            iw.push(key, w.position()).unwrap();
+            w.append(&key.to_le_bytes()).unwrap();
+        }
+        w.sync().unwrap();
+        iw.sync().unwrap();
+
+        let index = Index::open(&idx).unwrap();
+        let start = index.seek_offset(6);
+        let mut reader = Reader::open_at(&seg, start).unwrap();
+        assert_eq!(reader.stream(), stream);
+        let first = reader.next().unwrap().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(first.try_into().unwrap()),
+            6,
+            "open_at lands on the frame the checkpoint points to"
+        );
+        // The remaining frames follow in order.
+        let rest: Vec<u64> = reader
+            .map(|r| u64::from_le_bytes(r.unwrap().try_into().unwrap()))
+            .collect();
+        assert_eq!(rest, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn open_at_the_header_reads_every_frame() {
+        let seg = temp_path("openat-head.seg");
+        let _ = fs::remove_file(&seg);
+        let frames: &[&[u8]] = &[b"a", b"bb", b"ccc"];
+        write_segment(&seg, frames);
+        let reader = Reader::open_at(&seg, HEADER_LEN).unwrap();
+        let payloads: Vec<Vec<u8>> = reader.map(Result::unwrap).collect();
+        assert_eq!(
+            payloads,
+            frames.iter().map(|f| f.to_vec()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn position_tracks_bytes_written() {
+        let seg = temp_path("position.seg");
+        let _ = fs::remove_file(&seg);
+        let mut w = Writer::create(&seg, Id::from_parts(0, 0)).unwrap();
+        assert_eq!(w.position(), HEADER_LEN);
+        w.append(b"hello").unwrap();
+        assert_eq!(w.position(), HEADER_LEN + FRAME_PREFIX_LEN as u64 + 5);
     }
 
     #[test]

@@ -1,0 +1,184 @@
+//! A sparse seek index sidecar for a segment.
+//!
+//! The segment format stays opaque: frames carry no timestamp and the index
+//! adds no per-frame cost. Instead the writer records a checkpoint every so
+//! often, a `(key, offset)` pair where `key` is the monotonic time of the
+//! frame that starts at `offset`. A reader maps a target time to the nearest
+//! earlier checkpoint and starts a [`Reader`](crate::Reader) there with
+//! [`open_at`](crate::Reader::open_at), then scans forward.
+//!
+//! The sidecar is its own append-only file and is fully rebuildable by
+//! scanning the segment, so a crash that truncates it mid-record only costs a
+//! coarser seek: [`Index::open`] drops a trailing partial record and the lost
+//! checkpoints fall back to an earlier offset, never a wrong one. Keys pushed
+//! by the writer must be non-decreasing.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::Path;
+
+use crate::{HEADER_LEN, ReadError};
+
+const IDX_MAGIC: &[u8; 6] = b"TTXIDX";
+const IDX_VERSION: u16 = 1;
+const IDX_HEADER_LEN: usize = 6 + 2;
+const RECORD_LEN: usize = 16;
+
+/// Appends checkpoints to a segment's sidecar index.
+#[derive(Debug)]
+pub struct IndexWriter {
+    file: BufWriter<File>,
+}
+
+impl IndexWriter {
+    /// Creates a new index sidecar. Fails if it already exists.
+    pub fn create(path: &Path) -> io::Result<IndexWriter> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut file = BufWriter::new(file);
+        file.write_all(IDX_MAGIC)?;
+        file.write_all(&IDX_VERSION.to_le_bytes())?;
+        Ok(IndexWriter { file })
+    }
+
+    /// Records that the frame with monotonic time `key` begins at byte
+    /// `offset` in the segment. `offset` is the writer's
+    /// [`position`](crate::Writer::position) taken before that frame's append.
+    pub fn push(&mut self, key: u64, offset: u64) -> io::Result<()> {
+        self.file.write_all(&key.to_le_bytes())?;
+        self.file.write_all(&offset.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Flushes buffered checkpoints and asks the OS to persist them.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()
+    }
+}
+
+/// A loaded seek index: checkpoints in ascending key order.
+pub struct Index {
+    /// `(key, offset)` pairs, non-decreasing by key.
+    checkpoints: Vec<(u64, u64)>,
+}
+
+impl Index {
+    /// Loads a sidecar index. A trailing partial record from a crash is
+    /// ignored. A corrupt key order is not repaired here; the writer's
+    /// non-decreasing contract is assumed.
+    pub fn open(path: &Path) -> Result<Index, ReadError> {
+        let mut bytes = Vec::new();
+        File::open(path)?.read_to_end(&mut bytes)?;
+        let head = bytes.get(0..IDX_HEADER_LEN).ok_or(ReadError::BadMagic)?;
+        if &head[0..6] != IDX_MAGIC {
+            return Err(ReadError::BadMagic);
+        }
+        let version = u16::from_le_bytes([head[6], head[7]]);
+        if version != IDX_VERSION {
+            return Err(ReadError::UnsupportedVersion(version));
+        }
+        let mut checkpoints = Vec::new();
+        let mut at = IDX_HEADER_LEN;
+        while at + RECORD_LEN <= bytes.len() {
+            let key = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+            let offset = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().expect("8 bytes"));
+            checkpoints.push((key, offset));
+            at += RECORD_LEN;
+        }
+        Ok(Index { checkpoints })
+    }
+
+    /// Segment byte offset to start reading from to reach frames at time
+    /// `key`: the offset of the latest checkpoint whose key is `<= key`, or
+    /// the first frame when none is. Reading from here and scanning forward
+    /// reaches `key` without missing any frame at or before it.
+    pub fn seek_offset(&self, key: u64) -> u64 {
+        let after = self.checkpoints.partition_point(|(k, _)| *k <= key);
+        if after == 0 {
+            HEADER_LEN
+        } else {
+            self.checkpoints[after - 1].1
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.checkpoints.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ttx-idx-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn write_index(path: &Path, points: &[(u64, u64)]) {
+        let _ = fs::remove_file(path);
+        let mut w = IndexWriter::create(path).unwrap();
+        for &(k, o) in points {
+            w.push(k, o).unwrap();
+        }
+        w.sync().unwrap();
+    }
+
+    #[test]
+    fn seek_returns_the_latest_checkpoint_at_or_before_the_key() {
+        let path = temp_path("seek.idx");
+        write_index(&path, &[(10, 100), (20, 200), (30, 300)]);
+        let idx = Index::open(&path).unwrap();
+        assert_eq!(idx.len(), 3);
+        assert_eq!(
+            idx.seek_offset(25),
+            200,
+            "between checkpoints picks the earlier"
+        );
+        assert_eq!(idx.seek_offset(20), 200, "exact key picks that checkpoint");
+        assert_eq!(idx.seek_offset(30), 300);
+        assert_eq!(idx.seek_offset(999), 300, "past the end picks the last");
+    }
+
+    #[test]
+    fn seek_before_the_first_checkpoint_starts_at_the_first_frame() {
+        let path = temp_path("seek-early.idx");
+        write_index(&path, &[(10, 100)]);
+        let idx = Index::open(&path).unwrap();
+        assert_eq!(idx.seek_offset(5), HEADER_LEN);
+    }
+
+    #[test]
+    fn empty_index_always_seeks_to_the_first_frame() {
+        let path = temp_path("empty.idx");
+        write_index(&path, &[]);
+        let idx = Index::open(&path).unwrap();
+        assert!(idx.is_empty());
+        assert_eq!(idx.seek_offset(1_000), HEADER_LEN);
+    }
+
+    #[test]
+    fn a_trailing_partial_record_from_a_crash_is_dropped() {
+        let path = temp_path("partial.idx");
+        write_index(&path, &[(10, 100), (20, 200)]);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5]); // half a record
+        fs::write(&path, &bytes).unwrap();
+        let idx = Index::open(&path).unwrap();
+        assert_eq!(idx.len(), 2, "the partial record is ignored");
+        assert_eq!(idx.seek_offset(25), 200);
+    }
+
+    #[test]
+    fn foreign_sidecar_is_rejected_by_magic() {
+        let path = temp_path("foreign.idx");
+        fs::write(&path, b"not an index").unwrap();
+        assert!(matches!(Index::open(&path), Err(ReadError::BadMagic)));
+    }
+}
