@@ -139,6 +139,7 @@ impl Segment {
 }
 
 struct Terminal {
+    id: Id,
     index: i32,
     segment: Segment,
     last_seen: Instant,
@@ -177,11 +178,22 @@ impl Store {
         })
     }
 
-    /// Record one driver write from the byte ring.
-    pub fn bytes(&mut self, h: &ByteHeader, data: &[u8], w: &mut Written) -> io::Result<()> {
+    /// Project a kernel monotonic stamp onto both clocks.
+    pub fn time(&self, mono_ns: u64) -> v1::Time {
+        self.clock.time(mono_ns)
+    }
+
+    /// Record one driver write from the byte ring. Returns the id of the
+    /// terminal it was written to, or `None` if the write was skipped.
+    pub fn bytes(
+        &mut self,
+        h: &ByteHeader,
+        data: &[u8],
+        w: &mut Written,
+    ) -> io::Result<Option<Id>> {
         if h.subtype != PTY_TYPE_SLAVE && h.subtype != PTY_TYPE_MASTER {
             w.skipped += 1;
-            return Ok(());
+            return Ok(None);
         }
         let time = self.clock.time(h.ts_ns);
         let terminal = self.terminal(h, &time, w)?;
@@ -206,12 +218,13 @@ impl Store {
                 total: h.total,
             })
         };
+        let id = terminal.id;
         terminal.segment.append(&v1::Frame {
             time: Some(time),
             body: Some(body),
         })?;
         w.frames += 1;
-        Ok(())
+        Ok(Some(id))
     }
 
     /// Record one process event from the meta ring.
@@ -352,6 +365,7 @@ impl Store {
                     w.frames += 1;
                 }
                 Ok(entry.insert(Terminal {
+                    id,
                     index: h.tty_index,
                     segment,
                     last_seen: Instant::now(),

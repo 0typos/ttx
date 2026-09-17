@@ -1,0 +1,48 @@
+// ttxd's control API, version 1, served over a Unix socket. Read-only for
+// now: the live picture of terminals and processes the daemon has derived
+// from observed events. Grants and principal scoping arrive with the
+// arbiter (build step 6).
+syntax = "proto3";
+
+package ttx.api.v1;
+
+service Ttxd {
+  // Every terminal the daemon currently knows about.
+  rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsReply);
+}
+
+message ListTerminalsRequest {}
+
+message ListTerminalsReply {
+  repeated Terminal terminals = 1;
+}
+
+message Process {
+  uint32 pid = 1;
+  uint32 ppid = 2;
+  uint32 pgid = 3;
+  uint32 sid = 4;
+  string comm = 5;
+}
+
+message Terminal {
+  // Terminal id as minted by the store (16 bytes), empty if the terminal
+  // has produced no bytes yet.
+  bytes id = 1;
+  int32 index = 2;
+  uint64 tty_ptr = 3;
+  // Session leader on this terminal, if known.
+  Process session_leader = 4;
+  // Foreground process group from the last handoff, or 0.
+  uint32 foreground_pgrp = 5;
+  // Wall-clock time of the last output byte, or 0.
+  uint64 last_output_unix_ns = 6;
+  // Processes whose controlling terminal this is.
+  repeated Process processes = 7;
+  // The terminal that relays this one (its index), or -1, and the rule
+  // that derived it ("ctty" for now).
+  int32 relayed_by_index = 8;
+  string relay_rule = 9;
+  // Pids seen writing the master side (the emulator or relay holder).
+  repeated uint32 master_writers = 10;
+}

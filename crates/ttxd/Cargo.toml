@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ttx-api = { path = "../ttx-api" }
 ttx-bpf = { path = "../ttx-bpf" }
 ttx-bpf-event = { path = "../ttx-bpf-event" }
 ttx-bpf-object = { path = "../ttx-bpf-object" }
@@ -15,6 +16,9 @@ ttx-id = { path = "../ttx-id" }
 ttx-log = { path = "../ttx-log" }
 anyhow = "1"
 libc = "0.2"
+tokio = { version = "1", features = ["rt", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
 
 [dev-dependencies]
 tempfile = "3"

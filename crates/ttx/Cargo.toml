@@ -7,10 +7,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ttx-api = { path = "../ttx-api" }
 ttx-frame = { path = "../ttx-frame" }
 ttx-log = { path = "../ttx-log" }
 ttx-id = { path = "../ttx-id" }
 anyhow = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "net"] }
+tonic = "0.14"
+tower = "0.5"
 
 [dev-dependencies]
 tempfile = "3"

@@ -9,17 +9,22 @@
 //! unloads the old set, and attaches its own. Stops on SIGINT or SIGTERM
 //! after flushing every open segment; the pins stay.
 
+mod live;
+mod server;
 mod store;
 
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ttx_bpf::Capture;
 use ttx_bpf_event::{ByteHeader, EVENT_VERSION, MetaEvent, STAT_BYTE_DROP, STAT_META_DROP, decode};
 
+use live::Live;
+use server::SharedLive;
 use store::{Clock, Store, Written};
 
 /// Items drained from one ring per poll pass before re-checking signals
@@ -38,7 +43,10 @@ fn main() -> anyhow::Result<()> {
     let clock = Clock::now();
     let mut store = Store::open(&data_dir, boot_id, clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
-    let mut cap = capture(opts.pin_dir.as_deref(), &data_dir, &mut store)?;
+    let live: SharedLive = Arc::new(Mutex::new(Live::default()));
+    lock(&live)?.census(Path::new("/proc"));
+    let mut cap = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
+    server::spawn(Path::new(ttx_api::SOCKET_PATH), Arc::clone(&live))?;
     install_signals();
     eprintln!(
         "ttxd: capturing into {} (pid {})",
@@ -73,7 +81,7 @@ fn main() -> anyhow::Result<()> {
                 return Err(err).context("poll");
             }
         }
-        drain(&mut cap, &mut store, &mut totals, &mut bad_version)?;
+        drain(&mut cap, &mut store, &live, &mut totals, &mut bad_version)?;
         account_drops(
             &cap,
             &mut store,
@@ -87,7 +95,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     // The rings are not pinned yet, so empty them completely before exit.
-    while drain(&mut cap, &mut store, &mut totals, &mut bad_version)? {}
+    while drain(&mut cap, &mut store, &live, &mut totals, &mut bad_version)? {}
     account_drops(
         &cap,
         &mut store,
@@ -110,9 +118,11 @@ fn main() -> anyhow::Result<()> {
 fn drain(
     cap: &mut Capture,
     store: &mut Store,
+    live: &SharedLive,
     totals: &mut Written,
     bad_version: &mut u64,
 ) -> anyhow::Result<bool> {
+    let mut live = lock(live)?;
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && let Some(item) = cap.meta().next()
@@ -127,6 +137,7 @@ fn drain(
             continue;
         }
         store.meta(&ev, totals).context("write process frame")?;
+        live.meta(&ev);
     }
     let meta_exhausted = budget == 0;
     let mut budget = DRAIN_BUDGET;
@@ -148,7 +159,10 @@ fn drain(
             totals.skipped += 1;
             continue;
         };
-        store.bytes(&h, data, totals).context("write byte frame")?;
+        let id = store.bytes(&h, data, totals).context("write byte frame")?;
+        if id.is_some() {
+            live.bytes(&h, store.time(h.ts_ns).unix_ns, id);
+        }
     }
     Ok(meta_exhausted || budget == 0)
 }
@@ -210,7 +224,12 @@ const PINNED_OBJECT_ID: &str = "pinned-object-id";
 /// Take over a complete pinned set from the same build, or replace whatever
 /// is there. A set from another build (or of unknown origin) is drained
 /// into the store first so its ring contents are not lost, then unloaded.
-fn capture(pin_dir: Option<&Path>, data_dir: &Path, store: &mut Store) -> anyhow::Result<Capture> {
+fn capture(
+    pin_dir: Option<&Path>,
+    data_dir: &Path,
+    store: &mut Store,
+    live: &SharedLive,
+) -> anyhow::Result<Capture> {
     let object = ttx_bpf_object::object();
     let Some(dir) = pin_dir else {
         return Capture::attach(object, None).context("load eBPF object");
@@ -230,7 +249,7 @@ fn capture(pin_dir: Option<&Path>, data_dir: &Path, store: &mut Store) -> anyhow
             let mut old = Capture::open(dir).context("open old pinned maps")?;
             let mut totals = Written::default();
             let mut bad_version = 0;
-            while drain(&mut old, store, &mut totals, &mut bad_version)? {}
+            while drain(&mut old, store, live, &mut totals, &mut bad_version)? {}
             eprintln!(
                 "ttxd: drained {} frames from the old rings ({} bad version)",
                 totals.frames, bad_version
@@ -243,6 +262,11 @@ fn capture(pin_dir: Option<&Path>, data_dir: &Path, store: &mut Store) -> anyhow
     std::fs::write(&id_file, id.to_string())
         .with_context(|| format!("write {}", id_file.display()))?;
     Ok(cap)
+}
+
+fn lock(live: &SharedLive) -> anyhow::Result<std::sync::MutexGuard<'_, Live>> {
+    live.lock()
+        .map_err(|_| anyhow::anyhow!("live model poisoned"))
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);

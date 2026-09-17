@@ -1,0 +1,153 @@
+//! `ttx list` and `ttx tree`: the daemon's live picture over its socket.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
+use tonic::transport::{Endpoint, Uri};
+use ttx_api::v1::ttxd_client::TtxdClient;
+use ttx_api::v1::{ListTerminalsRequest, Process, Terminal};
+
+fn fetch() -> anyhow::Result<Vec<Terminal>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        // The URI is required by the API but ignored: the connector below
+        // always dials the Unix socket.
+        let channel = Endpoint::try_from("http://ttxd")?
+            .connect_with_connector(tower::service_fn(|_: Uri| async {
+                UnixStream::connect(ttx_api::SOCKET_PATH)
+                    .await
+                    .map(TokioIo::new)
+            }))
+            .await
+            .with_context(|| format!("connect to ttxd at {}", ttx_api::SOCKET_PATH))?;
+        let reply = TtxdClient::new(channel)
+            .list_terminals(ListTerminalsRequest {})
+            .await
+            .context("list terminals")?;
+        Ok(reply.into_inner().terminals)
+    })
+}
+
+pub fn list() -> anyhow::Result<()> {
+    let terminals = fetch()?;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    writeln!(
+        out,
+        "{:<6} {:<22} {:<8} {:<10} {:<8} PROCS",
+        "TTY", "SESSION", "FG", "LAST OUT", "RELAY"
+    )?;
+    for t in &terminals {
+        let session = t
+            .session_leader
+            .as_ref()
+            .map_or_else(|| "?".to_owned(), |p| format!("{}[{}]", p.comm, p.pid));
+        let fg = foreground(t).map_or_else(String::new, |p| p.comm.clone());
+        let relay = if t.relayed_by_index >= 0 {
+            format!("pts{}", t.relayed_by_index)
+        } else {
+            String::new()
+        };
+        writeln!(
+            out,
+            "pts{:<3} {:<22} {:<8} {:<10} {:<8} {}",
+            t.index,
+            session,
+            fg,
+            ago(t.last_output_unix_ns),
+            relay,
+            t.processes.len()
+        )?;
+    }
+    Ok(())
+}
+
+pub fn tree() -> anyhow::Result<()> {
+    let terminals = fetch()?;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for t in &terminals {
+        let relay = if t.relayed_by_index >= 0 {
+            format!("  (relayed by pts{}, {})", t.relayed_by_index, t.relay_rule)
+        } else {
+            String::new()
+        };
+        writeln!(out, "pts{}{relay}", t.index)?;
+        let by_parent: BTreeMap<u32, Vec<&Process>> =
+            t.processes.iter().fold(BTreeMap::new(), |mut m, p| {
+                m.entry(p.ppid).or_default().push(p);
+                m
+            });
+        let on_tty: std::collections::HashSet<u32> = t.processes.iter().map(|p| p.pid).collect();
+        // Roots: processes whose parent is not on this terminal.
+        let roots: Vec<&Process> = t
+            .processes
+            .iter()
+            .filter(|p| !on_tty.contains(&p.ppid))
+            .collect();
+        for root in roots {
+            print_tree(&mut out, root, &by_parent, 1, t)?;
+        }
+    }
+    Ok(())
+}
+
+fn print_tree(
+    out: &mut impl Write,
+    p: &Process,
+    by_parent: &BTreeMap<u32, Vec<&Process>>,
+    depth: usize,
+    t: &Terminal,
+) -> anyhow::Result<()> {
+    let mark = if p.pgid == t.foreground_pgrp && t.foreground_pgrp != 0 {
+        " *"
+    } else {
+        ""
+    };
+    let leader = if p.pid == p.sid { " (session)" } else { "" };
+    writeln!(
+        out,
+        "{}{}[{}]{leader}{mark}",
+        "  ".repeat(depth),
+        p.comm,
+        p.pid
+    )?;
+    if let Some(children) = by_parent.get(&p.pid) {
+        for child in children {
+            print_tree(out, child, by_parent, depth + 1, t)?;
+        }
+    }
+    Ok(())
+}
+
+fn foreground(t: &Terminal) -> Option<&Process> {
+    if t.foreground_pgrp == 0 {
+        return None;
+    }
+    t.processes
+        .iter()
+        .find(|p| p.pid == t.foreground_pgrp)
+        .or_else(|| t.processes.iter().find(|p| p.pgid == t.foreground_pgrp))
+}
+
+fn ago(unix_ns: u64) -> String {
+    if unix_ns == 0 {
+        return "-".into();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    let elapsed = now.saturating_sub(u128::from(unix_ns)) / 1_000_000_000;
+    match elapsed {
+        0..=59 => format!("{elapsed}s"),
+        60..=3599 => format!("{}m", elapsed / 60),
+        _ => format!("{}h", elapsed / 3600),
+    }
+}
