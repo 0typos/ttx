@@ -15,11 +15,21 @@ use ttx_log::Reader;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+    let result = match args.as_slice() {
         [cmd, path] if cmd == "dump" => dump(Path::new(path)),
         [cmd, path] if cmd == "cat" => cat(Path::new(path)),
         _ => anyhow::bail!("usage: ttx dump <segment.seg> | ttx cat <segment.seg>"),
+    };
+    // A reader that stops early (`| head`) is not an error.
+    match result {
+        Err(e) if is_broken_pipe(&e) => Ok(()),
+        other => other,
     }
+}
+
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
 fn frames(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<v1::Frame>>> {
