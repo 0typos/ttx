@@ -76,7 +76,7 @@ fn main() -> anyhow::Result<()> {
     ];
 
     let mut t = Totals::default();
-    println!("capturing; Ctrl-C to stop");
+    println!("capturing (pid {}); Ctrl-C to stop", std::process::id());
     while !STOP.load(Ordering::SeqCst) {
         // SAFETY: fds is a valid, initialised array for the call.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 200) };
@@ -87,7 +87,13 @@ fn main() -> anyhow::Result<()> {
             }
             return Err(err.into());
         }
+        // Bounded passes: a busy ring must not starve the stop check.
+        let mut budget = DRAIN_BUDGET;
         while let Some(item) = cap.meta().next() {
+            budget -= 1;
+            if budget == 0 {
+                break;
+            }
             let Some(ev) = decode::<MetaEvent>(&item) else {
                 continue;
             };
@@ -117,7 +123,12 @@ fn main() -> anyhow::Result<()> {
                 _ => {}
             }
         }
+        let mut budget = DRAIN_BUDGET;
         while let Some(item) = cap.bytes().next() {
+            budget -= 1;
+            if budget == 0 {
+                break;
+            }
             let Some(h) = decode::<ByteHeader>(&item) else {
                 continue;
             };
@@ -170,12 +181,25 @@ fn report(cap: &Capture, t: &Totals) -> anyhow::Result<()> {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn on_sigint(_: libc::c_int) {
+/// Items drained from one ring per poll pass before re-checking `STOP`.
+const DRAIN_BUDGET: u32 = 1 << 16;
+
+extern "C" fn on_stop(signal: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    // Async-signal-safe breadcrumb so a run that never reports still shows
+    // whether the signal arrived.
+    let msg: &[u8] = match signal {
+        libc::SIGINT => b"\nSIGINT received, stopping\n",
+        _ => b"\nSIGTERM received, stopping\n",
+    };
+    // SAFETY: write(2) on a static buffer is async-signal-safe.
+    unsafe { libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len()) };
 }
 
 fn install_sigint() {
-    let handler: extern "C" fn(libc::c_int) = on_sigint;
-    // SAFETY: on_sigint only touches an atomic.
-    unsafe { libc::signal(libc::SIGINT, handler as libc::sighandler_t) };
+    let handler: extern "C" fn(libc::c_int) = on_stop;
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: on_stop only touches an atomic and calls write(2).
+        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
 }
