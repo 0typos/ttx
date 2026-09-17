@@ -101,6 +101,22 @@ fn dump_lists_one_line_per_frame_with_its_kind() {
 }
 
 #[test]
+fn several_segments_are_read_in_the_order_given() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = dir.path().join("a.seg");
+    let b = dir.path().join("b.seg");
+    write_segment(&a);
+    write_segment(&b);
+    let out = ttx(&[
+        "cat",
+        a.to_str().expect("utf8 path"),
+        b.to_str().expect("utf8 path"),
+    ]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"hello\r\nbye\r\nhello\r\nbye\r\n");
+}
+
+#[test]
 fn a_missing_file_fails_with_a_message() {
     let out = ttx(&["dump", "/nonexistent/x.seg"]);
     assert!(!out.status.success());

@@ -1,7 +1,10 @@
 //! ttx command line. For now two inspection commands over segment files:
 //!
-//!   ttx dump <segment.seg>   one line per frame
-//!   ttx cat  <segment.seg>   the output bytes, raw, to stdout
+//!   ttx dump <segment.seg>...   one line per frame
+//!   ttx cat  <segment.seg>...   the output bytes, raw, to stdout
+//!
+//! Several segments are read in the order given (segment ids sort by time,
+//! so a shell glob gives the right order).
 //!
 //! `cat` is the oracle check: a terminal segment's output should equal what
 //! `script(1)` recorded of the same session.
@@ -16,9 +19,13 @@ use ttx_log::Reader;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [cmd, path] if cmd == "dump" => dump(Path::new(path)),
-        [cmd, path] if cmd == "cat" => cat(Path::new(path)),
-        _ => anyhow::bail!("usage: ttx dump <segment.seg> | ttx cat <segment.seg>"),
+        [cmd, paths @ ..] if cmd == "dump" && !paths.is_empty() => {
+            paths.iter().try_for_each(|p| dump(Path::new(p)))
+        }
+        [cmd, paths @ ..] if cmd == "cat" && !paths.is_empty() => {
+            paths.iter().try_for_each(|p| cat(Path::new(p)))
+        }
+        _ => anyhow::bail!("usage: ttx dump <segment.seg>... | ttx cat <segment.seg>..."),
     };
     // A reader that stops early (`| head`) is not an error.
     match result {
