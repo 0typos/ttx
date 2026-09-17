@@ -1,0 +1,614 @@
+//! The evidence store: per-terminal byte segments and one per-host process
+//! segment under a root directory, written through ttx-log with a seek
+//! index beside each segment.
+//!
+//! Layout:
+//!
+//! ```text
+//! <root>/host/<segment id>.seg (+ .idx)             exec, exit, handoff, terminal, gap
+//! <root>/terminals/<terminal id>/<segment id>.seg    output, input, gap
+//! ```
+//!
+//! A terminal is a kernel tty object within one boot. The object address is
+//! the key; a sighting of the same address with a different pts index means
+//! the object was freed and reused, and starts a new terminal. (Freed and
+//! reused with the same index is not detected yet; that needs the tty
+//! release hook.)
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ttx_bpf_event::{ByteHeader, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
+use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
+use ttx_log::{IndexWriter, Writer};
+
+/// Rotate a segment once it reaches this many bytes.
+const SEGMENT_BYTES: u64 = 64 << 20;
+/// Record a seek checkpoint at least this often, by bytes written.
+const CHECKPOINT_STRIDE: u64 = 1 << 20;
+/// Close a terminal's segment after this long without a frame; a later
+/// sighting of the same tty object opens a new terminal (the host segment
+/// binds both to the object). Keeps descriptors bounded until the tty
+/// release hook exists.
+const IDLE_CLOSE: Duration = Duration::from_secs(600);
+
+/// Projects the kernel's monotonic stamps onto the wall clock.
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    /// `CLOCK_REALTIME - CLOCK_MONOTONIC` at daemon start, in ns.
+    offset_ns: i128,
+}
+
+impl Clock {
+    pub fn now() -> Clock {
+        Clock {
+            offset_ns: i128::from(clock_ns(libc::CLOCK_REALTIME))
+                - i128::from(clock_ns(libc::CLOCK_MONOTONIC)),
+        }
+    }
+
+    pub fn time(&self, mono_ns: u64) -> v1::Time {
+        let unix = i128::from(mono_ns) + self.offset_ns;
+        v1::Time {
+            mono_ns,
+            unix_ns: u64::try_from(unix).unwrap_or(0),
+        }
+    }
+
+    /// The current instant, in both clocks.
+    pub fn current(&self) -> v1::Time {
+        self.time(clock_ns(libc::CLOCK_MONOTONIC))
+    }
+}
+
+fn clock_ns(clock: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid out-pointer; clock_gettime cannot fail for
+    // these two clocks.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
+/// One open segment file with its index, rotating by size.
+struct Segment {
+    dir: PathBuf,
+    writer: Writer,
+    index: IndexWriter,
+    last_checkpoint: u64,
+    /// Highest checkpoint key so far; keys must not regress for the seek
+    /// index's binary search, and frame times can (cross-CPU ring order,
+    /// gap frames dated by the daemon's clock).
+    last_key: u64,
+    last: Option<v1::Time>,
+}
+
+impl Segment {
+    fn open(dir: &Path) -> io::Result<Segment> {
+        fs::create_dir_all(dir)?;
+        let id = Id::now();
+        let writer = Writer::create(&dir.join(format!("{id}.seg")), id)?;
+        let index = IndexWriter::create(&dir.join(format!("{id}.idx")))?;
+        Ok(Segment {
+            dir: dir.to_path_buf(),
+            writer,
+            index,
+            last_checkpoint: 0,
+            last_key: 0,
+            last: None,
+        })
+    }
+
+    fn append(&mut self, frame: &v1::Frame) -> io::Result<()> {
+        let position = self.writer.position();
+        if let Some(time) = &frame.time
+            && (self.last_checkpoint == 0 || position - self.last_checkpoint >= CHECKPOINT_STRIDE)
+        {
+            let key = (time.unix_ns / 1_000_000).max(self.last_key);
+            self.index.push(key, position)?;
+            self.last_checkpoint = position;
+            self.last_key = key;
+        }
+        self.writer.append(&ttx_frame::encode(frame))?;
+        self.last = frame.time;
+        if self.writer.position() >= SEGMENT_BYTES {
+            self.rotate()?;
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.sync()?;
+        let next = Segment::open(&self.dir)?;
+        let last = self.last;
+        *self = next;
+        self.last = last;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.writer.sync()?;
+        self.index.sync()
+    }
+}
+
+struct Terminal {
+    index: i32,
+    segment: Segment,
+    last_seen: Instant,
+}
+
+pub struct Store {
+    root: PathBuf,
+    boot_id: String,
+    clock: Clock,
+    host: Segment,
+    terminals: HashMap<u64, Terminal>,
+    /// A byte-ring loss noted in the last batch, stamped onto any terminal
+    /// first seen in the next one, whose earlier bytes may be what was lost.
+    pending_gap: Option<v1::Frame>,
+}
+
+/// What the store did with a batch, for the daemon's counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    pub frames: u64,
+    pub terminals_seen: u64,
+    /// Ring items drained but not written (undecodable or unknown kind).
+    pub skipped: u64,
+}
+
+impl Store {
+    pub fn open(root: &Path, boot_id: String, clock: Clock) -> io::Result<Store> {
+        let host = Segment::open(&root.join("host"))?;
+        Ok(Store {
+            root: root.to_path_buf(),
+            boot_id,
+            clock,
+            host,
+            terminals: HashMap::new(),
+            pending_gap: None,
+        })
+    }
+
+    /// Record one driver write from the byte ring.
+    pub fn bytes(&mut self, h: &ByteHeader, data: &[u8], w: &mut Written) -> io::Result<()> {
+        if h.subtype != PTY_TYPE_SLAVE && h.subtype != PTY_TYPE_MASTER {
+            w.skipped += 1;
+            return Ok(());
+        }
+        let time = self.clock.time(h.ts_ns);
+        let terminal = self.terminal(h, &time, w)?;
+        let writer = Some(v1::Writer {
+            pid: h.pid,
+            tgid: h.tgid,
+            fd: h.fd,
+            comm: comm(&h.comm),
+        });
+        let body = if h.subtype == PTY_TYPE_SLAVE {
+            Body::Output(v1::Output {
+                writer,
+                data: data.to_vec(),
+                seq: u32::from(h.seq),
+                total: h.total,
+            })
+        } else {
+            Body::Input(v1::Input {
+                writer,
+                data: data.to_vec(),
+                seq: u32::from(h.seq),
+                total: h.total,
+            })
+        };
+        terminal.segment.append(&v1::Frame {
+            time: Some(time),
+            body: Some(body),
+        })?;
+        w.frames += 1;
+        Ok(())
+    }
+
+    /// Record one process event from the meta ring.
+    pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
+        let process = Some(v1::Process {
+            pid: ev.pid,
+            tgid: ev.tgid,
+            ppid: ev.ppid,
+            pgid: ev.pgid,
+            sid: ev.sid,
+            comm: comm(&ev.comm),
+        });
+        let tty = (ev.tty_ptr != 0).then_some(v1::TtyRef {
+            tty_ptr: ev.tty_ptr,
+            index: ev.tty_index,
+        });
+        let body = match ev.kind {
+            ttx_bpf_event::KIND_EXEC => Body::Exec(v1::Exec { process, ctty: tty }),
+            ttx_bpf_event::KIND_EXIT => Body::Exit(v1::Exit {
+                process,
+                ctty: tty,
+                exit_code: ev.exit_code,
+            }),
+            ttx_bpf_event::KIND_HANDOFF => Body::Handoff(v1::Handoff {
+                caller: process,
+                tty,
+                target_pgrp: ev.target_pgrp,
+                ret: ev.ret,
+            }),
+            _ => {
+                w.skipped += 1;
+                return Ok(());
+            }
+        };
+        self.host.append(&v1::Frame {
+            time: Some(self.clock.time(ev.ts_ns)),
+            body: Some(body),
+        })?;
+        w.frames += 1;
+        Ok(())
+    }
+
+    /// Called once per batch with how many byte events the kernel dropped
+    /// since the last one. Which terminals lost them is unknowable, so every
+    /// open terminal gets a gap frame dated from its own last frame, the
+    /// host segment records the loss itself, and a terminal first seen in
+    /// the next batch starts with the gap. A batch with no loss clears that.
+    pub fn byte_drops(&mut self, dropped: u64, w: &mut Written) -> io::Result<()> {
+        if dropped == 0 {
+            self.pending_gap = None;
+            return Ok(());
+        }
+        let now = self.clock.current();
+        for terminal in self.terminals.values_mut() {
+            let last = terminal.segment.last;
+            terminal.segment.append(&gap(now, dropped, last))?;
+            w.frames += 1;
+        }
+        let last = self.host.last;
+        self.host.append(&gap(now, dropped, last))?;
+        w.frames += 1;
+        self.pending_gap = Some(gap(now, dropped, None));
+        Ok(())
+    }
+
+    pub fn meta_gap(&mut self, dropped: u64, w: &mut Written) -> io::Result<()> {
+        let now = self.clock.current();
+        let last = self.host.last;
+        self.host.append(&gap(now, dropped, last))?;
+        w.frames += 1;
+        Ok(())
+    }
+
+    /// Flush buffered frames and indexes to disk, and close terminals idle
+    /// past [`IDLE_CLOSE`].
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.host.sync()?;
+        let now = Instant::now();
+        let mut idle = Vec::new();
+        for (ptr, terminal) in &mut self.terminals {
+            terminal.segment.sync()?;
+            if now.duration_since(terminal.last_seen) >= IDLE_CLOSE {
+                idle.push(*ptr);
+            }
+        }
+        for ptr in idle {
+            self.terminals.remove(&ptr);
+        }
+        Ok(())
+    }
+
+    fn terminal(
+        &mut self,
+        h: &ByteHeader,
+        time: &v1::Time,
+        w: &mut Written,
+    ) -> io::Result<&mut Terminal> {
+        let reused = self
+            .terminals
+            .get(&h.tty_ptr)
+            .is_some_and(|t| t.index != h.tty_index);
+        if reused {
+            if let Some(mut old) = self.terminals.remove(&h.tty_ptr) {
+                old.segment.sync()?;
+            }
+        }
+        match self.terminals.entry(h.tty_ptr) {
+            Entry::Occupied(entry) => {
+                let terminal = entry.into_mut();
+                terminal.last_seen = Instant::now();
+                Ok(terminal)
+            }
+            Entry::Vacant(entry) => {
+                let id = Id::now();
+                let mut segment = Segment::open(&self.root.join("terminals").join(id.to_string()))?;
+                self.host.append(&v1::Frame {
+                    time: Some(*time),
+                    body: Some(Body::Terminal(v1::Terminal {
+                        id: id.to_bytes().to_vec(),
+                        boot_id: self.boot_id.clone(),
+                        tty: Some(v1::TtyRef {
+                            tty_ptr: h.tty_ptr,
+                            index: h.tty_index,
+                        }),
+                        subtype: u32::from(h.subtype),
+                    })),
+                })?;
+                w.frames += 1;
+                w.terminals_seen += 1;
+                if let Some(gap) = &self.pending_gap {
+                    segment.append(gap)?;
+                    w.frames += 1;
+                }
+                Ok(entry.insert(Terminal {
+                    index: h.tty_index,
+                    segment,
+                    last_seen: Instant::now(),
+                }))
+            }
+        }
+    }
+}
+
+fn gap(now: v1::Time, dropped: u64, last: Option<v1::Time>) -> v1::Frame {
+    v1::Frame {
+        time: Some(now),
+        body: Some(Body::Gap(v1::Gap {
+            dropped,
+            last,
+            reason: "ring overrun".into(),
+        })),
+    }
+}
+
+fn comm(raw: &[u8; 16]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(16);
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttx_bpf_event::{EVENT_VERSION, KIND_EXEC};
+    use ttx_log::{Index, Reader};
+
+    fn header(tty_ptr: u64, index: i32, subtype: u16, ts_ns: u64, len: u32) -> ByteHeader {
+        ByteHeader {
+            version: EVENT_VERSION,
+            pid: 10,
+            tgid: 10,
+            fd: 1,
+            ts_ns,
+            tty_ptr,
+            tty_index: index,
+            subtype,
+            seq: 0,
+            len,
+            total: len,
+            comm: *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    fn frames(dir: &Path) -> Vec<v1::Frame> {
+        let mut segs: Vec<_> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .collect();
+        segs.sort();
+        segs.iter()
+            .flat_map(|p| Reader::open(p).expect("open segment"))
+            .map(|payload| ttx_frame::decode(&payload.expect("frame")).expect("decode"))
+            .collect()
+    }
+
+    fn terminal_dirs(root: &Path) -> Vec<PathBuf> {
+        let mut dirs: Vec<_> = fs::read_dir(root.join("terminals"))
+            .expect("terminals dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    #[test]
+    fn output_and_input_land_in_the_terminals_segment_and_the_host_sees_it_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 100, 5), b"hello", &mut w)
+            .expect("output");
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_MASTER, 200, 1), b"\r", &mut w)
+            .expect("input");
+        store.sync().expect("sync");
+
+        let dirs = terminal_dirs(root.path());
+        assert_eq!(dirs.len(), 1);
+        let got = frames(&dirs[0]);
+        assert_eq!(got.len(), 2);
+        assert!(matches!(&got[0].body, Some(Body::Output(o)) if o.data == b"hello"));
+        assert!(matches!(&got[1].body, Some(Body::Input(i)) if i.data == b"\r"));
+        assert_eq!(got[0].time.as_ref().map(|t| t.mono_ns), Some(100));
+
+        let host = frames(&root.path().join("host"));
+        assert_eq!(host.len(), 1);
+        assert!(matches!(&host[0].body, Some(Body::Terminal(t)) if t.boot_id == "boot"));
+        assert_eq!(
+            w,
+            Written {
+                frames: 3,
+                terminals_seen: 1,
+                skipped: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_reused_tty_object_with_another_index_starts_a_new_terminal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("first");
+        store
+            .bytes(&header(0xabc, 9, PTY_TYPE_SLAVE, 2, 1), b"b", &mut w)
+            .expect("second");
+        store.sync().expect("sync");
+        assert_eq!(terminal_dirs(root.path()).len(), 2);
+        assert_eq!(w.terminals_seen, 2);
+    }
+
+    #[test]
+    fn a_byte_gap_is_recorded_on_every_open_terminal_after_its_last_frame() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(1, 1, PTY_TYPE_SLAVE, 10, 1), b"a", &mut w)
+            .expect("t1");
+        store
+            .bytes(&header(2, 2, PTY_TYPE_SLAVE, 20, 1), b"b", &mut w)
+            .expect("t2");
+        store.byte_drops(42, &mut w).expect("gap");
+        store.sync().expect("sync");
+        for dir in terminal_dirs(root.path()) {
+            let got = frames(&dir);
+            assert_eq!(got.len(), 2);
+            let Some(Body::Gap(gap)) = &got[1].body else {
+                panic!("second frame is a gap");
+            };
+            assert_eq!(gap.dropped, 42);
+            assert_eq!(gap.last, got[0].time);
+        }
+    }
+
+    #[test]
+    fn a_loss_with_no_open_terminal_is_recorded_on_the_host_and_the_next_terminal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store.byte_drops(5, &mut w).expect("gap");
+        store
+            .bytes(&header(1, 1, PTY_TYPE_SLAVE, 10, 1), b"a", &mut w)
+            .expect("t1");
+        store.byte_drops(0, &mut w).expect("clear");
+        store
+            .bytes(&header(2, 2, PTY_TYPE_SLAVE, 20, 1), b"b", &mut w)
+            .expect("t2");
+        store.sync().expect("sync");
+
+        let host = frames(&root.path().join("host"));
+        assert!(matches!(&host[0].body, Some(Body::Gap(g)) if g.dropped == 5));
+        let dirs = terminal_dirs(root.path());
+        let first = frames(&dirs[0]);
+        assert!(matches!(&first[0].body, Some(Body::Gap(g)) if g.dropped == 5));
+        assert!(matches!(&first[1].body, Some(Body::Output(_))));
+        let second = frames(&dirs[1]);
+        assert_eq!(second.len(), 1);
+        assert!(matches!(&second[0].body, Some(Body::Output(_))));
+    }
+
+    #[test]
+    fn an_unknown_subtype_opens_no_terminal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(1, 1, 7, 10, 1), b"a", &mut w)
+            .expect("skipped");
+        assert_eq!(w.skipped, 1);
+        assert!(!root.path().join("terminals").exists());
+    }
+
+    #[test]
+    fn checkpoint_keys_never_regress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut seg = Segment::open(dir.path()).expect("open");
+        let at = |mono_ns: u64| v1::Frame {
+            time: Some(v1::Time {
+                mono_ns,
+                unix_ns: mono_ns,
+            }),
+            body: None,
+        };
+        seg.append(&at(5_000_000)).expect("append");
+        // Force a second checkpoint with an earlier time.
+        seg.last_checkpoint = 0;
+        seg.append(&at(2_000_000)).expect("append");
+        assert_eq!(seg.last_key, 5);
+    }
+
+    #[test]
+    fn exec_goes_to_the_host_segment_with_its_tty() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let ev = MetaEvent {
+            version: EVENT_VERSION,
+            kind: KIND_EXEC,
+            ts_ns: 5,
+            pid: 7,
+            tgid: 7,
+            ppid: 3,
+            pgid: 7,
+            sid: 3,
+            tty_index: 4,
+            target_pgrp: -1,
+            exit_code: 0,
+            ret: 0,
+            tty_ptr: 0xdead,
+            comm: *b"ls\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        };
+        store.meta(&ev, &mut w).expect("meta");
+        store.sync().expect("sync");
+        let host = frames(&root.path().join("host"));
+        let Some(Body::Exec(exec)) = &host[0].body else {
+            panic!("exec frame");
+        };
+        assert_eq!(exec.process.as_ref().map(|p| p.comm.as_str()), Some("ls"));
+        assert_eq!(exec.ctty.as_ref().map(|t| t.index), Some(4));
+    }
+
+    #[test]
+    fn the_first_frame_gets_a_checkpoint_that_seeks_to_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(1, 1, PTY_TYPE_SLAVE, 10, 1), b"a", &mut w)
+            .expect("t1");
+        store.sync().expect("sync");
+        let dir = terminal_dirs(root.path()).remove(0);
+        let idx = fs::read_dir(&dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .find(|p| p.extension().is_some_and(|e| e == "idx"))
+            .expect("index file");
+        let index = Index::open(&idx).expect("open index");
+        assert_eq!(index.len(), 1);
+        let seg = idx.with_extension("seg");
+        let mut reader = Reader::open_at(&seg, index.seek_offset(u64::MAX)).expect("open_at");
+        let payload = reader.next().expect("frame").expect("ok");
+        let frame = ttx_frame::decode(&payload).expect("decode");
+        assert!(matches!(&frame.body, Some(Body::Output(_))));
+    }
+
+    #[test]
+    fn clock_projection_is_monotonic_plus_offset() {
+        let clock = Clock::now();
+        let t = clock.time(1_000);
+        assert_eq!(t.mono_ns, 1_000);
+        let now = clock.current();
+        assert!(now.unix_ns > 1_600_000_000_000_000_000);
+        assert!(now.mono_ns < now.unix_ns);
+    }
+}

@@ -9,12 +9,9 @@ rust-version.workspace = true
 [dependencies]
 ttx-bpf = { path = "../ttx-bpf" }
 ttx-bpf-event = { path = "../ttx-bpf-event" }
-aya = "0.14"
+ttx-bpf-object = { path = "../ttx-bpf-object" }
 anyhow = "1"
 libc = "0.2"
-
-[build-dependencies]
-aya-build = "0.2"
 
 [[bin]]
 name = "ttx-capture"

@@ -16,19 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ttx_bpf::Capture;
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, MetaEvent, PTY_TYPE_MASTER,
-    PTY_TYPE_SLAVE, STAT_COUNT, STAT_NAMES,
+    PTY_TYPE_SLAVE, STAT_COUNT, STAT_NAMES, decode,
 };
-
-/// Read a `repr(C)` event from the front of a ring item, if it is long enough
-/// and its version matches. Extra trailing bytes (the payload after a byte
-/// header) are ignored.
-fn decode<T: Copy>(item: &[u8]) -> Option<T> {
-    if item.len() < size_of::<T>() {
-        return None;
-    }
-    // SAFETY: length checked; T is a repr(C) plain-data event.
-    Some(unsafe { std::ptr::read_unaligned(item.as_ptr().cast::<T>()) })
-}
 
 fn side(subtype: u16) -> &'static str {
     match subtype {
@@ -60,8 +49,7 @@ struct Totals {
 }
 
 fn main() -> anyhow::Result<()> {
-    let object = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ttx-bpf-ebpf"));
-    let mut cap = Capture::load(object)?;
+    let mut cap = Capture::load(ttx_bpf_object::object())?;
     install_sigint();
 
     let byte_fd = cap.bytes().as_raw_fd();
@@ -104,13 +92,13 @@ fn main() -> anyhow::Result<()> {
 
 /// One bounded pass over both rings.
 fn drain(cap: &mut Capture, t: &mut Totals) {
-    // Bounded passes: a busy ring must not starve the stop check.
+    // Bounded passes: a busy ring must not starve the stop check. The budget
+    // is checked before taking an item; a taken item is consumed on drop.
     let mut budget = DRAIN_BUDGET;
-    while let Some(item) = cap.meta().next() {
+    while budget > 0
+        && let Some(item) = cap.meta().next()
+    {
         budget -= 1;
-        if budget == 0 {
-            break;
-        }
         let Some(ev) = decode::<MetaEvent>(&item) else {
             continue;
         };
@@ -178,11 +166,10 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
         }
     }
     let mut budget = DRAIN_BUDGET;
-    while let Some(item) = cap.bytes().next() {
+    while budget > 0
+        && let Some(item) = cap.bytes().next()
+    {
         budget -= 1;
-        if budget == 0 {
-            break;
-        }
         let Some(h) = decode::<ByteHeader>(&item) else {
             continue;
         };

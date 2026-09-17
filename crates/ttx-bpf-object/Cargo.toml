@@ -1,0 +1,13 @@
+[package]
+name = "ttx-bpf-object"
+version = "0.1.0"
+description = "The compiled ttx eBPF object, built by this crate's build script and embedded"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aya = "0.14"
+
+[build-dependencies]
+aya-build = "0.2"

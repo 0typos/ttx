@@ -1,0 +1,108 @@
+//! The inspection commands over a segment written the way ttxd writes it.
+
+use std::path::Path;
+use std::process::Command;
+
+use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
+use ttx_log::Writer;
+
+fn frame(mono_ns: u64, body: Body) -> v1::Frame {
+    v1::Frame {
+        time: Some(v1::Time {
+            mono_ns,
+            unix_ns: 1_700_000_000_000_000_000 + mono_ns,
+        }),
+        body: Some(body),
+    }
+}
+
+fn write_segment(path: &Path) {
+    let mut writer = Writer::create(path, Id::now()).expect("create");
+    let writer_ref = Some(v1::Writer {
+        pid: 4,
+        tgid: 4,
+        fd: 1,
+        comm: "cat".into(),
+    });
+    let frames = [
+        frame(
+            1,
+            Body::Output(v1::Output {
+                writer: writer_ref.clone(),
+                data: b"hello\r\n".to_vec(),
+                seq: 0,
+                total: 7,
+            }),
+        ),
+        frame(
+            2,
+            Body::Input(v1::Input {
+                writer: writer_ref.clone(),
+                data: b"\x1b[A".to_vec(),
+                seq: 0,
+                total: 3,
+            }),
+        ),
+        frame(
+            3,
+            Body::Gap(v1::Gap {
+                dropped: 9,
+                last: None,
+                reason: "ring overrun".into(),
+            }),
+        ),
+        frame(
+            4,
+            Body::Output(v1::Output {
+                writer: writer_ref,
+                data: b"bye\r\n".to_vec(),
+                seq: 0,
+                total: 5,
+            }),
+        ),
+    ];
+    for f in &frames {
+        writer.append(&ttx_frame::encode(f)).expect("append");
+    }
+    writer.sync().expect("sync");
+}
+
+fn ttx(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(args)
+        .output()
+        .expect("run ttx")
+}
+
+#[test]
+fn cat_emits_only_the_output_bytes_in_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seg = dir.path().join("a.seg");
+    write_segment(&seg);
+    let out = ttx(&["cat", seg.to_str().expect("utf8 path")]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"hello\r\nbye\r\n");
+}
+
+#[test]
+fn dump_lists_one_line_per_frame_with_its_kind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seg = dir.path().join("a.seg");
+    write_segment(&seg);
+    let out = ttx(&["dump", seg.to_str().expect("utf8 path")]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].contains("output") && lines[0].contains("hello\\r\\n"));
+    assert!(lines[1].contains("input") && lines[1].contains("\\e[A"));
+    assert!(lines[2].contains("gap") && lines[2].contains("dropped 9"));
+}
+
+#[test]
+fn a_missing_file_fails_with_a_message() {
+    let out = ttx(&["dump", "/nonexistent/x.seg"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("open"));
+}

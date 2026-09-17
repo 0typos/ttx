@@ -1,0 +1,139 @@
+//! ttx command line. For now two inspection commands over segment files:
+//!
+//!   ttx dump <segment.seg>   one line per frame
+//!   ttx cat  <segment.seg>   the output bytes, raw, to stdout
+//!
+//! `cat` is the oracle check: a terminal segment's output should equal what
+//! `script(1)` recorded of the same session.
+
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::Context;
+use ttx_frame::v1::{self, frame::Body};
+use ttx_log::Reader;
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [cmd, path] if cmd == "dump" => dump(Path::new(path)),
+        [cmd, path] if cmd == "cat" => cat(Path::new(path)),
+        _ => anyhow::bail!("usage: ttx dump <segment.seg> | ttx cat <segment.seg>"),
+    }
+}
+
+fn frames(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<v1::Frame>>> {
+    let reader = Reader::open(path).with_context(|| format!("open {}", path.display()))?;
+    Ok(reader.map(|payload| {
+        let payload = payload.context("read frame")?;
+        ttx_frame::decode(&payload).context("decode frame")
+    }))
+}
+
+fn dump(path: &Path) -> anyhow::Result<()> {
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for frame in frames(path)? {
+        let frame = frame?;
+        let time = frame.time.as_ref().map_or(0, |t| t.unix_ns);
+        writeln!(
+            out,
+            "{time} {:<8} {}",
+            ttx_frame::kind(&frame),
+            describe(&frame)
+        )?;
+    }
+    Ok(())
+}
+
+fn cat(path: &Path) -> anyhow::Result<()> {
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for frame in frames(path)? {
+        if let Some(Body::Output(o)) = frame?.body {
+            out.write_all(&o.data)?;
+        }
+    }
+    Ok(())
+}
+
+fn describe(frame: &v1::Frame) -> String {
+    match &frame.body {
+        Some(Body::Output(o)) => format!("{} {}", writer(o.writer.as_ref()), preview(&o.data)),
+        Some(Body::Input(i)) => format!("{} {}", writer(i.writer.as_ref()), preview(&i.data)),
+        Some(Body::Gap(g)) => format!(
+            "dropped {} since {} ({})",
+            g.dropped,
+            g.last.as_ref().map_or(0, |t| t.unix_ns),
+            g.reason
+        ),
+        Some(Body::Exec(e)) => format!("{} {}", process(e.process.as_ref()), tty(e.ctty.as_ref())),
+        Some(Body::Exit(e)) => format!(
+            "{} code {:#x} {}",
+            process(e.process.as_ref()),
+            e.exit_code,
+            tty(e.ctty.as_ref())
+        ),
+        Some(Body::Handoff(h)) => format!(
+            "{} -> pgrp {} {} ret {}",
+            process(h.caller.as_ref()),
+            h.target_pgrp,
+            tty(h.tty.as_ref()),
+            h.ret
+        ),
+        Some(Body::Terminal(t)) => {
+            let id = <[u8; 16]>::try_from(t.id.as_slice())
+                .map(|b| ttx_id::Id::from_bytes(b).to_string())
+                .unwrap_or_else(|_| "?".into());
+            format!(
+                "{id} boot {} {} subtype {}",
+                t.boot_id,
+                tty(t.tty.as_ref()),
+                t.subtype
+            )
+        }
+        None => String::new(),
+    }
+}
+
+fn writer(w: Option<&v1::Writer>) -> String {
+    w.map_or_else(String::new, |w| {
+        format!("{}[{}] fd {}", w.comm, w.pid, w.fd)
+    })
+}
+
+fn process(p: Option<&v1::Process>) -> String {
+    p.map_or_else(String::new, |p| {
+        format!(
+            "{}[{}] ppid {} pgid {} sid {}",
+            p.comm, p.pid, p.ppid, p.pgid, p.sid
+        )
+    })
+}
+
+fn tty(t: Option<&v1::TtyRef>) -> String {
+    t.map_or_else(
+        || "no tty".into(),
+        |t| format!("pts{} ({:#x})", t.index, t.tty_ptr),
+    )
+}
+
+fn preview(data: &[u8]) -> String {
+    let shown: String = data.iter().take(48).map(|&b| escape(b)).collect();
+    if data.len() > 48 {
+        format!("{} bytes {shown}…", data.len())
+    } else {
+        format!("{} bytes {shown}", data.len())
+    }
+}
+
+fn escape(b: u8) -> String {
+    match b {
+        b'\\' => "\\\\".into(),
+        0x20..=0x7e => (b as char).to_string(),
+        b'\n' => "\\n".into(),
+        b'\r' => "\\r".into(),
+        0x1b => "\\e".into(),
+        _ => format!("\\x{b:02x}"),
+    }
+}

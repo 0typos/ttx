@@ -137,3 +137,15 @@ pub struct MetaEvent {
     pub tty_ptr: u64,
     pub comm: [u8; 16],
 }
+
+/// Read a `repr(C)` event from the front of a ring item, if the item is long
+/// enough. Extra trailing bytes (the payload after a [`ByteHeader`]) are
+/// ignored. The caller checks `version`.
+pub fn decode<T: Copy>(item: &[u8]) -> Option<T> {
+    if item.len() < size_of::<T>() {
+        return None;
+    }
+    // SAFETY: length checked; T is a repr(C) plain-data event and
+    // read_unaligned tolerates any alignment.
+    Some(unsafe { core::ptr::read_unaligned(item.as_ptr().cast::<T>()) })
+}

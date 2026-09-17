@@ -1,0 +1,16 @@
+[package]
+name = "ttx"
+version = "0.1.0"
+description = "ttx command line: inspect and export evidence recorded by ttxd"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ttx-frame = { path = "../ttx-frame" }
+ttx-log = { path = "../ttx-log" }
+ttx-id = { path = "../ttx-id" }
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"

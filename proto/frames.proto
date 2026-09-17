@@ -1,0 +1,108 @@
+// ttx evidence frames, version 1. One frame type serves both segment kinds:
+// terminal segments carry output, input, and gap frames; the per-host
+// process segment carries exec, exit, handoff, terminal, and gap frames.
+// Frames are stored as the opaque payload of ttx-log segment frames.
+syntax = "proto3";
+
+package ttx.frame.v1;
+
+// Both clocks on every frame: the kernel's monotonic stamp orders events and
+// measures intervals within a boot; the daemon's wall-clock projection is
+// the human time and the seek-index key.
+message Time {
+  uint64 mono_ns = 1;
+  uint64 unix_ns = 2;
+}
+
+message Frame {
+  Time time = 1;
+  oneof body {
+    Output output = 2;
+    Input input = 3;
+    Gap gap = 4;
+    Exec exec = 5;
+    Exit exit = 6;
+    Handoff handoff = 7;
+    Terminal terminal = 8;
+  }
+}
+
+// The task that made a driver write.
+message Writer {
+  uint32 pid = 1;
+  uint32 tgid = 2;
+  // Descriptor written, or 0xffffffff when unknown (kernel echo).
+  uint32 fd = 3;
+  string comm = 4;
+}
+
+// A slave-side driver write: bytes the terminal displayed.
+message Output {
+  Writer writer = 1;
+  bytes data = 2;
+  // Chunk sequence within one driver call and that call's total length.
+  uint32 seq = 3;
+  uint32 total = 4;
+}
+
+// A master-side driver write: bytes the emulator sent to the line
+// discipline (keystrokes, pastes, replies).
+message Input {
+  Writer writer = 1;
+  bytes data = 2;
+  uint32 seq = 3;
+  uint32 total = 4;
+}
+
+// Evidence was lost between `last` and this frame's time.
+message Gap {
+  // Events the kernel counted as dropped, across the whole ring.
+  uint64 dropped = 1;
+  // Time of the last frame recorded before the loss, if any.
+  Time last = 2;
+  string reason = 3;
+}
+
+message Process {
+  uint32 pid = 1;
+  uint32 tgid = 2;
+  uint32 ppid = 3;
+  uint32 pgid = 4;
+  uint32 sid = 5;
+  string comm = 6;
+}
+
+// A kernel tty object within one boot; the terminal frame binds it to a
+// terminal id and boot id.
+message TtyRef {
+  uint64 tty_ptr = 1;
+  int32 index = 2;
+}
+
+message Exec {
+  Process process = 1;
+  TtyRef ctty = 2;
+}
+
+message Exit {
+  Process process = 1;
+  TtyRef ctty = 2;
+  // Wait status as the kernel holds it (exit code << 8, or the signal).
+  int32 exit_code = 3;
+}
+
+message Handoff {
+  Process caller = 1;
+  TtyRef tty = 2;
+  int32 target_pgrp = 3;
+  int64 ret = 4;
+}
+
+// First sighting of a terminal by the daemon: its id and the kernel object
+// the byte frames were attributed to.
+message Terminal {
+  bytes id = 1;
+  string boot_id = 2;
+  TtyRef tty = 3;
+  uint32 subtype = 4;
+}

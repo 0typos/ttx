@@ -1,0 +1,84 @@
+//! Wire encoding of ttx evidence frames: the protobuf messages in
+//! `proto/frames.proto`, generated with prost, plus encode and decode
+//! helpers. A ttx-log segment frame's payload is one encoded [`v1::Frame`].
+
+use thiserror::Error;
+
+pub use prost::Message;
+
+pub mod v1 {
+    include!(concat!(env!("OUT_DIR"), "/ttx.frame.v1.rs"));
+}
+
+#[derive(Debug, Error)]
+pub enum FrameError {
+    #[error("frame does not decode: {0}")]
+    Decode(#[from] prost::DecodeError),
+}
+
+pub fn encode(frame: &v1::Frame) -> Vec<u8> {
+    frame.encode_to_vec()
+}
+
+pub fn decode(payload: &[u8]) -> Result<v1::Frame, FrameError> {
+    Ok(v1::Frame::decode(payload)?)
+}
+
+/// The frame's body kind as a short name, for listings.
+pub fn kind(frame: &v1::Frame) -> &'static str {
+    use v1::frame::Body;
+    match frame.body {
+        Some(Body::Output(_)) => "output",
+        Some(Body::Input(_)) => "input",
+        Some(Body::Gap(_)) => "gap",
+        Some(Body::Exec(_)) => "exec",
+        Some(Body::Exit(_)) => "exit",
+        Some(Body::Handoff(_)) => "handoff",
+        Some(Body::Terminal(_)) => "terminal",
+        None => "empty",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use v1::frame::Body;
+
+    #[test]
+    fn output_frame_round_trips() {
+        let frame = v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 7,
+                unix_ns: 1_700_000_000_000_000_007,
+            }),
+            body: Some(Body::Output(v1::Output {
+                writer: Some(v1::Writer {
+                    pid: 1,
+                    tgid: 1,
+                    fd: 2,
+                    comm: "cat".into(),
+                }),
+                data: b"hello\r\n".to_vec(),
+                seq: 0,
+                total: 7,
+            })),
+        };
+        let back = decode(&encode(&frame)).expect("decode");
+        assert_eq!(back, frame);
+        assert_eq!(kind(&back), "output");
+    }
+
+    #[test]
+    fn garbage_is_a_decode_error() {
+        assert!(matches!(
+            decode(&[0xff, 0xff, 0xff]),
+            Err(FrameError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn an_empty_payload_is_an_empty_frame() {
+        let frame = decode(&[]).expect("empty message is valid protobuf");
+        assert_eq!(kind(&frame), "empty");
+    }
+}

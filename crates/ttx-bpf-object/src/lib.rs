@@ -1,0 +1,9 @@
+//! The compiled eBPF object for ttx observed capture, built from
+//! `crates/ttx-bpf/ebpf` by this crate's build script (which needs the
+//! nightly BPF toolchain) and embedded here so every binary that loads it
+//! shares one build. `ttx-bpf` itself stays free of the toolchain.
+
+/// The eBPF ELF, aligned for [`ttx_bpf::Capture::load`](https://docs.rs/aya).
+pub fn object() -> &'static [u8] {
+    aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/ttx-bpf-ebpf"))
+}

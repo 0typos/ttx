@@ -1,0 +1,20 @@
+[package]
+name = "ttxd"
+version = "0.1.0"
+description = "ttx daemon: observes every terminal on the host from the kernel and records evidence segments"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ttx-bpf = { path = "../ttx-bpf" }
+ttx-bpf-event = { path = "../ttx-bpf-event" }
+ttx-bpf-object = { path = "../ttx-bpf-object" }
+ttx-frame = { path = "../ttx-frame" }
+ttx-id = { path = "../ttx-id" }
+ttx-log = { path = "../ttx-log" }
+anyhow = "1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
