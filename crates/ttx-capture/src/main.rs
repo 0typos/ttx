@@ -51,7 +51,11 @@ struct Totals {
     exec: u64,
     exit: u64,
     handoff: u64,
-    meta_samples: Vec<String>,
+    /// Samples of exec, exit, and handoff events on a controlling tty;
+    /// background daemons with no tty would otherwise fill the slots.
+    exec_samples: Vec<String>,
+    exit_samples: Vec<String>,
+    handoff_samples: Vec<String>,
     bad_version: u64,
 }
 
@@ -117,8 +121,11 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
         match ev.kind {
             KIND_EXEC => {
                 t.exec += 1;
+                if ev.tty_index < 0 {
+                    continue;
+                }
                 push_sample(
-                    t,
+                    &mut t.exec_samples,
                     format!(
                         "exec  {:<12} pid {} ppid {} pgid {} sid {} tty pts{} ({:#x})",
                         comm(&ev.comm),
@@ -133,28 +140,34 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
             }
             KIND_EXIT => {
                 t.exit += 1;
-                if ev.exit_code != 0 {
-                    push_sample(
-                        t,
-                        format!(
-                            "exit  {:<12} pid {} pgid {} code {:#x}",
-                            comm(&ev.comm),
-                            ev.pid,
-                            ev.pgid,
-                            ev.exit_code
-                        ),
-                    );
+                if ev.tty_index < 0 {
+                    continue;
                 }
+                push_sample(
+                    &mut t.exit_samples,
+                    format!(
+                        "exit  {:<12} pid {} pgid {} code {:#x} tty pts{} ({:#x})",
+                        comm(&ev.comm),
+                        ev.pid,
+                        ev.pgid,
+                        ev.exit_code,
+                        ev.tty_index,
+                        ev.tty_ptr
+                    ),
+                );
             }
             KIND_HANDOFF => {
                 t.handoff += 1;
                 push_sample(
-                    t,
+                    &mut t.handoff_samples,
                     format!(
-                        "handoff pts{} -> pgrp {} by {} (ret {})",
+                        "handoff pts{} ({:#x}) -> pgrp {} by {} pid {} pgid {} (ret {})",
                         ev.tty_index,
+                        ev.tty_ptr,
                         ev.target_pgrp,
                         comm(&ev.comm),
+                        ev.pid,
+                        ev.pgid,
                         ev.ret
                     ),
                 );
@@ -183,16 +196,22 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
     }
 }
 
-fn push_sample(t: &mut Totals, line: String) {
-    if t.meta_samples.len() < 20 {
-        t.meta_samples.push(line);
+fn push_sample(samples: &mut Vec<String>, line: String) {
+    if samples.len() < 24 {
+        samples.push(line);
     }
 }
 
 fn report(cap: &Capture, t: &Totals) -> anyhow::Result<()> {
-    println!("\n--- meta events (first {}) ---", t.meta_samples.len());
-    for line in &t.meta_samples {
-        println!("  {line}");
+    for (what, samples) in [
+        ("exec", &t.exec_samples),
+        ("exit", &t.exit_samples),
+        ("handoff", &t.handoff_samples),
+    ] {
+        println!("\n--- {what} events on a tty (first {}) ---", samples.len());
+        for line in samples {
+            println!("  {line}");
+        }
     }
     println!("\n--- byte streams (pts, side): events, bytes ---");
     let mut rows: Vec<_> = t.per_tty.iter().collect();
