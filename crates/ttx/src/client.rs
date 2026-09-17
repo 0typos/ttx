@@ -18,14 +18,14 @@ fn fetch() -> anyhow::Result<Vec<Terminal>> {
     runtime.block_on(async {
         // The URI is required by the API but ignored: the connector below
         // always dials the Unix socket.
+        let path = ttx_api::socket_path();
         let channel = Endpoint::try_from("http://ttxd")?
-            .connect_with_connector(tower::service_fn(|_: Uri| async {
-                UnixStream::connect(ttx_api::SOCKET_PATH)
-                    .await
-                    .map(TokioIo::new)
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let path = path.clone();
+                async move { UnixStream::connect(path).await.map(TokioIo::new) }
             }))
             .await
-            .with_context(|| format!("connect to ttxd at {}", ttx_api::SOCKET_PATH))?;
+            .with_context(|| format!("connect to ttxd at {}", ttx_api::socket_path().display()))?;
         let reply = TtxdClient::new(channel)
             .list_terminals(ListTerminalsRequest {})
             .await
@@ -44,11 +44,11 @@ pub fn list() -> anyhow::Result<()> {
         "TTY", "SESSION", "FG", "LAST OUT", "RELAY"
     )?;
     for t in &terminals {
-        let session = t
-            .session_leader
-            .as_ref()
-            .map_or_else(|| "?".to_owned(), |p| format!("{}[{}]", p.comm, p.pid));
-        let fg = foreground(t).map_or_else(String::new, |p| p.comm.clone());
+        let session = t.session_leader.as_ref().map_or_else(
+            || "?".to_owned(),
+            |p| format!("{}[{}]", clean(&p.comm), p.pid),
+        );
+        let fg = foreground(t).map_or_else(String::new, |p| clean(&p.comm));
         let relay = if t.relayed_by_index >= 0 {
             format!("pts{}", t.relayed_by_index)
         } else {
@@ -115,7 +115,7 @@ fn print_tree(
         out,
         "{}{}[{}]{leader}{mark}",
         "  ".repeat(depth),
-        p.comm,
+        clean(&p.comm),
         p.pid
     )?;
     if let Some(children) = by_parent.get(&p.pid) {
@@ -124,6 +124,14 @@ fn print_tree(
         }
     }
     Ok(())
+}
+
+/// A comm comes from the kernel untouched; keep control bytes off the
+/// terminal.
+fn clean(comm: &str) -> String {
+    comm.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 fn foreground(t: &Terminal) -> Option<&Process> {

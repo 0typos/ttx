@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
     let live: SharedLive = Arc::new(Mutex::new(Live::default()));
     lock(&live)?.census(Path::new("/proc"));
     let mut cap = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
-    server::spawn(Path::new(ttx_api::SOCKET_PATH), Arc::clone(&live))?;
+    server::spawn(&ttx_api::socket_path(), Arc::clone(&live))?;
     install_signals();
     eprintln!(
         "ttxd: capturing into {} (pid {})",

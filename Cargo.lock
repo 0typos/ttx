@@ -1155,6 +1155,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "ttx",
  "ttx-api",
  "ttx-bpf",
  "ttx-bpf-event",

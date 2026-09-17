@@ -22,3 +22,14 @@ tonic = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+ttx = { path = "../ttx" }
+
+[[bin]]
+name = "ttxd"
+path = "src/main.rs"
+
+# Test helper: serves the API with an empty live model and no eBPF.
+[[bin]]
+name = "ttxd-apitest"
+path = "src/bin/ttxd-apitest.rs"
+test = false
