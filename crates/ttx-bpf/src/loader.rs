@@ -12,7 +12,8 @@
 //!
 //! [`Capture::unload`] removes the pins, which detaches the programs once
 //! no process holds them. [`object_id`] fingerprints an object so a restart
-//! can tell whether the pinned programs came from the same build.
+//! can tell whether the pinned programs came from the same build; the
+//! caller records it outside bpffs, which holds only BPF objects.
 
 use std::fs;
 use std::io;
@@ -81,7 +82,6 @@ const FEXITS: [(&str, &str); 3] = [
     ("on_jobctrl", "tty_jobctrl_ioctl"),
 ];
 const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
-const OBJECT_ID_FILE: &str = "object-id";
 
 /// Every program name, for link pins.
 fn programs() -> impl Iterator<Item = &'static str> {
@@ -96,8 +96,8 @@ fn link_pin(dir: &Path, prog: &str) -> PathBuf {
     dir.join(format!("link-{prog}"))
 }
 
-/// FNV-1a fingerprint of an object, stored in the pin directory so a
-/// restart can tell whether the pinned programs came from this build.
+/// FNV-1a fingerprint of an object, for a restart to tell whether the
+/// pinned programs came from this build.
 pub fn object_id(object: &[u8]) -> u64 {
     object.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
@@ -117,9 +117,8 @@ pub struct Capture {
 impl Capture {
     /// Loads `object`, patches the BTF-resolved offsets, attaches every
     /// hook, and takes the ring buffers and counters. With `pins`, every map
-    /// and link is pinned under that bpffs directory (created if needed) and
-    /// the object's [`object_id`] is recorded there; maps already pinned
-    /// there are reused rather than recreated. `object` is the compiled eBPF
+    /// and link is pinned under that bpffs directory (created if needed);
+    /// maps already pinned there are reused rather than recreated. `object` is the compiled eBPF
     /// ELF (`ttx-bpf-object` embeds it).
     pub fn attach(object: &[u8], pins: Option<&Path>) -> Result<Capture, LoadError> {
         let resolver = Btf::from_sys_fs()?;
@@ -183,12 +182,6 @@ impl Capture {
                 pin_link(link, &link_pin(dir, prog))?;
             }
         }
-        if let Some(dir) = pins {
-            let path = dir.join(OBJECT_ID_FILE);
-            fs::write(&path, object_id(object).to_string())
-                .map_err(|e| LoadError::PinDir(path, e))?;
-        }
-
         let bytes = ring(&mut ebpf, "BYTES")?;
         let meta = ring(&mut ebpf, "META")?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
@@ -217,19 +210,9 @@ impl Capture {
         })
     }
 
-    /// The [`object_id`] recorded by the `attach` that pinned `pins`, if
-    /// the set is complete (every map and link present).
-    pub fn pinned_object_id(pins: &Path) -> Option<u64> {
-        let complete = MAPS.iter().all(|m| pins.join(m).exists())
-            && programs().all(|p| link_pin(pins, p).exists());
-        if !complete {
-            return None;
-        }
-        fs::read_to_string(pins.join(OBJECT_ID_FILE))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+    /// Whether `pins` holds a complete set (every map and link present).
+    pub fn pins_complete(pins: &Path) -> bool {
+        MAPS.iter().all(|m| pins.join(m).exists()) && programs().all(|p| link_pin(pins, p).exists())
     }
 
     /// Removes every pin under `pins`, detaching the programs once no
@@ -238,7 +221,6 @@ impl Capture {
     pub fn unload(pins: &Path) -> Result<(), LoadError> {
         let mut paths: Vec<PathBuf> = MAPS.iter().map(|m| pins.join(m)).collect();
         paths.extend(programs().map(|p| link_pin(pins, p)));
-        paths.push(pins.join(OBJECT_ID_FILE));
         for path in paths {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -315,19 +297,17 @@ mod tests {
     }
 
     #[test]
-    fn an_incomplete_pin_set_has_no_object_id_and_unloads_cleanly() {
+    fn an_incomplete_pin_set_is_not_complete_and_unloads_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(Capture::pinned_object_id(dir.path()), None);
+        assert!(!Capture::pins_complete(dir.path()));
         fs::write(dir.path().join("BYTES"), b"").expect("touch");
-        fs::write(dir.path().join(OBJECT_ID_FILE), b"42").expect("write id");
-        assert_eq!(Capture::pinned_object_id(dir.path()), None);
+        assert!(!Capture::pins_complete(dir.path()));
         Capture::unload(dir.path()).expect("unload");
         assert!(!dir.path().join("BYTES").exists());
-        assert!(!dir.path().join(OBJECT_ID_FILE).exists());
     }
 
     #[test]
-    fn a_complete_pin_set_reports_its_object_id() {
+    fn every_map_and_link_present_is_a_complete_set() {
         let dir = tempfile::tempdir().expect("tempdir");
         for m in MAPS {
             fs::write(dir.path().join(m), b"").expect("touch map");
@@ -335,7 +315,6 @@ mod tests {
         for p in programs() {
             fs::write(link_pin(dir.path(), p), b"").expect("touch link");
         }
-        fs::write(dir.path().join(OBJECT_ID_FILE), b"42\n").expect("write id");
-        assert_eq!(Capture::pinned_object_id(dir.path()), Some(42));
+        assert!(Capture::pins_complete(dir.path()));
     }
 }

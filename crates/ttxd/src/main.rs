@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<()> {
     let clock = Clock::now();
     let mut store = Store::open(&data_dir, boot_id, clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
-    let mut cap = capture(opts.pin_dir.as_deref(), &mut store)?;
+    let mut cap = capture(opts.pin_dir.as_deref(), &data_dir, &mut store)?;
     install_signals();
     eprintln!(
         "ttxd: capturing into {} (pid {})",
@@ -203,20 +203,29 @@ impl Options {
     }
 }
 
+/// Name of the file in the data directory recording which build pinned the
+/// current set (bpffs itself holds only BPF objects).
+const PINNED_OBJECT_ID: &str = "pinned-object-id";
+
 /// Take over a complete pinned set from the same build, or replace whatever
-/// is there. A set from another build is drained into the store first so
-/// its ring contents are not lost, then unloaded.
-fn capture(pin_dir: Option<&Path>, store: &mut Store) -> anyhow::Result<Capture> {
+/// is there. A set from another build (or of unknown origin) is drained
+/// into the store first so its ring contents are not lost, then unloaded.
+fn capture(pin_dir: Option<&Path>, data_dir: &Path, store: &mut Store) -> anyhow::Result<Capture> {
     let object = ttx_bpf_object::object();
     let Some(dir) = pin_dir else {
         return Capture::attach(object, None).context("load eBPF object");
     };
-    match Capture::pinned_object_id(dir) {
-        Some(id) if id == ttx_bpf::loader::object_id(object) => {
+    let id = ttx_bpf::loader::object_id(object);
+    let id_file = data_dir.join(PINNED_OBJECT_ID);
+    let recorded: Option<u64> = std::fs::read_to_string(&id_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+    match (Capture::pins_complete(dir), recorded) {
+        (true, Some(recorded)) if recorded == id => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Capture::open(dir).context("open pinned maps");
         }
-        Some(_) => {
+        (true, _) => {
             eprintln!("ttxd: pinned programs are from another build; draining and replacing");
             let mut old = Capture::open(dir).context("open old pinned maps")?;
             let mut totals = Written::default();
@@ -227,10 +236,13 @@ fn capture(pin_dir: Option<&Path>, store: &mut Store) -> anyhow::Result<Capture>
                 totals.frames, bad_version
             );
         }
-        None => {}
+        (false, _) => {}
     }
     Capture::unload(dir).context("remove stale pins")?;
-    Capture::attach(object, Some(dir)).context("load and pin eBPF object")
+    let cap = Capture::attach(object, Some(dir)).context("load and pin eBPF object")?;
+    std::fs::write(&id_file, id.to_string())
+        .with_context(|| format!("write {}", id_file.display()))?;
+    Ok(cap)
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
