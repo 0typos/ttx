@@ -39,6 +39,72 @@ static OFF_TTY_INDEX: u32 = 0;
 static OFF_TTY_DRIVER: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_DRV_SUBTYPE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_REAL_PARENT: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_TGID: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_SIGNAL: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_EXIT_CODE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SIG_PIDS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SIG_TTY: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PID_NUMBERS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_UPID_NR: u32 = 0;
+
+/// Index into `signal_struct.pids[]` (enum pid_type).
+const PIDTYPE_PGID: usize = 2;
+const PIDTYPE_SID: usize = 3;
+
+fn off(global: &u32) -> usize {
+    unsafe { read_volatile(global) as usize }
+}
+
+/// Read a kernel value at `base + offset`, or `default` on fault.
+fn kread<T: Copy>(base: *const u8, offset: usize, default: T) -> T {
+    if base.is_null() {
+        return default;
+    }
+    unsafe { bpf_probe_read_kernel(base.add(offset).cast::<T>()) }.unwrap_or(default)
+}
+
+/// Init-namespace number of `signal_struct.pids[which]`: the `struct pid`
+/// pointer, then `numbers[0].nr` (level 0 is the root namespace, matching
+/// `bpf_get_current_pid_tgid`).
+fn signal_pid_nr(signal: *const u8, which: usize) -> u32 {
+    let pid: *const u8 = kread(signal, off(&OFF_SIG_PIDS) + which * 8, 0u64) as usize as *const u8;
+    kread(pid, off(&OFF_PID_NUMBERS) + off(&OFF_UPID_NR), 0u32)
+}
+
+/// Process ids and controlling tty of the current task, from task_struct.
+struct TaskInfo {
+    ppid: u32,
+    pgid: u32,
+    sid: u32,
+    tty_ptr: u64,
+    tty_index: i32,
+    exit_code: i32,
+}
+
+fn current_task_info() -> TaskInfo {
+    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
+    let signal: *const u8 = kread(task, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let tty_ptr: u64 = kread(signal, off(&OFF_SIG_TTY), 0u64);
+    let tty = tty_ptr as usize as *const u8;
+    TaskInfo {
+        ppid: kread(parent, off(&OFF_TASK_TGID), 0u32),
+        pgid: signal_pid_nr(signal, PIDTYPE_PGID),
+        sid: signal_pid_nr(signal, PIDTYPE_SID),
+        tty_ptr,
+        tty_index: kread(tty, off(&OFF_TTY_INDEX), -1i32),
+        exit_code: kread(task, off(&OFF_TASK_EXIT_CODE), 0i32),
+    }
+}
 
 #[map]
 static BYTES: RingBuf = RingBuf::with_byte_size(64 << 20, 0);
@@ -172,18 +238,9 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
         return 0;
     }
 
-    let off_index = unsafe { read_volatile(&raw const OFF_TTY_INDEX) } as usize;
-    let off_driver = unsafe { read_volatile(&raw const OFF_TTY_DRIVER) } as usize;
-    let off_subtype = unsafe { read_volatile(&raw const OFF_DRV_SUBTYPE) } as usize;
-
-    let tty_index: i32 = unsafe { bpf_probe_read_kernel(tty.add(off_index).cast()) }.unwrap_or(-1);
-    let driver: u64 = unsafe { bpf_probe_read_kernel(tty.add(off_driver).cast()) }.unwrap_or(0);
-    let subtype: u16 = if driver == 0 {
-        0
-    } else {
-        unsafe { bpf_probe_read_kernel((driver as usize as *const u8).add(off_subtype).cast()) }
-            .unwrap_or(0)
-    };
+    let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
+    let driver = kread(tty, off(&OFF_TTY_DRIVER), 0u64) as usize as *const u8;
+    let subtype: u16 = kread(driver, off(&OFF_DRV_SUBTYPE), 0);
 
     let pid_tgid = bpf_get_current_pid_tgid();
     let fd = match unsafe { FDS.get(&pid_tgid) } {
@@ -240,27 +297,30 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
 /// submit. Every field is written because a reserved slot is uninitialised
 /// and the whole struct is read back by userspace.
 ///
-/// Note: ppid/pgid/sid are stubbed to 0 here; reading them needs task_struct
-/// offsets, which land with the daemon's attribution work, not this smoke.
+/// The process ids and controlling tty come from task_struct through the
+/// BTF-resolved offsets; the handoff overwrites the tty fields with the
+/// affected tty.
 macro_rules! meta_init {
     ($map:expr, $kind:expr) => {{
         match $map.reserve::<MetaEvent>(0) {
             Some(mut entry) => {
                 let slot: *mut MetaEvent = entry.as_mut_ptr();
                 let pid_tgid = bpf_get_current_pid_tgid();
+                let info = current_task_info();
                 unsafe {
                     (&raw mut (*slot).version).write(EVENT_VERSION);
                     (&raw mut (*slot).kind).write($kind);
                     (&raw mut (*slot).ts_ns).write(bpf_ktime_get_ns());
                     (&raw mut (*slot).pid).write(pid_tgid as u32);
                     (&raw mut (*slot).tgid).write((pid_tgid >> 32) as u32);
-                    (&raw mut (*slot).ppid).write(0);
-                    (&raw mut (*slot).pgid).write(0);
-                    (&raw mut (*slot).sid).write(0);
-                    (&raw mut (*slot).tty_index).write(-1);
+                    (&raw mut (*slot).ppid).write(info.ppid);
+                    (&raw mut (*slot).pgid).write(info.pgid);
+                    (&raw mut (*slot).sid).write(info.sid);
+                    (&raw mut (*slot).tty_index).write(info.tty_index);
                     (&raw mut (*slot).target_pgrp).write(-1);
-                    (&raw mut (*slot).exit_code).write(0);
+                    (&raw mut (*slot).exit_code).write(info.exit_code);
                     (&raw mut (*slot).ret).write(0);
+                    (&raw mut (*slot).tty_ptr).write(info.tty_ptr);
                     generated::bpf_get_current_comm((&raw mut (*slot).comm).cast(), 16);
                 }
                 Some((entry, slot))
@@ -302,15 +362,14 @@ pub fn on_jobctrl(ctx: FExitContext) -> u32 {
     let real_tty: *const u8 = ctx.arg(1);
     let arg: u64 = ctx.arg(4);
     let ret: i64 = ctx.arg(5);
-    let off_index = unsafe { read_volatile(&raw const OFF_TTY_INDEX) } as usize;
-    let tty_index: i32 =
-        unsafe { bpf_probe_read_kernel(real_tty.add(off_index).cast()) }.unwrap_or(-1);
+    let tty_index: i32 = kread(real_tty, off(&OFF_TTY_INDEX), -1);
     // TIOCSPGRP passes a user pointer to the pgrp.
     let target: i32 = unsafe { bpf_probe_read_user(arg as usize as *const i32) }.unwrap_or(-1);
 
     if let Some((entry, slot)) = meta_init!(META, KIND_HANDOFF) {
         unsafe {
             (&raw mut (*slot).tty_index).write(tty_index);
+            (&raw mut (*slot).tty_ptr).write(real_tty as u64);
             (&raw mut (*slot).target_pgrp).write(target);
             (&raw mut (*slot).ret).write(ret);
         }

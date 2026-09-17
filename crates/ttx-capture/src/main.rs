@@ -117,9 +117,35 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
         match ev.kind {
             KIND_EXEC => {
                 t.exec += 1;
-                push_sample(t, format!("exec  {} pid {}", comm(&ev.comm), ev.pid));
+                push_sample(
+                    t,
+                    format!(
+                        "exec  {:<12} pid {} ppid {} pgid {} sid {} tty pts{} ({:#x})",
+                        comm(&ev.comm),
+                        ev.pid,
+                        ev.ppid,
+                        ev.pgid,
+                        ev.sid,
+                        ev.tty_index,
+                        ev.tty_ptr
+                    ),
+                );
             }
-            KIND_EXIT => t.exit += 1,
+            KIND_EXIT => {
+                t.exit += 1;
+                if ev.exit_code != 0 {
+                    push_sample(
+                        t,
+                        format!(
+                            "exit  {:<12} pid {} pgid {} code {:#x}",
+                            comm(&ev.comm),
+                            ev.pid,
+                            ev.pgid,
+                            ev.exit_code
+                        ),
+                    );
+                }
+            }
             KIND_HANDOFF => {
                 t.handoff += 1;
                 push_sample(

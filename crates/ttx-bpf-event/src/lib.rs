@@ -122,7 +122,8 @@ pub struct MetaEvent {
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
-    /// Controlling or affected pts index, or -1.
+    /// Exec/exit: the controlling tty's index; handoff: the affected tty's
+    /// index. -1 when there is none.
     pub tty_index: i32,
     /// Handoff: the process group being made foreground.
     pub target_pgrp: i32,
@@ -130,5 +131,9 @@ pub struct MetaEvent {
     pub exit_code: i32,
     /// Handoff: the ioctl's return value.
     pub ret: i64,
+    /// Kernel address of the tty object behind `tty_index` (0 when none);
+    /// with the boot id this is the terminal identity, since a pts index is
+    /// reused across devpts instances.
+    pub tty_ptr: u64,
     pub comm: [u8; 16],
 }

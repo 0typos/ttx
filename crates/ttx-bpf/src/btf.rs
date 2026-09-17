@@ -249,17 +249,15 @@ mod tests {
     /// pty hook reads. Skipped where the file is absent so the suite still
     /// runs off Linux or on a kernel without BTF.
     #[test]
-    fn live_kernel_tty_struct_has_the_fields_the_hook_reads() {
+    fn live_kernel_has_every_member_the_hooks_read() {
         if !std::path::Path::new(VMLINUX_BTF).exists() {
             eprintln!("skipping: {VMLINUX_BTF} absent");
             return;
         }
         let btf = Btf::from_sys_fs().expect("parse live BTF");
-        btf.member_offset("tty_struct", "index")
-            .expect("tty_struct.index");
-        btf.member_offset("tty_struct", "driver")
-            .expect("tty_struct.driver");
-        btf.member_offset("tty_driver", "subtype")
-            .expect("tty_driver.subtype");
+        for (_, st, member) in crate::loader::OFFSETS {
+            btf.member_offset(st, member)
+                .unwrap_or_else(|e| panic!("{st}.{member}: {e}"));
+        }
     }
 }

@@ -30,6 +30,22 @@ pub enum LoadError {
     Map(&'static str, #[source] aya::maps::MapError),
 }
 
+/// Read-only globals in the eBPF object and the kernel struct member whose
+/// byte offset each one carries: `(global, struct, member)`.
+pub const OFFSETS: [(&str, &str, &str); 11] = [
+    ("OFF_TTY_INDEX", "tty_struct", "index"),
+    ("OFF_TTY_DRIVER", "tty_struct", "driver"),
+    ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
+    ("OFF_TASK_REAL_PARENT", "task_struct", "real_parent"),
+    ("OFF_TASK_TGID", "task_struct", "tgid"),
+    ("OFF_TASK_SIGNAL", "task_struct", "signal"),
+    ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
+    ("OFF_SIG_PIDS", "signal_struct", "pids"),
+    ("OFF_SIG_TTY", "signal_struct", "tty"),
+    ("OFF_PID_NUMBERS", "pid", "numbers"),
+    ("OFF_UPID_NR", "upid", "nr"),
+];
+
 const TRACEPOINTS: [(&str, &str, &str); 2] = [
     ("on_exec", "sched", "sched_process_exec"),
     ("on_exit", "sched", "sched_process_exit"),
@@ -60,17 +76,17 @@ impl Capture {
     /// eBPF ELF (a binary includes it with `aya::include_bytes_aligned!`).
     pub fn load(object: &[u8]) -> Result<Capture, LoadError> {
         let resolver = Btf::from_sys_fs()?;
-        let off_index = resolver.member_offset("tty_struct", "index")?;
-        let off_driver = resolver.member_offset("tty_struct", "driver")?;
-        let off_subtype = resolver.member_offset("tty_driver", "subtype")?;
+        let mut offsets = [0u32; OFFSETS.len()];
+        for (slot, (_, st, member)) in offsets.iter_mut().zip(OFFSETS) {
+            *slot = resolver.member_offset(st, member)?;
+        }
 
         let kbtf = AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?;
         let mut loader = EbpfLoader::new();
-        loader
-            .btf(Some(&kbtf))
-            .override_global("OFF_TTY_INDEX", &off_index, true)
-            .override_global("OFF_TTY_DRIVER", &off_driver, true)
-            .override_global("OFF_DRV_SUBTYPE", &off_subtype, true);
+        loader.btf(Some(&kbtf));
+        for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
+            loader.override_global(global, off, true);
+        }
         let mut ebpf = loader.load(object)?;
 
         for (prog, category, name) in TRACEPOINTS {
