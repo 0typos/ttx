@@ -1,15 +1,18 @@
 //! ttxd: loads the observed-capture eBPF object, drains its rings, and
 //! writes evidence segments under the data directory.
 //!
-//!   ttxd [--data-dir /var/lib/ttx]
+//!   ttxd [--data-dir /var/lib/ttx] [--pin-dir /sys/fs/bpf/ttx | --no-pin]
 //!
-//! Runs as root (eBPF and host-wide observation). Stops on SIGINT or
-//! SIGTERM after flushing every open segment.
+//! Runs as root (eBPF and host-wide observation). Programs, links, and rings
+//! are pinned on bpffs so a restart takes over the rings and loses nothing
+//! they held (E3); a restart with a different build drains the old rings,
+//! unloads the old set, and attaches its own. Stops on SIGINT or SIGTERM
+//! after flushing every open segment; the pins stay.
 
 mod store;
 
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,7 +28,9 @@ const DRAIN_BUDGET: u32 = 1 << 16;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 
 fn main() -> anyhow::Result<()> {
-    let data_dir = data_dir_from_args().context("usage: ttxd [--data-dir DIR]")?;
+    let opts =
+        Options::from_args().context("usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin]")?;
+    let data_dir = opts.data_dir;
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .context("read boot id")?
         .trim()
@@ -33,7 +38,7 @@ fn main() -> anyhow::Result<()> {
     let clock = Clock::now();
     let mut store = Store::open(&data_dir, boot_id, clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
-    let mut cap = Capture::load(ttx_bpf_object::object()).context("load eBPF object")?;
+    let mut cap = capture(opts.pin_dir.as_deref(), &mut store)?;
     install_signals();
     eprintln!(
         "ttxd: capturing into {} (pid {})",
@@ -168,16 +173,64 @@ fn account_drops(
     Ok(())
 }
 
-fn data_dir_from_args() -> anyhow::Result<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    let mut dir = PathBuf::from("/var/lib/ttx");
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--data-dir" => dir = PathBuf::from(args.next().context("--data-dir needs a path")?),
-            other => anyhow::bail!("unknown argument {other}"),
+struct Options {
+    data_dir: PathBuf,
+    pin_dir: Option<PathBuf>,
+}
+
+impl Options {
+    fn from_args() -> anyhow::Result<Options> {
+        let mut args = std::env::args().skip(1);
+        let mut opts = Options {
+            data_dir: PathBuf::from("/var/lib/ttx"),
+            pin_dir: Some(PathBuf::from("/sys/fs/bpf/ttx")),
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--data-dir" => {
+                    opts.data_dir = PathBuf::from(args.next().context("--data-dir needs a path")?);
+                }
+                "--pin-dir" => {
+                    opts.pin_dir = Some(PathBuf::from(
+                        args.next().context("--pin-dir needs a path")?,
+                    ));
+                }
+                "--no-pin" => opts.pin_dir = None,
+                other => anyhow::bail!("unknown argument {other}"),
+            }
         }
+        Ok(opts)
     }
-    Ok(dir)
+}
+
+/// Take over a complete pinned set from the same build, or replace whatever
+/// is there. A set from another build is drained into the store first so
+/// its ring contents are not lost, then unloaded.
+fn capture(pin_dir: Option<&Path>, store: &mut Store) -> anyhow::Result<Capture> {
+    let object = ttx_bpf_object::object();
+    let Some(dir) = pin_dir else {
+        return Capture::attach(object, None).context("load eBPF object");
+    };
+    match Capture::pinned_object_id(dir) {
+        Some(id) if id == ttx_bpf::loader::object_id(object) => {
+            eprintln!("ttxd: taking over pinned programs under {}", dir.display());
+            return Capture::open(dir).context("open pinned maps");
+        }
+        Some(_) => {
+            eprintln!("ttxd: pinned programs are from another build; draining and replacing");
+            let mut old = Capture::open(dir).context("open old pinned maps")?;
+            let mut totals = Written::default();
+            let mut bad_version = 0;
+            while drain(&mut old, store, &mut totals, &mut bad_version)? {}
+            eprintln!(
+                "ttxd: drained {} frames from the old rings ({} bad version)",
+                totals.frames, bad_version
+            );
+        }
+        None => {}
+    }
+    Capture::unload(dir).context("remove stale pins")?;
+    Capture::attach(object, Some(dir)).context("load and pin eBPF object")
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);

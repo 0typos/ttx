@@ -49,7 +49,7 @@ struct Totals {
 }
 
 fn main() -> anyhow::Result<()> {
-    let mut cap = Capture::load(ttx_bpf_object::object())?;
+    let mut cap = Capture::attach(ttx_bpf_object::object(), None)?;
     install_sigint();
 
     let byte_fd = cap.bytes().as_raw_fd();

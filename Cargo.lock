@@ -556,6 +556,7 @@ name = "ttx-bpf"
 version = "0.1.0"
 dependencies = [
  "aya",
+ "tempfile",
  "thiserror",
  "ttx-bpf-event",
 ]

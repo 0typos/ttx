@@ -10,10 +10,9 @@
 //! ```
 //!
 //! A terminal is a kernel tty object within one boot. The object address is
-//! the key; a sighting of the same address with a different pts index means
-//! the object was freed and reused, and starts a new terminal. (Freed and
-//! reused with the same index is not detected yet; that needs the tty
-//! release hook.)
+//! the key. The kernel's release of the object (the `release_tty` hook) ends
+//! the terminal; as a backstop, a sighting of the same address with a
+//! different pts index also starts a new terminal.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -242,6 +241,12 @@ impl Store {
                 target_pgrp: ev.target_pgrp,
                 ret: ev.ret,
             }),
+            ttx_bpf_event::KIND_RELEASE => {
+                if let Some(mut old) = self.terminals.remove(&ev.tty_ptr) {
+                    old.segment.sync()?;
+                }
+                Body::Release(v1::Release { tty })
+            }
             _ => {
                 w.skipped += 1;
                 return Ok(());
@@ -561,6 +566,44 @@ mod tests {
         seg.last_checkpoint = 0;
         seg.append(&at(2_000_000)).expect("append");
         assert_eq!(seg.last_key, 5);
+    }
+
+    #[test]
+    fn a_release_ends_the_terminal_and_a_later_sighting_starts_another() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("first");
+        let release = MetaEvent {
+            version: EVENT_VERSION,
+            kind: ttx_bpf_event::KIND_RELEASE,
+            ts_ns: 2,
+            pid: 1,
+            tgid: 1,
+            ppid: 0,
+            pgid: 1,
+            sid: 1,
+            tty_index: 3,
+            target_pgrp: -1,
+            exit_code: 0,
+            ret: 0,
+            tty_ptr: 0xabc,
+            comm: *b"fish\0\0\0\0\0\0\0\0\0\0\0\0",
+        };
+        store.meta(&release, &mut w).expect("release");
+        // Same address and same index: without the release this would have
+        // been merged into the first terminal.
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 3, 1), b"b", &mut w)
+            .expect("second");
+        store.sync().expect("sync");
+        assert_eq!(terminal_dirs(root.path()).len(), 2);
+        let host = frames(&root.path().join("host"));
+        assert!(
+            matches!(&host[1].body, Some(Body::Release(r)) if r.tty.as_ref().map(|t| t.tty_ptr) == Some(0xabc))
+        );
     }
 
     #[test]

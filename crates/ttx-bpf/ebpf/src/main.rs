@@ -6,6 +6,7 @@
 //!   - fentry/fexit `ksys_write`,
 //!     `do_writev`                   descriptor stash for the byte writer (E2)
 //!   - fexit `tty_jobctrl_ioctl`     foreground handoff, TIOCSPGRP (E8)
+//!   - fentry `release_tty`          tty object freed; ends a terminal
 //!   - tracepoint sched exec/exit    process lifetime (E3)
 //!
 //! Struct field offsets are resolved from the running kernel's BTF by
@@ -25,10 +26,10 @@ use aya_ebpf::{
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
-    ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, LARGE, MAX_CHUNKS,
-    MID, MetaEvent, SMALL, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_EXEC, STAT_EXIT,
-    STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_META_DROP, STAT_PTY_CALLS,
-    TIOCSPGRP,
+    ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE,
+    MAX_CHUNKS, MID, MetaEvent, SMALL, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_EXEC,
+    STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_META_DROP,
+    STAT_PTY_CALLS, STAT_RELEASE, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -344,6 +345,11 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
 
 #[tracepoint(category = "sched", name = "sched_process_exit")]
 pub fn on_exit(_ctx: TracePointContext) -> u32 {
+    // Fires per thread; only the group leader's exit ends the process.
+    let pid_tgid = bpf_get_current_pid_tgid();
+    if pid_tgid as u32 != (pid_tgid >> 32) as u32 {
+        return 0;
+    }
     stat(STAT_EXIT);
     if let Some((entry, _slot)) = meta_init!(META, KIND_EXIT) {
         entry.submit(0);
@@ -372,6 +378,25 @@ pub fn on_jobctrl(ctx: FExitContext) -> u32 {
             (&raw mut (*slot).tty_ptr).write(real_tty as u64);
             (&raw mut (*slot).target_pgrp).write(target);
             (&raw mut (*slot).ret).write(ret);
+        }
+        entry.submit(0);
+    }
+    0
+}
+
+// void release_tty(struct tty_struct *tty, int idx)
+//
+// The last close of a tty: the object is about to be freed and its address
+// reused. Static in the kernel but present in BTF and kallsyms.
+#[fentry(function = "release_tty")]
+pub fn on_release(ctx: FEntryContext) -> u32 {
+    stat(STAT_RELEASE);
+    let tty: *const u8 = ctx.arg(0);
+    let idx: i32 = ctx.arg(1);
+    if let Some((entry, slot)) = meta_init!(META, KIND_RELEASE) {
+        unsafe {
+            (&raw mut (*slot).tty_index).write(idx);
+            (&raw mut (*slot).tty_ptr).write(tty as u64);
         }
         entry.submit(0);
     }

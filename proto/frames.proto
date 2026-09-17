@@ -24,6 +24,7 @@ message Frame {
     Exit exit = 6;
     Handoff handoff = 7;
     Terminal terminal = 8;
+    Release release = 9;
   }
 }
 
@@ -96,6 +97,12 @@ message Handoff {
   TtyRef tty = 2;
   int32 target_pgrp = 3;
   int64 ret = 4;
+}
+
+// The kernel freed a tty object: the terminal bound to it has ended and the
+// address may be reused.
+message Release {
+  TtyRef tty = 1;
 }
 
 // First sighting of a terminal by the daemon: its id and the kernel object

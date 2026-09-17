@@ -35,6 +35,7 @@ pub fn kind(frame: &v1::Frame) -> &'static str {
         Some(Body::Exit(_)) => "exit",
         Some(Body::Handoff(_)) => "handoff",
         Some(Body::Terminal(_)) => "terminal",
+        Some(Body::Release(_)) => "release",
         None => "empty",
     }
 }

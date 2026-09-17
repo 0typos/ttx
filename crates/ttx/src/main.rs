@@ -102,6 +102,7 @@ fn describe(frame: &v1::Frame) -> String {
                 t.subtype
             )
         }
+        Some(Body::Release(r)) => tty(r.tty.as_ref()),
         None => String::new(),
     }
 }

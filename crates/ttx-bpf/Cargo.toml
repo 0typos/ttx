@@ -10,6 +10,9 @@ rust-version.workspace = true
 # tests without the BPF toolchain. The eBPF object under `ebpf/` is compiled by
 # the binary that includes it (see the ttx-capture crate).
 
+[dev-dependencies]
+tempfile = "3"
+
 [dependencies]
 thiserror.workspace = true
 ttx-bpf-event = { path = "../ttx-bpf-event" }

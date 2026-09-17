@@ -21,6 +21,8 @@ pub const EVENT_VERSION: u32 = 1;
 pub const KIND_EXEC: u32 = 1;
 pub const KIND_EXIT: u32 = 2;
 pub const KIND_HANDOFF: u32 = 3;
+/// A tty object is being freed (`release_tty`); its address may be reused.
+pub const KIND_RELEASE: u32 = 4;
 
 // ---- Byte event size classes ----
 //
@@ -60,7 +62,8 @@ pub const STAT_META_DROP: u32 = 6;
 pub const STAT_EXEC: u32 = 7;
 pub const STAT_EXIT: u32 = 8;
 pub const STAT_HANDOFF: u32 = 9;
-pub const STAT_COUNT: u32 = 10;
+pub const STAT_RELEASE: u32 = 10;
+pub const STAT_COUNT: u32 = 11;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -73,6 +76,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "exec",
     "exit",
     "handoff",
+    "tty release",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
