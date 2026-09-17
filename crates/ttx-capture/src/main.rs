@@ -140,7 +140,9 @@ fn drain(cap: &mut Capture, t: &mut Totals) {
             }
             KIND_EXIT => {
                 t.exit += 1;
-                if ev.tty_index < 0 {
+                // Nonzero codes only: shell forks exiting 0 would fill the
+                // slots, and the nonzero ones prove the wait status is read.
+                if ev.tty_index < 0 || ev.exit_code == 0 {
                     continue;
                 }
                 push_sample(
