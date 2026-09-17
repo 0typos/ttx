@@ -508,11 +508,27 @@ mod tests {
 
         let host = frames(&root.path().join("host"));
         assert!(matches!(&host[0].body, Some(Body::Gap(g)) if g.dropped == 5));
-        let dirs = terminal_dirs(root.path());
-        let first = frames(&dirs[0]);
+        // Ids minted in the same millisecond do not sort by creation, so
+        // tell the terminals apart by their output byte.
+        let mut by_byte: Vec<(Vec<u8>, Vec<v1::Frame>)> = terminal_dirs(root.path())
+            .iter()
+            .map(|d| {
+                let got = frames(d);
+                let byte = got
+                    .iter()
+                    .find_map(|f| match &f.body {
+                        Some(Body::Output(o)) => Some(o.data.clone()),
+                        _ => None,
+                    })
+                    .expect("an output frame");
+                (byte, got)
+            })
+            .collect();
+        by_byte.sort_by(|a, b| a.0.cmp(&b.0));
+        let (first, second) = (&by_byte[0].1, &by_byte[1].1);
+        assert_eq!(by_byte[0].0, b"a");
         assert!(matches!(&first[0].body, Some(Body::Gap(g)) if g.dropped == 5));
         assert!(matches!(&first[1].body, Some(Body::Output(_))));
-        let second = frames(&dirs[1]);
         assert_eq!(second.len(), 1);
         assert!(matches!(&second[0].body, Some(Body::Output(_))));
     }
