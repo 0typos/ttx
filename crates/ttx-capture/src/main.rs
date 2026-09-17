@@ -87,65 +87,74 @@ fn main() -> anyhow::Result<()> {
             }
             return Err(err.into());
         }
-        // Bounded passes: a busy ring must not starve the stop check.
-        let mut budget = DRAIN_BUDGET;
-        while let Some(item) = cap.meta().next() {
-            budget -= 1;
-            if budget == 0 {
-                break;
-            }
-            let Some(ev) = decode::<MetaEvent>(&item) else {
-                continue;
-            };
-            if ev.version != EVENT_VERSION {
-                t.bad_version += 1;
-                continue;
-            }
-            match ev.kind {
-                KIND_EXEC => {
-                    t.exec += 1;
-                    push_sample(&mut t, format!("exec  {} pid {}", comm(&ev.comm), ev.pid));
-                }
-                KIND_EXIT => t.exit += 1,
-                KIND_HANDOFF => {
-                    t.handoff += 1;
-                    push_sample(
-                        &mut t,
-                        format!(
-                            "handoff pts{} -> pgrp {} by {} (ret {})",
-                            ev.tty_index,
-                            ev.target_pgrp,
-                            comm(&ev.comm),
-                            ev.ret
-                        ),
-                    );
-                }
-                _ => {}
-            }
-        }
-        let mut budget = DRAIN_BUDGET;
-        while let Some(item) = cap.bytes().next() {
-            budget -= 1;
-            if budget == 0 {
-                break;
-            }
-            let Some(h) = decode::<ByteHeader>(&item) else {
-                continue;
-            };
-            if h.version != EVENT_VERSION {
-                t.bad_version += 1;
-                continue;
-            }
-            t.byte_events += 1;
-            t.byte_bytes += u64::from(h.len);
-            let slot = t.per_tty.entry((h.tty_index, h.subtype)).or_default();
-            slot.0 += 1;
-            slot.1 += u64::from(h.len);
-        }
+        drain(&mut cap, &mut t);
     }
+    // Events emitted since the last pass (the stop signal's own echo and the
+    // shell around it) would otherwise be left in the rings and disagree with
+    // the kernel counters.
+    drain(&mut cap, &mut t);
 
     report(&cap, &t)?;
     Ok(())
+}
+
+/// One bounded pass over both rings.
+fn drain(cap: &mut Capture, t: &mut Totals) {
+    // Bounded passes: a busy ring must not starve the stop check.
+    let mut budget = DRAIN_BUDGET;
+    while let Some(item) = cap.meta().next() {
+        budget -= 1;
+        if budget == 0 {
+            break;
+        }
+        let Some(ev) = decode::<MetaEvent>(&item) else {
+            continue;
+        };
+        if ev.version != EVENT_VERSION {
+            t.bad_version += 1;
+            continue;
+        }
+        match ev.kind {
+            KIND_EXEC => {
+                t.exec += 1;
+                push_sample(t, format!("exec  {} pid {}", comm(&ev.comm), ev.pid));
+            }
+            KIND_EXIT => t.exit += 1,
+            KIND_HANDOFF => {
+                t.handoff += 1;
+                push_sample(
+                    t,
+                    format!(
+                        "handoff pts{} -> pgrp {} by {} (ret {})",
+                        ev.tty_index,
+                        ev.target_pgrp,
+                        comm(&ev.comm),
+                        ev.ret
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut budget = DRAIN_BUDGET;
+    while let Some(item) = cap.bytes().next() {
+        budget -= 1;
+        if budget == 0 {
+            break;
+        }
+        let Some(h) = decode::<ByteHeader>(&item) else {
+            continue;
+        };
+        if h.version != EVENT_VERSION {
+            t.bad_version += 1;
+            continue;
+        }
+        t.byte_events += 1;
+        t.byte_bytes += u64::from(h.len);
+        let slot = t.per_tty.entry((h.tty_index, h.subtype)).or_default();
+        slot.0 += 1;
+        slot.1 += u64::from(h.len);
+    }
 }
 
 fn push_sample(t: &mut Totals, line: String) {
