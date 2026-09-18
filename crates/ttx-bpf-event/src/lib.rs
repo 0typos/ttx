@@ -14,7 +14,7 @@
 #![no_std]
 
 /// Bump on any layout or meaning change to either event type.
-pub const EVENT_VERSION: u32 = 1;
+pub const EVENT_VERSION: u32 = 2;
 
 // ---- Meta event kinds ----
 
@@ -23,6 +23,9 @@ pub const KIND_EXIT: u32 = 2;
 pub const KIND_HANDOFF: u32 = 3;
 /// A tty object is being freed (`release_tty`); its address may be reused.
 pub const KIND_RELEASE: u32 = 4;
+/// The current task, a session leader, acquired a controlling tty
+/// (`__proc_set_tty`: TIOCSCTTY, or an open without O_NOCTTY).
+pub const KIND_CTTY: u32 = 5;
 
 // ---- Byte event size classes ----
 //
@@ -41,6 +44,10 @@ pub const MAX_CHUNKS: u32 = 2;
 /// emulator will read.
 pub const PTY_TYPE_MASTER: u16 = 1;
 pub const PTY_TYPE_SLAVE: u16 = 2;
+
+/// `c_lflag` bits (asm-generic termbits; the same on x86 and arm64).
+pub const ICANON: u32 = 0o2;
+pub const ECHO: u32 = 0o10;
 
 /// Descriptor value when no write-family syscall was in flight for the task.
 pub const FD_UNKNOWN: u32 = u32::MAX;
@@ -63,7 +70,8 @@ pub const STAT_EXEC: u32 = 7;
 pub const STAT_EXIT: u32 = 8;
 pub const STAT_HANDOFF: u32 = 9;
 pub const STAT_RELEASE: u32 = 10;
-pub const STAT_COUNT: u32 = 11;
+pub const STAT_CTTY: u32 = 11;
+pub const STAT_COUNT: u32 = 12;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -77,6 +85,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "exit",
     "handoff",
     "tty release",
+    "ctty acquired",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
@@ -90,8 +99,9 @@ pub struct ByteHeader {
     /// no syscall behind it).
     pub fd: u32,
     pub ts_ns: u64,
-    /// Kernel tty object address: distinguishes lifetimes of a reused pts
-    /// index within one boot (E2).
+    /// Kernel address of the pair's slave tty object, whichever side was
+    /// written: distinguishes lifetimes of a reused pts index within one
+    /// boot (E2).
     pub tty_ptr: u64,
     pub tty_index: i32,
     /// [`PTY_TYPE_MASTER`] or [`PTY_TYPE_SLAVE`].
@@ -102,8 +112,16 @@ pub struct ByteHeader {
     pub len: u32,
     /// Bytes the driver was handed in the whole call.
     pub total: u32,
+    /// The slave's `termios.c_lflag` at the write ([`ECHO`], [`ICANON`]).
+    pub lflag: u32,
+    /// The slave's window size at the write.
+    pub rows: u16,
+    pub cols: u16,
     pub comm: [u8; 16],
 }
+
+// The layout is the contract: no padding, so no uninitialised bytes either.
+const _: () = assert!(size_of::<ByteHeader>() == 72);
 
 /// A byte event of payload class `N` (`SMALL`, `MID`, or `LARGE`).
 #[repr(C)]
@@ -114,7 +132,8 @@ pub struct ByteEvent<const N: usize> {
 
 /// A low-rate kernel fact. `kind` says which fields are meaningful:
 /// exec sets `ppid`/`pgid`/`sid`/`tty_index`; exit sets `exit_code`; handoff
-/// sets `tty_index`/`target_pgrp`/`ret`.
+/// sets `tty_index`/`target_pgrp`/`ret`; release and ctty set `tty_index`/
+/// `tty_ptr` to the affected tty. A tty is always named by its slave object.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MetaEvent {

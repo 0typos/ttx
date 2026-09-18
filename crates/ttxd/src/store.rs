@@ -5,8 +5,8 @@
 //! Layout:
 //!
 //! ```text
-//! <root>/host/<segment id>.seg (+ .idx)             exec, exit, handoff, terminal, gap
-//! <root>/terminals/<terminal id>/<segment id>.seg    output, input, gap
+//! <root>/host/<segment id>.seg (+ .idx)             exec, exit, handoff, ctty, terminal, release, gap
+//! <root>/terminals/<terminal id>/<segment id>.seg    state, output, input, gap
 //! ```
 //!
 //! A terminal is a kernel tty object within one boot. The object address is
@@ -28,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ttx_bpf_event::{ByteHeader, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
+use ttx_bpf_event::{ByteHeader, ECHO, ICANON, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::{IndexWriter, Writer};
@@ -129,6 +129,11 @@ impl Segment {
         Ok(())
     }
 
+    /// No frame written yet.
+    fn is_fresh(&self) -> bool {
+        self.last_checkpoint == 0
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
         self.sync()?;
         let next = Segment::open(&self.dir)?;
@@ -149,6 +154,11 @@ struct Terminal {
     index: i32,
     segment: Segment,
     last_seen: Instant,
+    /// The slave's line flags and window size as last recorded in the
+    /// segment; `None` until its first state frame.
+    state: Option<v1::State>,
+    /// A password is being read and its marker frame is already written.
+    withholding: bool,
 }
 
 /// The id and pts index a tty object was last bound to.
@@ -245,6 +255,11 @@ impl Store {
             fd: h.fd,
             comm: comm(&h.comm),
         });
+        // One marker for the whole read: a frame per keystroke would give
+        // away the length and the typing rhythm.
+        let withheld = h.lflag & ICANON != 0 && h.lflag & ECHO == 0;
+        let repeat = withheld && terminal.withholding && h.subtype == PTY_TYPE_MASTER;
+        terminal.withholding = withheld && (terminal.withholding || h.subtype == PTY_TYPE_MASTER);
         let body = if h.subtype == PTY_TYPE_SLAVE {
             Body::Output(v1::Output {
                 writer,
@@ -253,14 +268,27 @@ impl Store {
                 total: h.total,
             })
         } else {
-            Body::Input(v1::Input {
-                writer,
-                data: data.to_vec(),
-                seq: u32::from(h.seq),
-                total: h.total,
-            })
+            Body::Input(input(h, data, writer, withheld))
         };
         let id = terminal.id;
+        let state = v1::State {
+            lflag: h.lflag,
+            rows: u32::from(h.rows),
+            cols: u32::from(h.cols),
+        };
+        // Every segment opens with the state, so one read from a rotated
+        // segment, or after older ones are pruned, still has it.
+        if terminal.state != Some(state) || terminal.segment.is_fresh() {
+            terminal.segment.append(&v1::Frame {
+                time: Some(time),
+                body: Some(Body::State(state)),
+            })?;
+            terminal.state = Some(state);
+            w.frames += 1;
+        }
+        if repeat {
+            return Ok(Some(id));
+        }
         terminal.segment.append(&v1::Frame {
             time: Some(time),
             body: Some(body),
@@ -296,6 +324,7 @@ impl Store {
                 target_pgrp: ev.target_pgrp,
                 ret: ev.ret,
             }),
+            ttx_bpf_event::KIND_CTTY => Body::Ctty(v1::Ctty { process, tty }),
             ttx_bpf_event::KIND_RELEASE => {
                 self.known.remove(&ev.tty_ptr);
                 if let Some(mut old) = self.terminals.remove(&ev.tty_ptr) {
@@ -429,6 +458,8 @@ impl Store {
                     index: h.tty_index,
                     segment,
                     last_seen: Instant::now(),
+                    state: None,
+                    withholding: false,
                 }))
             }
         }
@@ -487,6 +518,25 @@ fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
     Some(known)
 }
 
+/// What is kept of a master-side write: never the bytes. In canonical mode
+/// with echo off a password is being read, and the frame is a bare marker.
+fn input(h: &ByteHeader, data: &[u8], writer: Option<v1::Writer>, withheld: bool) -> v1::Input {
+    let (len, enters) = if withheld {
+        (0, 0)
+    } else {
+        let enters = data.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
+        (h.len, u32::try_from(enters).unwrap_or(u32::MAX))
+    };
+    v1::Input {
+        writer,
+        seq: if withheld { 0 } else { u32::from(h.seq) },
+        total: if withheld { 0 } else { h.total },
+        len,
+        enters,
+        withheld,
+    }
+}
+
 fn gap(now: v1::Time, dropped: u64, last: Option<v1::Time>) -> v1::Frame {
     v1::Frame {
         time: Some(now),
@@ -522,6 +572,9 @@ mod tests {
             seq: 0,
             len,
             total: len,
+            lflag: ECHO | ICANON,
+            rows: 24,
+            cols: 80,
             comm: *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0",
         }
     }
@@ -545,7 +598,15 @@ mod tests {
         }
     }
 
+    /// A directory's frames without the state frames, which every terminal
+    /// segment opens with.
     fn frames(dir: &Path) -> Vec<v1::Frame> {
+        let mut all = all_frames(dir);
+        all.retain(|f| !matches!(f.body, Some(Body::State(_))));
+        all
+    }
+
+    fn all_frames(dir: &Path) -> Vec<v1::Frame> {
         let mut segs: Vec<_> = fs::read_dir(dir)
             .expect("read dir")
             .map(|e| e.expect("entry").path())
@@ -585,7 +646,7 @@ mod tests {
         let got = frames(&dirs[0]);
         assert_eq!(got.len(), 2);
         assert!(matches!(&got[0].body, Some(Body::Output(o)) if o.data == b"hello"));
-        assert!(matches!(&got[1].body, Some(Body::Input(i)) if i.data == b"\r"));
+        assert!(matches!(&got[1].body, Some(Body::Input(i)) if i.len == 1 && i.enters == 1));
         assert_eq!(got[0].time.as_ref().map(|t| t.mono_ns), Some(100));
 
         let host = frames(&root.path().join("host"));
@@ -594,12 +655,77 @@ mod tests {
         assert_eq!(
             w,
             Written {
-                frames: 3,
+                frames: 4,
                 terminals_seen: 1,
                 terminals_resumed: 0,
                 skipped: 0
             }
         );
+    }
+
+    #[test]
+    fn a_segment_opens_with_the_tty_state_and_records_each_change_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let mut h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        store.bytes(&h, b"a", &mut w).expect("first");
+        store.bytes(&h, b"b", &mut w).expect("same state");
+        (h.rows, h.cols) = (50, 132);
+        store.bytes(&h, b"c", &mut w).expect("resized");
+        store.sync().expect("sync");
+
+        let got = all_frames(&terminal_dirs(root.path())[0]);
+        let kinds: Vec<_> = got.iter().map(ttx_frame::kind).collect();
+        assert_eq!(kinds, ["state", "output", "output", "state", "output"]);
+        assert!(matches!(&got[0].body, Some(Body::State(s)) if (s.rows, s.cols) == (24, 80)));
+        assert!(matches!(&got[3].body, Some(Body::State(s)) if (s.rows, s.cols) == (50, 132)));
+    }
+
+    #[test]
+    fn input_at_a_no_echo_canonical_prompt_is_withheld() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let mut h = header(0xabc, 3, PTY_TYPE_MASTER, 1, 7);
+        h.lflag = ICANON;
+        for key in [b"s", b"e", b"c", b"\r"] {
+            store.bytes(&h, key, &mut w).expect("password");
+        }
+        // A line editor also runs without echo, but not in canonical mode.
+        h.lflag = 0;
+        store.bytes(&h, b"ls\r", &mut w).expect("readline");
+        store.sync().expect("sync");
+
+        let got = frames(&terminal_dirs(root.path())[0]);
+        let Some(Body::Input(password)) = &got[0].body else {
+            panic!("input frame");
+        };
+        assert!(password.withheld);
+        assert_eq!((password.len, password.enters, password.total), (0, 0, 0));
+        assert!(matches!(&got[1].body, Some(Body::Input(i)) if !i.withheld && i.enters == 1));
+        assert_eq!(got.len(), 2, "one marker for the whole password");
+    }
+
+    #[test]
+    fn a_rotated_segment_opens_with_the_state_again() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        store.bytes(&h, b"a", &mut w).expect("first");
+        store
+            .terminals
+            .get_mut(&0xabc)
+            .expect("open terminal")
+            .segment
+            .rotate()
+            .expect("rotate");
+        store.bytes(&h, b"b", &mut w).expect("second");
+        store.sync().expect("sync");
+        let got = all_frames(&terminal_dirs(root.path())[0]);
+        let kinds: Vec<_> = got.iter().map(ttx_frame::kind).collect();
+        assert_eq!(kinds, ["state", "output", "state", "output"]);
     }
 
     #[test]
@@ -877,7 +1003,7 @@ mod tests {
         let mut reader = Reader::open_at(&seg, index.seek_offset(u64::MAX)).expect("open_at");
         let payload = reader.next().expect("frame").expect("ok");
         let frame = ttx_frame::decode(&payload).expect("decode");
-        assert!(matches!(&frame.body, Some(Body::Output(_))));
+        assert!(matches!(&frame.body, Some(Body::State(_))));
     }
 
     #[test]

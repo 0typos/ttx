@@ -1,6 +1,7 @@
 // ttx evidence frames, version 1. One frame type serves both segment kinds:
-// terminal segments carry output, input, and gap frames; the per-host
-// process segment carries exec, exit, handoff, terminal, and gap frames.
+// terminal segments carry output, input, state, and gap frames; the
+// per-host process segment carries exec, exit, handoff, ctty, terminal,
+// release, and gap frames.
 // Frames are stored as the opaque payload of ttx-log segment frames.
 syntax = "proto3";
 
@@ -25,6 +26,8 @@ message Frame {
     Handoff handoff = 7;
     Terminal terminal = 8;
     Release release = 9;
+    State state = 10;
+    Ctty ctty = 11;
   }
 }
 
@@ -46,13 +49,31 @@ message Output {
   uint32 total = 4;
 }
 
-// A master-side driver write: bytes the emulator sent to the line
-// discipline (keystrokes, pastes, replies).
+// A master-side driver write: the emulator sent input to the line
+// discipline (keystrokes, pastes, replies). The bytes are never stored, only
+// their count and how many were line ends, which is what gives observed
+// terminals their Enter timing. While the slave is in canonical mode with
+// echo off (the password prompt idiom) the counts are withheld too.
 message Input {
+  reserved 2;
+  reserved "data";
   Writer writer = 1;
-  bytes data = 2;
   uint32 seq = 3;
   uint32 total = 4;
+  // Bytes in this chunk, and how many were CR or LF.
+  uint32 len = 5;
+  uint32 enters = 6;
+  bool withheld = 7;
+}
+
+// The slave's line settings and window size, recorded when a terminal's
+// segment opens and whenever either changes. Sampled at driver writes, so a
+// change is dated by the first write after it.
+message State {
+  // termios c_lflag (ECHO 0o10, ICANON 0o2).
+  uint32 lflag = 1;
+  uint32 rows = 2;
+  uint32 cols = 3;
 }
 
 // Evidence was lost between `last` and this frame's time.
@@ -97,6 +118,12 @@ message Handoff {
   TtyRef tty = 2;
   int32 target_pgrp = 3;
   int64 ret = 4;
+}
+
+// A session leader acquired a controlling terminal.
+message Ctty {
+  Process process = 1;
+  TtyRef tty = 2;
 }
 
 // The kernel freed a tty object: the terminal bound to it has ended and the

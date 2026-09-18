@@ -85,7 +85,15 @@ fn cat(path: &Path) -> anyhow::Result<()> {
 fn describe(frame: &v1::Frame) -> String {
     match &frame.body {
         Some(Body::Output(o)) => format!("{} {}", writer(o.writer.as_ref()), preview(&o.data)),
-        Some(Body::Input(i)) => format!("{} {}", writer(i.writer.as_ref()), preview(&i.data)),
+        Some(Body::Input(i)) if i.withheld => {
+            format!("{} withheld (no echo)", writer(i.writer.as_ref()))
+        }
+        Some(Body::Input(i)) => format!(
+            "{} {} bytes, {} enter",
+            writer(i.writer.as_ref()),
+            i.len,
+            i.enters
+        ),
         Some(Body::Gap(g)) => format!(
             "dropped {} since {} ({})",
             g.dropped,
@@ -118,6 +126,8 @@ fn describe(frame: &v1::Frame) -> String {
             )
         }
         Some(Body::Release(r)) => tty(r.tty.as_ref()),
+        Some(Body::State(s)) => format!("lflag {:#o} {}x{}", s.lflag, s.cols, s.rows),
+        Some(Body::Ctty(c)) => format!("{} {}", process(c.process.as_ref()), tty(c.tty.as_ref())),
         None => String::new(),
     }
 }

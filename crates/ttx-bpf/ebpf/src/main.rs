@@ -7,6 +7,7 @@
 //!     `do_writev`                   descriptor stash for the byte writer (E2)
 //!   - fexit `tty_jobctrl_ioctl`     foreground handoff, TIOCSPGRP (E8)
 //!   - fentry `release_tty`          tty object freed; ends a terminal
+//!   - fentry `__proc_set_tty`       controlling tty acquired
 //!   - tracepoint sched exec/exit    process lifetime (E3)
 //!
 //! Struct field offsets are resolved from the running kernel's BTF by
@@ -26,10 +27,11 @@ use aya_ebpf::{
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
-    ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE,
-    MAX_CHUNKS, MID, MetaEvent, SMALL, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_EXEC,
-    STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_META_DROP,
-    STAT_PTY_CALLS, STAT_RELEASE, TIOCSPGRP,
+    ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY, KIND_EXEC, KIND_EXIT, KIND_HANDOFF,
+    KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER, SMALL, STAT_BYTE_DROP,
+    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
+    STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_META_DROP, STAT_PTY_CALLS, STAT_RELEASE,
+    TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -40,6 +42,16 @@ static OFF_TTY_INDEX: u32 = 0;
 static OFF_TTY_DRIVER: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_DRV_SUBTYPE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_DRV_TYPE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TTY_LINK: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TTY_TERMIOS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TTY_WINSIZE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TERMIOS_LFLAG: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_REAL_PARENT: u32 = 0;
 #[unsafe(no_mangle)]
@@ -79,6 +91,33 @@ fn kread<T: Copy>(base: *const u8, offset: usize, default: T) -> T {
 fn signal_pid_nr(signal: *const u8, which: usize) -> u32 {
     let pid: *const u8 = kread(signal, off(&OFF_SIG_PIDS) + which * 8, 0u64) as usize as *const u8;
     kread(pid, off(&OFF_PID_NUMBERS) + off(&OFF_UPID_NR), 0u32)
+}
+
+/// `tty_driver.type` of the pty driver.
+const TTY_DRIVER_TYPE_PTY: u16 = 4;
+
+/// A pty side and the slave object that names its terminal.
+struct Pty {
+    /// 0 when `tty` is not a pty.
+    subtype: u16,
+    slave: *const u8,
+}
+
+fn pty(tty: *const u8) -> Pty {
+    let driver = kread(tty, off(&OFF_TTY_DRIVER), 0u64) as usize as *const u8;
+    if kread(driver, off(&OFF_DRV_TYPE), 0u16) != TTY_DRIVER_TYPE_PTY {
+        return Pty {
+            subtype: 0,
+            slave: tty,
+        };
+    }
+    let subtype: u16 = kread(driver, off(&OFF_DRV_SUBTYPE), 0);
+    let slave = if subtype == PTY_TYPE_MASTER {
+        kread(tty, off(&OFF_TTY_LINK), 0u64) as usize as *const u8
+    } else {
+        tty
+    };
+    Pty { subtype, slave }
 }
 
 /// Process ids and controlling tty of the current task, from task_struct.
@@ -179,6 +218,9 @@ struct Meta {
     tty_index: i32,
     subtype: u16,
     total: u32,
+    lflag: u32,
+    rows: u16,
+    cols: u16,
 }
 
 /// Reserve a byte event of payload class `N`, fill it in place, submit it.
@@ -211,6 +253,9 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
         (&raw mut (*h).seq).write(seq as u16);
         (&raw mut (*h).len).write(len);
         (&raw mut (*h).total).write(m.total);
+        (&raw mut (*h).lflag).write(m.lflag);
+        (&raw mut (*h).rows).write(m.rows);
+        (&raw mut (*h).cols).write(m.cols);
         generated::bpf_get_current_comm((&raw mut (*h).comm).cast(), 16);
 
         let data = (&raw mut (*slot).data).cast::<u8>();
@@ -240,8 +285,12 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     }
 
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
-    let driver = kread(tty, off(&OFF_TTY_DRIVER), 0u64) as usize as *const u8;
-    let subtype: u16 = kread(driver, off(&OFF_DRV_SUBTYPE), 0);
+    let Pty { subtype, slave } = pty(tty);
+    if slave.is_null() {
+        return 0;
+    }
+    // struct winsize opens with ws_row, ws_col (uapi, fixed).
+    let winsize: [u16; 2] = kread(slave, off(&OFF_TTY_WINSIZE), [0; 2]);
 
     let pid_tgid = bpf_get_current_pid_tgid();
     let fd = match unsafe { FDS.get(&pid_tgid) } {
@@ -257,11 +306,14 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     let m = Meta {
         pid_tgid,
         ts_ns: unsafe { bpf_ktime_get_ns() },
-        tty_ptr: tty as u64,
+        tty_ptr: slave as u64,
         fd,
         tty_index,
         subtype,
         total: total.min(u64::from(u32::MAX)) as u32,
+        lflag: kread(slave, off(&OFF_TTY_TERMIOS) + off(&OFF_TERMIOS_LFLAG), 0u32),
+        rows: winsize[0],
+        cols: winsize[1],
     };
 
     let mut offset: u32 = 0;
@@ -387,7 +439,8 @@ pub fn on_jobctrl(ctx: FExitContext) -> u32 {
 // void release_tty(struct tty_struct *tty, int idx)
 //
 // The last close of a tty: the object is about to be freed and its address
-// reused. Static in the kernel but present in BTF and kallsyms.
+// reused. Static in the kernel but present in BTF and kallsyms. For a pty it
+// runs once for the pair, on whichever side closed last.
 #[fentry(function = "release_tty")]
 pub fn on_release(ctx: FEntryContext) -> u32 {
     stat(STAT_RELEASE);
@@ -396,7 +449,31 @@ pub fn on_release(ctx: FEntryContext) -> u32 {
     if let Some((entry, slot)) = meta_init!(META, KIND_RELEASE) {
         unsafe {
             (&raw mut (*slot).tty_index).write(idx);
-            (&raw mut (*slot).tty_ptr).write(tty as u64);
+            (&raw mut (*slot).tty_ptr).write(pty(tty).slave as u64);
+        }
+        entry.submit(0);
+    }
+    0
+}
+
+// void __proc_set_tty(struct tty_struct *tty)
+//
+// The current task, a session leader, takes `tty` as its controlling
+// terminal: both TIOCSCTTY and an open without O_NOCTTY end here. Static, as
+// above. Other tty drivers are out of scope.
+#[fentry(function = "__proc_set_tty")]
+pub fn on_ctty(ctx: FEntryContext) -> u32 {
+    let tty: *const u8 = ctx.arg(0);
+    let Pty { subtype, slave } = pty(tty);
+    if subtype == 0 || slave.is_null() {
+        return 0;
+    }
+    stat(STAT_CTTY);
+    let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
+    if let Some((entry, slot)) = meta_init!(META, KIND_CTTY) {
+        unsafe {
+            (&raw mut (*slot).tty_index).write(tty_index);
+            (&raw mut (*slot).tty_ptr).write(slave as u64);
         }
         entry.submit(0);
     }

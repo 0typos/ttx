@@ -72,11 +72,20 @@ impl Live {
 
     pub fn meta(&mut self, ev: &MetaEvent) {
         match ev.kind {
-            ttx_bpf_event::KIND_EXEC => {
+            // A ctty event describes its caller the way an exec does, with
+            // the tty it has just taken.
+            ttx_bpf_event::KIND_EXEC | ttx_bpf_event::KIND_CTTY => {
+                // Exec leaves the leader as the only thread; a ctty ioctl
+                // can come from any, and only leaders report an exit.
+                let pid = if ev.kind == ttx_bpf_event::KIND_CTTY {
+                    ev.tgid
+                } else {
+                    ev.pid
+                };
                 self.processes.insert(
-                    ev.pid,
+                    pid,
                     Process {
-                        pid: ev.pid,
+                        pid,
                         ppid: ev.ppid,
                         pgid: ev.pgid,
                         sid: ev.sid,
@@ -265,6 +274,9 @@ mod tests {
             seq: 0,
             len: 1,
             total: 1,
+            lflag: 0,
+            rows: 0,
+            cols: 0,
             comm: *b"w\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
         }
     }

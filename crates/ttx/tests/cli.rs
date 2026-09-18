@@ -39,9 +39,11 @@ fn write_segment(path: &Path) {
             2,
             Body::Input(v1::Input {
                 writer: writer_ref.clone(),
-                data: b"\x1b[A".to_vec(),
                 seq: 0,
                 total: 3,
+                len: 3,
+                enters: 0,
+                withheld: false,
             }),
         ),
         frame(
@@ -96,7 +98,7 @@ fn dump_lists_one_line_per_frame_with_its_kind() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 4);
     assert!(lines[0].contains("output") && lines[0].contains("hello\\r\\n"));
-    assert!(lines[1].contains("input") && lines[1].contains("\\e[A"));
+    assert!(lines[1].contains("input") && lines[1].contains("3 bytes, 0 enter"));
     assert!(lines[2].contains("gap") && lines[2].contains("dropped 9"));
 }
 

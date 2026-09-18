@@ -52,10 +52,15 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 11] = [
+pub const OFFSETS: [(&str, &str, &str); 16] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
+    ("OFF_DRV_TYPE", "tty_driver", "type"),
+    ("OFF_TTY_LINK", "tty_struct", "link"),
+    ("OFF_TTY_TERMIOS", "tty_struct", "termios"),
+    ("OFF_TTY_WINSIZE", "tty_struct", "winsize"),
+    ("OFF_TERMIOS_LFLAG", "ktermios", "c_lflag"),
     ("OFF_TASK_REAL_PARENT", "task_struct", "real_parent"),
     ("OFF_TASK_TGID", "task_struct", "tgid"),
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
@@ -70,11 +75,12 @@ const TRACEPOINTS: [(&str, &str, &str); 2] = [
     ("on_exec", "sched", "sched_process_exec"),
     ("on_exit", "sched", "sched_process_exit"),
 ];
-const FENTRIES: [(&str, &str); 4] = [
+const FENTRIES: [(&str, &str); 5] = [
     ("on_ksys_write", "ksys_write"),
     ("on_do_writev", "do_writev"),
     ("on_pty_write", "pty_write"),
     ("on_release", "release_tty"),
+    ("on_ctty", "__proc_set_tty"),
 ];
 const FEXITS: [(&str, &str); 3] = [
     ("on_ksys_write_ret", "ksys_write"),
