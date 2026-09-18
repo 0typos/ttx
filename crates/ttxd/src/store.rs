@@ -13,6 +13,13 @@
 //! the key. The kernel's release of the object (the `release_tty` hook) ends
 //! the terminal; as a backstop, a sighting of the same address with a
 //! different pts index also starts a new terminal.
+//!
+//! A terminal keeps its id for the life of the object: across an idle close,
+//! and across a daemon restart, where the bindings are read back from this
+//! boot's host segments. That is only sound while no release can have been
+//! missed. The daemon forgets the bindings when capture was not continuous
+//! or the last run did not shut down cleanly; a meta-ring loss ends every
+//! terminal, open or not; and an unreadable host segment voids the replay.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -30,10 +37,9 @@ use ttx_log::{IndexWriter, Writer};
 const SEGMENT_BYTES: u64 = 64 << 20;
 /// Record a seek checkpoint at least this often, by bytes written.
 const CHECKPOINT_STRIDE: u64 = 1 << 20;
-/// Close a terminal's segment after this long without a frame; a later
-/// sighting of the same tty object opens a new terminal (the host segment
-/// binds both to the object). Keeps descriptors bounded until the tty
-/// release hook exists.
+/// Close a terminal's segment after this long without a frame, to keep
+/// descriptors bounded; a later sighting of the same tty object reopens the
+/// same terminal in a new segment.
 const IDLE_CLOSE: Duration = Duration::from_secs(600);
 
 /// Projects the kernel's monotonic stamps onto the wall clock.
@@ -145,12 +151,22 @@ struct Terminal {
     last_seen: Instant,
 }
 
+/// The id and pts index a tty object was last bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Known {
+    id: Id,
+    index: i32,
+}
+
 pub struct Store {
     root: PathBuf,
     boot_id: String,
     clock: Clock,
     host: Segment,
     terminals: HashMap<u64, Terminal>,
+    /// Live tty objects with no open segment: bound before this daemon
+    /// started, or closed for idleness.
+    known: HashMap<u64, Known>,
     /// A byte-ring loss noted in the last batch, stamped onto any terminal
     /// first seen in the next one, whose earlier bytes may be what was lost.
     pending_gap: Option<v1::Frame>,
@@ -161,12 +177,15 @@ pub struct Store {
 pub struct Written {
     pub frames: u64,
     pub terminals_seen: u64,
+    /// Of those, how many continued an id bound earlier.
+    pub terminals_resumed: u64,
     /// Ring items drained but not written (undecodable or unknown kind).
     pub skipped: u64,
 }
 
 impl Store {
     pub fn open(root: &Path, boot_id: String, clock: Clock) -> io::Result<Store> {
+        let known = bindings(&root.join("host"), &boot_id);
         let host = Segment::open(&root.join("host"))?;
         Ok(Store {
             root: root.to_path_buf(),
@@ -174,8 +193,31 @@ impl Store {
             clock,
             host,
             terminals: HashMap::new(),
+            known,
             pending_gap: None,
         })
+    }
+
+    /// How many tty objects have an id to resume.
+    pub fn bindings(&self) -> usize {
+        self.known.len()
+    }
+
+    /// Whether this write would continue a terminal that has no open
+    /// segment. The daemon checks the meta ring's loss counter first.
+    pub fn would_resume(&self, h: &ByteHeader) -> bool {
+        !self.terminals.contains_key(&h.tty_ptr) && self.known.contains_key(&h.tty_ptr)
+    }
+
+    /// End every terminal, open or resumable: a release may have gone
+    /// unseen, so any address could now belong to another tty object. The
+    /// next sighting of each gets a fresh id.
+    pub fn forget_all(&mut self) -> io::Result<()> {
+        self.known.clear();
+        for (_, mut terminal) in self.terminals.drain() {
+            terminal.segment.sync()?;
+        }
+        Ok(())
     }
 
     /// Project a kernel monotonic stamp onto both clocks.
@@ -255,6 +297,7 @@ impl Store {
                 ret: ev.ret,
             }),
             ttx_bpf_event::KIND_RELEASE => {
+                self.known.remove(&ev.tty_ptr);
                 if let Some(mut old) = self.terminals.remove(&ev.tty_ptr) {
                     old.segment.sync()?;
                 }
@@ -296,7 +339,10 @@ impl Store {
         Ok(())
     }
 
+    /// The meta ring lost events. One of them may have been a release, so
+    /// every terminal ends here.
     pub fn meta_gap(&mut self, dropped: u64, w: &mut Written) -> io::Result<()> {
+        self.forget_all()?;
         let now = self.clock.current();
         let last = self.host.last;
         self.host.append(&gap(now, dropped, last))?;
@@ -317,7 +363,15 @@ impl Store {
             }
         }
         for ptr in idle {
-            self.terminals.remove(&ptr);
+            if let Some(t) = self.terminals.remove(&ptr) {
+                self.known.insert(
+                    ptr,
+                    Known {
+                        id: t.id,
+                        index: t.index,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -344,7 +398,13 @@ impl Store {
                 Ok(terminal)
             }
             Entry::Vacant(entry) => {
-                let id = Id::now();
+                let id = match self.known.remove(&h.tty_ptr) {
+                    Some(known) if known.index == h.tty_index => {
+                        w.terminals_resumed += 1;
+                        known.id
+                    }
+                    _ => Id::now(),
+                };
                 let mut segment = Segment::open(&self.root.join("terminals").join(id.to_string()))?;
                 self.host.append(&v1::Frame {
                     time: Some(*time),
@@ -373,6 +433,58 @@ impl Store {
             }
         }
     }
+}
+
+/// Replay the host segments for the tty objects of this boot still bound to
+/// a terminal id. A lost terminal frame costs a fresh id, but a lost release
+/// would resume a wrong one, so anything unreadable voids the whole replay.
+fn bindings(host: &Path, boot_id: &str) -> HashMap<u64, Known> {
+    replay(host, boot_id).unwrap_or_default()
+}
+
+fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
+    let mut known = HashMap::new();
+    let Ok(entries) = fs::read_dir(host) else {
+        return Some(known);
+    };
+    let mut segments = Vec::new();
+    for entry in entries {
+        let path = entry.ok()?.path();
+        if path.extension().is_some_and(|e| e == "seg") {
+            segments.push(path);
+        }
+    }
+    // Segment names order only to the millisecond, so order the events by
+    // their own stamps. A release from an earlier boot can only unbind.
+    let mut events: Vec<(u64, u64, Option<Known>)> = Vec::new();
+    for path in segments {
+        for payload in ttx_log::Reader::open(&path).ok()? {
+            let frame = ttx_frame::decode(&payload.ok()?).ok()?;
+            let at = frame.time?.mono_ns;
+            match frame.body {
+                Some(Body::Terminal(t)) if t.boot_id == boot_id => {
+                    let tty = t.tty?;
+                    let bound = Known {
+                        id: Id::from_bytes(<[u8; 16]>::try_from(t.id.as_slice()).ok()?),
+                        index: tty.index,
+                    };
+                    events.push((at, tty.tty_ptr, Some(bound)));
+                }
+                Some(Body::Release(release)) => {
+                    events.push((at, release.tty?.tty_ptr, None));
+                }
+                _ => {}
+            }
+        }
+    }
+    events.sort_by_key(|e| e.0);
+    for (_, ptr, bound) in events {
+        match bound {
+            Some(bound) => known.insert(ptr, bound),
+            None => known.remove(&ptr),
+        };
+    }
+    Some(known)
 }
 
 fn gap(now: v1::Time, dropped: u64, last: Option<v1::Time>) -> v1::Frame {
@@ -411,6 +523,25 @@ mod tests {
             len,
             total: len,
             comm: *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    fn release(tty_ptr: u64, index: i32) -> MetaEvent {
+        MetaEvent {
+            version: EVENT_VERSION,
+            kind: ttx_bpf_event::KIND_RELEASE,
+            ts_ns: 2,
+            pid: 1,
+            tgid: 1,
+            ppid: 0,
+            pgid: 1,
+            sid: 1,
+            tty_index: index,
+            target_pgrp: -1,
+            exit_code: 0,
+            ret: 0,
+            tty_ptr,
+            comm: *b"fish\0\0\0\0\0\0\0\0\0\0\0\0",
         }
     }
 
@@ -465,6 +596,7 @@ mod tests {
             Written {
                 frames: 3,
                 terminals_seen: 1,
+                terminals_resumed: 0,
                 skipped: 0
             }
         );
@@ -590,23 +722,7 @@ mod tests {
         store
             .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
             .expect("first");
-        let release = MetaEvent {
-            version: EVENT_VERSION,
-            kind: ttx_bpf_event::KIND_RELEASE,
-            ts_ns: 2,
-            pid: 1,
-            tgid: 1,
-            ppid: 0,
-            pgid: 1,
-            sid: 1,
-            tty_index: 3,
-            target_pgrp: -1,
-            exit_code: 0,
-            ret: 0,
-            tty_ptr: 0xabc,
-            comm: *b"fish\0\0\0\0\0\0\0\0\0\0\0\0",
-        };
-        store.meta(&release, &mut w).expect("release");
+        store.meta(&release(0xabc, 3), &mut w).expect("release");
         // Same address and same index: without the release this would have
         // been merged into the first terminal.
         store
@@ -618,6 +734,95 @@ mod tests {
         assert!(
             matches!(&host[1].body, Some(Body::Release(r)) if r.tty.as_ref().map(|t| t.tty_ptr) == Some(0xabc))
         );
+    }
+
+    /// One output byte on tty object 0xabc, pts 3, through a fresh store on
+    /// `root`, as a daemon run would leave it.
+    fn run(root: &Path, boot: &str, prepare: impl FnOnce(&mut Store)) -> Written {
+        let mut store = Store::open(root, boot.into(), Clock::now()).expect("open");
+        prepare(&mut store);
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("bytes");
+        store.sync().expect("sync");
+        w
+    }
+
+    #[test]
+    fn a_restarted_store_resumes_the_terminal_bound_to_a_live_tty_object() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        let w = run(root.path(), "boot", |s| assert_eq!(s.bindings(), 1));
+        assert_eq!((w.terminals_seen, w.terminals_resumed), (1, 1));
+        let dirs = terminal_dirs(root.path());
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(frames(&dirs[0]).len(), 2);
+    }
+
+    #[test]
+    fn a_binding_from_another_boot_is_not_resumed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        let w = run(root.path(), "next boot", |s| assert_eq!(s.bindings(), 0));
+        assert_eq!(w.terminals_resumed, 0);
+        assert_eq!(terminal_dirs(root.path()).len(), 2);
+    }
+
+    #[test]
+    fn forgotten_bindings_are_not_resumed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        let w = run(root.path(), "boot", |s| s.forget_all().expect("forget"));
+        assert_eq!(w.terminals_resumed, 0);
+        assert_eq!(terminal_dirs(root.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_meta_loss_ends_open_terminals_too() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        store.bytes(&h, b"a", &mut w).expect("first");
+        store.meta_gap(1, &mut w).expect("gap");
+        assert!(!store.would_resume(&h));
+        store.bytes(&h, b"b", &mut w).expect("second");
+        assert_eq!((w.terminals_seen, w.terminals_resumed), (2, 0));
+    }
+
+    #[test]
+    fn a_torn_host_segment_voids_every_binding() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        let seg = fs::read_dir(root.path().join("host"))
+            .expect("host dir")
+            .map(|e| e.expect("entry").path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .expect("a host segment");
+        let len = fs::metadata(&seg).expect("metadata").len();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .expect("open")
+            .set_len(len - 1)
+            .expect("truncate");
+        run(root.path(), "boot", |s| assert_eq!(s.bindings(), 0));
+    }
+
+    #[test]
+    fn a_released_tty_object_is_not_resumed_after_a_restart() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        {
+            let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+            store
+                .meta(&release(0xabc, 3), &mut Written::default())
+                .expect("release");
+            store.sync().expect("sync");
+        }
+        let w = run(root.path(), "boot", |s| assert_eq!(s.bindings(), 0));
+        assert_eq!(w.terminals_resumed, 0);
     }
 
     #[test]

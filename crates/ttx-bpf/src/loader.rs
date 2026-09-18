@@ -241,10 +241,31 @@ impl Capture {
         &mut self.meta
     }
 
+    /// The byte ring together with the counters, for a reader that must
+    /// consult a counter while it still holds a ring item.
+    pub fn bytes_and_counters(&mut self) -> (&mut RingBuf<MapData>, Counters<'_>) {
+        (&mut self.bytes, Counters(&self.stats))
+    }
+
+    pub fn counters(&self) -> Counters<'_> {
+        Counters(&self.stats)
+    }
+
     /// Sum of a kernel counter across CPUs. Index one of the `STAT_*` values
     /// from [`ttx_bpf_event`].
     pub fn stat(&self, index: u32) -> Result<u64, aya::maps::MapError> {
-        Ok(self.stats.get(&index, 0)?.iter().sum())
+        self.counters().stat(index)
+    }
+}
+
+/// A view of the kernel counters.
+#[derive(Clone, Copy)]
+pub struct Counters<'a>(&'a PerCpuArray<MapData, u64>);
+
+impl Counters<'_> {
+    /// Sum of a kernel counter across CPUs.
+    pub fn stat(&self, index: u32) -> Result<u64, aya::maps::MapError> {
+        Ok(self.0.get(&index, 0)?.iter().sum())
     }
 }
 

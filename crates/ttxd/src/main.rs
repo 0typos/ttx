@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ttx_bpf::Capture;
+use ttx_bpf::loader::Counters;
 use ttx_bpf_event::{ByteHeader, EVENT_VERSION, MetaEvent, STAT_BYTE_DROP, STAT_META_DROP, decode};
 
 use live::Live;
@@ -43,9 +44,22 @@ fn main() -> anyhow::Result<()> {
     let clock = Clock::now();
     let mut store = Store::open(&data_dir, boot_id, clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
+    // Consumed here and rewritten at a clean stop: a run that died may have
+    // taken a release off the ring without its frame reaching the disk.
+    let clean_file = data_dir.join(CLEAN_STOP);
+    let clean = read_counters(&clean_file);
+    match std::fs::remove_file(&clean_file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove {}", clean_file.display()));
+        }
+        _ => {}
+    }
+    if clean.is_none() {
+        store.forget_all().context("forget bindings")?;
+    }
     let live: SharedLive = Arc::new(Mutex::new(Live::default()));
     lock(&live)?.census(Path::new("/proc"));
-    let mut cap = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
+    let (mut cap, took_over) = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
     server::spawn(&ttx_api::socket_path(), Arc::clone(&live))?;
     install_signals();
     eprintln!(
@@ -68,9 +82,19 @@ fn main() -> anyhow::Result<()> {
     ];
     let mut totals = Written::default();
     let mut bad_version = 0u64;
-    let mut byte_drops = 0u64;
-    let mut meta_drops = 0u64;
+    // Pinned counters outlive the daemon, so a takeover continues from what
+    // the last run had accounted for. Sample before the first drain: a meta
+    // loss while the daemon was away ends the bindings before any is used.
+    let (mut byte_drops, mut meta_drops) = clean.filter(|_| took_over).unwrap_or((0, 0));
     let mut last_sync = Instant::now();
+    account_drops(
+        &cap,
+        &mut store,
+        &mut totals,
+        &mut byte_drops,
+        &mut meta_drops,
+    )?;
+    eprintln!("ttxd: {} terminals to resume", store.bindings());
 
     while !STOP.load(Ordering::SeqCst) {
         // SAFETY: fds is a valid, initialised array for the call.
@@ -81,7 +105,14 @@ fn main() -> anyhow::Result<()> {
                 return Err(err).context("poll");
             }
         }
-        drain(&mut cap, &mut store, &live, &mut totals, &mut bad_version)?;
+        drain(
+            &mut cap,
+            &mut store,
+            &live,
+            &mut totals,
+            &mut bad_version,
+            &mut meta_drops,
+        )?;
         account_drops(
             &cap,
             &mut store,
@@ -95,7 +126,14 @@ fn main() -> anyhow::Result<()> {
         }
     }
     // The rings are not pinned yet, so empty them completely before exit.
-    while drain(&mut cap, &mut store, &live, &mut totals, &mut bad_version)? {}
+    while drain(
+        &mut cap,
+        &mut store,
+        &live,
+        &mut totals,
+        &mut bad_version,
+        &mut meta_drops,
+    )? {}
     account_drops(
         &cap,
         &mut store,
@@ -104,9 +142,17 @@ fn main() -> anyhow::Result<()> {
         &mut meta_drops,
     )?;
     store.sync().context("final sync")?;
+    std::fs::write(&clean_file, format!("{byte_drops} {meta_drops}"))
+        .with_context(|| format!("write {}", clean_file.display()))?;
     eprintln!(
-        "ttxd: stopped; {} frames, {} terminals, {} skipped, byte drops {}, meta drops {}, bad version {}",
-        totals.frames, totals.terminals_seen, totals.skipped, byte_drops, meta_drops, bad_version
+        "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
+        totals.frames,
+        totals.terminals_seen,
+        totals.terminals_resumed,
+        totals.skipped,
+        byte_drops,
+        meta_drops,
+        bad_version
     );
     Ok(())
 }
@@ -121,6 +167,7 @@ fn drain(
     live: &SharedLive,
     totals: &mut Written,
     bad_version: &mut u64,
+    meta_drops: &mut u64,
 ) -> anyhow::Result<bool> {
     let mut live = lock(live)?;
     let mut budget = DRAIN_BUDGET;
@@ -141,8 +188,9 @@ fn drain(
     }
     let meta_exhausted = budget == 0;
     let mut budget = DRAIN_BUDGET;
+    let (ring, counters) = cap.bytes_and_counters();
     while budget > 0
-        && let Some(item) = cap.bytes().next()
+        && let Some(item) = ring.next()
     {
         budget -= 1;
         let Some(h) = decode::<ByteHeader>(&item) else {
@@ -159,6 +207,11 @@ fn drain(
             totals.skipped += 1;
             continue;
         };
+        // A resume is only sound if no release was lost up to now, and the
+        // per-pass sample cannot see a loss later than its own reading.
+        if store.would_resume(&h) {
+            account_meta_drops(counters, store, totals, meta_drops)?;
+        }
         let id = store.bytes(&h, data, totals).context("write byte frame")?;
         if id.is_some() {
             live.bytes(&h, store.time(h.ts_ns).unix_ns, id);
@@ -179,12 +232,28 @@ fn account_drops(
     let bytes = cap.stat(STAT_BYTE_DROP).context("read byte drop counter")?;
     store.byte_drops(bytes.saturating_sub(*byte_drops), totals)?;
     *byte_drops = bytes;
+    account_meta_drops(cap.counters(), store, totals, meta_drops)
+}
+
+fn account_meta_drops(
+    cap: Counters<'_>,
+    store: &mut Store,
+    totals: &mut Written,
+    meta_drops: &mut u64,
+) -> anyhow::Result<()> {
     let meta = cap.stat(STAT_META_DROP).context("read meta drop counter")?;
     if meta > *meta_drops {
         store.meta_gap(meta - *meta_drops, totals)?;
         *meta_drops = meta;
     }
     Ok(())
+}
+
+/// The byte and meta drop counts a clean stop recorded.
+fn read_counters(path: &Path) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (bytes, meta) = text.trim().split_once(' ')?;
+    Some((bytes.parse().ok()?, meta.parse().ok()?))
 }
 
 struct Options {
@@ -220,19 +289,26 @@ impl Options {
 /// Name of the file in the data directory recording which build pinned the
 /// current set (bpffs itself holds only BPF objects).
 const PINNED_OBJECT_ID: &str = "pinned-object-id";
+/// Written in the data directory after the final sync of a clean stop,
+/// holding the drop counts accounted for so far.
+const CLEAN_STOP: &str = "clean-stop";
 
 /// Take over a complete pinned set from the same build, or replace whatever
 /// is there. A set from another build (or of unknown origin) is drained
 /// into the store first so its ring contents are not lost, then unloaded.
+/// Returns whether the set was taken over; if not, there was a time with no
+/// hooks attached, and the store has forgotten every terminal.
 fn capture(
     pin_dir: Option<&Path>,
     data_dir: &Path,
     store: &mut Store,
     live: &SharedLive,
-) -> anyhow::Result<Capture> {
+) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
     let Some(dir) = pin_dir else {
-        return Capture::attach(object, None).context("load eBPF object");
+        store.forget_all().context("forget bindings")?;
+        let cap = Capture::attach(object, None).context("load eBPF object")?;
+        return Ok((cap, false));
     };
     let id = ttx_bpf::loader::object_id(object);
     let id_file = data_dir.join(PINNED_OBJECT_ID);
@@ -242,14 +318,22 @@ fn capture(
     match (Capture::pins_complete(dir), recorded) {
         (true, Some(recorded)) if recorded == id => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
-            return Capture::open(dir).context("open pinned maps");
+            return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
         (true, _) => {
             eprintln!("ttxd: pinned programs are from another build; draining and replacing");
             let mut old = Capture::open(dir).context("open old pinned maps")?;
             let mut totals = Written::default();
             let mut bad_version = 0;
-            while drain(&mut old, store, live, &mut totals, &mut bad_version)? {}
+            let mut meta_drops = old.stat(STAT_META_DROP).context("read meta drop counter")?;
+            while drain(
+                &mut old,
+                store,
+                live,
+                &mut totals,
+                &mut bad_version,
+                &mut meta_drops,
+            )? {}
             eprintln!(
                 "ttxd: drained {} frames from the old rings ({} bad version)",
                 totals.frames, bad_version
@@ -257,11 +341,14 @@ fn capture(
         }
         (false, _) => {}
     }
+    // From here until the new programs attach nothing is hooked, so a tty
+    // object may be released and its address reused unseen.
+    store.forget_all().context("forget bindings")?;
     Capture::unload(dir).context("remove stale pins")?;
     let cap = Capture::attach(object, Some(dir)).context("load and pin eBPF object")?;
     std::fs::write(&id_file, id.to_string())
         .with_context(|| format!("write {}", id_file.display()))?;
-    Ok(cap)
+    Ok((cap, false))
 }
 
 fn lock(live: &SharedLive) -> anyhow::Result<std::sync::MutexGuard<'_, Live>> {
