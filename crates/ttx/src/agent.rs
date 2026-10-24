@@ -24,13 +24,13 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Rotating;
 
-use crate::control::{self, Control};
-use crate::queue::{self, Queue};
 use crate::shell::{
     RawMode, Wake, env, exit_code, frame, openpty, pollfd, pts_index, read, reap, set_nonblocking,
     spool_dir, tcgetattr, winsize, write, write_all,
 };
-use crate::spool::Spool;
+use ttx_proxy::Spool;
+use ttx_proxy::control::{self, Control};
+use ttx_proxy::queue::{self, Queue};
 
 struct Running {
     pid: u32,

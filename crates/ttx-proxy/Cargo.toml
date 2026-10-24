@@ -1,0 +1,17 @@
+[package]
+name = "ttx-proxy"
+version = "0.1.0"
+description = "The owned terminal's recording core: spool, submission queue, and the daemon's control socket, without owning a process"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"
+ttx-api = { path = "../ttx-api" }
+ttx-frame = { path = "../ttx-frame" }
+ttx-log = { path = "../ttx-log" }
+ttx-model = { path = "../ttx-model" }
+
+[dev-dependencies]
+tempfile = "3"

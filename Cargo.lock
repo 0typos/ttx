@@ -1300,6 +1300,7 @@ dependencies = [
  "ttx-index",
  "ttx-log",
  "ttx-model",
+ "ttx-proxy",
  "ttx-render",
 ]
 
@@ -1390,6 +1391,18 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ttx-id",
+]
+
+[[package]]
+name = "ttx-proxy"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "ttx-api",
+ "ttx-frame",
+ "ttx-log",
+ "ttx-model",
 ]
 
 [[package]]

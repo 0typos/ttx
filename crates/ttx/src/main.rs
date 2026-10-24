@@ -34,12 +34,10 @@
 
 mod agent;
 mod client;
-mod control;
 mod export;
 mod ingest;
-mod queue;
 mod shell;
-mod spool;
+mod submit;
 
 use std::io::Write;
 use std::path::Path;
@@ -59,7 +57,7 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
     if args.first().is_some_and(|a| a == "run") {
-        let code = queue::run(&args[1..])?;
+        let code = submit::run(&args[1..])?;
         std::process::exit(code);
     }
     let result = match args.as_slice() {
@@ -69,7 +67,7 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "submissions" => ingest::submissions(rest),
         [cmd, rest @ ..] if cmd == "assert" => ingest::assert(rest),
         [cmd, rest @ ..] if cmd == "assertions" => ingest::assertions(rest),
-        [cmd, rest @ ..] if cmd == "submit" => queue::submit(rest),
+        [cmd, rest @ ..] if cmd == "submit" => submit::submit(rest),
         [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, rest),
         [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, rest),
         [cmd, rest @ ..] if cmd == "export" => export::export(rest),

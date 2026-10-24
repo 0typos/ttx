@@ -9,8 +9,6 @@
 //! out up to the client's limit. Injections are recorded as input with
 //! source `queue`, the principal, and the bytes.
 //!
-//!   ttx submit [--principal NAME] [--wait SECS] <terminal id> <text...>
-//!
 //! The socket is `$XDG_RUNTIME_DIR/ttx/<terminal id>.sock` (else
 //! `/tmp/ttx-<uid>/`), in a directory only the user can enter, and peers of
 //! another uid are refused as well.
@@ -23,7 +21,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
 use ttx_frame::Message;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_model::{Mark, Scanner};
@@ -172,22 +169,24 @@ pub struct Injection {
 }
 
 impl Queue {
-    pub fn open(path: &Path) -> anyhow::Result<Queue> {
-        let dir = path.parent().context("socket directory")?;
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    pub fn open(path: &Path) -> std::io::Result<Queue> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("socket path has no directory"))?;
+        std::fs::create_dir_all(dir)?;
         // On the /tmp fallback another user could have planted it.
         let meta = std::fs::symlink_metadata(dir)?;
         // SAFETY: getuid cannot fail.
         let me = unsafe { libc::getuid() };
-        anyhow::ensure!(
-            meta.is_dir() && std::os::unix::fs::MetadataExt::uid(&meta) == me,
-            "{} is not a directory of ours",
-            dir.display()
-        );
+        if !(meta.is_dir() && std::os::unix::fs::MetadataExt::uid(&meta) == me) {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory of ours",
+                dir.display()
+            )));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let _ = std::fs::remove_file(path);
-        let listener =
-            UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+        let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
         Ok(Queue {
             listener,
@@ -490,101 +489,6 @@ fn same_uid(stream: &UnixStream) -> bool {
     };
     // SAFETY: getuid cannot fail.
     rc == 0 && cred.uid == unsafe { libc::getuid() }
-}
-
-/// `ttx submit`.
-pub fn submit(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx submit [--principal NAME] [--wait SECS] <terminal id> <text...>";
-    let (mut req, rest) = flags(args)?;
-    let [terminal, words @ ..] = rest else {
-        anyhow::bail!(usage);
-    };
-    anyhow::ensure!(!words.is_empty(), usage);
-    req.text = words.join(" ");
-    let r = ask(terminal, &req)?;
-    if r.typed {
-        Ok(())
-    } else {
-        anyhow::bail!("refused: {}", r.refused)
-    }
-}
-
-/// `ttx run [--principal NAME] [--wait SECS] <terminal id> -- <argv...>`:
-/// execute an exact argv on an agent-owned terminal, wait for it, and
-/// leave with its exit code.
-pub fn run(args: &[String]) -> anyhow::Result<i32> {
-    let usage = "usage: ttx run [--principal NAME] [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>";
-    let (mut req, rest) = flags(args)?;
-    let [terminal, sep, argv @ ..] = rest else {
-        anyhow::bail!(usage);
-    };
-    anyhow::ensure!(sep == "--" && !argv.is_empty(), usage);
-    req.argv = argv.to_vec();
-    req.cwd = std::env::current_dir()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let r = ask(terminal, &req)?;
-    if r.typed {
-        return Ok(r.exit_code);
-    }
-    // Not run: 127 when there was nothing to run, 125 otherwise, so a
-    // caller can tell these from the command's own failures (as env(1)).
-    eprintln!("ttx: refused: {}", r.refused);
-    Ok(if r.refused.contains("not found") {
-        127
-    } else {
-        125
-    })
-}
-
-fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String])> {
-    let mut req = Submit {
-        principal: std::env::var("TTX_PRINCIPAL").unwrap_or_else(|_| "local".into()),
-        wait_ms: 10_000,
-        ..Submit::default()
-    };
-    let mut rest = args;
-    loop {
-        match rest {
-            [flag, v, more @ ..] if flag == "--principal" => {
-                req.principal.clone_from(v);
-                rest = more;
-            }
-            [flag, v, more @ ..] if flag == "--env" => {
-                anyhow::ensure!(v.contains('='), "--env takes NAME=value");
-                req.env.push(v.clone());
-                rest = more;
-            }
-            [flag, v, more @ ..] if flag == "--wait" => {
-                let secs: f64 = v.parse().context("--wait takes seconds")?;
-                req.wait_ms = (secs * 1000.0) as u32;
-                rest = more;
-            }
-            _ => return Ok((req, rest)),
-        }
-    }
-}
-
-fn ask(terminal: &str, req: &Submit) -> anyhow::Result<Reply> {
-    let path = socket_path(terminal);
-    let mut s = UnixStream::connect(&path).with_context(|| {
-        format!(
-            "connect to {} (is the terminal owned and open?)",
-            path.display()
-        )
-    })?;
-    let msg = req.encode_to_vec();
-    s.write_all(
-        &u32::try_from(msg.len())
-            .context("request too long")?
-            .to_le_bytes(),
-    )?;
-    s.write_all(&msg)?;
-    let mut len = [0u8; 4];
-    s.read_exact(&mut len).context("no reply")?;
-    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
-    s.read_exact(&mut body)?;
-    Reply::decode(body.as_slice()).context("bad reply")
 }
 
 #[cfg(test)]

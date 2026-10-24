@@ -33,9 +33,9 @@ use ttx_id::Id;
 
 use ttx_log::Rotating;
 
-use crate::control::{self, Control};
-use crate::queue::{self, Line, Queue};
-use crate::spool::Spool;
+use ttx_proxy::Spool;
+use ttx_proxy::control::{self, Control};
+use ttx_proxy::queue::{self, Line, Queue};
 
 const ICANON: u32 = libc::ICANON;
 const ECHO: u32 = libc::ECHO;
