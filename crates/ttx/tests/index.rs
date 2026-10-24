@@ -92,6 +92,15 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     let hits = ttx(&["search", "--db", db, "widget-frobnicator"]);
     assert!(hits.contains("[widget-frobnicator]"), "{hits}");
     assert!(hits.contains("under: make check"), "{hits}");
+    // The hit says where to replay from, and that replay shows it.
+    let replay = hits
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("replay: ttx cat --from "))
+        .expect("a replay line");
+    let offset = replay.split_whitespace().next().expect("offset");
+    let seg = dir.join(format!("{segment}.seg"));
+    let shown = ttx(&["cat", "--from", offset, seg.to_str().expect("utf-8")]);
+    assert!(shown.contains("widget-frobnicator"), "{shown}");
 
     // A rejected boundary stays rejected through a re-derivation.
     let id = line.split_whitespace().next().expect("id");
@@ -301,7 +310,8 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
         dirs[1].to_str().expect("utf-8"),
     ]);
     let hits = ttx(&["search", "--db", db, "seen-twice"]);
-    assert_eq!(hits.lines().count(), 1, "{hits}");
+    let hit_lines = hits.lines().filter(|l| !l.starts_with(' ')).count();
+    assert_eq!(hit_lines, 1, "{hits}");
     assert!(
         hits.contains(&owned.to_string()),
         "the spool's copy: {hits}"

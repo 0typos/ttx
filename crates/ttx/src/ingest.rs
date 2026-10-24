@@ -90,6 +90,14 @@ pub fn search(args: &[String]) -> anyhow::Result<()> {
         if let Some(cmd) = &h.command {
             writeln!(out, "    under: {}", crate::client::clean(cmd))?;
         }
+        if let Some((segment, offset)) = h.seen.from {
+            writeln!(
+                out,
+                "    replay: ttx cat --from {offset} <dir>/{}/{}.seg",
+                crate::client::clean(&h.seen.terminal),
+                Id::from_bytes(segment)
+            )?;
+        }
     }
     Ok(())
 }
@@ -545,6 +553,7 @@ fn render(
                 }
                 Some(Body::Output(o)) => {
                     last = at;
+                    chunks.frame(segment, offset);
                     // Keys and their return often arrive in one read, before
                     // the echo: the submitted line is read just before the
                     // first line feed that leaves it.
@@ -803,6 +812,10 @@ struct Chunks<'a> {
     lines: Vec<String>,
     first: u64,
     last: u64,
+    /// Where the next chunk's lines began: the first output frame after the
+    /// last chunk was cut, and the frame being read now.
+    from: Option<([u8; 16], u64)>,
+    current: Option<([u8; 16], u64)>,
     out: Vec<(Seen, String)>,
 }
 
@@ -814,7 +827,18 @@ impl<'a> Chunks<'a> {
             lines: Vec::new(),
             first: 0,
             last: 0,
+            from: None,
+            current: None,
             out: Vec::new(),
+        }
+    }
+
+    /// An output frame at (segment, offset) is about to be rendered.
+    fn frame(&mut self, segment: Id, offset: u64) {
+        let at = (segment.to_bytes(), offset);
+        self.current = Some(at);
+        if self.from.is_none() {
+            self.from = Some(at);
         }
     }
 
@@ -856,9 +880,12 @@ impl<'a> Chunks<'a> {
                 kind: kind.to_owned(),
                 first_unix_ns: self.first,
                 last_unix_ns: self.last,
+                from: self.from,
             },
             text,
         ));
+        // Lines still to come may have been printed by the current frame.
+        self.from = self.current;
     }
 
     fn finish(mut self) -> Vec<(Seen, String)> {

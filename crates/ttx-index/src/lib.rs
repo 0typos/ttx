@@ -21,6 +21,8 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
 }
 
+const SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
     id INTEGER PRIMARY KEY,
@@ -35,7 +37,9 @@ CREATE TABLE IF NOT EXISTS chunk_refs (
     terminal TEXT NOT NULL,
     kind TEXT NOT NULL,
     first_unix_ns INTEGER NOT NULL,
-    last_unix_ns INTEGER NOT NULL
+    last_unix_ns INTEGER NOT NULL,
+    from_segment BLOB,
+    from_offset INTEGER
 );
 CREATE INDEX IF NOT EXISTS chunk_refs_chunk ON chunk_refs(chunk);
 CREATE INDEX IF NOT EXISTS chunk_refs_terminal ON chunk_refs(terminal);
@@ -78,6 +82,9 @@ pub struct Seen {
     pub kind: String,
     pub first_unix_ns: u64,
     pub last_unix_ns: u64,
+    /// The output frame to replay from: segment id and byte offset (from
+    /// the frame after the previous chunk's, where these lines began).
+    pub from: Option<([u8; 16], u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +157,17 @@ impl Index {
         conn.busy_timeout(Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // The index is derived: an older layout is dropped and rebuilt by
+        // the next `ttx index`, never migrated.
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
+                 DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
+                 DROP TABLE IF EXISTS submissions; DROP TABLE IF EXISTS ingested;",
+            )?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
         conn.execute_batch(SCHEMA)?;
         Ok(Index { conn })
     }
@@ -236,14 +254,17 @@ impl Index {
                 }
             };
             tx.execute(
-                "INSERT INTO chunk_refs(chunk, terminal, kind, first_unix_ns, last_unix_ns)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO chunk_refs(chunk, terminal, kind, first_unix_ns, last_unix_ns,
+                    from_segment, from_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     id,
                     seen.terminal,
                     seen.kind,
                     sql_u64(seen.first_unix_ns),
-                    sql_u64(seen.last_unix_ns)
+                    sql_u64(seen.last_unix_ns),
+                    seen.from.map(|(s, _)| s.to_vec()),
+                    seen.from.map(|(_, o)| sql_u64(o))
                 ],
             )?;
         }
@@ -347,6 +368,7 @@ impl Index {
         let mut stmt = self.conn.prepare(
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
+                    r.from_segment, r.from_offset,
                     (SELECT cm.text FROM commands cm
                      WHERE r.kind = 'committed'
                        AND cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
@@ -369,10 +391,17 @@ impl Index {
                         kind: r.get(1)?,
                         first_unix_ns: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
                         last_unix_ns: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                        from: match (r.get::<_, Option<Vec<u8>>>(6)?, r.get::<_, Option<i64>>(7)?) {
+                            (Some(s), Some(o)) => s
+                                .try_into()
+                                .ok()
+                                .map(|s: [u8; 16]| (s, u64::try_from(o).unwrap_or(0))),
+                            _ => None,
+                        },
                     },
                     snippet: r.get(4)?,
                     hash: hash.try_into().unwrap_or([0; 32]),
-                    command: r.get(6)?,
+                    command: r.get(8)?,
                 })
             },
         )?;
@@ -400,6 +429,7 @@ mod tests {
             kind: "committed".into(),
             first_unix_ns: t,
             last_unix_ns: t + 1,
+            from: None,
         }
     }
 

@@ -25,6 +25,8 @@
 //!   ttx tree                    the same, with each terminal's processes
 //!   ttx dump <segment.seg>...   one line per frame
 //!   ttx cat  <segment.seg>...   the output bytes, raw, to stdout
+//!   ttx cat --from <offset> <segment.seg>
+//!                               the same from one frame on (a search hit's)
 //!
 //! Several segments are read in the order given (segment ids sort by time,
 //! so a shell glob gives the right order).
@@ -76,11 +78,15 @@ fn main() -> anyhow::Result<()> {
         [cmd, paths @ ..] if cmd == "dump" && !paths.is_empty() => {
             paths.iter().try_for_each(|p| dump(Path::new(p)))
         }
+        [cmd, flag, offset, path] if cmd == "cat" && flag == "--from" => {
+            let offset: u64 = offset.parse().context("--from takes a byte offset")?;
+            cat_from(Path::new(path), offset)
+        }
         [cmd, paths @ ..] if cmd == "cat" && !paths.is_empty() => {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--principal NAME] [--wait SECS] <terminal> <text...> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--principal NAME] [--wait SECS] <terminal> <text...> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
@@ -115,6 +121,22 @@ fn dump(path: &Path) -> anyhow::Result<()> {
             ttx_frame::kind(&frame),
             describe(&frame)
         )?;
+    }
+    Ok(())
+}
+
+/// Output from the frame at `offset` on: where a search hit's text was
+/// printed (`ttx search` names the segment and offset).
+fn cat_from(path: &Path, offset: u64) -> anyhow::Result<()> {
+    let reader =
+        Reader::open_at(path, offset).with_context(|| format!("open {}", path.display()))?;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for payload in reader {
+        let payload = payload.context("read frame")?;
+        if let Some(Body::Output(o)) = ttx_frame::decode(&payload).context("decode frame")?.body {
+            out.write_all(&o.data)?;
+        }
     }
     Ok(())
 }
