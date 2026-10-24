@@ -316,3 +316,29 @@ fn tmux_starts_a_session_and_exits() {
         "[exited]",
     );
 }
+
+#[test]
+fn zellij_starts_a_session_and_quits() {
+    let found = std::process::Command::new("sh")
+        .args(["-c", "command -v zellij"])
+        .output()
+        .expect("sh");
+    let zellij = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+    if zellij.is_empty() {
+        eprintln!("zellij not installed; skipped");
+        return;
+    }
+    // zellij's status bars carry the session name and clock: only the
+    // primary screen it leaves behind is compared.
+    same_primary(
+        &[&zellij, "options", "--default-shell", "/bin/sh"],
+        &[
+            Wait(1500),
+            Type(b"echo in-zellij\r"),
+            Wait(300),
+            Type(b"\x11"),
+            Wait(800),
+        ],
+        "Bye from Zellij!",
+    );
+}
