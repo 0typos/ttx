@@ -105,6 +105,24 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
     let again = ttx(&["commands", "--db", db]);
     assert!(again.contains("asserted"), "{again}");
+
+    // Retracting the reject brings the marked command back beside the split.
+    let made = ttx(&["assertions", "--db", db]);
+    let reject = made
+        .lines()
+        .find(|l| l.contains("reject"))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("the reject");
+    ttx(&["assert", "--db", db, "retract", reject, "wrong call"]);
+    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
+    let back = ttx(&["commands", "--db", db]);
+    assert!(back.contains("osc133"), "{back}");
+    let made = ttx(&["assertions", "--db", db]);
+    assert!(
+        made.lines()
+            .any(|l| l.contains("reject") && l.contains("superseded")),
+        "{made}"
+    );
 }
 
 #[test]

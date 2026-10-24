@@ -13,6 +13,9 @@
 //!   ttx submissions [--db P]    the latest returns, with ids
 //!   ttx assert [--db P] reject|merge <command> | split <submission> [reason]
 //!                               correct a derived command; re-index to apply
+//!   ttx assert [--db P] retract <assertion> [reason]
+//!                               withdraw a correction (it stays on record)
+//!   ttx assertions [--db P]     every correction made, with ids
 //!   ttx submit [--principal N] [--wait S] <terminal> <text...>
 //!                               type a line into an owned terminal when clear
 //!   ttx untrack [ptsN] [why]    stop capturing a terminal (your own by default)
@@ -31,6 +34,7 @@
 
 mod agent;
 mod client;
+mod control;
 mod export;
 mod ingest;
 mod queue;
@@ -64,6 +68,7 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "commands" => ingest::commands(rest),
         [cmd, rest @ ..] if cmd == "submissions" => ingest::submissions(rest),
         [cmd, rest @ ..] if cmd == "assert" => ingest::assert(rest),
+        [cmd, rest @ ..] if cmd == "assertions" => ingest::assertions(rest),
         [cmd, rest @ ..] if cmd == "submit" => queue::submit(rest),
         [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, rest),
         [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, rest),

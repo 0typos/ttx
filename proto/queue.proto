@@ -18,6 +18,8 @@ message Submit {
   // execute on the terminal, and its working directory; `text` is unused.
   repeated string argv = 4;
   string cwd = 5;
+  // `NAME=value` pairs set for the command on top of the proxy's own.
+  repeated string env = 6;
 }
 
 message Reply {

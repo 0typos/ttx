@@ -148,11 +148,38 @@ pub fn submissions(args: &[String]) -> anyhow::Result<()> {
 /// re-index to see it applied.
 pub fn assert(args: &[String]) -> anyhow::Result<()> {
     let (db, rest) = db_arg(args)?;
-    let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason]";
+    let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason] | retract <assertion id> [reason]";
     let [verb, id, reason @ ..] = rest.as_slice() else {
         anyhow::bail!(usage);
     };
     let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
+    if verb == "retract" {
+        let dir = assertions_dir(&db);
+        let all = assertion_frames(&dir);
+        let target = all
+            .iter()
+            .find(|a| a.id == id.to_bytes())
+            .cloned()
+            .with_context(|| format!("no assertion {id}"))?;
+        // A retraction is final: to undo one, assert again.
+        anyhow::ensure!(
+            target.kind() != v1::assertion::Kind::Retract,
+            "{id} is a retraction; assert again instead of retracting it"
+        );
+        anyhow::ensure!(
+            !all.iter().any(|a| a.supersedes == target.id),
+            "{id} is already superseded"
+        );
+        let retract = v1::Assertion {
+            kind: v1::assertion::Kind::Retract.into(),
+            supersedes: target.id.clone(),
+            reason: reason.join(" "),
+            // SAFETY: getuid cannot fail.
+            uid: unsafe { libc::getuid() },
+            ..target
+        };
+        return append_assertion(&dir, retract, "retract", id);
+    }
     let idx = open(&db)?;
     let (kind, at) = match verb.as_str() {
         "reject" | "merge" => {
@@ -178,7 +205,25 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
     let terminal: Id = terminal
         .parse()
         .map_err(|e| anyhow::anyhow!("terminal {terminal}: {e:?}"))?;
-    let mut log = ttx_log::Rotating::open(&assertions_dir(&db))?;
+    let assertion = v1::Assertion {
+        kind: kind.into(),
+        terminal: terminal.to_bytes().to_vec(),
+        segment: at.segment.to_vec(),
+        offset: at.offset,
+        byte: at.byte,
+        // SAFETY: getuid cannot fail.
+        uid: unsafe { libc::getuid() },
+        reason: reason.join(" "),
+        ..v1::Assertion::default()
+    };
+    append_assertion(&assertions_dir(&db), assertion, verb, id)
+}
+
+/// Give `a` an id and append it to the log.
+fn append_assertion(dir: &Path, mut a: v1::Assertion, verb: &str, about: Id) -> anyhow::Result<()> {
+    let made = Id::now();
+    a.id = made.to_bytes().to_vec();
+    let mut log = ttx_log::Rotating::open(dir)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
@@ -187,20 +232,11 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
             mono_ns: 0,
             unix_ns: now,
         }),
-        body: Some(Body::Assertion(v1::Assertion {
-            kind: kind.into(),
-            terminal: terminal.to_bytes().to_vec(),
-            segment: at.segment.to_vec(),
-            offset: at.offset,
-            byte: at.byte,
-            // SAFETY: getuid cannot fail.
-            uid: unsafe { libc::getuid() },
-            reason: reason.join(" "),
-        })),
+        body: Some(Body::Assertion(a)),
     };
     log.append(Some(now / 1_000_000), &ttx_frame::encode(&frame))?;
     log.sync()?;
-    eprintln!("ttx: asserted {verb} at {id}; run `ttx index` to apply");
+    eprintln!("ttx: assertion {made}: {verb} {about}; run `ttx index` to apply");
     Ok(())
 }
 
@@ -209,9 +245,9 @@ fn assertions_dir(db: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("assertions"), |d| d.join("assertions"))
 }
 
-/// Every assertion in the log, by terminal, in the order made.
-fn read_assertions(dir: &Path) -> HashMap<String, Vec<Assert>> {
-    let mut out: HashMap<String, Vec<Assert>> = HashMap::new();
+/// Every assertion frame in the log, in the order made.
+fn assertion_frames(dir: &Path) -> Vec<v1::Assertion> {
+    let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
     };
@@ -226,36 +262,115 @@ fn read_assertions(dir: &Path) -> HashMap<String, Vec<Assert>> {
         };
         for payload in reader {
             let Ok(payload) = payload else { break };
-            let Ok(v1::Frame {
+            if let Ok(v1::Frame {
                 body: Some(Body::Assertion(a)),
                 ..
             }) = ttx_frame::decode(&payload)
-            else {
-                continue;
-            };
-            let (Ok(t), Ok(seg)) = (
-                <[u8; 16]>::try_from(a.terminal.as_slice()),
-                <[u8; 16]>::try_from(a.segment.as_slice()),
-            ) else {
-                continue;
-            };
-            let at = Coord {
-                segment: Id::from_bytes(seg),
-                offset: a.offset,
-                byte: a.byte,
-            };
-            let assert = match a.kind() {
-                v1::assertion::Kind::Reject => Assert::Reject(at),
-                v1::assertion::Kind::Split => Assert::Split(at),
-                v1::assertion::Kind::Merge => Assert::Merge(at),
-                v1::assertion::Kind::Unknown => continue,
-            };
-            out.entry(Id::from_bytes(t).to_string())
-                .or_default()
-                .push(assert);
+            {
+                out.push(a);
+            }
         }
     }
     out
+}
+
+/// The assertions in force, by terminal, in the order made: those no later
+/// assertion supersedes.
+fn read_assertions(dir: &Path) -> Assertions {
+    let all = assertion_frames(dir);
+    // How many were made about each terminal and the last one's id: the
+    // re-derivation key, which a pruned log cannot leave unchanged.
+    let mut made: HashMap<String, String> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for a in &all {
+        if let Ok(t) = <[u8; 16]>::try_from(a.terminal.as_slice()) {
+            let t = Id::from_bytes(t).to_string();
+            let n = counts.entry(t.clone()).or_default();
+            *n += 1;
+            let last = <[u8; 16]>::try_from(a.id.as_slice())
+                .map_or_else(|_| "-".to_owned(), |b| Id::from_bytes(b).to_string());
+            made.insert(t, format!("{n} to {last}"));
+        }
+    }
+    let superseded: std::collections::HashSet<Vec<u8>> = all
+        .iter()
+        .filter(|a| !a.supersedes.is_empty())
+        .map(|a| a.supersedes.clone())
+        .collect();
+    let mut out: HashMap<String, Vec<Assert>> = HashMap::new();
+    for a in all {
+        if !a.id.is_empty() && superseded.contains(&a.id) {
+            continue;
+        }
+        let (Ok(t), Ok(seg)) = (
+            <[u8; 16]>::try_from(a.terminal.as_slice()),
+            <[u8; 16]>::try_from(a.segment.as_slice()),
+        ) else {
+            continue;
+        };
+        let at = Coord {
+            segment: Id::from_bytes(seg),
+            offset: a.offset,
+            byte: a.byte,
+        };
+        let assert = match a.kind() {
+            v1::assertion::Kind::Reject => Assert::Reject(at),
+            v1::assertion::Kind::Split => Assert::Split(at),
+            v1::assertion::Kind::Merge => Assert::Merge(at),
+            v1::assertion::Kind::Retract | v1::assertion::Kind::Unknown => continue,
+        };
+        out.entry(Id::from_bytes(t).to_string())
+            .or_default()
+            .push(assert);
+    }
+    Assertions {
+        in_force: out,
+        made,
+    }
+}
+
+/// The assertions in force per terminal, and how many were ever made
+/// about it (retractions included), which keys re-derivation.
+#[derive(Default)]
+struct Assertions {
+    in_force: HashMap<String, Vec<Assert>>,
+    made: HashMap<String, String>,
+}
+
+/// `ttx assertions [--db PATH]`: every assertion made, with its id, and
+/// whether a later one withdrew or replaced it.
+pub fn assertions(args: &[String]) -> anyhow::Result<()> {
+    let (db, rest) = db_arg(args)?;
+    anyhow::ensure!(rest.is_empty(), "usage: ttx assertions [--db PATH]");
+    let all = assertion_frames(&assertions_dir(&db));
+    let superseded: std::collections::HashSet<Vec<u8>> = all
+        .iter()
+        .filter(|a| !a.supersedes.is_empty())
+        .map(|a| a.supersedes.clone())
+        .collect();
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    let id = |b: &[u8]| {
+        <[u8; 16]>::try_from(b).map_or_else(|_| "-".to_owned(), |b| Id::from_bytes(b).to_string())
+    };
+    for a in &all {
+        let state = if superseded.contains(&a.id) {
+            "superseded"
+        } else {
+            "in force"
+        };
+        writeln!(
+            out,
+            "{}  {:<8} {:<11} terminal {}  uid {}  {}",
+            id(&a.id),
+            format!("{:?}", a.kind()).to_lowercase(),
+            state,
+            id(&a.terminal),
+            a.uid,
+            crate::client::clean(&a.reason)
+        )?;
+    }
+    Ok(())
 }
 
 /// Each word as a literal FTS5 string, so punctuation (`-`, `:`, `.`)
@@ -304,7 +419,7 @@ fn ingest(
     dir: &Path,
     host: &Host,
     owned: &std::collections::HashSet<(String, u32)>,
-    asserts: &HashMap<String, Vec<Assert>>,
+    assertions: &Assertions,
 ) -> anyhow::Result<bool> {
     let terminal = dir
         .file_name()
@@ -312,7 +427,15 @@ fn ingest(
         .context("terminal directory name")?
         .to_owned();
     let facts = host.facts.get(&terminal).map_or(&[][..], Vec::as_slice);
-    let asserts = asserts.get(&terminal).map_or(&[][..], Vec::as_slice);
+    let asserts = assertions
+        .in_force
+        .get(&terminal)
+        .map_or(&[][..], Vec::as_slice);
+    let made = assertions
+        .made
+        .get(&terminal)
+        .cloned()
+        .unwrap_or_else(|| "0".into());
     let mut segments: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
@@ -324,7 +447,7 @@ fn ingest(
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
-        asserts.len()
+        made
     ))
     .chain(segments.iter().map(|p| {
         let len = fs::metadata(p).map_or(0, |m| m.len());

@@ -33,6 +33,7 @@ use ttx_id::Id;
 
 use ttx_log::Rotating;
 
+use crate::control::{self, Control};
 use crate::queue::{self, Line, Queue};
 use crate::spool::Spool;
 
@@ -135,6 +136,15 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
         withholding: false,
         pending: Vec::new(),
         eofs_owed: 0,
+        control: match Control::open() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("ttx: no control socket for the daemon: {e}");
+                None
+            }
+        },
+        last_keyboard: false,
+        paused: false,
     };
     let status = match raw {
         Ok(_raw) => relay.run(pid, &wake),
@@ -198,6 +208,12 @@ struct Relay {
     /// After a piped stdin ends: end-of-file characters still to send,
     /// one now and one on each later change of the slave's line flags.
     eofs_owed: u8,
+    /// The daemon's way in: attestation and untrack.
+    control: Option<Control>,
+    /// The most recent input came from the keyboard (not the queue).
+    last_keyboard: bool,
+    /// Untracked by the daemon: bytes are relayed but not recorded.
+    paused: bool,
     /// Input admitted but not yet taken by the slave.
     pending: Vec<u8>,
 }
@@ -238,6 +254,10 @@ impl Relay {
             ];
             if let Some(q) = &self.queue {
                 fds.extend(q.fds().map(|(fd, ev)| pollfd(fd, ev)));
+            }
+            let ci = fds.len();
+            if let Some(c) = &self.control {
+                fds.push(pollfd(c.fd(), libc::POLLIN));
             }
             // Once the command has exited, drain what it left and stop; a
             // queued line waiting for the prompt is retried every 50 ms.
@@ -292,11 +312,13 @@ impl Relay {
                             // hangs up the command.
                             break;
                         }
-                        self.spool.record(frame(Body::Output(v1::Output {
-                            data: buf[..n].to_vec(),
-                            total: u32::try_from(n).unwrap_or(u32::MAX),
-                            ..v1::Output::default()
-                        })));
+                        if !self.paused {
+                            self.spool.record(frame(Body::Output(v1::Output {
+                                data: buf[..n].to_vec(),
+                                total: u32::try_from(n).unwrap_or(u32::MAX),
+                                ..v1::Output::default()
+                            })));
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     // EIO: every slave descriptor is closed.
@@ -328,10 +350,13 @@ impl Relay {
 
             // Only when a client knocked or is waiting: the queue costs the
             // relay nothing otherwise.
-            if fds[3..].iter().any(|f| f.revents != 0)
+            if fds[3..ci].iter().any(|f| f.revents != 0)
                 || self.queue.as_ref().is_some_and(Queue::busy)
             {
                 self.serve_queue();
+            }
+            if fds.get(ci).is_some_and(|f| f.revents != 0) {
+                self.serve_control();
             }
 
             if !self.pending.is_empty() && fds[0].revents & libc::POLLOUT != 0 {
@@ -345,6 +370,32 @@ impl Relay {
             }
         }
         Ok(status)
+    }
+
+    /// The daemon's questions and orders (see `control`).
+    fn serve_control(&mut self) {
+        let Some(c) = self.control.take() else { return };
+        c.serve(|op, arg| match op {
+            control::ATTEST => {
+                // SAFETY: tcgetpgrp on the master reports the slave's foreground.
+                let fg = unsafe { libc::tcgetpgrp(self.master()) };
+                self.last_keyboard && control::in_group(arg, fg)
+            }
+            control::PAUSE | control::RESUME => {
+                let pause = op == control::PAUSE;
+                if pause != self.paused {
+                    self.spool.record(frame(Body::Marker(v1::Marker {
+                        kind: if pause { "untracked" } else { "tracked" }.into(),
+                        reason: "the daemon changed tracking".into(),
+                        ..v1::Marker::default()
+                    })));
+                    self.paused = pause;
+                }
+                true
+            }
+            _ => false,
+        });
+        self.control = Some(c);
     }
 
     /// Type a queued line if the line is clear, recording it with its
@@ -376,13 +427,15 @@ impl Relay {
         };
         let len = u32::try_from(inj.bytes.len()).unwrap_or(u32::MAX);
         self.pending.extend_from_slice(&inj.bytes);
+        self.last_keyboard = false;
         self.spool.record(frame(Body::Input(v1::Input {
             total: len,
             len,
             enters: 1,
             source: v1::Source::Queue.into(),
             principal: inj.principal,
-            admitted: inj.bytes,
+            // Untracked: the queued line is not kept either.
+            admitted: if self.paused { Vec::new() } else { inj.bytes },
             ..v1::Input::default()
         })));
     }
@@ -390,6 +443,12 @@ impl Relay {
     /// Queue keyboard bytes for the slave and record their counts, or one
     /// marker for a whole no-echo prompt.
     fn admit(&mut self, data: &[u8]) {
+        // Attestable once a line is submitted from the keyboard: replies
+        // the outer terminal sends (focus reports, DA, colours) carry no
+        // return, so a program cannot provoke one to pass as typing.
+        if data.iter().any(|&b| b == b'\r' || b == b'\n') {
+            self.last_keyboard = true;
+        }
         self.line.keys();
         self.note_state();
         self.pending.extend_from_slice(data);
@@ -417,7 +476,9 @@ impl Relay {
                 ..v1::Input::default()
             }
         };
-        self.spool.record(frame(Body::Input(input)));
+        if !self.paused {
+            self.spool.record(frame(Body::Input(input)));
+        }
     }
 
     /// Record the slave's line flags and size when either changed.
@@ -440,7 +501,9 @@ impl Relay {
                 self.eofs_owed -= 1;
             }
             self.state = Some(state);
-            self.spool.record(frame(Body::State(state)));
+            if !self.paused {
+                self.spool.record(frame(Body::State(state)));
+            }
         }
     }
 }

@@ -174,3 +174,105 @@ fn a_command_that_ignores_the_hangup_does_not_keep_the_terminal_open() {
         Some(128 + libc::SIGKILL)
     );
 }
+
+#[test]
+fn env_overrides_apply_and_the_last_value_wins() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("run");
+    let (agent, id) = agent(&spool, &runtime, Stdio::piped());
+    let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args([
+            "run",
+            "--env",
+            "GREETING=hi",
+            "--env",
+            "GREETING=hej",
+            &id,
+            "--",
+        ])
+        .args(["sh", "-c", "echo \"[$GREETING]\""])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .expect("ttx run");
+    assert_eq!(out.status.code(), Some(0));
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(i32::try_from(agent.id()).expect("pid"), libc::SIGTERM) };
+    let shown = agent.wait_with_output().expect("wait").stdout;
+    assert!(String::from_utf8_lossy(&shown).contains("[hej]"));
+}
+
+#[test]
+fn a_run_that_goes_away_cancels_its_command() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("run");
+    let (mut agent, id) = agent(&spool, &runtime, Stdio::null());
+    let mut client = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["run", &id, "--", "sleep", "600"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .spawn()
+        .expect("ttx run");
+    // Wait until the command is recorded as started, then drop the client.
+    let started = Instant::now();
+    while !exits_and_execs(&spool.join(&id))
+        .iter()
+        .any(|k| k == "exec sleep")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "sleep never started"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.kill().expect("kill client");
+    client.wait().expect("reap client");
+    let start = Instant::now();
+    let next = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["run", "--wait", "5", &id, "--", "/bin/true"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .expect("ttx run");
+    assert_eq!(next.status.code(), Some(0));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(i32::try_from(agent.id()).expect("pid"), libc::SIGTERM) };
+    agent.wait().expect("wait");
+    let kinds = exits_and_execs(&spool.join(&id));
+    // sleep ended by the hangup (wait status 1 = SIGHUP).
+    assert!(kinds.contains(&"exit sleep 0x1".to_owned()), "{kinds:?}");
+}
+
+/// "exec <comm>" and "exit <comm> <status>" for every exec and exit frame.
+fn exits_and_execs(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries {
+        let p = e.expect("entry").path();
+        if p.extension().is_some_and(|x| x == "seg") {
+            // A live segment's header may still be in the writer's buffer.
+            let Ok(reader) = Reader::open(&p) else {
+                continue;
+            };
+            for f in reader.map_while(Result::ok) {
+                match ttx_frame::decode(&f).map(|f| f.body) {
+                    Ok(Some(Body::Exec(e))) => {
+                        out.push(format!(
+                            "exec {}",
+                            e.process.map(|p| p.comm).unwrap_or_default()
+                        ));
+                    }
+                    Ok(Some(Body::Exit(e))) => out.push(format!(
+                        "exit {} {:#x}",
+                        e.process.map(|p| p.comm).unwrap_or_default(),
+                        e.exit_code
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}

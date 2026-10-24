@@ -24,6 +24,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Rotating;
 
+use crate::control::{self, Control};
 use crate::queue::{self, Queue};
 use crate::shell::{
     RawMode, Wake, env, exit_code, frame, openpty, pollfd, pts_index, read, reap, set_nonblocking,
@@ -35,6 +36,8 @@ struct Running {
     pid: u32,
     comm: String,
     client: UnixStream,
+    /// When the client hung up and the command was told to stop.
+    cancelled: Option<std::time::Instant>,
 }
 
 pub fn run() -> anyhow::Result<i32> {
@@ -78,6 +81,9 @@ pub fn run() -> anyhow::Result<i32> {
     let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
     set_nonblocking(master.as_raw_fd())?;
 
+    let control = Control::open().context("control socket")?;
+    // Untracked, it relays without recording.
+    let mut paused = false;
     let mut running: Option<Running> = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut stdin_open = true;
@@ -115,6 +121,13 @@ pub fn run() -> anyhow::Result<i32> {
             ),
         ];
         fds.extend(queue.fds().map(|(fd, ev)| pollfd(fd, ev)));
+        let ci = fds.len();
+        fds.push(pollfd(control.fd(), libc::POLLIN));
+        // The client waiting on the running command: its hangup cancels it.
+        let ri = fds.len();
+        if let Some(r) = running.as_ref().filter(|r| r.cancelled.is_none()) {
+            fds.push(pollfd(r.client.as_raw_fd(), libc::POLLRDHUP));
+        }
         let timeout = if queue.waiting() || running.is_some() {
             50
         } else {
@@ -144,6 +157,44 @@ pub fn run() -> anyhow::Result<i32> {
             }
         }
 
+        if let Some(r) = running.as_mut() {
+            let group = -(r.pid as libc::pid_t);
+            match r.cancelled {
+                None if fds.get(ri).is_some_and(|f| f.revents != 0) => {
+                    // SAFETY: signalling our own child's process group.
+                    unsafe { libc::kill(group, libc::SIGHUP) };
+                    r.cancelled = Some(std::time::Instant::now());
+                }
+                // A command that ignores the hangup is made to stop.
+                Some(at) if at.elapsed() > std::time::Duration::from_secs(2) => {
+                    // SAFETY: as above.
+                    unsafe { libc::kill(group, libc::SIGKILL) };
+                }
+                _ => {}
+            }
+        }
+
+        if fds[ci].revents != 0 {
+            control.serve(|op, _| match op {
+                // Every command here was started by `ttx run`: nothing on an
+                // agent's own terminal is the human's (DISCOVERY, Actors).
+                control::ATTEST => false,
+                control::PAUSE | control::RESUME => {
+                    let pause = op == control::PAUSE;
+                    if pause != paused {
+                        spool.record(frame(Body::Marker(v1::Marker {
+                            kind: if pause { "untracked" } else { "tracked" }.into(),
+                            reason: "the daemon changed tracking".into(),
+                            ..v1::Marker::default()
+                        })));
+                        paused = pause;
+                    }
+                    true
+                }
+                _ => false,
+            });
+        }
+
         // One read per wake, so a fast writer cannot keep the loop from
         // signals, keys, and clients.
         if fds[0].revents & libc::POLLIN != 0
@@ -151,7 +202,9 @@ pub fn run() -> anyhow::Result<i32> {
             && n > 0
         {
             out(&buf[..n]);
-            record_output(&spool, &buf[..n]);
+            if !paused {
+                record_output(&spool, &buf[..n]);
+            }
         }
 
         // Reaped on every pass, not only on a SIGCHLD byte the pipe may
@@ -160,7 +213,16 @@ pub fn run() -> anyhow::Result<i32> {
             && let Some(status) = reap(r.pid)
         {
             let r = running.take().expect("checked");
-            finish(r, status, master.as_raw_fd(), &mut buf, &spool, index, &out);
+            finish(
+                r,
+                status,
+                master.as_raw_fd(),
+                &mut buf,
+                &spool,
+                index,
+                &out,
+                paused,
+            );
         }
 
         if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -179,13 +241,15 @@ pub fn run() -> anyhow::Result<i32> {
                         .iter()
                         .filter(|&&b| b == b'\r' || b == b'\n')
                         .count();
-                    spool.record(frame(Body::Input(v1::Input {
-                        len,
-                        total: len,
-                        enters: u32::try_from(enters).unwrap_or(u32::MAX),
-                        source: v1::Source::Keyboard.into(),
-                        ..v1::Input::default()
-                    })));
+                    if !paused {
+                        spool.record(frame(Body::Input(v1::Input {
+                            len,
+                            total: len,
+                            enters: u32::try_from(enters).unwrap_or(u32::MAX),
+                            source: v1::Source::Keyboard.into(),
+                            ..v1::Input::default()
+                        })));
+                    }
                 }
             }
         }
@@ -200,7 +264,12 @@ pub fn run() -> anyhow::Result<i32> {
         if let Some((req, mut client)) = queue.take_exec(running.is_none()) {
             match start(&req, slave.as_raw_fd(), master.as_raw_fd(), &env) {
                 Ok(started) => {
-                    let shown = req.argv.join(" ").into_bytes();
+                    // Untracked: that something ran is kept, not what.
+                    let shown = if paused {
+                        Vec::new()
+                    } else {
+                        req.argv.join(" ").into_bytes()
+                    };
                     let len = u32::try_from(shown.len()).unwrap_or(u32::MAX);
                     spool.record(frame(Body::Input(v1::Input {
                         len,
@@ -220,14 +289,23 @@ pub fn run() -> anyhow::Result<i32> {
                             ..v1::Process::default()
                         }),
                         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
-                        argv: req.argv.clone(),
-                        cwd: started.cwd.to_string_lossy().into_owned(),
-                        path: started.path.to_string_lossy().into_owned(),
+                        argv: if paused { Vec::new() } else { req.argv.clone() },
+                        cwd: if paused {
+                            String::new()
+                        } else {
+                            started.cwd.to_string_lossy().into_owned()
+                        },
+                        path: if paused {
+                            String::new()
+                        } else {
+                            started.path.to_string_lossy().into_owned()
+                        },
                     })));
                     running = Some(Running {
                         pid: started.pid,
                         comm: started.comm,
                         client,
+                        cancelled: None,
                     });
                 }
                 Err(e) => queue::send_reply(
@@ -260,7 +338,16 @@ pub fn run() -> anyhow::Result<i32> {
             unsafe { libc::kill(group, libc::SIGKILL) };
             crate::shell::wait(r.pid)
         });
-        finish(r, status, master.as_raw_fd(), &mut buf, &spool, index, &out);
+        finish(
+            r,
+            status,
+            master.as_raw_fd(),
+            &mut buf,
+            &spool,
+            index,
+            &out,
+            paused,
+        );
     }
     drop(slave);
     drop(master);
@@ -270,6 +357,10 @@ pub fn run() -> anyhow::Result<i32> {
 }
 
 /// A command ended: what it printed last, its exit, and the answer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the loop's state, threaded through once"
+)]
 fn finish(
     mut r: Running,
     status: i32,
@@ -278,6 +369,7 @@ fn finish(
     spool: &Spool,
     index: i32,
     out: &impl Fn(&[u8]),
+    paused: bool,
 ) {
     // Bounded: a writer that outlived the command and still holds the pty
     // must not hold the exit back.
@@ -285,7 +377,9 @@ fn finish(
         match read(master, buf) {
             Ok(n) if n > 0 => {
                 out(&buf[..n]);
-                record_output(spool, &buf[..n]);
+                if !paused {
+                    record_output(spool, &buf[..n]);
+                }
             }
             _ => break,
         }
@@ -348,9 +442,41 @@ fn start(req: &Submit, slave: RawFd, master: RawFd, env: &[CString]) -> anyhow::
     // The submitter is named in the command's environment (decision 25c).
     let principal =
         CString::new(format!("TTX_PRINCIPAL={}", req.principal)).context("principal")?;
+    // The last value given for a name wins; a pair with no name is refused.
+    let mut by_name: Vec<(&str, &str)> = Vec::new();
+    for kv in &req.env {
+        let (k, v) = kv
+            .split_once('=')
+            .filter(|(k, _)| !k.is_empty())
+            .with_context(|| format!("environment entry {kv:?} has no name"))?;
+        if k != "TTX_PRINCIPAL" {
+            by_name.retain(|(n, _)| *n != k);
+            by_name.push((k, v));
+        }
+    }
+    let overrides: Vec<CString> = by_name
+        .iter()
+        .map(|(k, v)| CString::new(format!("{k}={v}")).context("environment contains a NUL"))
+        .collect::<anyhow::Result<_>>()?;
+    let overridden = |e: &CString| {
+        let name = e
+            .as_bytes()
+            .split(|&b| b == b'=')
+            .next()
+            .unwrap_or_default();
+        name == b"TTX_PRINCIPAL"
+            || overrides.iter().any(|o| {
+                o.as_bytes()
+                    .split(|&b| b == b'=')
+                    .next()
+                    .unwrap_or_default()
+                    == name
+            })
+    };
     let mut env_ptrs: Vec<*const libc::c_char> = env
         .iter()
-        .filter(|e| !e.as_bytes().starts_with(b"TTX_PRINCIPAL="))
+        .filter(|e| !overridden(e))
+        .chain(overrides.iter())
         .map(|e| e.as_ptr())
         .chain([principal.as_ptr()])
         .collect();

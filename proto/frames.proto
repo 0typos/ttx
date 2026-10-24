@@ -193,6 +193,8 @@ message Assertion {
     SPLIT = 2;
     // The command starting at the coordinate belongs to the one before it.
     MERGE = 3;
+    // Withdraws the assertion named by `supersedes`.
+    RETRACT = 4;
   }
   Kind kind = 1;
   bytes terminal = 2;
@@ -202,4 +204,8 @@ message Assertion {
   // Who asserted it: the local user, for now.
   uint32 uid = 6;
   string reason = 7;
+  // This assertion's id, and the earlier one it replaces, if any: an
+  // assertion is never edited or deleted, only superseded.
+  bytes id = 8;
+  bytes supersedes = 9;
 }

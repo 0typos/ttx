@@ -341,6 +341,26 @@ impl Live {
         (p.tty_ptr != 0).then_some((p.tty_ptr, p.tty_index))
     }
 
+    /// The `ttx` proxy owning this terminal, if it is owned: the parent of
+    /// its session leader (the proxy forks every command it runs there),
+    /// else a proxy seen writing its master. Known from the moment the
+    /// command starts, before anyone types.
+    pub fn owner_proxy(&self, tty_ptr: u64) -> Option<u32> {
+        let is_proxy = |pid: &u32| self.processes.get(pid).is_some_and(|p| p.comm == "ttx");
+        if let Some(leader) = self.session_leader(tty_ptr)
+            && let Some(p) = self.processes.get(&leader)
+            && is_proxy(&p.ppid)
+        {
+            return Some(p.ppid);
+        }
+        self.terminals
+            .get(&tty_ptr)?
+            .master_writers
+            .iter()
+            .copied()
+            .find(is_proxy)
+    }
+
     /// The session leader on this terminal, if the model knows it.
     pub fn session_leader(&self, tty_ptr: u64) -> Option<u32> {
         let t = self.terminals.get(&tty_ptr)?;
@@ -380,6 +400,22 @@ impl Live {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The terminals relaying this one (rule 1), each with the relay
+    /// process: the writer of this terminal's master that runs on it.
+    pub fn outer_relays(&self, tty_ptr: u64) -> Vec<(u64, u32)> {
+        let Some(t) = self.terminals.get(&tty_ptr) else {
+            return Vec::new();
+        };
+        t.master_writers
+            .iter()
+            .filter_map(|pid| {
+                let p = self.processes.get(pid)?;
+                (p.tty_ptr != 0 && p.tty_ptr != tty_ptr && self.terminals.contains_key(&p.tty_ptr))
+                    .then_some((p.tty_ptr, *pid))
+            })
+            .collect()
     }
 
     /// tty objects released since the last call.
@@ -779,6 +815,12 @@ mod tests {
         live.bytes(&bytes(0xa, 11, PTY_TYPE_MASTER, 200), 1, None);
         live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 300), 1, None);
         assert_eq!(live.relay_partners(0xb), vec![(0xa, 11)]);
+        // pts16's outer terminal is pts11, bridged by script 300 running there.
+        assert_eq!(live.outer_relays(0xb), vec![(0xa, 300)]);
+        assert!(
+            live.outer_relays(0xa).is_empty(),
+            "kitty runs on no terminal"
+        );
         assert_eq!(live.relay_partners(0xa), vec![(0xb, 16)]);
         assert_eq!(live.ctty_of(300), Some((0xa, 11)));
         assert_eq!(live.ctty_of(200), None);

@@ -513,7 +513,7 @@ pub fn submit(args: &[String]) -> anyhow::Result<()> {
 /// execute an exact argv on an agent-owned terminal, wait for it, and
 /// leave with its exit code.
 pub fn run(args: &[String]) -> anyhow::Result<i32> {
-    let usage = "usage: ttx run [--principal NAME] [--wait SECS] <terminal id> -- <argv...>";
+    let usage = "usage: ttx run [--principal NAME] [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>";
     let (mut req, rest) = flags(args)?;
     let [terminal, sep, argv @ ..] = rest else {
         anyhow::bail!(usage);
@@ -548,6 +548,11 @@ fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String])> {
         match rest {
             [flag, v, more @ ..] if flag == "--principal" => {
                 req.principal.clone_from(v);
+                rest = more;
+            }
+            [flag, v, more @ ..] if flag == "--env" => {
+                anyhow::ensure!(v.contains('='), "--env takes NAME=value");
+                req.env.push(v.clone());
                 rest = more;
             }
             [flag, v, more @ ..] if flag == "--wait" => {

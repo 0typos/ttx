@@ -288,19 +288,19 @@ fn drain(
     Ok(meta_exhausted || budget == 0)
 }
 
-/// Apply one tracking change between drain passes. Untrack: the kernel
-/// stops first, the rings are drained, then the marker, so every byte
-/// recorded before it is from before. Track: the marker first, then the
-/// kernel resumes. A terminal relayed by or relaying the target (rule 1)
-/// goes with it, or its other side would record the same screen; it comes
-/// back when the target is tracked again or ends.
+/// Apply one tracking change between drain passes. Untrack: owned spools
+/// pause first, then the kernel stops, the rings are drained, then the
+/// marker, so every byte recorded before it is from before. Track: the
+/// marker first, then the kernel resumes, then the spools. A terminal
+/// relayed by or relaying the target (rule 1) goes with it, or its other
+/// side would record the same screen; it comes back when the target is
+/// tracked again or ends.
 ///
 /// Who may: root names any unambiguous pts. Anyone else changes only the
 /// terminal it runs in (by kernel object, so a pts number never crosses
 /// devpts namespaces), from its foreground, and only terminals whose
-/// session leader runs as the caller's uid, partners included. Decision 17
-/// wants keyboard-side input; an agent that is itself a foreground of its
-/// own uid's terminal still passes.
+/// session leader runs as the caller's uid, partners included; and on an
+/// owned terminal its proxy must attest keyboard-side input (decision 17).
 #[expect(
     clippy::too_many_arguments,
     reason = "the drain loop's state, threaded through"
@@ -324,7 +324,9 @@ fn set_tracking(
     }
     // What the caller's exec put on the rings is in the model first.
     while drain(cap, store, live, totals, bad_version, meta_drops)? {}
-    let targets = {
+    // Decided under the live lock; the proxies are asked after it is
+    // released, so a slow one cannot hold the model the drain loop needs.
+    let (targets, owned, attest, index) = {
         let live = lock(live)?;
         let (ptr, index) = if req.uid == 0 && req.index >= 0 {
             match live.unique(req.index) {
@@ -365,8 +367,105 @@ fn set_tracking(
                 }
             }
         }
-        targets
+        let owned: Vec<(u32, i32)> = targets
+            .iter()
+            .filter_map(|&(p, i)| live.owner_proxy(p).map(|pid| (pid, i)))
+            .collect();
+        // Who each owned terminal's proxy must vouch for: the caller on the
+        // target, and on a terminal relaying it, the relay process bridging
+        // the two (that terminal's foreground, not the caller). Terminals
+        // the target relays only follow along.
+        let mut attest: Vec<(u32, u32, i32)> = Vec::new();
+        if let Some(proxy) = live.owner_proxy(ptr) {
+            attest.push((proxy, req.pid, index));
+        }
+        for (outer, relay) in live.outer_relays(ptr) {
+            if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
+                && let Some(proxy) = live.owner_proxy(outer)
+            {
+                attest.push((proxy, relay, i));
+            }
+        }
+        (targets, owned, attest, index)
     };
+    if req.uid != 0 {
+        for &(proxy_pid, who, i) in &attest {
+            if proxy(proxy_pid, ttx_api::proxy::ATTEST, who) != Some(true) {
+                return Ok(Err(format!(
+                    "pts{i}'s proxy does not attest that this was typed at pts{index}'s keyboard"
+                )));
+            }
+        }
+    }
+    // Untrack: owned spools stop first, all of them or none.
+    let mut paused = Vec::new();
+    if !req.tracked {
+        for &(pid, i) in &owned {
+            if proxy(pid, ttx_api::proxy::PAUSE, 0) != Some(true) {
+                resume(&paused);
+                return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
+            }
+            paused.push(pid);
+        }
+    }
+    let result = change(
+        req,
+        untracked,
+        mirror,
+        groups,
+        cap,
+        store,
+        live,
+        totals,
+        bad_version,
+        meta_drops,
+        &targets,
+    );
+    // An untrack that did not happen leaves no spool dark.
+    if !matches!(result, Ok(Ok(()))) {
+        resume(&paused);
+    }
+    if let Err(why) = result? {
+        return Ok(Err(why));
+    }
+    // Track: the kernel resumed; the owned spools follow. One that does not
+    // answer stays paused, which fails closed.
+    if req.tracked {
+        for &(pid, i) in &owned {
+            if proxy(pid, ttx_api::proxy::RESUME, 0) != Some(true) {
+                eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
+            }
+        }
+    }
+    Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
+}
+
+fn resume(proxies: &[u32]) {
+    for &p in proxies {
+        if proxy(p, ttx_api::proxy::RESUME, 0) != Some(true) {
+            eprintln!("ttxd: proxy {p} did not resume after a failed untrack");
+        }
+    }
+}
+
+/// The kernel set, the drain, and the markers, once authorized.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the drain loop's state, threaded through"
+)]
+fn change(
+    req: &server::TrackRequest,
+    untracked: &mut Option<ttx_bpf::Untracked>,
+    mirror: &Mutex<HashSet<u64>>,
+    groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &SharedLive,
+    totals: &mut Written,
+    bad_version: &mut u64,
+    meta_drops: &mut u64,
+    targets: &[(u64, i32)],
+) -> anyhow::Result<Result<(), String>> {
     let Some(set) = untracked.as_mut() else {
         return Ok(Err("no untracked map".into()));
     };
@@ -380,7 +479,7 @@ fn set_tracking(
         reason: req.reason.clone(),
     };
     if req.tracked {
-        for &(ptr, index) in &targets {
+        for &(ptr, index) in targets {
             if lock_mirror(mirror)?.contains(&ptr) {
                 store.marker(&marker(ptr, index), totals)?;
                 set.remove(ptr).context("remove from the untracked set")?;
@@ -390,7 +489,7 @@ fn set_tracking(
         groups.remove(&targets[0].0);
     } else {
         let mut done = Vec::new();
-        for &(ptr, _) in &targets {
+        for &(ptr, _) in targets {
             if let Err(e) = set.insert(ptr) {
                 for p in done {
                     let _ = set.remove(p);
@@ -400,13 +499,88 @@ fn set_tracking(
             done.push(ptr);
         }
         while drain(cap, store, live, totals, bad_version, meta_drops)? {}
-        for &(ptr, index) in &targets {
+        for &(ptr, index) in targets {
             store.marker(&marker(ptr, index), totals)?;
             lock_mirror(mirror)?.insert(ptr);
         }
         groups.insert(targets[0].0, targets[1..].to_vec());
     }
-    Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
+    Ok(Ok(()))
+}
+
+/// Ask the `ttx` proxy `pid` over its control socket; `None` when nobody
+/// answers in time or the answer is not from that process. The name is
+/// abstract and anyone can bind it, so the listener's credentials must be
+/// the proxy's own; the connect never blocks (a full backlog is no answer).
+fn proxy(pid: u32, op: u8, arg: u32) -> Option<bool> {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let name = ttx_api::proxy::name(pid);
+    // SAFETY: plain socket(2); the fd is owned below.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: a fresh descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: sockaddr_un is plain data; zeroed is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = name.as_bytes();
+    if bytes.len() + 1 > addr.sun_path.len() {
+        return None;
+    }
+    // Abstract: a leading NUL, then the name, no terminator.
+    for (i, b) in bytes.iter().enumerate() {
+        addr.sun_path[i + 1] = *b as libc::c_char;
+    }
+    let len = size_of::<libc::sa_family_t>() + 1 + bytes.len();
+    // SAFETY: addr is valid for `len` bytes.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            libc::socklen_t::try_from(len).ok()?,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: 0,
+    };
+    let mut clen = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED fills a ucred of the stated length.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut clen,
+        )
+    };
+    if rc != 0 || u32::try_from(cred.pid).ok() != Some(pid) {
+        return None;
+    }
+    let mut s = std::os::unix::net::UnixStream::from(fd);
+    s.set_nonblocking(false).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(150))).ok()?;
+    s.set_write_timeout(Some(Duration::from_millis(150))).ok()?;
+    let mut req = [op, 0, 0, 0, 0];
+    req[1..].copy_from_slice(&arg.to_le_bytes());
+    s.write_all(&req).ok()?;
+    let mut answer = [0u8; 1];
+    s.read_exact(&mut answer).ok()?;
+    Some(answer[0] == 1)
 }
 
 fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<'_, HashSet<u64>>> {
