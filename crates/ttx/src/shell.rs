@@ -110,6 +110,7 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
         state: None,
         withholding: false,
         pending: Vec::new(),
+        eofs_owed: 0,
     };
     let status = match raw {
         Ok(_raw) => relay.run(pid, &wake),
@@ -164,6 +165,9 @@ struct Relay {
     interactive: bool,
     state: Option<v1::State>,
     withholding: bool,
+    /// After a piped stdin ends: end-of-file characters still to send,
+    /// one now and one on each later change of the slave's line flags.
+    eofs_owed: u8,
     /// Input admitted but not yet taken by the slave.
     pending: Vec<u8>,
 }
@@ -266,8 +270,13 @@ impl Relay {
                     Ok(0) | Err(_) => {
                         stdin_open = false;
                         // A piped stdin ending is an end of file for the
-                        // command too, as a typed ^D would be.
+                        // command too, as a typed ^D would be. A ^D that
+                        // arrives while the line is canonical and then
+                        // switches to raw (readline taking over) is lost,
+                        // so another goes with each later mode change, a
+                        // few times at most, to whatever is reading then.
                         self.pending.push(VEOF);
+                        self.eofs_owed = 4;
                     }
                     Ok(n) => {
                         self.admit(&buf[..n]);
@@ -332,6 +341,13 @@ impl Relay {
             cols: u32::from(w.ws_col),
         };
         if self.state != Some(state) {
+            if self.eofs_owed > 0
+                && self.pending.is_empty()
+                && self.state.is_some_and(|s| s.lflag != state.lflag)
+            {
+                self.pending.push(VEOF);
+                self.eofs_owed -= 1;
+            }
             self.state = Some(state);
             self.spool.record(frame(Body::State(state)));
         }

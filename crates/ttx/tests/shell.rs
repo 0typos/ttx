@@ -213,3 +213,29 @@ fn sigterm_to_the_proxy_hangs_up_the_command_and_closes_the_recording() {
     assert_eq!(e.exit_code & 0x7f, libc::SIGHUP);
     assert_eq!(e.process.as_ref().map(|p| p.comm.as_str()), Some("sleep"));
 }
+
+#[test]
+fn an_interactive_shell_on_a_piped_stdin_exits_at_its_end() {
+    let spool = tempfile::tempdir().expect("tempdir");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["shell", "bash", "--norc", "--noprofile", "-i"])
+        .env("TTX_SPOOL", spool.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"echo hi\n")
+        .expect("write");
+    let start = Instant::now();
+    while child.try_wait().expect("try_wait").is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            panic!("bash never saw the end of input");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
