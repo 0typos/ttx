@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tokio::net::UnixListener;
@@ -13,11 +14,35 @@ use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{ListTerminalsReply, ListTerminalsRequest};
 
 use crate::live::Live;
+use crate::sockets::Sockets;
 
 pub type SharedLive = Arc<Mutex<Live>>;
 
+/// Reuse a socket snapshot this young: every listing costs root a walk of
+/// every process's descriptors, and the socket is open to every user.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(1);
+
 struct Service {
     live: SharedLive,
+    /// The last snapshot; the async lock makes callers queue for one
+    /// snapshot at a time instead of each taking a blocking thread.
+    sockets: tokio::sync::Mutex<Option<(Instant, Arc<Sockets>)>>,
+}
+
+impl Service {
+    async fn sockets(&self) -> Result<Arc<Sockets>, Status> {
+        let mut cached = self.sockets.lock().await;
+        if let Some((at, s)) = cached.as_ref()
+            && at.elapsed() < SNAPSHOT_TTL
+        {
+            return Ok(Arc::clone(s));
+        }
+        let fresh = tokio::task::spawn_blocking(|| Arc::new(Sockets::snapshot()))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        *cached = Some((Instant::now(), Arc::clone(&fresh)));
+        Ok(fresh)
+    }
 }
 
 #[tonic::async_trait]
@@ -26,11 +51,14 @@ impl Ttxd for Service {
         &self,
         _request: Request<ListTerminalsRequest>,
     ) -> Result<Response<ListTerminalsReply>, Status> {
+        // Read /proc and the socket dump before taking the lock the drain
+        // loop needs.
+        let sockets = self.sockets().await?;
         let terminals = self
             .live
             .lock()
             .map_err(|_| Status::internal("live model poisoned"))?
-            .list();
+            .list(&sockets);
         Ok(Response::new(ListTerminalsReply { terminals }))
     }
 }
@@ -68,7 +96,10 @@ pub fn spawn(path: &Path, live: SharedLive) -> anyhow::Result<()> {
                     }
                 };
                 let result = tonic::transport::Server::builder()
-                    .add_service(TtxdServer::new(Service { live }))
+                    .add_service(TtxdServer::new(Service {
+                        live,
+                        sockets: tokio::sync::Mutex::new(None),
+                    }))
                     .serve_with_incoming(UnixListenerStream::new(listener))
                     .await;
                 if let Err(e) = result {

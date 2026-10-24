@@ -8,6 +8,9 @@
 mod live;
 #[path = "../server.rs"]
 mod server;
+#[allow(dead_code)]
+#[path = "../sockets.rs"]
+mod sockets;
 
 use std::sync::{Arc, Mutex};
 

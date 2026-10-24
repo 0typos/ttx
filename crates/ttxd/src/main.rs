@@ -2,6 +2,7 @@
 //! writes evidence segments under the data directory.
 //!
 //!   ttxd [--data-dir /var/lib/ttx] [--pin-dir /sys/fs/bpf/ttx | --no-pin]
+//!        [--relay-commands ssh,mosh-client,...]
 //!
 //! Runs as root (eBPF and host-wide observation). Programs, links, and rings
 //! are pinned on bpffs so a restart takes over the rings and loses nothing
@@ -11,6 +12,7 @@
 
 mod live;
 mod server;
+mod sockets;
 mod store;
 
 use std::os::fd::AsRawFd;
@@ -34,8 +36,9 @@ const DRAIN_BUDGET: u32 = 1 << 16;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 
 fn main() -> anyhow::Result<()> {
-    let opts =
-        Options::from_args().context("usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin]")?;
+    let opts = Options::from_args().context(
+        "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B]",
+    )?;
     let data_dir = opts.data_dir;
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .context("read boot id")?
@@ -57,7 +60,7 @@ fn main() -> anyhow::Result<()> {
     if clean.is_none() {
         store.forget_all().context("forget bindings")?;
     }
-    let live: SharedLive = Arc::new(Mutex::new(Live::default()));
+    let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
     let (mut cap, took_over) = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
     server::spawn(&ttx_api::socket_path(), Arc::clone(&live))?;
@@ -259,6 +262,7 @@ fn read_counters(path: &Path) -> Option<(u64, u64)> {
 struct Options {
     data_dir: PathBuf,
     pin_dir: Option<PathBuf>,
+    relay_commands: Vec<String>,
 }
 
 impl Options {
@@ -267,6 +271,7 @@ impl Options {
         let mut opts = Options {
             data_dir: PathBuf::from("/var/lib/ttx"),
             pin_dir: Some(PathBuf::from("/sys/fs/bpf/ttx")),
+            relay_commands: live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -279,6 +284,15 @@ impl Options {
                     ));
                 }
                 "--no-pin" => opts.pin_dir = None,
+                "--relay-commands" => {
+                    opts.relay_commands = args
+                        .next()
+                        .context("--relay-commands needs a list")?
+                        .split(',')
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
                 other => anyhow::bail!("unknown argument {other}"),
             }
         }

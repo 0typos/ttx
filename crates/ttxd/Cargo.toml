@@ -16,7 +16,7 @@ ttx-id = { path = "../ttx-id" }
 ttx-log = { path = "../ttx-log" }
 anyhow = "1"
 libc = "0.2"
-tokio = { version = "1", features = ["rt", "net"] }
+tokio = { version = "1", features = ["rt", "net", "sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14"
 

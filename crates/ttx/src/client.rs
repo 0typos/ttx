@@ -51,6 +51,8 @@ pub fn list() -> anyhow::Result<()> {
         let fg = foreground(t).map_or_else(String::new, |p| clean(&p.comm));
         let relay = if t.relayed_by_index >= 0 {
             format!("pts{}", t.relayed_by_index)
+        } else if !t.relay_foreground.is_empty() {
+            format!("via {}", clean(&t.relay_foreground))
         } else {
             String::new()
         };
@@ -73,11 +75,14 @@ pub fn tree() -> anyhow::Result<()> {
     let out = std::io::stdout();
     let mut out = out.lock();
     for t in &terminals {
-        let relay = if t.relayed_by_index >= 0 {
+        let mut relay = if t.relayed_by_index >= 0 {
             format!("  (relayed by pts{}, {})", t.relayed_by_index, t.relay_rule)
         } else {
             String::new()
         };
+        if !t.relay_foreground.is_empty() {
+            relay += &format!("  (relays via {}, weak)", clean(&t.relay_foreground));
+        }
         writeln!(out, "pts{}{relay}", t.index)?;
         let by_parent: BTreeMap<u32, Vec<&Process>> =
             t.processes.iter().fold(BTreeMap::new(), |mut m, p| {

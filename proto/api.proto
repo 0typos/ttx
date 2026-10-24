@@ -40,9 +40,14 @@ message Terminal {
   // Processes whose controlling terminal this is.
   repeated Process processes = 7;
   // The terminal that relays this one (its index), or -1, and the rule
-  // that derived it ("ctty" for now).
+  // that derived it: "ctty" (the master writer's controlling tty) or
+  // "socket" (this terminal's foreground holds a unix socket to the master
+  // writer's tree).
   int32 relayed_by_index = 8;
   string relay_rule = 9;
   // Pids seen writing the master side (the emulator or relay holder).
   repeated uint32 master_writers = 10;
+  // The foreground command's name when it is on the daemon's relay list
+  // (ssh and the like): a weak relay whose far side is not observed here.
+  string relay_foreground = 11;
 }
