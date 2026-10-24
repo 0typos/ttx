@@ -1,0 +1,49 @@
+//! Rendered text: the lines a human saw, recovered by replaying a
+//! terminal's output through a headless emulator (DISCOVERY, rendered text
+//! is the search surface; E6).
+//!
+//! A line is committed when it scrolls off the top of the primary screen:
+//! nothing can redraw it after that. Full-screen programs draw on the
+//! alternate screen and commit nothing, so the alternate screen is
+//! snapshotted as its own text just before the program leaves it (E6
+//! policy). At the end of a stream the screen still showing is the last
+//! text.
+//!
+//! The emulator is libghostty-vt (IMPLEMENTATION, technology choices),
+//! behind [`Render`] so ingest does not depend on it.
+
+mod ghostty;
+
+pub use ghostty::Ghostty;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Lines that scrolled off the primary screen.
+    Committed,
+    /// The alternate screen just before a program left it.
+    AlternateScreen,
+    /// What the screen showed when the stream ended.
+    Screen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Text {
+    pub kind: Kind,
+    /// Lines joined by `\n`, soft wraps unwrapped, trailing blanks trimmed.
+    pub text: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{call} failed with {code}")]
+pub struct Error {
+    pub call: &'static str,
+    pub code: i32,
+}
+
+pub trait Render {
+    /// Feed output bytes; text that became final is appended to `out`.
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<Text>) -> Result<(), Error>;
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error>;
+    /// The end of the stream: everything still on screen.
+    fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error>;
+}

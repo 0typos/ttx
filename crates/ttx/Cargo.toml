@@ -11,6 +11,8 @@ ttx-api = { path = "../ttx-api" }
 ttx-frame = { path = "../ttx-frame" }
 ttx-log = { path = "../ttx-log" }
 ttx-id = { path = "../ttx-id" }
+ttx-index = { path = "../ttx-index" }
+ttx-render = { path = "../ttx-render" }
 anyhow = "1"
 libc = "0.2"
 hyper-util = { version = "0.1", features = ["tokio"] }

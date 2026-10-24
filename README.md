@@ -8,10 +8,15 @@ results are derived from that evidence with their provenance attached. History
 is searchable across every terminal, and any recording plays back through
 asciinema.
 
-Status: phase 0. The design is in `DISCOVERY.md` (living model, decisions),
+Status: phase 1, MVP-0 build steps 1 to 4 (capture, proxy, search). The design is in `DISCOVERY.md` (living model, decisions),
 `DELIVERABLES.md` (approved requirements), and `IMPLEMENTATION.md` (phases,
 build order, technology choices).
 
 ```sh
 just check   # fmt, clippy, tests: the same checks repo-guard runs
 ```
+
+The build needs a nightly toolchain with `rust-src` for the eBPF object, and
+libghostty-vt for rendered text: a Ghostty checkout built with
+`zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`, its `zig-out` named by
+`GHOSTTY_OUT` (default `~/work/sandbox/ghostty/zig-out`).

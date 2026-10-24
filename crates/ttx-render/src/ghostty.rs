@@ -1,0 +1,407 @@
+//! [`Render`] over libghostty-vt's C ABI.
+
+use crate::{Error, Kind, Render, Text};
+
+#[allow(
+    non_upper_case_globals,
+    non_camel_case_types,
+    non_snake_case,
+    dead_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::all,
+    clippy::pedantic
+)]
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+
+/// Bytes fed between harvests. Each newline can push one row into
+/// scrollback, and scrollback is harvested and cleared after every slice,
+/// so this bounds the emulator's memory.
+const SLICE: usize = 4096;
+/// Leaving the alternate screen: DECSET 1049, 1047, and 47 resets.
+const ALT_LEAVE: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
+/// CAN aborts any sequence in progress, so a stream cut mid-sequence can be
+/// followed by our own; then back to the primary screen.
+const CANCEL_TO_PRIMARY: &[u8] = b"\x18\x1b[?1049l";
+
+pub struct Ghostty {
+    term: ffi::GhosttyTerminal,
+    cols: u16,
+    /// The start of a line whose last harvested row soft-wrapped into the
+    /// screen: it is joined to the next text instead of standing alone.
+    carry: String,
+}
+
+// SAFETY: the handle is owned and used from one thread at a time.
+unsafe impl Send for Ghostty {}
+
+fn check(call: &'static str, code: ffi::GhosttyResult) -> Result<(), Error> {
+    if code == ffi::GHOSTTY_SUCCESS {
+        Ok(())
+    } else {
+        Err(Error { call, code })
+    }
+}
+
+impl Ghostty {
+    pub fn new(cols: u16, rows: u16) -> Result<Ghostty, Error> {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        let mut term: ffi::GhosttyTerminal = std::ptr::null_mut();
+        // SAFETY: NULL selects the default allocator; term is a valid out
+        // pointer.
+        check("ghostty_terminal_new", unsafe {
+            ffi::ghostty_terminal_new(std::ptr::null(), &mut term, cols, rows)
+        })?;
+        let g = Ghostty {
+            term,
+            cols,
+            carry: String::new(),
+        };
+        // Scrollback is harvested and cleared after every slice, so no
+        // limit can evict a row before it is read.
+        for opt in [
+            ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+            ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+        ] {
+            // SAFETY: valid handle; NULL clears the limit.
+            check("ghostty_terminal_set", unsafe {
+                ffi::ghostty_terminal_set(g.term, opt, std::ptr::null())
+            })?;
+        }
+        Ok(g)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // SAFETY: valid handle; the slice is valid for its length.
+        unsafe { ffi::ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) }
+    }
+
+    /// # Safety
+    /// `T` must be the output type the header documents for `data`.
+    unsafe fn get<T: Default>(&self, data: ffi::GhosttyTerminalData) -> Result<T, Error> {
+        let mut v = T::default();
+        // SAFETY: valid handle; the caller guarantees `T`.
+        check("ghostty_terminal_get", unsafe {
+            ffi::ghostty_terminal_get(self.term, data, (&raw mut v).cast())
+        })?;
+        Ok(v)
+    }
+
+    fn on_alternate(&self) -> Result<bool, Error> {
+        // SAFETY: ACTIVE_SCREEN writes a GhosttyTerminalScreen.
+        let screen: ffi::GhosttyTerminalScreen =
+            unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)? };
+        Ok(screen == ffi::GHOSTTY_TERMINAL_SCREEN_ALTERNATE)
+    }
+
+    /// Rows that scrolled off the primary screen since the last harvest,
+    /// then erased out of band (never by writing into the stream, which may
+    /// be mid-sequence).
+    fn harvest(&mut self, out: &mut Vec<Text>) -> Result<(), Error> {
+        // SAFETY: SCROLLBACK_ROWS writes a size_t.
+        let rows: usize = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS)? };
+        if rows == 0 || self.on_alternate()? {
+            return Ok(());
+        }
+        let last = u32::try_from(rows - 1).unwrap_or(u32::MAX);
+        let start = self.history_ref(0, 0)?;
+        let end = self.history_ref(self.cols - 1, last)?;
+        let wrapped = row_wraps(&end);
+        let selection = ffi::GhosttySelection {
+            size: size_of::<ffi::GhosttySelection>(),
+            start,
+            end,
+            rectangle: false,
+        };
+        let mut text = std::mem::take(&mut self.carry);
+        text.push_str(&self.format(Some(&selection), false)?);
+        self.clear_scrollback()?;
+        if wrapped {
+            // The last line goes on in the screen: hold it back, spaces and
+            // all, for whatever text comes next.
+            let at = text.rfind('\n').map_or(0, |i| i + 1);
+            self.carry = text.split_off(at);
+        }
+        push(out, Kind::Committed, &text);
+        Ok(())
+    }
+
+    fn clear_scrollback(&mut self) -> Result<(), Error> {
+        let zero: usize = 0;
+        // SAFETY: valid handle; MAX_BYTES takes a size_t pointer, 0 erases
+        // the history and NULL lifts the limit again.
+        check("ghostty_terminal_set", unsafe {
+            ffi::ghostty_terminal_set(
+                self.term,
+                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                (&raw const zero).cast(),
+            )
+        })?;
+        check("ghostty_terminal_set", unsafe {
+            ffi::ghostty_terminal_set(
+                self.term,
+                ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                std::ptr::null(),
+            )
+        })
+    }
+
+    fn history_ref(&self, x: u16, y: u32) -> Result<ffi::GhosttyGridRef, Error> {
+        // SAFETY: GhosttyPoint is plain data; zeroed is a valid value.
+        let mut point: ffi::GhosttyPoint = unsafe { std::mem::zeroed() };
+        point.tag = ffi::GHOSTTY_POINT_TAG_HISTORY;
+        point.value.coordinate.x = x;
+        point.value.coordinate.y = y;
+        // SAFETY: as above.
+        let mut gref: ffi::GhosttyGridRef = unsafe { std::mem::zeroed() };
+        gref.size = size_of::<ffi::GhosttyGridRef>();
+        // SAFETY: valid handle and out pointer.
+        check("ghostty_terminal_grid_ref", unsafe {
+            ffi::ghostty_terminal_grid_ref(self.term, point, &mut gref)
+        })?;
+        Ok(gref)
+    }
+
+    /// Plain text of the active screen (scrollback included), or of a
+    /// selection in it, trailing blanks trimmed per line when `trim`.
+    fn format(
+        &self,
+        selection: Option<&ffi::GhosttySelection>,
+        trim: bool,
+    ) -> Result<String, Error> {
+        // SAFETY: plain C struct; zeroed then filled as the header requires.
+        let mut opts: ffi::GhosttyFormatterTerminalOptions = unsafe { std::mem::zeroed() };
+        opts.size = size_of::<ffi::GhosttyFormatterTerminalOptions>();
+        opts.emit = ffi::GHOSTTY_FORMATTER_FORMAT_PLAIN;
+        opts.unwrap = true;
+        opts.trim = trim;
+        opts.extra.size = size_of::<ffi::GhosttyFormatterTerminalExtra>();
+        opts.extra.screen.size = size_of::<ffi::GhosttyFormatterScreenExtra>();
+        opts.selection = selection.map_or(std::ptr::null(), std::ptr::from_ref);
+        let mut f: ffi::GhosttyFormatter = std::ptr::null_mut();
+        // SAFETY: the terminal outlives the formatter, freed below.
+        check("ghostty_formatter_terminal_new", unsafe {
+            ffi::ghostty_formatter_terminal_new(std::ptr::null(), &mut f, self.term, opts)
+        })?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: valid formatter and out pointers.
+        let r =
+            unsafe { ffi::ghostty_formatter_format_alloc(f, std::ptr::null(), &mut ptr, &mut len) };
+        let text = if r == ffi::GHOSTTY_SUCCESS && !ptr.is_null() {
+            // SAFETY: the library returned a buffer of len bytes, freed with
+            // the same (default) allocator.
+            let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+                .into_owned();
+            unsafe { ffi::ghostty_free(std::ptr::null(), ptr.cast(), len) };
+            Ok(s)
+        } else if r == ffi::GHOSTTY_SUCCESS {
+            Ok(String::new())
+        } else {
+            check("ghostty_formatter_format_alloc", r).map(|()| String::new())
+        };
+        // SAFETY: f came from ghostty_formatter_terminal_new, freed once.
+        unsafe { ffi::ghostty_formatter_free(f) };
+        text
+    }
+}
+
+/// Whether the row under `gref` soft-wraps into the next.
+fn row_wraps(gref: &ffi::GhosttyGridRef) -> bool {
+    let mut row: ffi::GhosttyRow = 0;
+    let mut wrap = false;
+    // SAFETY: gref is fresh (no terminal call since it was taken); WRAP
+    // writes a bool.
+    unsafe {
+        ffi::ghostty_grid_ref_row(gref, &mut row) == ffi::GHOSTTY_SUCCESS
+            && ffi::ghostty_row_get(row, ffi::GHOSTTY_ROW_DATA_WRAP, (&raw mut wrap).cast())
+                == ffi::GHOSTTY_SUCCESS
+            && wrap
+    }
+}
+
+/// Trailing blanks off every line, blank tail lines dropped.
+fn push(out: &mut Vec<Text>, kind: Kind, text: &str) {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let text = lines.join("\n").trim_end_matches('\n').to_owned();
+    if !text.trim().is_empty() {
+        out.push(Text { kind, text });
+    }
+}
+
+/// The earliest alternate-screen leave sequence in `bytes`.
+fn alt_leave(bytes: &[u8]) -> Option<usize> {
+    ALT_LEAVE
+        .iter()
+        .filter_map(|seq| bytes.windows(seq.len()).position(|w| w == *seq))
+        .min()
+}
+
+impl Render for Ghostty {
+    // shortcut: an alternate-screen leave split across two feed calls is
+    // missed (that screen yields no text); carry a tail across calls if
+    // feeds ever arrive in pieces smaller than a driver write.
+    fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<Text>) -> Result<(), Error> {
+        while !bytes.is_empty() {
+            let mut n = bytes.len().min(SLICE);
+            match alt_leave(&bytes[..bytes.len().min(SLICE + 8)]) {
+                Some(0) => {
+                    if self.on_alternate()? {
+                        let text = self.format(None, true)?;
+                        push(out, Kind::AlternateScreen, &text);
+                    }
+                    n = ALT_LEAVE
+                        .iter()
+                        .find(|s| bytes.starts_with(s))
+                        .map_or(1, |s| s.len());
+                }
+                Some(at) => n = n.min(at),
+                None => {}
+            }
+            self.write(&bytes[..n]);
+            self.harvest(out)?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        // SAFETY: valid handle.
+        check("ghostty_terminal_resize", unsafe {
+            ffi::ghostty_terminal_resize(self.term, cols, rows, 1, 1)
+        })?;
+        self.cols = cols;
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error> {
+        if self.on_alternate()? {
+            let text = self.format(None, true)?;
+            push(out, Kind::AlternateScreen, &text);
+            // The primary screen and its unharvested rows are still there.
+            self.write(CANCEL_TO_PRIMARY);
+        }
+        self.harvest(out)?;
+        let mut text = std::mem::take(&mut self.carry);
+        text.push_str(&self.format(None, false)?);
+        push(out, Kind::Screen, &text);
+        Ok(())
+    }
+}
+
+impl Drop for Ghostty {
+    fn drop(&mut self) {
+        // SAFETY: handle from ghostty_terminal_new, freed once.
+        unsafe { ffi::ghostty_terminal_free(self.term) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(cols: u16, rows: u16, bytes: &[u8]) -> Vec<Text> {
+        let mut g = Ghostty::new(cols, rows).expect("new");
+        let mut out = Vec::new();
+        g.feed(bytes, &mut out).expect("feed");
+        g.finish(&mut out).expect("finish");
+        out
+    }
+
+    fn all(out: &[Text], kind: Kind) -> String {
+        out.iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn lines_that_scroll_off_are_committed_once_and_the_rest_is_the_screen() {
+        let bytes: Vec<u8> = (1..=10)
+            .flat_map(|i| format!("line {i}\r\n").into_bytes())
+            .collect();
+        let out = render(20, 4, &bytes);
+        let committed = all(&out, Kind::Committed);
+        let want: Vec<String> = (1..=7).map(|i| format!("line {i}")).collect();
+        assert_eq!(committed, want.join("\n"));
+        assert_eq!(all(&out, Kind::Screen), "line 8\nline 9\nline 10");
+    }
+
+    #[test]
+    fn a_long_stream_commits_every_line_in_order() {
+        let bytes: Vec<u8> = (0..20_000)
+            .flat_map(|i| format!("{i}\r\n").into_bytes())
+            .collect();
+        let out = render(80, 24, &bytes);
+        let mut text = all(&out, Kind::Committed);
+        text.push('\n');
+        text.push_str(&all(&out, Kind::Screen));
+        let got: Vec<&str> = text.lines().collect();
+        let want: Vec<String> = (0..20_000).map(|i| i.to_string()).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_progress_bar_leaves_only_its_last_state() {
+        let out = render(40, 5, b"10%\r50%\r100%\r\ndone\r\n");
+        assert_eq!(all(&out, Kind::Screen), "100%\ndone");
+    }
+
+    #[test]
+    fn the_alternate_screen_is_snapshotted_before_it_is_left() {
+        let out = render(
+            40,
+            5,
+            b"before\r\n\x1b[?1049h\x1b[2J\x1b[Hin the editor\x1b[?1049lafter\r\n",
+        );
+        assert_eq!(all(&out, Kind::AlternateScreen), "in the editor");
+        assert_eq!(all(&out, Kind::Screen), "before\nafter");
+    }
+
+    /// All text, kinds ignored, in order.
+    fn joined(out: &[Text]) -> String {
+        out.iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn splitting_the_stream_anywhere_changes_nothing() {
+        // Scrolled lines first, so every cut below lands with scrollback
+        // to harvest.
+        let stream: &[u8] = "l1\r\nl2\r\nl3\r\nl4\r\nplain \x1b[31mred\x1b[0m é ✓\r\n\x1b]0;title\x07after title\r\n\
+            aaaa bbbbb ccccc ddddd eeeee\r\nline\r\nline\r\nline\r\nlast"
+            .as_bytes();
+        let whole = joined(&render(10, 3, stream));
+        assert!(whole.contains("aaaa bbbbb ccccc ddddd eeeee"), "{whole}");
+        for cut in 1..stream.len() {
+            let mut g = Ghostty::new(10, 3).expect("new");
+            let mut out = Vec::new();
+            g.feed(&stream[..cut], &mut out).expect("feed");
+            g.feed(&stream[cut..], &mut out).expect("feed");
+            g.finish(&mut out).expect("finish");
+            assert_eq!(joined(&out), whole, "split at byte {cut}");
+        }
+    }
+
+    #[test]
+    fn a_stream_ending_on_the_alternate_screen_keeps_the_primary_text() {
+        let mut bytes: Vec<u8> = b"before1\r\nbefore2\r\n".to_vec();
+        bytes.extend((1..=5).flat_map(|i| format!("s{i}\r\n").into_bytes()));
+        bytes.extend_from_slice(b"\x1b[?1049h\x1b[2J\x1b[Hin vim");
+        let out = render(20, 3, &bytes);
+        assert_eq!(all(&out, Kind::AlternateScreen), "in vim");
+        let primary = format!(
+            "{}\n{}",
+            all(&out, Kind::Committed),
+            all(&out, Kind::Screen)
+        );
+        for want in ["before1", "before2", "s1", "s5"] {
+            assert!(primary.contains(want), "{want} lost: {primary}");
+        }
+    }
+}

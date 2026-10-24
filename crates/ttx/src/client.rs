@@ -133,7 +133,7 @@ fn print_tree(
 
 /// A comm comes from the kernel untouched; keep control bytes off the
 /// terminal.
-fn clean(comm: &str) -> String {
+pub(crate) fn clean(comm: &str) -> String {
     comm.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()

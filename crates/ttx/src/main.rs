@@ -2,6 +2,8 @@
 //!
 //!   ttx shell [command...]      run a shell (or command) in an owned,
 //!                               recorded terminal
+//!   ttx index [--db P] <dir>... render terminals' output into the search index
+//!   ttx search [--db P] <query> rendered text across every indexed terminal
 //!   ttx list                    terminals the daemon sees right now
 //!   ttx tree                    the same, with each terminal's processes
 //!   ttx dump <segment.seg>...   one line per frame
@@ -14,6 +16,7 @@
 //! `script(1)` recorded of the same session.
 
 mod client;
+mod ingest;
 mod shell;
 mod spool;
 
@@ -31,6 +34,8 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(code);
     }
     let result = match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "index" => ingest::index(rest),
+        [cmd, rest @ ..] if cmd == "search" => ingest::search(rest),
         [cmd] if cmd == "list" => client::list(),
         [cmd] if cmd == "tree" => client::tree(),
         [cmd, paths @ ..] if cmd == "dump" && !paths.is_empty() => {
@@ -40,7 +45,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [command...] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
+            "usage: ttx shell [command...] | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
@@ -148,6 +153,25 @@ fn describe(frame: &v1::Frame) -> String {
         Some(Body::Ctty(c)) => format!("{} {}", process(c.process.as_ref()), tty(c.tty.as_ref())),
         None => String::new(),
     }
+}
+
+/// Local wall-clock time, to the second.
+fn time(unix_ns: u64) -> String {
+    let secs = libc::time_t::try_from(unix_ns / 1_000_000_000).unwrap_or(0);
+    // SAFETY: tm is plain data; localtime_r fills it from a valid time_t.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return unix_ns.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 fn writer(w: Option<&v1::Writer>) -> String {

@@ -1,0 +1,13 @@
+[package]
+name = "ttx-render"
+version = "0.1.0"
+description = "Rendered text from terminal output: libghostty-vt behind a small trait"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[build-dependencies]
+bindgen = "0.72"
