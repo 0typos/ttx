@@ -1,7 +1,7 @@
 [package]
 name = "ttx"
 version = "0.1.0"
-description = "ttx command line: inspect and export evidence recorded by ttxd"
+description = "ttx command line and owning terminal proxy: record a shell, inspect and export evidence recorded by ttxd"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ ttx-frame = { path = "../ttx-frame" }
 ttx-log = { path = "../ttx-log" }
 ttx-id = { path = "../ttx-id" }
 anyhow = "1"
+libc = "0.2"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "net"] }
 tonic = "0.14"

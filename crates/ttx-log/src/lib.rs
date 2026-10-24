@@ -13,6 +13,7 @@
 
 mod crc32c;
 mod index;
+mod rotating;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -22,6 +23,7 @@ use ttx_id::Id;
 
 pub use crc32c::crc32c;
 pub use index::{Index, IndexWriter};
+pub use rotating::Rotating;
 
 const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;

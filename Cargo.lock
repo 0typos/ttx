@@ -1068,6 +1068,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hyper-util",
+ "libc",
  "tempfile",
  "tokio",
  "tonic",
@@ -1141,6 +1142,8 @@ dependencies = [
 name = "ttx-log"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "tempfile",
  "thiserror",
  "ttx-id",
 ]

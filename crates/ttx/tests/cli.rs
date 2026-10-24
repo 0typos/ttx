@@ -44,6 +44,7 @@ fn write_segment(path: &Path) {
                 len: 3,
                 enters: 0,
                 withheld: false,
+                ..v1::Input::default()
             }),
         ),
         frame(

@@ -1,5 +1,7 @@
 //! ttx command line.
 //!
+//!   ttx shell [command...]      run a shell (or command) in an owned,
+//!                               recorded terminal
 //!   ttx list                    terminals the daemon sees right now
 //!   ttx tree                    the same, with each terminal's processes
 //!   ttx dump <segment.seg>...   one line per frame
@@ -12,6 +14,8 @@
 //! `script(1)` recorded of the same session.
 
 mod client;
+mod shell;
+mod spool;
 
 use std::io::Write;
 use std::path::Path;
@@ -22,6 +26,10 @@ use ttx_log::Reader;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "shell") {
+        let code = shell::run(&args[1..])?;
+        std::process::exit(code);
+    }
     let result = match args.as_slice() {
         [cmd] if cmd == "list" => client::list(),
         [cmd] if cmd == "tree" => client::tree(),
@@ -32,7 +40,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
+            "usage: ttx shell [command...] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
@@ -89,10 +97,15 @@ fn describe(frame: &v1::Frame) -> String {
             format!("{} withheld (no echo)", writer(i.writer.as_ref()))
         }
         Some(Body::Input(i)) => format!(
-            "{} {} bytes, {} enter",
+            "{} {} bytes, {} enter{}",
             writer(i.writer.as_ref()),
             i.len,
-            i.enters
+            i.enters,
+            if i.source == 0 {
+                String::new()
+            } else {
+                format!(", {}", source(i.source))
+            }
         ),
         Some(Body::Gap(g)) => format!(
             "dropped {} since {} ({})",
@@ -118,8 +131,13 @@ fn describe(frame: &v1::Frame) -> String {
             let id = <[u8; 16]>::try_from(t.id.as_slice())
                 .map(|b| ttx_id::Id::from_bytes(b).to_string())
                 .unwrap_or_else(|_| "?".into());
+            let proxy = if t.proxy_pid != 0 {
+                format!(" proxy {}", t.proxy_pid)
+            } else {
+                String::new()
+            };
             format!(
-                "{id} boot {} {} subtype {}",
+                "{id} boot {} {} subtype {}{proxy}",
                 t.boot_id,
                 tty(t.tty.as_ref()),
                 t.subtype
@@ -135,6 +153,13 @@ fn describe(frame: &v1::Frame) -> String {
 fn writer(w: Option<&v1::Writer>) -> String {
     w.map_or_else(String::new, |w| {
         format!("{}[{}] fd {}", w.comm, w.pid, w.fd)
+    })
+}
+
+fn source(s: i32) -> &'static str {
+    v1::Source::try_from(s).map_or("?", |s| match s {
+        v1::Source::Unknown => "unknown",
+        v1::Source::Keyboard => "keyboard",
     })
 }
 

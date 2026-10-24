@@ -1,5 +1,7 @@
-// ttx evidence frames, version 1. One frame type serves both segment kinds:
-// terminal segments carry output, input, state, and gap frames; the
+// ttx evidence frames, version 1. One frame type serves three segment
+// kinds: terminal segments carry output, input, state, and gap frames; owned
+// recordings (a `ttx shell` proxy's spool) carry the same plus a terminal
+// frame first and the shell's exit last; the
 // per-host process segment carries exec, exit, handoff, ctty, terminal,
 // release, and gap frames.
 // Frames are stored as the opaque payload of ttx-log segment frames.
@@ -50,10 +52,12 @@ message Output {
 }
 
 // A master-side driver write: the emulator sent input to the line
-// discipline (keystrokes, pastes, replies). The bytes are never stored, only
-// their count and how many were line ends, which is what gives observed
-// terminals their Enter timing. While the slave is in canonical mode with
-// echo off (the password prompt idiom) the counts are withheld too.
+// discipline (keystrokes, pastes, replies). On observed terminals the bytes
+// are never stored, only their count and how many were line ends, which is
+// what gives observed terminals their Enter timing. On owned terminals the
+// proxy admitted the bytes itself and stores them in `admitted` with their
+// source. While the slave is in canonical mode with echo off (the password
+// prompt idiom) bytes and counts are withheld on both.
 message Input {
   reserved 2;
   reserved "data";
@@ -64,6 +68,15 @@ message Input {
   uint32 len = 5;
   uint32 enters = 6;
   bool withheld = 7;
+  Source source = 8;
+  bytes admitted = 9;
+}
+
+// Who put input bytes into an owned terminal. Observed terminals cannot
+// tell and leave it unknown.
+enum Source {
+  SOURCE_UNKNOWN = 0;
+  SOURCE_KEYBOARD = 1;
 }
 
 // The slave's line settings and window size, recorded when a terminal's
@@ -133,10 +146,14 @@ message Release {
 }
 
 // First sighting of a terminal by the daemon: its id and the kernel object
-// the byte frames were attributed to.
+// the byte frames were attributed to. An owned recording opens with one too,
+// written by its proxy: the inner pts index (no object address is visible
+// from user space) and the proxy's pid, which the daemon sees writing that
+// terminal's master.
 message Terminal {
   bytes id = 1;
   string boot_id = 2;
   TtyRef tty = 3;
   uint32 subtype = 4;
+  uint32 proxy_pid = 5;
 }

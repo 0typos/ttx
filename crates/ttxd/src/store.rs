@@ -31,12 +31,7 @@ use std::time::{Duration, Instant};
 use ttx_bpf_event::{ByteHeader, ECHO, ICANON, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_log::{IndexWriter, Writer};
-
-/// Rotate a segment once it reaches this many bytes.
-const SEGMENT_BYTES: u64 = 64 << 20;
-/// Record a seek checkpoint at least this often, by bytes written.
-const CHECKPOINT_STRIDE: u64 = 1 << 20;
+use ttx_log::Rotating;
 /// Close a terminal's segment after this long without a frame, to keep
 /// descriptors bounded; a later sighting of the same tty object reopens the
 /// same terminal in a new segment.
@@ -82,70 +77,35 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
     u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
 }
 
-/// One open segment file with its index, rotating by size.
+/// A stream's open segment, remembering the time of the last frame
+/// across rotations for gap frames.
 struct Segment {
-    dir: PathBuf,
-    writer: Writer,
-    index: IndexWriter,
-    last_checkpoint: u64,
-    /// Highest checkpoint key so far; keys must not regress for the seek
-    /// index's binary search, and frame times can (cross-CPU ring order,
-    /// gap frames dated by the daemon's clock).
-    last_key: u64,
+    inner: Rotating,
     last: Option<v1::Time>,
 }
 
 impl Segment {
     fn open(dir: &Path) -> io::Result<Segment> {
-        fs::create_dir_all(dir)?;
-        let id = Id::now();
-        let writer = Writer::create(&dir.join(format!("{id}.seg")), id)?;
-        let index = IndexWriter::create(&dir.join(format!("{id}.idx")))?;
         Ok(Segment {
-            dir: dir.to_path_buf(),
-            writer,
-            index,
-            last_checkpoint: 0,
-            last_key: 0,
+            inner: Rotating::open(dir)?,
             last: None,
         })
     }
 
     fn append(&mut self, frame: &v1::Frame) -> io::Result<()> {
-        let position = self.writer.position();
-        if let Some(time) = &frame.time
-            && (self.last_checkpoint == 0 || position - self.last_checkpoint >= CHECKPOINT_STRIDE)
-        {
-            let key = (time.unix_ns / 1_000_000).max(self.last_key);
-            self.index.push(key, position)?;
-            self.last_checkpoint = position;
-            self.last_key = key;
-        }
-        self.writer.append(&ttx_frame::encode(frame))?;
+        let key = frame.time.map(|t| t.unix_ns / 1_000_000);
+        self.inner.append(key, &ttx_frame::encode(frame))?;
         self.last = frame.time;
-        if self.writer.position() >= SEGMENT_BYTES {
-            self.rotate()?;
-        }
         Ok(())
     }
 
     /// No frame written yet.
     fn is_fresh(&self) -> bool {
-        self.last_checkpoint == 0
-    }
-
-    fn rotate(&mut self) -> io::Result<()> {
-        self.sync()?;
-        let next = Segment::open(&self.dir)?;
-        let last = self.last;
-        *self = next;
-        self.last = last;
-        Ok(())
+        self.inner.is_fresh()
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.writer.sync()?;
-        self.index.sync()
+        self.inner.sync()
     }
 }
 
@@ -445,6 +405,7 @@ impl Store {
                             index: h.tty_index,
                         }),
                         subtype: u32::from(h.subtype),
+                        proxy_pid: 0,
                     })),
                 })?;
                 w.frames += 1;
@@ -534,6 +495,7 @@ fn input(h: &ByteHeader, data: &[u8], writer: Option<v1::Writer>, withheld: bool
         len,
         enters,
         withheld,
+        ..v1::Input::default()
     }
 }
 
@@ -719,6 +681,7 @@ mod tests {
             .get_mut(&0xabc)
             .expect("open terminal")
             .segment
+            .inner
             .rotate()
             .expect("rotate");
         store.bytes(&h, b"b", &mut w).expect("second");
@@ -820,24 +783,6 @@ mod tests {
             .expect("skipped");
         assert_eq!(w.skipped, 1);
         assert!(!root.path().join("terminals").exists());
-    }
-
-    #[test]
-    fn checkpoint_keys_never_regress() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut seg = Segment::open(dir.path()).expect("open");
-        let at = |mono_ns: u64| v1::Frame {
-            time: Some(v1::Time {
-                mono_ns,
-                unix_ns: mono_ns,
-            }),
-            body: None,
-        };
-        seg.append(&at(5_000_000)).expect("append");
-        // Force a second checkpoint with an earlier time.
-        seg.last_checkpoint = 0;
-        seg.append(&at(2_000_000)).expect("append");
-        assert_eq!(seg.last_key, 5);
     }
 
     #[test]
