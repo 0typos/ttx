@@ -46,4 +46,8 @@ pub trait Render {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error>;
     /// The end of the stream: everything still on screen.
     fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error>;
+    /// The logical line the cursor is on (soft wraps joined, trailing
+    /// blanks trimmed), or `None` on the alternate screen, where a line is
+    /// not a command line.
+    fn cursor_line(&self) -> Result<Option<String>, Error>;
 }

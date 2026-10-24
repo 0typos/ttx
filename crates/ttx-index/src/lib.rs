@@ -4,12 +4,16 @@
 //!
 //! Identical text seen twice is one chunk with two references, which is how
 //! "two commands printed the same output" is a fact rather than a search.
+//! Derived commands and submissions (ttx-model) are materialised beside the
+//! text, replaced per terminal with it, so a search hit can name the
+//! command it came from.
 
 use std::path::Path;
 
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use ttx_model::{Command, RULE_VERSION, Submission};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -35,6 +39,31 @@ CREATE TABLE IF NOT EXISTS chunk_refs (
 );
 CREATE INDEX IF NOT EXISTS chunk_refs_chunk ON chunk_refs(chunk);
 CREATE INDEX IF NOT EXISTS chunk_refs_terminal ON chunk_refs(terminal);
+CREATE TABLE IF NOT EXISTS commands (
+    id BLOB PRIMARY KEY,
+    terminal TEXT NOT NULL,
+    start_segment BLOB NOT NULL,
+    start_offset INTEGER NOT NULL,
+    start_byte INTEGER NOT NULL,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER,
+    text TEXT,
+    exit INTEGER,
+    cwd TEXT,
+    method TEXT NOT NULL,
+    submission BLOB,
+    rule_version INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
+CREATE TABLE IF NOT EXISTS submissions (
+    id BLOB PRIMARY KEY,
+    terminal TEXT NOT NULL,
+    segment BLOB NOT NULL,
+    offset INTEGER NOT NULL,
+    unix_ns INTEGER NOT NULL,
+    text TEXT
+);
+CREATE INDEX IF NOT EXISTS submissions_terminal ON submissions(terminal, unix_ns);
 CREATE TABLE IF NOT EXISTS ingested (
     terminal TEXT PRIMARY KEY,
     source TEXT NOT NULL
@@ -54,6 +83,12 @@ pub struct Seen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub seen: Seen,
+    /// For committed lines, the text of the command running when the
+    /// chunk's first line scrolled off. Lines are dated by when they
+    /// scrolled off, not when they were printed, so output still on screen
+    /// when the next command starts is credited to that one; a snapshot
+    /// (alternate screen, last screen) spans commands and names none.
+    pub command: Option<String>,
     /// The matching chunk with the match marked `[...]`.
     pub snippet: String,
     pub hash: [u8; 32],
@@ -61,6 +96,31 @@ pub struct Hit {
 
 pub struct Index {
     conn: Connection,
+}
+
+/// Everything derived from one terminal's evidence.
+#[derive(Debug, Default)]
+pub struct Derived {
+    pub chunks: Vec<(Seen, String)>,
+    pub submissions: Vec<Submission>,
+    pub commands: Vec<Command>,
+}
+
+/// A stored command, as `ttx commands` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRow {
+    pub terminal: String,
+    pub start_ns: u64,
+    pub end_ns: Option<u64>,
+    pub text: Option<String>,
+    pub exit: Option<i32>,
+    pub cwd: Option<String>,
+    pub method: String,
+}
+
+/// SQLite integers are signed; nanosecond clocks fit until 2262.
+fn sql_u64(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 impl Index {
@@ -87,16 +147,51 @@ impl Index {
             .map_err(Error::from)
     }
 
-    /// Replace everything recorded for `terminal` with `chunks`, atomically.
-    /// Chunks no reference points to any more stay until [`Index::vacuum`].
-    pub fn replace(
-        &mut self,
-        terminal: &str,
-        source: &str,
-        chunks: &[(Seen, String)],
-    ) -> Result<(), Error> {
+    /// Replace everything recorded for `terminal` atomically. Chunks no
+    /// reference points to any more stay until [`Index::vacuum`].
+    pub fn replace(&mut self, terminal: &str, source: &str, d: &Derived) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM chunk_refs WHERE terminal = ?1", [terminal])?;
+        tx.execute("DELETE FROM commands WHERE terminal = ?1", [terminal])?;
+        tx.execute("DELETE FROM submissions WHERE terminal = ?1", [terminal])?;
+        for c in &d.commands {
+            tx.execute(
+                "INSERT OR REPLACE INTO commands(id, terminal, start_segment, start_offset,
+                    start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
+                    rule_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    c.id.to_bytes().as_slice(),
+                    terminal,
+                    c.start.segment.to_bytes().as_slice(),
+                    sql_u64(c.start.offset),
+                    c.start.byte,
+                    sql_u64(c.start_ns),
+                    c.end_ns.map(sql_u64),
+                    c.text,
+                    c.exit,
+                    c.cwd,
+                    c.method.name(),
+                    c.submission.map(|s| s.to_bytes().to_vec()),
+                    RULE_VERSION,
+                ],
+            )?;
+        }
+        for s in &d.submissions {
+            tx.execute(
+                "INSERT OR REPLACE INTO submissions(id, terminal, segment, offset, unix_ns, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    s.id.to_bytes().as_slice(),
+                    terminal,
+                    s.at.segment.to_bytes().as_slice(),
+                    sql_u64(s.at.offset),
+                    sql_u64(s.unix_ns),
+                    s.text,
+                ],
+            )?;
+        }
+        let chunks = &d.chunks;
         for (seen, text) in chunks {
             let hash = blake3::hash(text.as_bytes());
             let hash = hash.as_bytes().as_slice();
@@ -127,8 +222,8 @@ impl Index {
                     id,
                     seen.terminal,
                     seen.kind,
-                    i64::try_from(seen.first_unix_ns).unwrap_or(i64::MAX),
-                    i64::try_from(seen.last_unix_ns).unwrap_or(i64::MAX)
+                    sql_u64(seen.first_unix_ns),
+                    sql_u64(seen.last_unix_ns)
                 ],
             )?;
         }
@@ -156,11 +251,38 @@ impl Index {
         Ok(tx.commit()?)
     }
 
+    /// The newest `limit` commands, newest first.
+    pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method
+             FROM commands ORDER BY start_ns DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            Ok(CommandRow {
+                terminal: r.get(0)?,
+                start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                end_ns: r
+                    .get::<_, Option<i64>>(2)?
+                    .map(|n| u64::try_from(n).unwrap_or(0)),
+                text: r.get(3)?,
+                exit: r.get(4)?,
+                cwd: r.get(5)?,
+                method: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Full-text search (FTS5 query syntax), newest sighting first.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, Error> {
         let mut stmt = self.conn.prepare(
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
-                    snippet(text_fts, 0, '[', ']', '…', 16), c.hash
+                    snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
+                    (SELECT cm.text FROM commands cm
+                     WHERE r.kind = 'committed'
+                       AND cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
+                       AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
+                     ORDER BY cm.start_ns DESC LIMIT 1)
              FROM text_fts
              JOIN text_chunks c ON c.id = text_fts.rowid
              JOIN chunk_refs r ON r.chunk = c.id
@@ -181,6 +303,7 @@ impl Index {
                     },
                     snippet: r.get(4)?,
                     hash: hash.try_into().unwrap_or([0; 32]),
+                    command: r.get(6)?,
                 })
             },
         )?;
@@ -191,6 +314,16 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunks(c: &[(Seen, &str)]) -> Derived {
+        Derived {
+            chunks: c
+                .iter()
+                .map(|(s, t)| (s.clone(), (*t).to_owned()))
+                .collect(),
+            ..Derived::default()
+        }
+    }
 
     fn seen(terminal: &str, t: u64) -> Seen {
         Seen {
@@ -206,9 +339,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
         let text = "error: linker `cc` not found".to_owned();
-        idx.replace("a", "s1", &[(seen("a", 10), text.clone())])
+        idx.replace("a", "s1", &chunks(&[(seen("a", 10), &text)]))
             .expect("a");
-        idx.replace("b", "s1", &[(seen("b", 20), text.clone())])
+        idx.replace("b", "s1", &chunks(&[(seen("b", 20), &text)]))
             .expect("b");
         let hits = idx.search("linker", 10).expect("search");
         assert_eq!(hits.len(), 2);
@@ -226,15 +359,57 @@ mod tests {
     fn replacing_a_terminal_drops_its_old_refs_and_vacuum_their_chunks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
-        idx.replace("a", "s1", &[(seen("a", 1), "old words".into())])
+        idx.replace("a", "s1", &chunks(&[(seen("a", 1), "old words")]))
             .expect("first");
         assert_eq!(idx.ingested("a").expect("ingested").as_deref(), Some("s1"));
-        idx.replace("a", "s2", &[(seen("a", 2), "new words".into())])
+        idx.replace("a", "s2", &chunks(&[(seen("a", 2), "new words")]))
             .expect("second");
         assert!(idx.search("old", 10).expect("search").is_empty());
         assert_eq!(idx.search("new", 10).expect("search").len(), 1);
         idx.vacuum().expect("vacuum");
         assert!(idx.search("old", 10).expect("search").is_empty());
         assert_eq!(idx.ingested("a").expect("ingested").as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn a_hit_names_the_command_it_was_printed_under() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
+        let cmd = Command {
+            id: Id::from_u128(5),
+            start: Coord {
+                segment: Id::from_u128(1),
+                offset: 24,
+                byte: 3,
+            },
+            start_ns: 100,
+            end_ns: Some(200),
+            text: Some("cargo build".into()),
+            exit: Some(101),
+            cwd: Some("/src".into()),
+            method: Method::Osc133,
+            submission: None,
+        };
+        let d = Derived {
+            chunks: vec![
+                (seen("a", 150), "error: linker failed".into()),
+                (seen("a", 250), "later error".into()),
+            ],
+            submissions: Vec::new(),
+            commands: vec![cmd],
+        };
+        idx.replace("a", "s1", &d).expect("replace");
+        let mut hits = idx.search("error", 10).expect("search");
+        hits.sort_by_key(|h| h.seen.first_unix_ns);
+        assert_eq!(hits[0].command.as_deref(), Some("cargo build"));
+        assert_eq!(hits[1].command, None, "printed after it ended");
+        let cmds = idx.commands(10).expect("commands");
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            (cmds[0].exit, cmds[0].method.as_str()),
+            (Some(101), "osc133")
+        );
     }
 }

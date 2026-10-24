@@ -12,6 +12,7 @@ ttx-frame = { path = "../ttx-frame" }
 ttx-log = { path = "../ttx-log" }
 ttx-id = { path = "../ttx-id" }
 ttx-index = { path = "../ttx-index" }
+ttx-model = { path = "../ttx-model" }
 ttx-render = { path = "../ttx-render" }
 anyhow = "1"
 libc = "0.2"

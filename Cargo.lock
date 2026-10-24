@@ -1299,6 +1299,7 @@ dependencies = [
  "ttx-id",
  "ttx-index",
  "ttx-log",
+ "ttx-model",
  "ttx-render",
 ]
 
@@ -1369,6 +1370,8 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror",
+ "ttx-id",
+ "ttx-model",
 ]
 
 [[package]]
@@ -1378,6 +1381,14 @@ dependencies = [
  "libc",
  "tempfile",
  "thiserror",
+ "ttx-id",
+]
+
+[[package]]
+name = "ttx-model"
+version = "0.1.0"
+dependencies = [
+ "blake3",
  "ttx-id",
 ]
 

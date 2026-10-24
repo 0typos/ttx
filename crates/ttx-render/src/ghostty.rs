@@ -105,8 +105,8 @@ impl Ghostty {
             return Ok(());
         }
         let last = u32::try_from(rows - 1).unwrap_or(u32::MAX);
-        let start = self.history_ref(0, 0)?;
-        let end = self.history_ref(self.cols - 1, last)?;
+        let start = self.grid_ref(ffi::GHOSTTY_POINT_TAG_HISTORY, 0, 0)?;
+        let end = self.grid_ref(ffi::GHOSTTY_POINT_TAG_HISTORY, self.cols - 1, last)?;
         let wrapped = row_wraps(&end);
         let selection = ffi::GhosttySelection {
             size: size_of::<ffi::GhosttySelection>(),
@@ -147,10 +147,15 @@ impl Ghostty {
         })
     }
 
-    fn history_ref(&self, x: u16, y: u32) -> Result<ffi::GhosttyGridRef, Error> {
+    fn grid_ref(
+        &self,
+        tag: ffi::GhosttyPointTag,
+        x: u16,
+        y: u32,
+    ) -> Result<ffi::GhosttyGridRef, Error> {
         // SAFETY: GhosttyPoint is plain data; zeroed is a valid value.
         let mut point: ffi::GhosttyPoint = unsafe { std::mem::zeroed() };
-        point.tag = ffi::GHOSTTY_POINT_TAG_HISTORY;
+        point.tag = tag;
         point.value.coordinate.x = x;
         point.value.coordinate.y = y;
         // SAFETY: as above.
@@ -274,6 +279,27 @@ impl Render for Ghostty {
         })?;
         self.cols = cols;
         Ok(())
+    }
+
+    fn cursor_line(&self) -> Result<Option<String>, Error> {
+        if self.on_alternate()? {
+            return Ok(None);
+        }
+        // SAFETY: CURSOR_Y writes a uint16_t.
+        let y: u16 = unsafe { self.get(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y)? };
+        let active = ffi::GHOSTTY_POINT_TAG_ACTIVE;
+        let mut top = u32::from(y);
+        while top > 0 && row_wraps(&self.grid_ref(active, 0, top - 1)?) {
+            top -= 1;
+        }
+        let selection = ffi::GhosttySelection {
+            size: size_of::<ffi::GhosttySelection>(),
+            start: self.grid_ref(active, 0, top)?,
+            end: self.grid_ref(active, self.cols - 1, u32::from(y))?,
+            rectangle: false,
+        };
+        let text = self.format(Some(&selection), true)?;
+        Ok(Some(text.trim_end().to_owned()))
     }
 
     fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error> {
@@ -403,5 +429,18 @@ mod tests {
         for want in ["before1", "before2", "s1", "s5"] {
             assert!(primary.contains(want), "{want} lost: {primary}");
         }
+    }
+
+    #[test]
+    fn the_cursor_line_joins_soft_wraps() {
+        let mut g = Ghostty::new(10, 4).expect("new");
+        let mut out = Vec::new();
+        g.feed(b"old\r\n$ echo abcdefghij", &mut out).expect("feed");
+        assert_eq!(
+            g.cursor_line().expect("line").as_deref(),
+            Some("$ echo abcdefghij")
+        );
+        g.feed(b"\x1b[?1049h", &mut out).expect("feed");
+        assert_eq!(g.cursor_line().expect("line"), None);
     }
 }

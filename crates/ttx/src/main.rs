@@ -4,6 +4,7 @@
 //!                               recorded terminal
 //!   ttx index [--db P] <dir>... render terminals' output into the search index
 //!   ttx search [--db P] <query> rendered text across every indexed terminal
+//!   ttx commands [--db P]       the latest derived commands
 //!   ttx list                    terminals the daemon sees right now
 //!   ttx tree                    the same, with each terminal's processes
 //!   ttx dump <segment.seg>...   one line per frame
@@ -36,6 +37,7 @@ fn main() -> anyhow::Result<()> {
     let result = match args.as_slice() {
         [cmd, rest @ ..] if cmd == "index" => ingest::index(rest),
         [cmd, rest @ ..] if cmd == "search" => ingest::search(rest),
+        [cmd, rest @ ..] if cmd == "commands" => ingest::commands(rest),
         [cmd] if cmd == "list" => client::list(),
         [cmd] if cmd == "tree" => client::tree(),
         [cmd, paths @ ..] if cmd == "dump" && !paths.is_empty() => {
@@ -45,7 +47,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [command...] | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
+            "usage: ttx shell [command...] | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
