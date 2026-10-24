@@ -6,6 +6,7 @@
 #[allow(dead_code)]
 #[path = "../live.rs"]
 mod live;
+#[allow(dead_code)]
 #[path = "../server.rs"]
 mod server;
 #[allow(dead_code)]
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).expect("socket path");
     let live = Arc::new(Mutex::new(live::Live::default()));
-    server::spawn(std::path::Path::new(&path), live)?;
+    server::spawn(std::path::Path::new(&path), live, None)?;
     loop {
         std::thread::park();
     }

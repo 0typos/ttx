@@ -8,13 +8,18 @@
 //! carriage-return input frame (decision 25a), so neither moves when an end
 //! arrives or a rule changes. The rule version is provenance only.
 //!
-//! This slice derives commands from OSC 133 only (`osc133`, the strongest
-//! method in decision 25f) with text from the marker's own command line
-//! (fish's `cmdline_url`) or else the line rendered at the submission.
-//! Every carriage return outside a full-screen program is a submission,
-//! with the rendered line as its text; the weaker command methods that
-//! would build on them (`fg-shell+CR`, `quiet-after-CR`) need the host's
-//! foreground facts and come next.
+//! Commands come from OSC 133 where the shell sends it (`osc133`, the
+//! strongest method in decision 25f), with text from the marker's own
+//! command line (fish's `cmdline_url`) or else the submitted line. On a
+//! terminal with no markers, the host's process facts (exec, exit, and
+//! foreground handoffs on that tty, from the daemon) give the weaker
+//! methods: a return while the shell holds the foreground starts a
+//! `fg-shell+CR` command, which ends when the foreground comes back to the
+//! shell (or at the next such return) and takes the exit status of the
+//! shell's first child; a return while a listed relay client (ssh) holds
+//! the foreground starts a `quiet-after-CR` command, the far side's
+//! commands seen only as lines. Every return outside a full-screen program
+//! is a submission, with the line it left on screen as its text.
 
 mod osc;
 
@@ -22,7 +27,52 @@ pub use osc::{Mark, Scanner};
 use ttx_id::Id;
 
 /// Bump when derivation changes what it produces from the same evidence.
-pub const RULE_VERSION: u32 = 1;
+pub const RULE_VERSION: u32 = 2;
+
+/// Foreground commands whose far side is across a network hop: a return
+/// while one holds the foreground is a remote command (DISCOVERY, Relay
+/// rule 3; the daemon's default list).
+pub const RELAY_COMMANDS: &[&str] = &["ssh", "mosh-client", "telnet", "et", "kubectl"];
+
+/// A process fact from the host's evidence, about this terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fact {
+    /// A process with this terminal as its controlling tty exec'd, or a
+    /// session leader took the terminal.
+    Exec {
+        pid: u32,
+        ppid: u32,
+        pgid: u32,
+        sid: u32,
+        comm: String,
+    },
+    /// A process ended with this wait status.
+    Exit { pid: u32, status: i32 },
+    /// The foreground process group became `pgrp`.
+    Handoff { pgrp: u32 },
+    /// The host lost process evidence here.
+    Gap,
+}
+
+/// A correction to the derived commands, at an evidence coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Assert {
+    /// No command starts here.
+    Reject(Coord),
+    /// A command starts at this submission's return.
+    Split(Coord),
+    /// The command starting here is part of the one before it.
+    Merge(Coord),
+}
+
+/// A wait status as a shell reports it: the code, or 128 plus the signal.
+pub fn exit_code(status: i32) -> i32 {
+    if status & 0x7f == 0 {
+        (status >> 8) & 0xff
+    } else {
+        128 + (status & 0x7f)
+    }
+}
 
 /// Where a piece of evidence sits: the segment (its header id), the byte
 /// offset of the frame within it (resolvable through the seek index), and
@@ -37,13 +87,20 @@ pub struct Coord {
 /// Derivation method, weakest first (decision 25f's vocabulary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Method {
+    QuietAfterCr,
+    FgShellCr,
     Osc133,
+    /// A human said so (`ttx assert split`).
+    Asserted,
 }
 
 impl Method {
     pub fn name(self) -> &'static str {
         match self {
+            Method::QuietAfterCr => "quiet-after-CR",
+            Method::FgShellCr => "fg-shell+CR",
             Method::Osc133 => "osc133",
+            Method::Asserted => "asserted",
         }
     }
 }
@@ -88,10 +145,36 @@ pub struct Deriver {
     /// Each command's claimed submission (index), for text that arrives
     /// after the command starts.
     claims: Vec<Option<usize>>,
-    /// How many submissions existed when the last command started.
-    before_last_start: usize,
     submissions: Vec<Submission>,
     commands: Vec<Command>,
+    /// Any OSC 133 marker seen: the shell reports its own commands.
+    marked: bool,
+    procs: std::collections::HashMap<u32, Fact>,
+    /// The session leader on this terminal.
+    shell: Option<u32>,
+    foreground: Option<u32>,
+    /// The open weak command's job: its process group (the first one
+    /// other than the shell's to exec), how many processes exec'd in it,
+    /// the first one's exit, and whether the foreground left the shell.
+    job: Option<u32>,
+    job_execs: u32,
+    lead: Option<u32>,
+    lead_exit: Option<i32>,
+    left_shell: bool,
+    /// The markers came from a program under the session shell (a nested
+    /// shell, ssh to an integrated host): they stop counting once the
+    /// foreground is back with the session shell.
+    marked_by_child: bool,
+    asserts: Vec<Assert>,
+    /// The prompt's text up to the input start (OSC 133 B), cut from the
+    /// front of a submitted line (decision 25e: the command is what was
+    /// typed, not the prompt).
+    prompt: Option<String>,
+    /// Submissions that existed at the last B, and whether a command ran
+    /// since: a prompt repainted before the command ran (zsh reset-prompt,
+    /// transient prompts) keeps the return typed at it.
+    at_b: usize,
+    ran_since_b: bool,
 }
 
 impl Deriver {
@@ -103,23 +186,147 @@ impl Deriver {
             unclaimed: std::collections::VecDeque::new(),
             awaiting: None,
             claims: Vec::new(),
-            before_last_start: 0,
             submissions: Vec::new(),
             commands: Vec::new(),
+            marked: false,
+            procs: std::collections::HashMap::new(),
+            shell: None,
+            foreground: None,
+            job: None,
+            job_execs: 0,
+            lead: None,
+            lead_exit: None,
+            left_shell: false,
+            marked_by_child: false,
+            asserts: Vec::new(),
+            prompt: None,
+            at_b: 0,
+            // As if a command had just ended: the first B opens an input.
+            ran_since_b: true,
+        }
+    }
+
+    /// The line as it stood when input started: the prompt.
+    pub fn prompt(&mut self, line: &str) {
+        let p = line.trim_end();
+        self.prompt = (!p.is_empty()).then(|| p.to_owned());
+    }
+
+    /// A correction, applied in order after derivation.
+    pub fn assert(&mut self, a: Assert) {
+        self.asserts.push(a);
+    }
+
+    /// A process fact about this terminal, in time order with the rest.
+    pub fn fact(&mut self, unix_ns: u64, fact: Fact) {
+        match &fact {
+            Fact::Exec { pid, pgid, sid, .. } => {
+                if pid == sid {
+                    self.shell = Some(*pid);
+                }
+                // A process in the shell's own group is the prompt's or a
+                // substitution's, not the job's.
+                if self.open.is_some() && Some(*pgid) != self.shell {
+                    match self.job {
+                        None => {
+                            self.job = Some(*pgid);
+                            self.lead = Some(*pid);
+                            self.job_execs = 1;
+                        }
+                        Some(j) if j == *pgid => self.job_execs += 1,
+                        Some(_) => {}
+                    }
+                }
+                self.procs.insert(*pid, fact);
+            }
+            Fact::Exit { pid, status } => {
+                if self.lead == Some(*pid) {
+                    self.lead_exit = Some(exit_code(*status));
+                }
+                if self.shell == Some(*pid) {
+                    self.close(unix_ns, None);
+                    self.shell = None;
+                }
+                // The foreground group's leader ended and nobody took the
+                // terminal back (E10): the foreground is the shell's again
+                // as far as anyone can tell.
+                // The command itself ends at the reclaim or the next return:
+                // a pipeline's other members may still run.
+                if self.foreground == Some(*pid) {
+                    self.foreground = None;
+                }
+                self.procs.remove(pid);
+            }
+            Fact::Handoff { pgrp } => {
+                self.foreground = Some(*pgrp);
+                if Some(*pgrp) == self.shell {
+                    if self.weak_open() && self.left_shell {
+                        self.close(unix_ns, None);
+                    }
+                    if self.marked_by_child {
+                        self.marked = false;
+                        self.marked_by_child = false;
+                        self.unclaimed.clear();
+                    }
+                } else {
+                    self.left_shell = true;
+                }
+            }
+            Fact::Gap => self.gap(unix_ns),
+        }
+    }
+
+    fn weak_open(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|c| c.method < Method::Osc133)
+    }
+
+    /// The method a return starts a command with, on an unmarked terminal.
+    fn weak_method(&self) -> Option<Method> {
+        let shell = self.shell?;
+        // No handoff seen: the shell has held the foreground throughout.
+        let fg = self.foreground.unwrap_or(shell);
+        if fg == shell {
+            // `exec ssh host` keeps the session leader's pid.
+            return match self.procs.get(&shell) {
+                Some(Fact::Exec { comm, .. }) if RELAY_COMMANDS.contains(&comm.as_str()) => {
+                    Some(Method::QuietAfterCr)
+                }
+                _ => Some(Method::FgShellCr),
+            };
+        }
+        match self.procs.get(&fg) {
+            Some(Fact::Exec { comm, .. }) if RELAY_COMMANDS.contains(&comm.as_str()) => {
+                Some(Method::QuietAfterCr)
+            }
+            _ => None,
         }
     }
 
     pub fn mark(&mut self, at: Coord, unix_ns: u64, mark: Mark) {
+        if !matches!(mark, Mark::Cwd(_)) {
+            if !self.marked {
+                self.marked_by_child = self
+                    .shell
+                    .is_some_and(|s| self.foreground.is_some_and(|f| f != s));
+            }
+            self.marked = true;
+        }
         match mark {
             Mark::Executed { cmdline } => {
+                self.ran_since_b = true;
                 self.close(unix_ns, None);
+                self.job = None;
+                self.job_execs = 0;
+                self.lead = None;
+                self.lead_exit = None;
                 let claim = self.unclaimed.pop_front();
-                self.before_last_start = self.submissions.len();
                 self.claims.push(claim);
                 let sub = claim.map(|i| &self.submissions[i]);
                 let text = cmdline.or_else(|| sub.and_then(|s| s.text.clone()));
                 self.open = Some(Command {
-                    id: id(self.terminal, at, unix_ns),
+                    id: id(b'c', self.terminal, at, unix_ns),
                     start: at,
                     start_ns: unix_ns,
                     end_ns: None,
@@ -132,16 +339,28 @@ impl Deriver {
             }
             Mark::Finished { exit } => self.close(unix_ns, exit),
             // A new prompt without a D: the command ended unreported.
-            // Returns from before the last command started that it did not
-            // claim were its continuation lines (PS2, heredoc) or typeahead
-            // that cannot be told apart from them: linked to nothing rather
-            // than to the wrong command.
+            // Returns still unclaimed were continuation lines (PS2,
+            // heredoc), input to the command that ran, or typeahead, which
+            // cannot be told apart: linked to nothing rather than to the
+            // wrong command. Returns at this prompt come after it.
             Mark::PromptStart => {
                 self.close(unix_ns, None);
-                let before = self.before_last_start;
-                self.unclaimed.retain(|&i| i >= before);
+                if self.ran_since_b {
+                    self.unclaimed.clear();
+                } else {
+                    let at_b = self.at_b;
+                    self.unclaimed.retain(|&i| i >= at_b);
+                }
             }
-            Mark::InputStart => {}
+            // Only the first B after a command (or the start) opens a new
+            // input: a repainted prompt's B must not move past the return
+            // already typed at it.
+            Mark::InputStart => {
+                if self.ran_since_b {
+                    self.at_b = self.submissions.len();
+                    self.ran_since_b = false;
+                }
+            }
             Mark::Cwd(path) => self.cwd = Some(path),
         }
     }
@@ -153,16 +372,49 @@ impl Deriver {
     /// it, so its text stays unknown.
     pub fn enter(&mut self, at: Coord, unix_ns: u64) {
         self.submissions.push(Submission {
-            id: id(self.terminal, at, unix_ns),
+            id: id(b's', self.terminal, at, unix_ns),
             at,
             unix_ns,
             text: None,
         });
         let i = self.submissions.len() - 1;
-        self.unclaimed.push_back(i);
         if self.awaiting.is_none() {
             self.awaiting = Some(i);
         }
+        let method = if self.marked {
+            None
+        } else {
+            self.weak_method()
+        };
+        let Some(method) = method else {
+            // On an unmarked terminal whose shell is known, a return that
+            // starts no command was typed to a child (a REPL, `read`): no
+            // later marker may claim it.
+            if self.marked || self.shell.is_none() {
+                self.unclaimed.push_back(i);
+            }
+            return;
+        };
+        self.close(unix_ns, None);
+        self.claims.push(Some(i));
+        // Returns typed to children before this command belong to nothing.
+        self.unclaimed.clear();
+        self.job = None;
+        self.job_execs = 0;
+        self.lead = None;
+        self.lead_exit = None;
+        self.left_shell = false;
+        self.open = Some(Command {
+            id: id(b'c', self.terminal, at, unix_ns),
+            start: at,
+            start_ns: unix_ns,
+            end_ns: None,
+            text: None,
+            exit: None,
+            cwd: self.cwd.clone(),
+            method,
+            submission: Some(self.submissions[i].id),
+        });
     }
 
     /// Whether a submission is waiting for the cursor to leave its line.
@@ -176,7 +428,10 @@ impl Deriver {
         let Some(i) = self.awaiting.take() else {
             return;
         };
-        let line = line.trim_end();
+        let mut line = line.trim_end();
+        if let Some(rest) = self.prompt.as_deref().and_then(|p| line.strip_prefix(p)) {
+            line = rest.trim_start();
+        }
         if !line.trim().is_empty() {
             self.submissions[i].text = Some(line.to_owned());
         }
@@ -187,11 +442,15 @@ impl Deriver {
         self.close(unix_ns, None);
         self.unclaimed.clear();
         self.awaiting = None;
+        self.ran_since_b = true;
     }
 
     /// The records, a command still open last with no end.
     pub fn finish(mut self) -> (Vec<Submission>, Vec<Command>) {
-        if let Some(c) = self.open.take() {
+        if let Some(mut c) = self.open.take() {
+            if c.exit.is_none() && self.job_execs == 1 {
+                c.exit = self.lead_exit;
+            }
             self.commands.push(c);
         }
         // A command that started before its submission's line was read
@@ -203,22 +462,111 @@ impl Deriver {
                 c.text.clone_from(&self.submissions[*i].text);
             }
         }
+        for a in std::mem::take(&mut self.asserts) {
+            self.apply(a);
+        }
         (self.submissions, self.commands)
     }
 
+    fn apply(&mut self, a: Assert) {
+        match a {
+            Assert::Reject(at) => self.commands.retain(|c| c.start != at),
+            Assert::Merge(at) => {
+                let Some(i) = self.commands.iter().position(|c| c.start == at) else {
+                    return;
+                };
+                if i == 0 {
+                    return;
+                }
+                let c = self.commands.remove(i);
+                let prev = &mut self.commands[i - 1];
+                prev.end_ns = c.end_ns;
+                prev.exit = c.exit.or(prev.exit);
+                if let Some(t) = c.text {
+                    let joined = prev.text.take().map_or(t.clone(), |p| format!("{p}\n{t}"));
+                    prev.text = Some(joined);
+                }
+            }
+            Assert::Split(at) => {
+                let Some(sub) = self.submissions.iter().find(|s| s.at == at).cloned() else {
+                    return;
+                };
+                // A command already starts at this return, or claimed it.
+                if self
+                    .commands
+                    .iter()
+                    .any(|c| c.start == at || c.submission == Some(sub.id))
+                {
+                    return;
+                }
+                // The command the return fell inside ends there; the new one
+                // takes the rest of it, or runs to the next command.
+                let inside = self.commands.iter().position(|c| {
+                    c.start_ns <= sub.unix_ns && c.end_ns.is_none_or(|e| sub.unix_ns < e)
+                });
+                let next_start = self
+                    .commands
+                    .iter()
+                    .map(|c| c.start_ns)
+                    .filter(|&t| t > sub.unix_ns)
+                    .min();
+                let (end_ns, exit, cwd) = match inside {
+                    Some(i) => {
+                        let c = &mut self.commands[i];
+                        let taken = (c.end_ns, c.exit, c.cwd.clone());
+                        c.end_ns = Some(sub.unix_ns);
+                        c.exit = None;
+                        taken
+                    }
+                    None => (next_start, None, None),
+                };
+                let new = Command {
+                    id: id(b'c', self.terminal, at, sub.unix_ns),
+                    start: at,
+                    start_ns: sub.unix_ns,
+                    end_ns,
+                    text: sub.text.clone(),
+                    exit,
+                    cwd,
+                    method: Method::Asserted,
+                    submission: Some(sub.id),
+                };
+                let pos = self
+                    .commands
+                    .iter()
+                    .position(|c| c.start_ns > sub.unix_ns)
+                    .unwrap_or(self.commands.len());
+                self.commands.insert(pos, new);
+            }
+        }
+    }
+
+    /// End the open command; `exit` overrides one already known. A weak
+    /// command takes its job's exit only when the job was one process: a
+    /// pipeline's status is its last member's, which exec order cannot
+    /// tell.
     fn close(&mut self, unix_ns: u64, exit: Option<i32>) {
         if let Some(mut c) = self.open.take() {
             c.end_ns = Some(unix_ns);
-            c.exit = exit;
+            // A shell's own report wins; without one, the exit frames.
+            if c.exit.is_none() && self.job_execs == 1 {
+                c.exit = self.lead_exit;
+            }
+            if exit.is_some() {
+                c.exit = exit;
+            }
             self.commands.push(c);
         }
     }
 }
 
 /// Time-sortable by the evidence's wall clock, the rest a hash of the
-/// terminal and the coordinate: the same evidence always gives the same id.
-fn id(terminal: Id, at: Coord, unix_ns: u64) -> Id {
+/// record kind, the terminal, and the coordinate: the same evidence always
+/// gives the same id, and a command started by a return differs from the
+/// return's submission.
+fn id(kind: u8, terminal: Id, at: Coord, unix_ns: u64) -> Id {
     let mut h = blake3::Hasher::new();
+    h.update(&[kind]);
     h.update(&terminal.to_bytes());
     h.update(&at.segment.to_bytes());
     h.update(&at.offset.to_le_bytes());
@@ -357,5 +705,319 @@ mod tests {
         assert_eq!(cmds[0].submission, Some(subs[0].id));
         assert_eq!(cmds[1].submission, Some(subs[2].id));
         assert_eq!(cmds[1].text.as_deref(), Some("$ pwd"));
+    }
+
+    fn exec(pid: u32, ppid: u32, sid: u32, comm: &str) -> Fact {
+        Fact::Exec {
+            pid,
+            ppid,
+            pgid: pid,
+            sid,
+            comm: comm.into(),
+        }
+    }
+
+    #[test]
+    fn without_markers_a_return_to_the_shell_starts_a_command_ended_by_the_handoff_back() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.enter(at(1), 10);
+        d.submitted_line("$ false");
+        // bash's child takes the foreground, execs, exits 1; bash takes it back.
+        d.fact(11, Fact::Handoff { pgrp: 200 });
+        d.fact(12, exec(200, 100, 100, "false"));
+        d.fact(
+            13,
+            Fact::Exit {
+                pid: 200,
+                status: 0x100,
+            },
+        );
+        d.fact(14, Fact::Handoff { pgrp: 100 });
+        // A builtin: no handoff, ends at the next return.
+        d.enter(at(2), 20);
+        d.submitted_line("$ cd /");
+        d.enter(at(3), 30);
+        let (subs, cmds) = d.finish();
+        let got: Vec<_> = cmds
+            .iter()
+            .map(|c| (c.text.as_deref(), c.method, c.end_ns, c.exit))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("$ false"), Method::FgShellCr, Some(14), Some(1)),
+                (Some("$ cd /"), Method::FgShellCr, Some(30), None),
+                (None, Method::FgShellCr, None, None),
+            ]
+        );
+        assert_ne!(cmds[0].id, subs[0].id, "command and submission ids differ");
+    }
+
+    #[test]
+    fn a_return_typed_to_a_foreground_child_is_only_a_submission() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.fact(2, exec(200, 100, 100, "python3"));
+        d.fact(3, Fact::Handoff { pgrp: 200 });
+        d.enter(at(1), 10);
+        let (subs, cmds) = d.finish();
+        assert_eq!((subs.len(), cmds.len()), (1, 0));
+    }
+
+    #[test]
+    fn returns_under_ssh_are_weak_remote_commands() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.fact(2, exec(200, 100, 100, "ssh"));
+        d.fact(3, Fact::Handoff { pgrp: 200 });
+        d.enter(at(1), 10);
+        d.submitted_line("remote$ uptime");
+        d.enter(at(2), 20);
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds.iter().all(|c| c.method == Method::QuietAfterCr));
+        assert_eq!(cmds[0].text.as_deref(), Some("remote$ uptime"));
+    }
+
+    #[test]
+    fn markers_outrank_process_facts() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "fish"));
+        d.mark(at(1), 5, Mark::PromptStart);
+        d.enter(at(2), 10);
+        d.mark(
+            at(3),
+            11,
+            Mark::Executed {
+                cmdline: Some("ls".into()),
+            },
+        );
+        d.mark(at(4), 12, Mark::Finished { exit: Some(0) });
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].method, Method::Osc133);
+    }
+
+    #[test]
+    fn wait_statuses_read_as_a_shell_reports_them() {
+        assert_eq!(exit_code(0x300), 3);
+        assert_eq!(exit_code(9), 137);
+        assert_eq!(exit_code(0), 0);
+    }
+
+    #[test]
+    fn assertions_reject_merge_and_split_by_coordinate() {
+        let run = |asserts: &[Assert]| {
+            let mut d = Deriver::new(Id::from_u128(1));
+            for a in asserts {
+                d.assert(*a);
+            }
+            d.enter(at(1), 10);
+            d.submitted_line("$ make");
+            d.mark(
+                at(2),
+                11,
+                Mark::Executed {
+                    cmdline: Some("make".into()),
+                },
+            );
+            d.enter(at(3), 15);
+            d.submitted_line("y");
+            d.mark(at(4), 20, Mark::Finished { exit: Some(0) });
+            d.mark(at(4), 25, Mark::PromptStart);
+            d.mark(
+                at(5),
+                30,
+                Mark::Executed {
+                    cmdline: Some("ls".into()),
+                },
+            );
+            d.mark(at(6), 40, Mark::Finished { exit: Some(1) });
+            d.finish().1
+        };
+        let texts = |cmds: &[Command]| -> Vec<String> {
+            cmds.iter()
+                .map(|c| c.text.clone().unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(texts(&run(&[])), vec!["make", "ls"]);
+        assert_eq!(texts(&run(&[Assert::Reject(at(5))])), vec!["make"]);
+        let merged = run(&[Assert::Merge(at(5))]);
+        assert_eq!(texts(&merged), vec!["make\nls"]);
+        assert_eq!((merged[0].end_ns, merged[0].exit), (Some(40), Some(1)));
+        let split = run(&[Assert::Split(at(3))]);
+        assert_eq!(texts(&split), vec!["make", "y", "ls"]);
+        assert_eq!(split[0].end_ns, Some(15));
+        assert_eq!(
+            (split[1].method, split[1].end_ns),
+            (Method::Asserted, Some(20))
+        );
+    }
+
+    #[test]
+    fn a_prompt_substitution_or_a_pipeline_gives_no_exit_code() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        // A builtin, while PROMPT_COMMAND's $(starship) runs in the shell's
+        // own group and fails.
+        d.enter(at(1), 10);
+        d.fact(
+            11,
+            Fact::Exec {
+                pid: 150,
+                ppid: 100,
+                pgid: 100,
+                sid: 100,
+                comm: "starship".into(),
+            },
+        );
+        d.fact(
+            12,
+            Fact::Exit {
+                pid: 150,
+                status: 0x100,
+            },
+        );
+        // `false | true`: two processes in one job group.
+        d.enter(at(2), 20);
+        d.fact(21, Fact::Handoff { pgrp: 200 });
+        for (pid, comm) in [(200, "false"), (201, "true")] {
+            d.fact(
+                22,
+                Fact::Exec {
+                    pid,
+                    ppid: 100,
+                    pgid: 200,
+                    sid: 100,
+                    comm: comm.into(),
+                },
+            );
+        }
+        d.fact(
+            23,
+            Fact::Exit {
+                pid: 200,
+                status: 0x100,
+            },
+        );
+        d.fact(24, Fact::Handoff { pgrp: 100 });
+        let (_, cmds) = d.finish();
+        assert_eq!(
+            cmds.iter().map(|c| c.exit).collect::<Vec<_>>(),
+            vec![None, None]
+        );
+    }
+
+    #[test]
+    fn markers_from_a_nested_shell_stop_counting_when_it_exits() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.fact(2, exec(200, 100, 100, "fish"));
+        d.fact(3, Fact::Handoff { pgrp: 200 });
+        // A return typed to a REPL-like child before fish drew anything.
+        d.enter(at(0), 5);
+        d.mark(at(1), 8, Mark::InputStart);
+        d.enter(at(1), 10);
+        d.mark(
+            at(2),
+            11,
+            Mark::Executed {
+                cmdline: Some("ls".into()),
+            },
+        );
+        d.mark(at(3), 12, Mark::Finished { exit: Some(0) });
+        d.fact(13, Fact::Handoff { pgrp: 100 });
+        d.enter(at(4), 20);
+        let (subs, cmds) = d.finish();
+        let methods: Vec<_> = cmds.iter().map(|c| c.method).collect();
+        assert_eq!(methods, vec![Method::Osc133, Method::FgShellCr]);
+        assert_eq!(cmds[0].submission, Some(subs[1].id), "fish's own return");
+    }
+
+    #[test]
+    fn exec_ssh_in_place_of_the_shell_is_a_relay() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "ssh"));
+        d.enter(at(1), 10);
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds[0].method, Method::QuietAfterCr);
+    }
+
+    #[test]
+    fn the_prompt_is_cut_from_a_submitted_line_when_it_leads_it() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.prompt("me@host /tmp> ");
+        d.enter(at(1), 10);
+        d.submitted_line("me@host /tmp> make check");
+        // A line that does not start with it is kept whole.
+        d.enter(at(2), 20);
+        d.submitted_line("> continuation");
+        let (subs, _) = d.finish();
+        assert_eq!(subs[0].text.as_deref(), Some("make check"));
+        assert_eq!(subs[1].text.as_deref(), Some("> continuation"));
+    }
+
+    #[test]
+    fn a_marked_command_with_no_d_takes_its_jobs_exit_frame() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "fish"));
+        d.mark(
+            at(1),
+            5,
+            Mark::Executed {
+                cmdline: Some("make".into()),
+            },
+        );
+        d.fact(6, exec(200, 100, 100, "make"));
+        d.fact(
+            7,
+            Fact::Exit {
+                pid: 200,
+                status: 0x200,
+            },
+        );
+        d.mark(at(2), 8, Mark::PromptStart);
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds[0].exit, Some(2));
+    }
+
+    #[test]
+    fn a_foreground_leader_ending_unreclaimed_hands_the_line_back() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.fact(1, exec(100, 1, 100, "bash"));
+        d.enter(at(1), 10);
+        d.fact(11, Fact::Handoff { pgrp: 200 });
+        d.fact(12, exec(200, 100, 100, "vim"));
+        d.fact(
+            13,
+            Fact::Exit {
+                pid: 200,
+                status: 0,
+            },
+        );
+        // No reclaim seen: the next return is the shell's again.
+        d.enter(at(2), 20);
+        let (_, cmds) = d.finish();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].end_ns, Some(20));
+    }
+
+    #[test]
+    fn a_prompt_repainted_before_the_command_runs_keeps_its_return() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.mark(at(1), 1, Mark::PromptStart);
+        d.mark(at(2), 2, Mark::InputStart);
+        d.enter(at(3), 10);
+        d.submitted_line("make");
+        // zsh reset-prompt in zle-line-finish, twice: A and B again, then C.
+        d.mark(at(4), 11, Mark::PromptStart);
+        d.mark(at(5), 12, Mark::InputStart);
+        d.mark(at(4), 11, Mark::PromptStart);
+        d.mark(at(5), 12, Mark::InputStart);
+        d.mark(at(6), 13, Mark::Executed { cmdline: None });
+        let (subs, cmds) = d.finish();
+        assert_eq!(cmds[0].submission, Some(subs[0].id));
+        assert_eq!(cmds[0].text.as_deref(), Some("make"));
     }
 }

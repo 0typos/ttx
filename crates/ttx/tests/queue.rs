@@ -1,0 +1,106 @@
+//! The owned terminal's submission queue end to end: a bash whose prompt
+//! carries OSC 133 marks runs under `ttx shell`; `ttx submit` types a line
+//! when the prompt is clear and is refused while another program holds the
+//! foreground; the spool records the injection with its source.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ttx_frame::v1::{self, frame::Body};
+use ttx_log::Reader;
+
+fn submit(runtime: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg("submit")
+        .args(args)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .output()
+        .expect("run ttx submit")
+}
+
+#[test]
+fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("run");
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["shell", "bash", "--norc", "--noprofile", "-i"])
+        .env("TTX_SPOOL", &spool)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("PS1", "\\[\\e]133;A\\a\\]$ \\[\\e]133;B\\a\\]")
+        .env("PS0", "\\e]133;C\\a")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut out = shell.stdout.take().expect("stdout");
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = out.read_to_end(&mut all);
+        all
+    });
+
+    // The terminal's id is its spool directory's name.
+    let start = Instant::now();
+    let id = loop {
+        if let Some(e) = std::fs::read_dir(&spool).ok().and_then(|mut d| d.next()) {
+            let id = e.expect("entry").file_name().into_string().expect("utf-8");
+            if runtime.join("ttx").join(format!("{id}.sock")).exists() {
+                break id;
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "no queue socket");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(500));
+
+    let typed = submit(
+        &runtime,
+        &["--principal", "agent-7", &id, "echo queued-$((6*7))"],
+    );
+    assert!(
+        typed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&typed.stderr)
+    );
+    let typed = submit(&runtime, &[&id, "sleep 2"]);
+    assert!(
+        typed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&typed.stderr)
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let refused = submit(&runtime, &["--wait", "0.2", &id, "echo never"]);
+    assert!(!refused.status.success());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("the foreground is sleep"), "{why}");
+
+    drop(shell.stdin.take());
+    shell.wait().expect("wait");
+    let shown = String::from_utf8_lossy(&reader.join().expect("reader")).into_owned();
+    assert!(shown.contains("queued-42"), "{shown}");
+    assert!(!shown.contains("never"), "{shown}");
+
+    let dir = spool.join(&id);
+    let mut queued = Vec::new();
+    for e in std::fs::read_dir(&dir).expect("spool dir") {
+        let p = e.expect("entry").path();
+        if p.extension().is_some_and(|x| x == "seg") {
+            for f in Reader::open(&p).expect("open") {
+                let Ok(f) = f else { break };
+                if let Ok(v1::Frame {
+                    body: Some(Body::Input(i)),
+                    ..
+                }) = ttx_frame::decode(&f)
+                    && i.source == i32::from(v1::Source::Queue)
+                {
+                    queued.push((i.principal, i.admitted));
+                }
+            }
+        }
+    }
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].0, "agent-7");
+    assert_eq!(queued[0].1, b"echo queued-$((6*7))\r");
+}

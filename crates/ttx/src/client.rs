@@ -9,9 +9,12 @@ use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
 use ttx_api::v1::ttxd_client::TtxdClient;
-use ttx_api::v1::{ListTerminalsRequest, Process, Terminal};
+use ttx_api::v1::{ListTerminalsRequest, Process, SetTrackingRequest, Terminal};
 
-fn fetch() -> anyhow::Result<Vec<Terminal>> {
+/// Run `f` against the daemon on a fresh connection.
+fn with_daemon<T>(
+    f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -26,12 +29,55 @@ fn fetch() -> anyhow::Result<Vec<Terminal>> {
             }))
             .await
             .with_context(|| format!("connect to ttxd at {}", ttx_api::socket_path().display()))?;
-        let reply = TtxdClient::new(channel)
+        f(TtxdClient::new(channel)).await
+    })
+}
+
+fn fetch() -> anyhow::Result<Vec<Terminal>> {
+    with_daemon(async |mut c| {
+        let reply = c
             .list_terminals(ListTerminalsRequest {})
             .await
             .context("list terminals")?;
         Ok(reply.into_inner().terminals)
     })
+}
+
+/// `ttx untrack [ptsN] [reason...]` and `ttx track [ptsN]`: stop or resume
+/// capture of a terminal, the caller's own by default.
+pub fn set_tracking(tracked: bool, args: &[String]) -> anyhow::Result<()> {
+    // Only `ptsN` names a terminal: a bare number may begin the reason.
+    let (index, reason) = match args
+        .first()
+        .and_then(|a| a.strip_prefix("pts"))
+        .and_then(|n| n.parse::<i32>().ok())
+    {
+        Some(i) => (i, &args[1..]),
+        None => (-1, args),
+    };
+    let reason = reason.join(" ");
+    let changed = with_daemon(async |mut c| {
+        let reply = c
+            .set_tracking(SetTrackingRequest {
+                index,
+                tracked,
+                reason,
+            })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(reply.into_inner().changed)
+    })?;
+    let verb = if tracked {
+        "tracked again"
+    } else {
+        "untracked"
+    };
+    let names: Vec<String> = changed.iter().map(|i| format!("pts{i}")).collect();
+    eprintln!("ttx: {} {verb}", names.join(", "));
+    if changed.len() > 1 {
+        eprintln!("ttx: (the others relay the same screen)");
+    }
+    Ok(())
 }
 
 pub fn list() -> anyhow::Result<()> {
@@ -49,7 +95,9 @@ pub fn list() -> anyhow::Result<()> {
             |p| format!("{}[{}]", clean(&p.comm), p.pid),
         );
         let fg = foreground(t).map_or_else(String::new, |p| clean(&p.comm));
-        let relay = if t.relayed_by_index >= 0 {
+        let relay = if t.untracked {
+            "untracked".to_owned()
+        } else if t.relayed_by_index >= 0 {
             format!("pts{}", t.relayed_by_index)
         } else if !t.relay_foreground.is_empty() {
             format!("via {}", clean(&t.relay_foreground))
@@ -82,6 +130,9 @@ pub fn tree() -> anyhow::Result<()> {
         };
         if !t.relay_foreground.is_empty() {
             relay += &format!("  (relays via {}, weak)", clean(&t.relay_foreground));
+        }
+        if t.untracked {
+            relay += "  (untracked)";
         }
         writeln!(out, "pts{}{relay}", t.index)?;
         let by_parent: BTreeMap<u32, Vec<&Process>> =

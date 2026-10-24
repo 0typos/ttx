@@ -10,6 +10,11 @@ pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/ttx.frame.v1.rs"));
 }
 
+/// The owned terminal's submission queue messages (`proto/queue.proto`).
+pub mod queue {
+    include!(concat!(env!("OUT_DIR"), "/ttx.queue.v1.rs"));
+}
+
 #[derive(Debug, Error)]
 pub enum FrameError {
     #[error("frame does not decode: {0}")]
@@ -38,6 +43,8 @@ pub fn kind(frame: &v1::Frame) -> &'static str {
         Some(Body::Release(_)) => "release",
         Some(Body::State(_)) => "state",
         Some(Body::Ctty(_)) => "ctty",
+        Some(Body::Assertion(_)) => "assertion",
+        Some(Body::Marker(_)) => "marker",
         None => "empty",
     }
 }

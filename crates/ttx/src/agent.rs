@@ -1,0 +1,471 @@
+//! `ttx shell --agent`: an agent-owned terminal (decision 18). The proxy
+//! holds a pty with no shell on it; each `ttx run` executes its exact argv,
+//! in its directory, as the session leader on the pty, one at a time, and
+//! answers with the exit code once it has ended. The record links the
+//! submission (input with source `queue`, its principal, and the argv), the
+//! execution (an exec frame naming the pid), its output, and its exit
+//! (DELIVERABLES: "the record links the exact execution, exit status, and
+//! output"). Typing is never involved, so nothing is lossy.
+//!
+//! Whatever the human types goes to the running command, recorded as
+//! keyboard input counts as on any owned terminal. SIGTERM, SIGHUP,
+//! SIGINT, and SIGQUIT hang up the running command and close the record.
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use ttx_frame::queue::{Reply, Submit};
+use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
+use ttx_log::Rotating;
+
+use crate::queue::{self, Queue};
+use crate::shell::{
+    RawMode, Wake, env, exit_code, frame, openpty, pollfd, pts_index, read, reap, set_nonblocking,
+    spool_dir, tcgetattr, winsize, write, write_all,
+};
+use crate::spool::Spool;
+
+struct Running {
+    pid: u32,
+    comm: String,
+    client: UnixStream,
+}
+
+pub fn run() -> anyhow::Result<i32> {
+    // SAFETY: prctl with integer arguments.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    // SAFETY: isatty only queries the descriptor.
+    let interactive = unsafe { libc::isatty(0) } == 1;
+    let outer = interactive.then(|| tcgetattr(0)).transpose()?;
+    let size = if interactive {
+        winsize(0)?
+    } else {
+        libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    };
+    // The slave stays open here between commands, so the pty outlives
+    // each of them.
+    let (master, slave) = openpty(outer.as_ref(), &size)?;
+    let index = pts_index(&master)?;
+    let id = Id::now();
+    let env = env(id)?;
+    let dir = spool_dir()?.join(id.to_string());
+    let segment = Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?;
+    let wake = Wake::install()?;
+    let spool = Spool::start(segment).context("start spool writer")?;
+    spool.record(frame(Body::Terminal(v1::Terminal {
+        id: id.to_bytes().to_vec(),
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        tty: Some(v1::TtyRef { tty_ptr: 0, index }),
+        subtype: 0,
+        proxy_pid: std::process::id(),
+    })));
+    let mut queue = Queue::open(&queue::socket_path(&id.to_string()))?;
+    eprintln!("ttx: agent terminal {id} on pts{index}");
+    let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
+    set_nonblocking(master.as_raw_fd())?;
+
+    let mut running: Option<Running> = None;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut stdin_open = true;
+    let mut buf = vec![0u8; 64 * 1024];
+    if !interactive {
+        // Headless: the spool is the record; a stdout nobody reads must not
+        // stop the terminal.
+        set_nonblocking(1)?;
+    }
+    let out = |data: &[u8]| {
+        if interactive {
+            let _ = write_all(1, data);
+        } else {
+            let _ = write(1, data);
+        }
+    };
+    loop {
+        let mut fds = vec![
+            pollfd(
+                master.as_raw_fd(),
+                if pending.is_empty() {
+                    libc::POLLIN
+                } else {
+                    libc::POLLIN | libc::POLLOUT
+                },
+            ),
+            pollfd(wake.read_fd(), libc::POLLIN),
+            pollfd(
+                if stdin_open && pending.len() < buf.len() {
+                    0
+                } else {
+                    -1
+                },
+                libc::POLLIN,
+            ),
+        ];
+        fds.extend(queue.fds().map(|(fd, ev)| pollfd(fd, ev)));
+        let timeout = if queue.waiting() || running.is_some() {
+            50
+        } else {
+            -1
+        };
+        let nfds = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
+        // SAFETY: fds is a valid array of the stated length.
+        if unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("poll");
+        }
+
+        if fds[1].revents != 0 {
+            let woke = wake.take();
+            if woke.hangup {
+                break;
+            }
+            if woke.winch
+                && interactive
+                && let Ok(size) = winsize(0)
+            {
+                // SAFETY: TIOCSWINSZ with a valid winsize.
+                unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+            }
+        }
+
+        // One read per wake, so a fast writer cannot keep the loop from
+        // signals, keys, and clients.
+        if fds[0].revents & libc::POLLIN != 0
+            && let Ok(n) = read(master.as_raw_fd(), &mut buf)
+            && n > 0
+        {
+            out(&buf[..n]);
+            record_output(&spool, &buf[..n]);
+        }
+
+        // Reaped on every pass, not only on a SIGCHLD byte the pipe may
+        // have dropped.
+        if let Some(r) = running.as_ref()
+            && let Some(status) = reap(r.pid)
+        {
+            let r = running.take().expect("checked");
+            finish(r, status, master.as_raw_fd(), &mut buf, &spool, index, &out);
+        }
+
+        if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let room = buf.len() - pending.len();
+            match read(0, &mut buf[..room]) {
+                Ok(0) | Err(_) if interactive => break,
+                // A piped stdin ending does not end an agent's terminal.
+                Ok(0) | Err(_) => stdin_open = false,
+                // Keys with no command running would wait in the pty for
+                // the next agent command's stdin: dropped instead.
+                Ok(_) if running.is_none() => {}
+                Ok(n) => {
+                    pending.extend_from_slice(&buf[..n]);
+                    let len = u32::try_from(n).unwrap_or(u32::MAX);
+                    let enters = buf[..n]
+                        .iter()
+                        .filter(|&&b| b == b'\r' || b == b'\n')
+                        .count();
+                    spool.record(frame(Body::Input(v1::Input {
+                        len,
+                        total: len,
+                        enters: u32::try_from(enters).unwrap_or(u32::MAX),
+                        source: v1::Source::Keyboard.into(),
+                        ..v1::Input::default()
+                    })));
+                }
+            }
+        }
+
+        if !pending.is_empty()
+            && fds[0].revents & libc::POLLOUT != 0
+            && let Ok(n) = write(master.as_raw_fd(), &pending)
+        {
+            pending.drain(..n);
+        }
+
+        if let Some((req, mut client)) = queue.take_exec(running.is_none()) {
+            match start(&req, slave.as_raw_fd(), master.as_raw_fd(), &env) {
+                Ok(started) => {
+                    let shown = req.argv.join(" ").into_bytes();
+                    let len = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+                    spool.record(frame(Body::Input(v1::Input {
+                        len,
+                        total: len,
+                        source: v1::Source::Queue.into(),
+                        principal: req.principal.clone(),
+                        admitted: shown,
+                        ..v1::Input::default()
+                    })));
+                    spool.record(frame(Body::Exec(v1::Exec {
+                        process: Some(v1::Process {
+                            pid: started.pid,
+                            tgid: started.pid,
+                            pgid: started.pid,
+                            sid: started.pid,
+                            comm: started.comm.clone(),
+                            ..v1::Process::default()
+                        }),
+                        ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
+                        argv: req.argv.clone(),
+                        cwd: started.cwd.to_string_lossy().into_owned(),
+                        path: started.path.to_string_lossy().into_owned(),
+                    })));
+                    running = Some(Running {
+                        pid: started.pid,
+                        comm: started.comm,
+                        client,
+                    });
+                }
+                Err(e) => queue::send_reply(
+                    &mut client,
+                    &Reply {
+                        typed: false,
+                        refused: format!("{e:#}"),
+                        exit_code: 0,
+                    },
+                ),
+            }
+        }
+    }
+    // Hang the command's whole group up, then make it stop if it will not;
+    // the master stays open to take what it printed last.
+    if let Some(r) = running.take() {
+        let group = -(r.pid as libc::pid_t);
+        // SAFETY: signalling our own child's process group.
+        unsafe { libc::kill(group, libc::SIGHUP) };
+        let mut status = None;
+        for _ in 0..40 {
+            status = reap(r.pid);
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let status = status.unwrap_or_else(|| {
+            // SAFETY: as above.
+            unsafe { libc::kill(group, libc::SIGKILL) };
+            crate::shell::wait(r.pid)
+        });
+        finish(r, status, master.as_raw_fd(), &mut buf, &spool, index, &out);
+    }
+    drop(slave);
+    drop(master);
+    drop(queue);
+    spool.finish();
+    Ok(0)
+}
+
+/// A command ended: what it printed last, its exit, and the answer.
+fn finish(
+    mut r: Running,
+    status: i32,
+    master: RawFd,
+    buf: &mut [u8],
+    spool: &Spool,
+    index: i32,
+    out: &impl Fn(&[u8]),
+) {
+    // Bounded: a writer that outlived the command and still holds the pty
+    // must not hold the exit back.
+    for _ in 0..64 {
+        match read(master, buf) {
+            Ok(n) if n > 0 => {
+                out(&buf[..n]);
+                record_output(spool, &buf[..n]);
+            }
+            _ => break,
+        }
+    }
+    spool.record(frame(Body::Exit(v1::Exit {
+        process: Some(v1::Process {
+            pid: r.pid,
+            tgid: r.pid,
+            comm: r.comm.clone(),
+            ..v1::Process::default()
+        }),
+        ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
+        exit_code: status,
+    })));
+    queue::send_reply(
+        &mut r.client,
+        &Reply {
+            typed: true,
+            refused: String::new(),
+            exit_code: exit_code(status),
+        },
+    );
+}
+
+fn record_output(spool: &Spool, data: &[u8]) {
+    spool.record(frame(Body::Output(v1::Output {
+        data: data.to_vec(),
+        total: u32::try_from(data.len()).unwrap_or(u32::MAX),
+        ..v1::Output::default()
+    })));
+}
+
+struct Started {
+    pid: u32,
+    comm: String,
+    path: PathBuf,
+    cwd: PathBuf,
+}
+
+/// Fork the argv as session leader on the slave. Every step of the child's
+/// setup reports failure through an errno pipe, so a command that never
+/// ran is refused rather than reported as having exited 126 or 127.
+fn start(req: &Submit, slave: RawFd, master: RawFd, env: &[CString]) -> anyhow::Result<Started> {
+    let cwd = if req.cwd.is_empty() {
+        std::env::current_dir()?
+    } else {
+        PathBuf::from(&req.cwd)
+    };
+    let program = resolve(&req.argv[0], &cwd)
+        .with_context(|| format!("{}: not found from {}", req.argv[0], cwd.display()))?;
+    let path = CString::new(program.as_os_str().as_bytes()).context("program path")?;
+    let cwd_c = CString::new(cwd.as_os_str().as_bytes()).context("cwd")?;
+    let argv: Vec<CString> = req
+        .argv
+        .iter()
+        .map(|a| CString::new(a.as_bytes()).context("argument contains a NUL"))
+        .collect::<anyhow::Result<_>>()?;
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    // The submitter is named in the command's environment (decision 25c).
+    let principal =
+        CString::new(format!("TTX_PRINCIPAL={}", req.principal)).context("principal")?;
+    let mut env_ptrs: Vec<*const libc::c_char> = env
+        .iter()
+        .filter(|e| !e.as_bytes().starts_with(b"TTX_PRINCIPAL="))
+        .map(|e| e.as_ptr())
+        .chain([principal.as_ptr()])
+        .collect();
+    env_ptrs.push(std::ptr::null());
+    let comm = Path::new(&req.argv[0])
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().take(15).collect())
+        .unwrap_or_default();
+
+    let mut pipe = [0; 2];
+    // SAFETY: a valid two-element array.
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error()).context("pipe");
+    }
+    // Signals stay blocked across the fork so the child cannot run the
+    // proxy's handlers before it resets them.
+    // SAFETY: sigset_t is plain data; filled and applied below.
+    let mut all: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+    }
+    // SAFETY: the child makes only async-signal-safe calls before exec
+    // (the spool thread exists, so nothing that allocates or locks).
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: child side of the fork.
+        unsafe {
+            let fail = |fd: RawFd| -> ! {
+                let e = *libc::__errno_location();
+                libc::write(fd, (&raw const e).cast(), size_of::<i32>());
+                libc::_exit(127)
+            };
+            for sig in [
+                libc::SIGWINCH,
+                libc::SIGCHLD,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGPIPE,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            libc::close(pipe[0]);
+            libc::close(master);
+            if libc::setsid() < 0
+                || libc::ioctl(slave, libc::TIOCSCTTY, 0) != 0
+                || libc::dup2(slave, 0) < 0
+                || libc::dup2(slave, 1) < 0
+                || libc::dup2(slave, 2) < 0
+                || libc::chdir(cwd_c.as_ptr()) != 0
+            {
+                fail(pipe[1]);
+            }
+            if slave > 2 {
+                libc::close(slave);
+            }
+            libc::execve(path.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+            fail(pipe[1])
+        }
+    }
+    // SAFETY: restoring the mask saved above.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+    // SAFETY: closing our copy of the write end.
+    unsafe { libc::close(pipe[1]) };
+    if pid < 0 {
+        // SAFETY: our read end.
+        unsafe { libc::close(pipe[0]) };
+        return Err(io::Error::last_os_error()).context("fork");
+    }
+    // EOF: the exec happened (the pipe closed on exec). Data: an errno.
+    let mut errno = [0u8; 4];
+    let n = loop {
+        let n = read(pipe[0], &mut errno);
+        match n {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other.unwrap_or(0),
+        }
+    };
+    // SAFETY: our read end.
+    unsafe { libc::close(pipe[0]) };
+    let pid = u32::try_from(pid).unwrap_or(0);
+    if n > 0 {
+        crate::shell::wait(pid);
+        let e = io::Error::from_raw_os_error(i32::from_ne_bytes(errno));
+        anyhow::bail!("could not start {}: {e}", req.argv[0]);
+    }
+    Ok(Started {
+        pid,
+        comm,
+        path: program,
+        cwd,
+    })
+}
+
+/// The program `name` runs from `cwd`, searched on PATH unless it has a
+/// slash: done before the fork, where searching may allocate. Always
+/// absolute, so the child's chdir cannot change which file runs.
+fn resolve(name: &str, cwd: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let runnable = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let candidates: Vec<PathBuf> = if name.contains('/') {
+        vec![PathBuf::from(name)]
+    } else {
+        std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).map(|d| d.join(name)).collect())
+            .unwrap_or_default()
+    };
+    candidates
+        .into_iter()
+        .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+        .find(|p| runnable(p))
+}

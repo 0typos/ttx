@@ -42,7 +42,7 @@ fn a_failed_write_moves_on_to_a_fresh_segment() {
     let first: Vec<_> = Reader::open(&segs[0]).expect("first").collect();
     assert!(
         matches!(first.last(), Some(Err(ReadError::Truncated { .. }))),
-        "the abandoned segment ends torn"
+        "the abandoned segment sorts first and ends torn"
     );
     let second: Vec<Vec<u8>> = Reader::open(&segs[1])
         .expect("second")

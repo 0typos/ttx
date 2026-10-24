@@ -57,6 +57,16 @@ fn a_client_lists_terminals_and_exits() {
     std::io::Read::read_to_string(&mut child.stdout.take().expect("stdout"), &mut out)
         .expect("read");
     assert!(out.starts_with("TTY"), "{out}");
+
+    // Untracking reaches the daemon, which refuses without a capture.
+    let untrack = Command::new(Path::new(env!("CARGO_BIN_EXE_ttxd-apitest")).with_file_name("ttx"))
+        .args(["untrack", "pts3", "testing"])
+        .env("TTX_SOCKET", &sock)
+        .output()
+        .expect("run ttx untrack");
+    assert!(!untrack.status.success());
+    let why = String::from_utf8_lossy(&untrack.stderr);
+    assert!(why.contains("captures nothing"), "{why}");
     daemon.0.kill().expect("kill");
 }
 

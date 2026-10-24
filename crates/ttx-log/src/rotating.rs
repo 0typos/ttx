@@ -26,6 +26,9 @@ pub struct Rotating {
     /// new segment.
     open: Option<(Writer, IndexWriter)>,
     last_checkpoint: u64,
+    /// The current segment's id: the next one must sort after it, since
+    /// readers order a stream's segments by name.
+    last_id: Option<Id>,
     /// Highest checkpoint key so far; keys must not regress for the seek
     /// index's binary search, and callers' clocks can.
     last_key: u64,
@@ -34,9 +37,20 @@ pub struct Rotating {
 impl Rotating {
     /// Start a new segment in `dir`, creating the directory if needed.
     pub fn open(dir: &Path) -> io::Result<Rotating> {
+        // Seeded from the segments already there, so a restart after the
+        // clock stepped back still sorts after them.
+        let last_id = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name();
+                name.to_str()?.strip_suffix(".seg")?.parse::<Id>().ok()
+            })
+            .max();
         let mut r = Rotating {
             dir: dir.to_path_buf(),
             open: None,
+            last_id,
             last_checkpoint: 0,
             last_key: 0,
         };
@@ -46,7 +60,12 @@ impl Rotating {
 
     fn start(&mut self) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        let id = Id::now();
+        let now = Id::now();
+        let id = match self.last_id {
+            Some(last) if now <= last => Id::from_u128(last.as_u128() + 1),
+            _ => now,
+        };
+        self.last_id = Some(id);
         let writer = Writer::create(&self.dir.join(format!("{id}.seg")), id)?;
         let index = IndexWriter::create(&self.dir.join(format!("{id}.idx")))?;
         self.open = Some((writer, index));
@@ -131,5 +150,26 @@ mod tests {
         seg.last_checkpoint = 0;
         seg.append(Some(2), b"b").expect("append");
         assert_eq!(seg.last_key, 5);
+    }
+
+    #[test]
+    fn segments_of_one_stream_sort_in_the_order_they_were_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut seg = Rotating::open(dir.path()).expect("open");
+        let mut order = vec![seg.last_id.expect("id")];
+        for _ in 0..50 {
+            seg.rotate().expect("rotate");
+            order.push(seg.last_id.expect("id"));
+        }
+        assert!(order.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_reopened_stream_sorts_after_its_existing_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let future = Id::from_parts(u64::MAX >> 20, 5);
+        std::fs::write(dir.path().join(format!("{future}.seg")), b"").expect("write");
+        let seg = Rotating::open(dir.path()).expect("open");
+        assert!(seg.last_id.expect("id") > future);
     }
 }

@@ -1,0 +1,29 @@
+// The owned terminal's submission queue (build step 6, decision 18): a
+// local client asks the proxy to type a line into the terminal when the
+// line is clear. One request and one reply per connection, each a
+// little-endian u32 length followed by the message. Same-uid clients only
+// for now; daemon-issued grants and principals arrive with the daemon API.
+syntax = "proto3";
+
+package ttx.queue.v1;
+
+message Submit {
+  // One line, without the return; control characters are refused.
+  string text = 1;
+  // Who is asking, recorded with the input (decision 25c).
+  string principal = 2;
+  // How long to wait for a clear line before refusing.
+  uint32 wait_ms = 3;
+  // Agent-owned terminals only (`ttx shell --agent`): the exact argv to
+  // execute on the terminal, and its working directory; `text` is unused.
+  repeated string argv = 4;
+  string cwd = 5;
+}
+
+message Reply {
+  bool typed = 1;
+  // Why not, when not typed.
+  string refused = 2;
+  // For an executed argv: the exit code as a shell reports it.
+  int32 exit_code = 3;
+}

@@ -84,12 +84,208 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     let line = commands.lines().next().expect("one command");
     assert!(line.contains("/srv/app"), "{line}");
     assert!(
-        line.ends_with("$ make check"),
-        "text from the submitted line: {line}"
+        line.ends_with("/srv/app  make check"),
+        "text from the submitted line, prompt cut: {line}"
     );
-    assert!(line.contains("     2  "), "exit code: {line}");
+    assert!(line.contains("     2  osc133"), "exit code: {line}");
 
     let hits = ttx(&["search", "--db", db, "widget-frobnicator"]);
     assert!(hits.contains("[widget-frobnicator]"), "{hits}");
-    assert!(hits.contains("under: $ make check"), "{hits}");
+    assert!(hits.contains("under: make check"), "{hits}");
+
+    // A rejected boundary stays rejected through a re-derivation.
+    let id = line.split_whitespace().next().expect("id");
+    ttx(&["assert", "--db", db, "reject", id, "not a command"]);
+    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
+    assert_eq!(ttx(&["commands", "--db", db]), "");
+    // Splitting at its return brings it back as an asserted command.
+    let subs = ttx(&["submissions", "--db", db]);
+    let sub = subs.split_whitespace().next().expect("a submission");
+    ttx(&["assert", "--db", db, "split", sub]);
+    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
+    let again = ttx(&["commands", "--db", db]);
+    assert!(again.contains("asserted"), "{again}");
+}
+
+#[test]
+fn an_unmarked_bash_command_is_derived_from_the_hosts_process_facts() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let terminal = Id::now();
+    let tty = v1::TtyRef {
+        tty_ptr: 0xabc,
+        index: 3,
+    };
+    let process = |pid: u32, ppid: u32, comm: &str| v1::Process {
+        pid,
+        tgid: pid,
+        ppid,
+        pgid: pid,
+        sid: 100,
+        comm: comm.into(),
+    };
+    // In the order the store writes them: the shell's exec before the
+    // terminal frame, which comes with the first byte.
+    let host = [
+        frame(
+            1,
+            Body::Exec(v1::Exec {
+                process: Some(process(100, 1, "bash")),
+                ctty: Some(tty),
+                ..v1::Exec::default()
+            }),
+        ),
+        frame(
+            2,
+            Body::Terminal(v1::Terminal {
+                id: terminal.to_bytes().to_vec(),
+                boot_id: "b".into(),
+                tty: Some(tty),
+                subtype: 0,
+                proxy_pid: 0,
+            }),
+        ),
+        frame(
+            6,
+            Body::Handoff(v1::Handoff {
+                caller: Some(process(200, 100, "bash")),
+                tty: Some(tty),
+                target_pgrp: 200,
+                ret: 0,
+            }),
+        ),
+        frame(
+            7,
+            Body::Exec(v1::Exec {
+                process: Some(process(200, 100, "false")),
+                ctty: Some(tty),
+                ..v1::Exec::default()
+            }),
+        ),
+        frame(
+            8,
+            Body::Exit(v1::Exit {
+                process: Some(process(200, 100, "false")),
+                ctty: Some(tty),
+                exit_code: 0x100,
+            }),
+        ),
+        frame(
+            9,
+            Body::Handoff(v1::Handoff {
+                caller: Some(process(100, 1, "bash")),
+                tty: Some(tty),
+                target_pgrp: 100,
+                ret: 0,
+            }),
+        ),
+    ];
+    let write = |dir: &std::path::Path, frames: &[Vec<u8>]| {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let seg = Id::now();
+        let mut w = Writer::create(&dir.join(format!("{seg}.seg")), seg).expect("create");
+        for f in frames {
+            w.append(f).expect("append");
+        }
+        w.sync().expect("sync");
+    };
+    write(&root.path().join("host"), &host);
+    write(
+        &root.path().join("terminals").join(terminal.to_string()),
+        &[
+            output(2, b"bash-5.3$ "),
+            frame(
+                4,
+                Body::Input(v1::Input {
+                    len: 6,
+                    enters: 1,
+                    ..v1::Input::default()
+                }),
+            ),
+            output(5, b"false\r\n"),
+            output(10, b"bash-5.3$ "),
+        ],
+    );
+    let db = root.path().join("i.sqlite");
+    let db = db.to_str().expect("utf-8");
+    let terminals = root.path().join("terminals");
+    ttx(&["index", "--db", db, terminals.to_str().expect("utf-8")]);
+    let commands = ttx(&["commands", "--db", db]);
+    let line = commands.lines().next().expect("one command");
+    assert!(line.ends_with("bash-5.3$ false"), "{line}");
+    assert!(
+        line.contains("     1  "),
+        "exit from the exit frame: {line}"
+    );
+}
+
+#[test]
+fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let write = |dir: &std::path::Path, frames: &[Vec<u8>]| {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let seg = Id::now();
+        let mut w = Writer::create(&dir.join(format!("{seg}.seg")), seg).expect("create");
+        for f in frames {
+            w.append(f).expect("append");
+        }
+        w.sync().expect("sync");
+    };
+    let observed = Id::now();
+    let tty = v1::TtyRef {
+        tty_ptr: 0xabc,
+        index: 9,
+    };
+    let terminal_frame = |id: Id, proxy_pid: u32| {
+        frame(
+            1,
+            Body::Terminal(v1::Terminal {
+                id: id.to_bytes().to_vec(),
+                boot_id: "boot-1".into(),
+                tty: Some(tty),
+                subtype: 0,
+                proxy_pid,
+            }),
+        )
+    };
+    write(&root.path().join("host"), &[terminal_frame(observed, 0)]);
+    write(
+        &root.path().join("terminals").join(observed.to_string()),
+        &[
+            frame(
+                2,
+                Body::Input(v1::Input {
+                    writer: Some(v1::Writer {
+                        pid: 777,
+                        tgid: 777,
+                        fd: 3,
+                        comm: "ttx".into(),
+                    }),
+                    len: 1,
+                    ..v1::Input::default()
+                }),
+            ),
+            output(3, b"seen-twice\r\n"),
+        ],
+    );
+    let owned = Id::now();
+    write(
+        &root.path().join("owned").join(owned.to_string()),
+        &[terminal_frame(owned, 777), output(3, b"seen-twice\r\n")],
+    );
+    let db = root.path().join("i.sqlite");
+    let db = db.to_str().expect("utf-8");
+    let dirs = [root.path().join("terminals"), root.path().join("owned")];
+    ttx(&[
+        "index",
+        "--db",
+        db,
+        dirs[0].to_str().expect("utf-8"),
+        dirs[1].to_str().expect("utf-8"),
+    ]);
+    let hits = ttx(&["search", "--db", db, "seen-twice"]);
+    assert_eq!(hits.lines().count(), 1, "{hits}");
+    assert!(
+        hits.contains(&owned.to_string()),
+        "the spool's copy: {hits}"
+    );
 }

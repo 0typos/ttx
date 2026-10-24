@@ -9,6 +9,23 @@ package ttx.api.v1;
 service Ttxd {
   // Every terminal the daemon currently knows about.
   rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsReply);
+  // Stop or resume capturing a terminal's bytes (`ttx untrack`, `ttx
+  // track`). Allowed to root and to the uid owning the terminal's device;
+  // a marker frame records who and why.
+  rpc SetTracking(SetTrackingRequest) returns (SetTrackingReply);
+}
+
+message SetTrackingRequest {
+  // The pts index, or -1 for the caller's controlling terminal.
+  int32 index = 1;
+  bool tracked = 2;
+  string reason = 3;
+}
+
+message SetTrackingReply {
+  int32 index = 1;
+  // Every pts changed: the target, then its relay partners.
+  repeated int32 changed = 2;
 }
 
 message ListTerminalsRequest {}
@@ -50,4 +67,6 @@ message Terminal {
   // The foreground command's name when it is on the daemon's relay list
   // (ssh and the like): a weak relay whose far side is not observed here.
   string relay_foreground = 11;
+  // Bytes are not being captured (`ttx untrack`).
+  bool untracked = 12;
 }

@@ -33,6 +33,7 @@ use ttx_id::Id;
 
 use ttx_log::Rotating;
 
+use crate::queue::{self, Line, Queue};
 use crate::spool::Spool;
 
 const ICANON: u32 = libc::ICANON;
@@ -103,7 +104,30 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
     })));
 
     let raw = outer.as_ref().map(RawMode::enter).transpose();
+    // The queue is a convenience: without it the terminal still works.
+    let queue = match Queue::open(&queue::socket_path(&id.to_string())) {
+        Ok(q) => Some(q),
+        Err(e) => {
+            eprintln!("ttx: no submission queue: {e:#}");
+            None
+        }
+    };
     let mut relay = Relay {
+        queue,
+        line: Line::default(),
+        shell_pgrp: pid,
+        shell_comm: argv
+            .first()
+            .map(|a| {
+                let a = a.to_string_lossy();
+                a.rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(15)
+                    .collect()
+            })
+            .unwrap_or_default(),
         master: Some(master),
         spool,
         interactive,
@@ -148,7 +172,7 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
 }
 
 /// Exit with the command's code, or 128 plus its signal as shells do.
-fn exit_code(status: i32) -> i32 {
+pub(crate) fn exit_code(status: i32) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {
@@ -159,6 +183,12 @@ fn exit_code(status: i32) -> i32 {
 }
 
 struct Relay {
+    queue: Option<Queue>,
+    line: Line,
+    /// The command's process group: it leads its own session.
+    shell_pgrp: u32,
+    /// Its name as the kernel reports it (15 bytes at most) when spawned.
+    shell_comm: String,
     /// Closed (`None`) to hang the command up.
     master: Option<OwnedFd>,
     spool: Spool,
@@ -187,7 +217,7 @@ impl Relay {
         let mut buf = vec![0u8; 64 * 1024];
         self.note_state();
         loop {
-            let mut fds = [
+            let mut fds = vec![
                 pollfd(self.master(), {
                     let mut e = libc::POLLIN;
                     if !self.pending.is_empty() {
@@ -206,10 +236,21 @@ impl Relay {
                     libc::POLLIN,
                 ),
             ];
-            // Once the command has exited, drain what it left and stop.
-            let timeout = if status.is_some() { 0 } else { -1 };
+            if let Some(q) = &self.queue {
+                fds.extend(q.fds().map(|(fd, ev)| pollfd(fd, ev)));
+            }
+            // Once the command has exited, drain what it left and stop; a
+            // queued line waiting for the prompt is retried every 50 ms.
+            let timeout = if status.is_some() {
+                0
+            } else if self.queue.as_ref().is_some_and(Queue::waiting) {
+                50
+            } else {
+                -1
+            };
+            let nfds = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
             // SAFETY: fds is a valid array of the stated length.
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
             if ready < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -245,6 +286,7 @@ impl Relay {
                     Ok(0) => break,
                     Ok(n) => {
                         self.note_state();
+                        self.line.output(&buf[..n]);
                         if !write_all(1, &buf[..n]) {
                             // The outer terminal is gone; closing the master
                             // hangs up the command.
@@ -284,6 +326,14 @@ impl Relay {
                 }
             }
 
+            // Only when a client knocked or is waiting: the queue costs the
+            // relay nothing otherwise.
+            if fds[3..].iter().any(|f| f.revents != 0)
+                || self.queue.as_ref().is_some_and(Queue::busy)
+            {
+                self.serve_queue();
+            }
+
             if !self.pending.is_empty() && fds[0].revents & libc::POLLOUT != 0 {
                 match write(self.master(), &self.pending) {
                     Ok(n) => {
@@ -297,9 +347,50 @@ impl Relay {
         Ok(status)
     }
 
+    /// Type a queued line if the line is clear, recording it with its
+    /// principal.
+    fn serve_queue(&mut self) {
+        let Some(q) = self.queue.as_mut() else { return };
+        let master = self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let (shell, shell_comm) = (self.shell_pgrp, self.shell_comm.clone());
+        let foreground = move || {
+            let comm = |pid: i32| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|c| c.trim().to_owned())
+                    .ok()
+            };
+            // SAFETY: tcgetpgrp on the master reports the slave's foreground.
+            let fg = unsafe { libc::tcgetpgrp(master) };
+            if u32::try_from(fg).ok() != Some(shell) {
+                return Some(comm(fg).unwrap_or_else(|| format!("process group {fg}")));
+            }
+            // `exec ssh host` or `exec vim` keeps the shell's group; a
+            // shell we cannot name is not one we type into.
+            let Some(now) = comm(fg) else {
+                return Some("an unreadable process".into());
+            };
+            (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&now.as_str())).then_some(now)
+        };
+        let Some(inj) = q.service(&mut self.line, foreground) else {
+            return;
+        };
+        let len = u32::try_from(inj.bytes.len()).unwrap_or(u32::MAX);
+        self.pending.extend_from_slice(&inj.bytes);
+        self.spool.record(frame(Body::Input(v1::Input {
+            total: len,
+            len,
+            enters: 1,
+            source: v1::Source::Queue.into(),
+            principal: inj.principal,
+            admitted: inj.bytes,
+            ..v1::Input::default()
+        })));
+    }
+
     /// Queue keyboard bytes for the slave and record their counts, or one
     /// marker for a whole no-echo prompt.
     fn admit(&mut self, data: &[u8]) {
+        self.line.keys();
         self.note_state();
         self.pending.extend_from_slice(data);
         let lflag = self.state.map_or(0, |s| s.lflag);
@@ -395,7 +486,7 @@ fn argv(command: &[String]) -> anyhow::Result<Vec<CString>> {
 }
 
 /// This environment plus `TTX_TERMINAL`, the owned terminal's id.
-fn env(id: Id) -> anyhow::Result<Vec<CString>> {
+pub(crate) fn env(id: Id) -> anyhow::Result<Vec<CString>> {
     let mut out = Vec::new();
     for (k, v) in std::env::vars_os() {
         if k == "TTX_TERMINAL" {
@@ -410,7 +501,7 @@ fn env(id: Id) -> anyhow::Result<Vec<CString>> {
     Ok(out)
 }
 
-fn spool_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn spool_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("TTX_SPOOL") {
         return Ok(PathBuf::from(dir));
     }
@@ -421,7 +512,7 @@ fn spool_dir() -> anyhow::Result<PathBuf> {
     Ok(state.join("ttx/owned"))
 }
 
-fn frame(body: Body) -> v1::Frame {
+pub(crate) fn frame(body: Body) -> v1::Frame {
     v1::Frame {
         time: Some(now()),
         body: Some(body),
@@ -445,7 +536,7 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
     u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
 }
 
-fn openpty(
+pub(crate) fn openpty(
     term: Option<&libc::termios>,
     size: &libc::winsize,
 ) -> anyhow::Result<(OwnedFd, OwnedFd)> {
@@ -474,7 +565,7 @@ fn openpty(
     Ok((master, slave))
 }
 
-fn pts_index(master: &OwnedFd) -> anyhow::Result<i32> {
+pub(crate) fn pts_index(master: &OwnedFd) -> anyhow::Result<i32> {
     let mut n: libc::c_uint = 0;
     // SAFETY: TIOCGPTN writes one unsigned int.
     if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTN, &mut n) } != 0 {
@@ -483,7 +574,7 @@ fn pts_index(master: &OwnedFd) -> anyhow::Result<i32> {
     i32::try_from(n).context("pts index")
 }
 
-fn tcgetattr(fd: RawFd) -> io::Result<libc::termios> {
+pub(crate) fn tcgetattr(fd: RawFd) -> io::Result<libc::termios> {
     // SAFETY: termios is plain data; tcgetattr fills it.
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: valid out-pointer.
@@ -493,7 +584,7 @@ fn tcgetattr(fd: RawFd) -> io::Result<libc::termios> {
     Ok(t)
 }
 
-fn winsize(fd: RawFd) -> io::Result<libc::winsize> {
+pub(crate) fn winsize(fd: RawFd) -> io::Result<libc::winsize> {
     let mut w = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -508,12 +599,12 @@ fn winsize(fd: RawFd) -> io::Result<libc::winsize> {
 }
 
 /// The outer terminal in raw mode until dropped.
-struct RawMode {
+pub(crate) struct RawMode {
     saved: libc::termios,
 }
 
 impl RawMode {
-    fn enter(saved: &libc::termios) -> anyhow::Result<RawMode> {
+    pub(crate) fn enter(saved: &libc::termios) -> anyhow::Result<RawMode> {
         let mut raw = *saved;
         // SAFETY: raw is a valid termios.
         unsafe { libc::cfmakeraw(&mut raw) };
@@ -534,7 +625,7 @@ impl Drop for RawMode {
 
 /// SIGWINCH, SIGCHLD, and the signals that stop the proxy turned into
 /// readable bytes on a pipe.
-struct Wake {
+pub(crate) struct Wake {
     read: OwnedFd,
     _write: OwnedFd,
 }
@@ -556,7 +647,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
 }
 
 impl Wake {
-    fn install() -> anyhow::Result<Wake> {
+    pub(crate) fn install() -> anyhow::Result<Wake> {
         let mut fds = [0; 2];
         // SAFETY: fds is a valid two-element array.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
@@ -588,12 +679,12 @@ impl Wake {
         })
     }
 
-    fn read_fd(&self) -> RawFd {
+    pub(crate) fn read_fd(&self) -> RawFd {
         self.read.as_raw_fd()
     }
 
     /// Which signals arrived since the last call.
-    fn take(&self) -> Woke {
+    pub(crate) fn take(&self) -> Woke {
         let mut buf = [0u8; 64];
         let mut woke = Woke::default();
         while let Ok(n) = read(self.read.as_raw_fd(), &mut buf) {
@@ -609,21 +700,21 @@ impl Wake {
 }
 
 #[derive(Default)]
-struct Woke {
-    winch: bool,
-    chld: bool,
-    hangup: bool,
+pub(crate) struct Woke {
+    pub(crate) winch: bool,
+    pub(crate) chld: bool,
+    pub(crate) hangup: bool,
 }
 
 /// The command's wait status if it has ended.
-fn reap(pid: u32) -> Option<i32> {
+pub(crate) fn reap(pid: u32) -> Option<i32> {
     let mut status = 0;
     // SAFETY: valid out-pointer.
     let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
     (rc > 0).then_some(status)
 }
 
-fn wait(pid: u32) -> i32 {
+pub(crate) fn wait(pid: u32) -> i32 {
     let mut status = 0;
     loop {
         // SAFETY: valid out-pointer.
@@ -634,7 +725,7 @@ fn wait(pid: u32) -> i32 {
     }
 }
 
-fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+pub(crate) fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
         fd,
         events,
@@ -642,7 +733,7 @@ fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     }
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: fcntl on a descriptor we own.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     // SAFETY: as above.
@@ -652,7 +743,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         // SAFETY: buf is valid for writes of its length.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -666,7 +757,7 @@ fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+pub(crate) fn write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
     loop {
         // SAFETY: buf is valid for reads of its length.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
@@ -681,7 +772,7 @@ fn write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
 }
 
 /// Write everything to a blocking descriptor; false once it fails.
-fn write_all(fd: RawFd, mut buf: &[u8]) -> bool {
+pub(crate) fn write_all(fd: RawFd, mut buf: &[u8]) -> bool {
     while !buf.is_empty() {
         match write(fd, buf) {
             Ok(0) | Err(_) => return false,

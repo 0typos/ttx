@@ -15,6 +15,7 @@ mod server;
 mod sockets;
 mod store;
 
+use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +64,28 @@ fn main() -> anyhow::Result<()> {
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
     let (mut cap, took_over) = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
-    server::spawn(&ttx_api::socket_path(), Arc::clone(&live))?;
+    // The drain loop alone changes the untracked set, so a change is
+    // ordered against the bytes around it; the server sees a mirror.
+    let mut untracked = cap.take_untracked();
+    let mirror: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(
+        untracked
+            .as_ref()
+            .map(|u| u.all())
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+    ));
+    let (request_tx, requests) = std::sync::mpsc::channel();
+    // Each untracked target's relay partners, to bring back with it.
+    let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
+    server::spawn(
+        &ttx_api::socket_path(),
+        Arc::clone(&live),
+        Some(server::Tracking {
+            untracked: Arc::clone(&mirror),
+            requests: request_tx,
+        }),
+    )?;
     install_signals();
     eprintln!(
         "ttxd: capturing into {} (pid {})",
@@ -108,6 +130,25 @@ fn main() -> anyhow::Result<()> {
                 return Err(err).context("poll");
             }
         }
+        while let Ok(req) = requests.try_recv() {
+            let result = set_tracking(
+                &req,
+                &mut untracked,
+                &mirror,
+                &mut groups,
+                &mut cap,
+                &mut store,
+                &live,
+                &mut totals,
+                &mut bad_version,
+                &mut meta_drops,
+            );
+            let reply = match result {
+                Ok(r) => r,
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = req.done.send(reply);
+        }
         drain(
             &mut cap,
             &mut store,
@@ -116,6 +157,30 @@ fn main() -> anyhow::Result<()> {
             &mut bad_version,
             &mut meta_drops,
         )?;
+        // A freed tty object's address can come back as another terminal,
+        // which must not start untracked.
+        // The kernel drops a released tty object from the set itself; the
+        // mirror follows, and partners a released target took dark come
+        // back with a marker.
+        for ptr in live_releases(&live)? {
+            lock_mirror(&mirror)?.remove(&ptr);
+            for (p, index) in groups.remove(&ptr).unwrap_or_default() {
+                if lock_mirror(&mirror)?.remove(&p) {
+                    let m = ttx_frame::v1::Marker {
+                        kind: "tracked".into(),
+                        tty: Some(ttx_frame::v1::TtyRef { tty_ptr: p, index }),
+                        uid: 0,
+                        reason: "the terminal it relayed ended".into(),
+                    };
+                    store.marker(&m, &mut totals).context("write marker")?;
+                    if let Some(set) = untracked.as_mut()
+                        && let Err(e) = set.remove(p)
+                    {
+                        eprintln!("ttxd: untracked set: remove {p:#x}: {e}");
+                    }
+                }
+            }
+        }
         account_drops(
             &cap,
             &mut store,
@@ -221,6 +286,136 @@ fn drain(
         }
     }
     Ok(meta_exhausted || budget == 0)
+}
+
+/// Apply one tracking change between drain passes. Untrack: the kernel
+/// stops first, the rings are drained, then the marker, so every byte
+/// recorded before it is from before. Track: the marker first, then the
+/// kernel resumes. A terminal relayed by or relaying the target (rule 1)
+/// goes with it, or its other side would record the same screen; it comes
+/// back when the target is tracked again or ends.
+///
+/// Who may: root names any unambiguous pts. Anyone else changes only the
+/// terminal it runs in (by kernel object, so a pts number never crosses
+/// devpts namespaces), from its foreground, and only terminals whose
+/// session leader runs as the caller's uid, partners included. Decision 17
+/// wants keyboard-side input; an agent that is itself a foreground of its
+/// own uid's terminal still passes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the drain loop's state, threaded through"
+)]
+fn set_tracking(
+    req: &server::TrackRequest,
+    untracked: &mut Option<ttx_bpf::Untracked>,
+    mirror: &Mutex<HashSet<u64>>,
+    groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &SharedLive,
+    totals: &mut Written,
+    bad_version: &mut u64,
+    meta_drops: &mut u64,
+) -> anyhow::Result<Result<Vec<i32>, String>> {
+    if untracked.is_none() {
+        return Ok(Err(
+            "no untracked map (the eBPF set predates untracking)".into()
+        ));
+    }
+    // What the caller's exec put on the rings is in the model first.
+    while drain(cap, store, live, totals, bad_version, meta_drops)? {}
+    let targets = {
+        let live = lock(live)?;
+        let (ptr, index) = if req.uid == 0 && req.index >= 0 {
+            match live.unique(req.index) {
+                Some(ptr) => (ptr, req.index),
+                None => return Ok(Err(format!("no single terminal pts{}", req.index))),
+            }
+        } else {
+            let Some((ptr, index)) = live.ctty_of(req.pid) else {
+                return Ok(Err("the daemon has not seen your terminal".into()));
+            };
+            if req.index >= 0 && req.index != index {
+                return Ok(Err(
+                    "only the terminal you run in can be changed (or ask as root)".into(),
+                ));
+            }
+            (ptr, index)
+        };
+        if !live.has(ptr) {
+            return Ok(Err("the terminal has ended".into()));
+        }
+        let mut targets = vec![(ptr, index)];
+        if req.tracked {
+            targets.extend(groups.get(&ptr).cloned().unwrap_or_default());
+        } else {
+            targets.extend(live.relay_partners(ptr));
+        }
+        if req.uid != 0 {
+            if !live::in_foreground(req.pid) {
+                return Ok(Err(format!("run it in the foreground of pts{index}")));
+            }
+            for &(p, i) in &targets {
+                let owner = live.session_leader(p).and_then(live::uid_of);
+                if owner != Some(req.uid) {
+                    return Ok(Err(format!(
+                        "pts{i} is not your session (its leader runs as {})",
+                        owner.map_or_else(|| "unknown".into(), |u| format!("uid {u}"))
+                    )));
+                }
+            }
+        }
+        targets
+    };
+    let Some(set) = untracked.as_mut() else {
+        return Ok(Err("no untracked map".into()));
+    };
+    let marker = |ptr: u64, index: i32| ttx_frame::v1::Marker {
+        kind: if req.tracked { "tracked" } else { "untracked" }.into(),
+        tty: Some(ttx_frame::v1::TtyRef {
+            tty_ptr: ptr,
+            index,
+        }),
+        uid: req.uid,
+        reason: req.reason.clone(),
+    };
+    if req.tracked {
+        for &(ptr, index) in &targets {
+            if lock_mirror(mirror)?.contains(&ptr) {
+                store.marker(&marker(ptr, index), totals)?;
+                set.remove(ptr).context("remove from the untracked set")?;
+                lock_mirror(mirror)?.remove(&ptr);
+            }
+        }
+        groups.remove(&targets[0].0);
+    } else {
+        let mut done = Vec::new();
+        for &(ptr, _) in &targets {
+            if let Err(e) = set.insert(ptr) {
+                for p in done {
+                    let _ = set.remove(p);
+                }
+                return Ok(Err(format!("untracked set full or failing: {e}")));
+            }
+            done.push(ptr);
+        }
+        while drain(cap, store, live, totals, bad_version, meta_drops)? {}
+        for &(ptr, index) in &targets {
+            store.marker(&marker(ptr, index), totals)?;
+            lock_mirror(mirror)?.insert(ptr);
+        }
+        groups.insert(targets[0].0, targets[1..].to_vec());
+    }
+    Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
+}
+
+fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<'_, HashSet<u64>>> {
+    m.lock()
+        .map_err(|_| anyhow::anyhow!("untracked mirror poisoned"))
+}
+
+fn live_releases(live: &SharedLive) -> anyhow::Result<Vec<u64>> {
+    Ok(lock(live)?.take_released())
 }
 
 /// Sample the kernel drop counters; any advance since the last sample
@@ -358,8 +553,24 @@ fn capture(
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;
+    // Untracked terminals stay untracked across a replace.
+    let carried = Capture::pinned_untracked(dir)
+        .map(|u| u.all())
+        .unwrap_or_default();
     Capture::unload(dir).context("remove stale pins")?;
-    let cap = Capture::attach(object, Some(dir)).context("load and pin eBPF object")?;
+    let mut cap = Capture::attach(object, Some(dir)).context("load and pin eBPF object")?;
+    if !carried.is_empty() {
+        let mut set = cap
+            .take_untracked()
+            .context("new set has no untracked map")?;
+        for ptr in &carried {
+            // Fail closed: a daemon that cannot keep them dark does not run.
+            set.insert(*ptr)
+                .context("carry an untracked terminal over")?;
+        }
+        cap.put_untracked(set);
+        eprintln!("ttxd: kept {} terminals untracked", carried.len());
+    }
     std::fs::write(&id_file, id.to_string())
         .with_context(|| format!("write {}", id_file.display()))?;
     Ok((cap, false))

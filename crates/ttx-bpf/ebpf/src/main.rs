@@ -31,7 +31,7 @@ use ttx_bpf_event::{
     KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER, SMALL, STAT_BYTE_DROP,
     STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
     STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_META_DROP, STAT_PTY_CALLS, STAT_RELEASE,
-    TIOCSPGRP,
+    STAT_UNTRACKED, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -158,6 +158,11 @@ static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
 /// pid_tgid -> fd of the write-family syscall currently in flight.
 #[map]
 static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
+
+/// Slave tty objects whose bytes are not captured (`ttx untrack`); the
+/// daemon fills and empties it. Pinned, so an untrack outlives a restart.
+#[map]
+static UNTRACKED: HashMap<u64, u8> = HashMap::with_max_entries(4096, 0);
 
 fn stat(index: u32) {
     if let Some(slot) = STATS.get_ptr_mut(index) {
@@ -287,6 +292,11 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     let Pty { subtype, slave } = pty(tty);
     if slave.is_null() {
+        return 0;
+    }
+    // Untracked: neither direction leaves the kernel.
+    if unsafe { UNTRACKED.get(&(slave as u64)) }.is_some() {
+        stat(STAT_UNTRACKED);
         return 0;
     }
     // struct winsize opens with ws_row, ws_col (uapi, fixed).
@@ -446,10 +456,14 @@ pub fn on_release(ctx: FEntryContext) -> u32 {
     stat(STAT_RELEASE);
     let tty: *const u8 = ctx.arg(0);
     let idx: i32 = ctx.arg(1);
+    let slave = pty(tty).slave as u64;
+    // Here, not in the daemon: a release the daemon misses (a meta-ring
+    // loss, a restart) must not leave a reused address untracked.
+    let _ = UNTRACKED.remove(&slave);
     if let Some((entry, slot)) = meta_init!(META, KIND_RELEASE) {
         unsafe {
             (&raw mut (*slot).tty_index).write(idx);
-            (&raw mut (*slot).tty_ptr).write(pty(tty).slave as u64);
+            (&raw mut (*slot).tty_ptr).write(slave);
         }
         entry.submit(0);
     }

@@ -2,9 +2,22 @@
 //!
 //!   ttx shell [command...]      run a shell (or command) in an owned,
 //!                               recorded terminal
+//!   ttx shell --agent           an agent-owned terminal: no shell, `ttx run`
+//!                               executes exact argv on it
+//!   ttx run [--principal N] <terminal> -- <argv...>
+//!                               execute on an agent-owned terminal, leave
+//!                               with its exit code
 //!   ttx index [--db P] <dir>... render terminals' output into the search index
 //!   ttx search [--db P] <query> rendered text across every indexed terminal
-//!   ttx commands [--db P]       the latest derived commands
+//!   ttx commands [--db P]       the latest derived commands, with ids
+//!   ttx submissions [--db P]    the latest returns, with ids
+//!   ttx assert [--db P] reject|merge <command> | split <submission> [reason]
+//!                               correct a derived command; re-index to apply
+//!   ttx submit [--principal N] [--wait S] <terminal> <text...>
+//!                               type a line into an owned terminal when clear
+//!   ttx untrack [ptsN] [why]    stop capturing a terminal (your own by default)
+//!   ttx track [ptsN]            resume it
+//!   ttx export <terminal dir>   the recording as an asciicast v2, to stdout
 //!   ttx list                    terminals the daemon sees right now
 //!   ttx tree                    the same, with each terminal's processes
 //!   ttx dump <segment.seg>...   one line per frame
@@ -16,8 +29,11 @@
 //! `cat` is the oracle check: a terminal segment's output should equal what
 //! `script(1)` recorded of the same session.
 
+mod agent;
 mod client;
+mod export;
 mod ingest;
+mod queue;
 mod shell;
 mod spool;
 
@@ -31,13 +47,27 @@ use ttx_log::Reader;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "shell") {
-        let code = shell::run(&args[1..])?;
+        let code = if args.get(1).is_some_and(|a| a == "--agent") {
+            agent::run()?
+        } else {
+            shell::run(&args[1..])?
+        };
+        std::process::exit(code);
+    }
+    if args.first().is_some_and(|a| a == "run") {
+        let code = queue::run(&args[1..])?;
         std::process::exit(code);
     }
     let result = match args.as_slice() {
         [cmd, rest @ ..] if cmd == "index" => ingest::index(rest),
         [cmd, rest @ ..] if cmd == "search" => ingest::search(rest),
         [cmd, rest @ ..] if cmd == "commands" => ingest::commands(rest),
+        [cmd, rest @ ..] if cmd == "submissions" => ingest::submissions(rest),
+        [cmd, rest @ ..] if cmd == "assert" => ingest::assert(rest),
+        [cmd, rest @ ..] if cmd == "submit" => queue::submit(rest),
+        [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, rest),
+        [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, rest),
+        [cmd, rest @ ..] if cmd == "export" => export::export(rest),
         [cmd] if cmd == "list" => client::list(),
         [cmd] if cmd == "tree" => client::tree(),
         [cmd, paths @ ..] if cmd == "dump" && !paths.is_empty() => {
@@ -47,7 +77,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [command...] | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--principal NAME] [--wait SECS] <terminal> <text...> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
@@ -153,6 +183,22 @@ fn describe(frame: &v1::Frame) -> String {
         Some(Body::Release(r)) => tty(r.tty.as_ref()),
         Some(Body::State(s)) => format!("lflag {:#o} {}x{}", s.lflag, s.cols, s.rows),
         Some(Body::Ctty(c)) => format!("{} {}", process(c.process.as_ref()), tty(c.tty.as_ref())),
+        Some(Body::Marker(m)) => format!(
+            "{} {} by uid {} {}",
+            m.kind,
+            tty(m.tty.as_ref()),
+            m.uid,
+            m.reason
+        ),
+        Some(Body::Assertion(a)) => format!(
+            "{:?} at {}+{}:{} by uid {} {}",
+            a.kind(),
+            ttx_id::Id::from_bytes(a.segment.as_slice().try_into().unwrap_or([0; 16])),
+            a.offset,
+            a.byte,
+            a.uid,
+            a.reason
+        ),
         None => String::new(),
     }
 }
@@ -186,6 +232,7 @@ fn source(s: i32) -> &'static str {
     v1::Source::try_from(s).map_or("?", |s| match s {
         v1::Source::Unknown => "unknown",
         v1::Source::Keyboard => "keyboard",
+        v1::Source::Queue => "queue",
     })
 }
 

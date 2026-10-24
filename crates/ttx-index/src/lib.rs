@@ -109,6 +109,7 @@ pub struct Derived {
 /// A stored command, as `ttx commands` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRow {
+    pub id: [u8; 16],
     pub terminal: String,
     pub start_ns: u64,
     pub end_ns: Option<u64>,
@@ -116,6 +117,25 @@ pub struct CommandRow {
     pub exit: Option<i32>,
     pub cwd: Option<String>,
     pub method: String,
+}
+
+/// A stored submission, as `ttx submissions` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmissionRow {
+    pub id: [u8; 16],
+    pub terminal: String,
+    pub unix_ns: u64,
+    pub text: Option<String>,
+}
+
+/// An evidence coordinate as stored: terminal, segment id, frame offset,
+/// byte within the frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct At {
+    pub terminal: String,
+    pub segment: [u8; 16],
+    pub offset: u64,
+    pub byte: u32,
 }
 
 /// SQLite integers are signed; nanosecond clocks fit until 2262.
@@ -254,11 +274,12 @@ impl Index {
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method
+            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id
              FROM commands ORDER BY start_ns DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
             Ok(CommandRow {
+                id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
                 terminal: r.get(0)?,
                 start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                 end_ns: r
@@ -271,6 +292,54 @@ impl Index {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The newest `limit` submissions, newest first.
+    pub fn submissions(&self, limit: usize) -> Result<Vec<SubmissionRow>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, terminal, unix_ns, text FROM submissions
+             ORDER BY unix_ns DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+            Ok(SubmissionRow {
+                id: r.get::<_, Vec<u8>>(0)?.try_into().unwrap_or([0; 16]),
+                terminal: r.get(1)?,
+                unix_ns: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                text: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Where a command starts.
+    pub fn command_start(&self, id: &[u8; 16]) -> Result<Option<At>, Error> {
+        self.at(
+            "SELECT terminal, start_segment, start_offset, start_byte FROM commands
+             WHERE id = ?1",
+            id,
+        )
+    }
+
+    /// Where a submission's return is.
+    pub fn submission_at(&self, id: &[u8; 16]) -> Result<Option<At>, Error> {
+        self.at(
+            "SELECT terminal, segment, offset, 0 FROM submissions WHERE id = ?1",
+            id,
+        )
+    }
+
+    fn at(&self, sql: &str, id: &[u8; 16]) -> Result<Option<At>, Error> {
+        Ok(self
+            .conn
+            .query_row(sql, [id.as_slice()], |r| {
+                Ok(At {
+                    terminal: r.get(0)?,
+                    segment: r.get::<_, Vec<u8>>(1)?.try_into().unwrap_or([0; 16]),
+                    offset: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    byte: r.get(3)?,
+                })
+            })
+            .optional()?)
     }
 
     /// Full-text search (FTS5 query syntax), newest sighting first.

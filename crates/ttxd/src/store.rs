@@ -272,7 +272,11 @@ impl Store {
             index: ev.tty_index,
         });
         let body = match ev.kind {
-            ttx_bpf_event::KIND_EXEC => Body::Exec(v1::Exec { process, ctty: tty }),
+            ttx_bpf_event::KIND_EXEC => Body::Exec(v1::Exec {
+                process,
+                ctty: tty,
+                ..v1::Exec::default()
+            }),
             ttx_bpf_event::KIND_EXIT => Body::Exit(v1::Exit {
                 process,
                 ctty: tty,
@@ -301,6 +305,23 @@ impl Store {
             time: Some(self.clock.time(ev.ts_ns)),
             body: Some(body),
         })?;
+        w.frames += 1;
+        Ok(())
+    }
+
+    /// Record a tracking change on the host segment and, when it is open,
+    /// on the terminal's own.
+    pub fn marker(&mut self, m: &v1::Marker, w: &mut Written) -> io::Result<()> {
+        let frame = v1::Frame {
+            time: Some(self.clock.current()),
+            body: Some(Body::Marker(m.clone())),
+        };
+        let ptr = m.tty.as_ref().map_or(0, |t| t.tty_ptr);
+        if let Some(t) = self.terminals.get_mut(&ptr) {
+            t.segment.append(&frame)?;
+            w.frames += 1;
+        }
+        self.host.append(&frame)?;
         w.frames += 1;
         Ok(())
     }

@@ -15,11 +15,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use ttx_frame::v1::frame::Body;
+use std::collections::HashMap;
+
+use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_index::{Derived, Index, Seen};
 use ttx_log::Reader;
-use ttx_model::{Coord, Deriver, Scanner};
+use ttx_model::{Assert, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
 
 /// Lines per chunk: small enough that a hit points somewhere useful, large
@@ -30,6 +32,8 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
     let (db, dirs) = db_arg(args)?;
     anyhow::ensure!(!dirs.is_empty(), "usage: ttx index [--db PATH] <dir>...");
     let mut idx = open(&db)?;
+    let asserts = read_assertions(&assertions_dir(&db));
+    let owned = owned_proxies(&dirs);
     let (mut done, mut skipped, mut failed) = (0, 0, 0);
     for dir in dirs {
         let entries =
@@ -39,10 +43,16 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
             .filter(|p| p.is_dir())
             .collect();
         terminals.sort();
+        // The daemon's layout keeps the host's process segments beside its
+        // terminals; a proxy spool has none.
+        let host = Path::new(&dir)
+            .parent()
+            .map(|p| host_facts(&p.join("host")))
+            .unwrap_or_default();
         for t in terminals {
             // One unreadable terminal must not keep the rest out of the
             // index; it is retried on the next run.
-            match ingest(&mut idx, &t) {
+            match ingest(&mut idx, &t, &host, &owned, &asserts) {
                 Ok(true) => done += 1,
                 Ok(false) => skipped += 1,
                 Err(e) => {
@@ -99,15 +109,153 @@ pub fn commands(args: &[String]) -> anyhow::Result<()> {
         let exit = c.exit.map_or_else(|| "-".to_owned(), |e| e.to_string());
         writeln!(
             out,
-            "{}  {:>8}  {:>4}  {}  {}",
+            "{}  {}  {:>8}  {:>4}  {:<14}  {}  {}",
+            Id::from_bytes(c.id),
             crate::time(c.start_ns),
             took,
             exit,
+            c.method,
             crate::client::clean(c.cwd.as_deref().unwrap_or("?")),
             crate::client::clean(&c.text.as_deref().unwrap_or("?").replace('\n', " ⏎ "))
         )?;
     }
     Ok(())
+}
+
+/// `ttx submissions`: the newest returns, oldest of them first, with ids
+/// for `ttx assert split`.
+pub fn submissions(args: &[String]) -> anyhow::Result<()> {
+    let (db, rest) = db_arg(args)?;
+    anyhow::ensure!(rest.is_empty(), "usage: ttx submissions [--db PATH]");
+    let idx = open(&db)?;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for s in idx.submissions(50)?.iter().rev() {
+        writeln!(
+            out,
+            "{}  {}  {}",
+            Id::from_bytes(s.id),
+            crate::time(s.unix_ns),
+            crate::client::clean(s.text.as_deref().unwrap_or("?"))
+        )?;
+    }
+    Ok(())
+}
+
+/// `ttx assert reject|merge <command id> [reason]` and `ttx assert split
+/// <submission id> [reason]`: append a correction to the assertion log
+/// beside the index, at the evidence coordinate the id stands for, then
+/// re-index to see it applied.
+pub fn assert(args: &[String]) -> anyhow::Result<()> {
+    let (db, rest) = db_arg(args)?;
+    let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason]";
+    let [verb, id, reason @ ..] = rest.as_slice() else {
+        anyhow::bail!(usage);
+    };
+    let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
+    let idx = open(&db)?;
+    let (kind, at) = match verb.as_str() {
+        "reject" | "merge" => {
+            let at = idx
+                .command_start(&id.to_bytes())?
+                .with_context(|| format!("no command {id} in the index"))?;
+            let kind = if verb == "reject" {
+                v1::assertion::Kind::Reject
+            } else {
+                v1::assertion::Kind::Merge
+            };
+            (kind, at)
+        }
+        "split" => {
+            let at = idx
+                .submission_at(&id.to_bytes())?
+                .with_context(|| format!("no submission {id} in the index"))?;
+            (v1::assertion::Kind::Split, at)
+        }
+        _ => anyhow::bail!(usage),
+    };
+    let terminal = &at.terminal;
+    let terminal: Id = terminal
+        .parse()
+        .map_err(|e| anyhow::anyhow!("terminal {terminal}: {e:?}"))?;
+    let mut log = ttx_log::Rotating::open(&assertions_dir(&db))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let frame = v1::Frame {
+        time: Some(v1::Time {
+            mono_ns: 0,
+            unix_ns: now,
+        }),
+        body: Some(Body::Assertion(v1::Assertion {
+            kind: kind.into(),
+            terminal: terminal.to_bytes().to_vec(),
+            segment: at.segment.to_vec(),
+            offset: at.offset,
+            byte: at.byte,
+            // SAFETY: getuid cannot fail.
+            uid: unsafe { libc::getuid() },
+            reason: reason.join(" "),
+        })),
+    };
+    log.append(Some(now / 1_000_000), &ttx_frame::encode(&frame))?;
+    log.sync()?;
+    eprintln!("ttx: asserted {verb} at {id}; run `ttx index` to apply");
+    Ok(())
+}
+
+fn assertions_dir(db: &Path) -> PathBuf {
+    db.parent()
+        .map_or_else(|| PathBuf::from("assertions"), |d| d.join("assertions"))
+}
+
+/// Every assertion in the log, by terminal, in the order made.
+fn read_assertions(dir: &Path) -> HashMap<String, Vec<Assert>> {
+    let mut out: HashMap<String, Vec<Assert>> = HashMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    let mut segments: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+        .collect();
+    segments.sort();
+    for seg in segments {
+        let Ok(reader) = Reader::open(&seg) else {
+            continue;
+        };
+        for payload in reader {
+            let Ok(payload) = payload else { break };
+            let Ok(v1::Frame {
+                body: Some(Body::Assertion(a)),
+                ..
+            }) = ttx_frame::decode(&payload)
+            else {
+                continue;
+            };
+            let (Ok(t), Ok(seg)) = (
+                <[u8; 16]>::try_from(a.terminal.as_slice()),
+                <[u8; 16]>::try_from(a.segment.as_slice()),
+            ) else {
+                continue;
+            };
+            let at = Coord {
+                segment: Id::from_bytes(seg),
+                offset: a.offset,
+                byte: a.byte,
+            };
+            let assert = match a.kind() {
+                v1::assertion::Kind::Reject => Assert::Reject(at),
+                v1::assertion::Kind::Split => Assert::Split(at),
+                v1::assertion::Kind::Merge => Assert::Merge(at),
+                v1::assertion::Kind::Unknown => continue,
+            };
+            out.entry(Id::from_bytes(t).to_string())
+                .or_default()
+                .push(assert);
+        }
+    }
+    out
 }
 
 /// Each word as a literal FTS5 string, so punctuation (`-`, `:`, `.`)
@@ -151,32 +299,57 @@ fn open(db: &Path) -> anyhow::Result<Index> {
 // emulator state cannot be saved between runs; checkpoint the emulator (or
 // index from the daemon as segments are written) if long-lived terminals
 // make this slow.
-fn ingest(idx: &mut Index, dir: &Path) -> anyhow::Result<bool> {
+fn ingest(
+    idx: &mut Index,
+    dir: &Path,
+    host: &Host,
+    owned: &std::collections::HashSet<(String, u32)>,
+    asserts: &HashMap<String, Vec<Assert>>,
+) -> anyhow::Result<bool> {
     let terminal = dir
         .file_name()
         .and_then(|n| n.to_str())
         .context("terminal directory name")?
         .to_owned();
+    let facts = host.facts.get(&terminal).map_or(&[][..], Vec::as_slice);
+    let asserts = asserts.get(&terminal).map_or(&[][..], Vec::as_slice);
     let mut segments: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .collect();
     segments.sort();
     // The rule version is part of the key: new rules re-derive everything.
-    let source = std::iter::once(format!("rules {}", ttx_model::RULE_VERSION))
-        .chain(segments.iter().map(|p| {
-            let len = fs::metadata(p).map_or(0, |m| m.len());
-            format!(
-                "{}:{len}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            )
-        }))
-        .collect::<Vec<_>>()
-        .join(",");
+    let source = std::iter::once(format!(
+        "rules {}, facts {} to {}, assertions {}",
+        ttx_model::RULE_VERSION,
+        facts.len(),
+        facts.last().map_or(0, |(t, _)| *t),
+        asserts.len()
+    ))
+    .chain(segments.iter().map(|p| {
+        let len = fs::metadata(p).map_or(0, |m| m.len());
+        format!(
+            "{}:{len}",
+            p.file_name().unwrap_or_default().to_string_lossy()
+        )
+    }))
+    .collect::<Vec<_>>()
+    .join(",");
     if idx.ingested(&terminal)?.as_deref() == Some(source.as_str()) {
         return Ok(false);
     }
-    let derived = render(&terminal, &segments)
+    // The daemon also observes the inner pty of every `ttx shell`; when that
+    // proxy's own spool is indexed too, the spool is the recording (it has
+    // input sources and survives a daemon outage) and this copy is left out.
+    if let Some(boot) = host.boots.get(&terminal)
+        && let Some(writer) = first_master_writer(&segments)
+        && owned.contains(&(boot.clone(), writer))
+    {
+        idx.replace(&terminal, &source, &Derived::default())
+            .with_context(|| format!("index terminal {terminal}"))?;
+        return Ok(true);
+    }
+    let derived = render(&terminal, &segments, facts, asserts)
         .with_context(|| format!("render terminal {}", dir.display()))?;
     idx.replace(&terminal, &source, &derived)
         .with_context(|| format!("index terminal {terminal}"))?;
@@ -187,7 +360,13 @@ fn ingest(idx: &mut Index, dir: &Path) -> anyhow::Result<bool> {
 /// chunks) and the marker scanner (boundaries), carriage returns on input
 /// as submissions with the line the screen showed, all derived into
 /// commands (ttx-model).
-fn render(terminal: &str, segments: &[PathBuf]) -> anyhow::Result<Derived> {
+fn render(
+    terminal: &str,
+    segments: &[PathBuf],
+    facts: &[(u64, Fact)],
+    asserts: &[Assert],
+) -> anyhow::Result<Derived> {
+    let mut facts = facts.iter().peekable();
     let terminal_id: Id = terminal
         .parse()
         .with_context(|| format!("terminal directory {terminal} is not an id"))?;
@@ -195,6 +374,9 @@ fn render(terminal: &str, segments: &[PathBuf]) -> anyhow::Result<Derived> {
     let mut chunks = Chunks::new(terminal);
     let mut scanner = Scanner::default();
     let mut deriver = Deriver::new(terminal_id);
+    for a in asserts {
+        deriver.assert(*a);
+    }
     let mut texts: Vec<Text> = Vec::new();
     let mut last = 0u64;
     // The previous segment ended torn: a gap, if anything follows it (a
@@ -222,6 +404,10 @@ fn render(terminal: &str, segments: &[PathBuf]) -> anyhow::Result<Derived> {
                 continue;
             };
             let at = frame.time.map_or(last, |t| t.unix_ns);
+            // Process facts up to this frame's time come first.
+            while let Some((t, f)) = facts.next_if(|(t, _)| *t <= at) {
+                deriver.fact(*t, f.clone());
+            }
             let coord = |byte: usize| Coord {
                 segment,
                 offset,
@@ -250,10 +436,24 @@ fn render(terminal: &str, segments: &[PathBuf]) -> anyhow::Result<Derived> {
                             None
                         };
                         let part = &o.data[from..end.unwrap_or(o.data.len())];
+                        // Where each B (input starts) ends: the line up to
+                        // there is the prompt, cut from what is submitted.
+                        let mut inputs = Vec::new();
                         scanner.feed(part, |byte, mark| {
+                            if mark == Mark::InputStart {
+                                inputs.push(byte + 1);
+                            }
                             deriver.mark(coord(from + byte), at, mark);
                         });
-                        r.feed(part, &mut texts)?;
+                        let mut fed = 0;
+                        for b in inputs {
+                            r.feed(&part[fed..b], &mut texts)?;
+                            fed = b;
+                            if let Some(prompt) = r.cursor_line()? {
+                                deriver.prompt(&prompt);
+                            }
+                        }
+                        r.feed(&part[fed..], &mut texts)?;
                         match end {
                             Some(lf) => {
                                 if let Some(line) = r.cursor_line()? {
@@ -275,13 +475,22 @@ fn render(terminal: &str, segments: &[PathBuf]) -> anyhow::Result<Derived> {
                         deriver.enter(coord(0), at);
                     }
                 }
+                // Nothing captured in between: a gap to the marks and the
+                // commands as much as lost evidence is.
                 Some(Body::Gap(_)) => {
+                    scanner.reset();
+                    deriver.gap(at);
+                }
+                Some(Body::Marker(m)) if m.kind == "untracked" => {
                     scanner.reset();
                     deriver.gap(at);
                 }
                 _ => {}
             }
         }
+    }
+    for (t, f) in facts {
+        deriver.fact(*t, f.clone());
     }
     r.finish(&mut texts)?;
     for t in texts.drain(..) {
@@ -293,6 +502,175 @@ fn render(terminal: &str, segments: &[PathBuf]) -> anyhow::Result<Derived> {
         submissions,
         commands,
     })
+}
+
+/// Each terminal's process facts, by terminal id, in time order.
+type HostFacts = HashMap<String, Vec<(u64, Fact)>>;
+
+/// What the daemon's host segments say about its terminals.
+#[derive(Default)]
+struct Host {
+    facts: HostFacts,
+    /// Each terminal's boot id, from its terminal frame.
+    boots: HashMap<String, String>,
+}
+
+/// (boot id, proxy pid) of every owned recording among `dirs`.
+fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
+    let mut out = std::collections::HashSet::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for t in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let Ok(segs) = fs::read_dir(&t) else { continue };
+            let mut segs: Vec<PathBuf> = segs
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+                .collect();
+            segs.sort();
+            let Some(first) = segs.first() else { continue };
+            let Some(Ok(payload)) = Reader::open(first).ok().and_then(|mut r| r.next()) else {
+                continue;
+            };
+            if let Ok(v1::Frame {
+                body: Some(Body::Terminal(term)),
+                ..
+            }) = ttx_frame::decode(&payload)
+                && term.proxy_pid != 0
+            {
+                out.insert((term.boot_id, term.proxy_pid));
+            }
+        }
+    }
+    out
+}
+
+/// The process that first wrote this observed terminal's master.
+fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
+    for seg in segments {
+        let Ok(reader) = Reader::open(seg) else {
+            continue;
+        };
+        for payload in reader {
+            let Ok(payload) = payload else { break };
+            if let Ok(v1::Frame {
+                body: Some(Body::Input(i)),
+                ..
+            }) = ttx_frame::decode(&payload)
+                && let Some(w) = i.writer
+            {
+                return Some(w.tgid);
+            }
+        }
+    }
+    None
+}
+
+/// Replay the daemon's host segments: terminal frames bind a tty object to
+/// a terminal id (release frames unbind), and exec, ctty, exit, and handoff
+/// frames on a bound tty become that terminal's facts. Unreadable host
+/// segments give fewer facts, so weaker derivation, never an error.
+fn host_facts(host: &Path) -> Host {
+    let mut out = HostFacts::new();
+    let mut boots = HashMap::new();
+    let Ok(entries) = fs::read_dir(host) else {
+        return Host::default();
+    };
+    let mut segments: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+        .collect();
+    segments.sort();
+    let mut bound: HashMap<u64, String> = HashMap::new();
+    // Facts about a tty not yet bound: the daemon writes a terminal frame
+    // at the terminal's first byte, after the session leader's exec and
+    // ctty facts, so those wait here for the binding (and are dropped by a
+    // release first).
+    let mut orphans: HashMap<u64, Vec<(u64, Fact)>> = HashMap::new();
+    for seg in segments {
+        let Ok(reader) = Reader::open(&seg) else {
+            continue;
+        };
+        for payload in reader {
+            let Ok(payload) = payload else { break };
+            let Ok(frame) = ttx_frame::decode(&payload) else {
+                continue;
+            };
+            let at = frame.time.map_or(0, |t| t.unix_ns);
+            let tty = |t: Option<&v1::TtyRef>| t.map_or(0, |t| t.tty_ptr);
+            let exec = |p: &v1::Process| Fact::Exec {
+                pid: p.tgid,
+                ppid: p.ppid,
+                pgid: p.pgid,
+                sid: p.sid,
+                comm: p.comm.clone(),
+            };
+            let (ptr, fact) = match frame.body {
+                Some(Body::Terminal(t)) => {
+                    if let Ok(id) = <[u8; 16]>::try_from(t.id.as_slice()) {
+                        let ptr = tty(t.tty.as_ref());
+                        let id = Id::from_bytes(id).to_string();
+                        boots.insert(id.clone(), t.boot_id.clone());
+                        if let Some(early) = orphans.remove(&ptr) {
+                            out.entry(id.clone()).or_default().extend(early);
+                        }
+                        bound.insert(ptr, id);
+                    }
+                    continue;
+                }
+                Some(Body::Release(r)) => {
+                    let ptr = tty(r.tty.as_ref());
+                    bound.remove(&ptr);
+                    orphans.remove(&ptr);
+                    continue;
+                }
+                Some(Body::Exec(e)) => match &e.process {
+                    Some(p) => (tty(e.ctty.as_ref()), exec(p)),
+                    None => continue,
+                },
+                Some(Body::Ctty(c)) => match &c.process {
+                    Some(p) => (tty(c.tty.as_ref()), exec(p)),
+                    None => continue,
+                },
+                Some(Body::Exit(e)) => match &e.process {
+                    Some(p) => (
+                        tty(e.ctty.as_ref()),
+                        Fact::Exit {
+                            pid: p.tgid,
+                            status: e.exit_code,
+                        },
+                    ),
+                    None => continue,
+                },
+                // Lost process events concern every bound terminal.
+                Some(Body::Gap(_)) => {
+                    for terminal in bound.values() {
+                        out.entry(terminal.clone())
+                            .or_default()
+                            .push((at, Fact::Gap));
+                    }
+                    continue;
+                }
+                Some(Body::Handoff(h)) if h.ret == 0 && h.target_pgrp > 0 => (
+                    tty(h.tty.as_ref()),
+                    Fact::Handoff {
+                        pgrp: h.target_pgrp.unsigned_abs(),
+                    },
+                ),
+                _ => continue,
+            };
+            if let Some(terminal) = bound.get(&ptr) {
+                out.entry(terminal.clone()).or_default().push((at, fact));
+            } else if ptr != 0 {
+                orphans.entry(ptr).or_default().push((at, fact));
+            }
+        }
+    }
+    for facts in out.values_mut() {
+        facts.sort_by_key(|(t, _)| *t);
+    }
+    Host { facts: out, boots }
 }
 
 /// Lines gathered into chunks of [`CHUNK_LINES`], one kind per chunk.

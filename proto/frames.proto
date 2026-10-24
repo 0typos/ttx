@@ -30,6 +30,8 @@ message Frame {
     Release release = 9;
     State state = 10;
     Ctty ctty = 11;
+    Assertion assertion = 12;
+    Marker marker = 13;
   }
 }
 
@@ -69,7 +71,11 @@ message Input {
   uint32 enters = 6;
   bool withheld = 7;
   Source source = 8;
+  // Owned terminals: the bytes, for queue injections only (an agent's
+  // submitted line); keyboard bytes are never stored.
   bytes admitted = 9;
+  // Who submitted a queue injection.
+  string principal = 10;
 }
 
 // Who put input bytes into an owned terminal. Observed terminals cannot
@@ -77,6 +83,8 @@ message Input {
 enum Source {
   SOURCE_UNKNOWN = 0;
   SOURCE_KEYBOARD = 1;
+  // The proxy's submission queue, typed when the line was clear.
+  SOURCE_QUEUE = 2;
 }
 
 // The slave's line settings and window size, recorded when a terminal's
@@ -117,6 +125,11 @@ message TtyRef {
 message Exec {
   Process process = 1;
   TtyRef ctty = 2;
+  // Set when the recorder itself started the program (an agent-owned
+  // terminal's direct execution): exactly what ran, and where.
+  repeated string argv = 3;
+  string cwd = 4;
+  string path = 5;
 }
 
 message Exit {
@@ -156,4 +169,37 @@ message Terminal {
   TtyRef tty = 3;
   uint32 subtype = 4;
   uint32 proxy_pid = 5;
+}
+
+// A change in what is recorded, written where it happened: `untracked`
+// (no bytes follow until `tracked`), by whom and why. On the terminal's
+// segment when it is open, and on the host segment always.
+message Marker {
+  string kind = 1;
+  TtyRef tty = 2;
+  uint32 uid = 3;
+  string reason = 4;
+}
+
+// A human correction to derived records (DISCOVERY decision 16, DW-1): it
+// names an evidence coordinate, never a derived id, so it cannot dangle when
+// commands are re-derived. Assertion segments hold only these.
+message Assertion {
+  enum Kind {
+    KIND_UNKNOWN = 0;
+    // No command starts at the coordinate.
+    REJECT = 1;
+    // A command starts at the coordinate (a submission's return).
+    SPLIT = 2;
+    // The command starting at the coordinate belongs to the one before it.
+    MERGE = 3;
+  }
+  Kind kind = 1;
+  bytes terminal = 2;
+  bytes segment = 3;
+  uint64 offset = 4;
+  uint32 byte = 5;
+  // Who asserted it: the local user, for now.
+  uint32 uid = 6;
+  string reason = 7;
 }

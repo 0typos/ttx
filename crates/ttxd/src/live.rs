@@ -29,8 +29,8 @@ use ttx_id::Id;
 
 use crate::sockets::Sockets;
 
-/// Rule 3's default list: clients whose far side is across a network hop.
-pub const RELAY_COMMANDS: &[&str] = &["ssh", "mosh-client", "telnet", "et", "kubectl"];
+/// Rule 3's default list, shared with command derivation.
+pub use ttx_model::RELAY_COMMANDS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Process {
@@ -63,6 +63,8 @@ pub struct Live {
     processes: HashMap<u32, Process>,
     terminals: HashMap<u64, Terminal>,
     relay_commands: Vec<String>,
+    /// tty objects released since the daemon last asked.
+    released: Vec<u64>,
 }
 
 impl Default for Live {
@@ -77,6 +79,7 @@ impl Live {
             processes: HashMap::new(),
             terminals: HashMap::new(),
             relay_commands,
+            released: Vec::new(),
         }
     }
 
@@ -147,6 +150,7 @@ impl Live {
             }
             ttx_bpf_event::KIND_RELEASE => {
                 self.terminals.remove(&ev.tty_ptr);
+                self.released.push(ev.tty_ptr);
             }
             _ => {}
         }
@@ -214,6 +218,7 @@ impl Live {
                     relay_rule,
                     master_writers: t.master_writers.clone(),
                     relay_foreground: self.relay_foreground(ptr, t),
+                    untracked: false,
                 },
             );
         }
@@ -329,6 +334,66 @@ impl Live {
             .unwrap_or_default()
     }
 
+    /// The controlling terminal of `pid` as a kernel object and pts index,
+    /// when an event told us.
+    pub fn ctty_of(&self, pid: u32) -> Option<(u64, i32)> {
+        let p = self.processes.get(&pid)?;
+        (p.tty_ptr != 0).then_some((p.tty_ptr, p.tty_index))
+    }
+
+    /// The session leader on this terminal, if the model knows it.
+    pub fn session_leader(&self, tty_ptr: u64) -> Option<u32> {
+        let t = self.terminals.get(&tty_ptr)?;
+        self.on(tty_ptr, t).find(|p| p.pid == p.sid).map(|p| p.pid)
+    }
+
+    pub fn has(&self, tty_ptr: u64) -> bool {
+        self.terminals.contains_key(&tty_ptr)
+    }
+
+    /// Terminals on the other side of a rule-1 relay from `tty_ptr`: those
+    /// whose master is written from it, and the one its master writer runs
+    /// on.
+    pub fn relay_partners(&self, tty_ptr: u64) -> Vec<(u64, i32)> {
+        let on_it = |pid: &u32| {
+            self.processes
+                .get(pid)
+                .is_some_and(|p| p.tty_ptr == tty_ptr && p.tty_ptr != 0)
+        };
+        let mut out: Vec<(u64, i32)> = self
+            .terminals
+            .iter()
+            .filter(|&(&ptr, t)| ptr != tty_ptr && t.master_writers.iter().any(on_it))
+            .map(|(&ptr, t)| (ptr, t.index))
+            .collect();
+        if let Some(t) = self.terminals.get(&tty_ptr) {
+            for pid in &t.master_writers {
+                if let Some(p) = self.processes.get(pid)
+                    && p.tty_ptr != 0
+                    && p.tty_ptr != tty_ptr
+                    && let Some(outer) = self.terminals.get(&p.tty_ptr)
+                {
+                    out.push((p.tty_ptr, outer.index));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// tty objects released since the last call.
+    pub fn take_released(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// The tty object of the one terminal at pts `index`, if exactly one.
+    pub fn unique(&self, index: i32) -> Option<u64> {
+        let mut found = self.terminals.iter().filter(|(_, t)| t.index == index);
+        let (&ptr, _) = found.next()?;
+        found.next().is_none().then_some(ptr)
+    }
+
     fn index_is_ambiguous(&self, index: i32) -> bool {
         self.terminals.values().filter(|t| t.index == index).count() > 1
     }
@@ -342,6 +407,27 @@ fn to_api(p: &Process) -> api::Process {
         sid: p.sid,
         comm: p.comm.clone(),
     }
+}
+
+/// Whether `pid` runs in the foreground process group of its controlling
+/// terminal.
+pub fn in_foreground(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    parse_stat(pid, &stat).is_some_and(|p| p.tpgid != 0 && p.tpgid == p.pgid)
+}
+
+/// The real uid of `pid`.
+pub fn uid_of(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// `/proc/<pid>/stat`: `pid (comm) state ppid pgrp session tty_nr ...`.
@@ -669,5 +755,42 @@ mod tests {
         assert_eq!(live.list(&Sockets::default())[0].foreground_pgrp, 9);
         handoff(&mut live, 5, 0xa, 3, 5);
         assert_eq!(live.list(&Sockets::default())[0].foreground_pgrp, 5);
+    }
+
+    #[test]
+    fn a_pts_index_names_a_terminal_only_when_unique_and_releases_are_reported_once() {
+        let mut live = Live::default();
+        live.bytes(&bytes(0xa, 3, PTY_TYPE_SLAVE, 1), 1, None);
+        assert_eq!(live.unique(3), Some(0xa));
+        live.bytes(&bytes(0xb, 3, PTY_TYPE_SLAVE, 2), 1, None);
+        assert_eq!(live.unique(3), None, "two devpts instances");
+        live.meta(&meta(KIND_RELEASE, 1, 1, 1, 1, 0xb, 3));
+        assert_eq!(live.take_released(), vec![0xb]);
+        assert!(live.take_released().is_empty());
+        assert_eq!(live.unique(3), Some(0xa));
+    }
+
+    #[test]
+    fn relay_partners_are_both_sides_of_a_rule_one_relay() {
+        let mut live = Live::default();
+        // script 300 on pts11 writes pts16's master; kitty 200 writes pts11's.
+        live.meta(&meta(KIND_EXEC, 200, 1, 200, 200, 0, -1));
+        live.meta(&meta(KIND_EXEC, 300, 100, 300, 100, 0xa, 11));
+        live.bytes(&bytes(0xa, 11, PTY_TYPE_MASTER, 200), 1, None);
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 300), 1, None);
+        assert_eq!(live.relay_partners(0xb), vec![(0xa, 11)]);
+        assert_eq!(live.relay_partners(0xa), vec![(0xb, 16)]);
+        assert_eq!(live.ctty_of(300), Some((0xa, 11)));
+        assert_eq!(live.ctty_of(200), None);
+    }
+
+    #[test]
+    fn a_terminals_session_leader_is_the_process_leading_its_session() {
+        let mut live = Live::default();
+        live.meta(&meta(KIND_EXEC, 100, 1, 100, 100, 0xa, 3));
+        live.meta(&meta(KIND_EXEC, 101, 100, 101, 100, 0xa, 3));
+        assert_eq!(live.session_leader(0xa), Some(100));
+        assert_eq!(live.session_leader(0xb), None);
+        assert_eq!(uid_of(std::process::id()), Some(unsafe { libc::getuid() }));
     }
 }

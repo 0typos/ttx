@@ -1418,6 +1418,7 @@ dependencies = [
  "ttx-frame",
  "ttx-id",
  "ttx-log",
+ "ttx-model",
 ]
 
 [[package]]

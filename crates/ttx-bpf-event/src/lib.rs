@@ -71,7 +71,9 @@ pub const STAT_EXIT: u32 = 8;
 pub const STAT_HANDOFF: u32 = 9;
 pub const STAT_RELEASE: u32 = 10;
 pub const STAT_CTTY: u32 = 11;
-pub const STAT_COUNT: u32 = 12;
+/// pty writes skipped because their terminal is untracked.
+pub const STAT_UNTRACKED: u32 = 12;
+pub const STAT_COUNT: u32 = 13;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -86,6 +88,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "handoff",
     "tty release",
     "ctty acquired",
+    "untracked skip",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].

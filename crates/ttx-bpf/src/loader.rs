@@ -19,7 +19,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aya::maps::{Map, MapData, PerCpuArray, RingBuf};
+use aya::maps::{HashMap, Map, MapData, PerCpuArray, RingBuf};
 use aya::programs::links::FdLink;
 use aya::programs::{FEntry, FExit, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
@@ -88,6 +88,9 @@ const FEXITS: [(&str, &str); 3] = [
     ("on_jobctrl", "tty_jobctrl_ioctl"),
 ];
 const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
+/// Pinned too, but not part of a complete set: a set pinned by a build
+/// from before untracking existed is still drained and replaced properly.
+const UNTRACKED_MAP: &str = "UNTRACKED";
 
 /// Every program name, for link pins.
 fn programs() -> impl Iterator<Item = &'static str> {
@@ -118,6 +121,31 @@ pub struct Capture {
     bytes: RingBuf<MapData>,
     meta: RingBuf<MapData>,
     stats: PerCpuArray<MapData, u64>,
+    untracked: Option<Untracked>,
+}
+
+/// The untracked set: slave tty objects whose bytes the kernel drops.
+pub struct Untracked(HashMap<MapData, u64, u8>);
+
+impl Untracked {
+    pub fn insert(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
+        self.0.insert(tty_ptr, 1, 0)
+    }
+
+    pub fn remove(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
+        match self.0.remove(&tty_ptr) {
+            Err(aya::maps::MapError::KeyNotFound) => Ok(()),
+            other => other,
+        }
+    }
+
+    pub fn contains(&self, tty_ptr: u64) -> bool {
+        self.0.get(&tty_ptr, 0).is_ok()
+    }
+
+    pub fn all(&self) -> Vec<u64> {
+        self.0.keys().filter_map(Result::ok).collect()
+    }
 }
 
 impl Capture {
@@ -141,7 +169,7 @@ impl Capture {
         }
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
-            for name in MAPS {
+            for name in MAPS.into_iter().chain([UNTRACKED_MAP]) {
                 loader.map_pin_path(name, dir.join(name));
             }
         }
@@ -192,12 +220,15 @@ impl Capture {
         let meta = ring(&mut ebpf, "META")?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
+        let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
+            .map_err(|e| LoadError::Map("UNTRACKED", e))?;
 
         Ok(Capture {
             _ebpf: Some(ebpf),
             bytes,
             meta,
             stats,
+            untracked: Some(Untracked(untracked)),
         })
     }
 
@@ -213,7 +244,15 @@ impl Capture {
             bytes,
             meta,
             stats,
+            untracked: Capture::pinned_untracked(pins),
         })
+    }
+
+    /// The untracked set pinned under `pins`, if there is one (a set from
+    /// an older build has none).
+    pub fn pinned_untracked(pins: &Path) -> Option<Untracked> {
+        let map = pinned_map(pins, UNTRACKED_MAP).ok()?;
+        HashMap::try_from(map).ok().map(Untracked)
     }
 
     /// Whether `pins` holds a complete set (every map and link present).
@@ -225,7 +264,11 @@ impl Capture {
     /// process holds them. Missing pins are not an error, so a partial set
     /// from an interrupted `attach` is cleaned the same way.
     pub fn unload(pins: &Path) -> Result<(), LoadError> {
-        let mut paths: Vec<PathBuf> = MAPS.iter().map(|m| pins.join(m)).collect();
+        let mut paths: Vec<PathBuf> = MAPS
+            .iter()
+            .chain([&UNTRACKED_MAP])
+            .map(|m| pins.join(m))
+            .collect();
         paths.extend(programs().map(|p| link_pin(pins, p)));
         for path in paths {
             match fs::remove_file(&path) {
@@ -235,6 +278,15 @@ impl Capture {
             }
         }
         Ok(())
+    }
+
+    /// The untracked set, once: the daemon hands it to whoever changes it.
+    pub fn take_untracked(&mut self) -> Option<Untracked> {
+        self.untracked.take()
+    }
+
+    pub fn put_untracked(&mut self, set: Untracked) {
+        self.untracked = Some(set);
     }
 
     /// The byte-event ring (pty_write output and input).
@@ -304,6 +356,7 @@ fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
     let data = MapData::from_pin(pins.join(name)).map_err(|e| LoadError::Map(name, e))?;
     Ok(match name {
         "STATS" => Map::PerCpuArray(data),
+        "UNTRACKED" => Map::HashMap(data),
         _ => Map::RingBuf(data),
     })
 }
