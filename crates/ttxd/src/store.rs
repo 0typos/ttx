@@ -21,8 +21,8 @@
 //! or the last run did not shut down cleanly; a meta-ring loss ends every
 //! terminal, open or not; and an unreadable host segment voids the replay.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -140,10 +140,11 @@ pub struct Store {
     /// A byte-ring loss noted in the last batch, stamped onto any terminal
     /// first seen in the next one, whose earlier bytes may be what was lost.
     pending_gap: Option<v1::Frame>,
-    /// Untracked tty objects: their processes' events stay out of the host
-    /// segment too, or a private session's commands would be on record by
-    /// name (acceptance criterion 8).
-    dark: Option<std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>>,
+    /// Terminals dark for `ttx private`: their processes' events stay out
+    /// of the host segment too, or a private session's commands would be on
+    /// record by name. A plain untrack keeps them (process tracking
+    /// continues).
+    private: HashSet<u64>,
 }
 
 /// What the store did with a batch, for the daemon's counters.
@@ -172,7 +173,7 @@ impl Store {
             terminals: HashMap::new(),
             known,
             pending_gap: None,
-            dark: None,
+            private: HashSet::new(),
         })
     }
 
@@ -265,30 +266,23 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// The untracked set, shared with whoever changes it: a dark
-    /// terminal's process events stay off the record.
-    pub fn set_dark(
-        &mut self,
-        dark: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
-    ) {
-        self.dark = Some(dark);
-    }
-
-    fn is_dark(&self, tty_ptr: u64) -> bool {
-        tty_ptr != 0
-            && self.dark.as_ref().is_some_and(|d| {
-                // Poisoned or not, the set says what is dark.
-                d.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(&tty_ptr)
-            })
+    /// Mark a terminal private, or no longer.
+    pub fn set_private(&mut self, tty_ptr: u64, private: bool) {
+        if private {
+            self.private.insert(tty_ptr);
+        } else {
+            self.private.remove(&tty_ptr);
+        }
     }
 
     /// Record one process event from the meta ring.
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
-        // A release still ends the terminal; everything else about an
-        // untracked terminal's processes is not recorded.
-        if ev.kind != ttx_bpf_event::KIND_RELEASE && self.is_dark(ev.tty_ptr) {
+        // A release still ends the terminal; everything else about a
+        // private terminal's processes is not recorded.
+        if ev.kind == ttx_bpf_event::KIND_RELEASE {
+            // A reused address is another terminal.
+            self.private.remove(&ev.tty_ptr);
+        } else if self.private.contains(&ev.tty_ptr) {
             w.skipped += 1;
             return Ok(());
         }
@@ -1025,17 +1019,20 @@ mod tests {
     }
 
     #[test]
-    fn an_untracked_terminals_process_events_stay_off_the_record() {
+    fn a_private_terminals_process_events_stay_off_the_record() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
-        let dark = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
-            0xabc,
-        ])));
-        store.set_dark(dark);
+        store.set_private(0xabc, true);
         let mut w = Written::default();
         store.meta(&exec(7, 0xabc, 3), &mut w).expect("dark exec");
         store.meta(&exec(8, 0xdef, 4), &mut w).expect("lit exec");
         store.meta(&release(0xabc, 3), &mut w).expect("release");
+        // The address comes back as another terminal; a plain untrack
+        // (never private) and a private one ended both record.
+        store.meta(&exec(9, 0xabc, 5), &mut w).expect("reused exec");
+        store.set_private(0xdef, true);
+        store.set_private(0xdef, false);
+        store.meta(&exec(10, 0xdef, 4), &mut w).expect("lit again");
         store.sync().expect("sync");
         let host = frames(&root.path().join("host").join("boot"));
         let execs: Vec<u32> = host
@@ -1045,7 +1042,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(execs, vec![8]);
+        assert_eq!(execs, vec![8, 9, 10]);
         assert!(
             host.iter()
                 .any(|f| matches!(f.body, Some(Body::Release(_))))

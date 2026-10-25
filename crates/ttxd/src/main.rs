@@ -86,7 +86,11 @@ fn main() -> anyhow::Result<()> {
             .into_iter()
             .collect(),
     ));
-    store.set_dark(Arc::clone(&mirror));
+    // Which inherited terminals were private is not kept across a restart:
+    // all of them are treated as private until they end or are tracked.
+    for &p in lock_mirror(&mirror)?.iter() {
+        store.set_private(p, true);
+    }
     let (request_tx, requests) = std::sync::mpsc::channel();
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
     // Each untracked target's relay partners, to bring back with it.
@@ -192,6 +196,7 @@ fn main() -> anyhow::Result<()> {
         for ptr in live_releases(&live)? {
             lock_mirror(&mirror)?.remove(&ptr);
             for (p, index) in groups.remove(&ptr).unwrap_or_default() {
+                store.set_private(p, false);
                 if lock_mirror(&mirror)?.remove(&p) {
                     let m = ttx_frame::v1::Marker {
                         kind: "tracked".into(),
@@ -576,6 +581,7 @@ fn change(
                 set.remove(ptr).context("remove from the untracked set")?;
                 lock_mirror(mirror)?.remove(&ptr);
             }
+            store.set_private(ptr, false);
         }
         groups.remove(&targets[0].0);
     } else {
@@ -598,6 +604,13 @@ fn change(
                 return Ok(Err(format!("untracked set full or failing: {e}")));
             }
             done.push(ptr);
+        }
+        // Exactly what this target's release clears.
+        if req.private {
+            store.set_private(targets[0].0, true);
+            for &(p, _) in &fresh {
+                store.set_private(p, true);
+            }
         }
         while drain(cap, store, live, totals, bad_version, meta_drops)? {}
         for &(ptr, index) in targets {
