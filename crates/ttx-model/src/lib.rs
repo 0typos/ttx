@@ -88,6 +88,9 @@ pub struct Coord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Method {
     QuietAfterCr,
+    /// The recorder started the program itself, from a submitted argv (an
+    /// agent-owned terminal): text, start, and exit are exact.
+    ExecArgv,
     FgShellCr,
     Osc133,
     /// A human said so (`ttx assert split`).
@@ -98,6 +101,7 @@ impl Method {
     pub fn name(self) -> &'static str {
         match self {
             Method::QuietAfterCr => "quiet-after-CR",
+            Method::ExecArgv => "exec-argv",
             Method::FgShellCr => "fg-shell+CR",
             Method::Osc133 => "osc133",
             Method::Asserted => "asserted",
@@ -113,6 +117,8 @@ pub struct Submission {
     pub unix_ns: u64,
     /// The line on screen when the carriage return arrived.
     pub text: Option<String>,
+    /// Who submitted it, when the proxy's queue typed it.
+    pub principal: Option<String>,
 }
 
 /// A derived command: from its start boundary to its end, if seen.
@@ -129,6 +135,8 @@ pub struct Command {
     pub cwd: Option<String>,
     pub method: Method,
     pub submission: Option<Id>,
+    /// Who submitted it, where the record says (decision 25c).
+    pub principal: Option<String>,
 }
 
 /// Feed one terminal's evidence in order; take the records at the end.
@@ -166,6 +174,8 @@ pub struct Deriver {
     /// foreground is back with the session shell.
     marked_by_child: bool,
     asserts: Vec<Assert>,
+    /// The principal of the last queue submission not yet executed.
+    queued_by: Option<String>,
     /// The prompt's text up to the input start (OSC 133 B), cut from the
     /// front of a submitted line (decision 25e: the command is what was
     /// typed, not the prompt).
@@ -199,6 +209,7 @@ impl Deriver {
             left_shell: false,
             marked_by_child: false,
             asserts: Vec::new(),
+            queued_by: None,
             prompt: None,
             at_b: 0,
             // As if a command had just ended: the first B opens an input.
@@ -335,6 +346,7 @@ impl Deriver {
                     cwd: self.cwd.clone(),
                     method: Method::Osc133,
                     submission: sub.map(|s| s.id),
+                    principal: sub.and_then(|s| s.principal.clone()),
                 });
             }
             Mark::Finished { exit } => self.close(unix_ns, exit),
@@ -365,6 +377,42 @@ impl Deriver {
         }
     }
 
+    /// A line or argv the proxy's queue admitted for `principal`; the next
+    /// exec the recorder starts is that submission's.
+    pub fn queued(&mut self, principal: &str) {
+        self.queued_by = Some(principal.to_owned());
+    }
+
+    /// The recorder started `argv` in `cwd` (an agent-owned terminal's
+    /// direct execution): a command, exact from its start.
+    pub fn executed(&mut self, at: Coord, unix_ns: u64, argv: &[String], cwd: &str) {
+        self.close(unix_ns, None);
+        self.claims.push(None);
+        self.open = Some(Command {
+            id: id(b'c', self.terminal, at, unix_ns),
+            start: at,
+            start_ns: unix_ns,
+            end_ns: None,
+            text: Some(shell_words(argv)),
+            exit: None,
+            cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            method: Method::ExecArgv,
+            submission: None,
+            principal: self.queued_by.take(),
+        });
+    }
+
+    /// The program the recorder started ended with this wait status.
+    pub fn exited(&mut self, unix_ns: u64, status: i32) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|c| c.method == Method::ExecArgv)
+        {
+            self.close(unix_ns, Some(exit_code(status)));
+        }
+    }
+
     /// A carriage return on the input path. Its text usually arrives
     /// after it (the echo follows the keys): see [`Deriver::submitted_line`].
     /// A return typed while an earlier one still waits for its line is
@@ -376,6 +424,7 @@ impl Deriver {
             at,
             unix_ns,
             text: None,
+            principal: self.queued_by.take(),
         });
         let i = self.submissions.len() - 1;
         if self.awaiting.is_none() {
@@ -414,6 +463,7 @@ impl Deriver {
             cwd: self.cwd.clone(),
             method,
             submission: Some(self.submissions[i].id),
+            principal: self.submissions[i].principal.clone(),
         });
     }
 
@@ -530,6 +580,7 @@ impl Deriver {
                     cwd,
                     method: Method::Asserted,
                     submission: Some(sub.id),
+                    principal: sub.principal.clone(),
                 };
                 let pos = self
                     .commands
@@ -558,6 +609,24 @@ impl Deriver {
             self.commands.push(c);
         }
     }
+}
+
+/// An argv as a shell would need it typed: words with anything special
+/// single-quoted.
+fn shell_words(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let plain = !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+%".contains(c));
+            if plain {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Time-sortable by the evidence's wall clock, the rest a hash of the
@@ -1019,5 +1088,27 @@ mod tests {
         let (subs, cmds) = d.finish();
         assert_eq!(cmds[0].submission, Some(subs[0].id));
         assert_eq!(cmds[0].text.as_deref(), Some("make"));
+    }
+    #[test]
+    fn a_directly_executed_argv_is_an_exact_command_of_its_principal() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        d.queued("agent-9");
+        d.executed(
+            at(1),
+            10,
+            &["sh".into(), "-c".into(), "echo hi".into()],
+            "/srv",
+        );
+        d.exited(20, 0x300);
+        let (_, cmds) = d.finish();
+        let c = &cmds[0];
+        assert_eq!(c.text.as_deref(), Some("sh -c 'echo hi'"));
+        assert_eq!(
+            (c.method, c.exit, c.end_ns),
+            (Method::ExecArgv, Some(3), Some(20))
+        );
+        assert_eq!(c.principal.as_deref(), Some("agent-9"));
+        assert_eq!(c.cwd.as_deref(), Some("/srv"));
+        assert_eq!(shell_words(&["it's".into()]), r"'it'\''s'");
     }
 }

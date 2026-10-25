@@ -103,4 +103,32 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     assert_eq!(queued.len(), 2);
     assert_eq!(queued[0].0, "agent-7");
     assert_eq!(queued[0].1, b"echo queued-$((6*7))\r");
+
+    // Indexed, the queued line is a command attributed to its principal.
+    let db = tmp.path().join("i.sqlite");
+    let ttx = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .args(args)
+            .output()
+            .expect("ttx");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    ttx(&[
+        "index".as_ref(),
+        "--db".as_ref(),
+        db.as_os_str(),
+        spool.as_os_str(),
+    ]);
+    let commands = ttx(&["commands".as_ref(), "--db".as_ref(), db.as_os_str()]);
+    assert!(
+        commands
+            .lines()
+            .any(|l| l.contains("[agent-7]") && l.ends_with("echo queued-$((6*7))")),
+        "{commands}"
+    );
 }

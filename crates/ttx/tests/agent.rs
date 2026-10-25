@@ -131,6 +131,29 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
             }
         }
     }
+    // Indexed, each run is an exact command of its principal with its exit.
+    let db = tmp.path().join("i.sqlite");
+    let index = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg("index")
+        .arg("--db")
+        .arg(&db)
+        .arg(&spool)
+        .output()
+        .expect("index");
+    assert!(index.status.success());
+    let commands = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg("commands")
+        .arg("--db")
+        .arg(&db)
+        .output()
+        .expect("commands");
+    let commands = String::from_utf8_lossy(&commands.stdout);
+    assert!(
+        commands.lines().any(|l| l.contains("     3  exec-argv")
+            && l.contains("[agent-9]")
+            && l.contains("sh -c")),
+        "{commands}"
+    );
     let script = "echo \"arg=$1\"; : </dev/tty && echo ctty-ok; exit 3";
     assert_eq!(
         kinds[..6],

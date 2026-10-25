@@ -117,12 +117,15 @@ pub fn commands(args: &[String]) -> anyhow::Result<()> {
         let exit = c.exit.map_or_else(|| "-".to_owned(), |e| e.to_string());
         writeln!(
             out,
-            "{}  {}  {:>8}  {:>4}  {:<14}  {}  {}",
+            "{}  {}  {:>8}  {:>4}  {:<14}  {}{}  {}",
             Id::from_bytes(c.id),
             crate::time(c.start_ns),
             took,
             exit,
             c.method,
+            c.principal
+                .as_deref()
+                .map_or_else(String::new, |p| format!("[{}] ", crate::client::clean(p))),
             crate::client::clean(c.cwd.as_deref().unwrap_or("?")),
             crate::client::clean(&c.text.as_deref().unwrap_or("?").replace('\n', " ⏎ "))
         )?;
@@ -600,10 +603,21 @@ fn render(
                         chunks.add(&t, at);
                     }
                 }
-                Some(Body::Input(i)) if i.enters > 0 && !i.withheld => {
+                // An agent-owned terminal's spool: the recorder started a
+                // submitted argv, and it ended.
+                Some(Body::Exec(e)) if !e.argv.is_empty() => {
+                    deriver.executed(coord(0), at, &e.argv, &e.cwd);
+                }
+                Some(Body::Exit(e)) => deriver.exited(at, e.exit_code),
+                Some(Body::Input(i)) => {
+                    // The queue admitted it for a principal (a typed line on
+                    // a human's terminal, an argv on an agent's).
+                    if i.source == i32::from(v1::Source::Queue) {
+                        deriver.queued(&i.principal);
+                    }
                     // Inside a full-screen program a return is not a
                     // submission to the shell.
-                    if r.cursor_line()?.is_some() {
+                    if i.enters > 0 && !i.withheld && r.cursor_line()?.is_some() {
                         deriver.enter(coord(0), at);
                     }
                 }

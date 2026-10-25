@@ -21,7 +21,7 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS commands (
     cwd TEXT,
     method TEXT NOT NULL,
     submission BLOB,
-    rule_version INTEGER NOT NULL
+    rule_version INTEGER NOT NULL,
+    principal TEXT
 );
 CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
 CREATE TABLE IF NOT EXISTS submissions (
@@ -124,6 +125,7 @@ pub struct CommandRow {
     pub exit: Option<i32>,
     pub cwd: Option<String>,
     pub method: String,
+    pub principal: Option<String>,
 }
 
 /// A stored submission, as `ttx submissions` lists it.
@@ -196,8 +198,8 @@ impl Index {
             tx.execute(
                 "INSERT OR REPLACE INTO commands(id, terminal, start_segment, start_offset,
                     start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
-                    rule_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    rule_version, principal)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     c.id.to_bytes().as_slice(),
                     terminal,
@@ -212,6 +214,7 @@ impl Index {
                     c.method.name(),
                     c.submission.map(|s| s.to_bytes().to_vec()),
                     RULE_VERSION,
+                    c.principal,
                 ],
             )?;
         }
@@ -295,7 +298,7 @@ impl Index {
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id
+            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal
              FROM commands ORDER BY start_ns DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
@@ -310,6 +313,7 @@ impl Index {
                 exit: r.get(4)?,
                 cwd: r.get(5)?,
                 method: r.get(6)?,
+                principal: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -490,6 +494,7 @@ mod tests {
             cwd: Some("/src".into()),
             method: Method::Osc133,
             submission: None,
+            principal: None,
         };
         let d = Derived {
             chunks: vec![
