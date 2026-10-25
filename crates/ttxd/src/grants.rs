@@ -25,7 +25,7 @@ const MAX_PER_UID: usize = 64;
 
 /// The process a grant is for: a pid alone could be reused by another
 /// process (another user's `ttx shell`), so its start time comes too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Proxy {
     pub pid: u32,
     /// Start time since boot, in clock ticks (`/proc/<pid>/stat`).
@@ -43,13 +43,31 @@ pub struct Grant {
     pub expires_unix_ns: u64,
     pub issuer: String,
     pub revoked: bool,
+    /// A lock of its was preempted: it may not lock again.
+    pub no_lock: bool,
     /// The uid the grant was issued by and for.
     pub owner_uid: u32,
 }
 
+/// A timed exclusive hold on a terminal's `x` (decision 11): while it
+/// lasts, no other grant may submit there. Never the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lock {
+    /// The grant holding it: names are the issuer's choice, so two grants
+    /// can share a principal, and only the grant is the holder.
+    pub holder: Id,
+    pub principal: String,
+    pub expires_unix_ns: u64,
+}
+
+/// The longest a lock is held without renewal: a dead holder frees the
+/// terminal by then.
+const MAX_LOCK_SECS: u32 = 3600;
+
 #[derive(Debug, Default)]
 pub struct Grants {
     by_hash: HashMap<[u8; 32], Grant>,
+    locks: HashMap<Proxy, Lock>,
 }
 
 impl Grants {
@@ -155,6 +173,7 @@ impl Grants {
             expires_unix_ns: now_unix_ns.saturating_add(u64::from(ttl_secs) * 1_000_000_000),
             issuer,
             revoked: false,
+            no_lock: false,
             owner_uid,
         };
         self.by_hash.insert(hash(&token), grant.clone());
@@ -190,6 +209,77 @@ impl Grants {
         Ok(g)
     }
 
+    /// Take or renew the lock on the terminal of the grant `token` names,
+    /// for `ttl_secs` (at most an hour), as a process of `uid`. A lock held
+    /// by another grant is refused until it lapses or is preempted.
+    pub fn lock(
+        &mut self,
+        token: &str,
+        uid: u32,
+        ttl_secs: u32,
+        now_unix_ns: u64,
+    ) -> Result<(Proxy, Lock), String> {
+        let g = self.usable(token, uid, now_unix_ns)?;
+        if !g.bits.contains('x') {
+            return Err("a lock needs a grant holding x".into());
+        }
+        if g.any_proxy {
+            return Err("a test grant names no terminal to lock".into());
+        }
+        if g.no_lock {
+            return Err("a lock of this grant's was preempted: it may not lock again".into());
+        }
+        if let Some(l) = self.live_lock(g.proxy, now_unix_ns)
+            && l.holder != g.id
+        {
+            return Err(format!("the terminal is locked by {}", l.principal));
+        }
+        let ttl = u64::from(ttl_secs.clamp(1, MAX_LOCK_SECS)) * 1_000_000_000;
+        let lock = Lock {
+            holder: g.id,
+            principal: g.principal.clone(),
+            // Never past the grant: a lock is only as good as its holder.
+            expires_unix_ns: now_unix_ns.saturating_add(ttl).min(g.expires_unix_ns),
+        };
+        let proxy = g.proxy;
+        self.locks.insert(proxy, lock.clone());
+        Ok((proxy, lock))
+    }
+
+    /// Release the lock the grant `token` holds on its terminal; whether
+    /// there was one.
+    pub fn unlock(&mut self, token: &str, uid: u32, now_unix_ns: u64) -> Result<bool, String> {
+        let g = self.usable(token, uid, now_unix_ns)?;
+        let (proxy, id) = (g.proxy, g.id);
+        let held = self
+            .live_lock(proxy, now_unix_ns)
+            .is_some_and(|l| l.holder == id);
+        if held {
+            self.locks.remove(&proxy);
+        }
+        Ok(held)
+    }
+
+    /// Drop the lock on the proxy at `pid`, whoever holds it, and bar its
+    /// holder from locking again: the caller (the terminal's owner,
+    /// attested, or root) is checked before.
+    pub fn preempt(&mut self, proxy: Proxy, now_unix_ns: u64) -> Option<(Proxy, Lock)> {
+        let lock = self.live_lock(proxy, now_unix_ns).cloned();
+        self.locks.remove(&proxy);
+        let lock = lock?;
+        if let Some(g) = self.by_hash.values_mut().find(|g| g.id == lock.holder) {
+            g.no_lock = true;
+        }
+        Some((proxy, lock))
+    }
+
+    /// The live lock on this grant's terminal held by another grant: a
+    /// submission under this one is refused while it lasts.
+    pub fn locked_against(&self, g: &Grant, now_unix_ns: u64) -> Option<&Lock> {
+        self.live_lock(g.proxy, now_unix_ns)
+            .filter(|l| l.holder != g.id)
+    }
+
     /// Revoke grant `id` on behalf of `uid` (0 for root).
     pub fn revoke(&mut self, id: Id, uid: u32) -> Result<Grant, &'static str> {
         let g = self
@@ -219,8 +309,33 @@ impl Grants {
 }
 
 impl Grants {
+    /// A lock still in force: unexpired, and its holder grant neither
+    /// revoked nor expired.
+    fn live_lock(&self, proxy: Proxy, now_unix_ns: u64) -> Option<&Lock> {
+        self.locks.get(&proxy).filter(|l| {
+            now_unix_ns < l.expires_unix_ns
+                && self
+                    .by_hash
+                    .values()
+                    .any(|g| g.id == l.holder && !g.revoked && now_unix_ns < g.expires_unix_ns)
+        })
+    }
+
+    /// A grant its holder may still use, from a process of its uid.
+    fn usable(&self, token: &str, uid: u32, now_unix_ns: u64) -> Result<&Grant, String> {
+        let g = self.by_hash.get(&hash(token)).ok_or("no such grant")?;
+        if g.revoked || now_unix_ns >= g.expires_unix_ns {
+            return Err("the grant is revoked or expired".into());
+        }
+        if uid != g.owner_uid {
+            return Err("the grant is another user's".into());
+        }
+        Ok(g)
+    }
+
     /// Forget grants an hour past expiry: nobody needs to see them.
     fn prune(&mut self, now_unix_ns: u64) {
+        self.locks.retain(|_, l| now_unix_ns < l.expires_unix_ns);
         let hour = 3_600_000_000_000;
         self.by_hash
             .retain(|_, g| now_unix_ns < g.expires_unix_ns.saturating_add(hour));
@@ -362,5 +477,65 @@ mod tests {
         assert_eq!(grant.principal, "uid1000/ops");
         assert!(g.check(&token, 'x', P, 1000, NOW).is_ok());
         assert!(g.revoke(grant.id, 1000).is_ok(), "the user may revoke it");
+    }
+
+    #[test]
+    fn a_lock_keeps_other_principals_out_until_it_ends() {
+        let mut g = Grants::default();
+        let (a, ta) = issue(&mut g, "a", "x").expect("a");
+        let (b, tb) = issue(&mut g, "b", "x").expect("b");
+        let (_, tr) = issue(&mut g, "reader", "r").expect("reader");
+        assert!(g.lock(&tr, 1000, 60, NOW).is_err(), "needs x");
+        assert!(g.lock(&ta, 1001, 60, NOW).is_err(), "another uid");
+        let (proxy, lock) = g.lock(&ta, 1000, 60, NOW).expect("lock");
+        assert_eq!((proxy, lock.principal.as_str()), (P, "uid1000/a"));
+        assert!(
+            g.locked_against(&a, NOW).is_none(),
+            "not against its holder"
+        );
+        assert_eq!(
+            g.locked_against(&b, NOW).map(|l| l.principal.as_str()),
+            Some("uid1000/a")
+        );
+        let err = g.lock(&tb, 1000, 60, NOW).expect_err("held");
+        assert!(err.contains("uid1000/a"), "{err}");
+        // Renewed by its holder, never past its grant (60 s here).
+        let (_, renewed) = g.lock(&ta, 1000, 99_999, NOW).expect("renew");
+        assert_eq!(renewed.expires_unix_ns, a.expires_unix_ns);
+        // Expired, it binds nobody.
+        assert!(g.locked_against(&b, a.expires_unix_ns).is_none());
+        // Released only by its holder; preempted by the owner or root.
+        g.lock(&ta, 1000, 60, NOW).expect("again");
+        assert_eq!(g.unlock(&tb, 1000, NOW), Ok(false));
+        assert!(g.locked_against(&b, NOW).is_some());
+        assert_eq!(g.unlock(&ta, 1000, NOW), Ok(true));
+        assert!(g.locked_against(&b, NOW).is_none());
+        g.lock(&ta, 1000, 60, NOW).expect("once more");
+        assert_eq!(
+            g.preempt(P, NOW).map(|(_, l)| l.principal),
+            Some("uid1000/a".into())
+        );
+        assert!(g.locked_against(&b, NOW).is_none());
+        assert!(g.preempt(P, NOW).is_none());
+        // Preempted, its holder may not take it back.
+        assert!(g.lock(&ta, 1000, 60, NOW).is_err());
+        assert!(g.lock(&tb, 1000, 60, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_lock_holds_by_grant_not_by_name_and_lapses_with_its_grant() {
+        let mut g = Grants::default();
+        let (a, ta) = issue(&mut g, "claude", "x").expect("a");
+        let (b, tb) = issue(&mut g, "claude", "x").expect("b, same name");
+        g.lock(&ta, 1000, 60, NOW).expect("lock");
+        assert!(
+            g.locked_against(&b, NOW).is_some(),
+            "the same name is not the holder"
+        );
+        assert!(g.lock(&tb, 1000, 60, NOW).is_err());
+        assert_eq!(g.unlock(&tb, 1000, NOW), Ok(false));
+        // Revoking the holder's grant frees the terminal at once.
+        g.revoke(a.id, 1000).expect("revoke");
+        assert!(g.locked_against(&b, NOW).is_none());
     }
 }

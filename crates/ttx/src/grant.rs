@@ -4,11 +4,16 @@
 //!   ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name>
 //!   ttx grants
 //!   ttx revoke <grant id>
+//!   ttx lock [--ttl 10m]           (with TTX_GRANT: hold the terminal's x)
+//!   ttx unlock [--proxy PID]       (release it; with --proxy, preempt as owner)
 
 use std::time::Duration;
 
 use anyhow::Context;
-use ttx_api::v1::{CheckGrantRequest, IssueGrantRequest, ListGrantsRequest, RevokeGrantRequest};
+use ttx_api::v1::{
+    AcquireLockRequest, CheckGrantRequest, IssueGrantRequest, ListGrantsRequest,
+    PreemptLockRequest, ReleaseLockRequest, RevokeGrantRequest,
+};
 use ttx_id::Id;
 use ttx_proxy::queue::{Checked, Verifier};
 
@@ -145,6 +150,86 @@ pub fn revoke(args: &[String]) -> anyhow::Result<()> {
     })?;
     eprintln!("ttx: grant {grant} revoked");
     Ok(())
+}
+
+/// `ttx lock [--ttl 10m]`: take or renew the lock on the terminal the
+/// grant in `TTX_GRANT` is for.
+pub fn lock(args: &[String]) -> anyhow::Result<()> {
+    let ttl = match args {
+        [] => 600,
+        [f, v] if f == "--ttl" => parse_ttl(v).context("--ttl takes 90s, 10m, 1h, or seconds")?,
+        _ => anyhow::bail!("usage: ttx lock [--ttl 10m]   (with TTX_GRANT set)"),
+    };
+    let token = token()?;
+    let l = with_daemon(async move |mut c| {
+        let r = c
+            .acquire_lock(AcquireLockRequest {
+                token,
+                ttl_secs: ttl,
+            })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(r.into_inner())
+    })?;
+    eprintln!(
+        "ttx: {} holds proxy {} until {}",
+        crate::client::clean(&l.principal),
+        l.proxy_pid,
+        crate::time(l.expires_unix_ns)
+    );
+    Ok(())
+}
+
+/// `ttx unlock`: release the lock `TTX_GRANT` holds; `ttx unlock --proxy
+/// PID`: preempt whatever lock that terminal has (its owner, typed by
+/// hand, or root).
+pub fn unlock(args: &[String]) -> anyhow::Result<()> {
+    match args {
+        [] => {
+            let token = token()?;
+            let released = with_daemon(async move |mut c| {
+                let r = c
+                    .release_lock(ReleaseLockRequest { token })
+                    .await
+                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                Ok(r.into_inner().released)
+            })?;
+            eprintln!(
+                "ttx: {}",
+                if released {
+                    "lock released"
+                } else {
+                    "this grant held no lock"
+                }
+            );
+        }
+        [f, v] if f == "--proxy" => {
+            let proxy_pid: u32 = v.parse().context("--proxy takes a pid")?;
+            let l = with_daemon(async move |mut c| {
+                let r = c
+                    .preempt_lock(PreemptLockRequest { proxy_pid })
+                    .await
+                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                Ok(r.into_inner())
+            })?;
+            if l.principal.is_empty() {
+                eprintln!("ttx: proxy {proxy_pid} was not locked");
+            } else {
+                eprintln!(
+                    "ttx: {}'s lock on proxy {proxy_pid} preempted",
+                    crate::client::clean(&l.principal)
+                );
+            }
+        }
+        _ => anyhow::bail!("usage: ttx unlock [--proxy PID]"),
+    }
+    Ok(())
+}
+
+/// The grant, from the environment only: an argument would be
+/// world-readable and recorded.
+fn token() -> anyhow::Result<String> {
+    std::env::var("TTX_GRANT").context("set TTX_GRANT to the grant `ttx grant` gave you")
 }
 
 fn id(b: &[u8]) -> String {

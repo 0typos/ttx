@@ -12,10 +12,10 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
-    CheckGrantReply, CheckGrantRequest, DeleteRecordingReply, DeleteRecordingRequest,
-    IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListTerminalsReply,
-    ListTerminalsRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply,
-    SetTrackingRequest,
+    AcquireLockRequest, CheckGrantReply, CheckGrantRequest, DeleteRecordingReply,
+    DeleteRecordingRequest, IssueGrantRequest, ListGrantsReply, ListGrantsRequest,
+    ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest, ReleaseLockReply,
+    ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply, SetTrackingRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -249,13 +249,128 @@ impl Ttxd for Service {
             .grants
             .lock()
             .map_err(|_| Status::internal("grants poisoned"))?;
+        let now = now_unix_ns();
         let g = grants
-            .check(&req.token, bit, me, uid, now_unix_ns())
+            .check(&req.token, bit, me, uid, now)
             .map_err(Status::permission_denied)?;
+        if bit == 'x'
+            && let Some(l) = grants.locked_against(g, now)
+        {
+            return Err(Status::permission_denied(format!(
+                "the terminal is locked by {} for {} s more",
+                l.principal,
+                (l.expires_unix_ns - now).div_ceil(1_000_000_000)
+            )));
+        }
         Ok(Response::new(CheckGrantReply {
             principal: g.principal.clone(),
             expires_unix_ns: g.expires_unix_ns,
         }))
+    }
+
+    async fn acquire_lock(
+        &self,
+        request: Request<AcquireLockRequest>,
+    ) -> Result<Response<LockReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let req = request.into_inner();
+        let ttl = if req.ttl_secs == 0 { 600 } else { req.ttl_secs };
+        let now = now_unix_ns();
+        let (proxy, l) = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .lock(&req.token, uid, ttl, now)
+            .map_err(Status::failed_precondition)?;
+        self.audit(
+            "lock",
+            uid,
+            &format!(
+                "{} locks proxy {} for {} s",
+                l.principal,
+                proxy.pid,
+                (l.expires_unix_ns - now) / 1_000_000_000
+            ),
+        );
+        Ok(Response::new(LockReply {
+            principal: l.principal,
+            expires_unix_ns: l.expires_unix_ns,
+            proxy_pid: proxy.pid,
+        }))
+    }
+
+    async fn release_lock(
+        &self,
+        request: Request<ReleaseLockRequest>,
+    ) -> Result<Response<ReleaseLockReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let token = request.into_inner().token;
+        let released = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .unlock(&token, uid, now_unix_ns())
+            .map_err(Status::failed_precondition)?;
+        if released {
+            self.audit("lock", uid, "lock released by its holder");
+        }
+        Ok(Response::new(ReleaseLockReply { released }))
+    }
+
+    async fn preempt_lock(
+        &self,
+        request: Request<PreemptLockRequest>,
+    ) -> Result<Response<LockReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let target = request.into_inner().proxy_pid;
+        let live = Arc::clone(&self.live);
+        // The terminal's owner, by hand, or root.
+        // The process at that pid now, by start time: a lock on an earlier
+        // one is not this terminal's.
+        let proxy = tokio::task::spawn_blocking(move || {
+            if uid != 0 {
+                typed_by_hand(&live, pid, "locks are preempted")?;
+                let is_proxy = std::fs::read_to_string(format!("/proc/{target}/comm"))
+                    .is_ok_and(|c| c.trim() == "ttx");
+                if !is_proxy || crate::live::uid_of(target) != Some(uid) {
+                    return Err(Status::permission_denied(format!(
+                        "{target} is not a ttx proxy of yours"
+                    )));
+                }
+            }
+            // Read after the uid, so both describe one process.
+            Ok(crate::grants::Proxy {
+                pid: target,
+                start: crate::live::start_ticks(target)
+                    .ok_or_else(|| Status::not_found(format!("no process {target}")))?,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        let gone = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .preempt(proxy, now_unix_ns());
+        let reply = match gone {
+            Some((proxy, l)) => {
+                self.audit(
+                    "lock",
+                    uid,
+                    &format!("{}'s lock on proxy {} preempted", l.principal, proxy.pid),
+                );
+                LockReply {
+                    principal: l.principal,
+                    expires_unix_ns: l.expires_unix_ns,
+                    proxy_pid: proxy.pid,
+                }
+            }
+            None => LockReply {
+                proxy_pid: target,
+                ..LockReply::default()
+            },
+        };
+        Ok(Response::new(reply))
     }
 
     async fn delete_recording(

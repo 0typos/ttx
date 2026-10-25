@@ -23,6 +23,36 @@ service Ttxd {
   // observed recording of its pty), tombstoned. Its owner, attested as for
   // a grant, or root.
   rpc DeleteRecording(DeleteRecordingRequest) returns (DeleteRecordingReply);
+  // Timed exclusive holds on a terminal's `x` (decision 11): taken and
+  // renewed by a grant's holder, released by it, preempted by the
+  // terminal's owner (keyboard-attested) or root. Never the keyboard.
+  rpc AcquireLock(AcquireLockRequest) returns (LockReply);
+  rpc ReleaseLock(ReleaseLockRequest) returns (ReleaseLockReply);
+  rpc PreemptLock(PreemptLockRequest) returns (LockReply);
+}
+
+message AcquireLockRequest {
+  string token = 1;
+  uint32 ttl_secs = 2;
+}
+
+message ReleaseLockRequest {
+  string token = 1;
+}
+
+message ReleaseLockReply {
+  bool released = 1;
+}
+
+message PreemptLockRequest {
+  uint32 proxy_pid = 1;
+}
+
+// The lock taken, or the one preempted (empty principal: there was none).
+message LockReply {
+  string principal = 1;
+  uint64 expires_unix_ns = 2;
+  uint32 proxy_pid = 3;
 }
 
 message DeleteRecordingRequest {

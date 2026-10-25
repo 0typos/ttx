@@ -531,6 +531,8 @@ fn is_privacy_command(text: &str) -> bool {
                     | "grant"
                     | "revoke"
                     | "delete"
+                    | "lock"
+                    | "unlock"
             )
     })
 }
