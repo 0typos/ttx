@@ -610,15 +610,20 @@ fn render(
                 }
                 Some(Body::Exit(e)) => deriver.exited(at, e.exit_code),
                 Some(Body::Input(i)) => {
-                    // The queue admitted it for a principal (a typed line on
-                    // a human's terminal, an argv on an agent's).
-                    if i.source == i32::from(v1::Source::Queue) {
+                    let queued = i.source == i32::from(v1::Source::Queue);
+                    if i.enters > 0 {
+                        // Inside a full-screen program a return is not a
+                        // submission to the shell. A queued line names its
+                        // principal on its own submission and nowhere else.
+                        if !i.withheld && r.cursor_line()?.is_some() {
+                            if queued {
+                                deriver.queued(&i.principal);
+                            }
+                            deriver.enter(coord(0), at);
+                        }
+                    } else if queued {
+                        // An agent's argv: the exec frame comes next.
                         deriver.queued(&i.principal);
-                    }
-                    // Inside a full-screen program a return is not a
-                    // submission to the shell.
-                    if i.enters > 0 && !i.withheld && r.cursor_line()?.is_some() {
-                        deriver.enter(coord(0), at);
                     }
                 }
                 // Nothing captured in between: a gap to the marks and the

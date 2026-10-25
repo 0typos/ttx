@@ -490,6 +490,7 @@ impl Deriver {
     /// Evidence was lost: whatever was open ends without an outcome.
     pub fn gap(&mut self, unix_ns: u64) {
         self.close(unix_ns, None);
+        self.queued_by = None;
         self.unclaimed.clear();
         self.awaiting = None;
         self.ran_since_b = true;
@@ -615,8 +616,13 @@ impl Deriver {
 /// single-quoted.
 fn shell_words(argv: &[String]) -> String {
     argv.iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(i, a)| {
+            // A first word with `=` would read as an assignment, and a
+            // leading `=` expands in zsh.
+            let assignment = a.contains('=') && (i == 0 || a.starts_with('='));
             let plain = !a.is_empty()
+                && !assignment
                 && a.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+%".contains(c));
             if plain {
@@ -1110,5 +1116,6 @@ mod tests {
         assert_eq!(c.principal.as_deref(), Some("agent-9"));
         assert_eq!(c.cwd.as_deref(), Some("/srv"));
         assert_eq!(shell_words(&["it's".into()]), r"'it'\''s'");
+        assert_eq!(shell_words(&["A=1".into(), "x=y".into()]), "'A=1' x=y");
     }
 }

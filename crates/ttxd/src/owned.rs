@@ -45,6 +45,8 @@ const MAX_FILES: u64 = 100_000;
 /// What a file costs against the cap besides its blocks: an inode and a
 /// directory entry are not free.
 const PER_FILE: u64 = 4096;
+/// Directory entries visited per spool per pass, at each level.
+const MAX_ENTRIES: usize = 20_000;
 
 /// What one pass copied, and what it refused.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -82,10 +84,15 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
         return Ok(done);
     }
     let mut budget = budget.min(cap - held);
+    // What the store may still take this pass, charged as it is taken: a
+    // new file costs its charge and a block at least, not only its bytes.
+    let mut room = cap - held;
+    let mut files_left = MAX_FILES - files;
     let Ok(entries) = fs::read_dir(src) else {
         return Ok(done);
     };
-    for entry in entries.flatten() {
+    // A spool full of junk costs no budget but still costs a walk.
+    for entry in entries.flatten().take(MAX_ENTRIES) {
         // The canonical spelling: id parsing folds case and look-alikes.
         let Some(terminal) = entry
             .file_name()
@@ -105,7 +112,7 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
         let Ok(files) = fs::read_dir(entry.path()) else {
             continue;
         };
-        for file in files.flatten() {
+        for file in files.flatten().take(MAX_ENTRIES) {
             let fname = file.file_name();
             let Some(fname) = fname
                 .to_str()
@@ -113,14 +120,26 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
             else {
                 continue;
             };
-            if budget == 0 {
+            if budget == 0 || room == 0 {
                 return Ok(done);
             }
             let to = dst.join(&terminal).join(fname);
-            match append_growth(&file.path(), &to, uid, budget) {
+            let new = !to.exists();
+            if new && files_left == 0 {
+                done.refuse(format!("uid {uid} is at its file cap"));
+                return Ok(done);
+            }
+            match append_growth(&file.path(), &to, uid, budget.min(room)) {
                 Ok(n) => {
                     done.bytes += n;
-                    budget -= n;
+                    budget -= n.min(budget);
+                    let cost = if new && n > 0 {
+                        files_left -= 1;
+                        PER_FILE + n.div_ceil(4096) * 4096
+                    } else {
+                        n
+                    };
+                    room = room.saturating_sub(cost);
                 }
                 Err(e) => done.refuse(format!("{terminal}/{fname}: {e}")),
             }
@@ -214,7 +233,8 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("ttxd-owned".into())
         .spawn(move || {
-            let mut logged: std::collections::HashMap<u32, usize> = Default::default();
+            let mut logged: std::collections::HashMap<u32, std::collections::HashSet<String>> =
+                Default::default();
             let mut pass = 0usize;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
@@ -230,7 +250,7 @@ fn once(
     data: &Path,
     proxies: &[u32],
     pass: usize,
-    logged: &mut std::collections::HashMap<u32, usize>,
+    logged: &mut std::collections::HashMap<u32, std::collections::HashSet<String>>,
 ) {
     // One walk per spool directory however many proxies share it.
     let mut spools: Vec<((u64, u64), u32, PathBuf)> = proxies
@@ -261,8 +281,8 @@ fn once(
                         .then(|| format!("and {} more refused", m.more_refused))
                         .iter(),
                 ) {
-                    if *seen < LOGGED_PER_UID {
-                        *seen += 1;
+                    // Each distinct refusal once, and a bounded number per uid.
+                    if seen.len() < LOGGED_PER_UID && seen.insert(r.clone()) {
                         eprintln!("ttxd: owned spool of uid {uid}: {r}");
                     }
                 }
@@ -410,5 +430,20 @@ mod tests {
             mirror(&src, &tmp.path().join("store"), me(), u64::MAX, u64::MAX).expect("mirror");
         assert_eq!(out.refused.len(), MAX_REFUSALS);
         assert!(out.more_refused > 0);
+    }
+
+    #[test]
+    fn many_small_files_stop_at_the_cap_within_one_pass() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let t = Id::now().to_string();
+        fs::create_dir_all(src.join(&t)).expect("mkdir");
+        for i in 0..50 {
+            fs::write(src.join(&t).join(format!("{i}.seg")), b"x").expect("write");
+        }
+        // Room for two small files, by their disk cost, not their bytes.
+        let cap = 2 * (PER_FILE + 4096);
+        let out = mirror(&src, &dst, me(), u64::MAX, cap).expect("mirror");
+        assert_eq!(out.bytes, 2, "{out:?}");
     }
 }
