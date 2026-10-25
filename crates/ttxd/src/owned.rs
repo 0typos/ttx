@@ -179,6 +179,10 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
                 return Ok(done);
             }
             let to = dst.join(&terminal).join(fname);
+            // Expired by retention: copying it again would undo that.
+            if ttx_log::tombstone::expired_marker(&to).exists() {
+                continue;
+            }
             let new = !to.exists();
             if new && files_left == 0 {
                 done.refuse(format!("uid {uid} is at its file cap"));
@@ -398,6 +402,24 @@ mod tests {
     fn me() -> u32 {
         // SAFETY: getuid cannot fail.
         unsafe { libc::getuid() }
+    }
+
+    #[test]
+    fn an_expired_segment_is_not_copied_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let t = Id::now().to_string();
+        fs::create_dir_all(src.join(&t)).expect("mkdir");
+        fs::write(src.join(&t).join("a.seg"), b"old").expect("write");
+        fs::write(src.join(&t).join("a.idx"), b"i").expect("write");
+        fs::write(src.join(&t).join("b.seg"), b"new").expect("write");
+        fs::create_dir_all(dst.join(&t)).expect("mkdir");
+        fs::write(dst.join(&t).join("a.expired"), b"retention").expect("expire");
+        let m = mirror(&src, &dst, me(), u64::MAX, u64::MAX).expect("mirror");
+        assert_eq!(m.bytes, 3);
+        assert!(!dst.join(&t).join("a.seg").exists());
+        assert!(!dst.join(&t).join("a.idx").exists());
+        assert!(dst.join(&t).join("b.seg").exists());
     }
 
     #[test]

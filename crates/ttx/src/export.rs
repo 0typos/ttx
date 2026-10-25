@@ -29,9 +29,22 @@ pub fn export(args: &[String]) -> anyhow::Result<()> {
 }
 
 fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
-    let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    // A recording with a hole would play back wrong, not partly.
+    if entries
+        .iter()
+        .any(|p| p.extension().is_some_and(|e| e == "expired"))
+    {
+        anyhow::bail!(
+            "{}: raw expired for part of this recording; export needs all of it",
+            dir.display()
+        );
+    }
+    let mut segments: Vec<PathBuf> = entries
+        .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .collect();
     segments.sort();

@@ -156,7 +156,21 @@ fn is_broken_pipe(e: &anyhow::Error) -> bool {
         .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
+/// A segment retention took says so, rather than "not found".
+fn expired(path: &Path) -> anyhow::Result<()> {
+    if !path.exists()
+        && let Some(why) = ttx_log::tombstone::expiry(path)
+    {
+        anyhow::bail!(
+            "{}: raw expired ({why}); its text is still searchable",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn frames(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<v1::Frame>>> {
+    expired(path)?;
     let reader = Reader::open(path).with_context(|| format!("open {}", path.display()))?;
     Ok(reader.map(|payload| {
         let payload = payload.context("read frame")?;
@@ -183,6 +197,7 @@ fn dump(path: &Path) -> anyhow::Result<()> {
 /// Output from the frame at `offset` on: where a search hit's text was
 /// printed (`ttx search` names the segment and offset).
 fn cat_from(path: &Path, offset: u64) -> anyhow::Result<()> {
+    expired(path)?;
     let reader =
         Reader::open_at(path, offset).with_context(|| format!("open {}", path.display()))?;
     let out = std::io::stdout();

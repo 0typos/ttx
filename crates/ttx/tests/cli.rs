@@ -125,3 +125,25 @@ fn a_missing_file_fails_with_a_message() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("open"));
 }
+
+#[test]
+fn an_expired_segment_says_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seg = dir.path().join("01M5TCQPD3NT98JMNFQZ4M7MZT.seg");
+    std::fs::write(seg.with_extension("expired"), "retention at 7\n").expect("expire");
+    for args in [
+        vec!["cat".to_owned(), seg.display().to_string()],
+        vec!["export".to_owned(), dir.path().display().to_string()],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .args(&args)
+            .output()
+            .expect("run ttx");
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("raw expired"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

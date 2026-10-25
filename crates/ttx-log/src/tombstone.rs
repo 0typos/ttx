@@ -8,6 +8,19 @@ use std::path::Path;
 
 pub const TOMBSTONE: &str = "TOMBSTONE";
 
+/// Where retention records that a segment's raw bytes expired: beside it,
+/// `<segment id>.expired`, saying when and why.
+pub fn expired_marker(segment: &Path) -> std::path::PathBuf {
+    segment.with_extension("expired")
+}
+
+/// Why a segment's raw bytes are gone, if retention took them.
+pub fn expiry(segment: &Path) -> Option<String> {
+    fs::read_to_string(expired_marker(segment))
+        .ok()
+        .map(|n| n.trim().to_owned())
+}
+
 pub fn is_tombstoned(dir: &Path) -> bool {
     dir.join(TOMBSTONE).exists()
 }
