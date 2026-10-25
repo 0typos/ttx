@@ -12,9 +12,11 @@
 
 mod delete;
 mod grants;
+mod indexer;
 mod live;
 mod owned;
 mod proxyctl;
+mod retention;
 mod server;
 mod sockets;
 mod store;
@@ -43,7 +45,8 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
-        "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B]",
+        "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
+         [--indexer TTX | --no-indexer] [--raw-cap 20G]",
     )?;
     let data_dir = opts.data_dir;
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -120,6 +123,19 @@ fn main() -> anyhow::Result<()> {
         )
         .context("start the owned-spool mirror")?;
     }
+    match &opts.indexer {
+        Some(bin) => {
+            indexer::spawn(bin.clone(), data_dir.clone(), &STOP).context("start the indexer")?
+        }
+        None => eprintln!("ttxd: no indexer (no `ttx` beside ttxd; --indexer names one)"),
+    }
+    retention::spawn(
+        data_dir.clone(),
+        opts.raw_cap,
+        Arc::clone(&deleter.mirror),
+        &STOP,
+    )
+    .context("start retention")?;
     eprintln!(
         "ttxd: capturing into {} (pid {})",
         data_dir.display(),
@@ -682,6 +698,10 @@ struct Options {
     data_dir: PathBuf,
     pin_dir: Option<PathBuf>,
     relay_commands: Vec<String>,
+    /// The `ttx` binary whose `__indexd` indexes the store, if any.
+    indexer: Option<PathBuf>,
+    /// Raw segments past this many bytes expire, oldest first.
+    raw_cap: u64,
 }
 
 impl Options {
@@ -691,6 +711,8 @@ impl Options {
             data_dir: PathBuf::from("/var/lib/ttx"),
             pin_dir: Some(PathBuf::from("/sys/fs/bpf/ttx")),
             relay_commands: live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
+            indexer: indexer::default_binary(),
+            raw_cap: 20 << 30,
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -703,6 +725,19 @@ impl Options {
                     ));
                 }
                 "--no-pin" => opts.pin_dir = None,
+                "--indexer" => {
+                    opts.indexer = Some(PathBuf::from(
+                        args.next().context("--indexer needs the ttx binary")?,
+                    ));
+                }
+                "--no-indexer" => opts.indexer = None,
+                "--raw-cap" => {
+                    opts.raw_cap = args
+                        .next()
+                        .as_deref()
+                        .and_then(retention::parse_size)
+                        .context("--raw-cap takes a size: 20G, 512M, or bytes")?;
+                }
                 "--relay-commands" => {
                     opts.relay_commands = args
                         .next()

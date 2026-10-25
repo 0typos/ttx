@@ -1,0 +1,461 @@
+//! `ttx __indexd <data dir>`: the daemon store's indexer (decision 30).
+//! `ttxd` runs it as a sandboxed child with no capabilities, so a fault in
+//! the emulator on a user's bytes stops indexing for a while.
+//!
+//! Each pass renders what each terminal gained since the last (a session
+//! per terminal, fed from its watermark), logs what is final or changed to
+//! the derived-text log under `<data>/text/<terminal id>/`, writes the
+//! `rendered` watermark retention reads, and loads the root index at
+//! `<data>/index.sqlite`: records from segments whose raw expired as the
+//! log holds them, the rest as derived now, assertions applied to both.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use ttx_id::Id;
+use ttx_index::{Derived, Index};
+
+use crate::ingest::{self, Session};
+use crate::textlog::TextLog;
+
+const EVERY: Duration = Duration::from_secs(60);
+/// A terminal quiet this long is dropped from memory; if it speaks again
+/// its retained raw is replayed, and the log keeps what it had.
+const IDLE: Duration = Duration::from_secs(600);
+/// A terminal left out as a copy of an owned recording is decided once (the
+/// evidence for it is in its first segment).
+use ttx_log::tombstone::{COPY_OF_OWNED as COPY, RENDERED};
+
+struct Open {
+    session: Session,
+    log: TextLog,
+    seen: Instant,
+}
+
+pub fn run(args: &[String]) -> anyhow::Result<()> {
+    let [data] = args else {
+        anyhow::bail!("usage: ttx __indexd <data dir>");
+    };
+    let data = PathBuf::from(data);
+    // Its own directory, so a sandbox can leave just it writable.
+    let db = data.join("index").join("index.sqlite");
+    fs::create_dir_all(data.join("index"))?;
+    let mut idx = ingest::open(&db)?;
+    let mut open: HashMap<PathBuf, Open> = HashMap::new();
+    loop {
+        if let Err(e) = pass(&data, &db, &mut idx, &mut open) {
+            eprintln!("ttx indexd: {e:#}");
+        }
+        std::thread::sleep(EVERY);
+    }
+}
+
+/// One pass over every terminal in the store.
+fn pass(
+    data: &Path,
+    db: &Path,
+    idx: &mut Index,
+    open: &mut HashMap<PathBuf, Open>,
+) -> anyhow::Result<()> {
+    let host = ingest::host_facts(&data.join("host"));
+    let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
+    let uids: Vec<PathBuf> = subdirs(&data.join("owned"));
+    let owned = ingest::owned_proxies(
+        &uids
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>(),
+    );
+    let mut dirs = subdirs(&data.join("terminals"));
+    for u in &uids {
+        dirs.extend(subdirs(u));
+    }
+    let owed = db.with_extension("scrub-owed");
+    for dir in dirs {
+        // One terminal must not stop the rest; it is retried next pass.
+        match one(data, &dir, &host, &owned, &assertions, &owed, idx, open) {
+            Ok(()) => {}
+            Err(e) => {
+                open.remove(&dir);
+                eprintln!("ttx indexd: {}: {e:#}", dir.display());
+            }
+        }
+    }
+    open.retain(|_, o| o.seen.elapsed() < IDLE);
+    idx.vacuum()?;
+    // Owed until it succeeds: a busy reader only puts it off.
+    if owed.exists() {
+        idx.scrub()?;
+        fs::remove_file(&owed)?;
+    }
+    Ok(())
+}
+
+/// Where a recording's derived text lives: by its directory under the
+/// store, not its id (a spool names its own ids, and may name another's).
+pub fn text_dir(data: &Path, dir: &Path) -> Option<PathBuf> {
+    Some(data.join("text").join(dir.strip_prefix(data).ok()?))
+}
+
+/// Index one recording.
+#[expect(clippy::too_many_arguments, reason = "the pass's shared state")]
+fn one(
+    data: &Path,
+    dir: &Path,
+    host: &ingest::Host,
+    owned: &std::collections::HashSet<(String, u32)>,
+    assertions: &ingest::Assertions,
+    owed: &Path,
+    idx: &mut Index,
+    open: &mut HashMap<PathBuf, Open>,
+) -> anyhow::Result<()> {
+    let Some(id) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse::<Id>().ok())
+        .map(|id| id.to_string())
+    else {
+        return Ok(());
+    };
+    // Its key in the root index: an owned recording under its uid, as two
+    // uids' spools may name one id.
+    let key = match dir.parent().and_then(|u| u.file_name()) {
+        Some(uid) if dir.starts_with(data.join("owned")) => {
+            format!("owned/{}/{id}", uid.to_string_lossy())
+        }
+        _ => id.clone(),
+    };
+    let text = text_dir(data, dir).context("a recording outside the store")?;
+    if ttx_log::tombstone::is_tombstoned(dir) {
+        open.remove(dir);
+        if text.exists() {
+            fs::remove_dir_all(&text).with_context(|| format!("remove {}", text.display()))?;
+        }
+        // Owed before the forget commits: a crash between them must not
+        // leave its text in the index's free pages.
+        if idx.ingested(&key)?.as_deref() != Some(ttx_index::DELETED) {
+            fs::write(owed, b"")?;
+        }
+        idx.forget(&key)?;
+        return Ok(());
+    }
+    if text.join(COPY).exists() {
+        return Ok(());
+    }
+    // The host segments speak of observed terminals only: a spool may name
+    // an observed terminal's id, and must not take on its facts.
+    let observed = !dir.starts_with(data.join("owned"));
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
+    let mut segments: Vec<PathBuf> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+        .cloned()
+        .collect();
+    segments.sort();
+    let expired = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "expired"))
+        .count();
+    let facts = if observed {
+        host.facts.get(&id).map_or(&[][..], Vec::as_slice)
+    } else {
+        &[][..]
+    };
+    let asserts = assertions.in_force.get(&id).map_or(&[][..], Vec::as_slice);
+    let source = format!(
+        "rules {}, facts {} to {}, assertions {}, expired {expired}, {}",
+        ttx_model::RULE_VERSION,
+        facts.len(),
+        facts.last().map_or(0, |(t, _)| *t),
+        assertions.made.get(&id).map_or("0", String::as_str),
+        segments
+            .iter()
+            .map(|p| format!(
+                "{}:{}",
+                p.file_name().unwrap_or_default().to_string_lossy(),
+                fs::metadata(p).map_or(0, |m| m.len())
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    if idx.ingested(&key)?.as_deref() == Some(source.as_str()) {
+        return Ok(());
+    }
+    // The daemon also observes every `ttx shell`'s inner pty: the proxy's
+    // spool is that recording, and this copy is left out of the index. The
+    // match rests on the spool's say-so, so retention gives the copy no
+    // watermark: its raw goes only at the hard limit.
+    if observed
+        && let Some(boot) = host.boots.get(&id)
+        && let Some(writer) = ingest::first_master_writer(&segments[..segments.len().min(1)])
+        && owned.contains(&(boot.clone(), writer))
+    {
+        open.remove(dir);
+        fs::create_dir_all(&text)?;
+        fs::write(text.join(COPY), b"")?;
+        idx.replace(&key, &source, &Derived::default())?;
+        return Ok(());
+    }
+    let ended = observed && host.released.contains(&id);
+    index_one(
+        &key, &id, dir, &text, &segments, facts, asserts, &source, ended, idx, open,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "one terminal's inputs")]
+fn index_one(
+    key: &str,
+    id: &str,
+    dir: &Path,
+    text: &Path,
+    segments: &[PathBuf],
+    facts: &[(u64, ttx_model::Fact)],
+    asserts: &[ttx_model::Assert],
+    source: &str,
+    ended: bool,
+    idx: &mut Index,
+    open: &mut HashMap<PathBuf, Open>,
+) -> anyhow::Result<()> {
+    if !open.contains_key(dir) {
+        open.insert(
+            dir.to_owned(),
+            Open {
+                session: Session::keyed(key, id)?,
+                log: TextLog::open(text, key),
+                seen: Instant::now(),
+            },
+        );
+    }
+    {
+        let o = open.get_mut(dir).context("open terminal")?;
+        o.seen = Instant::now();
+        o.session.feed(segments, facts)?;
+    }
+    let mut ended_log;
+    let mut pending = None;
+    let finals;
+    let (derived, log): (Derived, &mut TextLog) = if ended {
+        let o = open.remove(dir).context("open terminal")?;
+        let d = o.session.finish(facts)?;
+        ended_log = o.log;
+        ended_log.chunks(&d.chunks)?;
+        finals = d.chunks.len();
+        (d, &mut ended_log)
+    } else {
+        let o = open.get_mut(dir).context("open terminal")?;
+        let d = o.session.snapshot(facts)?;
+        o.log.chunks(o.session.final_chunks())?;
+        pending = o.session.pending_segment();
+        finals = o.session.final_chunks().len();
+        (d, &mut o.log)
+    };
+    log.records(&derived.submissions, &derived.commands)?;
+    log.sync()?;
+    // Rendered and logged: every segment of an ended terminal; of a live
+    // one, those before its newest and before the text still pending.
+    let done = if ended {
+        segments.last()
+    } else {
+        segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .rev()
+            .find(|p| {
+                let id = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse::<Id>().ok());
+                match (id, pending) {
+                    (Some(id), Some(pending)) => id < Id::from_bytes(pending),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
+            })
+    };
+    if let Some(seg) = done {
+        let name = seg.file_name().unwrap_or_default().to_string_lossy();
+        write_atomic(&text.join(RENDERED), name.as_bytes())?;
+    }
+    let is_expired = |seg: &[u8; 16]| {
+        ttx_log::tombstone::expired_marker(&dir.join(format!("{}.seg", Id::from_bytes(*seg))))
+            .exists()
+    };
+    let any_expired = fs::read_dir(dir)?
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "expired"));
+    let chunks = if any_expired {
+        log.text(derived.chunks, finals)
+    } else {
+        derived.chunks
+    };
+    // Frozen from the log for expired segments; the session's own records
+    // of those (it may have rendered them before they went) give way.
+    let (mut submissions, mut commands) = log.frozen(&is_expired);
+    submissions.extend(
+        derived
+            .submissions
+            .into_iter()
+            .filter(|s| !is_expired(&s.at.segment.to_bytes())),
+    );
+    commands.extend(
+        derived
+            .commands
+            .into_iter()
+            .filter(|c| !is_expired(&c.start.segment.to_bytes())),
+    );
+    let all = ingest::asserted(
+        id,
+        Derived {
+            chunks,
+            submissions,
+            commands,
+        },
+        asserts,
+    );
+    idx.replace(key, source, &all)
+        .with_context(|| format!("index terminal {key}"))?;
+    Ok(())
+}
+
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttx_frame::v1::{self, frame::Body};
+
+    fn output(at: u64, data: &[u8]) -> Vec<u8> {
+        ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: at,
+                unix_ns: at,
+            }),
+            body: Some(Body::Output(v1::Output {
+                data: data.to_vec(),
+                ..Default::default()
+            })),
+        })
+    }
+
+    /// A segment named by its stream id, as the store writes them, in time
+    /// order (ids minted in one millisecond need not sort as made).
+    fn segment(dir: &Path, at: u64, text: &str) -> PathBuf {
+        let id = Id::from_u128(u128::from(at));
+        let path = dir.join(format!("{id}.seg"));
+        let mut w = ttx_log::Writer::create(&path, id).expect("segment");
+        let lines: String = (0..40).map(|i| format!("{text}-{i}\r\n")).collect();
+        w.append(&output(at, lines.as_bytes())).expect("append");
+        w.sync().expect("sync");
+        path
+    }
+
+    fn hits(idx: &Index, word: &str) -> usize {
+        idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn search_survives_the_oldest_raw_expiring_and_the_index_being_rebuilt() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let t = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&t).expect("mkdir");
+        let old = segment(&t, 1_000, "oldword");
+        let mid = segment(&t, 2_000, "midword");
+        segment(&t, 3_000, "newword");
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("pass");
+        let (before_old, before_new) = (hits(&idx, "oldword"), hits(&idx, "newword"));
+        assert!(before_old > 0 && before_new > 0);
+        let rendered = fs::read_to_string(text_dir(data.path(), &t).expect("text").join(RENDERED))
+            .expect("watermark");
+        // Not the newest segment, where the chunk under way began.
+        assert_eq!(rendered, mid.file_name().expect("name").to_string_lossy());
+        let before_mid = hits(&idx, "midword");
+
+        // Retention takes the oldest segment; the index is lost; a new
+        // indexer starts.
+        for seg in [&old, &mid] {
+            fs::write(ttx_log::tombstone::expired_marker(seg), "retention").expect("expire");
+            fs::remove_file(seg).expect("evict");
+        }
+        drop(idx);
+        fs::remove_dir_all(data.path().join("index")).expect("drop the index");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("rebuild");
+        assert_eq!(
+            hits(&idx, "oldword"),
+            before_old,
+            "frozen from the text log"
+        );
+        assert_eq!(hits(&idx, "midword"), before_mid);
+        assert!(hits(&idx, "newword") > 0, "derived again from raw");
+    }
+
+    #[test]
+    fn a_replay_from_a_later_segment_loses_no_line_at_the_seam() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let t = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&t).expect("mkdir");
+        // 37 lines a segment, so chunk boundaries fall mid-segment and a
+        // replay from the second segment cuts its chunks elsewhere.
+        let seg = |at: u64, word: &str| {
+            let id = Id::from_u128(u128::from(at));
+            let path = t.join(format!("{id}.seg"));
+            let mut w = ttx_log::Writer::create(&path, id).expect("segment");
+            let lines: String = (0..37).map(|i| format!("{word}-{i}\r\n")).collect();
+            w.append(&output(at, lines.as_bytes())).expect("append");
+            w.sync().expect("sync");
+            path
+        };
+        let old = seg(1_000, "aaa");
+        seg(2_000, "bbb");
+        seg(3_000, "ccc");
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("expire");
+        fs::remove_file(&old).expect("evict");
+        // A new indexer: the session replays from the second segment.
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("replay");
+        for word in ["aaa", "bbb", "ccc"] {
+            for i in 0..37 {
+                let q = ingest::fts_query(&[format!("{word}-{i}")]);
+                assert!(
+                    !idx.search(&q, 10).expect("search").is_empty(),
+                    "{word}-{i} lost"
+                );
+            }
+        }
+    }
+}

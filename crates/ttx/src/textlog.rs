@@ -1,0 +1,366 @@
+//! The derived-text log (decision 30): one terminal's rendered chunks,
+//! submissions, and commands as indexing derived them, kept past the raw
+//! bytes they came from. Chunks are logged once, when final; a submission
+//! or command is logged again whenever it changes, and the last record of
+//! an id is the one that holds. Once a segment's raw has expired, what was
+//! derived from it is what this log says (frozen under the rules of the
+//! time); what was derived from raw still kept is derived again.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
+use ttx_index::Seen;
+use ttx_log::{Reader, Rotating};
+use ttx_model::{Command, Coord, Method, Submission};
+
+pub struct TextLog {
+    dir: PathBuf,
+    w: Option<Rotating>,
+    /// The order key of the last chunk logged: chunks are final once
+    /// flushed, so a replay re-renders them and only later ones are new.
+    last_chunk: Option<ChunkKey>,
+    /// How many of this session's final chunks were handled already: the
+    /// log opens with a session, and is fed its whole list each time.
+    fed: usize,
+    chunks: Vec<(Seen, String)>,
+    commands: HashMap<Id, (Command, u32)>,
+    submissions: HashMap<Id, Submission>,
+}
+
+/// Where a chunk ends in the raw, never when (clocks step): the output
+/// frame rendering when it was cut, and which of the chunks cut while it
+/// rendered. A replay that starts later cuts chunks at other lines; one
+/// that ends past the last logged is logged (its seam lines twice, rather
+/// than none).
+type ChunkKey = ([u8; 16], u64, u32);
+
+/// Each chunk's key, in order: the chunks cut in one frame are consecutive.
+fn keys(chunks: &[(Seen, String)]) -> Vec<ChunkKey> {
+    let mut out: Vec<ChunkKey> = Vec::with_capacity(chunks.len());
+    for (s, _) in chunks {
+        let (seg, off) = s.to.unwrap_or(([0; 16], 0));
+        let n = match out.last() {
+            Some(&(ps, po, pn)) if (ps, po) == (seg, off) => pn + 1,
+            _ => 0,
+        };
+        out.push((seg, off, n));
+    }
+    out
+}
+
+impl TextLog {
+    /// Open the log in `dir` (created on the first record), reading what is
+    /// there.
+    pub fn open(dir: &Path, terminal: &str) -> TextLog {
+        let mut log = TextLog {
+            dir: dir.to_owned(),
+            w: None,
+            last_chunk: None,
+            fed: 0,
+            chunks: Vec::new(),
+            commands: HashMap::new(),
+            submissions: HashMap::new(),
+        };
+        let mut segs: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .collect();
+        segs.sort();
+        for seg in segs {
+            let Ok(reader) = Reader::open(&seg) else {
+                continue;
+            };
+            for payload in reader {
+                // A torn tail is a record the writer never finished.
+                let Ok(payload) = payload else { break };
+                let Ok(frame) = ttx_frame::decode(&payload) else {
+                    continue;
+                };
+                match frame.body {
+                    Some(Body::Chunk(c)) => {
+                        let seen = seen_of(terminal, &c);
+                        let (seg, off) = seen.to.unwrap_or(([0; 16], 0));
+                        log.last_chunk = Some((seg, off, c.ordinal));
+                        log.chunks.push((seen, c.text));
+                    }
+                    Some(Body::Command(c)) => {
+                        if let Some(cmd) = command_of(&c) {
+                            log.commands.insert(cmd.id, (cmd, c.rule_version));
+                        }
+                    }
+                    Some(Body::Submission(s)) => {
+                        if let Some(sub) = submission_of(&s) {
+                            log.submissions.insert(sub.id, sub);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        log
+    }
+
+    /// Log the session's final chunks not handled yet. A session replaying
+    /// retained raw (after a restart, or an idle drop) produces logged text
+    /// again, cut elsewhere: a chunk cut in a frame before the last logged
+    /// one's cut frame holds only logged lines and is skipped; one cut in
+    /// that frame or later is logged, so the seam's lines may be there
+    /// twice, never missing.
+    pub fn chunks(&mut self, chunks: &[(Seen, String)]) -> io::Result<()> {
+        let keys = keys(chunks);
+        for ((seen, text), key) in chunks.iter().zip(keys).skip(self.fed) {
+            self.fed += 1;
+            if self.last_chunk.is_some_and(|k| (key.0, key.1) < (k.0, k.1)) {
+                continue;
+            }
+            let (from_segment, from_offset) =
+                seen.from.map_or((Vec::new(), 0), |(s, o)| (s.to_vec(), o));
+            let (to_segment, to_offset) = seen.to.map_or((Vec::new(), 0), |(s, o)| (s.to_vec(), o));
+            self.append(Body::Chunk(v1::Chunk {
+                kind: seen.kind.clone(),
+                text: text.clone(),
+                first_unix_ns: seen.first_unix_ns,
+                last_unix_ns: seen.last_unix_ns,
+                from_segment,
+                from_offset,
+                to_segment,
+                to_offset,
+                ordinal: key.2,
+            }))?;
+            self.last_chunk = Some(key);
+            self.chunks.push((seen.clone(), text.clone()));
+        }
+        Ok(())
+    }
+
+    /// Log the commands and submissions that are new or changed.
+    pub fn records(&mut self, submissions: &[Submission], commands: &[Command]) -> io::Result<()> {
+        for s in submissions {
+            if self.submissions.get(&s.id) != Some(s) {
+                self.append(Body::Submission(v1::DerivedSubmission {
+                    id: s.id.to_bytes().to_vec(),
+                    at: Some(coord(s.at)),
+                    unix_ns: s.unix_ns,
+                    text: s.text.clone(),
+                    principal: s.principal.clone(),
+                }))?;
+                self.submissions.insert(s.id, s.clone());
+            }
+        }
+        for c in commands {
+            if self.commands.get(&c.id).map(|(c, _)| c) != Some(c) {
+                self.append(Body::Command(v1::DerivedCommand {
+                    id: c.id.to_bytes().to_vec(),
+                    start: Some(coord(c.start)),
+                    start_ns: c.start_ns,
+                    end_ns: c.end_ns,
+                    text: c.text.clone(),
+                    exit: c.exit,
+                    cwd: c.cwd.clone(),
+                    method: c.method.name().into(),
+                    submission: c.submission.map(|s| s.to_bytes().to_vec()),
+                    principal: c.principal.clone(),
+                    rule_version: ttx_model::RULE_VERSION,
+                }))?;
+                self.commands
+                    .insert(c.id, (c.clone(), ttx_model::RULE_VERSION));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.w.as_mut().map_or(Ok(()), Rotating::sync)
+    }
+
+    /// The text once any raw is gone: a chunk's lines may have been printed
+    /// in segments before the one it names, so the logged chunks all stand,
+    /// with the session's chunks past its `finals` (the screen now, and the
+    /// chunk being filled: provisional). Its final chunks were just logged,
+    /// or skipped as already there.
+    pub fn text(&self, derived: Vec<(Seen, String)>, finals: usize) -> Vec<(Seen, String)> {
+        let mut out = self.chunks.clone();
+        out.extend(derived.into_iter().skip(finals));
+        out
+    }
+
+    /// The submissions and commands from segments whose raw is gone: they
+    /// stand as logged; the rest are derived again from the raw.
+    pub fn frozen(&self, expired: &dyn Fn(&[u8; 16]) -> bool) -> (Vec<Submission>, Vec<Command>) {
+        let mut subs: Vec<Submission> = self
+            .submissions
+            .values()
+            .filter(|s| expired(&s.at.segment.to_bytes()))
+            .cloned()
+            .collect();
+        subs.sort_by_key(|s| s.at);
+        let mut cmds: Vec<Command> = self
+            .commands
+            .values()
+            .map(|(c, _)| c)
+            .filter(|c| expired(&c.start.segment.to_bytes()))
+            .cloned()
+            .collect();
+        cmds.sort_by_key(|c| c.start);
+        (subs, cmds)
+    }
+
+    fn append(&mut self, body: Body) -> io::Result<()> {
+        if self.w.is_none() {
+            self.w = Some(Rotating::open(&self.dir)?);
+        }
+        let frame = v1::Frame {
+            time: None,
+            body: Some(body),
+        };
+        self.w
+            .as_mut()
+            .map_or(Ok(()), |w| w.append(None, &ttx_frame::encode(&frame)))
+    }
+}
+
+fn coord(c: Coord) -> v1::Coord {
+    v1::Coord {
+        segment: c.segment.to_bytes().to_vec(),
+        offset: c.offset,
+        byte: c.byte,
+    }
+}
+
+fn id_of(b: &[u8]) -> Option<Id> {
+    <[u8; 16]>::try_from(b).ok().map(Id::from_bytes)
+}
+
+fn coord_of(c: Option<&v1::Coord>) -> Option<Coord> {
+    let c = c?;
+    Some(Coord {
+        segment: id_of(&c.segment)?,
+        offset: c.offset,
+        byte: c.byte,
+    })
+}
+
+fn seen_of(terminal: &str, c: &v1::Chunk) -> Seen {
+    Seen {
+        terminal: terminal.to_owned(),
+        kind: c.kind.clone(),
+        first_unix_ns: c.first_unix_ns,
+        last_unix_ns: c.last_unix_ns,
+        from: <[u8; 16]>::try_from(c.from_segment.as_slice())
+            .ok()
+            .map(|s| (s, c.from_offset)),
+        to: <[u8; 16]>::try_from(c.to_segment.as_slice())
+            .ok()
+            .map(|s| (s, c.to_offset)),
+    }
+}
+
+fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
+    Some(Command {
+        id: id_of(&c.id)?,
+        start: coord_of(c.start.as_ref())?,
+        start_ns: c.start_ns,
+        end_ns: c.end_ns,
+        text: c.text.clone(),
+        exit: c.exit,
+        cwd: c.cwd.clone(),
+        method: Method::from_name(&c.method)?,
+        submission: c.submission.as_deref().and_then(id_of),
+        principal: c.principal.clone(),
+    })
+}
+
+fn submission_of(s: &v1::DerivedSubmission) -> Option<Submission> {
+    Some(Submission {
+        id: id_of(&s.id)?,
+        at: coord_of(s.at.as_ref())?,
+        unix_ns: s.unix_ns,
+        text: s.text.clone(),
+        principal: s.principal.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(t: u64, seg: [u8; 16]) -> Seen {
+        Seen {
+            terminal: "t".into(),
+            kind: "committed".into(),
+            first_unix_ns: t,
+            last_unix_ns: t + 1,
+            from: Some((seg, t)),
+            to: Some((seg, t)),
+        }
+    }
+
+    fn command(seg: Id, n: u64, text: &str) -> Command {
+        Command {
+            id: Id::from_u128(u128::from(n)),
+            start: Coord {
+                segment: seg,
+                offset: n,
+                byte: 0,
+            },
+            start_ns: n,
+            end_ns: Some(n + 1),
+            text: Some(text.into()),
+            exit: Some(0),
+            cwd: None,
+            method: Method::Osc133,
+            submission: None,
+            principal: None,
+        }
+    }
+
+    #[test]
+    fn a_session_logs_each_chunk_once_and_a_replay_repeats_only_the_seam() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f1, f2) = (Id::from_u128(1).to_bytes(), Id::from_u128(2).to_bytes());
+        // Three chunks cut while frame 1 rendered (one frame can commit many
+        // chunks' lines), then two in frame 2.
+        let mut chunks: Vec<(Seen, String)> =
+            (0..3).map(|i| (seen(1, f1), format!("one {i}"))).collect();
+        chunks.extend((0..2).map(|i| (seen(2, f2), format!("two {i}"))));
+        let mut log = TextLog::open(dir.path(), "t");
+        log.chunks(&chunks[..2]).expect("as far as the session got");
+        log.chunks(&chunks).expect("its whole list, later");
+        log.sync().expect("sync");
+        assert_eq!(TextLog::open(dir.path(), "t").chunks, chunks, "each once");
+
+        // A replay after a restart: frame 1 is before the last logged cut
+        // frame and is skipped; frame 2 is the seam, logged again.
+        let mut log = TextLog::open(dir.path(), "t");
+        log.chunks(&chunks).expect("replayed");
+        log.sync().expect("sync");
+        let mut want = chunks.clone();
+        want.extend(chunks[3..].iter().cloned());
+        assert_eq!(TextLog::open(dir.path(), "t").chunks, want);
+    }
+
+    #[test]
+    fn frozen_records_are_the_last_logged_of_expired_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (old, kept) = (Id::from_u128(1), Id::from_u128(2));
+        let mut log = TextLog::open(dir.path(), "t");
+        log.records(&[], &[command(old, 1, "make"), command(kept, 5, "ls")])
+            .expect("records");
+        // Changed: logged again, and the last one holds.
+        log.records(&[], &[command(old, 1, "make all")])
+            .expect("again");
+        log.sync().expect("sync");
+        let log = TextLog::open(dir.path(), "t");
+        let expired = |s: &[u8; 16]| *s == old.to_bytes();
+        let (_, cmds) = log.frozen(&expired);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].text.as_deref(), Some("make all"));
+    }
+}

@@ -107,6 +107,18 @@ impl Method {
             Method::Asserted => "asserted",
         }
     }
+
+    pub fn from_name(name: &str) -> Option<Method> {
+        [
+            Method::QuietAfterCr,
+            Method::ExecArgv,
+            Method::FgShellCr,
+            Method::Osc133,
+            Method::Asserted,
+        ]
+        .into_iter()
+        .find(|m| m.name() == name)
+    }
 }
 
 /// A return on the input path: a request to the shell (decision 25a).
@@ -518,6 +530,24 @@ impl Deriver {
             self.apply(a);
         }
         (self.submissions, self.commands)
+    }
+
+    /// Apply assertions to records derived earlier, without the evidence:
+    /// records from raw that has expired stand as logged, and assertions
+    /// still hold over them (decision 30). `commands` in start order.
+    pub fn asserted(
+        terminal: Id,
+        submissions: Vec<Submission>,
+        commands: Vec<Command>,
+        asserts: &[Assert],
+    ) -> (Vec<Submission>, Vec<Command>) {
+        let mut d = Deriver::new(terminal);
+        d.submissions = submissions;
+        d.commands = commands;
+        for a in asserts {
+            d.apply(*a);
+        }
+        (d.submissions, d.commands)
     }
 
     fn apply(&mut self, a: Assert) {

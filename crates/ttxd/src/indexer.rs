@@ -1,0 +1,238 @@
+//! The store's indexer runs as a child, `ttx __indexd <data dir>`
+//! (decision 30): rendering parses bytes users chose through a C/Zig
+//! emulator, and a fault there must stay a fault of the indexer's. The child is uid 0 with no capabilities (bounding,
+//! inheritable, and ambient sets emptied before exec, so the exec grants
+//! none; with none it cannot ptrace a process that has any), no new
+//! privileges, in its own mount namespace where everything is read-only
+//! (and nodev, nosuid: a disk's device node would otherwise open for
+//! writing) but the text log and the index and `/run` is an empty tmpfs
+//! (no systemd or bus socket), in its own empty network namespace (no
+//! abstract sockets) and IPC namespace, with none of the daemon's
+//! descriptors, dying with the daemon. Restarted after a crash with
+//! growing pauses. Not stopped: it can signal other uid-0 processes, the
+//! daemon included (a compromised indexer can stop capture; a seccomp
+//! filter or a PID namespace is the upgrade), and read what root's
+//! permission bits allow.
+
+use std::ffi::{CStr, CString};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const FIRST_PAUSE: Duration = Duration::from_secs(10);
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+
+/// The `ttx` beside this daemon, which carries the indexer.
+pub fn default_binary() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    Some(me.parent()?.join("ttx")).filter(|p| p.is_file())
+}
+
+/// Keep the indexer running on a thread of its own until `stop`.
+pub fn spawn(binary: PathBuf, data: PathBuf, stop: &'static AtomicBool) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("ttxd-indexer".into())
+        .spawn(move || {
+            let mut pause = FIRST_PAUSE;
+            while !stop.load(Ordering::SeqCst) {
+                let started = std::time::Instant::now();
+                match run_once(&binary, &data) {
+                    Ok(status) => eprintln!("ttxd: indexer exited ({status}); restarting"),
+                    Err(e) => eprintln!("ttxd: indexer: {e}"),
+                }
+                // A long healthy run starts the pauses over.
+                if started.elapsed() > LONGEST_PAUSE * 2 {
+                    pause = FIRST_PAUSE;
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+        })?;
+    Ok(())
+}
+
+fn run_once(binary: &Path, data: &Path) -> std::io::Result<std::process::ExitStatus> {
+    // Its only writable places, made before the sandbox needs them.
+    let (text, index) = (data.join("text"), data.join("index"));
+    std::fs::create_dir_all(&text)?;
+    std::fs::create_dir_all(&index)?;
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (text, index) = (c(&text)?, c(&index)?);
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("__indexd").arg(data).env_clear();
+    // SAFETY: only async-signal-safe calls (prctl, unshare, mount, the
+    // capability and descriptor syscalls) between fork and exec, on data
+    // allocated before the fork.
+    unsafe {
+        cmd.pre_exec(move || sandbox(&text, &index));
+    }
+    cmd.spawn()?.wait()
+}
+
+fn check(r: libc::c_long) -> std::io::Result<()> {
+    if r < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// `struct mount_attr` (linux/mount.h).
+#[repr(C)]
+struct MountAttr {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+const MOUNT_ATTR_RDONLY: u64 = 0x1;
+/// Read-only is not enough: a device node opens for writing on a read-only
+/// mount (a disk, root:disk 0660, is all of the filesystem).
+const MOUNT_ATTR_NOSUID: u64 = 0x2;
+const MOUNT_ATTR_NODEV: u64 = 0x4;
+const AT_RECURSIVE: libc::c_uint = 0x8000;
+const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// In the child, before exec. Any step failing fails the spawn: the
+/// indexer never runs outside its sandbox.
+///
+/// # Safety
+/// Async-signal-safe calls only.
+unsafe fn sandbox(text: &CStr, index: &CStr) -> std::io::Result<()> {
+    // SAFETY (whole body): system calls on valid, NUL-terminated paths and
+    // properly sized structs; nothing allocates.
+    unsafe {
+        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0).into())?;
+        check(libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET | libc::CLONE_NEWIPC).into())?;
+        let root = c"/";
+        check(
+            libc::mount(
+                std::ptr::null(),
+                root.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+            .into(),
+        )?;
+        // The two writable places become mounts of their own, then
+        // everything is read-only, then those two are not.
+        for p in [text, index] {
+            check(
+                libc::mount(
+                    p.as_ptr(),
+                    p.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+                .into(),
+            )?;
+        }
+        let set = |path: &CStr, flags: libc::c_uint, attr: &MountAttr| {
+            check(libc::syscall(
+                libc::SYS_mount_setattr,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                flags,
+                std::ptr::from_ref(attr),
+                std::mem::size_of::<MountAttr>(),
+            ))
+        };
+        let rdonly = MountAttr {
+            attr_set: MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        set(root, AT_RECURSIVE, &rdonly)?;
+        let rw = MountAttr {
+            attr_set: 0,
+            attr_clr: MOUNT_ATTR_RDONLY,
+            propagation: 0,
+            userns_fd: 0,
+        };
+        set(text, 0, &rw)?;
+        set(index, 0, &rw)?;
+        // No path to systemd's or the bus's sockets.
+        check(
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                c"/run".as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                c"size=4k".as_ptr().cast(),
+            )
+            .into(),
+        )?;
+        // No capability survives the exec: as root, exec grants the
+        // inheritable set and the file's (full) set through the bounding
+        // set, so all three go.
+        for cap in 0..64 {
+            if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0
+                && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        check(
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                0,
+                0,
+                0,
+            )
+            .into(),
+        )?;
+        let mut header = CapHeader {
+            version: CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut caps = [CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        check(libc::syscall(
+            libc::SYS_capget,
+            std::ptr::from_mut(&mut header),
+            caps.as_mut_ptr(),
+        ))?;
+        for c in &mut caps {
+            c.inheritable = 0;
+        }
+        check(libc::syscall(
+            libc::SYS_capset,
+            std::ptr::from_mut(&mut header),
+            caps.as_ptr(),
+        ))?;
+        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+        // The daemon's descriptors (maps, sockets, the store) stay behind.
+        check(libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        ))?;
+    }
+    Ok(())
+}

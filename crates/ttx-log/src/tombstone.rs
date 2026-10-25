@@ -8,6 +8,12 @@ use std::path::Path;
 
 pub const TOMBSTONE: &str = "TOMBSTONE";
 
+/// What the indexer leaves in `<data>/text/<terminal id>/` for retention:
+/// the newest segment whose text is fully logged, and the mark of a
+/// terminal left out as a copy of an owned recording (nothing to render).
+pub const RENDERED: &str = "rendered";
+pub const COPY_OF_OWNED: &str = "copy-of-owned";
+
 /// Where retention records that a segment's raw bytes expired: beside it,
 /// `<segment id>.expired`, saying when and why.
 pub fn expired_marker(segment: &Path) -> std::path::PathBuf {
@@ -19,6 +25,22 @@ pub fn expiry(segment: &Path) -> Option<String> {
     fs::read_to_string(expired_marker(segment))
         .ok()
         .map(|n| n.trim().to_owned())
+}
+
+/// Whether no component of `path` below `data` is a symbolic link: the
+/// indexer can write `<data>/text/` and the daemon must not follow it out.
+pub fn no_links(data: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(data) else {
+        return false;
+    };
+    let mut at = data.to_owned();
+    for c in rel.components() {
+        at.push(c);
+        if fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn is_tombstoned(dir: &Path) -> bool {

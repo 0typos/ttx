@@ -94,6 +94,28 @@ impl Deleter {
         }
         tombstone::bury(&dir, &format!("deleted by uid {by} at {now_ns}\n"))
             .map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Its derived text goes too, not at the indexer's leisure (there may
+        // be none running); the indexer forgets it from the root index.
+        let text = self
+            .data
+            .join("text")
+            .join("owned")
+            .join(uid.to_string())
+            .join(id);
+        // The indexer writes under `text/`: a link there must not lead the
+        // removal elsewhere (a race with it is the indexer's own harm).
+        if !tombstone::no_links(&self.data, &text) {
+            return Err(format!(
+                "{}: a link in the path; not removed",
+                text.display()
+            ));
+        }
+        match fs::remove_dir_all(&text) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", text.display()));
+            }
+            _ => {}
+        }
         Ok(vec![id.to_owned()])
     }
 }

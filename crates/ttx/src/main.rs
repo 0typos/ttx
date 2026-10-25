@@ -46,9 +46,11 @@ mod agent;
 mod client;
 mod export;
 mod grant;
+mod indexd;
 mod ingest;
 mod shell;
 mod submit;
+mod textlog;
 
 use std::io::Write;
 use std::path::Path;
@@ -104,6 +106,10 @@ fn main() -> anyhow::Result<()> {
         );
         eprintln!("ttx: private: {}: {err}", shell[0]);
         std::process::exit(127);
+    }
+    // The daemon store's indexer, run by ttxd.
+    if args.first().is_some_and(|a| a == "__indexd") {
+        return indexd::run(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "run") {
         let code = submit::run(&args[1..])?;
@@ -222,6 +228,10 @@ fn cat(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn clean_opt(s: Option<&str>) -> String {
+    s.map_or_else(|| "-".into(), client::clean)
+}
+
 fn describe(frame: &v1::Frame) -> String {
     match &frame.body {
         Some(Body::Output(o)) => format!("{} {}", writer(o.writer.as_ref()), preview(&o.data)),
@@ -293,6 +303,14 @@ fn describe(frame: &v1::Frame) -> String {
             a.byte,
             a.uid,
             a.reason
+        ),
+        Some(Body::Chunk(c)) => format!("{} {}", c.kind, preview(c.text.as_bytes())),
+        Some(Body::Submission(s)) => clean_opt(s.text.as_deref()),
+        Some(Body::Command(c)) => format!(
+            "{} exit {:?} {}",
+            c.method,
+            c.exit,
+            clean_opt(c.text.as_deref())
         ),
         None => String::new(),
     }

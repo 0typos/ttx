@@ -90,6 +90,9 @@ pub struct Seen {
     /// The output frame to replay from: segment id and byte offset (from
     /// the frame after the previous chunk's, where these lines began).
     pub from: Option<([u8; 16], u64)>,
+    /// The output frame rendering when the chunk was cut: no line of it
+    /// came from after there. Not stored in the index.
+    pub to: Option<([u8; 16], u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +444,7 @@ impl Index {
                                 .map(|s: [u8; 16]| (s, u64::try_from(o).unwrap_or(0))),
                             _ => None,
                         },
+                        to: None,
                     },
                     snippet: r.get(4)?,
                     hash: hash.try_into().unwrap_or([0; 32]),
@@ -473,6 +477,7 @@ mod tests {
             first_unix_ns: t,
             last_unix_ns: t + 1,
             from: None,
+            to: None,
         }
     }
 

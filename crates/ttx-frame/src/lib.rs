@@ -45,6 +45,9 @@ pub fn kind(frame: &v1::Frame) -> &'static str {
         Some(Body::Ctty(_)) => "ctty",
         Some(Body::Assertion(_)) => "assertion",
         Some(Body::Marker(_)) => "marker",
+        Some(Body::Chunk(_)) => "chunk",
+        Some(Body::Submission(_)) => "submission",
+        Some(Body::Command(_)) => "command",
         None => "empty",
     }
 }

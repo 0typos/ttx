@@ -251,7 +251,7 @@ fn append_assertion(dir: &Path, mut a: v1::Assertion, verb: &str, about: Id) -> 
     Ok(())
 }
 
-fn assertions_dir(db: &Path) -> PathBuf {
+pub(crate) fn assertions_dir(db: &Path) -> PathBuf {
     db.parent()
         .map_or_else(|| PathBuf::from("assertions"), |d| d.join("assertions"))
 }
@@ -287,7 +287,7 @@ fn assertion_frames(dir: &Path) -> Vec<v1::Assertion> {
 
 /// The assertions in force, by terminal, in the order made: those no later
 /// assertion supersedes.
-fn read_assertions(dir: &Path) -> Assertions {
+pub(crate) fn read_assertions(dir: &Path) -> Assertions {
     let all = assertion_frames(dir);
     // How many were made about each terminal and the last one's id: the
     // re-derivation key, which a pruned log cannot leave unchanged.
@@ -343,9 +343,9 @@ fn read_assertions(dir: &Path) -> Assertions {
 /// The assertions in force per terminal, and how many were ever made
 /// about it (retractions included), which keys re-derivation.
 #[derive(Default)]
-struct Assertions {
-    in_force: HashMap<String, Vec<Assert>>,
-    made: HashMap<String, String>,
+pub(crate) struct Assertions {
+    pub(crate) in_force: HashMap<String, Vec<Assert>>,
+    pub(crate) made: HashMap<String, String>,
 }
 
 /// `ttx assertions [--db PATH]`: every assertion made, with its id, and
@@ -387,7 +387,7 @@ pub fn assertions(args: &[String]) -> anyhow::Result<()> {
 /// Each word as a literal FTS5 string, so punctuation (`-`, `:`, `.`)
 /// in an error message or a path means itself; a trailing `*` stays a
 /// prefix match.
-fn fts_query(words: &[String]) -> String {
+pub(crate) fn fts_query(words: &[String]) -> String {
     words
         .iter()
         .map(|w| {
@@ -436,7 +436,7 @@ fn default_db() -> anyhow::Result<PathBuf> {
     Ok(state.join("ttx/index.sqlite"))
 }
 
-fn open(db: &Path) -> anyhow::Result<Index> {
+pub(crate) fn open(db: &Path) -> anyhow::Result<Index> {
     if let Some(dir) = db.parent() {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -533,13 +533,26 @@ fn render(
 ) -> anyhow::Result<Derived> {
     let mut s = Session::new(terminal)?;
     s.feed(segments, facts)?;
-    s.finish(facts, asserts)
+    let d = s.finish(facts)?;
+    Ok(asserted(terminal, d, asserts))
+}
+
+/// Records with the assertions in force applied.
+pub(crate) fn asserted(terminal: &str, mut d: Derived, asserts: &[Assert]) -> Derived {
+    let Ok(id) = terminal.parse::<Id>() else {
+        return d;
+    };
+    d.commands.sort_by_key(|c| c.start);
+    let (submissions, commands) = Deriver::asserted(id, d.submissions, d.commands, asserts);
+    d.submissions = submissions;
+    d.commands = commands;
+    d
 }
 
 /// One terminal's rendering in progress (decision 30): each frame is fed
 /// once, from where the last feed stopped, and what it amounts to can be
 /// read at any point without ending it.
-struct Session {
+pub(crate) struct Session {
     r: Ghostty,
     chunks: Chunks,
     scanner: Scanner,
@@ -557,13 +570,19 @@ struct Session {
 }
 
 impl Session {
-    fn new(terminal: &str) -> anyhow::Result<Session> {
-        let terminal_id: Id = terminal
+    pub(crate) fn new(terminal: &str) -> anyhow::Result<Session> {
+        Session::keyed(terminal, terminal)
+    }
+
+    /// A session whose text is filed under `key` (the index's name for the
+    /// recording) for terminal `id`.
+    pub(crate) fn keyed(key: &str, id: &str) -> anyhow::Result<Session> {
+        let terminal_id: Id = id
             .parse()
-            .with_context(|| format!("terminal directory {terminal} is not an id"))?;
+            .with_context(|| format!("terminal directory {id} is not an id"))?;
         Ok(Session {
             r: Ghostty::new(80, 24)?,
-            chunks: Chunks::new(terminal),
+            chunks: Chunks::new(key),
             scanner: Scanner::default(),
             deriver: Deriver::new(terminal_id),
             texts: Vec::new(),
@@ -576,7 +595,11 @@ impl Session {
 
     /// Feed every frame of `segments` (sorted) not fed before, with the
     /// process facts (in time order, the list only growing) up to each.
-    fn feed(&mut self, segments: &[PathBuf], facts: &[(u64, Fact)]) -> anyhow::Result<()> {
+    pub(crate) fn feed(
+        &mut self,
+        segments: &[PathBuf],
+        facts: &[(u64, Fact)],
+    ) -> anyhow::Result<()> {
         let (first, mut offset) = match &self.at {
             // The segment last read, or the first after it if it went.
             Some((p, off)) => match segments.iter().position(|s| s == p) {
@@ -735,10 +758,9 @@ impl Session {
         Ok(())
     }
 
-    /// What it amounts to so far, as if it ended now: the screen showing is
-    /// provisional, and the session goes on.
-    #[allow(dead_code, reason = "the incremental indexer's, built next")]
-    fn snapshot(&mut self, facts: &[(u64, Fact)], asserts: &[Assert]) -> anyhow::Result<Derived> {
+    /// What it amounts to so far, as if it ended now, before assertions:
+    /// the screen showing is provisional, and the session goes on.
+    pub(crate) fn snapshot(&mut self, facts: &[(u64, Fact)]) -> anyhow::Result<Derived> {
         let now = self.r.peek(&mut self.texts)?;
         for t in self.texts.drain(..) {
             self.chunks.add(&t, self.last);
@@ -751,12 +773,22 @@ impl Session {
             self.deriver.clone(),
             chunks,
             &facts[self.facts_fed.min(facts.len())..],
-            asserts,
         ))
     }
 
-    /// The stream has ended.
-    fn finish(mut self, facts: &[(u64, Fact)], asserts: &[Assert]) -> anyhow::Result<Derived> {
+    /// The segment where text not yet in a final chunk began: nothing from
+    /// it on is fully logged.
+    pub(crate) fn pending_segment(&self) -> Option<[u8; 16]> {
+        self.chunks.from.map(|(s, _)| s)
+    }
+
+    /// The chunks final so far: they will not change.
+    pub(crate) fn final_chunks(&self) -> &[(Seen, String)] {
+        &self.chunks.out
+    }
+
+    /// The stream has ended; before assertions.
+    pub(crate) fn finish(mut self, facts: &[(u64, Fact)]) -> anyhow::Result<Derived> {
         self.r.finish(&mut self.texts)?;
         for t in self.texts.drain(..) {
             self.chunks.add(&t, self.last);
@@ -765,23 +797,14 @@ impl Session {
             self.deriver,
             self.chunks,
             &facts[self.facts_fed.min(facts.len())..],
-            asserts,
         ))
     }
 }
 
-/// The records: the facts not yet fed, then the assertions in force.
-fn derive(
-    mut deriver: Deriver,
-    chunks: Chunks,
-    facts: &[(u64, Fact)],
-    asserts: &[Assert],
-) -> Derived {
+/// The records, with the facts not yet fed.
+fn derive(mut deriver: Deriver, chunks: Chunks, facts: &[(u64, Fact)]) -> Derived {
     for (t, f) in facts {
         deriver.fact(*t, f.clone());
-    }
-    for a in asserts {
-        deriver.assert(*a);
     }
     let (submissions, commands) = deriver.finish();
     Derived {
@@ -792,18 +815,20 @@ fn derive(
 }
 
 /// Each terminal's process facts, by terminal id, in time order.
-type HostFacts = HashMap<String, Vec<(u64, Fact)>>;
+pub(crate) type HostFacts = HashMap<String, Vec<(u64, Fact)>>;
 
 /// What the daemon's host segments say about its terminals.
 #[derive(Default)]
-struct Host {
-    facts: HostFacts,
+pub(crate) struct Host {
+    pub(crate) facts: HostFacts,
     /// Each terminal's boot id, from its terminal frame.
-    boots: HashMap<String, String>,
+    pub(crate) boots: HashMap<String, String>,
+    /// Terminals whose tty object was released: ended.
+    pub(crate) released: std::collections::HashSet<String>,
 }
 
 /// (boot id, proxy pid) of every owned recording among `dirs`.
-fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
+pub(crate) fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
     let mut out = std::collections::HashSet::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -834,7 +859,7 @@ fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
 }
 
 /// The process that first wrote this observed terminal's master.
-fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
+pub(crate) fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
     for seg in segments {
         let Ok(reader) = Reader::open(seg) else {
             continue;
@@ -858,9 +883,10 @@ fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
 /// a terminal id (release frames unbind), and exec, ctty, exit, and handoff
 /// frames on a bound tty become that terminal's facts. Unreadable host
 /// segments give fewer facts, so weaker derivation, never an error.
-fn host_facts(host: &Path) -> Host {
+pub(crate) fn host_facts(host: &Path) -> Host {
     let mut out = HostFacts::new();
     let mut boots = HashMap::new();
+    let mut released = std::collections::HashSet::new();
     let Ok(entries) = fs::read_dir(host) else {
         return Host::default();
     };
@@ -941,7 +967,9 @@ fn host_facts(host: &Path) -> Host {
                 }
                 Some(Body::Release(r)) => {
                     let ptr = tty(r.tty.as_ref());
-                    bound.remove(&ptr);
+                    if let Some(id) = bound.remove(&ptr) {
+                        released.insert(id);
+                    }
                     orphans.remove(&ptr);
                     continue;
                 }
@@ -990,7 +1018,11 @@ fn host_facts(host: &Path) -> Host {
     for facts in out.values_mut() {
         facts.sort_by_key(|(t, _)| *t);
     }
-    Host { facts: out, boots }
+    Host {
+        facts: out,
+        boots,
+        released,
+    }
 }
 
 /// Lines gathered into chunks of [`CHUNK_LINES`], one kind per chunk.
@@ -1070,6 +1102,7 @@ impl Chunks {
                 first_unix_ns: self.first,
                 last_unix_ns: self.last,
                 from: self.from,
+                to: self.current,
             },
             text,
         ));
@@ -1123,7 +1156,7 @@ mod tests {
 
         let mut s = Session::new(&terminal).expect("session");
         s.feed(std::slice::from_ref(&a), &[]).expect("first feed");
-        let early = s.snapshot(&[], &[]).expect("snapshot");
+        let early = s.snapshot(&[]).expect("snapshot");
         let early_text: String = early.chunks.iter().map(|(_, t)| t.as_str()).collect();
         assert!(
             early_text.contains("line-29"),
@@ -1139,7 +1172,7 @@ mod tests {
         let both = [a.clone(), b.clone()];
         s.feed(&both, &[]).expect("third feed");
         s.feed(&both, &[]).expect("nothing new");
-        let passes = s.finish(&[], &[]).expect("finish");
+        let passes = s.finish(&[]).expect("finish");
 
         let once = render(&terminal, &both, &[], &[]).expect("once");
         assert_eq!(passes.chunks, once.chunks);

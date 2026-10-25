@@ -32,7 +32,62 @@ message Frame {
     Ctty ctty = 11;
     Assertion assertion = 12;
     Marker marker = 13;
+    Chunk chunk = 14;
+    DerivedSubmission submission = 15;
+    DerivedCommand command = 16;
   }
+}
+
+// The derived-text log (decision 30): what indexing derived, kept past the
+// raw bytes it came from, so the index is rebuildable once they expire. A
+// record logged again under the same id replaces the earlier one.
+
+// Rendered text, as indexed: up to 32 lines, where and when seen.
+message Chunk {
+  // committed, alternate-screen, or screen.
+  string kind = 1;
+  string text = 2;
+  uint64 first_unix_ns = 3;
+  uint64 last_unix_ns = 4;
+  // The output frame its lines began in, when known.
+  bytes from_segment = 5;
+  uint64 from_offset = 6;
+  // The output frame rendering when the chunk was cut (no line of it came
+  // from later), and which of the chunks cut while it rendered: a chunk is
+  // new to the log when it ends past the last one logged.
+  bytes to_segment = 8;
+  uint64 to_offset = 9;
+  uint32 ordinal = 7;
+}
+
+message Coord {
+  bytes segment = 1;
+  uint64 offset = 2;
+  uint32 byte = 3;
+}
+
+message DerivedSubmission {
+  bytes id = 1;
+  Coord at = 2;
+  uint64 unix_ns = 3;
+  optional string text = 4;
+  optional string principal = 5;
+}
+
+message DerivedCommand {
+  bytes id = 1;
+  Coord start = 2;
+  uint64 start_ns = 3;
+  optional uint64 end_ns = 4;
+  optional string text = 5;
+  optional sint32 exit = 6;
+  optional string cwd = 7;
+  // ttx-model's method name.
+  string method = 8;
+  optional bytes submission = 9;
+  optional string principal = 10;
+  // The rules that derived it: frozen once its raw expired.
+  uint32 rule_version = 11;
 }
 
 // The task that made a driver write.
