@@ -14,6 +14,7 @@
 mod crc32c;
 mod index;
 mod rotating;
+pub mod tombstone;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};

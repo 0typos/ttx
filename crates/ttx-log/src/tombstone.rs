@@ -1,0 +1,68 @@
+//! A deleted recording (DISCOVERY, Deletion): its directory stays, holding
+//! only a `TOMBSTONE` file saying who deleted it and when, so whatever
+//! refers to it resolves to "deleted" and nothing copies it back.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+
+pub const TOMBSTONE: &str = "TOMBSTONE";
+
+pub fn is_tombstoned(dir: &Path) -> bool {
+    dir.join(TOMBSTONE).exists()
+}
+
+/// Tombstone `dir` with `note`, then remove everything else in it. The
+/// tombstone is on disk before the first removal, so a crash in between
+/// leaves a directory [`finish`] completes.
+pub fn bury(dir: &Path, note: &str) -> io::Result<()> {
+    if !is_tombstoned(dir) {
+        let mut f = File::create(dir.join(TOMBSTONE))?;
+        f.write_all(note.as_bytes())?;
+        f.sync_all()?;
+        File::open(dir)?.sync_all()?;
+    }
+    finish(dir)
+}
+
+/// Remove what a tombstoned directory still holds besides its tombstone.
+pub fn finish(dir: &Path) -> io::Result<()> {
+    let mut removed = false;
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_name() != TOMBSTONE && e.file_type()?.is_file() {
+            fs::remove_file(e.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buried_recording_keeps_only_its_tombstone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("a.seg"), b"secret").expect("write");
+        fs::write(dir.path().join("a.idx"), b"x").expect("write");
+        assert!(!is_tombstoned(dir.path()));
+        bury(dir.path(), "deleted by uid 7 at 1\n").expect("bury");
+        assert!(is_tombstoned(dir.path()));
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .expect("read")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, vec![TOMBSTONE]);
+        // Again is harmless, and keeps the first note.
+        bury(dir.path(), "other").expect("again");
+        assert_eq!(
+            fs::read_to_string(dir.path().join(TOMBSTONE)).expect("note"),
+            "deleted by uid 7 at 1\n"
+        );
+    }
+}

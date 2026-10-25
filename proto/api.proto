@@ -19,6 +19,20 @@ service Ttxd {
   rpc RevokeGrant(RevokeGrantRequest) returns (RevokeGrantReply);
   rpc ListGrants(ListGrantsRequest) returns (ListGrantsReply);
   rpc CheckGrant(CheckGrantRequest) returns (CheckGrantReply);
+  // Delete a whole owned recording (its proxy's spool as mirrored, and the
+  // observed recording of its pty), tombstoned. Its owner, attested as for
+  // a grant, or root.
+  rpc DeleteRecording(DeleteRecordingRequest) returns (DeleteRecordingReply);
+}
+
+message DeleteRecordingRequest {
+  // The owned terminal's id.
+  string id = 1;
+}
+
+message DeleteRecordingReply {
+  // Every recording id removed: the owned one first.
+  repeated string removed = 1;
 }
 
 message IssueGrantRequest {

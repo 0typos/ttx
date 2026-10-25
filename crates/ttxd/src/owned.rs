@@ -148,6 +148,10 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
         else {
             continue;
         };
+        // Deleted: nothing comes back.
+        if ttx_log::tombstone::is_tombstoned(&dst.join(&terminal)) {
+            continue;
+        }
         let Ok(dir) = open_at(
             Some(&spool),
             Path::new(&entry.file_name()),
@@ -304,6 +308,7 @@ const LOGGED_PER_UID: usize = 32;
 pub fn spawn(
     data: PathBuf,
     proxies: impl Fn() -> Vec<u32> + Send + 'static,
+    lock: std::sync::Arc<std::sync::Mutex<()>>,
     stop: &'static std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     std::thread::Builder::new()
@@ -315,7 +320,12 @@ pub fn spawn(
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 pass = pass.wrapping_add(1);
-                once(&data, &proxies(), pass, &mut logged);
+                let proxies = proxies();
+                // A deletion waits for the pass, and a pass for a deletion.
+                let _pass = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                once(&data, &proxies, pass, &mut logged);
             }
         })?;
     Ok(())
@@ -388,6 +398,20 @@ mod tests {
     fn me() -> u32 {
         // SAFETY: getuid cannot fail.
         unsafe { libc::getuid() }
+    }
+
+    #[test]
+    fn a_deleted_recording_is_not_copied_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let t = Id::now().to_string();
+        fs::create_dir_all(src.join(&t)).expect("mkdir");
+        fs::write(src.join(&t).join("a.seg"), b"secret").expect("write");
+        fs::create_dir_all(dst.join(&t)).expect("mkdir");
+        ttx_log::tombstone::bury(&dst.join(&t), "deleted\n").expect("bury");
+        let m = mirror(&src, &dst, me(), u64::MAX, u64::MAX).expect("mirror");
+        assert_eq!(m.bytes, 0);
+        assert!(!dst.join(&t).join("a.seg").exists());
     }
 
     #[test]

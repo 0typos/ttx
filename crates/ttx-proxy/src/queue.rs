@@ -523,7 +523,14 @@ fn is_privacy_command(text: &str) -> bool {
         prog == "ttx"
             && matches!(
                 w[1],
-                "untrack" | "track" | "pause" | "resume" | "private" | "grant" | "revoke"
+                "untrack"
+                    | "track"
+                    | "pause"
+                    | "resume"
+                    | "private"
+                    | "grant"
+                    | "revoke"
+                    | "delete"
             )
     })
 }
@@ -645,6 +652,7 @@ mod tests {
             "  /usr/bin/ttx track pts3",
             "ttx pause because",
             "ttx resume",
+            "ttx delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
             "env A=1 ttx private",
             "echo hi; ttx untrack",
         ] {

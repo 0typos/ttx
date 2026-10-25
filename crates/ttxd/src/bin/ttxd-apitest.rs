@@ -4,11 +4,17 @@
 // The helper uses only the server and an empty model; the rest of the
 // live module is dead code here by design.
 #[allow(dead_code)]
+#[path = "../delete.rs"]
+mod delete;
+#[allow(dead_code)]
 #[path = "../grants.rs"]
 mod grants;
 #[allow(dead_code)]
 #[path = "../live.rs"]
 mod live;
+#[allow(dead_code)]
+#[path = "../owned.rs"]
+mod owned;
 #[allow(dead_code)]
 #[path = "../proxyctl.rs"]
 mod proxyctl;

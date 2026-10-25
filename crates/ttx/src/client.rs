@@ -97,6 +97,57 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ttx delete <terminal id>`: delete a whole owned recording. The daemon
+/// removes its copies first (or nothing is removed); then this user's spool
+/// and default index, which only they can reach.
+pub fn delete(args: &[String]) -> anyhow::Result<()> {
+    let [id] = args else {
+        anyhow::bail!("usage: ttx delete <terminal id>   (an owned recording: see `ttx commands`)");
+    };
+    let id = id
+        .parse::<ttx_id::Id>()
+        .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?
+        .to_string();
+    let request = id.clone();
+    let removed = with_daemon(async move |mut c| {
+        let r = c
+            .delete_recording(ttx_api::v1::DeleteRecordingRequest { id: request })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(r.into_inner().removed)
+    })?;
+    let spool = crate::shell::spool_dir()?.join(&id);
+    if spool.is_dir() {
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        ttx_log::tombstone::bury(&spool, &format!("deleted by uid {uid} at {now}\n"))
+            .with_context(|| format!("delete the spool {}", spool.display()))?;
+    }
+    let forgot = crate::ingest::forget(&id)?;
+    if removed.is_empty() {
+        eprintln!("ttx: {id} was already deleted from the store");
+    } else {
+        eprintln!("ttx: deleted {id} from the store");
+    }
+    if forgot {
+        eprintln!("ttx: and from your index");
+    }
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 {
+        eprintln!(
+            "ttx: the owner's own spool and index are theirs to delete (`ttx delete` as them)"
+        );
+    }
+    eprintln!(
+        "ttx: observed recordings of the same screen (its pty, and the terminal `ttx shell` ran \
+         in) keep it: they cannot be deleted yet; exports and other indexes are not touched"
+    );
+    Ok(())
+}
+
 pub fn list() -> anyhow::Result<()> {
     let terminals = fetch()?;
     let out = std::io::stdout();

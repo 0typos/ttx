@@ -10,6 +10,7 @@
 //! unloads the old set, and attaches its own. Stops on SIGINT or SIGTERM
 //! after flushing every open segment; the pins stay.
 
+mod delete;
 mod grants;
 mod live;
 mod owned;
@@ -50,6 +51,8 @@ fn main() -> anyhow::Result<()> {
         .trim()
         .to_owned();
     let clock = Clock::now();
+    delete::finish_all(&data_dir);
+    let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id, clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     // Consumed here and rewritten at a clean stop: a run that died may have
@@ -102,6 +105,7 @@ fn main() -> anyhow::Result<()> {
             untracked: Arc::clone(&mirror),
             requests: request_tx,
             audit: audit_tx,
+            deleter: Arc::clone(&deleter),
         }),
         Arc::new(Mutex::new(grants::Grants::default())),
     )?;
@@ -111,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         owned::spawn(
             data_dir.clone(),
             move || live.lock().map(|l| l.all_proxies()).unwrap_or_default(),
+            Arc::clone(&deleter.mirror),
             &STOP,
         )
         .context("start the owned-spool mirror")?;

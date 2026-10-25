@@ -19,6 +19,10 @@ use ttx_model::{Command, RULE_VERSION, Submission};
 pub enum Error {
     #[error("index database")]
     Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "another process has the index open: its log still holds deleted text; close it and run `ttx delete` again"
+    )]
+    Busy,
 }
 
 const SCHEMA_VERSION: i64 = 3;
@@ -106,6 +110,9 @@ pub struct Index {
     conn: Connection,
 }
 
+/// The source of a terminal deleted by its owner.
+pub const DELETED: &str = "deleted";
+
 /// Everything derived from one terminal's evidence.
 #[derive(Debug, Default)]
 pub struct Derived {
@@ -159,6 +166,8 @@ impl Index {
         conn.busy_timeout(Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Deleted text is overwritten, not left in free pages.
+        conn.pragma_update(None, "secure_delete", "ON")?;
         // The index is derived: an older layout is dropped and rebuilt by
         // the next `ttx index`, never migrated.
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -277,6 +286,36 @@ impl Index {
             [terminal, source],
         )?;
         Ok(tx.commit()?)
+    }
+
+    /// Mark `terminal` deleted: everything derived from it goes, and
+    /// [`Index::scrub`] takes its text off the disk. False when it already
+    /// was.
+    pub fn forget(&mut self, terminal: &str) -> Result<bool, Error> {
+        if self.ingested(terminal)?.as_deref() == Some(DELETED) {
+            return Ok(false);
+        }
+        self.replace(terminal, DELETED, &Derived::default())?;
+        Ok(true)
+    }
+
+    /// After a deletion: drop orphaned chunks, rewrite the full-text index
+    /// without them, rebuild the file (free pages written before
+    /// `secure_delete` may hold old text), and empty the write-ahead log,
+    /// so the text is in no page of the database or its log. An error when
+    /// another connection keeps the log from being emptied.
+    pub fn scrub(&mut self) -> Result<(), Error> {
+        self.vacuum()?;
+        self.conn
+            .execute("INSERT INTO text_fts(text_fts) VALUES ('optimize')", [])?;
+        self.conn.execute_batch("VACUUM")?;
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
     }
 
     /// Drop chunks nothing refers to.
@@ -515,5 +554,49 @@ mod tests {
             (cmds[0].exit, cmds[0].method.as_str()),
             (Some(101), "osc133")
         );
+    }
+
+    #[test]
+    fn a_forgotten_terminals_text_is_gone_from_every_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("i.sqlite");
+        let mut idx = Index::open(&db).expect("open");
+        idx.replace(
+            "a",
+            "s1",
+            &chunks(&[(seen("a", 1), "hunter2-SECRET-xyzzy")]),
+        )
+        .expect("a");
+        idx.replace("b", "s1", &chunks(&[(seen("b", 2), "kept words")]))
+            .expect("b");
+        assert!(idx.forget("a").expect("forget"));
+        assert!(!idx.forget("a").expect("again"));
+        // An idle reader does not keep the log, and stays open while the
+        // files are read, so its close cannot be what emptied the log.
+        let reader = Connection::open(&db).expect("reader");
+        // A reader mid-transaction keeps the log: an error, and a retry
+        // once it is gone still scrubs.
+        let busy = Connection::open(&db).expect("busy reader");
+        busy.execute_batch("BEGIN; SELECT count(*) FROM text_chunks;")
+            .expect("hold a snapshot");
+        assert!(matches!(idx.scrub(), Err(Error::Busy)));
+        drop(busy);
+        idx.scrub().expect("scrub");
+        assert!(idx.search("xyzzy", 10).expect("search").is_empty());
+        assert_eq!(idx.search("kept", 10).expect("search").len(), 1);
+        assert_eq!(
+            idx.ingested("a").expect("ingested").as_deref(),
+            Some(DELETED)
+        );
+        for f in std::fs::read_dir(dir.path()).expect("read") {
+            let path = f.expect("entry").path();
+            let bytes = std::fs::read(&path).expect("file");
+            assert!(
+                !bytes.windows(6).any(|w| w == b"hunter"),
+                "{} still holds the text",
+                path.display()
+            );
+        }
+        drop(reader);
     }
 }

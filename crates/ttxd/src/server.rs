@@ -12,9 +12,10 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
-    CheckGrantReply, CheckGrantRequest, IssueGrantRequest, ListGrantsReply, ListGrantsRequest,
-    ListTerminalsReply, ListTerminalsRequest, RevokeGrantReply, RevokeGrantRequest,
-    SetTrackingReply, SetTrackingRequest,
+    CheckGrantReply, CheckGrantRequest, DeleteRecordingReply, DeleteRecordingRequest,
+    IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListTerminalsReply,
+    ListTerminalsRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply,
+    SetTrackingRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -49,6 +50,8 @@ pub struct Tracking {
     pub requests: std::sync::mpsc::Sender<TrackRequest>,
     /// Grant issues and revocations, for the host segment.
     pub audit: std::sync::mpsc::Sender<frame::Marker>,
+    /// Owned recordings deleted by their owners.
+    pub deleter: Arc<crate::delete::Deleter>,
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -174,6 +177,7 @@ impl Ttxd for Service {
             )
             .map_err(Status::invalid_argument)?;
         self.audit(
+            "grant",
             uid,
             &format!(
                 "grant {} issued: {} holds {} on proxy {} for {} s, by {}",
@@ -199,7 +203,11 @@ impl Ttxd for Service {
             .map_err(|_| Status::internal("grants poisoned"))?
             .revoke(id, uid)
             .map_err(Status::permission_denied)?;
-        self.audit(uid, &format!("grant {} revoked ({})", g.id, g.principal));
+        self.audit(
+            "grant",
+            uid,
+            &format!("grant {} revoked ({})", g.id, g.principal),
+        );
         Ok(Response::new(RevokeGrantReply {}))
     }
 
@@ -248,6 +256,55 @@ impl Ttxd for Service {
             principal: g.principal.clone(),
             expires_unix_ns: g.expires_unix_ns,
         }))
+    }
+
+    async fn delete_recording(
+        &self,
+        request: Request<DeleteRecordingRequest>,
+    ) -> Result<Response<DeleteRecordingReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        // Canonical, so it names one directory and never a path.
+        let id = request
+            .into_inner()
+            .id
+            .parse::<ttx_id::Id>()
+            .map_err(|_| Status::invalid_argument("not a terminal id"))?
+            .to_string();
+        let deleter = self
+            .tracking
+            .as_ref()
+            .map(|t| Arc::clone(&t.deleter))
+            .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
+        let live = Arc::clone(&self.live);
+        // Irreversible: only by the owner's own hand (as a grant is
+        // issued), or root.
+        let asked = id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if uid != 0 {
+                typed_by_hand(&live, pid, "recordings are deleted")?;
+            }
+            let owner = (uid != 0).then_some(uid);
+            // Past the attestation: a refusal now is the owner's, worth
+            // recording (unattested callers could flood the log).
+            Ok::<_, Status>(
+                deleter
+                    .delete(&id, owner, uid, now_unix_ns())
+                    .map_err(Status::failed_precondition),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        let removed = match result {
+            Ok(removed) => removed,
+            Err(s) => {
+                self.audit("refused", uid, &format!("delete {asked}: {}", s.message()));
+                return Err(s);
+            }
+        };
+        if !removed.is_empty() {
+            self.audit("deleted", uid, &removed.join(" "));
+        }
+        Ok(Response::new(DeleteRecordingReply { removed }))
     }
 }
 
@@ -317,10 +374,10 @@ pub fn spawn(
 
 impl Service {
     /// Record a grant change in the host segment, through the drain loop.
-    fn audit(&self, uid: u32, what: &str) {
+    fn audit(&self, kind: &str, uid: u32, what: &str) {
         if let Some(t) = &self.tracking {
             let _ = t.audit.send(frame::Marker {
-                kind: "grant".into(),
+                kind: kind.into(),
                 tty: None,
                 uid,
                 reason: what.to_owned(),
@@ -359,17 +416,13 @@ fn issuer_of(
             .map(|start| crate::grants::Proxy { pid, start })
             .ok_or_else(|| Status::not_found(format!("no process {pid}")))
     };
-    let (own_proxy, index) = {
-        let live = live
-            .lock()
-            .map_err(|_| Status::internal("live model poisoned"))?;
-        let own = live.ctty_of(pid);
-        (
-            own.and_then(|(ptr, _)| live.owner_proxy(ptr)),
-            own.map_or(-1, |(_, i)| i),
-        )
-    };
     if uid == 0 {
+        let own_proxy = {
+            let live = live
+                .lock()
+                .map_err(|_| Status::internal("live model poisoned"))?;
+            live.ctty_of(pid).and_then(|(ptr, _)| live.owner_proxy(ptr))
+        };
         let target = if wanted != 0 {
             wanted
         } else {
@@ -380,22 +433,7 @@ fn issuer_of(
         }
         return Ok((proxy(target)?, "root".into()));
     }
-    let own = own_proxy.ok_or_else(|| {
-        Status::permission_denied("grants are issued from a terminal under `ttx shell`")
-    })?;
-    // The issuing process must be the ttx binary its proxy runs: an agent
-    // that calls the API itself is not the human's `ttx grant`.
-    if !same_exe(pid, own) {
-        return Err(Status::permission_denied(
-            "this program is not the ttx your terminal's proxy runs (grants are issued by \
-             `ttx grant` typed at the terminal; after a ttx upgrade, start a new `ttx shell`)",
-        ));
-    }
-    if crate::proxyctl::ask(own, ttx_api::proxy::ATTEST_STRICT, pid) != Some(true) {
-        return Err(Status::permission_denied(
-            "your terminal's proxy does not attest that you typed this command yourself",
-        ));
-    }
+    let (own, index) = typed_by_hand(live, pid, "grants are issued")?;
     let target = if wanted != 0 { wanted } else { own };
     let is_proxy =
         std::fs::read_to_string(format!("/proc/{target}/comm")).is_ok_and(|c| c.trim() == "ttx");
@@ -405,6 +443,39 @@ fn issuer_of(
         )));
     }
     Ok((proxy(target)?, format!("uid {uid} on pts{index}")))
+}
+
+/// A non-root caller's terminal proxy, and its pts, once that proxy
+/// attests strictly that the caller was typed at its keyboard as a command
+/// of the human's own (decision 19: not an agent the human started), by
+/// the same `ttx` binary the proxy runs.
+fn typed_by_hand(live: &SharedLive, pid: u32, what: &str) -> Result<(u32, i32), Status> {
+    let (own, index) = {
+        let live = live
+            .lock()
+            .map_err(|_| Status::internal("live model poisoned"))?;
+        let own = live.ctty_of(pid);
+        (
+            own.and_then(|(ptr, _)| live.owner_proxy(ptr)),
+            own.map_or(-1, |(_, i)| i),
+        )
+    };
+    let own = own.ok_or_else(|| {
+        Status::permission_denied(format!("{what} from a terminal under `ttx shell`"))
+    })?;
+    // An agent that calls the API itself is not the human's `ttx`.
+    if !same_exe(pid, own) {
+        return Err(Status::permission_denied(format!(
+            "this program is not the ttx your terminal's proxy runs ({what} by `ttx` typed at \
+             the terminal; after a ttx upgrade, start a new `ttx shell`)"
+        )));
+    }
+    if crate::proxyctl::ask(own, ttx_api::proxy::ATTEST_STRICT, pid) != Some(true) {
+        return Err(Status::permission_denied(
+            "your terminal's proxy does not attest that you typed this command yourself",
+        ));
+    }
+    Ok((own, index))
 }
 
 /// Whether two processes run the same executable file (device and inode).

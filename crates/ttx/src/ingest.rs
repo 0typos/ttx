@@ -405,6 +405,29 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
     }
 }
 
+/// Take a deleted terminal out of the default index, if there is one, and
+/// its text off the disk. False when there was nothing to forget.
+pub fn forget(terminal: &str) -> anyhow::Result<bool> {
+    let db = default_db()?;
+    let Ok(meta) = fs::metadata(&db) else {
+        return Ok(false);
+    };
+    // Root with a user's environment (`sudo -E`) would leave the user's
+    // index with files they cannot write.
+    // SAFETY: getuid cannot fail.
+    if unsafe { libc::getuid() } == 0 && std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
+        eprintln!("ttx: not touching {}: it is not root's", db.display());
+        return Ok(false);
+    }
+    let mut idx = open(&db)?;
+    let forgot = idx.forget(terminal).context("forget")?;
+    // Scrubbed again on every retry: one a busy reader stopped is not done.
+    if forgot || idx.ingested(terminal)?.as_deref() == Some(ttx_index::DELETED) {
+        idx.scrub().context("scrub the index")?;
+    }
+    Ok(forgot)
+}
+
 fn default_db() -> anyhow::Result<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -437,6 +460,14 @@ fn ingest(
         .and_then(|n| n.to_str())
         .context("terminal directory name")?
         .to_owned();
+    // Deleted by its owner: nothing of it stays.
+    if ttx_log::tombstone::is_tombstoned(dir) {
+        let forgot = idx.forget(&terminal)?;
+        if forgot {
+            idx.scrub()?;
+        }
+        return Ok(forgot);
+    }
     let facts = host.facts.get(&terminal).map_or(&[][..], Vec::as_slice);
     let asserts = assertions
         .in_force
