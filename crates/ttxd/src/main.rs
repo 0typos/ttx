@@ -86,6 +86,7 @@ fn main() -> anyhow::Result<()> {
             .into_iter()
             .collect(),
     ));
+    store.set_dark(Arc::clone(&mirror));
     let (request_tx, requests) = std::sync::mpsc::channel();
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
     // Each untracked target's relay partners, to bring back with it.
@@ -203,6 +204,13 @@ fn main() -> anyhow::Result<()> {
                         && let Err(e) = set.remove(p)
                     {
                         eprintln!("ttxd: untracked set: remove {p:#x}: {e}");
+                    }
+                    // Its owned spool was paused with it.
+                    let proxy = lock(&live)?.owner_proxy(p);
+                    if let Some(pid) = proxy
+                        && proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true)
+                    {
+                        eprintln!("ttxd: pts{index}'s proxy {pid} did not resume its recording");
                     }
                 }
             }
@@ -350,6 +358,8 @@ fn set_tracking(
     }
     // What the caller's exec put on the rings is in the model first.
     while drain(cap, store, live, totals, bad_version, meta_drops)? {}
+    // Rule 2's sockets, read before the lock: a walk of every process.
+    let sockets = (req.private && !req.tracked).then(sockets::Sockets::snapshot);
     // Decided under the live lock; the proxies are asked after it is
     // released, so a slow one cannot hold the model the drain loop needs.
     let (targets, owned, attest, index) = {
@@ -374,14 +384,52 @@ fn set_tracking(
             return Ok(Err("the terminal has ended".into()));
         }
         let mut targets = vec![(ptr, index)];
+        // `ttx private`: each terminal outward that shows a dark one, by
+        // relaying it or by running its proxy, with the process bridging
+        // the two; the first such hop is the terminal it was typed in.
+        let mut hops: Vec<(u64, u32)> = Vec::new();
         if req.tracked {
             targets.extend(groups.get(&ptr).cloned().unwrap_or_default());
         } else {
             targets.extend(live.relay_partners(ptr));
+            if req.private {
+                let Some(found) = live.private_hops(ptr) else {
+                    return Ok(Err(
+                        "the daemon cannot find the terminal `ttx private` was typed in \
+                         (it needs one, and a `ttx` it recognises)"
+                            .into(),
+                    ));
+                };
+                hops = found;
+                for &(t, _) in &hops {
+                    let Some(i) = live.index_of(t) else {
+                        return Ok(Err("a terminal showing this one has ended".into()));
+                    };
+                    if !targets.iter().any(|(p, _)| *p == t) {
+                        targets.push((t, i));
+                    }
+                }
+                if let Some(&(_, i)) = targets
+                    .iter()
+                    .find(|&&(t, _)| sockets.as_ref().is_some_and(|s| live.socket_relayed(t, s)))
+                {
+                    return Ok(Err(format!(
+                        "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
+                         `ttx private` cannot follow it to the keyboard; run it outside"
+                    )));
+                }
+            }
         }
         if req.uid != 0 {
             if !live::in_foreground(req.pid) {
                 return Ok(Err(format!("run it in the foreground of pts{index}")));
+            }
+            // Started by the keyboard of the terminal it was typed in, not
+            // from that terminal's background.
+            if let Some(&(_, proxy)) = hops.first()
+                && !live::in_foreground(proxy)
+            {
+                return Ok(Err("run `ttx private` in the foreground".into()));
             }
             for &(p, i) in &targets {
                 let owner = live.session_leader(p).and_then(live::uid_of);
@@ -401,22 +449,39 @@ fn set_tracking(
         // target, and on a terminal relaying it, the relay process bridging
         // the two (that terminal's foreground, not the caller). Terminals
         // the target relays only follow along.
-        let mut attest: Vec<(u32, u32, i32)> = Vec::new();
+        let mut attest: Vec<(u32, u8, u32, i32)> = Vec::new();
         if let Some(proxy) = live.owner_proxy(ptr) {
-            attest.push((proxy, req.pid, index));
+            attest.push((proxy, ttx_api::proxy::ATTEST, req.pid, index));
         }
-        for (outer, relay) in live.outer_relays(ptr) {
+        let relays = live.outer_relays(ptr);
+        for &(outer, relay) in &relays {
             if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
                 && let Some(proxy) = live.owner_proxy(outer)
             {
-                attest.push((proxy, relay, i));
+                attest.push((proxy, ttx_api::proxy::ATTEST, relay, i));
+            }
+        }
+        // The fresh terminal's own proxy vouches only for its first
+        // command; the terminal it was typed in must vouch, strictly, that
+        // its proxy was typed there, and each further one that the process
+        // bridging it is its foreground.
+        for (n, &(outer, by)) in hops.iter().enumerate() {
+            if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
+                && let Some(proxy) = live.owner_proxy(outer)
+            {
+                let op = if n == 0 {
+                    ttx_api::proxy::ATTEST_STRICT
+                } else {
+                    ttx_api::proxy::ATTEST
+                };
+                attest.push((proxy, op, by, i));
             }
         }
         (targets, owned, attest, index)
     };
     if req.uid != 0 {
-        for &(proxy_pid, who, i) in &attest {
-            if proxyctl::ask(proxy_pid, ttx_api::proxy::ATTEST, who) != Some(true) {
+        for &(proxy_pid, op, who, i) in &attest {
+            if proxyctl::ask(proxy_pid, op, who) != Some(true) {
                 return Ok(Err(format!(
                     "pts{i}'s proxy does not attest that this was typed at pts{index}'s keyboard"
                 )));
@@ -514,6 +579,16 @@ fn change(
         }
         groups.remove(&targets[0].0);
     } else {
+        // Partners dark already stay so when this target ends: an untrack
+        // asked for on its own is not undone by another's.
+        let fresh: Vec<(u64, i32)> = {
+            let m = lock_mirror(mirror)?;
+            targets[1..]
+                .iter()
+                .copied()
+                .filter(|(p, _)| !m.contains(p))
+                .collect()
+        };
         let mut done = Vec::new();
         for &(ptr, _) in targets {
             if let Err(e) = set.insert(ptr) {
@@ -529,7 +604,7 @@ fn change(
             store.marker(&marker(ptr, index), totals)?;
             lock_mirror(mirror)?.insert(ptr);
         }
-        groups.insert(targets[0].0, targets[1..].to_vec());
+        groups.insert(targets[0].0, fresh);
     }
     Ok(Ok(()))
 }

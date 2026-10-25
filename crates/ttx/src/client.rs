@@ -45,7 +45,7 @@ fn fetch() -> anyhow::Result<Vec<Terminal>> {
 
 /// `ttx untrack [ptsN] [reason...]` and `ttx track [ptsN]`: stop or resume
 /// capture of a terminal, the caller's own by default.
-pub fn set_tracking(tracked: bool, args: &[String]) -> anyhow::Result<()> {
+pub fn set_tracking(tracked: bool, private: bool, args: &[String]) -> anyhow::Result<()> {
     // Only `ptsN` names a terminal: a bare number may begin the reason.
     let (index, reason) = match args
         .first()
@@ -62,6 +62,7 @@ pub fn set_tracking(tracked: bool, args: &[String]) -> anyhow::Result<()> {
                 index,
                 tracked,
                 reason,
+                private,
             })
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?;

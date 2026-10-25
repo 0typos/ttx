@@ -2,6 +2,7 @@
 //!
 //!   ttx shell [command...]      run a shell (or command) in an owned,
 //!                               recorded terminal
+//!   ttx private [command...]    a terminal nothing records (needs the daemon)
 //!   ttx shell --agent           an agent-owned terminal: no shell, `ttx run`
 //!                               executes exact argv on it
 //!   ttx run <terminal> -- <argv...>
@@ -55,6 +56,15 @@ use ttx_log::Reader;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A terminal opened inside a private one would be tracked, and a
+    // nested proxy would keep a spool.
+    if args.first().is_some_and(|a| a == "shell" || a == "private")
+        && std::env::var_os("TTX_PRIVATE").is_some()
+    {
+        anyhow::bail!(
+            "this is a private terminal: leave it to start a recorded or another private one"
+        );
+    }
     if args.first().is_some_and(|a| a == "shell") {
         let code = if args.get(1).is_some_and(|a| a == "--agent") {
             agent::run()?
@@ -62,6 +72,35 @@ fn main() -> anyhow::Result<()> {
             shell::run(&args[1..])?
         };
         std::process::exit(code);
+    }
+    if args.first().is_some_and(|a| a == "private") {
+        let code = shell::private(&args[1..])?;
+        std::process::exit(code);
+    }
+    // The first process of a private terminal: untrack it, or stop.
+    if args.first().is_some_and(|a| a == "__private") {
+        if let Err(e) = client::set_tracking(false, true, &["ttx private".to_owned()]) {
+            eprintln!("ttx: private: {e:#}; no shell started");
+            std::process::exit(1);
+        }
+        // SAFETY: termios is plain data; tcgetattr fills it and tcsetattr
+        // reads it, both on our own stdin.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut t) == 0 {
+                t.c_lflag |= libc::ECHO;
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+        let shell = match args.get(1) {
+            Some(_) => args[1..].to_vec(),
+            None => vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())],
+        };
+        let err = std::os::unix::process::CommandExt::exec(
+            std::process::Command::new(&shell[0]).args(&shell[1..]),
+        );
+        eprintln!("ttx: private: {}: {err}", shell[0]);
+        std::process::exit(127);
     }
     if args.first().is_some_and(|a| a == "run") {
         let code = submit::run(&args[1..])?;
@@ -78,8 +117,8 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "grant" => grant::grant(rest),
         [cmd, rest @ ..] if cmd == "grants" => grant::grants(rest),
         [cmd, rest @ ..] if cmd == "revoke" => grant::revoke(rest),
-        [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, rest),
-        [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, rest),
+        [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, false, rest),
+        [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, false, rest),
         [cmd, rest @ ..] if cmd == "export" => export::export(rest),
         [cmd] if cmd == "list" => client::list(),
         [cmd] if cmd == "tree" => client::tree(),
@@ -94,7 +133,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

@@ -140,6 +140,10 @@ pub struct Store {
     /// A byte-ring loss noted in the last batch, stamped onto any terminal
     /// first seen in the next one, whose earlier bytes may be what was lost.
     pending_gap: Option<v1::Frame>,
+    /// Untracked tty objects: their processes' events stay out of the host
+    /// segment too, or a private session's commands would be on record by
+    /// name (acceptance criterion 8).
+    dark: Option<std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>>,
 }
 
 /// What the store did with a batch, for the daemon's counters.
@@ -168,6 +172,7 @@ impl Store {
             terminals: HashMap::new(),
             known,
             pending_gap: None,
+            dark: None,
         })
     }
 
@@ -260,8 +265,33 @@ impl Store {
         Ok(Some(id))
     }
 
+    /// The untracked set, shared with whoever changes it: a dark
+    /// terminal's process events stay off the record.
+    pub fn set_dark(
+        &mut self,
+        dark: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    ) {
+        self.dark = Some(dark);
+    }
+
+    fn is_dark(&self, tty_ptr: u64) -> bool {
+        tty_ptr != 0
+            && self.dark.as_ref().is_some_and(|d| {
+                // Poisoned or not, the set says what is dark.
+                d.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&tty_ptr)
+            })
+    }
+
     /// Record one process event from the meta ring.
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
+        // A release still ends the terminal; everything else about an
+        // untracked terminal's processes is not recorded.
+        if ev.kind != ttx_bpf_event::KIND_RELEASE && self.is_dark(ev.tty_ptr) {
+            w.skipped += 1;
+            return Ok(());
+        }
         let process = Some(v1::Process {
             pid: ev.pid,
             tgid: ev.tgid,
@@ -562,6 +592,15 @@ mod tests {
             rows: 24,
             cols: 80,
             comm: *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    fn exec(pid: u32, tty_ptr: u64, index: i32) -> MetaEvent {
+        MetaEvent {
+            kind: ttx_bpf_event::KIND_EXEC,
+            pid,
+            tgid: pid,
+            ..release(tty_ptr, index)
         }
     }
 
@@ -983,5 +1022,33 @@ mod tests {
         let now = clock.current();
         assert!(now.unix_ns > 1_600_000_000_000_000_000);
         assert!(now.mono_ns < now.unix_ns);
+    }
+
+    #[test]
+    fn an_untracked_terminals_process_events_stay_off_the_record() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let dark = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+            0xabc,
+        ])));
+        store.set_dark(dark);
+        let mut w = Written::default();
+        store.meta(&exec(7, 0xabc, 3), &mut w).expect("dark exec");
+        store.meta(&exec(8, 0xdef, 4), &mut w).expect("lit exec");
+        store.meta(&release(0xabc, 3), &mut w).expect("release");
+        store.sync().expect("sync");
+        let host = frames(&root.path().join("host").join("boot"));
+        let execs: Vec<u32> = host
+            .iter()
+            .filter_map(|f| match &f.body {
+                Some(Body::Exec(e)) => e.process.as_ref().map(|p| p.pid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(execs, vec![8]);
+        assert!(
+            host.iter()
+                .any(|f| matches!(f.body, Some(Body::Release(_))))
+        );
     }
 }

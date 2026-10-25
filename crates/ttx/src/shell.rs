@@ -45,6 +45,21 @@ const VEOF: u8 = 0x04;
 /// Run the proxy until the command's side of the terminal closes; returns
 /// the exit status to leave with.
 pub fn run(command: &[String]) -> anyhow::Result<i32> {
+    run_as(command, false)
+}
+
+/// `ttx private [command...]` (DELIVERABLES section 8, acceptance criterion
+/// 8): a terminal nothing records. The proxy keeps no spool and serves no
+/// queue; its first process (`ttx __private`) has the daemon untrack the
+/// new terminal, and the one it was started from, before the shell runs,
+/// and exits instead when the daemon refuses or is not there. Only that
+/// first process is vouched for by this proxy; the terminal `ttx private`
+/// was typed at must vouch, strictly, for the proxy itself.
+pub fn private(command: &[String]) -> anyhow::Result<i32> {
+    run_as(command, true)
+}
+
+fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
     // SAFETY: prctl with integer arguments.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
 
@@ -61,16 +76,43 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
             ws_ypixel: 0,
         }
     };
+    // A private terminal echoes nothing until it is dark: typeahead would
+    // otherwise be recorded before the untrack lands. `ttx __private`
+    // turns echo back on once it has.
     let (master, slave) = openpty(outer.as_ref(), &size)?;
+    if private {
+        let mut t = tcgetattr(slave.as_raw_fd()).context("read the private terminal's modes")?;
+        t.c_lflag &= !ECHO;
+        // SAFETY: a valid termios on a descriptor we own.
+        if unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t) } != 0 {
+            return Err(io::Error::last_os_error()).context("turn off echo");
+        }
+    }
     let index = pts_index(&master)?;
-    let argv = argv(command)?;
+    let mut argv = argv(command)?;
+    if private {
+        let me = std::env::current_exe().context("find ttx")?;
+        let mut boot = vec![
+            CString::new(me.as_os_str().as_bytes()).context("ttx path")?,
+            CString::new("__private").context("arg")?,
+        ];
+        boot.append(&mut argv);
+        argv = boot;
+    }
     let id = Id::now();
-    let env = env(id)?;
+    let mut env = env(id)?;
+    if private {
+        env.push(CString::new("TTX_PRIVATE=1").context("env")?);
+    }
     // Opened before the fork so a spool that cannot be written stops us
     // before the command starts, and the signals are caught before it can
     // exit.
-    let dir = spool_dir()?.join(id.to_string());
-    let segment = Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?;
+    let segment = if private {
+        None
+    } else {
+        let dir = spool_dir()?.join(id.to_string());
+        Some(Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?)
+    };
     let wake = Wake::install()?;
 
     // Everything the child needs is allocated before the fork: between fork
@@ -92,7 +134,10 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
     }
     drop(slave);
     let pid = u32::try_from(pid).unwrap_or(0);
-    let spool = Spool::start(segment).context("start spool writer")?;
+    let spool = match segment {
+        Some(s) => Spool::start(s).context("start spool writer")?,
+        None => Spool::discard(),
+    };
     spool.record(frame(Body::Terminal(v1::Terminal {
         id: id.to_bytes().to_vec(),
         boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -105,18 +150,24 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
     })));
 
     let raw = outer.as_ref().map(RawMode::enter).transpose();
-    // The queue is a convenience: without it the terminal still works.
-    let queue = match Queue::open(
-        &queue::socket_path(&id.to_string()),
-        std::sync::Arc::new(crate::grant::Daemon),
-    ) {
-        Ok(q) => Some(q),
-        Err(e) => {
-            eprintln!("ttx: no submission queue: {e:#}");
-            None
+    // The queue is a convenience: without it the terminal still works. A
+    // private terminal has none: nothing is submitted into it.
+    let queue = if private {
+        None
+    } else {
+        match Queue::open(
+            &queue::socket_path(&id.to_string()),
+            std::sync::Arc::new(crate::grant::Daemon),
+        ) {
+            Ok(q) => Some(q),
+            Err(e) => {
+                eprintln!("ttx: no submission queue: {e:#}");
+                None
+            }
         }
     };
     let mut relay = Relay {
+        bootstrap: private.then_some(pid),
         queue,
         line: Line::default(),
         shell_pgrp: pid,
@@ -197,6 +248,9 @@ pub(crate) fn exit_code(status: i32) -> i32 {
 }
 
 struct Relay {
+    /// A private terminal's first process, the one this proxy vouches for,
+    /// once.
+    bootstrap: Option<u32>,
     queue: Option<Queue>,
     line: Line,
     /// The command's process group: it leads its own session.
@@ -382,6 +436,10 @@ impl Relay {
     fn serve_control(&mut self) {
         let Some(c) = self.control.take() else { return };
         c.serve(|op, arg| match op {
+            control::ATTEST if self.bootstrap == Some(arg) => {
+                self.bootstrap = None;
+                true
+            }
             control::ATTEST => {
                 // SAFETY: tcgetpgrp on the master reports the slave's foreground.
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };

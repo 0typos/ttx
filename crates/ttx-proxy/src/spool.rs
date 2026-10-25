@@ -24,6 +24,15 @@ pub struct Spool {
 }
 
 impl Spool {
+    /// A spool that keeps nothing (a private session).
+    pub fn discard() -> Spool {
+        Spool {
+            tx: None,
+            refused: Arc::new(AtomicU64::new(0)),
+            thread: None,
+        }
+    }
+
     /// Start the writer on an open segment.
     pub fn start(segment: Rotating) -> std::io::Result<Spool> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);

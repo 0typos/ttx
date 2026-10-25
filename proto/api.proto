@@ -73,6 +73,9 @@ message SetTrackingRequest {
   int32 index = 1;
   bool tracked = 2;
   string reason = 3;
+  // `ttx private`: the caller's own fresh terminal, with every terminal
+  // showing it, out to the keyboard; refused unless all of them are found.
+  bool private = 4;
 }
 
 message SetTrackingReply {

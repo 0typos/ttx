@@ -414,6 +414,63 @@ impl Live {
         out
     }
 
+    /// The terminal the proxy owning this one runs on, and that proxy: the
+    /// terminal it was started from.
+    pub fn creator_terminal(&self, tty_ptr: u64) -> Option<(u64, u32)> {
+        let proxy = self.owner_proxy(tty_ptr)?;
+        let (outer, _) = self.ctty_of(proxy)?;
+        (outer != tty_ptr && self.terminals.contains_key(&outer)).then_some((outer, proxy))
+    }
+
+    /// `ttx private`'s walk outward from a fresh terminal: each terminal
+    /// showing one already found, by relaying it (rule 1) or by running its
+    /// proxy, with the process bridging the two, the terminal it was typed
+    /// in first. None when that terminal is unknown.
+    pub fn private_hops(&self, ptr: u64) -> Option<Vec<(u64, u32)>> {
+        let mut hops = vec![self.creator_terminal(ptr)?];
+        let mut next = 0;
+        while let Some(&(t, _)) = hops.get(next) {
+            next += 1;
+            let mut out = self.outer_relays(t);
+            out.extend(self.creator_terminal(t));
+            for (o, by) in out {
+                if o != ptr && !hops.iter().any(|(h, _)| *h == o) {
+                    hops.push((o, by));
+                }
+            }
+        }
+        Some(hops)
+    }
+
+    /// Whether a writer of this terminal's master with no terminal of its
+    /// own (a tmux, screen, or zellij server; conmon) talks over a socket
+    /// to a process on a terminal: a relay `private_hops` cannot follow.
+    pub fn socket_relayed(&self, tty_ptr: u64, sockets: &Sockets) -> bool {
+        let on_a_terminal = |pid: u32| {
+            self.processes
+                .get(&pid)
+                .is_some_and(|p| p.tty_ptr != 0 || p.tty_index >= 0)
+        };
+        self.terminals.get(&tty_ptr).is_some_and(|t| {
+            t.master_writers
+                .iter()
+                .filter(|&&w| !on_a_terminal(w))
+                .any(|&w| {
+                    // Either side of the pair, as the dump may list it.
+                    sockets.peers_of(w).any(on_a_terminal)
+                        || self
+                            .processes
+                            .keys()
+                            .any(|&q| on_a_terminal(q) && sockets.peers_of(q).any(|x| x == w))
+                })
+        })
+    }
+
+    /// The pts index of a live terminal.
+    pub fn index_of(&self, tty_ptr: u64) -> Option<i32> {
+        self.terminals.get(&tty_ptr).map(|t| t.index)
+    }
+
     /// The terminals relaying this one (rule 1), each with the relay
     /// process: the writer of this terminal's master that runs on it.
     pub fn outer_relays(&self, tty_ptr: u64) -> Vec<(u64, u32)> {
@@ -854,5 +911,55 @@ mod tests {
         assert_eq!(live.session_leader(0xa), Some(100));
         assert_eq!(live.session_leader(0xb), None);
         assert_eq!(uid_of(std::process::id()), Some(unsafe { libc::getuid() }));
+    }
+
+    #[test]
+    fn a_fresh_owned_terminal_knows_the_terminal_its_proxy_runs_on() {
+        let mut live = Live::default();
+        // The human's shell on pts3; `ttx private` (proxy 300, comm ttx)
+        // runs on pts3 and leads a session on pts9 with nothing written.
+        live.meta(&meta(KIND_EXEC, 100, 1, 100, 100, 0xa, 3));
+        let mut proxy = meta(KIND_EXEC, 300, 100, 300, 100, 0xa, 3);
+        proxy.comm = *b"ttx\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        live.meta(&proxy);
+        live.meta(&meta(KIND_EXEC, 301, 300, 301, 301, 0xb, 9));
+        assert_eq!(live.owner_proxy(0xb), Some(300));
+        assert_eq!(live.creator_terminal(0xb), Some((0xa, 300)));
+        assert_eq!(live.creator_terminal(0xa), None);
+        assert_eq!(live.index_of(0xb), Some(9));
+    }
+
+    #[test]
+    fn a_private_terminal_walks_out_through_each_proxy_to_the_keyboard() {
+        let mut live = Live::default();
+        let ttx = *b"ttx\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        // kitty (no tty) on pts2's master; `ttx shell` proxy 300 on pts2
+        // owning pts3; `ttx private` proxy 500 on pts3 owning pts9.
+        live.meta(&meta(KIND_EXEC, 200, 1, 200, 200, 0, -1));
+        live.meta(&meta(KIND_EXEC, 100, 200, 100, 100, 0xa, 2));
+        let mut shell = meta(KIND_EXEC, 300, 100, 300, 100, 0xa, 2);
+        shell.comm = ttx;
+        live.meta(&shell);
+        live.meta(&meta(KIND_EXEC, 301, 300, 301, 301, 0xb, 3));
+        let mut private = meta(KIND_EXEC, 500, 301, 500, 301, 0xb, 3);
+        private.comm = ttx;
+        live.meta(&private);
+        live.meta(&meta(KIND_EXEC, 501, 500, 501, 501, 0xc, 9));
+        live.bytes(&bytes(0xa, 2, PTY_TYPE_MASTER, 200), 1, None);
+        live.bytes(&bytes(0xb, 3, PTY_TYPE_MASTER, 300), 1, None);
+        // pts3's proxy writes pts2 as a relay too (rule 1): no loop, no
+        // repeat, and the private terminal itself is never a hop.
+        live.bytes(&bytes(0xc, 9, PTY_TYPE_MASTER, 500), 1, None);
+        assert_eq!(live.private_hops(0xc), Some(vec![(0xb, 500), (0xa, 300)]));
+        assert_eq!(live.private_hops(0xa), None);
+        assert!(!live.socket_relayed(0xb, &Sockets::default()));
+    }
+
+    #[test]
+    fn a_terminal_drawn_by_a_tmux_server_is_socket_relayed() {
+        let (live, s) = tmux();
+        assert!(live.socket_relayed(0xb, &s));
+        assert!(!live.socket_relayed(0xa, &s));
+        assert!(!live.socket_relayed(0xb, &Sockets::default()));
     }
 }
