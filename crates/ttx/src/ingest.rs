@@ -531,159 +531,264 @@ fn render(
     facts: &[(u64, Fact)],
     asserts: &[Assert],
 ) -> anyhow::Result<Derived> {
-    let mut facts = facts.iter().peekable();
-    let terminal_id: Id = terminal
-        .parse()
-        .with_context(|| format!("terminal directory {terminal} is not an id"))?;
-    let mut r = Ghostty::new(80, 24)?;
-    let mut chunks = Chunks::new(terminal);
-    let mut scanner = Scanner::default();
-    let mut deriver = Deriver::new(terminal_id);
-    for a in asserts {
-        deriver.assert(*a);
+    let mut s = Session::new(terminal)?;
+    s.feed(segments, facts)?;
+    s.finish(facts, asserts)
+}
+
+/// One terminal's rendering in progress (decision 30): each frame is fed
+/// once, from where the last feed stopped, and what it amounts to can be
+/// read at any point without ending it.
+struct Session {
+    r: Ghostty,
+    chunks: Chunks,
+    scanner: Scanner,
+    deriver: Deriver,
+    texts: Vec<Text>,
+    last: u64,
+    /// The segment last read ended torn: a gap, if anything follows it (a
+    /// live segment's tail is torn as a matter of course).
+    torn: bool,
+    /// How many of the terminal's process facts have been fed.
+    facts_fed: usize,
+    /// The segment being read and the offset of its next frame; segments
+    /// sorted before it are done.
+    at: Option<(PathBuf, u64)>,
+}
+
+impl Session {
+    fn new(terminal: &str) -> anyhow::Result<Session> {
+        let terminal_id: Id = terminal
+            .parse()
+            .with_context(|| format!("terminal directory {terminal} is not an id"))?;
+        Ok(Session {
+            r: Ghostty::new(80, 24)?,
+            chunks: Chunks::new(terminal),
+            scanner: Scanner::default(),
+            deriver: Deriver::new(terminal_id),
+            texts: Vec::new(),
+            last: 0,
+            torn: false,
+            facts_fed: 0,
+            at: None,
+        })
     }
-    let mut texts: Vec<Text> = Vec::new();
-    let mut last = 0u64;
-    // The previous segment ended torn: a gap, if anything follows it (a
-    // live segment's tail is torn as a matter of course).
-    let mut torn = false;
-    for seg in segments {
-        if torn {
-            scanner.reset();
-            deriver.gap(last);
-            torn = false;
-        }
-        let mut reader = Reader::open(seg).with_context(|| format!("open {}", seg.display()))?;
-        let segment = reader.stream();
-        loop {
-            let offset = reader.offset();
-            let Some(payload) = reader.next() else { break };
-            // A torn tail (a writer still running, or a crash) ends this
-            // segment's usable frames, not the run; what follows starts
-            // with no marker half-read.
-            let Ok(payload) = payload else {
-                torn = true;
-                break;
-            };
-            let Ok(frame) = ttx_frame::decode(&payload) else {
-                continue;
-            };
-            let at = frame.time.map_or(last, |t| t.unix_ns);
-            // Process facts up to this frame's time come first.
-            while let Some((t, f)) = facts.next_if(|(t, _)| *t <= at) {
-                deriver.fact(*t, f.clone());
+
+    /// Feed every frame of `segments` (sorted) not fed before, with the
+    /// process facts (in time order, the list only growing) up to each.
+    fn feed(&mut self, segments: &[PathBuf], facts: &[(u64, Fact)]) -> anyhow::Result<()> {
+        let (first, mut offset) = match &self.at {
+            // The segment last read, or the first after it if it went.
+            Some((p, off)) => match segments.iter().position(|s| s == p) {
+                Some(i) => (i, *off),
+                None => (segments.partition_point(|s| s < p), 0),
+            },
+            None => (0, 0),
+        };
+        for seg in &segments[first..] {
+            if self.torn {
+                self.scanner.reset();
+                self.deriver.gap(self.last);
+                self.torn = false;
             }
-            let coord = |byte: usize| Coord {
-                segment,
-                offset,
-                byte: u32::try_from(byte).unwrap_or(u32::MAX),
-            };
-            match frame.body {
-                Some(Body::State(s)) if s.cols > 0 && s.rows > 0 => {
-                    r.resize(
-                        u16::try_from(s.cols).unwrap_or(u16::MAX),
-                        u16::try_from(s.rows).unwrap_or(u16::MAX),
-                    )?;
-                }
-                Some(Body::Output(o)) => {
-                    last = at;
-                    chunks.frame(segment, offset);
-                    // Keys and their return often arrive in one read, before
-                    // the echo: the submitted line is read just before the
-                    // first line feed that leaves it.
-                    let mut from = 0;
-                    while from < o.data.len() {
-                        let end = if deriver.awaiting_line() {
-                            o.data[from..]
-                                .iter()
-                                .position(|&b| b == b'\n')
-                                .map(|i| from + i)
-                        } else {
-                            None
-                        };
-                        let part = &o.data[from..end.unwrap_or(o.data.len())];
-                        // Where each B (input starts) ends: the line up to
-                        // there is the prompt, cut from what is submitted.
-                        let mut inputs = Vec::new();
-                        scanner.feed(part, |byte, mark| {
-                            if mark == Mark::InputStart {
-                                inputs.push(byte + 1);
-                            }
-                            deriver.mark(coord(from + byte), at, mark);
-                        });
-                        let mut fed = 0;
-                        for b in inputs {
-                            r.feed(&part[fed..b], &mut texts)?;
-                            fed = b;
-                            if let Some(prompt) = r.cursor_line()? {
-                                deriver.prompt(&prompt);
-                            }
-                        }
-                        r.feed(&part[fed..], &mut texts)?;
-                        match end {
-                            Some(lf) => {
-                                if let Some(line) = r.cursor_line()? {
-                                    deriver.submitted_line(&line);
-                                }
-                                from = lf;
-                            }
-                            None => break,
-                        }
-                    }
-                    for t in texts.drain(..) {
-                        chunks.add(&t, at);
-                    }
-                }
-                // An agent-owned terminal's spool: the recorder started a
-                // submitted argv, and it ended.
-                Some(Body::Exec(e)) if !e.argv.is_empty() => {
-                    deriver.executed(coord(0), at, &e.argv, &e.cwd);
-                }
-                Some(Body::Exit(e)) => deriver.exited(at, e.exit_code),
-                Some(Body::Input(i)) => {
-                    let queued = i.source == i32::from(v1::Source::Queue);
-                    if i.enters > 0 {
-                        // Inside a full-screen program a return is not a
-                        // submission to the shell. A queued line names its
-                        // principal on its own submission and nowhere else.
-                        if !i.withheld && r.cursor_line()?.is_some() {
-                            if queued {
-                                deriver.queued(&i.principal);
-                            }
-                            deriver.enter(coord(0), at);
-                        }
-                    } else if queued {
-                        // An agent's argv: the exec frame comes next.
-                        deriver.queued(&i.principal);
-                    }
-                }
-                // Nothing captured in between: a gap to the marks and the
-                // commands as much as lost evidence is.
-                Some(Body::Gap(_)) => {
-                    scanner.reset();
-                    deriver.gap(at);
-                }
-                Some(Body::Marker(m)) if m.kind == "untracked" || m.kind == "paused" => {
-                    scanner.reset();
-                    deriver.gap(at);
-                }
-                _ => {}
+            let mut reader =
+                Reader::open_at(seg, offset).with_context(|| format!("open {}", seg.display()))?;
+            offset = 0;
+            let segment = reader.stream();
+            loop {
+                let frame_at = reader.offset();
+                self.at = Some((seg.clone(), frame_at));
+                let Some(payload) = reader.next() else { break };
+                // A torn tail (a writer still running, or a crash) ends this
+                // segment's usable frames, not the run; what follows starts
+                // with no marker half-read. The next feed retries it.
+                let Ok(payload) = payload else {
+                    self.torn = true;
+                    break;
+                };
+                self.at = Some((seg.clone(), reader.offset()));
+                let Ok(frame) = ttx_frame::decode(&payload) else {
+                    continue;
+                };
+                self.frame(segment, frame_at, frame, facts)?;
             }
         }
+        Ok(())
     }
+
+    fn frame(
+        &mut self,
+        segment: Id,
+        offset: u64,
+        frame: v1::Frame,
+        facts: &[(u64, Fact)],
+    ) -> anyhow::Result<()> {
+        let (r, chunks, scanner, deriver, texts) = (
+            &mut self.r,
+            &mut self.chunks,
+            &mut self.scanner,
+            &mut self.deriver,
+            &mut self.texts,
+        );
+        let at = frame.time.map_or(self.last, |t| t.unix_ns);
+        // Process facts up to this frame's time come first.
+        while let Some((t, f)) = facts.get(self.facts_fed).filter(|(t, _)| *t <= at) {
+            deriver.fact(*t, f.clone());
+            self.facts_fed += 1;
+        }
+        let coord = |byte: usize| Coord {
+            segment,
+            offset,
+            byte: u32::try_from(byte).unwrap_or(u32::MAX),
+        };
+        match frame.body {
+            Some(Body::State(s)) if s.cols > 0 && s.rows > 0 => {
+                r.resize(
+                    u16::try_from(s.cols).unwrap_or(u16::MAX),
+                    u16::try_from(s.rows).unwrap_or(u16::MAX),
+                )?;
+            }
+            Some(Body::Output(o)) => {
+                self.last = at;
+                chunks.frame(segment, offset);
+                // Keys and their return often arrive in one read, before
+                // the echo: the submitted line is read just before the
+                // first line feed that leaves it.
+                let mut from = 0;
+                while from < o.data.len() {
+                    let end = if deriver.awaiting_line() {
+                        o.data[from..]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|i| from + i)
+                    } else {
+                        None
+                    };
+                    let part = &o.data[from..end.unwrap_or(o.data.len())];
+                    // Where each B (input starts) ends: the line up to
+                    // there is the prompt, cut from what is submitted.
+                    let mut inputs = Vec::new();
+                    scanner.feed(part, |byte, mark| {
+                        if mark == Mark::InputStart {
+                            inputs.push(byte + 1);
+                        }
+                        deriver.mark(coord(from + byte), at, mark);
+                    });
+                    let mut fed = 0;
+                    for b in inputs {
+                        r.feed(&part[fed..b], texts)?;
+                        fed = b;
+                        if let Some(prompt) = r.cursor_line()? {
+                            deriver.prompt(&prompt);
+                        }
+                    }
+                    r.feed(&part[fed..], texts)?;
+                    match end {
+                        Some(lf) => {
+                            if let Some(line) = r.cursor_line()? {
+                                deriver.submitted_line(&line);
+                            }
+                            from = lf;
+                        }
+                        None => break,
+                    }
+                }
+                for t in texts.drain(..) {
+                    chunks.add(&t, at);
+                }
+            }
+            // An agent-owned terminal's spool: the recorder started a
+            // submitted argv, and it ended.
+            Some(Body::Exec(e)) if !e.argv.is_empty() => {
+                deriver.executed(coord(0), at, &e.argv, &e.cwd);
+            }
+            Some(Body::Exit(e)) => deriver.exited(at, e.exit_code),
+            Some(Body::Input(i)) => {
+                let queued = i.source == i32::from(v1::Source::Queue);
+                if i.enters > 0 {
+                    // Inside a full-screen program a return is not a
+                    // submission to the shell. A queued line names its
+                    // principal on its own submission and nowhere else.
+                    if !i.withheld && r.cursor_line()?.is_some() {
+                        if queued {
+                            deriver.queued(&i.principal);
+                        }
+                        deriver.enter(coord(0), at);
+                    }
+                } else if queued {
+                    // An agent's argv: the exec frame comes next.
+                    deriver.queued(&i.principal);
+                }
+            }
+            // Nothing captured in between: a gap to the marks and the
+            // commands as much as lost evidence is.
+            Some(Body::Gap(_)) => {
+                scanner.reset();
+                deriver.gap(at);
+            }
+            Some(Body::Marker(m)) if m.kind == "untracked" || m.kind == "paused" => {
+                scanner.reset();
+                deriver.gap(at);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What it amounts to so far, as if it ended now: the screen showing is
+    /// provisional, and the session goes on.
+    #[allow(dead_code, reason = "the incremental indexer's, built next")]
+    fn snapshot(&mut self, facts: &[(u64, Fact)], asserts: &[Assert]) -> anyhow::Result<Derived> {
+        let now = self.r.peek(&mut self.texts)?;
+        for t in self.texts.drain(..) {
+            self.chunks.add(&t, self.last);
+        }
+        let mut chunks = self.chunks.clone();
+        for t in &now {
+            chunks.add(t, self.last);
+        }
+        Ok(derive(
+            self.deriver.clone(),
+            chunks,
+            &facts[self.facts_fed.min(facts.len())..],
+            asserts,
+        ))
+    }
+
+    /// The stream has ended.
+    fn finish(mut self, facts: &[(u64, Fact)], asserts: &[Assert]) -> anyhow::Result<Derived> {
+        self.r.finish(&mut self.texts)?;
+        for t in self.texts.drain(..) {
+            self.chunks.add(&t, self.last);
+        }
+        Ok(derive(
+            self.deriver,
+            self.chunks,
+            &facts[self.facts_fed.min(facts.len())..],
+            asserts,
+        ))
+    }
+}
+
+/// The records: the facts not yet fed, then the assertions in force.
+fn derive(
+    mut deriver: Deriver,
+    chunks: Chunks,
+    facts: &[(u64, Fact)],
+    asserts: &[Assert],
+) -> Derived {
     for (t, f) in facts {
         deriver.fact(*t, f.clone());
     }
-    r.finish(&mut texts)?;
-    for t in texts.drain(..) {
-        chunks.add(&t, last);
+    for a in asserts {
+        deriver.assert(*a);
     }
     let (submissions, commands) = deriver.finish();
-    Ok(Derived {
+    Derived {
         chunks: chunks.finish(),
         submissions,
         commands,
-    })
+    }
 }
 
 /// Each terminal's process facts, by terminal id, in time order.
@@ -889,8 +994,9 @@ fn host_facts(host: &Path) -> Host {
 }
 
 /// Lines gathered into chunks of [`CHUNK_LINES`], one kind per chunk.
-struct Chunks<'a> {
-    terminal: &'a str,
+#[derive(Clone)]
+struct Chunks {
+    terminal: String,
     kind: Kind,
     lines: Vec<String>,
     first: u64,
@@ -902,10 +1008,10 @@ struct Chunks<'a> {
     out: Vec<(Seen, String)>,
 }
 
-impl<'a> Chunks<'a> {
-    fn new(terminal: &'a str) -> Chunks<'a> {
+impl Chunks {
+    fn new(terminal: &str) -> Chunks {
         Chunks {
-            terminal,
+            terminal: terminal.to_owned(),
             kind: Kind::Committed,
             lines: Vec::new(),
             first: 0,
@@ -959,7 +1065,7 @@ impl<'a> Chunks<'a> {
         };
         self.out.push((
             Seen {
-                terminal: self.terminal.to_owned(),
+                terminal: self.terminal.clone(),
                 kind: kind.to_owned(),
                 first_unix_ns: self.first,
                 last_unix_ns: self.last,
@@ -979,6 +1085,75 @@ impl<'a> Chunks<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output(at: u64, data: &[u8]) -> Vec<u8> {
+        ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: at,
+                unix_ns: at,
+            }),
+            body: Some(Body::Output(v1::Output {
+                data: data.to_vec(),
+                ..Default::default()
+            })),
+        })
+    }
+
+    /// Lines enough to scroll several screens, each distinct.
+    fn lines(from: u32, n: u32) -> Vec<u8> {
+        (from..from + n)
+            .map(|i| format!("line-{i}\r\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[test]
+    fn a_session_fed_in_passes_derives_what_one_pass_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminal = Id::now().to_string();
+        let t = dir.path().join(&terminal);
+        fs::create_dir_all(&t).expect("mkdir");
+        let (a, b) = (
+            t.join(format!("{}.seg", Id::now())),
+            t.join(format!("{}.seg", Id::now())),
+        );
+        let mut w = ttx_log::Writer::create(&a, Id::now()).expect("a");
+        w.append(&output(1, &lines(0, 30))).expect("append");
+        w.sync().expect("sync");
+
+        let mut s = Session::new(&terminal).expect("session");
+        s.feed(std::slice::from_ref(&a), &[]).expect("first feed");
+        let early = s.snapshot(&[], &[]).expect("snapshot");
+        let early_text: String = early.chunks.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            early_text.contains("line-29"),
+            "the screen shows: {early_text}"
+        );
+        // The segment grows, then the next one starts.
+        w.append(&output(2, &lines(30, 30))).expect("append");
+        w.sync().expect("sync");
+        s.feed(std::slice::from_ref(&a), &[]).expect("second feed");
+        let mut w2 = ttx_log::Writer::create(&b, Id::now()).expect("b");
+        w2.append(&output(3, &lines(60, 30))).expect("append");
+        w2.sync().expect("sync");
+        let both = [a.clone(), b.clone()];
+        s.feed(&both, &[]).expect("third feed");
+        s.feed(&both, &[]).expect("nothing new");
+        let passes = s.finish(&[], &[]).expect("finish");
+
+        let once = render(&terminal, &both, &[], &[]).expect("once");
+        assert_eq!(passes.chunks, once.chunks);
+        assert_eq!(passes.commands, once.commands);
+        let all: String = once.chunks.iter().map(|(_, t)| format!("{t}\n")).collect();
+        // Every line once, the screen left at the end included.
+        for i in [0, 45, 89] {
+            assert_eq!(
+                all.matches(&format!("line-{i}\n")).count(),
+                1,
+                "line-{i} in {all}"
+            );
+        }
+    }
 
     #[test]
     fn words_are_literal_and_a_trailing_star_is_a_prefix() {

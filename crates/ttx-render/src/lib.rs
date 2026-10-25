@@ -46,6 +46,10 @@ pub trait Render {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error>;
     /// The end of the stream: everything still on screen.
     fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error>;
+    /// Mid-stream: lines already scrolled off go to `out` (final, as from
+    /// `feed`), and what the screen shows now is returned as provisional
+    /// text, which later output may change. The stream goes on.
+    fn peek(&mut self, out: &mut Vec<Text>) -> Result<Vec<Text>, Error>;
     /// The logical line the cursor is on (soft wraps joined, trailing
     /// blanks trimmed), or `None` on the alternate screen, where a line is
     /// not a command line.

@@ -140,6 +140,7 @@ pub struct Command {
 }
 
 /// Feed one terminal's evidence in order; take the records at the end.
+#[derive(Clone)]
 pub struct Deriver {
     terminal: Id,
     cwd: Option<String>,

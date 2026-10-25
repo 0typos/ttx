@@ -315,6 +315,19 @@ impl Render for Ghostty {
         push(out, Kind::Screen, &text);
         Ok(())
     }
+
+    fn peek(&mut self, out: &mut Vec<Text>) -> Result<Vec<Text>, Error> {
+        let mut now = Vec::new();
+        if self.on_alternate()? {
+            push(&mut now, Kind::AlternateScreen, &self.format(None, true)?);
+            return Ok(now);
+        }
+        self.harvest(out)?;
+        let mut text = self.carry.clone();
+        text.push_str(&self.format(None, false)?);
+        push(&mut now, Kind::Screen, &text);
+        Ok(now)
+    }
 }
 
 impl Drop for Ghostty {
@@ -342,6 +355,32 @@ mod tests {
             .map(|t| t.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_peek_shows_the_screen_and_the_stream_goes_on() {
+        let mut g = Ghostty::new(20, 3).expect("new");
+        let mut out = Vec::new();
+        g.feed(b"one\r\ntwo\r\nthree\r\nfour", &mut out)
+            .expect("feed");
+        let now = g.peek(&mut out).expect("peek");
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].kind, Kind::Screen);
+        assert!(now[0].text.contains("four"), "{:?}", now[0].text);
+        // Peeking again changes nothing, and the end still has it all.
+        let mut again = Vec::new();
+        assert_eq!(g.peek(&mut again).expect("again"), now);
+        assert!(again.is_empty());
+        g.feed(b"\r\nfive", &mut out).expect("more");
+        g.finish(&mut out).expect("finish");
+        let all: String = out
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for w in ["one", "two", "three", "four", "five"] {
+            assert_eq!(all.matches(w).count(), 1, "{w} in {all:?}");
+        }
     }
 
     #[test]
