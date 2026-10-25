@@ -25,6 +25,8 @@
 //!   ttx grants | ttx revoke <id>
 //!   ttx untrack [ptsN] [why]    stop capturing a terminal (your own by default)
 //!   ttx track [ptsN]            resume it
+//!   ttx pause [ptsN] [why]      stop recording for a while (a pause, not an untrack)
+//!   ttx resume [ptsN]           end the pause
 //!   ttx export <terminal dir>   the recording as an asciicast v2, to stdout
 //!   ttx list                    terminals the daemon sees right now
 //!   ttx tree                    the same, with each terminal's processes
@@ -79,7 +81,7 @@ fn main() -> anyhow::Result<()> {
     }
     // The first process of a private terminal: untrack it, or stop.
     if args.first().is_some_and(|a| a == "__private") {
-        if let Err(e) = client::set_tracking(false, true, &["ttx private".to_owned()]) {
+        if let Err(e) = client::set_tracking(client::Change::Private, &["ttx private".to_owned()]) {
             eprintln!("ttx: private: {e:#}; no shell started");
             std::process::exit(1);
         }
@@ -117,8 +119,10 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "grant" => grant::grant(rest),
         [cmd, rest @ ..] if cmd == "grants" => grant::grants(rest),
         [cmd, rest @ ..] if cmd == "revoke" => grant::revoke(rest),
-        [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, false, rest),
-        [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, false, rest),
+        [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(client::Change::Untrack, rest),
+        [cmd, rest @ ..] if cmd == "track" => client::set_tracking(client::Change::Track, rest),
+        [cmd, rest @ ..] if cmd == "pause" => client::set_tracking(client::Change::Pause, rest),
+        [cmd, rest @ ..] if cmd == "resume" => client::set_tracking(client::Change::Resume, rest),
         [cmd, rest @ ..] if cmd == "export" => export::export(rest),
         [cmd] if cmd == "list" => client::list(),
         [cmd] if cmd == "tree" => client::tree(),
@@ -133,7 +137,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

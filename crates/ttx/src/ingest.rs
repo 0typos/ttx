@@ -632,7 +632,7 @@ fn render(
                     scanner.reset();
                     deriver.gap(at);
                 }
-                Some(Body::Marker(m)) if m.kind == "untracked" => {
+                Some(Body::Marker(m)) if m.kind == "untracked" || m.kind == "paused" => {
                     scanner.reset();
                     deriver.gap(at);
                 }

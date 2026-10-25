@@ -514,13 +514,17 @@ impl Drop for Queue {
     }
 }
 
-/// `ttx untrack`, `ttx track`, `ttx private`, however the line starts the
+/// `ttx untrack`, `track`, `pause`, `resume`, `private`, however the line starts the
 /// program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
     words.windows(2).any(|w| {
         let prog = w[0].rsplit('/').next().unwrap_or(w[0]);
-        prog == "ttx" && matches!(w[1], "untrack" | "track" | "private" | "grant" | "revoke")
+        prog == "ttx"
+            && matches!(
+                w[1],
+                "untrack" | "track" | "pause" | "resume" | "private" | "grant" | "revoke"
+            )
     })
 }
 
@@ -639,6 +643,8 @@ mod tests {
         for t in [
             "ttx untrack",
             "  /usr/bin/ttx track pts3",
+            "ttx pause because",
+            "ttx resume",
             "env A=1 ttx private",
             "echo hi; ttx untrack",
         ] {

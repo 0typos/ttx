@@ -43,9 +43,23 @@ fn fetch() -> anyhow::Result<Vec<Terminal>> {
     })
 }
 
-/// `ttx untrack [ptsN] [reason...]` and `ttx track [ptsN]`: stop or resume
-/// capture of a terminal, the caller's own by default.
-pub fn set_tracking(tracked: bool, private: bool, args: &[String]) -> anyhow::Result<()> {
+/// A change of capture: `ttx untrack`, `track`, `pause`, `resume`, and
+/// `ttx private`'s own untrack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Untrack,
+    Track,
+    Pause,
+    Resume,
+    Private,
+}
+
+/// `ttx untrack|pause [ptsN] [reason...]` and `ttx track|resume [ptsN]`:
+/// stop or resume capture of a terminal, the caller's own by default.
+pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
+    let tracked = matches!(change, Change::Track | Change::Resume);
+    let private = change == Change::Private;
+    let pause = matches!(change, Change::Pause | Change::Resume);
     // Only `ptsN` names a terminal: a bare number may begin the reason.
     let (index, reason) = match args
         .first()
@@ -63,15 +77,17 @@ pub fn set_tracking(tracked: bool, private: bool, args: &[String]) -> anyhow::Re
                 tracked,
                 reason,
                 private,
+                pause,
             })
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(reply.into_inner().changed)
     })?;
-    let verb = if tracked {
-        "tracked again"
-    } else {
-        "untracked"
+    let verb = match change {
+        Change::Track => "tracked again",
+        Change::Resume => "resumed",
+        Change::Pause => "paused",
+        Change::Untrack | Change::Private => "untracked",
     };
     let names: Vec<String> = changed.iter().map(|i| format!("pts{i}")).collect();
     eprintln!("ttx: {} {verb}", names.join(", "));

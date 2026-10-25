@@ -566,7 +566,13 @@ fn change(
         return Ok(Err("no untracked map".into()));
     };
     let marker = |ptr: u64, index: i32| ttx_frame::v1::Marker {
-        kind: if req.tracked { "tracked" } else { "untracked" }.into(),
+        kind: match (req.tracked, req.pause) {
+            (true, false) => "tracked",
+            (false, false) => "untracked",
+            (true, true) => "resumed",
+            (false, true) => "paused",
+        }
+        .into(),
         tty: Some(ttx_frame::v1::TtyRef {
             tty_ptr: ptr,
             index,

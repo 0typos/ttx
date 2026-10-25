@@ -36,6 +36,8 @@ pub struct TrackRequest {
     pub reason: String,
     /// `ttx private`: the terminals it was started from go dark too.
     pub private: bool,
+    /// `ttx pause`/`resume`: marked `paused`/`resumed`.
+    pub pause: bool,
     /// The pts indexes changed, target first, or why not.
     pub done: tokio::sync::oneshot::Sender<Result<Vec<i32>, String>>,
 }
@@ -129,6 +131,7 @@ impl Ttxd for Service {
                 tracked: req.tracked,
                 reason: req.reason,
                 private: req.private,
+                pause: req.pause,
                 done,
             })
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?;

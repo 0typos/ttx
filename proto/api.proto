@@ -76,6 +76,8 @@ message SetTrackingRequest {
   // `ttx private`: the caller's own fresh terminal, with every terminal
   // showing it, out to the keyboard; refused unless all of them are found.
   bool private = 4;
+  // `ttx pause` and `ttx resume`: the same change, marked as a pause.
+  bool pause = 5;
 }
 
 message SetTrackingReply {
