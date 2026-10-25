@@ -40,6 +40,11 @@ pub fn spool_of(pid: u32) -> Option<PathBuf> {
 
 /// Most refusals named per pass; the rest are counted.
 const MAX_REFUSALS: usize = 8;
+/// Most files one uid's owned recordings may hold in the store.
+const MAX_FILES: u64 = 100_000;
+/// What a file costs against the cap besides its blocks: an inode and a
+/// directory entry are not free.
+const PER_FILE: u64 = 4096;
 
 /// What one pass copied, and what it refused.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -69,10 +74,10 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
         done.refuse("root's spools are not taken in".into());
         return Ok(done);
     }
-    let held = du(dst);
-    if held >= cap {
+    let (held, files) = du(dst);
+    if held >= cap || files >= MAX_FILES {
         done.refuse(format!(
-            "the store holds {held} bytes for uid {uid}, at its cap"
+            "the store holds {held} bytes in {files} files for uid {uid}, at its cap"
         ));
         return Ok(done);
     }
@@ -173,10 +178,11 @@ fn same_tail(src: &mut File, to: &Path, have: u64) -> io::Result<bool> {
     Ok(a == b)
 }
 
-/// Bytes held under `dir` (terminal directories of files).
-fn du(dir: &Path) -> u64 {
+/// What `dir` costs on disk (blocks plus a charge per file) and how many
+/// files it holds.
+fn du(dir: &Path) -> (u64, u64) {
     let Ok(terminals) = fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
     terminals
         .flatten()
@@ -184,8 +190,89 @@ fn du(dir: &Path) -> u64 {
         .flatten()
         .flatten()
         .filter_map(|f| f.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+        .fold((0, 0), |(bytes, files), m| {
+            (bytes + m.blocks() * 512 + PER_FILE, files + 1)
+        })
+}
+
+/// How often owned spools are mirrored, how much one pass copies (the rest
+/// follows), and how much one uid's owned recordings may take.
+const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+const BUDGET: u64 = 8 << 20;
+const CAP: u64 = 8 << 30;
+/// Refusals logged per uid over the daemon's life.
+const LOGGED_PER_UID: usize = 32;
+
+/// Mirror on a thread of its own, so a slow or hostile spool can never hold
+/// up the rings. `proxies` names the live proxies; it is called with no
+/// lock held by this thread.
+pub fn spawn(
+    data: PathBuf,
+    proxies: impl Fn() -> Vec<u32> + Send + 'static,
+    stop: &'static std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("ttxd-owned".into())
+        .spawn(move || {
+            let mut logged: std::collections::HashMap<u32, usize> = Default::default();
+            let mut pass = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(EVERY);
+                pass = pass.wrapping_add(1);
+                once(&data, &proxies(), pass, &mut logged);
+            }
+        })?;
+    Ok(())
+}
+
+/// One pass over every live proxy's spool.
+fn once(
+    data: &Path,
+    proxies: &[u32],
+    pass: usize,
+    logged: &mut std::collections::HashMap<u32, usize>,
+) {
+    // One walk per spool directory however many proxies share it.
+    let mut spools: Vec<((u64, u64), u32, PathBuf)> = proxies
+        .iter()
+        .filter_map(|&pid| {
+            let uid = crate::live::uid_of(pid)?;
+            let dir = spool_of(pid)?;
+            let m = fs::metadata(&dir).ok()?;
+            Some(((m.dev(), m.ino()), uid, dir))
+        })
+        .collect();
+    spools.sort_by_key(|(key, uid, _)| (*key, *uid));
+    spools.dedup_by_key(|(key, uid, _)| (*key, *uid));
+    // A different spool goes first each pass, so one busy user cannot take
+    // every pass's budget.
+    if !spools.is_empty() {
+        let n = spools.len();
+        spools.rotate_left(pass % n);
+    }
+    let mut budget = BUDGET;
+    for (_, uid, spool) in spools {
+        match mirror(&spool, &store_dir(data, uid), uid, budget, CAP) {
+            Ok(m) => {
+                budget = budget.saturating_sub(m.bytes);
+                let seen = logged.entry(uid).or_default();
+                for r in m.refused.iter().chain(
+                    (m.more_refused > 0)
+                        .then(|| format!("and {} more refused", m.more_refused))
+                        .iter(),
+                ) {
+                    if *seen < LOGGED_PER_UID {
+                        *seen += 1;
+                        eprintln!("ttxd: owned spool of uid {uid}: {r}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("ttxd: mirror the spool of uid {uid}: {e}"),
+        }
+        if budget == 0 {
+            break;
+        }
+    }
 }
 
 /// Where uid `uid`'s owned recordings live in the store.
@@ -296,9 +383,16 @@ mod tests {
             mirror(&src, &dst, me(), 300, u64::MAX).expect("2").bytes,
             300
         );
-        // The cap counts what the store already holds.
-        assert_eq!(mirror(&src, &dst, me(), 300, 700).expect("3").bytes, 100);
-        let full = mirror(&src, &dst, me(), 300, 700).expect("4");
+        // The cap counts what the store already takes on disk: blocks and
+        // a charge per file, so one small file costs at least a block.
+        let (held, files) = du(&dst);
+        assert_eq!(files, 1);
+        assert!(held >= 4096 + PER_FILE, "{held}");
+        assert_eq!(
+            mirror(&src, &dst, me(), 300, held + 50).expect("3").bytes,
+            50
+        );
+        let full = mirror(&src, &dst, me(), 300, held).expect("4");
         assert_eq!(full.bytes, 0);
         assert!(full.refused[0].contains("cap"));
     }
