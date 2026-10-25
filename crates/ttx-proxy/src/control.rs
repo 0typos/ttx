@@ -17,7 +17,7 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::time::Duration;
 
-pub use ttx_api::proxy::{ATTEST, PAUSE, RESUME, name};
+pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, PAUSE, RESUME, name};
 
 pub struct Control {
     listener: UnixListener,
@@ -93,6 +93,51 @@ pub fn in_group(pid: u32, fg: i32) -> bool {
         .is_some_and(|g| g == fg && fg > 0)
 }
 
+/// What /proc says of `pid`: its parent, its process group, and when it
+/// started, in nanoseconds since boot (CLOCK_BOOTTIME).
+pub fn stat_of(pid: u32) -> Option<(u32, i32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // After the comm: state(0) ppid(1) pgrp(2) ... starttime(19).
+    let ppid = f.get(1)?.parse().ok()?;
+    let pgrp = f.get(2)?.parse().ok()?;
+    let ticks: u64 = f.get(19)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    Some((ppid, pgrp, ticks.checked_mul(1_000_000_000)? / hz.max(1)))
+}
+
+/// Now, in nanoseconds since boot, the clock `stat_of` reports in.
+pub fn boot_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
+/// The strict attestation (`ATTEST_STRICT`): `pid` leads the terminal's
+/// foreground group `fg`, its parent is the shell, and it started after
+/// the last return typed at the keyboard (`typed_at`, boot ns). A command
+/// an agent runs is the agent's child, not the shell's.
+pub fn typed_command(pid: u32, fg: i32, shell: u32, typed_at: Option<u64>) -> bool {
+    let (Some((ppid, pgrp, started)), Some(typed_at)) = (stat_of(pid), typed_at) else {
+        return false;
+    };
+    // Clock ticks are coarse: a start within one tick before counts.
+    let tick = 10_000_000;
+    // It leads its own foreground job, or it is the shell's own `$(...)`
+    // (which stays in the shell's group).
+    let shell_group = i64::from(shell) == i64::from(pgrp);
+    (i64::from(pid) == i64::from(pgrp) || shell_group)
+        && pgrp == fg
+        && ppid == shell
+        && started + tick >= typed_at
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +165,29 @@ mod tests {
         let mut b = [0u8; 1];
         // Dropped unanswered: the read sees a close or a reset, no byte.
         assert!(!matches!(s.read(&mut b), Ok(1)));
+    }
+
+    #[test]
+    fn a_command_started_before_the_last_return_is_not_typed() {
+        let me = std::process::id();
+        // SAFETY: getpgrp and getppid cannot fail.
+        let (pgrp, ppid) = unsafe { (libc::getpgrp(), libc::getppid()) };
+        let (p, g, started) = stat_of(me).expect("stat");
+        assert_eq!((i64::from(p), g), (i64::from(ppid), pgrp));
+        assert!(started <= boot_ns());
+        // Whether or not the test runner leads its group, a return typed
+        // after we started rules us out, and no return rules everyone out.
+        assert!(!typed_command(
+            me,
+            pgrp,
+            u32::try_from(ppid).expect("ppid"),
+            Some(boot_ns() + 1_000_000_000)
+        ));
+        assert!(!typed_command(
+            me,
+            pgrp,
+            u32::try_from(ppid).expect("ppid"),
+            None
+        ));
     }
 }

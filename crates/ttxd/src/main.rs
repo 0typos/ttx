@@ -10,8 +10,10 @@
 //! unloads the old set, and attaches its own. Stops on SIGINT or SIGTERM
 //! after flushing every open segment; the pins stay.
 
+mod grants;
 mod live;
 mod owned;
+mod proxyctl;
 mod server;
 mod sockets;
 mod store;
@@ -85,6 +87,7 @@ fn main() -> anyhow::Result<()> {
             .collect(),
     ));
     let (request_tx, requests) = std::sync::mpsc::channel();
+    let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
     // Each untracked target's relay partners, to bring back with it.
     let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
     server::spawn(
@@ -93,7 +96,9 @@ fn main() -> anyhow::Result<()> {
         Some(server::Tracking {
             untracked: Arc::clone(&mirror),
             requests: request_tx,
+            audit: audit_tx,
         }),
+        Arc::new(Mutex::new(grants::Grants::default())),
     )?;
     install_signals();
     {
@@ -147,6 +152,9 @@ fn main() -> anyhow::Result<()> {
             if err.kind() != std::io::ErrorKind::Interrupted {
                 return Err(err).context("poll");
             }
+        }
+        while let Ok(m) = audits.try_recv() {
+            store.marker(&m, &mut totals).context("write audit")?;
         }
         while let Ok(req) = requests.try_recv() {
             let result = set_tracking(
@@ -408,7 +416,7 @@ fn set_tracking(
     };
     if req.uid != 0 {
         for &(proxy_pid, who, i) in &attest {
-            if proxy(proxy_pid, ttx_api::proxy::ATTEST, who) != Some(true) {
+            if proxyctl::ask(proxy_pid, ttx_api::proxy::ATTEST, who) != Some(true) {
                 return Ok(Err(format!(
                     "pts{i}'s proxy does not attest that this was typed at pts{index}'s keyboard"
                 )));
@@ -419,7 +427,7 @@ fn set_tracking(
     let mut paused = Vec::new();
     if !req.tracked {
         for &(pid, i) in &owned {
-            if proxy(pid, ttx_api::proxy::PAUSE, 0) != Some(true) {
+            if proxyctl::ask(pid, ttx_api::proxy::PAUSE, 0) != Some(true) {
                 resume(&paused);
                 return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
             }
@@ -450,7 +458,7 @@ fn set_tracking(
     // answer stays paused, which fails closed.
     if req.tracked {
         for &(pid, i) in &owned {
-            if proxy(pid, ttx_api::proxy::RESUME, 0) != Some(true) {
+            if proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true) {
                 eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
             }
         }
@@ -460,7 +468,7 @@ fn set_tracking(
 
 fn resume(proxies: &[u32]) {
     for &p in proxies {
-        if proxy(p, ttx_api::proxy::RESUME, 0) != Some(true) {
+        if proxyctl::ask(p, ttx_api::proxy::RESUME, 0) != Some(true) {
             eprintln!("ttxd: proxy {p} did not resume after a failed untrack");
         }
     }
@@ -524,81 +532,6 @@ fn change(
         groups.insert(targets[0].0, targets[1..].to_vec());
     }
     Ok(Ok(()))
-}
-
-/// Ask the `ttx` proxy `pid` over its control socket; `None` when nobody
-/// answers in time or the answer is not from that process. The name is
-/// abstract and anyone can bind it, so the listener's credentials must be
-/// the proxy's own; the connect never blocks (a full backlog is no answer).
-fn proxy(pid: u32, op: u8, arg: u32) -> Option<bool> {
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let name = ttx_api::proxy::name(pid);
-    // SAFETY: plain socket(2); the fd is owned below.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: a fresh descriptor nothing else owns.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: sockaddr_un is plain data; zeroed is valid.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = name.as_bytes();
-    if bytes.len() + 1 > addr.sun_path.len() {
-        return None;
-    }
-    // Abstract: a leading NUL, then the name, no terminator.
-    for (i, b) in bytes.iter().enumerate() {
-        addr.sun_path[i + 1] = *b as libc::c_char;
-    }
-    let len = size_of::<libc::sa_family_t>() + 1 + bytes.len();
-    // SAFETY: addr is valid for `len` bytes.
-    let rc = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&raw const addr).cast(),
-            libc::socklen_t::try_from(len).ok()?,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: 0,
-    };
-    let mut clen = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: SO_PEERCRED fills a ucred of the stated length.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut clen,
-        )
-    };
-    if rc != 0 || u32::try_from(cred.pid).ok() != Some(pid) {
-        return None;
-    }
-    let mut s = std::os::unix::net::UnixStream::from(fd);
-    s.set_nonblocking(false).ok()?;
-    s.set_read_timeout(Some(Duration::from_millis(150))).ok()?;
-    s.set_write_timeout(Some(Duration::from_millis(150))).ok()?;
-    let mut req = [op, 0, 0, 0, 0];
-    req[1..].copy_from_slice(&arg.to_le_bytes());
-    s.write_all(&req).ok()?;
-    let mut answer = [0u8; 1];
-    s.read_exact(&mut answer).ok()?;
-    Some(answer[0] == 1)
 }
 
 fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<'_, HashSet<u64>>> {

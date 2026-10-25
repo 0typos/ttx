@@ -154,9 +154,37 @@ struct Conn {
     buf: Vec<u8>,
     since: Instant,
     request: Option<(Submit, Instant)>,
+    grant: Grant,
+}
+
+/// Checks a bearer grant (decision 19): the daemon over its socket for a
+/// `ttx shell`, in-process for a multiplexer linking this core (decision
+/// 26). Called off the proxy's loop; may block.
+pub trait Verifier: Send + Sync {
+    /// The principal the grant names and when it expires, if `token` may
+    /// use `bit` on this terminal now.
+    fn check(&self, token: &str, bit: char) -> Result<Checked, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub principal: String,
+    pub expires_unix_ns: u64,
+}
+
+/// Where a request's grant stands. Checked once on arrival and again the
+/// moment it would be used, so a revocation or expiry in between holds.
+enum Grant {
+    Unchecked,
+    Checking(std::sync::mpsc::Receiver<Result<Checked, String>>),
+    Held(Checked),
+    Rechecking(std::sync::mpsc::Receiver<Result<Checked, String>>),
 }
 
 pub struct Queue {
+    verifier: std::sync::Arc<dyn Verifier>,
+    /// Refusals since the caller last took them, for the record.
+    refusals: Vec<String>,
     listener: UnixListener,
     path: PathBuf,
     conns: VecDeque<Conn>,
@@ -169,7 +197,7 @@ pub struct Injection {
 }
 
 impl Queue {
-    pub fn open(path: &Path) -> std::io::Result<Queue> {
+    pub fn open(path: &Path, verifier: std::sync::Arc<dyn Verifier>) -> std::io::Result<Queue> {
         let dir = path
             .parent()
             .ok_or_else(|| std::io::Error::other("socket path has no directory"))?;
@@ -189,6 +217,8 @@ impl Queue {
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
         Ok(Queue {
+            verifier,
+            refusals: Vec::new(),
             listener,
             path: path.to_path_buf(),
             conns: VecDeque::new(),
@@ -255,31 +285,112 @@ impl Queue {
         self.tidy();
         let i = self.conns.iter().position(|c| c.request.is_some())?;
         let (req, _) = self.conns[i].request.clone()?;
-        let refuse = |q: &mut Queue, why: &str| {
-            if let Some(mut c) = q.conns.remove(i) {
-                reply(&mut c.stream, false, why);
-            }
-            None
-        };
         if req.argv.is_empty() {
-            return refuse(self, "an agent-owned terminal executes argv: use `ttx run`");
+            {
+                self.refuse(i, "an agent-owned terminal executes argv: use `ttx run`");
+                return None;
+            }
         }
         if req.argv.iter().any(|a| a.chars().any(|c| c == '\0')) {
-            return refuse(self, "NUL in the argv");
+            {
+                self.refuse(i, "NUL in the argv");
+                return None;
+            }
         }
         if is_privacy_command(&req.argv.join(" ")) {
-            return refuse(
-                self,
-                "privacy controls cannot be submitted through the queue",
-            );
+            {
+                self.refuse(i, "privacy controls cannot be submitted through the queue");
+                return None;
+            }
         }
-        if !idle {
-            return None;
-        }
+        let principal = match self.grant(i, idle) {
+            None => return None,
+            Some(Err(why)) => {
+                self.refuse(i, &why);
+                return None;
+            }
+            // Checked again just now; still idle, or wait for the next turn.
+            Some(Ok(p)) if idle => p,
+            Some(Ok(_)) => {
+                if let Some(c) = self.conns.get_mut(i) {
+                    c.grant = Grant::Unchecked;
+                }
+                return None;
+            }
+        };
         let c = self.conns.remove(i)?;
         let stream = c.stream;
         let _ = stream.set_nonblocking(false);
+        let mut req = req;
+        // The grant names the principal, not the client.
+        req.principal = principal;
         Some((req, stream))
+    }
+
+    /// Refusals since the last call, each with its reason, for the record.
+    pub fn take_refusals(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.refusals)
+    }
+
+    /// Where request `i`'s grant stands: `Some(Ok(principal))` once it has
+    /// passed its final check, `Some(Err)` to refuse, `None` to wait.
+    /// `now` asks for the final check: the request would be used now.
+    fn grant(&mut self, i: usize, now: bool) -> Option<Result<String, String>> {
+        let token = self.conns[i].request.as_ref()?.0.grant.clone();
+        if token.is_empty() {
+            return Some(Err(
+                "a grant is required: `ttx grant` from the terminal, then TTX_GRANT".into(),
+            ));
+        }
+        let c = &mut self.conns[i];
+        match std::mem::replace(&mut c.grant, Grant::Unchecked) {
+            Grant::Unchecked => {
+                c.grant = Grant::Checking(spawn_check(&self.verifier, &token));
+                None
+            }
+            Grant::Checking(rx) => match rx.try_recv() {
+                Ok(Ok(checked)) => {
+                    c.grant = Grant::Held(checked);
+                    None
+                }
+                Ok(Err(why)) => Some(Err(why)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    c.grant = Grant::Checking(rx);
+                    None
+                }
+                Err(_) => Some(Err("the grant check failed".into())),
+            },
+            Grant::Held(checked) => {
+                if now_unix_ns() >= checked.expires_unix_ns {
+                    return Some(Err("the grant has expired".into()));
+                }
+                c.grant = if now {
+                    Grant::Rechecking(spawn_check(&self.verifier, &token))
+                } else {
+                    Grant::Held(checked)
+                };
+                None
+            }
+            Grant::Rechecking(rx) => match rx.try_recv() {
+                Ok(Ok(checked)) => Some(Ok(checked.principal)),
+                Ok(Err(why)) => Some(Err(why)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    c.grant = Grant::Rechecking(rx);
+                    None
+                }
+                Err(_) => Some(Err("the grant check failed".into())),
+            },
+        }
+    }
+
+    /// Answer request `i` with a refusal, and keep the reason for the
+    /// record.
+    fn refuse(&mut self, i: usize, why: &str) {
+        if let Some(mut c) = self.conns.remove(i) {
+            // The token is a secret: nothing of it goes on record.
+            self.refusals.push(format!("refused: {why}"));
+            reply(&mut c.stream, false, why);
+        }
     }
 
     /// Accept, read requests, and drop clients that are done for.
@@ -288,6 +399,11 @@ impl Queue {
         for c in &mut self.conns {
             if c.request.is_none() {
                 read_request(c);
+            }
+            if let (Some((req, _)), Grant::Unchecked) = (&c.request, &c.grant)
+                && !req.grant.is_empty()
+            {
+                c.grant = Grant::Checking(spawn_check(&self.verifier, &req.grant));
             }
         }
         // Drop clients that sent garbage, took too long, hung up while
@@ -320,13 +436,8 @@ impl Queue {
         foreground: impl FnOnce() -> Option<String>,
     ) -> Option<Injection> {
         let (req, _) = self.conns[i].request.clone()?;
-        let refuse = |q: &mut Queue, why: &str| {
-            if let Some(mut c) = q.conns.remove(i) {
-                reply(&mut c.stream, false, why);
-            }
-        };
         if req.text.chars().any(deceptive) {
-            refuse(self, "control or invisible format characters in the text");
+            self.refuse(i, "control or invisible format characters in the text");
             return None;
         }
         // Decision 17: privacy controls are never invoked through the
@@ -335,36 +446,43 @@ impl Queue {
         // script or an indirection (`sh -c`, a variable) gets past this
         // text check; proxy attestation of keyboard-side input is the fix.
         if is_privacy_command(&req.text) {
-            refuse(
-                self,
-                "privacy controls cannot be submitted through the queue",
-            );
+            self.refuse(i, "privacy controls cannot be submitted through the queue");
             return None;
         }
         if let Some(fg) = foreground() {
-            refuse(self, &format!("the foreground is {fg}, not the shell"));
+            self.refuse(i, &format!("the foreground is {fg}, not the shell"));
             return None;
         }
         if !line.marked {
-            refuse(
-                self,
+            self.refuse(
+                i,
                 "the shell sends no prompt markers (OSC 133): line state unknown",
             );
             return None;
         }
-        if !line.clear() {
-            return None;
-        }
+        let clear = line.clear();
+        let principal = match self.grant(i, clear) {
+            None => return None,
+            Some(Err(why)) => {
+                self.refuse(i, &why);
+                return None;
+            }
+            // Checked again just now; the line may have changed meanwhile.
+            Some(Ok(p)) if line.clear() => p,
+            Some(Ok(_)) => {
+                if let Some(c) = self.conns.get_mut(i) {
+                    c.grant = Grant::Unchecked;
+                }
+                return None;
+            }
+        };
         let mut c = self.conns.remove(i)?;
         reply(&mut c.stream, true, "");
         // Typed: not clear again until the next prompt.
         line.at_prompt = false;
         let mut bytes = req.text.into_bytes();
         bytes.push(b'\r');
-        Some(Injection {
-            bytes,
-            principal: req.principal,
-        })
+        Some(Injection { bytes, principal })
     }
 
     fn accept(&mut self) {
@@ -381,6 +499,7 @@ impl Queue {
                 buf: Vec::new(),
                 since: Instant::now(),
                 request: None,
+                grant: Grant::Unchecked,
             });
         }
     }
@@ -401,8 +520,28 @@ fn is_privacy_command(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
     words.windows(2).any(|w| {
         let prog = w[0].rsplit('/').next().unwrap_or(w[0]);
-        prog == "ttx" && matches!(w[1], "untrack" | "track" | "private")
+        prog == "ttx" && matches!(w[1], "untrack" | "track" | "private" | "grant" | "revoke")
     })
+}
+
+/// Run `verifier.check(token, 'x')` on a thread of its own.
+fn spawn_check(
+    verifier: &std::sync::Arc<dyn Verifier>,
+    token: &str,
+) -> std::sync::mpsc::Receiver<Result<Checked, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let verifier = std::sync::Arc::clone(verifier);
+    let token = token.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(verifier.check(&token, 'x'));
+    });
+    rx
+}
+
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 fn read_request(c: &mut Conn) {
@@ -550,5 +689,78 @@ mod tests {
         assert!("ls\u{202e}".chars().any(deceptive));
         assert!("a\u{2028}b".chars().any(deceptive));
         assert!(!"ls -l ü".chars().any(deceptive));
+    }
+
+    struct Stub(u64);
+
+    impl Verifier for Stub {
+        fn check(&self, token: &str, _: char) -> Result<Checked, String> {
+            if token == "good" {
+                Ok(Checked {
+                    principal: "uid1/agent".into(),
+                    expires_unix_ns: self.0,
+                })
+            } else {
+                Err("no such grant".into())
+            }
+        }
+    }
+
+    /// Send `argv` with `grant` to a queue and drive it until it answers.
+    fn exec_with(grant: &str, expires: u64) -> (Option<Submit>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("q.sock");
+        let mut q = Queue::open(&path, std::sync::Arc::new(Stub(expires))).expect("open");
+        let mut client = UnixStream::connect(&path).expect("connect");
+        let msg = Submit {
+            argv: vec!["/bin/true".into()],
+            grant: grant.into(),
+            wait_ms: 5000,
+            ..Submit::default()
+        }
+        .encode_to_vec();
+        client
+            .write_all(&u32::try_from(msg.len()).expect("len").to_le_bytes())
+            .expect("write");
+        client.write_all(&msg).expect("write");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some((req, _)) = q.take_exec(true) {
+                return (Some(req), q.take_refusals());
+            }
+            let refused = q.take_refusals();
+            if !refused.is_empty() {
+                return (None, refused);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the queue never answered");
+    }
+
+    #[test]
+    fn a_grant_is_checked_and_names_the_principal() {
+        let (req, refused) = exec_with("good", u64::MAX);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(req.expect("ran").principal, "uid1/agent");
+    }
+
+    #[test]
+    fn a_missing_unknown_or_expired_grant_is_refused_and_recorded() {
+        let (req, refused) = exec_with("", u64::MAX);
+        assert!(
+            req.is_none() && refused[0].contains("a grant is required"),
+            "{refused:?}"
+        );
+        let (req, refused) = exec_with("bad", u64::MAX);
+        assert!(
+            req.is_none() && refused[0].contains("no such grant"),
+            "{refused:?}"
+        );
+        // Checked once, then expired by the time it would be used.
+        let (req, refused) = exec_with("good", 1);
+        assert!(
+            req.is_none() && refused[0].contains("expired"),
+            "{refused:?}"
+        );
     }
 }

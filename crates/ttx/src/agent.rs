@@ -76,7 +76,10 @@ pub fn run() -> anyhow::Result<i32> {
         subtype: 0,
         proxy_pid: std::process::id(),
     })));
-    let mut queue = Queue::open(&queue::socket_path(&id.to_string()))?;
+    let mut queue = Queue::open(
+        &queue::socket_path(&id.to_string()),
+        std::sync::Arc::new(crate::grant::Daemon),
+    )?;
     eprintln!("ttx: agent terminal {id} on pts{index}");
     let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
     set_nonblocking(master.as_raw_fd())?;
@@ -261,7 +264,15 @@ pub fn run() -> anyhow::Result<i32> {
             pending.drain(..n);
         }
 
-        if let Some((req, mut client)) = queue.take_exec(running.is_none()) {
+        let next = queue.take_exec(running.is_none());
+        for why in queue.take_refusals() {
+            spool.record(frame(Body::Marker(v1::Marker {
+                kind: "refused".into(),
+                reason: why,
+                ..v1::Marker::default()
+            })));
+        }
+        if let Some((req, mut client)) = next {
             match start(&req, slave.as_raw_fd(), master.as_raw_fd(), &env) {
                 Ok(started) => {
                     // Untracked: that something ran is kept, not what.

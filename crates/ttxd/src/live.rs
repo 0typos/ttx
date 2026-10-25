@@ -466,6 +466,14 @@ pub fn in_foreground(pid: u32) -> bool {
     parse_stat(pid, &stat).is_some_and(|p| p.tpgid != 0 && p.tpgid == p.pgid)
 }
 
+/// When `pid` started, in clock ticks since boot: with the pid, which
+/// process it is (a reused pid starts later).
+pub fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 /// The real uid of `pid`.
 pub fn uid_of(pid: u32) -> Option<u32> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;

@@ -106,7 +106,10 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
 
     let raw = outer.as_ref().map(RawMode::enter).transpose();
     // The queue is a convenience: without it the terminal still works.
-    let queue = match Queue::open(&queue::socket_path(&id.to_string())) {
+    let queue = match Queue::open(
+        &queue::socket_path(&id.to_string()),
+        std::sync::Arc::new(crate::grant::Daemon),
+    ) {
         Ok(q) => Some(q),
         Err(e) => {
             eprintln!("ttx: no submission queue: {e:#}");
@@ -144,6 +147,7 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
             }
         },
         last_keyboard: false,
+        typed_at: None,
         paused: false,
     };
     let status = match raw {
@@ -212,6 +216,8 @@ struct Relay {
     control: Option<Control>,
     /// The most recent input came from the keyboard (not the queue).
     last_keyboard: bool,
+    /// When the last return was typed, in boot ns.
+    typed_at: Option<u64>,
     /// Untracked by the daemon: bytes are relayed but not recorded.
     paused: bool,
     /// Input admitted but not yet taken by the slave.
@@ -381,6 +387,12 @@ impl Relay {
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };
                 self.last_keyboard && control::in_group(arg, fg)
             }
+            control::ATTEST_STRICT => {
+                // SAFETY: as above.
+                let fg = unsafe { libc::tcgetpgrp(self.master()) };
+                self.last_keyboard
+                    && control::typed_command(arg, fg, self.shell_pgrp, self.typed_at)
+            }
             control::PAUSE | control::RESUME => {
                 let pause = op == control::PAUSE;
                 if pause != self.paused {
@@ -422,12 +434,23 @@ impl Relay {
             };
             (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&now.as_str())).then_some(now)
         };
-        let Some(inj) = q.service(&mut self.line, foreground) else {
+        let inj = q.service(&mut self.line, foreground);
+        // Refusals go on the record (DISCOVERY 92: "refused with a recorded
+        // reason").
+        for why in q.take_refusals() {
+            self.spool.record(frame(Body::Marker(v1::Marker {
+                kind: "refused".into(),
+                reason: why,
+                ..v1::Marker::default()
+            })));
+        }
+        let Some(inj) = inj else {
             return;
         };
         let len = u32::try_from(inj.bytes.len()).unwrap_or(u32::MAX);
         self.pending.extend_from_slice(&inj.bytes);
         self.last_keyboard = false;
+        self.typed_at = None;
         self.spool.record(frame(Body::Input(v1::Input {
             total: len,
             len,
@@ -448,6 +471,14 @@ impl Relay {
         // return, so a program cannot provoke one to pass as typing.
         if data.iter().any(|&b| b == b'\r' || b == b'\n') {
             self.last_keyboard = true;
+            // Only a return submitted to the shell itself (it holds the
+            // foreground, decision 25b) dates a typed command: a return
+            // typed to a running program must not vouch for what that
+            // program starts next.
+            // SAFETY: tcgetpgrp on the master reports the foreground.
+            let fg = unsafe { libc::tcgetpgrp(self.master()) };
+            self.typed_at =
+                (u32::try_from(fg).ok() == Some(self.shell_pgrp)).then(control::boot_ns);
         }
         self.line.keys();
         self.note_state();
@@ -552,7 +583,9 @@ fn argv(command: &[String]) -> anyhow::Result<Vec<CString>> {
 pub(crate) fn env(id: Id) -> anyhow::Result<Vec<CString>> {
     let mut out = Vec::new();
     for (k, v) in std::env::vars_os() {
-        if k == "TTX_TERMINAL" {
+        // The grant is a bearer secret: the shell and its children never
+        // inherit it.
+        if k == "TTX_TERMINAL" || k == "TTX_GRANT" {
             continue;
         }
         let mut kv = k.as_bytes().to_vec();

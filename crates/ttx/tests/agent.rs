@@ -9,16 +9,19 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
+mod common;
+
 /// Start `ttx shell --agent` and wait for its socket; returns it with its id.
 #[expect(
     clippy::zombie_processes,
     reason = "returned to the caller, which waits on it"
 )]
-fn agent(spool: &Path, runtime: &Path, stdout: Stdio) -> (Child, String) {
+fn agent(spool: &Path, runtime: &Path, d: &common::Daemon, stdout: Stdio) -> (Child, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["shell", "--agent"])
         .env("TTX_SPOOL", spool)
         .env("XDG_RUNTIME_DIR", runtime)
+        .env("TTX_SOCKET", &d.socket)
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(Stdio::null())
@@ -41,9 +44,17 @@ fn agent(spool: &Path, runtime: &Path, stdout: Stdio) -> (Child, String) {
     }
 }
 
-fn run_in(runtime: &Path, dir: &Path, id: &str, argv: &[&str]) -> std::process::Output {
+fn run_in(
+    runtime: &Path,
+    d: &common::Daemon,
+    dir: &Path,
+    id: &str,
+    argv: &[&str],
+) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["run", "--principal", "agent-9", id, "--"])
+        .args(["run", id, "--"])
+        .env("TTX_SOCKET", &d.socket)
+        .env("TTX_GRANT", &d.token)
         .args(argv)
         .current_dir(dir)
         .env("XDG_RUNTIME_DIR", runtime)
@@ -56,10 +67,11 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
+    let daemon = common::daemon(tmp.path(), "agent-9");
     let work = tmp.path().join("work");
     std::fs::create_dir(&work).expect("mkdir");
-    let (agent, id) = agent(&spool, &runtime, Stdio::piped());
-    let run = |argv: &[&str]| run_in(&runtime, tmp.path(), &id, argv);
+    let (agent, id) = agent(&spool, &runtime, &daemon, Stdio::piped());
+    let run = |argv: &[&str]| run_in(&runtime, &daemon, tmp.path(), &id, argv);
 
     // Exact argv: no shell between, so `$((1+1))` stays as typed; and the
     // agent's pty is the command's controlling terminal.
@@ -92,7 +104,7 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
         .arg(work.join("x.sh"))
         .status()
         .expect("chmod");
-    let rel = run_in(&runtime, &work, &id, &["./x.sh"]);
+    let rel = run_in(&runtime, &daemon, &work, &id, &["./x.sh"]);
     assert_eq!(
         rel.status.code(),
         Some(5),
@@ -150,7 +162,7 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     let commands = String::from_utf8_lossy(&commands.stdout);
     assert!(
         commands.lines().any(|l| l.contains("     3  exec-argv")
-            && l.contains("[agent-9]")
+            && l.contains(&format!("[{}]", common::principal("agent-9")))
             && l.contains("sh -c")),
         "{commands}"
     );
@@ -158,11 +170,11 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     assert_eq!(
         kinds[..6],
         [
-            "submit agent-9".to_owned(),
+            format!("submit {}", common::principal("agent-9")),
             format!("exec {:?}", ["sh", "-c", script, "x", "$((1+1))"]),
             "output arg=".to_owned(),
             "exit 0x300".to_owned(),
-            "submit agent-9".to_owned(),
+            format!("submit {}", common::principal("agent-9")),
             format!("exec {:?}", ["/bin/true"]),
         ]
     );
@@ -173,10 +185,13 @@ fn a_command_that_ignores_the_hangup_does_not_keep_the_terminal_open() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
-    let (mut agent, id) = agent(&spool, &runtime, Stdio::null());
+    let daemon = common::daemon(tmp.path(), "agent-9");
+    let (mut agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
     let mut client = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["run", &id, "--", "sh", "-c", "trap '' HUP; sleep 600"])
         .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_GRANT", &daemon.token)
         .stdout(Stdio::null())
         .spawn()
         .expect("ttx run");
@@ -203,7 +218,8 @@ fn env_overrides_apply_and_the_last_value_wins() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
-    let (agent, id) = agent(&spool, &runtime, Stdio::piped());
+    let daemon = common::daemon(tmp.path(), "agent-9");
+    let (agent, id) = agent(&spool, &runtime, &daemon, Stdio::piped());
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args([
             "run",
@@ -216,6 +232,8 @@ fn env_overrides_apply_and_the_last_value_wins() {
         ])
         .args(["sh", "-c", "echo \"[$GREETING]\""])
         .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_GRANT", &daemon.token)
         .output()
         .expect("ttx run");
     assert_eq!(out.status.code(), Some(0));
@@ -230,10 +248,13 @@ fn a_run_that_goes_away_cancels_its_command() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
-    let (mut agent, id) = agent(&spool, &runtime, Stdio::null());
+    let daemon = common::daemon(tmp.path(), "agent-9");
+    let (mut agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
     let mut client = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["run", &id, "--", "sleep", "600"])
         .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_GRANT", &daemon.token)
         .spawn()
         .expect("ttx run");
     // Wait until the command is recorded as started, then drop the client.
@@ -254,6 +275,8 @@ fn a_run_that_goes_away_cancels_its_command() {
     let next = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["run", "--wait", "5", &id, "--", "/bin/true"])
         .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_GRANT", &daemon.token)
         .output()
         .expect("ttx run");
     assert_eq!(next.status.code(), Some(0));
@@ -298,4 +321,52 @@ fn exits_and_execs(dir: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+#[test]
+fn without_a_valid_grant_nothing_runs_and_the_refusal_is_recorded() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("run");
+    let daemon = common::daemon(tmp.path(), "agent-9");
+    let (agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
+    let run = |grant: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .args(["run", &id, "--", "/bin/true"])
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("TTX_SOCKET", &daemon.socket)
+            .env("TTX_GRANT", grant)
+            .output()
+            .expect("ttx run")
+    };
+    let none = run("");
+    assert_eq!(none.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("a grant is required"));
+    let bogus = run("0123456789abcdef");
+    assert!(String::from_utf8_lossy(&bogus.stderr).contains("no such grant"));
+    assert_eq!(run(&daemon.token).status.code(), Some(0), "the grant holds");
+    // Expiry is the queue's own unit test (a stub verifier, no clock).
+
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(i32::try_from(agent.id()).expect("pid"), libc::SIGTERM) };
+    let mut agent = agent;
+    agent.wait().expect("wait");
+    let mut refused = 0;
+    for e in std::fs::read_dir(spool.join(&id)).expect("spool") {
+        let p = e.expect("entry").path();
+        if p.extension().is_some_and(|x| x == "seg") {
+            for f in Reader::open(&p).expect("open").map_while(Result::ok) {
+                if let Ok(v1::Frame {
+                    body: Some(Body::Marker(m)),
+                    ..
+                }) = ttx_frame::decode(&f)
+                    && m.kind == "refused"
+                {
+                    assert!(!m.reason.contains(&daemon.token), "the token stays secret");
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(refused, 2);
 }

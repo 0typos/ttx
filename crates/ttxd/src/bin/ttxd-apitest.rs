@@ -4,8 +4,14 @@
 // The helper uses only the server and an empty model; the rest of the
 // live module is dead code here by design.
 #[allow(dead_code)]
+#[path = "../grants.rs"]
+mod grants;
+#[allow(dead_code)]
 #[path = "../live.rs"]
 mod live;
+#[allow(dead_code)]
+#[path = "../proxyctl.rs"]
+mod proxyctl;
 #[allow(dead_code)]
 #[path = "../server.rs"]
 mod server;
@@ -18,7 +24,38 @@ use std::sync::{Arc, Mutex};
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).expect("socket path");
     let live = Arc::new(Mutex::new(live::Live::default()));
-    server::spawn(std::path::Path::new(&path), live, None)?;
+    let grants = Arc::new(Mutex::new(grants::Grants::default()));
+    // `--grant NAME`: issue a test grant any proxy of this uid may check
+    // (the daemon itself never issues one), and print its token.
+    let args: Vec<String> = std::env::args().collect();
+    // `--ttl SECS`: the test grant's lifetime (default an hour).
+    let ttl: u32 = args
+        .iter()
+        .position(|a| a == "--ttl")
+        .and_then(|i| args.get(i + 1))
+        .map_or(Ok(3600), |t| t.parse())?;
+    if let Some(name) = args
+        .iter()
+        .position(|a| a == "--grant")
+        .and_then(|i| args.get(i + 1))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let (_, token) = grants
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .issue_for_tests(
+                // SAFETY: getuid cannot fail.
+                unsafe { libc::getuid() },
+                name,
+                ttl,
+                u64::try_from(now)?,
+            )
+            .map_err(anyhow::Error::msg)?;
+        println!("{token}");
+    }
+    server::spawn(std::path::Path::new(&path), live, None, grants)?;
     loop {
         std::thread::park();
     }

@@ -11,7 +11,7 @@ use ttx_proxy::queue::socket_path;
 
 /// `ttx submit`.
 pub fn submit(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx submit [--principal NAME] [--wait SECS] <terminal id> <text...>";
+    let usage = "usage: ttx submit [--wait SECS] <terminal id> <text...>";
     let (mut req, rest) = flags(args)?;
     let [terminal, words @ ..] = rest else {
         anyhow::bail!(usage);
@@ -26,11 +26,11 @@ pub fn submit(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// `ttx run [--principal NAME] [--wait SECS] <terminal id> -- <argv...>`:
+/// `ttx run [--wait SECS] <terminal id> -- <argv...>`:
 /// execute an exact argv on an agent-owned terminal, wait for it, and
 /// leave with its exit code.
 pub fn run(args: &[String]) -> anyhow::Result<i32> {
-    let usage = "usage: ttx run [--principal NAME] [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>";
+    let usage = "usage: ttx run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>";
     let (mut req, rest) = flags(args)?;
     let [terminal, sep, argv @ ..] = rest else {
         anyhow::bail!(usage);
@@ -56,17 +56,15 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
 
 fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String])> {
     let mut req = Submit {
-        principal: std::env::var("TTX_PRINCIPAL").unwrap_or_else(|_| "local".into()),
+        // The bearer grant, from the environment only (an argument would be
+        // world-readable and recorded); the principal is the grant's.
+        grant: std::env::var("TTX_GRANT").unwrap_or_default(),
         wait_ms: 10_000,
         ..Submit::default()
     };
     let mut rest = args;
     loop {
         match rest {
-            [flag, v, more @ ..] if flag == "--principal" => {
-                req.principal.clone_from(v);
-                rest = more;
-            }
             [flag, v, more @ ..] if flag == "--env" => {
                 anyhow::ensure!(v.contains('='), "--env takes NAME=value");
                 req.env.push(v.clone());

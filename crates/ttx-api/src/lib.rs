@@ -24,6 +24,11 @@ pub mod proxy {
     /// Is the process `arg` in the owned terminal's foreground, with the
     /// terminal's last submitted line typed at its keyboard?
     pub const ATTEST: u8 = b'a';
+    /// Strictly: is the process `arg` a command of the terminal's shell,
+    /// typed at its keyboard, leading its own foreground group and started
+    /// after the last return typed there? (An agent the human started, and
+    /// its children, are not.)
+    pub const ATTEST_STRICT: u8 = b's';
     /// The terminal was untracked: stop recording (answer 1 once stopped).
     pub const PAUSE: u8 = b'p';
     /// The terminal was tracked again: resume recording.

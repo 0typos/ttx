@@ -4,7 +4,7 @@
 //!                               recorded terminal
 //!   ttx shell --agent           an agent-owned terminal: no shell, `ttx run`
 //!                               executes exact argv on it
-//!   ttx run [--principal N] <terminal> -- <argv...>
+//!   ttx run <terminal> -- <argv...>
 //!                               execute on an agent-owned terminal, leave
 //!                               with its exit code
 //!   ttx index [--db P] <dir>... render terminals' output into the search index
@@ -16,8 +16,12 @@
 //!   ttx assert [--db P] retract <assertion> [reason]
 //!                               withdraw a correction (it stays on record)
 //!   ttx assertions [--db P]     every correction made, with ids
-//!   ttx submit [--principal N] [--wait S] <terminal> <text...>
+//!   ttx submit [--wait S] <terminal> <text...>
 //!                               type a line into an owned terminal when clear
+//!   ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name>
+//!                               issue a grant from your keyboard; prints the
+//!                               token an agent sets as TTX_GRANT
+//!   ttx grants | ttx revoke <id>
 //!   ttx untrack [ptsN] [why]    stop capturing a terminal (your own by default)
 //!   ttx track [ptsN]            resume it
 //!   ttx export <terminal dir>   the recording as an asciicast v2, to stdout
@@ -37,6 +41,7 @@
 mod agent;
 mod client;
 mod export;
+mod grant;
 mod ingest;
 mod shell;
 mod submit;
@@ -70,6 +75,9 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "assert" => ingest::assert(rest),
         [cmd, rest @ ..] if cmd == "assertions" => ingest::assertions(rest),
         [cmd, rest @ ..] if cmd == "submit" => submit::submit(rest),
+        [cmd, rest @ ..] if cmd == "grant" => grant::grant(rest),
+        [cmd, rest @ ..] if cmd == "grants" => grant::grants(rest),
+        [cmd, rest @ ..] if cmd == "revoke" => grant::revoke(rest),
         [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(false, rest),
         [cmd, rest @ ..] if cmd == "track" => client::set_tracking(true, rest),
         [cmd, rest @ ..] if cmd == "export" => export::export(rest),
@@ -86,7 +94,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--principal NAME] [--wait SECS] <terminal> <text...> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx untrack [ptsN] [reason] | ttx track [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

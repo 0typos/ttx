@@ -10,11 +10,15 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
-fn submit(runtime: &std::path::Path, args: &[&str]) -> std::process::Output {
+mod common;
+
+fn submit(runtime: &std::path::Path, d: &common::Daemon, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
         .arg("submit")
         .args(args)
         .env("XDG_RUNTIME_DIR", runtime)
+        .env("TTX_SOCKET", &d.socket)
+        .env("TTX_GRANT", &d.token)
         .output()
         .expect("run ttx submit")
 }
@@ -24,9 +28,11 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
+    let daemon = common::daemon(tmp.path(), "agent-7");
     let mut shell = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["shell", "bash", "--norc", "--noprofile", "-i"])
         .env("TTX_SPOOL", &spool)
+        .env("TTX_SOCKET", &daemon.socket)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("PS1", "\\[\\e]133;A\\a\\]$ \\[\\e]133;B\\a\\]")
         .env("PS0", "\\e]133;C\\a")
@@ -55,23 +61,20 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     };
     std::thread::sleep(Duration::from_millis(500));
 
-    let typed = submit(
-        &runtime,
-        &["--principal", "agent-7", &id, "echo queued-$((6*7))"],
-    );
+    let typed = submit(&runtime, &daemon, &[&id, "echo queued-$((6*7))"]);
     assert!(
         typed.status.success(),
         "{}",
         String::from_utf8_lossy(&typed.stderr)
     );
-    let typed = submit(&runtime, &[&id, "sleep 2"]);
+    let typed = submit(&runtime, &daemon, &[&id, "sleep 2"]);
     assert!(
         typed.status.success(),
         "{}",
         String::from_utf8_lossy(&typed.stderr)
     );
     std::thread::sleep(Duration::from_millis(500));
-    let refused = submit(&runtime, &["--wait", "0.2", &id, "echo never"]);
+    let refused = submit(&runtime, &daemon, &["--wait", "0.2", &id, "echo never"]);
     assert!(!refused.status.success());
     let why = String::from_utf8_lossy(&refused.stderr);
     assert!(why.contains("the foreground is sleep"), "{why}");
@@ -101,7 +104,11 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         }
     }
     assert_eq!(queued.len(), 2);
-    assert_eq!(queued[0].0, "agent-7");
+    assert_eq!(
+        queued[0].0,
+        common::principal("agent-7"),
+        "the grant names the principal"
+    );
     assert_eq!(queued[0].1, b"echo queued-$((6*7))\r");
 
     // Indexed, the queued line is a command attributed to its principal.
@@ -126,9 +133,10 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     ]);
     let commands = ttx(&["commands".as_ref(), "--db".as_ref(), db.as_os_str()]);
     assert!(
-        commands
-            .lines()
-            .any(|l| l.contains("[agent-7]") && l.ends_with("echo queued-$((6*7))")),
+        commands.lines().any(
+            |l| l.contains(&format!("[{}]", common::principal("agent-7")))
+                && l.ends_with("echo queued-$((6*7))")
+        ),
         "{commands}"
     );
 }

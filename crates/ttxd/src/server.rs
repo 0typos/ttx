@@ -11,7 +11,13 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
-use ttx_api::v1::{ListTerminalsReply, ListTerminalsRequest, SetTrackingReply, SetTrackingRequest};
+use ttx_api::v1::{
+    CheckGrantReply, CheckGrantRequest, IssueGrantRequest, ListGrantsReply, ListGrantsRequest,
+    ListTerminalsReply, ListTerminalsRequest, RevokeGrantReply, RevokeGrantRequest,
+    SetTrackingReply, SetTrackingRequest,
+};
+
+use ttx_frame::v1 as frame;
 
 use crate::live::Live;
 use crate::sockets::Sockets;
@@ -37,6 +43,8 @@ pub struct TrackRequest {
 pub struct Tracking {
     pub untracked: Arc<Mutex<std::collections::HashSet<u64>>>,
     pub requests: std::sync::mpsc::Sender<TrackRequest>,
+    /// Grant issues and revocations, for the host segment.
+    pub audit: std::sync::mpsc::Sender<frame::Marker>,
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -49,6 +57,7 @@ struct Service {
     /// snapshot at a time instead of each taking a blocking thread.
     sockets: tokio::sync::Mutex<Option<(Instant, Arc<Sockets>)>>,
     tracking: Option<Tracking>,
+    grants: Arc<Mutex<crate::grants::Grants>>,
 }
 
 impl Service {
@@ -127,6 +136,113 @@ impl Ttxd for Service {
         let index = changed.first().copied().unwrap_or(-1);
         Ok(Response::new(SetTrackingReply { index, changed }))
     }
+    async fn issue_grant(
+        &self,
+        request: Request<IssueGrantRequest>,
+    ) -> Result<Response<ttx_api::v1::Grant>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let req = request.into_inner();
+        let live = Arc::clone(&self.live);
+        // Deciding asks a proxy and reads /proc: off the async thread.
+        let (proxy, issuer) =
+            tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, req.proxy_pid))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))??;
+        let now = now_unix_ns();
+        // The grant belongs to the user whose proxy it is for (root may
+        // issue one for a user's terminal; the user checks and revokes it).
+        let owner = crate::live::uid_of(proxy.pid)
+            .ok_or_else(|| Status::not_found("the proxy has gone"))?;
+        let (g, token) = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .issue(
+                owner,
+                &req.name,
+                &req.bits,
+                req.ttl_secs,
+                proxy,
+                issuer,
+                now,
+            )
+            .map_err(Status::invalid_argument)?;
+        self.audit(
+            uid,
+            &format!(
+                "grant {} issued: {} holds {} on proxy {} for {} s, by {}",
+                g.id, g.principal, g.bits, g.proxy.pid, req.ttl_secs, g.issuer
+            ),
+        );
+        let mut reply = to_api(&g);
+        reply.token = token;
+        Ok(Response::new(reply))
+    }
+
+    async fn revoke_grant(
+        &self,
+        request: Request<RevokeGrantRequest>,
+    ) -> Result<Response<RevokeGrantReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let id = <[u8; 16]>::try_from(request.into_inner().id.as_slice())
+            .map(ttx_id::Id::from_bytes)
+            .map_err(|_| Status::invalid_argument("a grant id is 16 bytes"))?;
+        let g = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .revoke(id, uid)
+            .map_err(Status::permission_denied)?;
+        self.audit(uid, &format!("grant {} revoked ({})", g.id, g.principal));
+        Ok(Response::new(RevokeGrantReply {}))
+    }
+
+    async fn list_grants(
+        &self,
+        request: Request<ListGrantsRequest>,
+    ) -> Result<Response<ListGrantsReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let grants = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .list(uid, now_unix_ns())
+            .iter()
+            .map(to_api)
+            .collect();
+        Ok(Response::new(ListGrantsReply { grants }))
+    }
+
+    async fn check_grant(
+        &self,
+        request: Request<CheckGrantRequest>,
+    ) -> Result<Response<CheckGrantReply>, Status> {
+        // Only the proxy the grant names may check it: the caller, by pid,
+        // start time, and uid.
+        let (uid, pid) = caller(&request)?;
+        let me = crate::grants::Proxy {
+            pid,
+            start: crate::live::start_ticks(pid)
+                .ok_or_else(|| Status::permission_denied("the caller has gone"))?,
+        };
+        let req = request.into_inner();
+        let bit = req
+            .bit
+            .chars()
+            .next()
+            .ok_or_else(|| Status::invalid_argument("which bit"))?;
+        let grants = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?;
+        let g = grants
+            .check(&req.token, bit, me, uid, now_unix_ns())
+            .map_err(Status::permission_denied)?;
+        Ok(Response::new(CheckGrantReply {
+            principal: g.principal.clone(),
+            expires_unix_ns: g.expires_unix_ns,
+        }))
+    }
 }
 
 impl Service {
@@ -140,7 +256,12 @@ impl Service {
 
 /// Bind `path` (replacing a stale socket), make it connectable by every
 /// local user, and serve until the process exits.
-pub fn spawn(path: &Path, live: SharedLive, tracking: Option<Tracking>) -> anyhow::Result<()> {
+pub fn spawn(
+    path: &Path,
+    live: SharedLive,
+    tracking: Option<Tracking>,
+    grants: Arc<Mutex<crate::grants::Grants>>,
+) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -175,6 +296,7 @@ pub fn spawn(path: &Path, live: SharedLive, tracking: Option<Tracking>) -> anyho
                         live,
                         sockets: tokio::sync::Mutex::new(None),
                         tracking,
+                        grants,
                     }))
                     .serve_with_incoming(UnixListenerStream::new(listener))
                     .await;
@@ -185,4 +307,122 @@ pub fn spawn(path: &Path, live: SharedLive, tracking: Option<Tracking>) -> anyho
         })
         .context("spawn api thread")?;
     Ok(())
+}
+
+impl Service {
+    /// Record a grant change in the host segment, through the drain loop.
+    fn audit(&self, uid: u32, what: &str) {
+        if let Some(t) = &self.tracking {
+            let _ = t.audit.send(frame::Marker {
+                kind: "grant".into(),
+                tty: None,
+                uid,
+                reason: what.to_owned(),
+            });
+        }
+    }
+}
+
+/// The caller's uid and pid, from its socket credentials.
+fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
+    let cred = request
+        .extensions()
+        .get::<tonic::transport::server::UdsConnectInfo>()
+        .and_then(|i| i.peer_cred)
+        .ok_or_else(|| Status::permission_denied("no peer credentials"))?;
+    let pid = cred
+        .pid()
+        .and_then(|p| u32::try_from(p).ok())
+        .ok_or_else(|| Status::permission_denied("no peer pid"))?;
+    Ok((cred.uid(), pid))
+}
+
+/// Who may issue a grant, and for which proxy. Root names any proxy. Anyone
+/// else issues only from an owned terminal whose proxy attests, strictly,
+/// that the issuing command was typed at its keyboard as a command of its
+/// own (decision 19: not an agent the human started), and only for a proxy
+/// of their own uid.
+fn issuer_of(
+    live: &SharedLive,
+    uid: u32,
+    pid: u32,
+    wanted: u32,
+) -> Result<(crate::grants::Proxy, String), Status> {
+    let proxy = |pid: u32| {
+        crate::live::start_ticks(pid)
+            .map(|start| crate::grants::Proxy { pid, start })
+            .ok_or_else(|| Status::not_found(format!("no process {pid}")))
+    };
+    let (own_proxy, index) = {
+        let live = live
+            .lock()
+            .map_err(|_| Status::internal("live model poisoned"))?;
+        let own = live.ctty_of(pid);
+        (
+            own.and_then(|(ptr, _)| live.owner_proxy(ptr)),
+            own.map_or(-1, |(_, i)| i),
+        )
+    };
+    if uid == 0 {
+        let target = if wanted != 0 {
+            wanted
+        } else {
+            own_proxy.unwrap_or(0)
+        };
+        if target == 0 {
+            return Err(Status::invalid_argument("name the proxy (--proxy PID)"));
+        }
+        return Ok((proxy(target)?, "root".into()));
+    }
+    let own = own_proxy.ok_or_else(|| {
+        Status::permission_denied("grants are issued from a terminal under `ttx shell`")
+    })?;
+    // The issuing process must be the ttx binary its proxy runs: an agent
+    // that calls the API itself is not the human's `ttx grant`.
+    if !same_exe(pid, own) {
+        return Err(Status::permission_denied(
+            "this program is not the ttx your terminal's proxy runs (grants are issued by \
+             `ttx grant` typed at the terminal; after a ttx upgrade, start a new `ttx shell`)",
+        ));
+    }
+    if crate::proxyctl::ask(own, ttx_api::proxy::ATTEST_STRICT, pid) != Some(true) {
+        return Err(Status::permission_denied(
+            "your terminal's proxy does not attest that you typed this command yourself",
+        ));
+    }
+    let target = if wanted != 0 { wanted } else { own };
+    let is_proxy =
+        std::fs::read_to_string(format!("/proc/{target}/comm")).is_ok_and(|c| c.trim() == "ttx");
+    if !is_proxy || crate::live::uid_of(target) != Some(uid) {
+        return Err(Status::permission_denied(format!(
+            "{target} is not a ttx proxy of yours"
+        )));
+    }
+    Ok((proxy(target)?, format!("uid {uid} on pts{index}")))
+}
+
+/// Whether two processes run the same executable file (device and inode).
+fn same_exe(a: u32, b: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let exe = |p: u32| std::fs::metadata(format!("/proc/{p}/exe")).map(|m| (m.dev(), m.ino()));
+    matches!((exe(a), exe(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+fn to_api(g: &crate::grants::Grant) -> ttx_api::v1::Grant {
+    ttx_api::v1::Grant {
+        id: g.id.to_bytes().to_vec(),
+        token: String::new(),
+        principal: g.principal.clone(),
+        bits: g.bits.clone(),
+        proxy_pid: g.proxy.pid,
+        expires_unix_ns: g.expires_unix_ns,
+        issuer: g.issuer.clone(),
+        revoked: g.revoked,
+    }
+}
+
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }

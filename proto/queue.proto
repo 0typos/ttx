@@ -10,7 +10,7 @@ package ttx.queue.v1;
 message Submit {
   // One line, without the return; control characters are refused.
   string text = 1;
-  // Who is asking, recorded with the input (decision 25c).
+  // Ignored: the grant names the principal (decision 19).
   string principal = 2;
   // How long to wait for a clear line before refusing.
   uint32 wait_ms = 3;
@@ -20,6 +20,10 @@ message Submit {
   string cwd = 5;
   // `NAME=value` pairs set for the command on top of the proxy's own.
   repeated string env = 6;
+  // The bearer grant (`ttx grant`, from TTX_GRANT): the proxy has the
+  // daemon check it, for this terminal and the `x` bit, before it types or
+  // runs anything, and again just before.
+  string grant = 7;
 }
 
 message Reply {

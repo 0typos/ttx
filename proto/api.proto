@@ -1,7 +1,5 @@
-// ttxd's control API, version 1, served over a Unix socket. Read-only for
-// now: the live picture of terminals and processes the daemon has derived
-// from observed events. Grants and principal scoping arrive with the
-// arbiter (build step 6).
+// ttxd's control API, version 1, served over a Unix socket: the live
+// picture of terminals and processes, tracking changes, and grants.
 syntax = "proto3";
 
 package ttx.api.v1;
@@ -13,6 +11,61 @@ service Ttxd {
   // track`). Allowed to root and to the uid owning the terminal's device;
   // a marker frame records who and why.
   rpc SetTracking(SetTrackingRequest) returns (SetTrackingReply);
+  // Grants (decision 19): a bearer token naming a principal and the bits it
+  // holds on one owned terminal (its proxy), until it expires or is
+  // revoked. Issued by a keyboard-attested human, or root; checked by the
+  // proxy before it types or runs anything for the holder.
+  rpc IssueGrant(IssueGrantRequest) returns (Grant);
+  rpc RevokeGrant(RevokeGrantRequest) returns (RevokeGrantReply);
+  rpc ListGrants(ListGrantsRequest) returns (ListGrantsReply);
+  rpc CheckGrant(CheckGrantRequest) returns (CheckGrantReply);
+}
+
+message IssueGrantRequest {
+  // A name for the holder; the principal is derived under the issuer
+  // (`uid1000/claude`), so a holder cannot pass for another.
+  string name = 1;
+  // `x` (submit) and `r` (history); `w` and `l` are reserved.
+  string bits = 2;
+  uint32 ttl_secs = 3;
+  // The proxy whose terminal the grant is for; 0 for the caller's own.
+  uint32 proxy_pid = 4;
+}
+
+message Grant {
+  bytes id = 1;
+  // The secret, returned once at issue and never stored.
+  string token = 2;
+  string principal = 3;
+  string bits = 4;
+  uint32 proxy_pid = 5;
+  uint64 expires_unix_ns = 6;
+  // Who issued it: "uid N on ptsM" or "root".
+  string issuer = 7;
+  bool revoked = 8;
+}
+
+message RevokeGrantRequest {
+  bytes id = 1;
+}
+
+message RevokeGrantReply {}
+
+message ListGrantsRequest {}
+
+message ListGrantsReply {
+  repeated Grant grants = 1;
+}
+
+message CheckGrantRequest {
+  string token = 1;
+  // The bit the caller is about to use: "x".
+  string bit = 2;
+}
+
+message CheckGrantReply {
+  string principal = 1;
+  uint64 expires_unix_ns = 2;
 }
 
 message SetTrackingRequest {

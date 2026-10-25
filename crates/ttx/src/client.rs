@@ -12,7 +12,7 @@ use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{ListTerminalsRequest, Process, SetTrackingRequest, Terminal};
 
 /// Run `f` against the daemon on a fresh connection.
-fn with_daemon<T>(
+pub(crate) fn with_daemon<T>(
     f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()

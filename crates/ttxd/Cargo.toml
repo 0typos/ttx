@@ -16,6 +16,7 @@ ttx-id = { path = "../ttx-id" }
 ttx-log = { path = "../ttx-log" }
 ttx-model = { path = "../ttx-model" }
 anyhow = "1"
+blake3 = "1"
 libc = "0.2"
 tokio = { version = "1", features = ["rt", "net", "sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
