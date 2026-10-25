@@ -18,6 +18,7 @@ mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,6 +65,13 @@ fn main() -> anyhow::Result<()> {
     }
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
+    // Two daemons on one pin directory would drain each other's rings.
+    let _pins_lock = match opts.pin_dir.as_deref() {
+        Some(dir) => {
+            Some(lock_pins(Path::new(PIN_LOCK_DIR), dir).context("lock the pin directory")?)
+        }
+        None => None,
+    };
     let (mut cap, took_over) = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
@@ -760,6 +768,38 @@ fn capture(
     Ok((cap, false))
 }
 
+/// An exclusive lock, held for the daemon's life, on the pin directory
+/// `pins`, kept as a file in `lock_dir` (bpffs holds only BPF objects).
+/// Refuses when another daemon holds it.
+/// Where pin-directory locks live, whatever socket path is in use.
+const PIN_LOCK_DIR: &str = "/run/ttx";
+
+fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(lock_dir).with_context(|| format!("create {}", lock_dir.display()))?;
+    // `/sys/fs/bpf/ttx` and `/sys/fs/bpf/ttx/` are one directory.
+    let pins: PathBuf = pins.components().collect();
+    let key = ttx_bpf::loader::object_id(pins.as_os_str().as_encoded_bytes());
+    let path = lock_dir.join(format!("pins-{key:016x}.lock"));
+    // Root's alone: anyone able to open it could hold the lock and keep the
+    // daemon from starting.
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: flock on a descriptor we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        anyhow::bail!(
+            "another ttxd is using the pin directory {} (lock {})",
+            pins.display(),
+            path.display()
+        );
+    }
+    Ok(file)
+}
+
 fn lock(live: &SharedLive) -> anyhow::Result<std::sync::MutexGuard<'_, Live>> {
     live.lock()
         .map_err(|_| anyhow::anyhow!("live model poisoned"))
@@ -776,5 +816,25 @@ fn install_signals() {
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: on_stop only touches an atomic.
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_daemon_on_the_same_pin_directory_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pins = Path::new("/sys/fs/bpf/ttx");
+        let first = lock_pins(tmp.path(), pins).expect("first");
+        let err = lock_pins(tmp.path(), pins).expect_err("second");
+        assert!(format!("{err:#}").contains("another ttxd"));
+        // Another pin directory is another lock.
+        lock_pins(tmp.path(), Path::new("/sys/fs/bpf/other")).expect("other");
+        // The same directory spelled with a trailing slash is the same lock.
+        assert!(lock_pins(tmp.path(), Path::new("/sys/fs/bpf/ttx/")).is_err());
+        drop(first);
+        lock_pins(tmp.path(), pins).expect("free again");
     }
 }

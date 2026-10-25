@@ -215,7 +215,7 @@ fn an_unmarked_bash_command_is_derived_from_the_hosts_process_facts() {
         }
         w.sync().expect("sync");
     };
-    write(&root.path().join("host"), &host);
+    write(&root.path().join("host").join("boot-1"), &host);
     write(
         &root.path().join("terminals").join(terminal.to_string()),
         &[
@@ -274,7 +274,10 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
             }),
         )
     };
-    write(&root.path().join("host"), &[terminal_frame(observed, 0)]);
+    write(
+        &root.path().join("host").join("boot-1"),
+        &[terminal_frame(observed, 0)],
+    );
     write(
         &root.path().join("terminals").join(observed.to_string()),
         &[

@@ -155,8 +155,11 @@ pub struct Written {
 
 impl Store {
     pub fn open(root: &Path, boot_id: String, clock: Clock) -> io::Result<Store> {
-        let known = bindings(&root.join("host"), &boot_id);
-        let host = Segment::open(&root.join("host"))?;
+        // One directory per boot: a restart replays only this boot's host
+        // segments, the only ones whose bindings can still hold.
+        let host_dir = root.join("host").join(&boot_id);
+        let known = bindings(&host_dir, &boot_id);
+        let host = Segment::open(&host_dir)?;
         Ok(Store {
             root: root.to_path_buf(),
             boot_id,
@@ -632,7 +635,7 @@ mod tests {
         assert!(matches!(&got[1].body, Some(Body::Input(i)) if i.len == 1 && i.enters == 1));
         assert_eq!(got[0].time.as_ref().map(|t| t.mono_ns), Some(100));
 
-        let host = frames(&root.path().join("host"));
+        let host = frames(&root.path().join("host").join("boot"));
         assert_eq!(host.len(), 1);
         assert!(matches!(&host[0].body, Some(Body::Terminal(t)) if t.boot_id == "boot"));
         assert_eq!(
@@ -767,7 +770,7 @@ mod tests {
             .expect("t2");
         store.sync().expect("sync");
 
-        let host = frames(&root.path().join("host"));
+        let host = frames(&root.path().join("host").join("boot"));
         assert!(matches!(&host[0].body, Some(Body::Gap(g)) if g.dropped == 5));
         // Ids minted in the same millisecond do not sort by creation, so
         // tell the terminals apart by their output byte.
@@ -822,7 +825,7 @@ mod tests {
             .expect("second");
         store.sync().expect("sync");
         assert_eq!(terminal_dirs(root.path()).len(), 2);
-        let host = frames(&root.path().join("host"));
+        let host = frames(&root.path().join("host").join("boot"));
         assert!(
             matches!(&host[1].body, Some(Body::Release(r)) if r.tty.as_ref().map(|t| t.tty_ptr) == Some(0xabc))
         );
@@ -887,7 +890,7 @@ mod tests {
     fn a_torn_host_segment_voids_every_binding() {
         let root = tempfile::tempdir().expect("tempdir");
         run(root.path(), "boot", |_| {});
-        let seg = fs::read_dir(root.path().join("host"))
+        let seg = fs::read_dir(root.path().join("host").join("boot"))
             .expect("host dir")
             .map(|e| e.expect("entry").path())
             .find(|p| p.extension().is_some_and(|e| e == "seg"))
@@ -940,7 +943,7 @@ mod tests {
         };
         store.meta(&ev, &mut w).expect("meta");
         store.sync().expect("sync");
-        let host = frames(&root.path().join("host"));
+        let host = frames(&root.path().join("host").join("boot"));
         let Some(Body::Exec(exec)) = &host[0].body else {
             panic!("exec frame");
         };

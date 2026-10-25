@@ -728,18 +728,51 @@ fn host_facts(host: &Path) -> Host {
     let Ok(entries) = fs::read_dir(host) else {
         return Host::default();
     };
-    let mut segments: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "seg"))
-        .collect();
-    segments.sort();
+    // One directory per boot (older stores kept segments flat).
+    let mut segments: Vec<PathBuf> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Ok(inner) = fs::read_dir(&p) {
+                segments.extend(
+                    inner
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|e| e == "seg")),
+                );
+            }
+        } else if p.extension().is_some_and(|e| e == "seg") {
+            segments.push(p);
+        }
+    }
+    // Each boot's segments together, in id (time) order, and the boots in
+    // the order of their first segment: a clock stepped back across a
+    // reboot must not interleave two boots.
+    segments.sort_by(|a, b| (a.parent(), a.file_name()).cmp(&(b.parent(), b.file_name())));
+    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
+    for seg in segments {
+        match groups.last_mut() {
+            Some(g) if g[0].parent() == seg.parent() => g.push(seg),
+            _ => groups.push(vec![seg]),
+        }
+    }
+    groups.sort_by(|a, b| a[0].file_name().cmp(&b[0].file_name()));
+    let segments: Vec<PathBuf> = groups.into_iter().flatten().collect();
     let mut bound: HashMap<u64, String> = HashMap::new();
     // Facts about a tty not yet bound: the daemon writes a terminal frame
     // at the terminal's first byte, after the session leader's exec and
     // ctty facts, so those wait here for the binding (and are dropped by a
     // release first).
     let mut orphans: HashMap<u64, Vec<(u64, Fact)>> = HashMap::new();
+    let mut boot_dir: Option<PathBuf> = None;
     for seg in segments {
+        // A tty object's address means nothing across a reboot.
+        let dir = seg.parent().map(Path::to_path_buf);
+        if dir != boot_dir {
+            bound.clear();
+            orphans.clear();
+            boot_dir = dir;
+        }
         let Ok(reader) = Reader::open(&seg) else {
             continue;
         };
