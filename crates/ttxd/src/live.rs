@@ -361,6 +361,18 @@ impl Live {
             .find(is_proxy)
     }
 
+    /// Every live `ttx` proxy owning a terminal.
+    pub fn all_proxies(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .terminals
+            .keys()
+            .filter_map(|&p| self.owner_proxy(p))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// The session leader on this terminal, if the model knows it.
     pub fn session_leader(&self, tty_ptr: u64) -> Option<u32> {
         let t = self.terminals.get(&tty_ptr)?;

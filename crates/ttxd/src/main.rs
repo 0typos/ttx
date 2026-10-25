@@ -11,6 +11,7 @@
 //! after flushing every open segment; the pins stay.
 
 mod live;
+mod owned;
 mod server;
 mod sockets;
 mod store;
@@ -35,6 +36,12 @@ use store::{Clock, Store, Written};
 /// and drop counters.
 const DRAIN_BUDGET: u32 = 1 << 16;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// How often owned spools are mirrored into the store, how much one pass
+/// copies (the rest follows), and how much one uid's owned recordings may
+/// hold in the store.
+const MIRROR_EVERY: Duration = Duration::from_secs(10);
+const MIRROR_BUDGET: u64 = 8 << 20;
+const OWNED_CAP: u64 = 8 << 30;
 
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
@@ -112,6 +119,9 @@ fn main() -> anyhow::Result<()> {
     // loss while the daemon was away ends the bindings before any is used.
     let (mut byte_drops, mut meta_drops) = clean.filter(|_| took_over).unwrap_or((0, 0));
     let mut last_sync = Instant::now();
+    let mut last_mirror = Instant::now();
+    // Refusals already reported, so a bad spool is named once.
+    let mut reported: HashSet<String> = HashSet::new();
     account_drops(
         &cap,
         &mut store,
@@ -191,6 +201,10 @@ fn main() -> anyhow::Result<()> {
         if last_sync.elapsed() >= SYNC_EVERY {
             store.sync().context("sync segments")?;
             last_sync = Instant::now();
+        }
+        if last_mirror.elapsed() >= MIRROR_EVERY {
+            mirror_owned(&live, &data_dir, &mut reported)?;
+            last_mirror = Instant::now();
         }
     }
     // The rings are not pinned yet, so empty them completely before exit.
@@ -586,6 +600,51 @@ fn proxy(pid: u32, op: u8, arg: u32) -> Option<bool> {
 fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<'_, HashSet<u64>>> {
     m.lock()
         .map_err(|_| anyhow::anyhow!("untracked mirror poisoned"))
+}
+
+/// Mirror every live proxy's spool into the store, per uid.
+fn mirror_owned(
+    live: &SharedLive,
+    data: &Path,
+    reported: &mut HashSet<String>,
+) -> anyhow::Result<()> {
+    let proxies = lock(live)?.all_proxies();
+    // One pass per spool, however many proxies share it.
+    let mut spools: Vec<(u32, PathBuf)> = proxies
+        .into_iter()
+        .filter_map(|pid| Some((live::uid_of(pid)?, owned::spool_of(pid)?)))
+        .collect();
+    spools.sort();
+    spools.dedup();
+    // The drain loop runs this: a bounded slice of work per pass.
+    let mut budget = MIRROR_BUDGET;
+    for (uid, spool) in spools {
+        match owned::mirror(&spool, &owned::store_dir(data, uid), uid, budget, OWNED_CAP) {
+            Ok(m) => {
+                budget = budget.saturating_sub(m.bytes);
+                for r in m.refused {
+                    // Bounded: a user can make refusals, not memory.
+                    if reported.len() < 1024 && reported.insert(r.clone()) {
+                        eprintln!("ttxd: owned spool of uid {uid}: {r}");
+                    }
+                }
+                if m.more_refused > 0
+                    && reported.len() < 1024
+                    && reported.insert(format!("{uid} more"))
+                {
+                    eprintln!(
+                        "ttxd: owned spool of uid {uid}: and {} more refused",
+                        m.more_refused
+                    );
+                }
+            }
+            Err(e) => eprintln!("ttxd: mirror the spool of uid {uid}: {e}"),
+        }
+        if budget == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn live_releases(live: &SharedLive) -> anyhow::Result<Vec<u64>> {
