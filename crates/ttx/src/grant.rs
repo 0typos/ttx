@@ -255,7 +255,10 @@ pub fn unlock(args: &[String]) -> anyhow::Result<()> {
             let proxy_pid: u32 = v.parse().context("--proxy takes a pid")?;
             let l = with_daemon(async move |mut c| {
                 let r = c
-                    .preempt_lock(PreemptLockRequest { proxy_pid })
+                    .preempt_lock(PreemptLockRequest {
+                        proxy_pid,
+                        token: String::new(),
+                    })
                     .await
                     .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
                 Ok(r.into_inner())
@@ -269,7 +272,29 @@ pub fn unlock(args: &[String]) -> anyhow::Result<()> {
                 );
             }
         }
-        _ => anyhow::bail!("usage: ttx unlock [--proxy PID]"),
+        // By trust: TTX_GRANT's holder over a grant narrowed from it.
+        [f] if f == "--below" => {
+            let token = token()?;
+            let l = with_daemon(async move |mut c| {
+                let r = c
+                    .preempt_lock(PreemptLockRequest {
+                        proxy_pid: 0,
+                        token,
+                    })
+                    .await
+                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                Ok(r.into_inner())
+            })?;
+            if l.principal.is_empty() {
+                eprintln!("ttx: the terminal was not locked");
+            } else {
+                eprintln!(
+                    "ttx: {}'s lock preempted",
+                    crate::client::clean(&l.principal)
+                );
+            }
+        }
+        _ => anyhow::bail!("usage: ttx unlock [--proxy PID | --below]"),
     }
     Ok(())
 }

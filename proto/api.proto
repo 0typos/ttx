@@ -108,6 +108,10 @@ message ReleaseLockReply {
 
 message PreemptLockRequest {
   uint32 proxy_pid = 1;
+  // A grant holder preempting by trust (decision 11, "higher trust may
+  // preempt lower"): a grant outranks every grant narrowed from it, so it
+  // may preempt their locks on its terminal. Then `proxy_pid` is unused.
+  string token = 2;
 }
 
 // The lock taken, or the one preempted (empty principal: there was none).

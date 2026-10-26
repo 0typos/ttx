@@ -520,6 +520,29 @@ impl Grants {
         Some((proxy, lock))
     }
 
+    /// Preempt by trust: the holder of `token` drops a lock on its
+    /// terminal held by a grant narrowed from its own (which outranks
+    /// them), not its own or a peer's.
+    pub fn preempt_by(
+        &mut self,
+        token: &str,
+        uid: u32,
+        now_unix_ns: u64,
+    ) -> Result<Option<(Proxy, Lock)>, String> {
+        let g = self.usable(token, uid, now_unix_ns)?;
+        let (proxy, id) = (g.proxy, g.id);
+        let Some(holder) = self.live_lock(proxy, now_unix_ns).map(|l| l.holder) else {
+            return Ok(None);
+        };
+        if holder == id {
+            return Err("the lock is this grant's own: `ttx unlock` releases it".into());
+        }
+        if !self.descendants(id).contains(&holder) {
+            return Err("only a lock held by a grant narrowed from this one".into());
+        }
+        Ok(self.preempt(proxy, now_unix_ns))
+    }
+
     /// The live lock on this grant's terminal held by another grant: a
     /// submission under this one is refused while it lasts.
     pub fn locked_against(&self, g: &Grant, now_unix_ns: u64) -> Option<&Lock> {
@@ -931,5 +954,33 @@ mod tests {
         assert!(g.principal_of(&token, 1001, NOW).is_err(), "another uid");
         g.revoke(grant.id, 1000).expect("revoke");
         assert!(g.principal_of(&token, 1000, NOW).is_err(), "revoked");
+    }
+
+    #[test]
+    fn a_grant_preempts_the_locks_of_what_it_narrowed_and_nothing_else() {
+        let mut g = Grants::default();
+        let (_, parent) = issue(&mut g, "claude", "x").expect("issue");
+        let (_, child) = g
+            .attenuate(&parent, 1000, "tests", "x", 30, NOW)
+            .expect("narrow");
+        let (_, peer) = issue(&mut g, "other", "x").expect("peer");
+        g.lock(&child, 1000, 60, NOW).expect("child locks");
+        assert!(
+            g.preempt_by(&peer, 1000, NOW).is_err(),
+            "a peer does not outrank"
+        );
+        assert!(g.preempt_by(&child, 1000, NOW).is_err(), "its own: unlock");
+        let gone = g.preempt_by(&parent, 1000, NOW).expect("parent outranks");
+        assert_eq!(
+            gone.map(|(_, l)| l.principal),
+            Some("uid1000/claude/tests".into())
+        );
+        assert!(
+            g.lock(&child, 1000, 60, NOW).is_err(),
+            "preempted: may not relock"
+        );
+        assert_eq!(g.preempt_by(&parent, 1000, NOW), Ok(None), "nothing held");
+        g.lock(&peer, 1000, 60, NOW).expect("peer locks");
+        assert!(g.preempt_by(&parent, 1000, NOW).is_err(), "not below it");
     }
 }

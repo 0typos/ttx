@@ -688,7 +688,34 @@ impl Ttxd for Service {
         request: Request<PreemptLockRequest>,
     ) -> Result<Response<LockReply>, Status> {
         let (uid, pid) = caller(&request)?;
-        let target = request.into_inner().proxy_pid;
+        let req = request.into_inner();
+        // By trust: a grant over what it narrowed, with no human needed.
+        if !req.token.is_empty() {
+            let gone = self
+                .grants()?
+                .preempt_by(&req.token, uid, now_unix_ns())
+                .map_err(Status::permission_denied)?;
+            let reply = match gone {
+                Some((proxy, l)) => {
+                    self.audit(
+                        "lock",
+                        uid,
+                        &format!(
+                            "{}'s lock on proxy {} preempted by the grant it was narrowed from",
+                            l.principal, proxy.pid
+                        ),
+                    );
+                    LockReply {
+                        principal: l.principal,
+                        expires_unix_ns: l.expires_unix_ns,
+                        proxy_pid: proxy.pid,
+                    }
+                }
+                None => LockReply::default(),
+            };
+            return Ok(Response::new(reply));
+        }
+        let target = req.proxy_pid;
         let live = Arc::clone(&self.live);
         // The terminal's owner, by hand, or root.
         // The process at that pid now, by start time: a lock on an earlier
