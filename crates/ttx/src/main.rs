@@ -130,6 +130,10 @@ fn main() -> anyhow::Result<()> {
     if args.first().is_some_and(|a| a == "__indexd") {
         return indexd::run(&args[1..]);
     }
+    // The daemon's search child, in the same sandbox.
+    if args.first().is_some_and(|a| a == "__search") {
+        return ingest::search_child(&args[1..]);
+    }
     if args.first().is_some_and(|a| a == "run") {
         let code = submit::run(&args[1..])?;
         std::process::exit(code);
@@ -167,7 +171,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID] | ttx delete <terminal id> | ttx notify | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID] | ttx delete <terminal id> | ttx notify | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

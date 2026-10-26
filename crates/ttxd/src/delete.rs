@@ -209,7 +209,7 @@ impl Deleter {
 }
 
 /// Whether an owner record names `uid` and no one else.
-fn sole(o: &ttx_frame::v1::Owner, uid: u32) -> bool {
+pub(crate) fn sole(o: &ttx_frame::v1::Owner, uid: u32) -> bool {
     !o.uids.is_empty() && o.uids.iter().all(|&u| u == uid)
 }
 
@@ -222,7 +222,10 @@ fn proxy_noted(dir: &Path) -> Option<(String, u32)> {
 }
 
 /// Every owner record in the host segments, by recording id.
-fn owners(data: &Path) -> std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>> {
+/// Owner records by recording id.
+pub(crate) type Owners = std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>>;
+
+pub(crate) fn owners(data: &Path) -> Owners {
     let host = data.join("host");
     let mut segs: Vec<PathBuf> = Vec::new();
     for e in fs::read_dir(&host).into_iter().flatten().flatten() {

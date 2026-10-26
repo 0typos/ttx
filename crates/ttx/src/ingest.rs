@@ -72,6 +72,11 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
 }
 
 pub fn search(args: &[String]) -> anyhow::Result<()> {
+    if let [flag, words @ ..] = args
+        && flag == "--store"
+    {
+        return search_store(words);
+    }
     let (db, words) = db_arg(args)?;
     anyhow::ensure!(!words.is_empty(), "usage: ttx search [--db PATH] <query>");
     let idx = open(&db)?;
@@ -403,6 +408,90 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
         [flag, path, rest @ ..] if flag == "--db" => Ok((PathBuf::from(path), rest.to_vec())),
         rest => Ok((default_db()?, rest.to_vec())),
     }
+}
+
+/// `ttx search --store <query>`: the daemon's index of the store, over
+/// the caller's own recordings (root's: all), searched in a sandboxed
+/// child of the daemon.
+fn search_store(words: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(!words.is_empty(), "usage: ttx search --store <query>");
+    let query = fts_query(words);
+    let reply = crate::client::with_daemon(async move |mut c| {
+        let r = c
+            .search_store(ttx_api::v1::SearchStoreRequest { query, limit: 50 })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(r.into_inner())
+    })?;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for h in reply.hits {
+        writeln!(
+            out,
+            "{}  {}  {:<16} {}",
+            crate::time(h.last_unix_ns),
+            crate::client::clean(&h.recording),
+            h.kind,
+            crate::client::clean(&h.snippet.replace('\n', " ⏎ "))
+        )?;
+        if !h.command.is_empty() {
+            writeln!(out, "    under: {}", crate::client::clean(&h.command))?;
+        }
+    }
+    Ok(())
+}
+
+/// At most 2 KiB of a hit's text, at a character boundary: 200 hits fit
+/// the daemon's cap on a reply.
+fn cut(mut s: String) -> String {
+    if s.len() > 2048 {
+        let mut at = 2048;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.truncate(at);
+        s.push('…');
+    }
+    s
+}
+
+/// `ttx __search <db>`: the daemon's search child, in its sandbox. A
+/// `SearchChildRequest` on stdin; a `SearchStoreReply` on stdout.
+pub fn search_child(args: &[String]) -> anyhow::Result<()> {
+    use std::io::Read;
+    use ttx_frame::Message;
+    let [db] = args else {
+        anyhow::bail!("usage: ttx __search <index db>");
+    };
+    let mut input = Vec::new();
+    // As much as the daemon sends at most, and a byte to tell more.
+    std::io::stdin()
+        .take((8 << 20) + 1)
+        .read_to_end(&mut input)?;
+    anyhow::ensure!(input.len() <= 8 << 20, "the request is too large");
+    let req = ttx_api::v1::SearchChildRequest::decode(input.as_slice())?;
+    let idx = Index::open_read(Path::new(db)).context("open the index")?;
+    let limit = usize::try_from(req.limit).unwrap_or(50);
+    let hits = if req.all {
+        idx.search(&req.query, limit)
+    } else {
+        idx.search_in(&req.query, &req.keys, limit)
+    }
+    .context("search")?;
+    let reply = ttx_api::v1::SearchStoreReply {
+        hits: hits
+            .into_iter()
+            .map(|h| ttx_api::v1::StoreHit {
+                recording: h.seen.terminal,
+                kind: h.seen.kind,
+                last_unix_ns: h.seen.last_unix_ns,
+                snippet: cut(h.snippet),
+                command: cut(h.command.unwrap_or_default()),
+            })
+            .collect(),
+    };
+    std::io::Write::write_all(&mut std::io::stdout(), &reply.encode_to_vec())?;
+    Ok(())
 }
 
 /// Take a deleted terminal out of the default index, if there is one, and

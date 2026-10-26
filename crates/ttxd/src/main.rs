@@ -143,6 +143,7 @@ fn main() -> anyhow::Result<()> {
             deleter: Arc::clone(&deleter),
             open: store.open_ids(),
             health: Arc::clone(&health),
+            search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
         }),
         Arc::new(Mutex::new(grants::Grants::default())),
     )?;

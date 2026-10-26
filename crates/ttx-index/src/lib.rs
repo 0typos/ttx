@@ -409,9 +409,53 @@ impl Index {
             .optional()?)
     }
 
+    /// Open an index to read only, waiting briefly for a writer: a search
+    /// beside the indexer, which may hold the database for a scrub.
+    pub fn open_read(path: &Path) -> Result<Index, Error> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        // No temp files: a sandbox has nowhere to write them.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        Ok(Index { conn })
+    }
+
     /// Full-text search (FTS5 query syntax), newest sighting first.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, Error> {
-        let mut stmt = self.conn.prepare(
+        self.search_where(query, false, limit)
+    }
+
+    /// Hits in the recordings named by `keys` only, filtered before the
+    /// limit, so other recordings' hits cannot crowd them out.
+    pub fn search_in(&self, query: &str, keys: &[String], limit: usize) -> Result<Vec<Hit>, Error> {
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS allowed(key TEXT PRIMARY KEY); DELETE FROM temp.allowed;",
+        )?;
+        {
+            let mut insert = self
+                .conn
+                .prepare("INSERT OR IGNORE INTO temp.allowed(key) VALUES (?1)")?;
+            for k in keys {
+                insert.execute([k])?;
+            }
+        }
+        self.search_where(query, true, limit)
+    }
+
+    fn search_where(
+        &self,
+        query: &str,
+        only_allowed: bool,
+        limit: usize,
+    ) -> Result<Vec<Hit>, Error> {
+        let filter = if only_allowed {
+            "AND r.terminal IN (SELECT key FROM temp.allowed)"
+        } else {
+            ""
+        };
+        let sql = format!(
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
                     r.from_segment, r.from_offset,
@@ -423,10 +467,11 @@ impl Index {
              FROM text_fts
              JOIN text_chunks c ON c.id = text_fts.rowid
              JOIN chunk_refs r ON r.chunk = c.id
-             WHERE text_fts MATCH ?1
+             WHERE text_fts MATCH ?1 {filter}
              ORDER BY r.last_unix_ns DESC
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
             params![query, i64::try_from(limit).unwrap_or(i64::MAX)],
             |r| {
@@ -603,5 +648,25 @@ mod tests {
             );
         }
         drop(reader);
+    }
+
+    #[test]
+    fn a_search_in_some_recordings_is_not_crowded_out_by_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("i.sqlite");
+        let mut idx = Index::open(&db).expect("open");
+        let many: Vec<(Seen, String)> = (0..100)
+            .map(|i| (seen("theirs", 1000 + i), format!("needle {i}")))
+            .collect();
+        let many: Vec<(Seen, &str)> = many.iter().map(|(s, t)| (s.clone(), t.as_str())).collect();
+        idx.replace("theirs", "s", &chunks(&many)).expect("theirs");
+        idx.replace("mine", "s", &chunks(&[(seen("mine", 1), "needle mine")]))
+            .expect("mine");
+        drop(idx);
+        let r = Index::open_read(&db).expect("open to read");
+        let hits = r.search_in("needle", &["mine".into()], 10).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seen.terminal, "mine");
+        assert!(r.search_in("needle", &[], 10).expect("none").is_empty());
     }
 }

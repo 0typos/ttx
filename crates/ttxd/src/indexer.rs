@@ -67,21 +67,29 @@ pub fn spawn(
 }
 
 fn run_once(binary: &Path, data: &Path) -> std::io::Result<std::process::ExitStatus> {
-    // Its only writable places, made before the sandbox needs them.
-    let (text, index) = (data.join("text"), data.join("index"));
-    std::fs::create_dir_all(&text)?;
+    let mut cmd = sandboxed(binary, data, true)?;
+    cmd.arg("__indexd").arg(data);
+    cmd.spawn()?.wait()
+}
+
+/// `binary` to run in the indexer's sandbox: writable only `<data>/index/`,
+/// and `<data>/text/` when `text` (the search child reads it, no more).
+pub fn sandboxed(binary: &Path, data: &Path, text: bool) -> std::io::Result<std::process::Command> {
+    let (text_dir, index) = (data.join("text"), data.join("index"));
+    std::fs::create_dir_all(&text_dir)?;
     std::fs::create_dir_all(&index)?;
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
-    let (text, index) = (c(&text)?, c(&index)?);
+    let text_dir = if text { Some(c(&text_dir)?) } else { None };
+    let index = c(&index)?;
     let mut cmd = std::process::Command::new(binary);
-    cmd.arg("__indexd").arg(data).env_clear();
+    cmd.env_clear();
     // SAFETY: only async-signal-safe calls (prctl, unshare, mount, the
     // capability and descriptor syscalls) between fork and exec, on data
     // allocated before the fork.
     unsafe {
-        cmd.pre_exec(move || sandbox(&text, &index));
+        cmd.pre_exec(move || sandbox(text_dir.as_deref(), &index));
     }
-    cmd.spawn()?.wait()
+    Ok(cmd)
 }
 
 fn check(r: libc::c_long) -> std::io::Result<()> {
@@ -129,7 +137,7 @@ struct CapData {
 ///
 /// # Safety
 /// Async-signal-safe calls only.
-unsafe fn sandbox(text: &CStr, index: &CStr) -> std::io::Result<()> {
+unsafe fn sandbox(text: Option<&CStr>, index: &CStr) -> std::io::Result<()> {
     // SAFETY (whole body): system calls on valid, NUL-terminated paths and
     // properly sized structs; nothing allocates.
     unsafe {
@@ -148,7 +156,7 @@ unsafe fn sandbox(text: &CStr, index: &CStr) -> std::io::Result<()> {
         )?;
         // The two writable places become mounts of their own, then
         // everything is read-only, then those two are not.
-        for p in [text, index] {
+        for p in text.into_iter().chain([index]) {
             check(
                 libc::mount(
                     p.as_ptr(),
@@ -183,7 +191,9 @@ unsafe fn sandbox(text: &CStr, index: &CStr) -> std::io::Result<()> {
             propagation: 0,
             userns_fd: 0,
         };
-        set(text, 0, &rw)?;
+        if let Some(text) = text {
+            set(text, 0, &rw)?;
+        }
         set(index, 0, &rw)?;
         // No path to systemd's or the bus's sockets.
         check(
@@ -239,6 +249,15 @@ unsafe fn sandbox(text: &CStr, index: &CStr) -> std::io::Result<()> {
             caps.as_ptr(),
         ))?;
         check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+        // A search child (no text to write) gets a memory ceiling too: a
+        // query is the caller's to choose.
+        if text.is_none() {
+            let lim = libc::rlimit {
+                rlim_cur: 2 << 30,
+                rlim_max: 2 << 30,
+            };
+            check(libc::setrlimit(libc::RLIMIT_AS, &lim).into())?;
+        }
         // The daemon's descriptors (maps, sockets, the store) stay behind.
         check(libc::syscall(
             libc::SYS_close_range,

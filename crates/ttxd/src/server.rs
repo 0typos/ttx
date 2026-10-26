@@ -57,6 +57,199 @@ pub struct Tracking {
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Capture-health notices.
     pub health: Arc<crate::health::Health>,
+    /// The `ttx` binary searches run in, and the store; none, no search.
+    pub search: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+/// What a search child reads at most, and writes at most.
+pub const SEARCH_INPUT: usize = 8 << 20;
+const SEARCH_OUTPUT: usize = 4 << 20;
+
+/// Searches running per uid: each is a process.
+static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+const SEARCHES_PER_UID: usize = 2;
+/// And in all: each runs a process and a blocking thread.
+const SEARCHES: usize = 6;
+
+/// A search's place under the per-uid cap.
+struct SearchSlot(u32);
+
+impl SearchSlot {
+    fn take(uid: u32) -> Option<SearchSlot> {
+        let mut s = RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total: usize = s.values().sum();
+        let n = s.entry(uid).or_default();
+        if *n >= SEARCHES_PER_UID || total >= SEARCHES {
+            return None;
+        }
+        *n += 1;
+        Some(SearchSlot(uid))
+    }
+}
+
+impl Drop for SearchSlot {
+    fn drop(&mut self) {
+        let mut s = RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = s.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+/// The host segments' owner records, read again only when the segments
+/// change (they only grow; a scan on every search would be unbounded work
+/// any uid could ask for).
+/// The host segments (path, length) the cached owner records were read from.
+type HostSegments = Vec<(std::path::PathBuf, u64)>;
+
+/// Owner records, and the segments they were read from.
+type OwnersCache = Option<(HostSegments, Arc<crate::delete::Owners>)>;
+
+static OWNERS: std::sync::LazyLock<Mutex<OwnersCache>> = std::sync::LazyLock::new(Default::default);
+
+fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
+    let mut segs: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let mut stack = vec![data.join("host")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(p),
+                Ok(m) if p.extension().is_some_and(|x| x == "seg") => segs.push((p, m.len())),
+                _ => {}
+            }
+        }
+    }
+    segs.sort();
+    let mut cache = OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((seen, owners)) = cache.as_ref()
+        && *seen == segs
+    {
+        return Arc::clone(owners);
+    }
+    let owners = Arc::new(crate::delete::owners(data));
+    *cache = Some((segs, Arc::clone(&owners)));
+    owners
+}
+
+/// The recordings `uid` may search: its owned ones, and the observed ones
+/// every owner record names it alone in; only those still in the store.
+fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<String> {
+    let live = |d: &Path| d.is_dir() && !ttx_log::tombstone::is_tombstoned(d);
+    let owned_dir = crate::owned::store_dir(data, uid);
+    let mut keys: Vec<String> = std::fs::read_dir(&owned_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<ttx_id::Id>().ok())
+        .filter(|id| live(&owned_dir.join(id.to_string())))
+        .map(|id| format!("owned/{uid}/{id}"))
+        .collect();
+    keys.extend(
+        owners
+            .iter()
+            .filter(|(id, recs)| {
+                recs.iter().all(|o| crate::delete::sole(o, uid))
+                    && live(&data.join("terminals").join(id))
+            })
+            .map(|(id, _)| id.clone()),
+    );
+    keys
+}
+
+/// Run one search in the sandboxed child and keep only hits it may show.
+/// The second check catches bugs, not a compromised child: the indexer
+/// reads every recording, and could put any text under an allowed key.
+fn search_child(
+    binary: &Path,
+    data: &Path,
+    uid: u32,
+    query: String,
+    limit: u32,
+) -> Result<ttx_api::v1::SearchStoreReply, Status> {
+    use std::io::{Read, Write};
+    use ttx_frame::Message;
+    if query.len() > 4096 {
+        return Err(Status::invalid_argument("a query is at most 4 KiB"));
+    }
+    let all = uid == 0;
+    let keys = if all {
+        Vec::new()
+    } else {
+        allowed_keys(data, uid, &owners_cached(data))
+    };
+    if !all && keys.is_empty() {
+        return Ok(ttx_api::v1::SearchStoreReply::default());
+    }
+    let request = ttx_api::v1::SearchChildRequest {
+        query,
+        keys: keys.clone(),
+        limit: limit.clamp(1, 200),
+        all,
+    };
+    let encoded = request.encode_to_vec();
+    // The child reads at most this: more keys than fit fail loudly.
+    if encoded.len() > SEARCH_INPUT {
+        return Err(Status::resource_exhausted(
+            "too many recordings to search at once",
+        ));
+    }
+    let mut cmd = crate::indexer::sandboxed(binary, data, false)
+        .map_err(|e| Status::internal(e.to_string()))?;
+    cmd.arg("__search")
+        .arg(data.join("index").join("index.sqlite"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Status::unavailable(format!("search: {e}")))?;
+    // Its output is read on a thread; the child is waited on with a
+    // deadline here, killed if it passes (not yet reaped, so the pid is
+    // still its own).
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.take(SEARCH_OUTPUT as u64).read_to_end(&mut out);
+        }
+        out
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&encoded);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.is_some_and(|s| s.success()) {
+        return Err(Status::unavailable("the search failed or took too long"));
+    }
+    let mut reply = ttx_api::v1::SearchStoreReply::decode(out.as_slice())
+        .map_err(|_| Status::internal("the search's reply did not decode"))?;
+    if !all {
+        let keys: std::collections::HashSet<String> = keys.into_iter().collect();
+        reply.hits.retain(|h| keys.contains(&h.recording));
+    }
+    Ok(reply)
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -377,6 +570,35 @@ impl Ttxd for Service {
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
+    }
+
+    async fn search_store(
+        &self,
+        request: Request<ttx_api::v1::SearchStoreRequest>,
+    ) -> Result<Response<ttx_api::v1::SearchStoreReply>, Status> {
+        let (uid, caller_pid) = caller(&request)?;
+        let req = request.into_inner();
+        let (binary, data) = self
+            .tracking
+            .as_ref()
+            .and_then(|t| t.search.clone())
+            .ok_or_else(|| Status::unavailable("this daemon has no indexer to search with"))?;
+        let slot = SearchSlot::take(uid)
+            .ok_or_else(|| Status::resource_exhausted("too many searches running"))?;
+        let live = Arc::clone(&self.live);
+        let (_, pid) = (uid, caller_pid);
+        let reply = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            // A uid confers nothing (an agent runs as the human's): the
+            // human types it at a `ttx shell`, or root asks.
+            if uid != 0 {
+                typed_by_hand(&live, pid, "the store is searched")?;
+            }
+            search_child(&binary, &data, uid, req.query, req.limit)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(reply))
     }
 
     async fn acquire_lock(
@@ -739,4 +961,42 @@ fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttx_frame::v1;
+
+    fn owner(uids: &[u32]) -> v1::Owner {
+        v1::Owner {
+            uids: uids.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_uid_searches_what_is_its_alone_and_still_there() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let id = |n: u128| ttx_id::Id::from_u128(n).to_string();
+        for n in 1..=4 {
+            std::fs::create_dir_all(data.path().join("terminals").join(id(n))).expect("mkdir");
+        }
+        let owned = crate::owned::store_dir(data.path(), 1000);
+        std::fs::create_dir_all(owned.join(id(9))).expect("mkdir");
+        std::fs::create_dir_all(owned.join("not-an-id")).expect("mkdir");
+        let mut owners = crate::delete::Owners::new();
+        owners.insert(id(1), vec![owner(&[1000])]);
+        // Root's once, or another's: not 1000's.
+        owners.insert(id(2), vec![owner(&[1000]), owner(&[0, 1000])]);
+        owners.insert(id(3), vec![owner(&[1001])]);
+        // 1000's but deleted.
+        owners.insert(id(4), vec![owner(&[1000])]);
+        ttx_log::tombstone::bury(&data.path().join("terminals").join(id(4)), "x").expect("bury");
+        let mut keys = allowed_keys(data.path(), 1000, &owners);
+        keys.sort();
+        let mut want = vec![id(1), format!("owned/1000/{}", id(9))];
+        want.sort();
+        assert_eq!(keys, want);
+    }
 }

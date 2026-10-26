@@ -40,6 +40,38 @@ service Ttxd {
   // The notices after `after_seq` of run `run` (all of this run's on
   // another run), then each as it comes.
   rpc WatchHealth(WatchHealthRequest) returns (stream HealthNotice);
+  // Search the store's index for the caller's own recordings (owned ones
+  // under their uid; observed ones every owner record names them alone);
+  // root's, everything. Run in a sandboxed child, never parsed by root.
+  rpc SearchStore(SearchStoreRequest) returns (SearchStoreReply);
+}
+
+message SearchStoreRequest {
+  string query = 1;
+  uint32 limit = 2;
+}
+
+message StoreHit {
+  // The recording: an observed terminal id, or owned/<uid>/<id>.
+  string recording = 1;
+  string kind = 2;
+  uint64 last_unix_ns = 3;
+  string snippet = 4;
+  string command = 5;
+}
+
+message SearchStoreReply {
+  repeated StoreHit hits = 1;
+}
+
+// What ttxd asks its sandboxed search child, on stdin; the reply is a
+// SearchStoreReply on stdout.
+message SearchChildRequest {
+  string query = 1;
+  repeated string keys = 2;
+  uint32 limit = 3;
+  // Root's search: no filter.
+  bool all = 4;
 }
 
 message WatchHealthRequest {

@@ -147,3 +147,51 @@ fn an_expired_segment_says_so() {
         );
     }
 }
+
+#[test]
+fn the_search_child_answers_only_for_the_keys_it_is_given() {
+    use std::io::Write;
+    use ttx_frame::Message;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("index.sqlite");
+    let mut idx = ttx_index::Index::open(&db).expect("index");
+    let seen = |t: &str| ttx_index::Seen {
+        terminal: t.into(),
+        kind: "committed".into(),
+        first_unix_ns: 1,
+        last_unix_ns: 2,
+        from: None,
+        to: None,
+    };
+    for key in ["mine", "theirs"] {
+        let d = ttx_index::Derived {
+            chunks: vec![(seen(key), format!("needle in {key}"))],
+            ..Default::default()
+        };
+        idx.replace(key, "s", &d).expect("replace");
+    }
+    drop(idx);
+    let req = ttx_api::v1::SearchChildRequest {
+        query: "needle".into(),
+        keys: vec!["mine".into()],
+        limit: 10,
+        all: false,
+    };
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["__search", &db.display().to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&req.encode_to_vec())
+        .expect("request");
+    let out = child.wait_with_output().expect("reply");
+    assert!(out.status.success());
+    let reply = ttx_api::v1::SearchStoreReply::decode(out.stdout.as_slice()).expect("decode");
+    let keys: Vec<&str> = reply.hits.iter().map(|h| h.recording.as_str()).collect();
+    assert_eq!(keys, ["mine"]);
+}

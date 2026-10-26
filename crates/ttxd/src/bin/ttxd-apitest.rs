@@ -13,6 +13,9 @@ mod grants;
 #[path = "../health.rs"]
 mod health;
 #[allow(dead_code)]
+#[path = "../indexer.rs"]
+mod indexer;
+#[allow(dead_code)]
 #[path = "../live.rs"]
 mod live;
 #[allow(dead_code)]
