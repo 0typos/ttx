@@ -51,6 +51,20 @@ fn main() -> anyhow::Result<()> {
          [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G]",
     )?;
     let data_dir = opts.data_dir;
+    // Every stream and connection is a descriptor: the soft limit (often
+    // 1024) up to the hard one, so a crowd of clients meets the caps, not
+    // a lack of descriptors (which would stop the daemon).
+    // SAFETY: getrlimit/setrlimit on a local struct.
+    unsafe {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+            lim.rlim_cur = lim.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .context("read boot id")?
         .trim()
