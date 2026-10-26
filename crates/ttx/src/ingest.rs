@@ -165,6 +165,18 @@ pub fn submissions(args: &[String]) -> anyhow::Result<()> {
 pub fn assert(args: &[String]) -> anyhow::Result<()> {
     let (db, rest) = db_arg(args)?;
     let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason] | retract <assertion id> [reason]";
+    // An agent asserts under its grant's principal, vouched for by the
+    // daemon; an unusable grant is an error, not the human's name.
+    let principal = match std::env::var("TTX_GRANT") {
+        Ok(token) => crate::client::with_daemon(async move |mut c| {
+            let r = c
+                .who_holds(ttx_api::v1::WhoHoldsRequest { token })
+                .await
+                .map_err(|s| anyhow::anyhow!("TTX_GRANT: {}", s.message()))?;
+            Ok(r.into_inner().principal)
+        })?,
+        Err(_) => String::new(),
+    };
     let [verb, id, reason @ ..] = rest.as_slice() else {
         anyhow::bail!(usage);
     };
@@ -192,6 +204,7 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
             reason: reason.join(" "),
             // SAFETY: getuid cannot fail.
             uid: unsafe { libc::getuid() },
+            principal: principal.clone(),
             ..target
         };
         return append_assertion(&dir, retract, "retract", id);
@@ -229,6 +242,7 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
         byte: at.byte,
         // SAFETY: getuid cannot fail.
         uid: unsafe { libc::getuid() },
+        principal: principal.clone(),
         reason: reason.join(" "),
         ..v1::Assertion::default()
     };
@@ -377,12 +391,17 @@ pub fn assertions(args: &[String]) -> anyhow::Result<()> {
         };
         writeln!(
             out,
-            "{}  {:<8} {:<11} terminal {}  uid {}  {}",
+            "{}  {:<8} {:<11} terminal {}  uid {}{}  {}",
             id(&a.id),
             format!("{:?}", a.kind()).to_lowercase(),
             state,
             id(&a.terminal),
             a.uid,
+            if a.principal.is_empty() {
+                String::new()
+            } else {
+                format!(" as {}", crate::client::clean(&a.principal))
+            },
             crate::client::clean(&a.reason)
         )?;
     }

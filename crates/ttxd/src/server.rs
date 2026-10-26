@@ -420,6 +420,19 @@ impl Ttxd for Service {
         Ok(Response::new(reply))
     }
 
+    async fn who_holds(
+        &self,
+        request: Request<ttx_api::v1::WhoHoldsRequest>,
+    ) -> Result<Response<ttx_api::v1::WhoHoldsReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let token = request.into_inner().token;
+        let principal = self
+            .grants()?
+            .principal_of(&token, uid, now_unix_ns())
+            .map_err(Status::permission_denied)?;
+        Ok(Response::new(ttx_api::v1::WhoHoldsReply { principal }))
+    }
+
     async fn attenuate_grant(
         &self,
         request: Request<AttenuateGrantRequest>,

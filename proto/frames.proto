@@ -280,4 +280,7 @@ message Assertion {
   // assertion is never edited or deleted, only superseded.
   bytes id = 8;
   bytes supersedes = 9;
+  // An agent's, by the grant it holds (the daemon vouched for it): its
+  // principal. Empty: the user's own.
+  string principal = 10;
 }

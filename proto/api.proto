@@ -23,6 +23,10 @@ service Ttxd {
   // bits, no longer than it lives, the same terminal, named under it;
   // ended with it.
   rpc AttenuateGrant(AttenuateGrantRequest) returns (Grant);
+  // The principal a grant names, for its holder (a process of its uid),
+  // if it is live: to sign what the holder does outside a terminal (an
+  // assertion) with the agent's name.
+  rpc WhoHolds(WhoHoldsRequest) returns (WhoHoldsReply);
   // Delete a whole owned recording (its proxy's spool as mirrored, and the
   // observed recording of its pty), tombstoned. Its owner, attested as for
   // a grant, or root.
@@ -145,6 +149,14 @@ message Grant {
   // Who issued it: "uid N on ptsM" or "root".
   string issuer = 7;
   bool revoked = 8;
+}
+
+message WhoHoldsRequest {
+  string token = 1;
+}
+
+message WhoHoldsReply {
+  string principal = 1;
 }
 
 message AttenuateGrantRequest {

@@ -366,6 +366,13 @@ impl Grants {
         Ok(g)
     }
 
+    /// The principal of the live grant `token` names, for a process of
+    /// `uid` (its holder).
+    pub fn principal_of(&self, token: &str, uid: u32, now_unix_ns: u64) -> Result<String, String> {
+        self.usable(token, uid, now_unix_ns)
+            .map(|g| g.principal.clone())
+    }
+
     /// A narrower grant from the one `token` names, for its holder (a
     /// process of `uid`) to pass on: some of its bits, for no longer than it
     /// lives, on the same terminal, named under it (`uid1000/claude/tests`).
@@ -912,5 +919,18 @@ mod tests {
         // Another boot's grants name dead proxies.
         let fresh = Grants::persisted(path, "b2".into());
         assert!(fresh.check(&token, 'x', me, 1000, NOW).is_err());
+    }
+
+    #[test]
+    fn a_holder_learns_its_principal_and_nobody_else_does() {
+        let mut g = Grants::default();
+        let (grant, token) = issue(&mut g, "claude", "x").expect("issue");
+        assert_eq!(
+            g.principal_of(&token, 1000, NOW),
+            Ok("uid1000/claude".into())
+        );
+        assert!(g.principal_of(&token, 1001, NOW).is_err(), "another uid");
+        g.revoke(grant.id, 1000).expect("revoke");
+        assert!(g.principal_of(&token, 1000, NOW).is_err(), "revoked");
     }
 }
