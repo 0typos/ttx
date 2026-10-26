@@ -1,6 +1,7 @@
 //! Grants (DISCOVERY decision 19): a bearer token naming a principal and
 //! the bits it holds on one owned terminal, until it expires or is revoked.
-//! Kept in memory only: a restart forgets every grant, which fails closed
+//! Kept in memory and in the store for a restart on the same boot (token
+//! hashes only); a file that cannot be written is removed, which fails closed
 //! (holders ask again); issues and revocations are audited in the host
 //! segment. Only the token's hash is kept.
 //!
@@ -74,6 +75,153 @@ const MAX_LOCK_SECS: u32 = 3600;
 pub struct Grants {
     by_hash: HashMap<[u8; 32], Grant>,
     locks: HashMap<Proxy, Lock>,
+    /// Where they are kept across a restart, and for which boot; what was
+    /// last written there.
+    file: Option<(std::path::PathBuf, String)>,
+    saved: Vec<u8>,
+}
+
+impl Grants {
+    /// The grants kept at `path` for this boot, or none (another boot's
+    /// name dead proxies; an unreadable file fails closed, to no grants).
+    pub fn persisted(path: std::path::PathBuf, boot: String) -> Grants {
+        let mut g = Grants::default();
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Ok(f) = <ttx_api::v1::GrantsFile as ttx_frame::Message>::decode(bytes.as_slice())
+            && f.boot_id == boot
+        {
+            let id = |b: &[u8]| <[u8; 16]>::try_from(b).ok().map(Id::from_bytes);
+            for s in f.grants {
+                let (Ok(hash), Some(gid)) = (<[u8; 32]>::try_from(s.hash.as_slice()), id(&s.id))
+                else {
+                    continue;
+                };
+                g.by_hash.insert(
+                    hash,
+                    Grant {
+                        id: gid,
+                        principal: s.principal,
+                        bits: s.bits,
+                        proxy: Proxy {
+                            pid: s.proxy_pid,
+                            start: s.proxy_start,
+                        },
+                        any_proxy: s.any_proxy,
+                        expires_unix_ns: s.expires_unix_ns,
+                        issuer: s.issuer,
+                        revoked: s.revoked,
+                        no_lock: s.no_lock,
+                        parent: id(&s.parent),
+                        owner_uid: s.owner_uid,
+                    },
+                );
+            }
+            for l in f.locks {
+                let Some(holder) = id(&l.holder) else {
+                    continue;
+                };
+                g.locks.insert(
+                    Proxy {
+                        pid: l.proxy_pid,
+                        start: l.proxy_start,
+                    },
+                    Lock {
+                        holder,
+                        principal: l.principal,
+                        expires_unix_ns: l.expires_unix_ns,
+                    },
+                );
+            }
+            g.saved = bytes;
+            // Proxies that ended while the daemon was down: their grants
+            // authorise nothing and would hold places in the cap.
+            let alive = |p: &Proxy| p.pid == 0 || crate::live::start_ticks(p.pid) == Some(p.start);
+            g.by_hash.retain(|_, x| x.any_proxy || alive(&x.proxy));
+            g.locks.retain(|p, _| alive(p));
+        }
+        g.file = Some((path, boot));
+        g
+    }
+
+    /// Write them out if they changed since: atomically, readable by root
+    /// alone. A failure is logged; the grants in memory still hold.
+    pub fn save(&mut self) {
+        let Some((path, boot)) = &self.file else {
+            return;
+        };
+        let file = ttx_api::v1::GrantsFile {
+            boot_id: boot.clone(),
+            grants: {
+                let mut all: Vec<_> = self
+                    .by_hash
+                    .iter()
+                    .map(|(h, g)| ttx_api::v1::StoredGrant {
+                        hash: h.to_vec(),
+                        id: g.id.to_bytes().to_vec(),
+                        principal: g.principal.clone(),
+                        bits: g.bits.clone(),
+                        proxy_pid: g.proxy.pid,
+                        proxy_start: g.proxy.start,
+                        any_proxy: g.any_proxy,
+                        expires_unix_ns: g.expires_unix_ns,
+                        issuer: g.issuer.clone(),
+                        revoked: g.revoked,
+                        no_lock: g.no_lock,
+                        owner_uid: g.owner_uid,
+                        parent: g.parent.map(|p| p.to_bytes().to_vec()).unwrap_or_default(),
+                    })
+                    .collect();
+                all.sort_by(|a, b| a.id.cmp(&b.id));
+                all
+            },
+            locks: {
+                let mut all: Vec<_> = self
+                    .locks
+                    .iter()
+                    .map(|(p, l)| ttx_api::v1::StoredLock {
+                        proxy_pid: p.pid,
+                        proxy_start: p.start,
+                        holder: l.holder.to_bytes().to_vec(),
+                        principal: l.principal.clone(),
+                        expires_unix_ns: l.expires_unix_ns,
+                    })
+                    .collect();
+                all.sort_by_key(|l| (l.proxy_pid, l.proxy_start));
+                all
+            },
+        };
+        let bytes = ttx_frame::Message::encode_to_vec(&file);
+        if bytes == self.saved {
+            return;
+        }
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let tmp = path.with_extension("tmp");
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            // No fsync: only a reboot loses the page cache, and a reboot
+            // makes the file another boot's anyway.
+            f.write_all(&bytes)?;
+            std::fs::rename(&tmp, path)
+        };
+        if let Err(e) = write() {
+            // An old file could bring back what was revoked: none at all
+            // fails closed (a restart loads no grants).
+            eprintln!(
+                "ttxd: keep grants in {}: {e}; dropping the file",
+                path.display()
+            );
+            let _ = std::fs::remove_file(path);
+            self.saved.clear();
+        } else {
+            self.saved = bytes;
+        }
+    }
 }
 
 impl Grants {
@@ -715,5 +863,54 @@ mod tests {
             assert!(n < 100, "the cap holds");
         }
         let _ = root;
+    }
+
+    #[test]
+    fn grants_and_locks_are_kept_across_a_restart_on_one_boot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("grants.pb");
+        // A proxy alive across the restart: this test process.
+        let me = Proxy {
+            pid: std::process::id(),
+            start: crate::live::start_ticks(std::process::id()).expect("own start"),
+        };
+        let mut g = Grants::persisted(path.clone(), "b1".into());
+        let (parent, token) = g
+            .issue(1000, "claude", "x", 60, me, "uid 1000 on pts3".into(), NOW)
+            .expect("issue");
+        let (_, ct) = g
+            .attenuate(&token, 1000, "tests", "x", 30, NOW)
+            .expect("narrow");
+        g.lock(&ct, 1000, 60, NOW).expect("lock");
+        // One for a proxy gone by the restart: not kept.
+        let (_, dead) = issue(&mut g, "gone", "x").expect("issue");
+        g.save();
+        let mut again = Grants::persisted(path.clone(), "b1".into());
+        assert!(again.check(&token, 'x', me, 1000, NOW).is_ok());
+        assert!(again.check(&ct, 'x', me, 1000, NOW).is_ok());
+        assert!(
+            again.check(&dead, 'x', P, 1000, NOW).is_err(),
+            "its proxy ended"
+        );
+        let (other, _) = again
+            .issue(1000, "other", "x", 60, me, "uid 1000 on pts3".into(), NOW)
+            .expect("issue");
+        assert!(again.locked_against(&other, NOW).is_some(), "the lock too");
+        // A revocation holds across a restart, the tree's with it.
+        again.revoke(parent.id, 1000).expect("revoke");
+        again.save();
+        let after = Grants::persisted(path.clone(), "b1".into());
+        assert!(after.check(&token, 'x', me, 1000, NOW).is_err());
+        assert!(
+            after.check(&ct, 'x', me, 1000, NOW).is_err(),
+            "and the tree"
+        );
+        // A corrupt file loads none.
+        std::fs::write(&path, b"not a grants file").expect("corrupt");
+        let none = Grants::persisted(path.clone(), "b1".into());
+        assert!(none.check(&ct, 'x', me, 1000, NOW).is_err());
+        // Another boot's grants name dead proxies.
+        let fresh = Grants::persisted(path, "b2".into());
+        assert!(fresh.check(&token, 'x', me, 1000, NOW).is_err());
     }
 }

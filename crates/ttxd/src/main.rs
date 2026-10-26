@@ -78,7 +78,7 @@ fn main() -> anyhow::Result<()> {
     )));
     delete::finish_all(&data_dir);
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
-    let mut store = Store::open(&data_dir, boot_id, clock)
+    let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
@@ -145,7 +145,10 @@ fn main() -> anyhow::Result<()> {
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
         }),
-        Arc::new(Mutex::new(grants::Grants::default())),
+        Arc::new(Mutex::new(grants::Grants::persisted(
+            data_dir.join("grants.pb"),
+            boot_id.clone(),
+        ))),
     )?;
     install_signals();
     {

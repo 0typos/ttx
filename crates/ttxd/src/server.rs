@@ -265,7 +265,39 @@ struct Service {
     grants: Arc<Mutex<crate::grants::Grants>>,
 }
 
+/// The grants, written out when they change once this is dropped.
+struct Saving<'a>(std::sync::MutexGuard<'a, crate::grants::Grants>);
+
+impl std::ops::Deref for Saving<'_> {
+    type Target = crate::grants::Grants;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Saving<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        // Not a change a panic cut short.
+        if !std::thread::panicking() {
+            self.0.save();
+        }
+    }
+}
+
 impl Service {
+    fn grants(&self) -> Result<Saving<'_>, Status> {
+        self.grants
+            .lock()
+            .map(Saving)
+            .map_err(|_| Status::internal("grants poisoned"))
+    }
+
     async fn sockets(&self) -> Result<Arc<Sockets>, Status> {
         let mut cached = self.sockets.lock().await;
         if let Some((at, s)) = cached.as_ref()
@@ -361,9 +393,7 @@ impl Ttxd for Service {
         let owner = crate::live::uid_of(proxy.pid)
             .ok_or_else(|| Status::not_found("the proxy has gone"))?;
         let (g, token) = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
+            .grants()?
             .issue(
                 owner,
                 &req.name,
@@ -394,9 +424,7 @@ impl Ttxd for Service {
         let (uid, _) = caller(&request)?;
         let req = request.into_inner();
         let (g, token) = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
+            .grants()?
             .attenuate(
                 &req.token,
                 uid,
@@ -433,9 +461,7 @@ impl Ttxd for Service {
             .map(ttx_id::Id::from_bytes)
             .map_err(|_| Status::invalid_argument("a grant id is 16 bytes"))?;
         let g = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
+            .grants()?
             .revoke(id, uid)
             .map_err(Status::permission_denied)?;
         self.audit(
@@ -452,9 +478,7 @@ impl Ttxd for Service {
     ) -> Result<Response<ListGrantsReply>, Status> {
         let (uid, _) = caller(&request)?;
         let grants = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
+            .grants()?
             .list(uid, now_unix_ns())
             .iter()
             .map(to_api)
@@ -480,10 +504,7 @@ impl Ttxd for Service {
             .chars()
             .next()
             .ok_or_else(|| Status::invalid_argument("which bit"))?;
-        let grants = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?;
+        let grants = self.grants()?;
         let now = now_unix_ns();
         let g = grants
             .check(&req.token, bit, me, uid, now)
@@ -610,9 +631,7 @@ impl Ttxd for Service {
         let ttl = if req.ttl_secs == 0 { 600 } else { req.ttl_secs };
         let now = now_unix_ns();
         let (proxy, l) = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
+            .grants()?
             .lock(&req.token, uid, ttl, now)
             .map_err(Status::failed_precondition)?;
         self.audit(
@@ -639,9 +658,7 @@ impl Ttxd for Service {
         let (uid, _) = caller(&request)?;
         let token = request.into_inner().token;
         let released = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
+            .grants()?
             .unlock(&token, uid, now_unix_ns())
             .map_err(Status::failed_precondition)?;
         if released {
@@ -680,11 +697,7 @@ impl Ttxd for Service {
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
-        let gone = self
-            .grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?
-            .preempt(proxy, now_unix_ns());
+        let gone = self.grants()?.preempt(proxy, now_unix_ns());
         let reply = match gone {
             Some((proxy, l)) => {
                 self.audit(

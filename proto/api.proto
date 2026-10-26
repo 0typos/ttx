@@ -237,3 +237,35 @@ message Terminal {
   // Bytes are not being captured (`ttx untrack`).
   bool untracked = 12;
 }
+
+// ttxd's own: its grants and locks kept across a restart (on one boot:
+// they name live proxies). Token hashes only, never tokens.
+message GrantsFile {
+  string boot_id = 1;
+  repeated StoredGrant grants = 2;
+  repeated StoredLock locks = 3;
+}
+
+message StoredGrant {
+  bytes hash = 1;
+  bytes id = 2;
+  string principal = 3;
+  string bits = 4;
+  uint32 proxy_pid = 5;
+  uint64 proxy_start = 6;
+  bool any_proxy = 7;
+  uint64 expires_unix_ns = 8;
+  string issuer = 9;
+  bool revoked = 10;
+  bool no_lock = 11;
+  uint32 owner_uid = 12;
+  bytes parent = 13;
+}
+
+message StoredLock {
+  uint32 proxy_pid = 1;
+  uint64 proxy_start = 2;
+  bytes holder = 3;
+  string principal = 4;
+  uint64 expires_unix_ns = 5;
+}
