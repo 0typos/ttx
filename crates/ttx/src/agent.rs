@@ -90,15 +90,23 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         Some(name) => Some(grant_for_agent(name, &id)?),
         None => None,
     };
-    struct Remove(Option<std::path::PathBuf>);
-    impl Drop for Remove {
+    // The terminal's end ends its grant: the file goes, and the grant is
+    // revoked (else it would hold a place in the uid's cap for a day).
+    struct Ended(Option<(PathBuf, Vec<u8>)>);
+    impl Drop for Ended {
         fn drop(&mut self) {
-            if let Some(p) = &self.0 {
-                let _ = std::fs::remove_file(p);
+            if let Some((p, id)) = self.0.take() {
+                let _ = std::fs::remove_file(&p);
+                let _ = crate::client::with_daemon(async move |mut c| {
+                    c.revoke_grant(ttx_api::v1::RevokeGrantRequest { id })
+                        .await
+                        .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                    Ok(())
+                });
             }
         }
     }
-    let _grant_file = Remove(grant_file);
+    let _grant = Ended(grant_file);
     let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
     set_nonblocking(master.as_raw_fd())?;
 
@@ -626,12 +634,12 @@ fn resolve(name: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Issue a grant for this agent terminal (its own proxy) and leave the
-/// token in `$XDG_RUNTIME_DIR/ttx/<terminal id>.grant`, mode 0600.
-fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<std::path::PathBuf> {
+/// token in `$XDG_RUNTIME_DIR/ttx/<terminal id>.grant`, mode 0600: the
+/// file first, so a grant is never issued with nowhere to go. A same-uid
+/// process could read it, as it could the agent's environment.
+fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let g = crate::grant::issue(name.to_owned(), "x".into(), 24 * 3600, std::process::id())
-        .context("grant the agent terminal")?;
     let path = queue::socket_path(&id.to_string()).with_extension("grant");
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -639,11 +647,18 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<std::path::PathBuf> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("write {}", path.display()))?;
+    let g = match crate::grant::issue(name.to_owned(), "x".into(), 24 * 3600, std::process::id()) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.context("grant the agent terminal"));
+        }
+    };
     writeln!(f, "{}", g.token)?;
     eprintln!(
         "ttx: {} may run commands here: export TTX_GRANT=$(cat {})",
         g.principal,
         path.display()
     );
-    Ok(path)
+    Ok((path, g.id))
 }

@@ -495,17 +495,17 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
     let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
     let parent_signal: *const u8 = kread(parent, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
     let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
-    if parent_tty != 0
+    // Told to the daemon in the event (`ret` 1), ordered with it: the
+    // kernel's decision, not one the daemon remakes from its own model.
+    let inherited = parent_tty != 0
         && unsafe { UNTRACKED.get(&parent_tty) }.is_some_and(|v| *v == PRIVATE)
-        && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_err()
-    {
-        stat(STAT_META_DROP);
-    }
+        && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_ok();
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     if let Some((entry, slot)) = meta_init!(META, KIND_CTTY) {
         unsafe {
             (&raw mut (*slot).tty_index).write(tty_index);
             (&raw mut (*slot).tty_ptr).write(slave as u64);
+            (&raw mut (*slot).ret).write(i64::from(inherited));
         }
         entry.submit(0);
     }

@@ -159,6 +159,8 @@ pub struct Store {
     /// Storage failing: since when, and how many records were dropped.
     /// Nothing is written meanwhile; the host's gap, synced, ends it.
     outage: Option<(v1::Time, u64)>,
+    /// Terminals the kernel made private since the mirror last heard.
+    inherited: Vec<u64>,
 }
 
 /// Whether an error is the storage's (full, over quota, failing, read
@@ -251,6 +253,7 @@ impl Store {
             ownerless: known.keys().copied().collect(),
             open_ids: Default::default(),
             outage: None,
+            inherited: Vec::new(),
             known,
         })
     }
@@ -402,9 +405,14 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// Whether a terminal is private (its process events kept off).
-    pub fn is_private(&self, tty_ptr: u64) -> bool {
-        self.private.contains(&tty_ptr)
+    /// A terminal the kernel made private, for the daemon's mirror of its
+    /// set.
+    pub fn note_inherited(&mut self, tty_ptr: u64) {
+        self.inherited.push(tty_ptr);
+    }
+
+    pub fn take_inherited(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.inherited)
     }
 
     /// Mark a terminal private, or no longer.

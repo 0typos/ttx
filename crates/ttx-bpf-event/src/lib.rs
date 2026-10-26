@@ -155,7 +155,8 @@ pub struct MetaEvent {
     pub target_pgrp: i32,
     /// Exit: the process exit code.
     pub exit_code: i32,
-    /// Handoff: the ioctl's return value.
+    /// Handoff: the ioctl's return value. Ctty: 1 when the kernel made the
+    /// terminal private, as one led from a private terminal.
     pub ret: i64,
     /// Kernel address of the tty object behind `tty_index` (0 when none);
     /// with the boot id this is the terminal identity, since a pts index is

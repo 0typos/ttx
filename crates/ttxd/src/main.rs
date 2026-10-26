@@ -121,8 +121,9 @@ fn main() -> anyhow::Result<()> {
             .into_iter()
             .collect(),
     ));
-    // Which inherited terminals were private is not kept across a restart:
-    // all of them are treated as private until they end or are tracked.
+    // Untracked ones carried across a restart are all treated as private
+    // until they end or are tracked (fail closed: an older build's private
+    // ones are not told apart).
     for &p in lock_mirror(&mirror)?.iter() {
         store.set_private(p, true);
     }
@@ -246,6 +247,9 @@ fn main() -> anyhow::Result<()> {
             &mut bad_version,
             &mut meta_drops,
         )?;
+        for p in store.take_inherited() {
+            lock_mirror(&mirror)?.insert(p);
+        }
         // A freed tty object's address can come back as another terminal,
         // which must not start untracked.
         // The kernel drops a released tty object from the set itself; the
@@ -528,15 +532,12 @@ fn apply_meta(
     live: &mut Live,
     totals: &mut Written,
 ) -> anyhow::Result<()> {
-    // The kernel made a terminal led from a private one private (its
-    // untracked set); its process events stay off the record the same way.
-    if ev.kind == ttx_bpf_event::KIND_CTTY
-        && ev.tgid == ev.sid
-        && live
-            .ctty_of(ev.ppid)
-            .is_some_and(|(p, _)| store.is_private(p))
-    {
+    // The kernel made a terminal led from a private one private: its
+    // process events stay off the record the same way, and the mirror of
+    // the kernel's set learns it (so `ttx track` and `ttx list` see it).
+    if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 {
         store.set_private(ev.tty_ptr, true);
+        store.note_inherited(ev.tty_ptr);
     }
     // In an outage the record is lost, but what a release ends in memory
     // must still end, or the address's next tty inherits it.
@@ -827,8 +828,14 @@ fn change(
                 .collect()
         };
         let mut done = Vec::new();
-        for &(ptr, _) in targets {
-            let inserted = if req.private {
+        for (n, &(ptr, _)) in targets.iter().enumerate() {
+            // Dark already (untracked, or private and heritable): left as it is.
+            if lock_mirror(mirror)?.contains(&ptr) {
+                continue;
+            }
+            // Only the private terminal itself is heritable: the terminals
+            // outward that show it go dark plainly.
+            let inserted = if req.private && n == 0 {
                 set.insert_private(ptr)
             } else {
                 set.insert(ptr)
