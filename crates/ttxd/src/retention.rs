@@ -29,6 +29,7 @@ struct Candidate {
 pub fn spawn(
     data: PathBuf,
     cap: u64,
+    text_cap: u64,
     mirror: Arc<Mutex<()>>,
     health: Arc<crate::health::Health>,
     stop: &'static AtomicBool,
@@ -62,9 +63,173 @@ pub fn spawn(
                     }
                     Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
                 }
+                match evict_text(&data, text_cap, now) {
+                    Ok(0) => {}
+                    Ok(n) => health.emit(
+                        "retention-text",
+                        n as u64,
+                        &format!("{n} segments of derived text expired past the text cap"),
+                    ),
+                    Err(e) => health.emit(
+                        "retention-failed",
+                        1,
+                        &format!("text retention failed: {e}"),
+                    ),
+                }
             }
         })?;
     Ok(())
+}
+
+/// The derived-text log's directories under `<data>/text/`, written by the
+/// sandboxed indexer: walked without following a link.
+fn text_dirs(data: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![(data.join("text"), 0)];
+    while let Some((dir, depth)) = todo.pop() {
+        if depth > 3 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut has_segments = false;
+        for e in entries.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() {
+                todo.push((e.path(), depth + 1));
+            } else if t.is_file() && e.path().extension().is_some_and(|x| x == "seg") {
+                has_segments = true;
+            }
+        }
+        if has_segments {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// The derived text past its cap (decision 13: kept much longer than raw,
+/// not for ever): its oldest segments go, by mtime across every log, never
+/// a log's newest (the indexer may be writing it), each leaving
+/// `.expired`. How many went.
+fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<usize> {
+    let mut held = 0u64;
+    let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    for dir in text_dirs(data) {
+        let mut segs: Vec<(PathBuf, fs::Metadata)> = fs::read_dir(&dir)?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .filter_map(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)))
+            .collect();
+        segs.sort_by(|a, b| a.0.cmp(&b.0));
+        let newest = segs.len().saturating_sub(1);
+        for (i, (seg, m)) in segs.into_iter().enumerate() {
+            let bytes =
+                m.len() + fs::symlink_metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
+            held += bytes;
+            if i != newest {
+                candidates.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), bytes, seg));
+            }
+        }
+    }
+    if held <= cap {
+        return Ok(0);
+    }
+    candidates.sort_by_key(|c| c.0);
+    let mut n = 0;
+    for (_, bytes, seg) in candidates {
+        if held <= cap {
+            break;
+        }
+        expire_unfollowed(
+            &seg,
+            &format!("retention at {now_ns}: over the text cap of {cap} bytes\n"),
+        )?;
+        held = held.saturating_sub(bytes);
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// [`expire`] in a directory the indexer can write: the directory opened
+/// without following a link, and the marker made and the segment removed
+/// relative to it, so a link swapped in cannot lead root elsewhere.
+fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(dir), Some(stem)) = (seg.parent(), seg.file_stem()) else {
+        return Ok(());
+    };
+    let c = |p: &[u8]| CString::new(p).map_err(std::io::Error::other);
+    let dir_c = c(dir.as_os_str().as_bytes())?;
+    // struct open_how (linux/openat2.h): no link anywhere on the path.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_RDONLY) as u64,
+        mode: 0,
+        resolve: libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
+    };
+    // SAFETY: openat2 with a NUL-terminated path and an open_how of the
+    // stated size; the descriptor is owned below.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            dir_c.as_ptr(),
+            &raw const how,
+            size_of::<OpenHow>(),
+        )
+    };
+    let Some(fd) = i32::try_from(fd).ok().filter(|&fd| fd >= 0) else {
+        return Err(std::io::Error::last_os_error());
+    };
+    // SAFETY: open returned a fresh descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let name = |ext: &str| {
+        let mut n = stem.as_bytes().to_vec();
+        n.push(b'.');
+        n.extend_from_slice(ext.as_bytes());
+        c(&n)
+    };
+    let marker = name("expired")?;
+    // SAFETY: openat on our directory descriptor with a plain name.
+    let mfd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            marker.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if mfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh descriptor.
+    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(mfd) });
+    f.write_all(why.as_bytes())?;
+    f.sync_all()?;
+    std::fs::File::from(dir_fd.try_clone()?).sync_all()?;
+    for ext in ["seg", "idx"] {
+        let n = name(ext)?;
+        // SAFETY: unlinkat on our directory descriptor; never a directory.
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), n.as_ptr(), 0) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
+    }
+    std::fs::File::from(dir_fd).sync_all()
 }
 
 /// The recording directories retention covers.
@@ -304,5 +469,26 @@ mod tests {
         assert_eq!(parse_size("512M"), Some(512 << 20));
         assert_eq!(parse_size("100"), Some(100));
         assert_eq!(parse_size("1X"), None);
+    }
+
+    #[test]
+    fn derived_text_past_its_cap_goes_oldest_first_but_never_a_logs_newest() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let t = data.path().join("text").join("terminals").join("A");
+        fs::create_dir_all(&t).expect("mkdir");
+        for (i, s) in ["t1", "t2", "t3"].iter().enumerate() {
+            let p = t.join(format!("{s}.seg"));
+            fs::write(&p, vec![0u8; 100]).expect("write");
+            fs::File::options()
+                .write(true)
+                .open(&p)
+                .expect("open")
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10 + i as u64))
+                .expect("mtime");
+        }
+        assert_eq!(evict_text(data.path(), 1_000, 7).expect("under"), 0);
+        assert_eq!(evict_text(data.path(), 150, 7).expect("over"), 2);
+        assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
+        assert!(t.join("t3.seg").exists());
     }
 }

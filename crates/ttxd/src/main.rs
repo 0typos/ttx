@@ -48,7 +48,7 @@ const STORAGE_RETELL: Duration = Duration::from_secs(600);
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
-         [--indexer TTX | --no-indexer] [--raw-cap 20G]",
+         [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G]",
     )?;
     let data_dir = opts.data_dir;
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -150,6 +150,7 @@ fn main() -> anyhow::Result<()> {
     retention::spawn(
         data_dir.clone(),
         opts.raw_cap,
+        opts.text_cap.unwrap_or(opts.raw_cap.saturating_mul(4)),
         Arc::clone(&deleter.mirror),
         Arc::clone(&health),
         &STOP,
@@ -909,6 +910,8 @@ struct Options {
     indexer: Option<PathBuf>,
     /// Raw segments past this many bytes expire, oldest first.
     raw_cap: u64,
+    /// Derived text past this many bytes expires (default: four raw caps).
+    text_cap: Option<u64>,
 }
 
 impl Options {
@@ -920,6 +923,7 @@ impl Options {
             relay_commands: live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
             indexer: indexer::default_binary(),
             raw_cap: 20 << 30,
+            text_cap: None,
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -938,6 +942,14 @@ impl Options {
                     ));
                 }
                 "--no-indexer" => opts.indexer = None,
+                "--text-cap" => {
+                    opts.text_cap = Some(
+                        args.next()
+                            .as_deref()
+                            .and_then(retention::parse_size)
+                            .context("--text-cap takes a size: 80G, 512M, or bytes")?,
+                    );
+                }
                 "--raw-cap" => {
                     opts.raw_cap = args
                         .next()
