@@ -12,11 +12,11 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
-    AcquireLockRequest, CheckGrantReply, CheckGrantRequest, DeleteRecordingReply,
-    DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest,
-    ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest, ReleaseLockReply,
-    ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply, SetTrackingRequest,
-    WatchHealthRequest,
+    AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
+    DeleteRecordingReply, DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
+    ListGrantsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest,
+    ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply,
+    SetTrackingRequest, WatchHealthRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -187,6 +187,43 @@ impl Ttxd for Service {
             &format!(
                 "grant {} issued: {} holds {} on proxy {} for {} s, by {}",
                 g.id, g.principal, g.bits, g.proxy.pid, req.ttl_secs, g.issuer
+            ),
+        );
+        let mut reply = to_api(&g);
+        reply.token = token;
+        Ok(Response::new(reply))
+    }
+
+    async fn attenuate_grant(
+        &self,
+        request: Request<AttenuateGrantRequest>,
+    ) -> Result<Response<ttx_api::v1::Grant>, Status> {
+        let (uid, _) = caller(&request)?;
+        let req = request.into_inner();
+        let (g, token) = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .attenuate(
+                &req.token,
+                uid,
+                &req.name,
+                &req.bits,
+                req.ttl_secs,
+                now_unix_ns(),
+            )
+            .map_err(Status::invalid_argument)?;
+        self.audit(
+            "grant",
+            uid,
+            &format!(
+                "grant {} narrowed from grant {}: {} holds {} on proxy {} until {}",
+                g.id,
+                g.parent.map_or_else(String::new, |p| p.to_string()),
+                g.principal,
+                g.bits,
+                g.proxy.pid,
+                g.expires_unix_ns
             ),
         );
         let mut reply = to_api(&g);

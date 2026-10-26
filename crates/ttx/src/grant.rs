@@ -2,6 +2,7 @@
 //! before it types or runs anything for a holder (decision 19).
 //!
 //!   ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name>
+//!   ttx grant --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_GRANT)
 //!   ttx grants
 //!   ttx revoke <grant id>
 //!   ttx lock [--ttl 10m]           (with TTX_GRANT: hold the terminal's x)
@@ -52,11 +53,16 @@ impl Verifier for Daemon {
 /// `ttx grant`: prints the grant's id, its principal, and the token to set
 /// as TTX_GRANT for the holder.
 pub fn grant(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name>";
+    let usage = "usage: ttx grant [--from-env] [--bits x] [--ttl 1h] [--proxy PID] <name>";
     let (mut bits, mut ttl, mut proxy) = ("x".to_owned(), 3600u32, 0u32);
+    let mut from_env = false;
     let mut rest = args;
     let name = loop {
         match rest {
+            [f, more @ ..] if f == "--from-env" => {
+                from_env = true;
+                rest = more;
+            }
             [f, v, more @ ..] if f == "--bits" => {
                 bits.clone_from(v);
                 rest = more;
@@ -81,20 +87,40 @@ pub fn grant(args: &[String]) -> anyhow::Result<()> {
              or redirect it to a file only the holder reads"
         );
     }
+    let parent = if from_env {
+        anyhow::ensure!(proxy == 0, "a narrowed grant keeps its parent's terminal");
+        Some(token()?)
+    } else {
+        None
+    };
     let g = with_daemon(async move |mut c| {
-        let r = c
-            .issue_grant(IssueGrantRequest {
-                name,
-                bits,
-                ttl_secs: ttl,
-                proxy_pid: proxy,
-            })
-            .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        let r = match parent {
+            Some(token) => {
+                c.attenuate_grant(ttx_api::v1::AttenuateGrantRequest {
+                    token,
+                    name,
+                    bits,
+                    ttl_secs: ttl,
+                })
+                .await
+            }
+            None => {
+                c.issue_grant(IssueGrantRequest {
+                    name,
+                    bits,
+                    ttl_secs: ttl,
+                    proxy_pid: proxy,
+                })
+                .await
+            }
+        }
+        .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(r.into_inner())
     })?;
+    // The lifetime granted, which a narrowing may have cut to its parent's.
+    let left = g.expires_unix_ns.saturating_sub(crate::now_unix_ns()) / 1_000_000_000;
     eprintln!(
-        "ttx: grant {} for {}: {} on proxy {} for {ttl} s",
+        "ttx: grant {} for {}: {} on proxy {} for {left} s",
         id(&g.id),
         g.principal,
         g.bits,

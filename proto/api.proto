@@ -19,6 +19,10 @@ service Ttxd {
   rpc RevokeGrant(RevokeGrantRequest) returns (RevokeGrantReply);
   rpc ListGrants(ListGrantsRequest) returns (ListGrantsReply);
   rpc CheckGrant(CheckGrantRequest) returns (CheckGrantReply);
+  // A narrower grant from one its holder has, to pass on: some of its
+  // bits, no longer than it lives, the same terminal, named under it;
+  // ended with it.
+  rpc AttenuateGrant(AttenuateGrantRequest) returns (Grant);
   // Delete a whole owned recording (its proxy's spool as mirrored, and the
   // observed recording of its pty), tombstoned. Its owner, attested as for
   // a grant, or root.
@@ -109,6 +113,13 @@ message Grant {
   // Who issued it: "uid N on ptsM" or "root".
   string issuer = 7;
   bool revoked = 8;
+}
+
+message AttenuateGrantRequest {
+  string token = 1;
+  string name = 2;
+  string bits = 3;
+  uint32 ttl_secs = 4;
 }
 
 message RevokeGrantRequest {

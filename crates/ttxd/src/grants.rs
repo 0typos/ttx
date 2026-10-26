@@ -45,6 +45,9 @@ pub struct Grant {
     pub revoked: bool,
     /// A lock of its was preempted: it may not lock again.
     pub no_lock: bool,
+    /// The grant this one was narrowed from: revoked or expired, it takes
+    /// this one with it.
+    pub parent: Option<Id>,
     /// The uid the grant was issued by and for.
     pub owner_uid: u32,
 }
@@ -59,6 +62,9 @@ pub struct Lock {
     pub principal: String,
     pub expires_unix_ns: u64,
 }
+
+/// How deep grants narrow (`uid1000/a/b/c/d`).
+const MAX_DEPTH: usize = 4;
 
 /// The longest a lock is held without renewal: a dead holder frees the
 /// terminal by then.
@@ -153,7 +159,9 @@ impl Grants {
         let held = self
             .by_hash
             .values()
-            .filter(|g| g.owner_uid == owner_uid && !g.revoked && now_unix_ns < g.expires_unix_ns)
+            // Revoked ones too, until pruned: a holder narrowing and
+            // revoking in a loop must meet the cap.
+            .filter(|g| g.owner_uid == owner_uid && now_unix_ns < g.expires_unix_ns)
             .count();
         if held >= MAX_PER_UID {
             return Err(format!(
@@ -174,6 +182,7 @@ impl Grants {
             issuer,
             revoked: false,
             no_lock: false,
+            parent: None,
             owner_uid,
         };
         self.by_hash.insert(hash(&token), grant.clone());
@@ -207,6 +216,87 @@ impl Grants {
             return Err("the grant does not hold that bit");
         }
         Ok(g)
+    }
+
+    /// A narrower grant from the one `token` names, for its holder (a
+    /// process of `uid`) to pass on: some of its bits, for no longer than it
+    /// lives, on the same terminal, named under it (`uid1000/claude/tests`).
+    /// Revoking or the expiry of the one it came from ends it too.
+    pub fn attenuate(
+        &mut self,
+        token: &str,
+        uid: u32,
+        name: &str,
+        bits: &str,
+        ttl_secs: u32,
+        now_unix_ns: u64,
+    ) -> Result<(Grant, String), String> {
+        let parent = self.usable(token, uid, now_unix_ns)?.clone();
+        if self.depth(&parent) >= MAX_DEPTH {
+            return Err(format!("grants narrow at most {MAX_DEPTH} deep"));
+        }
+        if bits.is_empty() || !bits.chars().all(|b| parent.bits.contains(b)) {
+            return Err(format!("only bits the grant holds ({})", parent.bits));
+        }
+        let left = (parent.expires_unix_ns - now_unix_ns) / 1_000_000_000;
+        let ttl = ttl_secs.min(u32::try_from(left).unwrap_or(u32::MAX));
+        if ttl == 0 {
+            return Err("the grant ends within the second".into());
+        }
+        let (mut g, token) = self.issue_inner(
+            parent.owner_uid,
+            name,
+            bits,
+            ttl,
+            parent.proxy,
+            parent.any_proxy,
+            parent.principal.clone(),
+            now_unix_ns,
+        )?;
+        g.principal = format!("{}/{name}", parent.principal);
+        g.parent = Some(parent.id);
+        // A holder barred from locking passes the bar on.
+        g.no_lock = parent.no_lock;
+        if let Some(stored) = self.by_hash.get_mut(&hash(&token)) {
+            stored.clone_from(&g);
+        }
+        Ok((g, token))
+    }
+
+    /// How many grants this one was narrowed from.
+    fn depth(&self, g: &Grant) -> usize {
+        let mut n = 0;
+        let mut at = g.parent;
+        while let Some(id) = at {
+            n += 1;
+            if n > MAX_DEPTH {
+                break;
+            }
+            at = self
+                .by_hash
+                .values()
+                .find(|p| p.id == id)
+                .and_then(|p| p.parent);
+        }
+        n
+    }
+
+    /// Ids of every grant narrowed, at any depth, from `id`.
+    fn descendants(&self, id: Id) -> Vec<Id> {
+        let mut out = vec![id];
+        let mut next = 0;
+        while next < out.len() {
+            let at = out[next];
+            next += 1;
+            out.extend(
+                self.by_hash
+                    .values()
+                    .filter(|g| g.parent == Some(at))
+                    .map(|g| g.id),
+            );
+        }
+        out.remove(0);
+        out
     }
 
     /// Take or renew the lock on the terminal of the grant `token` names,
@@ -267,7 +357,10 @@ impl Grants {
         let lock = self.live_lock(proxy, now_unix_ns).cloned();
         self.locks.remove(&proxy);
         let lock = lock?;
-        if let Some(g) = self.by_hash.values_mut().find(|g| g.id == lock.holder) {
+        // The holder, and what it narrowed, may not lock again.
+        let mut barred = self.descendants(lock.holder);
+        barred.push(lock.holder);
+        for g in self.by_hash.values_mut().filter(|g| barred.contains(&g.id)) {
             g.no_lock = true;
         }
         Some((proxy, lock))
@@ -291,7 +384,13 @@ impl Grants {
             return Err("not your grant");
         }
         g.revoked = true;
-        Ok(g.clone())
+        let revoked = g.clone();
+        // Everything narrowed from it goes with it (and frees any lock).
+        let below = self.descendants(id);
+        for g in self.by_hash.values_mut().filter(|g| below.contains(&g.id)) {
+            g.revoked = true;
+        }
+        Ok(revoked)
     }
 
     /// `uid`'s grants (every grant for root), and drops long-dead ones.
@@ -537,5 +636,84 @@ mod tests {
         // Revoking the holder's grant frees the terminal at once.
         g.revoke(a.id, 1000).expect("revoke");
         assert!(g.locked_against(&b, NOW).is_none());
+    }
+
+    #[test]
+    fn a_narrowed_grant_holds_less_and_ends_with_its_parent() {
+        let mut g = Grants::default();
+        let (parent, token) = issue(&mut g, "claude", "rx").expect("issue");
+        assert!(
+            g.attenuate(&token, 1001, "t", "x", 30, NOW).is_err(),
+            "another uid"
+        );
+        assert!(
+            g.attenuate(&token, 1000, "t", "w", 30, NOW).is_err(),
+            "a bit it lacks"
+        );
+        let (child, ct) = g
+            .attenuate(&token, 1000, "tests", "x", 9_999, NOW)
+            .expect("narrow");
+        assert_eq!(child.principal, "uid1000/claude/tests");
+        assert_eq!(child.bits, "x");
+        assert_eq!(
+            child.expires_unix_ns, parent.expires_unix_ns,
+            "no longer than its parent"
+        );
+        assert!(g.check(&ct, 'x', P, 1000, NOW).is_ok());
+        assert!(g.check(&ct, 'r', P, 1000, NOW).is_err());
+        // Narrowed again, then the first revoked: both below it end.
+        let (_, gt) = g.attenuate(&ct, 1000, "one", "x", 10, NOW).expect("again");
+        g.revoke(parent.id, 1000).expect("revoke");
+        assert!(g.check(&ct, 'x', P, 1000, NOW).is_err());
+        assert!(g.check(&gt, 'x', P, 1000, NOW).is_err());
+    }
+
+    #[test]
+    fn revoking_or_preempting_reaches_everything_narrowed_from_it() {
+        let mut g = Grants::default();
+        let (parent, token) = issue(&mut g, "claude", "x").expect("issue");
+        let (_, ct) = g
+            .attenuate(&token, 1000, "tests", "x", 30, NOW)
+            .expect("narrow");
+        let (sibling, _) = issue(&mut g, "other", "x").expect("sibling");
+        // The child's lock is freed when its parent is revoked.
+        g.lock(&ct, 1000, 60, NOW).expect("child locks");
+        assert!(g.locked_against(&sibling, NOW).is_some());
+        g.revoke(parent.id, 1000).expect("revoke");
+        assert!(g.locked_against(&sibling, NOW).is_none());
+        // Preempted, a holder's children made before or after may not lock.
+        let (_, t2) = issue(&mut g, "b", "x").expect("issue");
+        let (_, c2) = g
+            .attenuate(&t2, 1000, "early", "x", 30, NOW)
+            .expect("narrow");
+        g.lock(&t2, 1000, 60, NOW).expect("lock");
+        g.preempt(P, NOW).expect("preempt");
+        assert!(g.lock(&c2, 1000, 60, NOW).is_err(), "made before");
+        let (_, c3) = g
+            .attenuate(&t2, 1000, "late", "x", 30, NOW)
+            .expect("narrow");
+        assert!(g.lock(&c3, 1000, 60, NOW).is_err(), "made after");
+    }
+
+    #[test]
+    fn narrowing_is_bounded_in_depth_and_by_the_cap() {
+        let mut g = Grants::default();
+        let (_, mut t) = issue(&mut g, "a", "x").expect("issue");
+        for i in 0..MAX_DEPTH {
+            t = g
+                .attenuate(&t, 1000, &format!("d{i}"), "x", 30, NOW)
+                .expect("narrow")
+                .1;
+        }
+        assert!(g.attenuate(&t, 1000, "deeper", "x", 30, NOW).is_err());
+        // Revoked ones still count until pruned.
+        let (root, rt) = issue(&mut g, "b", "x").expect("issue");
+        let mut n = 0;
+        while let Ok((c, _)) = g.attenuate(&rt, 1000, &format!("c{n}"), "x", 30, NOW) {
+            g.revoke(c.id, 1000).expect("revoke");
+            n += 1;
+            assert!(n < 100, "the cap holds");
+        }
+        let _ = root;
     }
 }
