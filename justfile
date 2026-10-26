@@ -60,5 +60,6 @@ root-smoke:
     echo "waiting 70 s for an index pass"
     sleep 70
     check "root index finds the observed text" "sudo '$bin/ttx' search --db '$run/store/index/index.sqlite' SMOKE-OBSERVED-42 | grep -q SMOKE"
+    check "store search (root, sandboxed child) finds it" "sudo env TTX_SOCKET='$TTX_SOCKET' '$bin/ttx' search --store SMOKE-OBSERVED-42 | grep -q SMOKE"
     check "no daemon errors" "! grep -qi 'error\|panicked' '$run/ttxd.log'"
     grep -i 'notice' "$run/ttxd.log" | head -5 || true
