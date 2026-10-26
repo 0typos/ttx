@@ -511,7 +511,15 @@ impl Relay {
                 let pause = op == control::PAUSE;
                 if pause != self.paused {
                     self.spool.record(frame(Body::Marker(v1::Marker {
-                        kind: if pause { "untracked" } else { "tracked" }.into(),
+                        // The daemon's argument says a pause (`ttx pause`) from an
+                        // untrack.
+                        kind: match (pause, arg == 1) {
+                            (true, true) => "paused",
+                            (true, false) => "untracked",
+                            (false, true) => "resumed",
+                            (false, false) => "tracked",
+                        }
+                        .into(),
                         reason: "the daemon changed tracking".into(),
                         ..v1::Marker::default()
                     })));

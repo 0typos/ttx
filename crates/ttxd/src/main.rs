@@ -816,7 +816,7 @@ fn set_tracking(
     let mut paused = Vec::new();
     if !req.tracked {
         for &(pid, i) in &owned {
-            if proxyctl::ask(pid, ttx_api::proxy::PAUSE, 0) != Some(true) {
+            if proxyctl::ask(pid, ttx_api::proxy::PAUSE, u32::from(req.pause)) != Some(true) {
                 resume(&paused);
                 return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
             }
@@ -847,7 +847,7 @@ fn set_tracking(
     // answer stays paused, which fails closed.
     if req.tracked {
         for &(pid, i) in &owned {
-            if proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true) {
+            if proxyctl::ask(pid, ttx_api::proxy::RESUME, u32::from(req.pause)) != Some(true) {
                 eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
             }
         }
