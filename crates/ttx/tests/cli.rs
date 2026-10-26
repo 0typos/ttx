@@ -195,3 +195,43 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
     let keys: Vec<&str> = reply.hits.iter().map(|h| h.recording.as_str()).collect();
     assert_eq!(keys, ["mine"]);
 }
+
+#[test]
+fn attach_shows_from_now_on_and_leaves_when_the_proxy_has_ended() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = ttx_id::Id::now();
+    let t = dir.path().join(id.to_string());
+    std::fs::create_dir_all(&t).expect("mkdir");
+    let seg_id = ttx_id::Id::now();
+    let mut w = ttx_log::Writer::create(&t.join(format!("{seg_id}.seg")), seg_id).expect("seg");
+    let frame = |body| {
+        ttx_frame::encode(&ttx_frame::v1::Frame {
+            time: None,
+            body: Some(body),
+        })
+    };
+    // A proxy long gone, and output from before attaching.
+    w.append(&frame(ttx_frame::v1::frame::Body::Terminal(
+        ttx_frame::v1::Terminal {
+            proxy_pid: u32::MAX - 1,
+            ..Default::default()
+        },
+    )))
+    .expect("terminal");
+    w.append(&frame(ttx_frame::v1::frame::Body::Output(
+        ttx_frame::v1::Output {
+            data: b"OLD-OUTPUT".to_vec(),
+            ..Default::default()
+        },
+    )))
+    .expect("output");
+    w.sync().expect("sync");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["attach", &id.to_string()])
+        .env("TTX_SPOOL", dir.path())
+        .output()
+        .expect("run ttx attach");
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("OLD-OUTPUT"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has ended"));
+}

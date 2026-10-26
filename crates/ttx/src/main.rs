@@ -44,6 +44,7 @@
 //! `script(1)` recorded of the same session.
 
 mod agent;
+mod attach;
 mod client;
 mod export;
 mod grant;
@@ -155,6 +156,7 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "track" => client::set_tracking(client::Change::Track, rest),
         [cmd, rest @ ..] if cmd == "delete" => client::delete(rest),
         [cmd, rest @ ..] if cmd == "notify" => notify::run(rest),
+        [cmd, rest @ ..] if cmd == "attach" => attach::attach(rest),
         [cmd, rest @ ..] if cmd == "pause" => client::set_tracking(client::Change::Pause, rest),
         [cmd, rest @ ..] if cmd == "resume" => client::set_tracking(client::Change::Resume, rest),
         [cmd, rest @ ..] if cmd == "export" => export::export(rest),
@@ -171,7 +173,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID] | ttx delete <terminal id> | ttx notify | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID] | ttx delete <terminal id> | ttx notify | ttx attach <terminal id> | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
