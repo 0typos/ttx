@@ -132,6 +132,12 @@ impl Untracked {
         self.0.insert(tty_ptr, 1, 0)
     }
 
+    /// Untracked for `ttx private`: the kernel makes a terminal opened and
+    /// led from it private too.
+    pub fn insert_private(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
+        self.0.insert(tty_ptr, 2, 0)
+    }
+
     pub fn remove(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
         match self.0.remove(&tty_ptr) {
             Err(aya::maps::MapError::KeyNotFound) => Ok(()),

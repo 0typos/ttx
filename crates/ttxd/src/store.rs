@@ -402,6 +402,11 @@ impl Store {
         Ok(Some(id))
     }
 
+    /// Whether a terminal is private (its process events kept off).
+    pub fn is_private(&self, tty_ptr: u64) -> bool {
+        self.private.contains(&tty_ptr)
+    }
+
     /// Mark a terminal private, or no longer.
     pub fn set_private(&mut self, tty_ptr: u64, private: bool) {
         if private {

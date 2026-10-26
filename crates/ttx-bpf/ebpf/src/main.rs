@@ -161,8 +161,12 @@ static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
 
 /// Slave tty objects whose bytes are not captured (`ttx untrack`); the
 /// daemon fills and empties it. Pinned, so an untrack outlives a restart.
+/// A value of [`PRIVATE`] (`ttx private`) is inherited: a terminal a
+/// process on it opens and leads (sudo's pty, `script`) is private too.
 #[map]
 static UNTRACKED: HashMap<u64, u8> = HashMap::with_max_entries(4096, 0);
+
+const PRIVATE: u8 = 2;
 
 fn stat(index: u32) {
     if let Some(slot) = STATS.get_ptr_mut(index) {
@@ -486,6 +490,17 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
         return 0;
     }
     stat(STAT_CTTY);
+    // Opened from a private terminal: private too, before it shows a byte.
+    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
+    let parent_signal: *const u8 = kread(parent, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
+    if parent_tty != 0
+        && unsafe { UNTRACKED.get(&parent_tty) }.is_some_and(|v| *v == PRIVATE)
+        && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_err()
+    {
+        stat(STAT_META_DROP);
+    }
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     if let Some((entry, slot)) = meta_init!(META, KIND_CTTY) {
         unsafe {

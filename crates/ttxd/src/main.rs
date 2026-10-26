@@ -528,6 +528,16 @@ fn apply_meta(
     live: &mut Live,
     totals: &mut Written,
 ) -> anyhow::Result<()> {
+    // The kernel made a terminal led from a private one private (its
+    // untracked set); its process events stay off the record the same way.
+    if ev.kind == ttx_bpf_event::KIND_CTTY
+        && ev.tgid == ev.sid
+        && live
+            .ctty_of(ev.ppid)
+            .is_some_and(|(p, _)| store.is_private(p))
+    {
+        store.set_private(ev.tty_ptr, true);
+    }
     // In an outage the record is lost, but what a release ends in memory
     // must still end, or the address's next tty inherits it.
     if store.in_outage() && ev.kind == ttx_bpf_event::KIND_RELEASE {
@@ -818,7 +828,12 @@ fn change(
         };
         let mut done = Vec::new();
         for &(ptr, _) in targets {
-            if let Err(e) = set.insert(ptr) {
+            let inserted = if req.private {
+                set.insert_private(ptr)
+            } else {
+                set.insert(ptr)
+            };
+            if let Err(e) = inserted {
                 for p in done {
                     let _ = set.remove(p);
                 }
