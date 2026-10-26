@@ -2,6 +2,7 @@
 //!
 //!   ttx shell [command...]      run a shell (or command) in an owned,
 //!                               recorded terminal
+//!   ttx exec -- <command...>  one command in an owned terminal, its exit code passed on
 //!   ttx private [command...]    a terminal nothing records (needs the daemon)
 //!   ttx shell --agent           an agent-owned terminal: no shell, `ttx run`
 //!                               executes exact argv on it
@@ -64,7 +65,9 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A terminal opened inside a private one would be tracked, and a
     // nested proxy would keep a spool.
-    if args.first().is_some_and(|a| a == "shell" || a == "private")
+    if args
+        .first()
+        .is_some_and(|a| a == "shell" || a == "private" || a == "exec")
         && std::env::var_os("TTX_PRIVATE").is_some()
     {
         anyhow::bail!(
@@ -77,6 +80,16 @@ fn main() -> anyhow::Result<()> {
         } else {
             shell::run(&args[1..])?
         };
+        std::process::exit(code);
+    }
+    // `ttx exec -- cmd...`: one command under a proxy, its exit code ours.
+    if args.first().is_some_and(|a| a == "exec") {
+        let cmd = match args.get(1) {
+            Some(d) if d == "--" => &args[2..],
+            _ => &args[1..],
+        };
+        anyhow::ensure!(!cmd.is_empty(), "usage: ttx exec -- <command...>");
+        let code = shell::run(cmd)?;
         std::process::exit(code);
     }
     if args.first().is_some_and(|a| a == "private") {
@@ -149,7 +162,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID] | ttx delete <terminal id> | ttx notify | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID] | ttx delete <terminal id> | ttx notify | ttx untrack|pause [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.
