@@ -11,13 +11,24 @@ use ttx_proxy::queue::socket_path;
 
 /// `ttx submit`.
 pub fn submit(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx submit [--wait SECS] <terminal id> <text...>";
+    let usage = "usage: ttx submit [--wait SECS] [--raw] <terminal id> <text...>";
+    let (raw, args) = match args {
+        [f, rest @ ..] if f == "--raw" => (true, rest),
+        _ => (false, args),
+    };
     let (mut req, rest) = flags(args)?;
     let [terminal, words @ ..] = rest else {
         anyhow::bail!(usage);
     };
     anyhow::ensure!(!words.is_empty(), usage);
-    req.text = words.join(" ");
+    if raw {
+        // Raw input (the grant's `w` bit): escapes for what a key sends,
+        // `\r`, `\n`, `\t`, `\e`, `\\`, and `\xNN`.
+        req.raw = unescape(&words.join(" "))?;
+        anyhow::ensure!(!req.raw.is_empty(), "no keys to send");
+    } else {
+        req.text = words.join(" ");
+    }
     let r = ask(terminal, &req)?;
     if r.typed {
         Ok(())
@@ -100,4 +111,53 @@ fn ask(terminal: &str, req: &Submit) -> anyhow::Result<Reply> {
     let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
     s.read_exact(&mut body)?;
     Reply::decode(body.as_slice()).context("bad reply")
+}
+
+/// `\r`, `\n`, `\t`, `\e`, `\\`, `\xNN` to bytes.
+fn unescape(s: &str) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(b'r') => out.push(b'\r'),
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            Some(b'e') => out.push(0x1b),
+            Some(b'\\') => out.push(b'\\'),
+            Some(b'x') => {
+                let hex: Vec<u8> = bytes.by_ref().take(2).collect();
+                anyhow::ensure!(
+                    hex.len() == 2 && hex.iter().all(u8::is_ascii_hexdigit),
+                    "\\x takes two hex digits"
+                );
+                let text = std::str::from_utf8(&hex).context("\\x takes two hex digits")?;
+                out.push(u8::from_str_radix(text, 16).context("\\x takes two hex digits")?);
+            }
+            other => anyhow::bail!(
+                "unknown escape \\{}",
+                other.map_or(String::new(), |c| (c as char).to_string())
+            ),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_escapes_read_as_keys_send_them() {
+        assert_eq!(unescape("y\\r").expect("ok"), b"y\r");
+        assert_eq!(unescape("\\x03").expect("ok"), [3]);
+        assert_eq!(unescape("\\e[A\\\\").expect("ok"), b"\x1b[A\\");
+        assert!(unescape("\\q").is_err());
+        assert!(unescape("\\xZZ").is_err());
+        assert!(unescape("\\x+1").is_err());
+        assert!(unescape("\\xA").is_err());
+    }
 }

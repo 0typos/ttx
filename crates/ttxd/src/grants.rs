@@ -16,9 +16,10 @@ use std::io::Read;
 
 use ttx_id::Id;
 
-/// Bits a grant may hold now; `w` (raw input) and `l` (live observation)
-/// are reserved until something enforces them.
-const BITS: &str = "rx";
+/// Bits a grant may hold now: `r`, `w` (raw input, enforced by the
+/// proxy's queue), `x`; `l` (live observation) is reserved until something
+/// enforces it.
+const BITS: &str = "rwx";
 /// The longest a grant lives, and how many live grants one uid may hold:
 /// the table is a root daemon's memory.
 const MAX_TTL_SECS: u32 = 24 * 3600;
@@ -296,9 +297,7 @@ impl Grants {
             return Err("a grant name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
         }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
-            return Err(format!(
-                "bits are some of {BITS:?} (w and l are not issued yet)"
-            ));
+            return Err(format!("bits are some of {BITS:?} (l is not issued yet)"));
         }
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
             return Err(format!("a grant lives 1 s to {MAX_TTL_SECS} s"));
@@ -465,8 +464,8 @@ impl Grants {
         now_unix_ns: u64,
     ) -> Result<(Proxy, Lock), String> {
         let g = self.usable(token, uid, now_unix_ns)?;
-        if !g.bits.contains('x') {
-            return Err("a lock needs a grant holding x".into());
+        if !g.bits.contains('x') && !g.bits.contains('w') {
+            return Err("a lock needs a grant holding x or w".into());
         }
         if g.any_proxy {
             return Err("a test grant names no terminal to lock".into());
@@ -677,7 +676,7 @@ mod tests {
             "no slash: no other uid's name"
         );
         assert!(issue(&mut g, "", "x").is_err());
-        assert!(issue(&mut g, "a", "w").is_err(), "w is reserved");
+        assert!(issue(&mut g, "a", "l").is_err(), "l is reserved");
         assert!(issue(&mut g, "a", "").is_err());
         assert!(g.issue(1000, "a", "x", 0, P, String::new(), NOW).is_err());
         assert!(

@@ -846,7 +846,7 @@ impl Session {
                         }
                         deriver.enter(coord(0), at);
                     }
-                } else if queued {
+                } else if queued && !i.raw {
                     // An agent's argv: the exec frame comes next.
                     deriver.queued(&i.principal);
                 }

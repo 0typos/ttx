@@ -198,6 +198,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
             .flatten(),
         last_output: std::time::Instant::now(),
         spool_failing: false,
+        raw_taint: None,
         eofs_owed: 0,
         control: match Control::open() {
             Ok(c) => Some(c),
@@ -291,6 +292,8 @@ struct Relay {
     last_output: std::time::Instant,
     /// The spool was failing when last looked at.
     spool_failing: bool,
+    /// Raw input went onto the line: the count of executed commands then.
+    raw_taint: Option<u64>,
 }
 
 impl Relay {
@@ -562,7 +565,10 @@ impl Relay {
         let master = self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         let (shell, shell_comm) = (self.shell_pgrp, self.shell_comm.clone());
         let foreground = move || not_the_shell(master, shell, &shell_comm);
-        let inj = q.service(&mut self.line, foreground);
+        // A password being read (canonical, no echo): no raw input then.
+        let no_echo =
+            tcgetattr(master).is_ok_and(|t| t.c_lflag & ICANON != 0 && t.c_lflag & ECHO == 0);
+        let inj = q.service(&mut self.line, no_echo, foreground);
         // Refusals go on the record (DISCOVERY 92: "refused with a recorded
         // reason").
         for why in q.take_refusals() {
@@ -579,10 +585,26 @@ impl Relay {
         self.pending.extend_from_slice(&inj.bytes);
         self.last_keyboard = false;
         self.typed_at = None;
+        // Raw keys can sit on the line for the human's return to submit:
+        // that return attests nothing until the line has run.
+        if inj.raw {
+            self.raw_taint = Some(self.line.executed());
+        }
+        let enters = if inj.raw {
+            let n = inj
+                .bytes
+                .iter()
+                .filter(|&&b| b == b'\r' || b == b'\n')
+                .count();
+            u32::try_from(n).unwrap_or(u32::MAX)
+        } else {
+            1
+        };
         self.spool.record(frame(Body::Input(v1::Input {
             total: len,
             len,
-            enters: 1,
+            enters,
+            raw: inj.raw,
             source: v1::Source::Queue.into(),
             principal: inj.principal,
             // Untracked: the queued line is not kept either.
@@ -597,7 +619,14 @@ impl Relay {
         // Attestable once a line is submitted from the keyboard: replies
         // the outer terminal sends (focus reports, DA, colours) carry no
         // return, so a program cannot provoke one to pass as typing.
-        if data.iter().any(|&b| b == b'\r' || b == b'\n') {
+        // A line raw input touched stays unattested until it has run.
+        if self
+            .raw_taint
+            .is_some_and(|at| self.line.executed() != at && self.line.clear())
+        {
+            self.raw_taint = None;
+        }
+        if self.raw_taint.is_none() && data.iter().any(|&b| b == b'\r' || b == b'\n') {
             self.last_keyboard = true;
             // Only a return submitted to the shell itself (it holds the
             // foreground, decision 25b) dates a typed command: a return

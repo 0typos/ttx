@@ -525,7 +525,7 @@ impl Ttxd for Service {
         let g = grants
             .check(&req.token, bit, me, uid, now)
             .map_err(Status::permission_denied)?;
-        if bit == 'x'
+        if (bit == 'x' || bit == 'w')
             && let Some(l) = grants.locked_against(g, now)
         {
             return Err(Status::permission_denied(format!(

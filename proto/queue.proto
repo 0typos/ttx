@@ -24,6 +24,11 @@ message Submit {
   // daemon check it, for this terminal and the `x` bit, before it types or
   // runs anything, and again just before.
   string grant = 7;
+  // Raw input (the `w` bit, decision 11): these bytes, typed as they are
+  // once the keyboard is quiet, whatever the line shows (an answer to a
+  // program's prompt, a control key). Never while a password is read (no
+  // echo); never a privacy control. `text` is then unused.
+  bytes raw = 8;
 }
 
 message Reply {

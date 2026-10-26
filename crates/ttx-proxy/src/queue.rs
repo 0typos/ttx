@@ -53,6 +53,8 @@ pub fn socket_path(terminal: &str) -> PathBuf {
 #[derive(Default)]
 pub struct Line {
     scanner: Scanner,
+    /// Commands the shell reported executed (OSC 133 C) so far.
+    executed: u64,
     marked: bool,
     at_prompt: bool,
     typed: bool,
@@ -74,6 +76,7 @@ impl Line {
                 after_b = Some(i + 1);
             }
             Mark::Executed { .. } => {
+                self.executed += 1;
                 marked = true;
                 at_prompt = false;
                 typed = false;
@@ -92,6 +95,16 @@ impl Line {
             typed = true;
         }
         (self.marked, self.at_prompt, self.typed) = (marked, at_prompt, typed);
+    }
+
+    /// How many commands the shell has reported executed.
+    pub fn executed(&self) -> u64 {
+        self.executed
+    }
+
+    /// The keyboard has been quiet a while.
+    pub fn quiet(&self) -> bool {
+        self.last_key.is_none_or(|t| t.elapsed() >= IDLE)
     }
 
     pub fn keys(&mut self) {
@@ -195,6 +208,8 @@ pub struct Queue {
 pub struct Injection {
     pub bytes: Vec<u8>,
     pub principal: String,
+    /// Raw input (`w`), not a submitted line.
+    pub raw: bool,
 }
 
 impl Queue {
@@ -259,6 +274,7 @@ impl Queue {
     pub fn service(
         &mut self,
         line: &mut Line,
+        no_echo: bool,
         foreground: impl FnOnce() -> Option<String>,
     ) -> Option<Injection> {
         self.tidy();
@@ -277,7 +293,67 @@ impl Queue {
             }
             return None;
         }
+        if self.conns[i]
+            .request
+            .as_ref()
+            .is_some_and(|(r, _)| !r.raw.is_empty())
+        {
+            return self.decide_raw(i, line, no_echo);
+        }
         self.decide(i, line, foreground)
+    }
+
+    /// Raw input: typed once the keyboard is quiet, whatever the line
+    /// shows; never into a password read, never a privacy control.
+    fn decide_raw(&mut self, i: usize, line: &mut Line, no_echo: bool) -> Option<Injection> {
+        let (req, _) = self.conns[i].request.clone()?;
+        if !req.text.is_empty() {
+            self.refuse(i, "raw input or text, not both");
+            return None;
+        }
+        // One answer a submission: bytes after a return would land in
+        // whatever reads next (a password prompt), unchecked.
+        if req
+            .raw
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .is_some_and(|at| at + 1 < req.raw.len())
+        {
+            self.refuse(i, "raw input ends at its first return: send the rest after");
+            return None;
+        }
+        if is_privacy_command(&String::from_utf8_lossy(&req.raw)) {
+            self.refuse(i, "privacy controls cannot be submitted through the queue");
+            return None;
+        }
+        if no_echo {
+            self.refuse(i, "a password is being read: no raw input then");
+            return None;
+        }
+        let quiet = line.quiet();
+        let principal = match self.grant(i, quiet) {
+            None => return None,
+            Some(Err(why)) => {
+                self.refuse(i, &why);
+                return None;
+            }
+            Some(Ok(p)) if line.quiet() => p,
+            Some(Ok(_)) => {
+                if let Some(c) = self.conns.get_mut(i) {
+                    c.grant = Grant::Unchecked;
+                }
+                return None;
+            }
+        };
+        let mut c = self.conns.remove(i)?;
+        reply(&mut c.stream, true, "");
+        // Not an untouched prompt until the next one: no `x` line on top.
+        line.typed = true;
+        Some(Injection {
+            bytes: req.raw,
+            principal,
+            raw: true,
+        })
     }
 
     /// Agent-owned terminals: the next argv to execute, with the client
@@ -286,7 +362,7 @@ impl Queue {
         self.tidy();
         let i = self.conns.iter().position(|c| c.request.is_some())?;
         let (req, _) = self.conns[i].request.clone()?;
-        if req.argv.is_empty() {
+        if req.argv.is_empty() || !req.raw.is_empty() {
             {
                 self.refuse(i, "an agent-owned terminal executes argv: use `ttx run`");
                 return None;
@@ -338,6 +414,7 @@ impl Queue {
     /// `now` asks for the final check: the request would be used now.
     fn grant(&mut self, i: usize, now: bool) -> Option<Result<String, String>> {
         let token = self.conns[i].request.as_ref()?.0.grant.clone();
+        let bit = bit_for(&self.conns[i].request.as_ref()?.0);
         if token.is_empty() {
             return Some(Err(
                 "a grant is required: `ttx grant` from the terminal, then TTX_GRANT".into(),
@@ -346,7 +423,7 @@ impl Queue {
         let c = &mut self.conns[i];
         match std::mem::replace(&mut c.grant, Grant::Unchecked) {
             Grant::Unchecked => {
-                c.grant = Grant::Checking(spawn_check(&self.verifier, &token));
+                c.grant = Grant::Checking(spawn_check(&self.verifier, &token, bit));
                 None
             }
             Grant::Checking(rx) => match rx.try_recv() {
@@ -366,7 +443,7 @@ impl Queue {
                     return Some(Err("the grant has expired".into()));
                 }
                 c.grant = if now {
-                    Grant::Rechecking(spawn_check(&self.verifier, &token))
+                    Grant::Rechecking(spawn_check(&self.verifier, &token, bit))
                 } else {
                     Grant::Held(checked)
                 };
@@ -404,7 +481,7 @@ impl Queue {
             if let (Some((req, _)), Grant::Unchecked) = (&c.request, &c.grant)
                 && !req.grant.is_empty()
             {
-                c.grant = Grant::Checking(spawn_check(&self.verifier, &req.grant));
+                c.grant = Grant::Checking(spawn_check(&self.verifier, &req.grant, bit_for(req)));
             }
         }
         // Drop clients that sent garbage, took too long, hung up while
@@ -483,7 +560,11 @@ impl Queue {
         line.at_prompt = false;
         let mut bytes = req.text.into_bytes();
         bytes.push(b'\r');
-        Some(Injection { bytes, principal })
+        Some(Injection {
+            bytes,
+            principal,
+            raw: false,
+        })
     }
 
     fn accept(&mut self) {
@@ -539,15 +620,26 @@ fn is_privacy_command(text: &str) -> bool {
 }
 
 /// Run `verifier.check(token, 'x')` on a thread of its own.
+/// The bit a request needs: `x` for a line or an argv, `w` for raw input
+/// alone.
+fn bit_for(req: &Submit) -> char {
+    if req.raw.is_empty() || !req.argv.is_empty() {
+        'x'
+    } else {
+        'w'
+    }
+}
+
 fn spawn_check(
     verifier: &std::sync::Arc<dyn Verifier>,
     token: &str,
+    bit: char,
 ) -> std::sync::mpsc::Receiver<Result<Checked, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let verifier = std::sync::Arc::clone(verifier);
     let token = token.to_owned();
     std::thread::spawn(move || {
-        let _ = tx.send(verifier.check(&token, 'x'));
+        let _ = tx.send(verifier.check(&token, bit));
     });
     rx
 }
@@ -778,6 +870,97 @@ mod tests {
         assert!(
             req.is_none() && refused[0].contains("expired"),
             "{refused:?}"
+        );
+    }
+
+    /// A verifier that grants only the bit `w`.
+    struct OnlyW;
+
+    impl Verifier for OnlyW {
+        fn check(&self, _: &str, bit: char) -> Result<Checked, String> {
+            if bit == 'w' {
+                Ok(Checked {
+                    principal: "uid1/agent".into(),
+                    expires_unix_ns: u64::MAX,
+                })
+            } else {
+                Err(format!("the grant does not hold {bit}"))
+            }
+        }
+    }
+
+    /// Send raw keys to a queue and serve it until it answers.
+    fn raw_with(raw: &[u8], no_echo: bool) -> (Option<Injection>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("q.sock");
+        let mut q = Queue::open(&path, std::sync::Arc::new(OnlyW)).expect("open");
+        let mut client = UnixStream::connect(&path).expect("connect");
+        let msg = Submit {
+            raw: raw.to_vec(),
+            grant: "good".into(),
+            wait_ms: 5000,
+            ..Submit::default()
+        }
+        .encode_to_vec();
+        client
+            .write_all(&u32::try_from(msg.len()).expect("len").to_le_bytes())
+            .expect("write");
+        client.write_all(&msg).expect("write");
+        let mut line = Line::default();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some(inj) = q.service(&mut line, no_echo, || None) {
+                assert!(line.typed, "the line is no longer an untouched prompt");
+                return (Some(inj), q.take_refusals());
+            }
+            let refused = q.take_refusals();
+            if !refused.is_empty() {
+                return (None, refused);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the queue never answered");
+    }
+
+    #[test]
+    fn raw_keys_need_w_and_stop_at_a_password_or_their_first_return() {
+        let (inj, refused) = raw_with(b"y\r", false);
+        let inj = inj.expect("typed");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(inj.raw && inj.bytes == b"y\r" && inj.principal == "uid1/agent");
+        let (inj, refused) = raw_with(b"y\r", true);
+        assert!(
+            inj.is_none() && refused[0].contains("password"),
+            "{refused:?}"
+        );
+        let (inj, refused) = raw_with(b"y\rhunter2\r", false);
+        assert!(
+            inj.is_none() && refused[0].contains("first return"),
+            "{refused:?}"
+        );
+        let (inj, refused) = raw_with(b"ttx untrack\r", false);
+        assert!(
+            inj.is_none() && refused[0].contains("privacy"),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_argv_needs_x_even_with_raw_bytes_beside_it() {
+        assert_eq!(
+            bit_for(&Submit {
+                argv: vec!["/bin/true".into()],
+                raw: b"y".to_vec(),
+                ..Submit::default()
+            }),
+            'x'
+        );
+        assert_eq!(
+            bit_for(&Submit {
+                raw: b"y".to_vec(),
+                ..Submit::default()
+            }),
+            'w'
         );
     }
 }

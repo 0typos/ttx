@@ -151,6 +151,9 @@ message Input {
   bytes admitted = 9;
   // Who submitted a queue injection.
   string principal = 10;
+  // Queued raw input (a grant's `w` bit): keys, not a submitted line or an
+  // agent's argv; its returns are counted in `enters`.
+  bool raw = 11;
 }
 
 // Who put input bytes into an owned terminal. Observed terminals cannot
