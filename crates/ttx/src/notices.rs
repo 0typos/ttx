@@ -62,6 +62,12 @@ impl Notices {
         }
     }
 
+    /// A notice of the proxy's own (its spool failing), shown like the
+    /// daemon's.
+    pub fn local(&mut self, text: String) {
+        self.pending.push_back(text);
+    }
+
     /// Whether any notice waits to be shown.
     pub fn waiting(&self) -> bool {
         !self.pending.is_empty()

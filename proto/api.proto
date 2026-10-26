@@ -187,6 +187,8 @@ message SetTrackingRequest {
   bool private = 4;
   // `ttx pause` and `ttx resume`: the same change, marked as a pause.
   bool pause = 5;
+  // `ttx pause --for`: the daemon resumes it after this many seconds.
+  uint32 for_secs = 6;
 }
 
 message SetTrackingReply {

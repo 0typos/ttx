@@ -129,8 +129,11 @@ fn main() -> anyhow::Result<()> {
     }
     let (request_tx, requests) = std::sync::mpsc::channel();
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
+    health.record_to(audit_tx.clone());
     // Each untracked target's relay partners, to bring back with it.
     let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
+    // Timed pauses: the terminal (kernel object, pts), and when it resumes.
+    let mut timed: Vec<(u64, i32, Instant)> = Vec::new();
     // Inherited recordings count as open from the first request.
     store.publish_open();
     server::spawn(
@@ -241,7 +244,61 @@ fn main() -> anyhow::Result<()> {
                 Ok(r) => r,
                 Err(e) => Err(format!("{e:#}")),
             };
+            // A timed pause: the terminal paused, by kernel object, to
+            // resume when its time is up (if it is still that terminal).
+            if req.pause
+                && !req.tracked
+                && req.for_secs > 0
+                && let Ok(changed) = &reply
+                && let Some(&index) = changed.first()
+                && let Some(ptr) = lock(&live)?.unique(index)
+            {
+                timed.push((
+                    ptr,
+                    index,
+                    Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
+                ));
+            }
             let _ = req.done.send(reply);
+        }
+        // Timed pauses whose time is up resume, as root would ask.
+        let now = Instant::now();
+        let due: Vec<(u64, i32)> = timed
+            .iter()
+            .filter(|(_, _, at)| *at <= now)
+            .map(|&(p, i, _)| (p, i))
+            .collect();
+        timed.retain(|(_, _, at)| *at > now);
+        for (ptr, index) in due {
+            if lock(&live)?.unique(index) != Some(ptr) {
+                continue;
+            }
+            let (done, _) = tokio::sync::oneshot::channel();
+            let req = server::TrackRequest {
+                pid: 0,
+                uid: 0,
+                index,
+                tracked: true,
+                reason: "the timed pause ended".into(),
+                private: false,
+                pause: true,
+                for_secs: 0,
+                done,
+            };
+            if let Err(e) = set_tracking(
+                &req,
+                &mut untracked,
+                &mirror,
+                &mut groups,
+                &mut cap,
+                &mut store,
+                &live,
+                &mut totals,
+                &mut bad_version,
+                &mut meta_drops,
+            ) {
+                eprintln!("ttxd: end a timed pause on pts{index}: {e:#}");
+            }
         }
         drain(
             &mut cap,

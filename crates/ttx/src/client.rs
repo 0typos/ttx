@@ -60,6 +60,14 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
     let tracked = matches!(change, Change::Track | Change::Resume);
     let private = change == Change::Private;
     let pause = matches!(change, Change::Pause | Change::Resume);
+    // `ttx pause --for 10m`: resumed by the daemon when the time is up.
+    let (for_secs, args) = match args {
+        [f, v, rest @ ..] if f == "--for" && change == Change::Pause => (
+            crate::grant::parse_ttl(v).context("--for takes 90s, 10m, 1h, or seconds")?,
+            rest,
+        ),
+        _ => (0, args),
+    };
     // Only `ptsN` names a terminal: a bare number may begin the reason.
     let (index, reason) = match args
         .first()
@@ -78,6 +86,7 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
                 reason,
                 private,
                 pause,
+                for_secs,
             })
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?;

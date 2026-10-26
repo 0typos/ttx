@@ -40,6 +40,8 @@ pub struct TrackRequest {
     pub private: bool,
     /// `ttx pause`/`resume`: marked `paused`/`resumed`.
     pub pause: bool,
+    /// A pause the daemon ends after this many seconds (0: none).
+    pub for_secs: u32,
     /// The pts indexes changed, target first, or why not.
     pub done: tokio::sync::oneshot::Sender<Result<Vec<i32>, String>>,
 }
@@ -365,6 +367,7 @@ impl Ttxd for Service {
                 reason: req.reason,
                 private: req.private,
                 pause: req.pause,
+                for_secs: req.for_secs,
                 done,
             })
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?;

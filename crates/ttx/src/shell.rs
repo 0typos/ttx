@@ -196,6 +196,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
             .then(crate::notices::Notices::start)
             .flatten(),
         last_output: std::time::Instant::now(),
+        spool_failing: false,
         eofs_owed: 0,
         control: match Control::open() {
             Ok(c) => Some(c),
@@ -287,6 +288,8 @@ struct Relay {
     notices: Option<crate::notices::Notices>,
     /// When the command last wrote output.
     last_output: std::time::Instant,
+    /// The spool was failing when last looked at.
+    spool_failing: bool,
 }
 
 impl Relay {
@@ -452,6 +455,18 @@ impl Relay {
                     && let Some(n) = self.notices.as_mut()
                 {
                     n.collect();
+                }
+            }
+            // The recording failing (a full disk) or back: the human hears.
+            let failing = self.spool.failing();
+            if failing != self.spool_failing {
+                self.spool_failing = failing;
+                if let Some(n) = self.notices.as_mut() {
+                    n.local(if failing {
+                        "this terminal's recording cannot be written (disk full?): it is lost until there is room".into()
+                    } else {
+                        "this terminal is recorded again; the outage is a gap".into()
+                    });
                 }
             }
             self.serve_notices();

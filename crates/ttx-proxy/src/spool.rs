@@ -20,6 +20,8 @@ pub struct Spool {
     tx: Option<SyncSender<v1::Frame>>,
     /// Frames the queue refused since the writer last reported.
     refused: Arc<AtomicU64>,
+    /// The last write failed (a full disk): the proxy tells the human.
+    failing: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -29,23 +31,31 @@ impl Spool {
         Spool {
             tx: None,
             refused: Arc::new(AtomicU64::new(0)),
+            failing: Arc::default(),
             thread: None,
         }
+    }
+
+    /// Whether the spool cannot be written now.
+    pub fn failing(&self) -> bool {
+        self.failing.load(Ordering::Relaxed)
     }
 
     /// Start the writer on an open segment.
     pub fn start(segment: Rotating) -> std::io::Result<Spool> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let refused = Arc::new(AtomicU64::new(0));
+        let failing: Arc<std::sync::atomic::AtomicBool> = Arc::default();
         let thread = {
-            let refused = Arc::clone(&refused);
+            let (refused, failing) = (Arc::clone(&refused), Arc::clone(&failing));
             std::thread::Builder::new()
                 .name("ttx-spool".into())
-                .spawn(move || write(segment, &rx, &refused))?
+                .spawn(move || write(segment, &rx, &refused, &failing))?
         };
         Ok(Spool {
             tx: Some(tx),
             refused,
+            failing,
             thread: Some(thread),
         })
     }
@@ -77,7 +87,12 @@ impl Drop for Spool {
     }
 }
 
-fn write(mut segment: Rotating, rx: &mpsc::Receiver<v1::Frame>, refused: &AtomicU64) {
+fn write(
+    mut segment: Rotating,
+    rx: &mpsc::Receiver<v1::Frame>,
+    refused: &AtomicU64,
+    failing: &std::sync::atomic::AtomicBool,
+) {
     let mut last: Option<v1::Time> = None;
     let mut failed = 0u64;
     let mut synced = Instant::now();
@@ -119,6 +134,7 @@ fn write(mut segment: Rotating, rx: &mpsc::Receiver<v1::Frame>, refused: &Atomic
         } else {
             failed += 1;
         }
+        failing.store(failed > 0, Ordering::Relaxed);
     }
     // What the queue refused after the last frame is reported too.
     let backlog = refused.swap(0, Ordering::Relaxed) + failed;

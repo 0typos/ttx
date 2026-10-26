@@ -284,7 +284,7 @@ fn id(b: &[u8]) -> String {
     <[u8; 16]>::try_from(b).map_or_else(|_| "?".into(), |b| Id::from_bytes(b).to_string())
 }
 
-fn parse_ttl(s: &str) -> Option<u32> {
+pub(crate) fn parse_ttl(s: &str) -> Option<u32> {
     let (n, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((i, _)) => s.split_at(i),
         None => (s, "s"),

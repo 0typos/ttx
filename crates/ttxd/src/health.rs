@@ -40,6 +40,13 @@ pub struct Health {
     ring: Mutex<Ring>,
     pub changed: tokio::sync::Notify,
     streams: Arc<Mutex<HashMap<u32, usize>>>,
+    /// Each notice is also a `notice` marker on the host segment (DISCOVERY:
+    /// "system notice marker attributed to ttx"): sent to the drain loop,
+    /// held until it is listening.
+    record: Mutex<(
+        Option<std::sync::mpsc::Sender<ttx_frame::v1::Marker>>,
+        Vec<ttx_frame::v1::Marker>,
+    )>,
 }
 
 /// A stream's place under the caps, given back when it ends.
@@ -73,6 +80,41 @@ impl Health {
             }),
             changed: tokio::sync::Notify::new(),
             streams: Arc::default(),
+            record: Mutex::default(),
+        }
+    }
+
+    /// Where notice markers go from now on; those held go first.
+    pub fn record_to(&self, tx: std::sync::mpsc::Sender<ttx_frame::v1::Marker>) {
+        let mut r = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for m in r.1.drain(..) {
+            let _ = tx.send(m);
+        }
+        r.0 = Some(tx);
+    }
+
+    fn mark(&self, lines: &[(String, String)]) {
+        let mut r = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (kind, text) in lines {
+            let m = ttx_frame::v1::Marker {
+                kind: "notice".into(),
+                tty: None,
+                uid: 0,
+                reason: format!("{kind}: {text}"),
+            };
+            match &r.0 {
+                Some(tx) => {
+                    let _ = tx.send(m);
+                }
+                None if r.1.len() < KEEP => r.1.push(m),
+                None => {}
+            }
         }
     }
 
@@ -120,6 +162,7 @@ impl Health {
             logged.push(Self::push(&mut r, kind, text.to_owned()));
         }
         log(&logged);
+        self.mark(&logged);
         self.changed.notify_waiters();
     }
 
@@ -146,6 +189,7 @@ impl Health {
         }
         if !logged.is_empty() {
             log(&logged);
+            self.mark(&logged);
             self.changed.notify_waiters();
         }
     }
@@ -160,8 +204,8 @@ impl Health {
         (out, lost)
     }
 
-    fn push(r: &mut Ring, kind: &str, text: String) -> String {
-        let line = format!("ttxd: notice: {kind}: {text}");
+    fn push(r: &mut Ring, kind: &str, text: String) -> (String, String) {
+        let line = (kind.to_owned(), text.clone());
         let n = Notice {
             seq: r.next,
             unix_ns: unix_ns(),
@@ -188,9 +232,9 @@ fn more(held: u64) -> String {
 }
 
 /// Outside the ring's lock: a stalled stderr must not stall its readers.
-fn log(lines: &[String]) {
-    for l in lines {
-        eprintln!("{l}");
+fn log(lines: &[(String, String)]) {
+    for (kind, text) in lines {
+        eprintln!("ttxd: notice: {kind}: {text}");
     }
 }
 
@@ -258,5 +302,22 @@ mod tests {
         assert!(h.open_stream(1001).is_some(), "another uid's own cap");
         drop(held);
         assert!(h.open_stream(1000).is_some());
+    }
+
+    #[test]
+    fn every_notice_is_a_marker_even_one_from_before_the_record_listens() {
+        let h = Health::new("run".into());
+        h.emit("unclean-start", 1, "early");
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.record_to(tx);
+        h.emit("byte-drop", 3, "3 lost");
+        let got: Vec<String> = rx
+            .try_iter()
+            .map(|m| format!("{} {}", m.kind, m.reason))
+            .collect();
+        assert_eq!(
+            got,
+            ["notice unclean-start: early", "notice byte-drop: 3 lost"]
+        );
     }
 }
