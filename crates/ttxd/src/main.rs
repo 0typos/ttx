@@ -132,8 +132,9 @@ fn main() -> anyhow::Result<()> {
     health.record_to(audit_tx.clone());
     // Each untracked target's relay partners, to bring back with it.
     let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
-    // Timed pauses: the terminal (kernel object, pts), and when it resumes.
-    let mut timed: Vec<(u64, i32, Instant)> = Vec::new();
+    // Timed pauses: the terminal (kernel object, pts), when it resumes,
+    // and who paused it.
+    let mut timed: Vec<(u64, i32, Instant, u32)> = Vec::new();
     // Inherited recordings count as open from the first request.
     store.publish_open();
     server::spawn(
@@ -244,33 +245,49 @@ fn main() -> anyhow::Result<()> {
                 Ok(r) => r,
                 Err(e) => Err(format!("{e:#}")),
             };
-            // A timed pause: the terminal paused, by kernel object, to
-            // resume when its time is up (if it is still that terminal).
+            // Any change to a terminal ends its timer (a later pause, a
+            // resume, an untrack: the newest word holds). A timed pause:
+            // the terminal paused, by kernel object, to resume when its time
+            // is up (if it is still that terminal, and still its owner's).
+            let target = match &reply {
+                Ok(changed) => changed
+                    .first()
+                    .and_then(|&i| lock(&live).ok().and_then(|l| l.unique(i)).map(|p| (p, i))),
+                Err(_) => None,
+            };
+            if let Some((ptr, _)) = target {
+                timed.retain(|t| t.0 != ptr);
+            }
             if req.pause
                 && !req.tracked
                 && req.for_secs > 0
-                && let Ok(changed) = &reply
-                && let Some(&index) = changed.first()
-                && let Some(ptr) = lock(&live)?.unique(index)
+                && let Some((ptr, index)) = target
             {
                 timed.push((
                     ptr,
                     index,
                     Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
+                    req.uid,
                 ));
             }
             let _ = req.done.send(reply);
         }
         // Timed pauses whose time is up resume, as root would ask.
         let now = Instant::now();
-        let due: Vec<(u64, i32)> = timed
+        let due: Vec<(u64, i32, u32)> = timed
             .iter()
-            .filter(|(_, _, at)| *at <= now)
-            .map(|&(p, i, _)| (p, i))
+            .filter(|t| t.2 <= now)
+            .map(|t| (t.0, t.1, t.3))
             .collect();
-        timed.retain(|(_, _, at)| *at > now);
-        for (ptr, index) in due {
-            if lock(&live)?.unique(index) != Some(ptr) {
+        timed.retain(|t| t.2 > now);
+        for (ptr, index, uid) in due {
+            // Still that terminal, still led as the one who paused it.
+            let same = {
+                let l = lock(&live)?;
+                l.unique(index) == Some(ptr)
+                    && (uid == 0 || l.session_leader(ptr).and_then(live::uid_of) == Some(uid))
+            };
+            if !same {
                 continue;
             }
             let (done, _) = tokio::sync::oneshot::channel();
@@ -318,6 +335,12 @@ fn main() -> anyhow::Result<()> {
         // back with a marker.
         for ptr in live_releases(&live)? {
             lock_mirror(&mirror)?.remove(&ptr);
+            // Its address may come back as another's terminal: no timer and
+            // no group may still name it.
+            timed.retain(|t| t.0 != ptr);
+            for partners in groups.values_mut() {
+                partners.retain(|(p, _)| *p != ptr);
+            }
             for (p, index) in groups.remove(&ptr).unwrap_or_default() {
                 store.set_private(p, false);
                 if lock_mirror(&mirror)?.remove(&p) {
@@ -888,6 +911,13 @@ fn change(
                 .filter(|(p, _)| !m.contains(p))
                 .collect()
         };
+        // A timed pause ends with a resume: one of a terminal already dark
+        // (untracked, private) would end that too.
+        if req.pause && req.for_secs > 0 && lock_mirror(mirror)?.contains(&targets[0].0) {
+            return Ok(Err(
+                "this terminal is already dark: a timed pause would end that when it ends".into(),
+            ));
+        }
         let mut done = Vec::new();
         for (n, &(ptr, _)) in targets.iter().enumerate() {
             // Dark already (untracked, or private and heritable): left as it is.

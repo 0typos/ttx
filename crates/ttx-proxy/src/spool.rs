@@ -100,8 +100,11 @@ fn write(
         // Sync on a deadline, busy or idle.
         let wait = SYNC_EVERY.saturating_sub(synced.elapsed());
         let received = rx.recv_timeout(wait);
+        // Written means on disk: only a sync that succeeds with nothing
+        // owed says the recording works again (appends are buffered).
         if synced.elapsed() >= SYNC_EVERY {
-            let _ = segment.sync();
+            let ok = segment.sync().is_ok();
+            failing.store(!ok || failed > 0, Ordering::Relaxed);
             synced = Instant::now();
         }
         let frame = match received {
@@ -134,7 +137,9 @@ fn write(
         } else {
             failed += 1;
         }
-        failing.store(failed > 0, Ordering::Relaxed);
+        if failed > 0 {
+            failing.store(true, Ordering::Relaxed);
+        }
     }
     // What the queue refused after the last frame is reported too.
     let backlog = refused.swap(0, Ordering::Relaxed) + failed;

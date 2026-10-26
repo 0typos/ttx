@@ -63,7 +63,9 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
     // `ttx pause --for 10m`: resumed by the daemon when the time is up.
     let (for_secs, args) = match args {
         [f, v, rest @ ..] if f == "--for" && change == Change::Pause => (
-            crate::grant::parse_ttl(v).context("--for takes 90s, 10m, 1h, or seconds")?,
+            crate::grant::parse_ttl(v)
+                .filter(|&s| s > 0)
+                .context("--for takes 90s, 10m, 1h, or seconds, more than none")?,
             rest,
         ),
         _ => (0, args),

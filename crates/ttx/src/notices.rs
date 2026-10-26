@@ -66,6 +66,9 @@ impl Notices {
     /// daemon's.
     pub fn local(&mut self, text: String) {
         self.pending.push_back(text);
+        if self.pending.len() > KEEP {
+            self.pending.pop_front();
+        }
     }
 
     /// Whether any notice waits to be shown.
