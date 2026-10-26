@@ -113,9 +113,10 @@ impl Rotating {
         writer.append(payload)
     }
 
-    /// No payload with a key written to the current segment yet.
+    /// No payload with a key written to the current segment yet (after a
+    /// failed write there is none: the next append starts another).
     pub fn is_fresh(&self) -> bool {
-        self.last_checkpoint == 0
+        self.open.is_none() || self.last_checkpoint == 0
     }
 
     pub fn sync(&mut self) -> io::Result<()> {

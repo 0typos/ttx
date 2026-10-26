@@ -43,6 +43,7 @@ use store::{Clock, Store, Written};
 /// and drop counters.
 const DRAIN_BUDGET: u32 = 1 << 16;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+const STORAGE_RETELL: Duration = Duration::from_secs(600);
 
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
@@ -181,6 +182,7 @@ fn main() -> anyhow::Result<()> {
     let mut last_sync = Instant::now();
     // What the notices have told of so far.
     let (mut told_bytes, mut told_meta) = (byte_drops, meta_drops);
+    let mut storage_told: Option<Instant> = None;
     account_drops(
         &cap,
         &mut store,
@@ -200,7 +202,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         while let Ok(m) = audits.try_recv() {
-            store.marker(&m, &mut totals).context("write audit")?;
+            stored(&mut store, |s| s.marker(&m, &mut totals)).context("write audit")?;
         }
         while let Ok(req) = requests.try_recv() {
             let result = set_tracking(
@@ -245,7 +247,7 @@ fn main() -> anyhow::Result<()> {
                         uid: 0,
                         reason: "the terminal it relayed ended".into(),
                     };
-                    store.marker(&m, &mut totals).context("write marker")?;
+                    stored(&mut store, |s| s.marker(&m, &mut totals)).context("write marker")?;
                     if let Some(set) = untracked.as_mut()
                         && let Err(e) = set.remove(p)
                     {
@@ -287,8 +289,36 @@ fn main() -> anyhow::Result<()> {
         (told_bytes, told_meta) = (byte_drops, meta_drops);
         health.flush();
         if last_sync.elapsed() >= SYNC_EVERY {
-            store.sync().context("sync segments")?;
+            if store.in_outage() {
+                match store.try_recover(&mut totals) {
+                    Ok(Some(lost)) => {
+                        health.emit(
+                            "storage-recovered",
+                            1,
+                            &format!(
+                                "the store can write again: {lost} records were lost, a gap in \
+                                 the record"
+                            ),
+                        );
+                        storage_told = None;
+                    }
+                    Ok(None) => {}
+                    Err(e) if store::storage_trouble(&e) => {}
+                    Err(e) => return Err(e).context("end the storage outage"),
+                }
+            } else {
+                stored(&mut store, Store::sync).context("sync segments")?;
+            }
             last_sync = Instant::now();
+        }
+        // Told when it starts, and again every ten minutes it lasts.
+        if store.in_outage() && storage_told.is_none_or(|t| t.elapsed() >= STORAGE_RETELL) {
+            health.emit(
+                "storage-failing",
+                1,
+                "the store's disk is full or failing: nothing is recorded until it has room",
+            );
+            storage_told = Some(Instant::now());
         }
     }
     // The rings are not pinned yet, so empty them completely before exit.
@@ -307,9 +337,18 @@ fn main() -> anyhow::Result<()> {
         &mut byte_drops,
         &mut meta_drops,
     )?;
-    store.sync().context("final sync")?;
-    std::fs::write(&clean_file, format!("{byte_drops} {meta_drops}"))
-        .with_context(|| format!("write {}", clean_file.display()))?;
+    stored(&mut store, Store::sync).context("final sync")?;
+    // A stop in an outage is not clean: the next start must not trust a
+    // replay whose gap and releases never reached the disk.
+    if store.in_outage() {
+        let _ = store.try_recover(&mut totals);
+    }
+    if store.in_outage() {
+        eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
+    } else {
+        std::fs::write(&clean_file, format!("{byte_drops} {meta_drops}"))
+            .with_context(|| format!("write {}", clean_file.display()))?;
+    }
     eprintln!(
         "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
         totals.frames,
@@ -444,9 +483,15 @@ fn write_byte(
     if store.would_resume(h) {
         account_meta_drops(counters, store, totals, meta_drops)?;
     }
-    let id = store.bytes(h, data, totals).context("write byte frame")?;
-    if id.is_some() {
-        live.bytes(h, store.time(h.ts_ns).unix_ns, id);
+    let unix_ns = store.time(h.ts_ns).unix_ns;
+    let mut id = None;
+    stored(store, |s| s.bytes(h, data, totals).map(|i| id = i)).context("write byte frame")?;
+    // The live model follows even when storage fails: relays and owners
+    // are found from it.
+    let pty =
+        h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE || h.subtype == ttx_bpf_event::PTY_TYPE_MASTER;
+    if id.is_some() || (store.in_outage() && pty) {
+        live.bytes(h, unix_ns, id);
     }
     Ok(())
 }
@@ -468,12 +513,16 @@ fn apply_meta(
     live: &mut Live,
     totals: &mut Written,
 ) -> anyhow::Result<()> {
-    if ev.kind == ttx_bpf_event::KIND_RELEASE
+    // In an outage the record is lost, but what a release ends in memory
+    // must still end, or the address's next tty inherits it.
+    if store.in_outage() && ev.kind == ttx_bpf_event::KIND_RELEASE {
+        store.released_unwritten(ev.tty_ptr);
+    } else if ev.kind == ttx_bpf_event::KIND_RELEASE
         && let Some(proxy) = live.owner_proxy(ev.tty_ptr)
     {
         store.note_proxy(ev.tty_ptr, proxy);
     }
-    store.meta(ev, totals).context("write process frame")?;
+    stored(store, |s| s.meta(ev, totals)).context("write process frame")?;
     live.meta(ev);
     Ok(())
 }
@@ -734,7 +783,7 @@ fn change(
     if req.tracked {
         for &(ptr, index) in targets {
             if lock_mirror(mirror)?.contains(&ptr) {
-                store.marker(&marker(ptr, index), totals)?;
+                stored(store, |s| s.marker(&marker(ptr, index), totals))?;
                 set.remove(ptr).context("remove from the untracked set")?;
                 lock_mirror(mirror)?.remove(&ptr);
             }
@@ -771,7 +820,7 @@ fn change(
         }
         while drain(cap, store, live, totals, bad_version, meta_drops)? {}
         for &(ptr, index) in targets {
-            store.marker(&marker(ptr, index), totals)?;
+            stored(store, |s| s.marker(&marker(ptr, index), totals))?;
             lock_mirror(mirror)?.insert(ptr);
         }
         groups.insert(targets[0].0, fresh);
@@ -798,7 +847,13 @@ fn account_drops(
     meta_drops: &mut u64,
 ) -> anyhow::Result<()> {
     let bytes = cap.stat(STAT_BYTE_DROP).context("read byte drop counter")?;
-    store.byte_drops(bytes.saturating_sub(*byte_drops), totals)?;
+    let n = bytes.saturating_sub(*byte_drops);
+    if n == 0 {
+        // Writes nothing: clears the pending gap of a batch with no loss.
+        store.byte_drops(0, totals)?;
+    } else {
+        stored(store, |s| s.byte_drops(n, totals))?;
+    }
     *byte_drops = bytes;
     account_meta_drops(cap.counters(), store, totals, meta_drops)
 }
@@ -811,10 +866,32 @@ fn account_meta_drops(
 ) -> anyhow::Result<()> {
     let meta = cap.stat(STAT_META_DROP).context("read meta drop counter")?;
     if meta > *meta_drops {
-        store.meta_gap(meta - *meta_drops, totals)?;
+        let n = meta - *meta_drops;
+        stored(store, |s| s.meta_gap(n, totals))?;
         *meta_drops = meta;
     }
     Ok(())
+}
+
+/// A store write, unless storage is failing: then the record is dropped
+/// and counted, and a storage error starts the outage (recovery matrix:
+/// a full disk stops recording, not the daemon).
+fn stored(
+    store: &mut Store,
+    f: impl FnOnce(&mut Store) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    if store.in_outage() {
+        store.lost_to_storage();
+        return Ok(());
+    }
+    match f(store) {
+        Err(e) if store::storage_trouble(&e) => {
+            store.enter_outage();
+            store.lost_to_storage();
+            Ok(())
+        }
+        r => Ok(r?),
+    }
 }
 
 /// The byte and meta drop counts a clean stop recorded.

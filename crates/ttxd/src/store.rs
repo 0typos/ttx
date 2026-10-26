@@ -93,6 +93,7 @@ impl Segment {
     }
 
     fn append(&mut self, frame: &v1::Frame) -> io::Result<()> {
+        injected()?;
         let key = frame.time.map(|t| t.unix_ns / 1_000_000);
         self.inner.append(key, &ttx_frame::encode(frame))?;
         self.last = frame.time;
@@ -105,6 +106,7 @@ impl Segment {
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        injected()?;
         self.inner.sync()
     }
 }
@@ -154,6 +156,33 @@ pub struct Store {
     /// The recordings that may still be written: open, or closed for
     /// idleness and resumable. Published for `ttx delete`.
     open_ids: std::sync::Arc<std::sync::Mutex<HashSet<Id>>>,
+    /// Storage failing: since when, and how many records were dropped.
+    /// Nothing is written meanwhile; the host's gap, synced, ends it.
+    outage: Option<(v1::Time, u64)>,
+}
+
+/// Whether an error is the storage's (full, over quota, failing, read
+/// only): recording stops until it has room again; the daemon does not.
+/// A code bug shows as another error (EBADF, EINVAL) and still stops it.
+pub fn storage_trouble(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSPC | libc::EDQUOT | libc::EIO | libc::EROFS)
+    ) || e.kind() == io::ErrorKind::StorageFull
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests fail every segment write on this thread, as a full disk would.
+    static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn injected() -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL.with(std::cell::Cell::get) {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -221,8 +250,67 @@ impl Store {
             // Resumed recordings saw execs this run did not.
             ownerless: known.keys().copied().collect(),
             open_ids: Default::default(),
+            outage: None,
             known,
         })
+    }
+
+    /// Storage failed a write: every terminal ends here, as when process
+    /// events are lost (what was buffered may be gone, and a release may
+    /// go unwritten), and nothing is written until it has room again.
+    pub fn enter_outage(&mut self) {
+        if self.outage.is_none() {
+            for (_, mut t) in self.terminals.drain() {
+                let _ = t.segment.sync();
+            }
+            self.known.clear();
+            self.owners.clear();
+            self.ownerless.clear();
+            self.outage = Some((self.clock.current(), 0));
+        }
+    }
+
+    /// A release whose record storage could not take: the tty's state in
+    /// memory ends all the same.
+    pub fn released_unwritten(&mut self, tty_ptr: u64) {
+        self.private.remove(&tty_ptr);
+        self.owners.remove(&tty_ptr);
+        self.ownerless.remove(&tty_ptr);
+        self.known.remove(&tty_ptr);
+        self.terminals.remove(&tty_ptr);
+    }
+
+    pub fn in_outage(&self) -> bool {
+        self.outage.is_some()
+    }
+
+    /// A record dropped while storage fails.
+    pub fn lost_to_storage(&mut self) {
+        if let Some((_, n)) = &mut self.outage {
+            *n += 1;
+        }
+    }
+
+    /// Try to end an outage: the host's "storage unavailable" gap (from
+    /// when it began; the count a lower bound) written and synced to disk.
+    /// The records dropped, once it has ended.
+    pub fn try_recover(&mut self, w: &mut Written) -> io::Result<Option<u64>> {
+        let Some((since, lost)) = self.outage else {
+            return Ok(None);
+        };
+        self.host.sync()?;
+        self.host.append(&v1::Frame {
+            time: Some(self.clock.current()),
+            body: Some(Body::Gap(v1::Gap {
+                dropped: lost,
+                last: Some(since),
+                reason: STORAGE_GAP.into(),
+            })),
+        })?;
+        self.host.sync()?;
+        w.frames += 1;
+        self.outage = None;
+        Ok(Some(lost))
     }
 
     /// How many tty objects have an id to resume.
@@ -480,7 +568,11 @@ impl Store {
         self.ownerless.clear();
         let now = self.clock.current();
         let last = self.host.last;
-        self.host.append(&gap(now, dropped, last))?;
+        let mut frame = gap(now, dropped, last);
+        if let Some(Body::Gap(g)) = &mut frame.body {
+            g.reason = META_GAP.into();
+        }
+        self.host.append(&frame)?;
         w.frames += 1;
         Ok(())
     }
@@ -614,6 +706,10 @@ fn bindings(host: &Path, boot_id: &str) -> HashMap<u64, Known> {
     replay(host, boot_id).unwrap_or_default()
 }
 
+/// Host gap reasons after which no binding holds: a release may be missing.
+const META_GAP: &str = "process events lost";
+const STORAGE_GAP: &str = "storage unavailable";
+
 fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
     let mut known = HashMap::new();
     let Ok(entries) = fs::read_dir(host) else {
@@ -628,6 +724,7 @@ fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
     }
     // Segment names order only to the millisecond, so order the events by
     // their own stamps. A release from an earlier boot can only unbind.
+    // (when, tty, bound or released); tty 0 with a release: all of them.
     let mut events: Vec<(u64, u64, Option<Known>)> = Vec::new();
     for path in segments {
         for payload in ttx_log::Reader::open(&path).ok()? {
@@ -645,6 +742,9 @@ fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
                 Some(Body::Release(release)) => {
                     events.push((at, release.tty?.tty_ptr, None));
                 }
+                Some(Body::Gap(g)) if g.reason == META_GAP || g.reason == STORAGE_GAP => {
+                    events.push((at, 0, None));
+                }
                 _ => {}
             }
         }
@@ -652,9 +752,14 @@ fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
     events.sort_by_key(|e| e.0);
     for (_, ptr, bound) in events {
         match bound {
-            Some(bound) => known.insert(ptr, bound),
-            None => known.remove(&ptr),
-        };
+            Some(bound) => {
+                known.insert(ptr, bound);
+            }
+            None if ptr == 0 => known.clear(),
+            None => {
+                known.remove(&ptr);
+            }
+        }
     }
     Some(known)
 }
@@ -1291,5 +1396,54 @@ mod tests {
             (got[0].uids.clone(), got[0].how.as_str()),
             (vec![0], "ctty")
         );
+    }
+
+    #[test]
+    fn a_full_disk_ends_terminals_drops_records_and_leaves_one_gap_once_synced() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        let first = store
+            .bytes(&h, b"a", &mut w)
+            .expect("bytes")
+            .expect("an id");
+        store.sync().expect("sync");
+
+        FAIL.with(|f| f.set(true));
+        let e = store.bytes(&h, b"b", &mut w).expect_err("disk full");
+        assert!(storage_trouble(&e));
+        store.enter_outage();
+        store.lost_to_storage();
+        store.lost_to_storage();
+        assert!(store.in_outage());
+        assert!(store.try_recover(&mut w).is_err(), "still full");
+        assert!(store.in_outage());
+        FAIL.with(|f| f.set(false));
+        assert_eq!(store.try_recover(&mut w).expect("room again"), Some(2));
+        assert!(!store.in_outage());
+
+        // The tty's next bytes are another recording, opening with its state
+        // (stamped after the gap, as the kernel's would be; one stamped
+        // before it would only start yet another on a restart).
+        let later = header(0xabc, 3, PTY_TYPE_SLAVE, u64::MAX / 4, 1);
+        let second = store
+            .bytes(&later, b"c", &mut w)
+            .expect("bytes")
+            .expect("an id");
+        assert_ne!(first, second);
+        store.sync().expect("sync");
+        let gaps: Vec<_> = frames(&root.path().join("host").join("boot"))
+            .into_iter()
+            .filter(|f| matches!(&f.body, Some(Body::Gap(g)) if g.reason == STORAGE_GAP))
+            .collect();
+        assert_eq!(gaps.len(), 1);
+        let dir = root.path().join("terminals").join(second.to_string());
+        assert!(matches!(all_frames(&dir)[0].body, Some(Body::State(_))));
+
+        // A restart resumes the recording after the gap, not the one before.
+        drop(store);
+        let store = Store::open(root.path(), "boot".into(), Clock::now()).expect("reopen");
+        assert_eq!(store.known.get(&0xabc).map(|k| k.id), Some(second));
     }
 }
