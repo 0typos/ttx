@@ -29,6 +29,28 @@ service Ttxd {
   rpc AcquireLock(AcquireLockRequest) returns (LockReply);
   rpc ReleaseLock(ReleaseLockRequest) returns (ReleaseLockReply);
   rpc PreemptLock(PreemptLockRequest) returns (LockReply);
+  // Capture-health notices (gaps, an unclean start, the indexer failing,
+  // retention past its hard limit), for `ttx notify`: kinds and counts,
+  // never a terminal or a uid, so open to every uid without a grant (an
+  // exception to the API's grant rule, recorded in IMPLEMENTATION.md).
+  // The notices after `after_seq` of run `run` (all of this run's on
+  // another run), then each as it comes.
+  rpc WatchHealth(WatchHealthRequest) returns (stream HealthNotice);
+}
+
+message WatchHealthRequest {
+  string run = 1;
+  uint64 after_seq = 2;
+}
+
+message HealthNotice {
+  string run = 1;
+  uint64 seq = 2;
+  uint64 unix_ns = 3;
+  // byte-drop, meta-drop, unclean-start, indexer, retention, or lost (the
+  // ring no longer held some notices past the cursor).
+  string kind = 4;
+  string text = 5;
 }
 
 message AcquireLockRequest {

@@ -13,9 +13,10 @@ use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, CheckGrantReply, CheckGrantRequest, DeleteRecordingReply,
-    DeleteRecordingRequest, IssueGrantRequest, ListGrantsReply, ListGrantsRequest,
+    DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest,
     ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest, ReleaseLockReply,
     ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply, SetTrackingRequest,
+    WatchHealthRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -54,6 +55,8 @@ pub struct Tracking {
     pub deleter: Arc<crate::delete::Deleter>,
     /// The recordings the store may still write: never deleted.
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
+    /// Capture-health notices.
+    pub health: Arc<crate::health::Health>,
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -268,6 +271,75 @@ impl Ttxd for Service {
             principal: g.principal.clone(),
             expires_unix_ns: g.expires_unix_ns,
         }))
+    }
+
+    type WatchHealthStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<HealthNotice, Status>> + Send + 'static>,
+    >;
+
+    async fn watch_health(
+        &self,
+        request: Request<WatchHealthRequest>,
+    ) -> Result<Response<Self::WatchHealthStream>, Status> {
+        let health = self
+            .tracking
+            .as_ref()
+            .map(|t| Arc::clone(&t.health))
+            .ok_or_else(|| Status::unavailable("this daemon keeps no health notices"))?;
+        let (uid, _) = caller(&request)?;
+        // Open to every uid without a grant, so bounded: a few per uid.
+        let place = health
+            .open_stream(uid)
+            .ok_or_else(|| Status::resource_exhausted("too many health streams open"))?;
+        let req = request.into_inner();
+        // Another run's cursor means nothing here: all of this run's.
+        let mut cursor = if req.run == health.run {
+            req.after_seq
+        } else {
+            0
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let _place = place;
+            let notice = |n: crate::health::Notice, run: &str| HealthNotice {
+                run: run.to_owned(),
+                seq: n.seq,
+                unix_ns: n.unix_ns,
+                kind: n.kind,
+                text: n.text,
+            };
+            loop {
+                // Armed before the ring is read: a notice in between wakes it.
+                let changed = health.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let (list, lost) = health.after(cursor);
+                if lost > 0 {
+                    let n = crate::health::Notice {
+                        seq: cursor,
+                        unix_ns: crate::health::unix_ns(),
+                        kind: "lost".into(),
+                        text: format!("{lost} notices were missed"),
+                    };
+                    if tx.send(Ok(notice(n, &health.run))).await.is_err() {
+                        return;
+                    }
+                }
+                for n in list {
+                    cursor = n.seq;
+                    if tx.send(Ok(notice(n, &health.run))).await.is_err() {
+                        return;
+                    }
+                }
+                tokio::select! {
+                    () = &mut changed => {}
+                    () = tx.closed() => return,
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
     }
 
     async fn acquire_lock(

@@ -30,6 +30,7 @@ pub fn spawn(
     data: PathBuf,
     cap: u64,
     mirror: Arc<Mutex<()>>,
+    health: Arc<crate::health::Health>,
     stop: &'static AtomicBool,
 ) -> std::io::Result<()> {
     finish(&data);
@@ -45,8 +46,21 @@ pub fn spawn(
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
-                if let Err(e) = evict(&data, cap, now) {
-                    eprintln!("ttxd: retention: {e}");
+                match evict(&data, cap, now) {
+                    Ok(gone) => {
+                        let unrendered = gone.iter().filter(|(_, rendered)| !rendered).count();
+                        if unrendered > 0 {
+                            health.emit(
+                                "retention-unindexed",
+                                unrendered as u64,
+                                &format!(
+                                    "{unrendered} raw segments went past the hard limit before \
+                                     their text was indexed (is the indexer running?)"
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
                 }
             }
         })?;
@@ -72,8 +86,9 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Evict until the raw is under `cap`; the segments evicted.
-fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<PathBuf>> {
+/// Evict until the raw is under `cap`; the segments evicted, each with
+/// whether its text had been logged.
+fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<(PathBuf, bool)>> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
     for dir in recordings(data) {
@@ -130,7 +145,7 @@ fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<PathBuf>> {
             if held <= cap || (pass_unrendered && held <= hard) {
                 break;
             }
-            if c.rendered == pass_unrendered || out.contains(&c.seg) {
+            if c.rendered == pass_unrendered || out.iter().any(|(s, _)| s == &c.seg) {
                 continue;
             }
             let why = if c.rendered {
@@ -140,7 +155,7 @@ fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<PathBuf>> {
             };
             expire(&c.seg, &why)?;
             held = held.saturating_sub(c.bytes);
-            out.push(c.seg.clone());
+            out.push((c.seg.clone(), c.rendered));
         }
     }
     Ok(out)
@@ -248,7 +263,10 @@ mod tests {
         rendered(data.path(), "A", "a2");
         // 400 held, cap 250: a1 and a2 go (rendered), a3 and b1 are newest.
         let gone = evict(data.path(), 250, 7).expect("evict");
-        assert_eq!(gone, vec![a.join("a1.seg"), a.join("a2.seg")]);
+        assert_eq!(
+            gone,
+            vec![(a.join("a1.seg"), true), (a.join("a2.seg"), true)]
+        );
         assert!(a.join("a1.expired").exists() && !a.join("a1.seg").exists());
         assert!(a.join("a3.seg").exists() && b.join("b1.seg").exists());
         // Under the cap: nothing more.
@@ -264,7 +282,7 @@ mod tests {
         // Cap 200, hard 250: the oldest goes, marked unrendered.
         assert_eq!(
             evict(data.path(), 200, 7).expect("evict"),
-            vec![a.join("a1.seg")]
+            vec![(a.join("a1.seg"), false)]
         );
         let why = fs::read_to_string(a.join("a1.expired")).expect("marker");
         assert!(why.contains("before its text was logged"), "{why}");

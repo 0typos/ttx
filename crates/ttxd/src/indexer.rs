@@ -31,7 +31,12 @@ pub fn default_binary() -> Option<PathBuf> {
 }
 
 /// Keep the indexer running on a thread of its own until `stop`.
-pub fn spawn(binary: PathBuf, data: PathBuf, stop: &'static AtomicBool) -> std::io::Result<()> {
+pub fn spawn(
+    binary: PathBuf,
+    data: PathBuf,
+    health: std::sync::Arc<crate::health::Health>,
+    stop: &'static AtomicBool,
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("ttxd-indexer".into())
         .spawn(move || {
@@ -39,8 +44,16 @@ pub fn spawn(binary: PathBuf, data: PathBuf, stop: &'static AtomicBool) -> std::
             while !stop.load(Ordering::SeqCst) {
                 let started = std::time::Instant::now();
                 match run_once(&binary, &data) {
-                    Ok(status) => eprintln!("ttxd: indexer exited ({status}); restarting"),
-                    Err(e) => eprintln!("ttxd: indexer: {e}"),
+                    Ok(status) => health.emit(
+                        "indexer",
+                        1,
+                        &format!("the indexer exited ({status}): search lags until it is back"),
+                    ),
+                    Err(e) => health.emit(
+                        "indexer",
+                        1,
+                        &format!("the indexer could not start ({e}): search lags"),
+                    ),
                 }
                 // A long healthy run starts the pauses over.
                 if started.elapsed() > LONGEST_PAUSE * 2 {

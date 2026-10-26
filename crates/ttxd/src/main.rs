@@ -12,6 +12,7 @@
 
 mod delete;
 mod grants;
+mod health;
 mod indexer;
 mod live;
 mod owned;
@@ -54,6 +55,12 @@ fn main() -> anyhow::Result<()> {
         .trim()
         .to_owned();
     let clock = Clock::now();
+    // A store from an earlier run: its absence of a clean stop is news.
+    let had_store = data_dir.join("host").exists();
+    let health = Arc::new(health::Health::new(format!(
+        "{boot_id}/{}",
+        health::unix_ns()
+    )));
     delete::finish_all(&data_dir);
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id, clock)
@@ -70,6 +77,13 @@ fn main() -> anyhow::Result<()> {
     }
     if clean.is_none() {
         store.forget_all().context("forget bindings")?;
+        if had_store {
+            health.emit(
+                "unclean-start",
+                1,
+                "ttxd did not stop cleanly last time: what it missed meanwhile shows as gaps",
+            );
+        }
     }
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
@@ -112,6 +126,7 @@ fn main() -> anyhow::Result<()> {
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
             open: store.open_ids(),
+            health: Arc::clone(&health),
         }),
         Arc::new(Mutex::new(grants::Grants::default())),
     )?;
@@ -127,15 +142,15 @@ fn main() -> anyhow::Result<()> {
         .context("start the owned-spool mirror")?;
     }
     match &opts.indexer {
-        Some(bin) => {
-            indexer::spawn(bin.clone(), data_dir.clone(), &STOP).context("start the indexer")?
-        }
+        Some(bin) => indexer::spawn(bin.clone(), data_dir.clone(), Arc::clone(&health), &STOP)
+            .context("start the indexer")?,
         None => eprintln!("ttxd: no indexer (no `ttx` beside ttxd; --indexer names one)"),
     }
     retention::spawn(
         data_dir.clone(),
         opts.raw_cap,
         Arc::clone(&deleter.mirror),
+        Arc::clone(&health),
         &STOP,
     )
     .context("start retention")?;
@@ -164,6 +179,8 @@ fn main() -> anyhow::Result<()> {
     // loss while the daemon was away ends the bindings before any is used.
     let (mut byte_drops, mut meta_drops) = clean.filter(|_| took_over).unwrap_or((0, 0));
     let mut last_sync = Instant::now();
+    // What the notices have told of so far.
+    let (mut told_bytes, mut told_meta) = (byte_drops, meta_drops);
     account_drops(
         &cap,
         &mut store,
@@ -251,6 +268,24 @@ fn main() -> anyhow::Result<()> {
             &mut byte_drops,
             &mut meta_drops,
         )?;
+        if byte_drops > told_bytes {
+            let n = byte_drops - told_bytes;
+            health.emit(
+                "byte-drop",
+                n,
+                &format!("{n} terminal writes were lost (a gap in the recordings)"),
+            );
+        }
+        if meta_drops > told_meta {
+            let n = meta_drops - told_meta;
+            health.emit(
+                "meta-drop",
+                n,
+                &format!("{n} process events were lost (terminals open then end there)"),
+            );
+        }
+        (told_bytes, told_meta) = (byte_drops, meta_drops);
+        health.flush();
         if last_sync.elapsed() >= SYNC_EVERY {
             store.sync().context("sync segments")?;
             last_sync = Instant::now();

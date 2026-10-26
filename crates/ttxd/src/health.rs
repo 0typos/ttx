@@ -1,0 +1,261 @@
+//! Capture-health notices (DISCOVERY: capture-health problems reach a
+//! human immediately): a bounded ring the API streams to `ttx notify`, which
+//! shows them on the user's desktop. Notices name kinds and counts only,
+//! never a terminal or a uid (the losses are host-wide; whose they were is
+//! in each recording's own gap frames). Each kind is limited to one notice
+//! a minute; what that holds back is counted and always told: when the
+//! minute is up (on a timer), or before the kind's next notice. Every
+//! notice is also logged, for root.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const KEEP: usize = 256;
+const WINDOW: Duration = Duration::from_secs(60);
+/// Streams at once: in all, and per uid (the stream needs no grant).
+const STREAMS: usize = 64;
+const STREAMS_PER_UID: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub seq: u64,
+    pub unix_ns: u64,
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Default)]
+struct Ring {
+    next: u64,
+    entries: VecDeque<Notice>,
+    /// Per kind: when its window opened, and what it held back since.
+    windows: HashMap<String, (Instant, u64)>,
+}
+
+pub struct Health {
+    /// This daemon run: a client holding another run's cursor starts over.
+    pub run: String,
+    ring: Mutex<Ring>,
+    pub changed: tokio::sync::Notify,
+    streams: Arc<Mutex<HashMap<u32, usize>>>,
+}
+
+/// A stream's place under the caps, given back when it ends.
+pub struct Stream {
+    streams: Arc<Mutex<HashMap<u32, usize>>>,
+    uid: u32,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut s = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = s.get_mut(&self.uid) {
+            *n -= 1;
+            if *n == 0 {
+                s.remove(&self.uid);
+            }
+        }
+    }
+}
+
+impl Health {
+    pub fn new(run: String) -> Health {
+        Health {
+            run,
+            ring: Mutex::new(Ring {
+                next: 1,
+                ..Ring::default()
+            }),
+            changed: tokio::sync::Notify::new(),
+            streams: Arc::default(),
+        }
+    }
+
+    /// A place for one more stream of `uid`, if the caps allow.
+    pub fn open_stream(&self, uid: u32) -> Option<Stream> {
+        let mut s = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total: usize = s.values().sum();
+        let mine = s.get(&uid).copied().unwrap_or(0);
+        if total >= STREAMS || mine >= STREAMS_PER_UID {
+            return None;
+        }
+        s.insert(uid, mine + 1);
+        Some(Stream {
+            streams: Arc::clone(&self.streams),
+            uid,
+        })
+    }
+
+    /// A notice of `kind` with `count` occurrences (1 for a single event),
+    /// limited to one a minute per kind.
+    pub fn emit(&self, kind: &str, count: u64, text: &str) {
+        self.emit_at(kind, count, text, Instant::now());
+    }
+
+    fn emit_at(&self, kind: &str, count: u64, text: &str, now: Instant) {
+        let mut logged = Vec::new();
+        {
+            let mut r = self.lock();
+            match r.windows.get_mut(kind) {
+                Some((opened, held)) if now.duration_since(*opened) < WINDOW => {
+                    *held += count;
+                    return;
+                }
+                // The minute is up: what it held back is told first.
+                Some((_, held)) if *held > 0 => {
+                    let held = std::mem::take(held);
+                    logged.push(Self::push(&mut r, kind, more(held)));
+                }
+                _ => {}
+            }
+            r.windows.insert(kind.to_owned(), (now, 0));
+            logged.push(Self::push(&mut r, kind, text.to_owned()));
+        }
+        log(&logged);
+        self.changed.notify_waiters();
+    }
+
+    /// Tell what each kind held back once its minute is up. Called on a
+    /// timer, so a burst that stops is still told.
+    pub fn flush(&self) {
+        self.flush_at(Instant::now());
+    }
+
+    fn flush_at(&self, now: Instant) {
+        let mut logged = Vec::new();
+        {
+            let mut r = self.lock();
+            let due: Vec<(String, u64)> = r
+                .windows
+                .iter()
+                .filter(|(_, (opened, held))| *held > 0 && now.duration_since(*opened) >= WINDOW)
+                .map(|(k, (_, held))| (k.clone(), *held))
+                .collect();
+            for (kind, held) in due {
+                r.windows.insert(kind.clone(), (now, 0));
+                logged.push(Self::push(&mut r, &kind, more(held)));
+            }
+        }
+        if !logged.is_empty() {
+            log(&logged);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// The notices after `seq`, with how many past it the ring no longer
+    /// holds.
+    pub fn after(&self, seq: u64) -> (Vec<Notice>, u64) {
+        let r = self.lock();
+        let oldest = r.entries.front().map_or(r.next, |n| n.seq);
+        let lost = oldest.saturating_sub(seq + 1);
+        let out = r.entries.iter().filter(|n| n.seq > seq).cloned().collect();
+        (out, lost)
+    }
+
+    fn push(r: &mut Ring, kind: &str, text: String) -> String {
+        let line = format!("ttxd: notice: {kind}: {text}");
+        let n = Notice {
+            seq: r.next,
+            unix_ns: unix_ns(),
+            kind: kind.to_owned(),
+            text,
+        };
+        r.next += 1;
+        r.entries.push_back(n);
+        while r.entries.len() > KEEP {
+            r.entries.pop_front();
+        }
+        line
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ring> {
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn more(held: u64) -> String {
+    format!("{held} more of the above in the last minute")
+}
+
+/// Outside the ring's lock: a stalled stderr must not stall its readers.
+fn log(lines: &[String]) {
+    for l in lines {
+        eprintln!("{l}");
+    }
+}
+
+pub fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(h: &Health) -> Vec<String> {
+        h.after(0).0.into_iter().map(|n| n.text).collect()
+    }
+
+    #[test]
+    fn a_kind_is_limited_and_what_it_held_back_is_told_on_the_timer() {
+        let h = Health::new("run".into());
+        let t0 = Instant::now();
+        h.emit_at("byte-drop", 3, "3 lost", t0);
+        h.emit_at("byte-drop", 5, "5 lost", t0);
+        h.emit_at("unclean-start", 1, "unclean", t0);
+        assert_eq!(texts(&h), ["3 lost", "unclean"]);
+        h.flush_at(t0 + WINDOW);
+        assert_eq!(texts(&h).last().map(String::as_str), Some(more(5).as_str()));
+        h.flush_at(t0 + WINDOW * 2);
+        assert_eq!(texts(&h).len(), 3, "told once");
+    }
+
+    #[test]
+    fn a_notice_after_the_minute_tells_what_was_held_back_first() {
+        let h = Health::new("run".into());
+        let t0 = Instant::now();
+        h.emit_at("byte-drop", 3, "3 lost", t0);
+        h.emit_at("byte-drop", 5, "5 lost", t0);
+        // No timer ran in between.
+        h.emit_at("byte-drop", 2, "2 lost", t0 + WINDOW);
+        assert_eq!(
+            texts(&h),
+            ["3 lost".to_owned(), more(5), "2 lost".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_cursor_past_what_the_ring_keeps_is_told_how_many_it_missed() {
+        let h = Health::new("run".into());
+        for i in 0..300 {
+            h.emit(&format!("k{i}"), 1, "x");
+        }
+        let (got, lost) = h.after(0);
+        assert_eq!(got.len(), KEEP);
+        assert_eq!(lost, 300 - KEEP as u64);
+        assert_eq!(got[0].seq, 300 - KEEP as u64 + 1);
+    }
+
+    #[test]
+    fn streams_are_capped_per_uid_and_given_back() {
+        let h = Health::new("run".into());
+        let held: Vec<Stream> = (0..STREAMS_PER_UID)
+            .map(|_| h.open_stream(1000).expect("within the cap"))
+            .collect();
+        assert!(h.open_stream(1000).is_none());
+        assert!(h.open_stream(1001).is_some(), "another uid's own cap");
+        drop(held);
+        assert!(h.open_stream(1000).is_some());
+    }
+}

@@ -10,6 +10,9 @@ mod delete;
 #[path = "../grants.rs"]
 mod grants;
 #[allow(dead_code)]
+#[path = "../health.rs"]
+mod health;
+#[allow(dead_code)]
 #[path = "../live.rs"]
 mod live;
 #[allow(dead_code)]
