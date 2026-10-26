@@ -49,6 +49,7 @@ mod export;
 mod grant;
 mod indexd;
 mod ingest;
+mod notices;
 mod notify;
 mod shell;
 mod submit;
@@ -336,6 +337,13 @@ fn describe(frame: &v1::Frame) -> String {
         ),
         None => String::new(),
     }
+}
+
+/// Wall-clock nanoseconds now.
+fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Local wall-clock time, to the second.

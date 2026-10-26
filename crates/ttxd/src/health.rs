@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 const KEEP: usize = 256;
 const WINDOW: Duration = Duration::from_secs(60);
 /// Streams at once: in all, and per uid (the stream needs no grant).
-const STREAMS: usize = 64;
-const STREAMS_PER_UID: usize = 4;
+/// Every `ttx shell` holds one, and `ttx notify` one.
+const STREAMS: usize = 512;
+const STREAMS_PER_UID: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {

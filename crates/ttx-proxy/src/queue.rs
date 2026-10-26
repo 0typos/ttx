@@ -99,7 +99,8 @@ impl Line {
         self.last_key = Some(Instant::now());
     }
 
-    fn clear(&self) -> bool {
+    /// A shell prompt waiting, nothing typed at it, the keyboard quiet.
+    pub fn clear(&self) -> bool {
         self.marked
             && self.at_prompt
             && !self.typed

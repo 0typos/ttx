@@ -189,6 +189,13 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         state: None,
         withholding: false,
         pending: Vec::new(),
+        // A human's terminal only (stdout too: not a file); a private one
+        // shows them as well.
+        // SAFETY: isatty only queries the descriptor.
+        notices: (interactive && unsafe { libc::isatty(1) } == 1)
+            .then(crate::notices::Notices::start)
+            .flatten(),
+        last_output: std::time::Instant::now(),
         eofs_owed: 0,
         control: match Control::open() {
             Ok(c) => Some(c),
@@ -276,6 +283,10 @@ struct Relay {
     paused: bool,
     /// Input admitted but not yet taken by the slave.
     pending: Vec<u8>,
+    /// Capture-health notices to show at a clear prompt.
+    notices: Option<crate::notices::Notices>,
+    /// When the command last wrote output.
+    last_output: std::time::Instant,
 }
 
 impl Relay {
@@ -319,12 +330,23 @@ impl Relay {
             if let Some(c) = &self.control {
                 fds.push(pollfd(c.fd(), libc::POLLIN));
             }
+            if let Some(n) = &self.notices {
+                fds.push(pollfd(n.fd(), libc::POLLIN));
+            }
             // Once the command has exited, drain what it left and stop; a
             // queued line waiting for the prompt is retried every 50 ms.
             let timeout = if status.is_some() {
                 0
             } else if self.queue.as_ref().is_some_and(Queue::waiting) {
                 50
+            } else if self
+                .notices
+                .as_ref()
+                .is_some_and(crate::notices::Notices::waiting)
+            {
+                // A notice waits for the prompt to be clear and quiet.
+                let left = Self::NOTICE_QUIET.saturating_sub(self.last_output.elapsed());
+                i32::try_from(left.as_millis()).unwrap_or(300).max(50)
             } else {
                 -1
             };
@@ -367,6 +389,7 @@ impl Relay {
                     Ok(n) => {
                         self.note_state();
                         self.line.output(&buf[..n]);
+                        self.last_output = std::time::Instant::now();
                         if !write_all(1, &buf[..n]) {
                             // The outer terminal is gone; closing the master
                             // hangs up the command.
@@ -418,6 +441,20 @@ impl Relay {
             if fds.get(ci).is_some_and(|f| f.revents != 0) {
                 self.serve_control();
             }
+            let ni = ci + usize::from(self.control.is_some());
+            if let Some(f) = fds.get(ni)
+                && self.notices.is_some()
+            {
+                if f.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    // The watcher is gone: no more notices, and no spin.
+                    self.notices = None;
+                } else if f.revents & libc::POLLIN != 0
+                    && let Some(n) = self.notices.as_mut()
+                {
+                    n.collect();
+                }
+            }
+            self.serve_notices();
 
             if !self.pending.is_empty() && fds[0].revents & libc::POLLOUT != 0 {
                 match write(self.master(), &self.pending) {
@@ -468,30 +505,47 @@ impl Relay {
         self.control = Some(c);
     }
 
+    /// Shown only past this long without output: a prompt drawn in pieces
+    /// (a right prompt, a sequence split across reads) is not cut into.
+    const NOTICE_QUIET: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Show waiting notices if the shell is at a clear prompt and holds
+    /// the foreground; the shell is then asked to redraw its prompt
+    /// (SIGWINCH), and each notice is on the record as a marker, never as
+    /// shell output.
+    fn serve_notices(&mut self) {
+        // Cheap first: the keyboard's loop runs this on every turn.
+        if !self
+            .notices
+            .as_ref()
+            .is_some_and(crate::notices::Notices::waiting)
+            || !self.line.clear()
+            || self.last_output.elapsed() < Self::NOTICE_QUIET
+            || not_the_shell(self.master(), self.shell_pgrp, &self.shell_comm).is_some()
+        {
+            return;
+        }
+        let Some(n) = self.notices.as_mut() else {
+            return;
+        };
+        for text in n.show() {
+            self.spool.record(frame(Body::Marker(v1::Marker {
+                kind: "notice".into(),
+                reason: text,
+                ..v1::Marker::default()
+            })));
+        }
+        // SAFETY: a signal to the shell's own process group.
+        unsafe { libc::killpg(i32::try_from(self.shell_pgrp).unwrap_or(0), libc::SIGWINCH) };
+    }
+
     /// Type a queued line if the line is clear, recording it with its
     /// principal.
     fn serve_queue(&mut self) {
         let Some(q) = self.queue.as_mut() else { return };
         let master = self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         let (shell, shell_comm) = (self.shell_pgrp, self.shell_comm.clone());
-        let foreground = move || {
-            let comm = |pid: i32| {
-                std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .map(|c| c.trim().to_owned())
-                    .ok()
-            };
-            // SAFETY: tcgetpgrp on the master reports the slave's foreground.
-            let fg = unsafe { libc::tcgetpgrp(master) };
-            if u32::try_from(fg).ok() != Some(shell) {
-                return Some(comm(fg).unwrap_or_else(|| format!("process group {fg}")));
-            }
-            // `exec ssh host` or `exec vim` keeps the shell's group; a
-            // shell we cannot name is not one we type into.
-            let Some(now) = comm(fg) else {
-                return Some("an unreadable process".into());
-            };
-            (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&now.as_str())).then_some(now)
-        };
+        let foreground = move || not_the_shell(master, shell, &shell_comm);
         let inj = q.service(&mut self.line, foreground);
         // Refusals go on the record (DISCOVERY 92: "refused with a recorded
         // reason").
@@ -688,6 +742,27 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
     // SAFETY: ts is a valid out-pointer.
     unsafe { libc::clock_gettime(clock, &mut ts) };
     u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
+/// What holds the terminal's foreground if not the shell itself: another
+/// group, or the shell's own group running something else (`exec ssh
+/// host` or `exec vim` keeps it); a shell that cannot be named is not one
+/// to type or print at.
+fn not_the_shell(master: RawFd, shell: u32, shell_comm: &str) -> Option<String> {
+    let comm = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|c| c.trim().to_owned())
+            .ok()
+    };
+    // SAFETY: tcgetpgrp on the master reports the slave's foreground.
+    let fg = unsafe { libc::tcgetpgrp(master) };
+    if u32::try_from(fg).ok() != Some(shell) {
+        return Some(comm(fg).unwrap_or_else(|| format!("process group {fg}")));
+    }
+    let Some(now) = comm(fg) else {
+        return Some("an unreadable process".into());
+    };
+    (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&now.as_str())).then_some(now)
 }
 
 pub(crate) fn openpty(
