@@ -145,6 +145,50 @@ pub struct Store {
     /// record by name. A plain untrack keeps them (process tracking
     /// continues).
     private: HashSet<u64>,
+    /// What each live tty's events say of who it belongs to, written as an
+    /// `Owner` frame when it is released.
+    owners: HashMap<u64, Owners>,
+    /// Ttys whose owner cannot be known: dark for a while (their leaders'
+    /// execs went unseen) or resumed across a restart. No owner record.
+    ownerless: HashSet<u64>,
+    /// The recordings that may still be written: open, or closed for
+    /// idleness and resumable. Published for `ttx delete`.
+    open_ids: std::sync::Arc<std::sync::Mutex<HashSet<Id>>>,
+}
+
+#[derive(Default)]
+struct Owners {
+    /// Per session leader on it: the real uid at each of its execs, and
+    /// its uid when it took the terminal.
+    leaders: HashMap<u32, (std::collections::BTreeSet<u32>, Option<u32>)>,
+    proxy: Option<u32>,
+}
+
+impl Owners {
+    /// Each leader's exec uids, or, for one that never exec'd, its uid at
+    /// taking the terminal: an ssh login is its user's (sshd's child takes
+    /// it as root, then execs the shell as the user), and a pty sudo's
+    /// monitor leads without exec is root's.
+    /// Whether every leader was seen taking the terminal: one that was not
+    /// came before what was seen (a restart, a gap), so whose it was before
+    /// is unknown.
+    fn complete(&self) -> bool {
+        !self.leaders.is_empty() && self.leaders.values().all(|(_, ctty)| ctty.is_some())
+    }
+
+    fn uids(&self) -> (Vec<u32>, &'static str) {
+        let mut out = std::collections::BTreeSet::new();
+        let mut how = "ctty";
+        for (execs, ctty) in self.leaders.values() {
+            if execs.is_empty() {
+                out.extend(*ctty);
+            } else {
+                out.extend(execs);
+                how = "exec";
+            }
+        }
+        (out.into_iter().collect(), how)
+    }
 }
 
 /// What the store did with a batch, for the daemon's counters.
@@ -171,9 +215,13 @@ impl Store {
             clock,
             host,
             terminals: HashMap::new(),
-            known,
             pending_gap: None,
             private: HashSet::new(),
+            owners: HashMap::new(),
+            // Resumed recordings saw execs this run did not.
+            ownerless: known.keys().copied().collect(),
+            open_ids: Default::default(),
+            known,
         })
     }
 
@@ -270,9 +318,16 @@ impl Store {
     pub fn set_private(&mut self, tty_ptr: u64, private: bool) {
         if private {
             self.private.insert(tty_ptr);
+            self.ownerless.insert(tty_ptr);
         } else {
             self.private.remove(&tty_ptr);
         }
+    }
+
+    /// The `ttx` proxy that owns a terminal about to be released, as the
+    /// live model knows it.
+    pub fn note_proxy(&mut self, tty_ptr: u64, proxy: u32) {
+        self.owners.entry(tty_ptr).or_default().proxy = Some(proxy);
     }
 
     /// Record one process event from the meta ring.
@@ -285,6 +340,24 @@ impl Store {
         } else if self.private.contains(&ev.tty_ptr) {
             w.skipped += 1;
             return Ok(());
+        }
+        // The session leader, on its own terminal: whose terminal it is.
+        if ev.tty_ptr != 0 && ev.tgid == ev.sid {
+            match ev.kind {
+                ttx_bpf_event::KIND_EXEC => {
+                    let o = self.owners.entry(ev.tty_ptr).or_default();
+                    o.leaders.entry(ev.tgid).or_default().0.insert(ev.uid);
+                }
+                ttx_bpf_event::KIND_CTTY => {
+                    let o = self.owners.entry(ev.tty_ptr).or_default();
+                    o.leaders
+                        .entry(ev.tgid)
+                        .or_default()
+                        .1
+                        .get_or_insert(ev.uid);
+                }
+                _ => {}
+            }
         }
         let process = Some(v1::Process {
             pid: ev.pid,
@@ -317,9 +390,31 @@ impl Store {
             }),
             ttx_bpf_event::KIND_CTTY => Body::Ctty(v1::Ctty { process, tty }),
             ttx_bpf_event::KIND_RELEASE => {
-                self.known.remove(&ev.tty_ptr);
+                let mut id = self.known.remove(&ev.tty_ptr).map(|k| k.id);
                 if let Some(mut old) = self.terminals.remove(&ev.tty_ptr) {
                     old.segment.sync()?;
+                    id = Some(old.id);
+                }
+                let unknown = self.ownerless.remove(&ev.tty_ptr);
+                if let (Some(id), Some(o), false) = (id, self.owners.remove(&ev.tty_ptr), unknown)
+                    && o.complete()
+                {
+                    let (uids, how) = o.uids();
+                    if !Vec::is_empty(&uids) {
+                        self.host.append(&v1::Frame {
+                            time: Some(self.clock.time(ev.ts_ns)),
+                            body: Some(Body::Owner(v1::Owner {
+                                id: id.to_bytes().to_vec(),
+                                uids,
+                                how: how.into(),
+                                proxy_pid: o.proxy.unwrap_or(0),
+                                boot_id: self.boot_id.clone(),
+                            })),
+                        })?;
+                        w.frames += 1;
+                    }
+                } else {
+                    self.owners.remove(&ev.tty_ptr);
                 }
                 Body::Release(v1::Release { tty })
             }
@@ -380,6 +475,9 @@ impl Store {
     /// every terminal ends here.
     pub fn meta_gap(&mut self, dropped: u64, w: &mut Written) -> io::Result<()> {
         self.forget_all()?;
+        // A lost exec could have changed hands: whose they were is unknown.
+        self.owners.clear();
+        self.ownerless.clear();
         let now = self.clock.current();
         let last = self.host.last;
         self.host.append(&gap(now, dropped, last))?;
@@ -389,8 +487,42 @@ impl Store {
 
     /// Flush buffered frames and indexes to disk, and close terminals idle
     /// past [`IDLE_CLOSE`].
+    /// The recordings that may still be written, shared.
+    pub fn open_ids(&self) -> std::sync::Arc<std::sync::Mutex<HashSet<Id>>> {
+        std::sync::Arc::clone(&self.open_ids)
+    }
+
+    /// Bring the shared set of writable recordings up to date.
+    pub fn publish_open(&mut self) {
+        let ids: HashSet<Id> = self
+            .terminals
+            .values()
+            .map(|t| t.id)
+            .chain(self.known.values().map(|k| k.id))
+            .collect();
+        *self
+            .open_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
+    }
+
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
+        // A recording deleted while open is not written to again: its tty's
+        // next bytes start another.
+        let dir = |id: Id| self.root.join("terminals").join(id.to_string());
+        let gone: Vec<u64> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| ttx_log::tombstone::is_tombstoned(&dir(t.id)))
+            .map(|(p, _)| *p)
+            .collect();
+        for p in gone {
+            self.terminals.remove(&p);
+            self.ownerless.insert(p);
+        }
+        self.known
+            .retain(|_, k| !ttx_log::tombstone::is_tombstoned(&dir(k.id)));
         let now = Instant::now();
         let mut idle = Vec::new();
         for (ptr, terminal) in &mut self.terminals {
@@ -614,6 +746,8 @@ mod tests {
             ret: 0,
             tty_ptr,
             comm: *b"fish\0\0\0\0\0\0\0\0\0\0\0\0",
+            uid: 0,
+            gid: 0,
         }
     }
 
@@ -973,6 +1107,8 @@ mod tests {
             ret: 0,
             tty_ptr: 0xdead,
             comm: *b"ls\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            uid: 0,
+            gid: 0,
         };
         store.meta(&ev, &mut w).expect("meta");
         store.sync().expect("sync");
@@ -1046,6 +1182,114 @@ mod tests {
         assert!(
             host.iter()
                 .any(|f| matches!(f.body, Some(Body::Release(_))))
+        );
+    }
+
+    fn owners(root: &Path) -> Vec<v1::Owner> {
+        frames(&root.join("host").join("boot"))
+            .into_iter()
+            .filter_map(|f| match f.body {
+                Some(Body::Owner(o)) => Some(o),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_released_terminal_is_owned_by_its_leaders_uids_at_exec() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("bytes");
+        // sshd's child takes the terminal as root, then the shell it
+        // becomes execs as the user: the user's. A child's exec is not the
+        // leader's.
+        let ctty = MetaEvent {
+            kind: ttx_bpf_event::KIND_CTTY,
+            tgid: 1,
+            sid: 1,
+            uid: 0,
+            ..release(0xabc, 3)
+        };
+        store.meta(&ctty, &mut w).expect("ctty");
+        store
+            .meta(
+                &MetaEvent {
+                    uid: 1000,
+                    ..exec(1, 0xabc, 3)
+                },
+                &mut w,
+            )
+            .expect("leader exec");
+        store
+            .meta(
+                &MetaEvent {
+                    uid: 0,
+                    sid: 1,
+                    ..exec(2, 0xabc, 3)
+                },
+                &mut w,
+            )
+            .expect("child exec");
+        store.note_proxy(0xabc, 77);
+        store.meta(&release(0xabc, 3), &mut w).expect("release");
+        store.sync().expect("sync");
+        let got = owners(root.path());
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].uids.clone(), got[0].how.as_str(), got[0].proxy_pid),
+            (vec![1000], "exec", 77)
+        );
+    }
+
+    #[test]
+    fn lost_process_events_leave_a_terminal_ownerless() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("bytes");
+        store
+            .meta(
+                &MetaEvent {
+                    uid: 1000,
+                    ..exec(1, 0xabc, 3)
+                },
+                &mut w,
+            )
+            .expect("leader exec");
+        store.meta_gap(5, &mut w).expect("gap");
+        store.meta(&release(0xabc, 3), &mut w).expect("release");
+        store.sync().expect("sync");
+        assert!(owners(root.path()).is_empty());
+    }
+
+    #[test]
+    fn a_leader_that_never_execs_owns_by_its_uid_at_taking_the_terminal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("bytes");
+        // sudo's monitor leads the pty as root and never execs.
+        let ctty = MetaEvent {
+            kind: ttx_bpf_event::KIND_CTTY,
+            tgid: 5,
+            sid: 5,
+            uid: 0,
+            ..release(0xabc, 3)
+        };
+        store.meta(&ctty, &mut w).expect("ctty");
+        store.meta(&release(0xabc, 3), &mut w).expect("release");
+        store.sync().expect("sync");
+        let got = owners(root.path());
+        assert_eq!(
+            (got[0].uids.clone(), got[0].how.as_str()),
+            (vec![0], "ctty")
         );
     }
 }

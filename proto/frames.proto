@@ -35,7 +35,24 @@ message Frame {
     Chunk chunk = 14;
     DerivedSubmission submission = 15;
     DerivedCommand command = 16;
+    Owner owner = 17;
   }
+}
+
+// Who an observed terminal belonged to, written when its tty object is
+// released (ownership can change until then): the real uid at each exec
+// by its session leader while it held the terminal, or, if the leader
+// never exec'd, its uid when it took the terminal. Read from the kernel at
+// the event, never later from /proc. A terminal cut short by lost process
+// events has no owner record, and only root may delete it.
+message Owner {
+  bytes id = 1;
+  repeated uint32 uids = 2;
+  // exec or ctty.
+  string how = 3;
+  // The `ttx` proxy owning it, if one did (its inner pty), on this boot.
+  uint32 proxy_pid = 4;
+  string boot_id = 5;
 }
 
 // The derived-text log (decision 30): what indexing derived, kept past the

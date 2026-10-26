@@ -102,7 +102,7 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
 /// and default index, which only they can reach.
 pub fn delete(args: &[String]) -> anyhow::Result<()> {
     let [id] = args else {
-        anyhow::bail!("usage: ttx delete <terminal id>   (an owned recording: see `ttx commands`)");
+        anyhow::bail!("usage: ttx delete <recording id>   (`ttx tree` shows them)");
     };
     let id = id
         .parse::<ttx_id::Id>()
@@ -117,7 +117,8 @@ pub fn delete(args: &[String]) -> anyhow::Result<()> {
         Ok(r.into_inner().removed)
     })?;
     let spool = crate::shell::spool_dir()?.join(&id);
-    if spool.is_dir() {
+    let owned = spool.is_dir();
+    if owned {
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
         let now = std::time::SystemTime::now()
@@ -141,9 +142,20 @@ pub fn delete(args: &[String]) -> anyhow::Result<()> {
             "ttx: the owner's own spool and index are theirs to delete (`ttx delete` as them)"
         );
     }
+    if removed.len() > 1 {
+        eprintln!(
+            "ttx: with its pty's observed recording {}",
+            removed[1..].join(", ")
+        );
+    } else if owned {
+        eprintln!(
+            "ttx: its pty's observed recording was not found (still open, or not yet recorded): \
+             run `ttx delete {id}` again once it has ended"
+        );
+    }
     eprintln!(
-        "ttx: observed recordings of the same screen (its pty, and the terminal `ttx shell` ran \
-         in) keep it: they cannot be deleted yet; exports and other indexes are not touched"
+        "ttx: the terminal `ttx shell` ran in showed the same screen: delete its recording too \
+         once it ends (`ttx tree` shows recording ids); exports and other indexes are not touched"
     );
     Ok(())
 }
@@ -202,7 +214,11 @@ pub fn tree() -> anyhow::Result<()> {
         if t.untracked {
             relay += "  (untracked)";
         }
-        writeln!(out, "pts{}{relay}", t.index)?;
+        // The recording's id: what `ttx delete` takes once it has ended.
+        let id = <[u8; 16]>::try_from(t.id.as_slice())
+            .map(|b| format!("  recording {}", ttx_id::Id::from_bytes(b)))
+            .unwrap_or_default();
+        writeln!(out, "pts{}{id}{relay}", t.index)?;
         let by_parent: BTreeMap<u32, Vec<&Process>> =
             t.processes.iter().fold(BTreeMap::new(), |mut m, p| {
                 m.entry(p.ppid).or_default().push(p);

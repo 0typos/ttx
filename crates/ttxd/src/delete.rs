@@ -4,9 +4,10 @@
 //! under `owned/<uid>/<id>/`; it is tombstoned and emptied under the
 //! mirror's lock, so no pass copies the spool back. The proxy's own spool
 //! and the user's index are the client's to clear. Observed recordings of
-//! the same screen (the proxy's pty, and the terminal the proxy ran on)
-//! stay: which uid owns an observed recording is not recorded yet, and a
-//! spool's own say-so cannot decide whose recording to delete.
+//! the same screen: the proxy's own pty goes with it, found by the owner
+//! records the daemon writes at release (never by the spool's claims
+//! alone); the terminal the proxy ran on is deleted by its own id.
+//! Observed recordings are deleted by the uid every owner record names.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,12 +40,13 @@ impl Deleter {
         owner: Option<u32>,
         by: u32,
         now_ns: u64,
+        is_live: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<String>, String> {
-        let missing = || {
-            format!(
-                "no owned recording {id} of yours in the store (only owned recordings can be deleted yet)"
-            )
-        };
+        let observed = self.data.join("terminals").join(id);
+        if observed.is_dir() {
+            return self.delete_observed(id, &observed, owner, by, now_ns, is_live);
+        }
+        let missing = || format!("no recording {id} of yours in the store");
         let (dir, uid) = match owner {
             Some(uid) => (crate::owned::store_dir(&self.data, uid).join(id), uid),
             None => {
@@ -71,37 +73,124 @@ impl Deleter {
         if !dir.is_dir() {
             return Err(missing());
         }
+        // Read before the lock: the host segments only grow.
+        let records = owners(&self.data);
         let _pass = self
             .mirror
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tombstone::is_tombstoned(&dir) {
-            // A deletion an error interrupted completes now.
+        let mut removed = Vec::new();
+        let note = format!("deleted by uid {by} at {now_ns}\n");
+        let proxy = if tombstone::is_tombstoned(&dir) {
+            // Deleted before: finish it, and look again for its pty's
+            // recording (it may have ended, or been recorded, since).
             tombstone::finish(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            return Ok(Vec::new());
+            removed.push(id.to_owned());
+            proxy_noted(&dir)
+        } else {
+            // A proxy still writing its spool would outlive the client's
+            // deletion of it. Any process of the owner's at that pid this
+            // boot counts (a reused pid only delays the deletion); the boot
+            // is the spool's claim, which only its owner could get wrong.
+            let proxy = proxy_of(&dir);
+            if let Some((boot, pid)) = &proxy
+                && fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                    .is_ok_and(|b| b.trim() == boot)
+                && crate::live::uid_of(*pid) == Some(uid)
+            {
+                return Err(format!(
+                    "its `ttx shell` (pid {pid}) is still running: exit it first"
+                ));
+            }
+            // The proxy goes in the tombstone, for a later look for its pty.
+            let noted = match &proxy {
+                Some((boot, pid)) => format!("{note}proxy {pid} boot {boot}\n"),
+                None => note.clone(),
+            };
+            self.bury(&dir, &noted)?;
+            removed.push(id.to_owned());
+            proxy
+        };
+        // Its pty's observed recording, found by what the daemon wrote:
+        // owner records naming this proxy on this boot, every one owned by
+        // this uid alone. The spool's claim of its proxy can only point at
+        // this uid's own recordings.
+        let mut failed = Vec::new();
+        if let Some((boot, pid)) = proxy {
+            for (oid, recs) in &records {
+                let twin = self.data.join("terminals").join(oid);
+                if recs
+                    .iter()
+                    .all(|o| o.proxy_pid == pid && o.boot_id == boot && sole(o, uid))
+                    && !is_live(oid)
+                    && twin.is_dir()
+                    && !tombstone::is_tombstoned(&twin)
+                {
+                    match self.bury(&twin, &note) {
+                        Ok(()) => removed.push(oid.clone()),
+                        Err(e) => failed.push(e),
+                    }
+                }
+            }
         }
-        // A proxy still writing its spool would outlive the client's
-        // deletion of it. Any process of the owner's at that pid this boot
-        // counts (a reused pid only delays the deletion); the boot is the
-        // spool's claim, which only its owner could get wrong.
-        if let Some((boot, pid)) = proxy_of(&dir)
-            && fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|b| b.trim() == boot)
-            && crate::live::uid_of(pid) == Some(uid)
-        {
+        if !failed.is_empty() {
             return Err(format!(
-                "its `ttx shell` (pid {pid}) is still running: exit it first"
+                "deleted {}; but not: {} (run `ttx delete {id}` again)",
+                removed.join(", "),
+                failed.join("; ")
             ));
         }
-        tombstone::bury(&dir, &format!("deleted by uid {by} at {now_ns}\n"))
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-        // Its derived text goes too, not at the indexer's leisure (there may
-        // be none running); the indexer forgets it from the root index.
-        let text = self
-            .data
-            .join("text")
-            .join("owned")
-            .join(uid.to_string())
-            .join(id);
+        Ok(removed)
+    }
+
+    /// An observed recording: its owner (every uid it was recorded as
+    /// belonging to is the caller's), or root; once it has ended.
+    fn delete_observed(
+        &self,
+        id: &str,
+        dir: &Path,
+        owner: Option<u32>,
+        by: u32,
+        now_ns: u64,
+        is_live: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<String>, String> {
+        if is_live(id) {
+            return Err(format!("{id} is still open: delete it once it ends"));
+        }
+        let records = owners(&self.data);
+        let _pass = self
+            .mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tombstone::is_tombstoned(dir) {
+            tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            return Ok(Vec::new());
+        }
+        if let Some(uid) = owner {
+            // Every owner record of it, and at least one.
+            let mine = records
+                .get(id)
+                .is_some_and(|recs| recs.iter().all(|o| sole(o, uid)));
+            if !mine {
+                return Err(format!(
+                    "{id} is not yours alone, or whose it was is not known (it was root's at some \
+                     point, or process events were lost): root may delete it"
+                ));
+            }
+        }
+        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"))?;
+        Ok(vec![id.to_owned()])
+    }
+
+    /// Tombstone a recording directory, and remove its derived text (not
+    /// left to the indexer, which may not run; it forgets it from the root
+    /// index).
+    fn bury(&self, dir: &Path, note: &str) -> Result<(), String> {
+        tombstone::bury(dir, note).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let Ok(rel) = dir.strip_prefix(&self.data) else {
+            return Ok(());
+        };
+        let text = self.data.join("text").join(rel);
         // The indexer writes under `text/`: a link there must not lead the
         // removal elsewhere (a race with it is the indexer's own harm).
         if !tombstone::no_links(&self.data, &text) {
@@ -112,12 +201,66 @@ impl Deleter {
         }
         match fs::remove_dir_all(&text) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", text.display()));
+                Err(format!("{}: {e}", text.display()))
             }
-            _ => {}
+            _ => Ok(()),
         }
-        Ok(vec![id.to_owned()])
     }
+}
+
+/// Whether an owner record names `uid` and no one else.
+fn sole(o: &ttx_frame::v1::Owner, uid: u32) -> bool {
+    !o.uids.is_empty() && o.uids.iter().all(|&u| u == uid)
+}
+
+/// The proxy a deletion's tombstone noted.
+fn proxy_noted(dir: &Path) -> Option<(String, u32)> {
+    let note = fs::read_to_string(dir.join(tombstone::TOMBSTONE)).ok()?;
+    let line = note.lines().find_map(|l| l.strip_prefix("proxy "))?;
+    let (pid, boot) = line.split_once(" boot ")?;
+    Some((boot.trim().to_owned(), pid.parse().ok()?))
+}
+
+/// Every owner record in the host segments, by recording id.
+fn owners(data: &Path) -> std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>> {
+    let host = data.join("host");
+    let mut segs: Vec<PathBuf> = Vec::new();
+    for e in fs::read_dir(&host).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            segs.extend(
+                fs::read_dir(&p)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path()),
+            );
+        } else {
+            segs.push(p);
+        }
+    }
+    segs.retain(|p| p.extension().is_some_and(|e| e == "seg"));
+    segs.sort();
+    let mut out: std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>> = Default::default();
+    for seg in segs {
+        let Ok(reader) = Reader::open(&seg) else {
+            continue;
+        };
+        for payload in reader {
+            let Ok(payload) = payload else { break };
+            if let Ok(ttx_frame::v1::Frame {
+                body: Some(Body::Owner(o)),
+                ..
+            }) = ttx_frame::decode(&payload)
+                && let Ok(id) = <[u8; 16]>::try_from(o.id.as_slice())
+            {
+                out.entry(ttx_id::Id::from_bytes(id).to_string())
+                    .or_default()
+                    .push(o);
+            }
+        }
+    }
+    out
 }
 
 /// Finish deletions a crash interrupted.
@@ -127,6 +270,12 @@ pub fn finish_all(data: &Path) {
         .flatten()
         .flatten()
         .flat_map(|u| fs::read_dir(u.path()).into_iter().flatten().flatten())
+        .chain(
+            fs::read_dir(data.join("terminals"))
+                .into_iter()
+                .flatten()
+                .flatten(),
+        )
         .map(|e| e.path());
     for d in dirs {
         if tombstone::is_tombstoned(&d)
@@ -193,14 +342,20 @@ mod tests {
         // A proxy pid nothing runs at.
         let id = recording(data.path(), 1000, u32::MAX - 1);
         let d = Deleter::new(data.path().to_owned());
-        assert!(d.delete(&id, Some(1001), 1001, 7).is_err(), "another uid's");
-        assert_eq!(d.delete(&id, Some(1000), 1000, 7), Ok(vec![id.clone()]));
+        assert!(
+            d.delete(&id, Some(1001), 1001, 7, &|_| false).is_err(),
+            "another uid's"
+        );
+        assert_eq!(
+            d.delete(&id, Some(1000), 1000, 7, &|_| false),
+            Ok(vec![id.clone()])
+        );
         let dir = crate::owned::store_dir(data.path(), 1000).join(&id);
         assert!(tombstone::is_tombstoned(&dir));
         assert!(!dir.join("a.seg").exists());
-        // Again: nothing left, and an interrupted one is finished.
+        // Again: an interrupted one is finished (and its pty looked for again).
         fs::write(dir.join("b.seg"), b"left over").expect("write");
-        assert_eq!(d.delete(&id, None, 0, 8), Ok(Vec::new()));
+        assert_eq!(d.delete(&id, None, 0, 8, &|_| false), Ok(vec![id.clone()]));
         assert!(!dir.join("b.seg").exists());
     }
 
@@ -210,17 +365,145 @@ mod tests {
         let d = Deleter::new(data.path().to_owned());
         // This test process stands in for a live proxy of its own uid.
         let live = recording(data.path(), me(), std::process::id());
-        let err = d.delete(&live, Some(me()), me(), 7).expect_err("running");
+        let err = d
+            .delete(&live, Some(me()), me(), 7, &|_| false)
+            .expect_err("running");
         assert!(err.contains("still running"), "{err}");
         // Root, given an id two uids hold, takes neither.
         let id = recording(data.path(), 1000, u32::MAX - 1);
         let decoy = crate::owned::store_dir(data.path(), 1001).join(&id);
         fs::create_dir_all(&decoy).expect("mkdir");
-        let err = d.delete(&id, None, 0, 7).expect_err("decoy");
+        let err = d.delete(&id, None, 0, 7, &|_| false).expect_err("decoy");
         assert!(err.contains("more than one uid"), "{err}");
         assert!(
             crate::owned::store_dir(data.path(), 1000)
                 .join(&id)
+                .join("a.seg")
+                .exists()
+        );
+    }
+
+    /// Owner records in a host segment, as the store writes them at release.
+    fn owned_by(data: &Path, records: &[(&str, &[u32], u32, &str)]) {
+        let dir = data.join("host").join("b1");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut w = ttx_log::Writer::create(&dir.join(format!("{}.seg", Id::now())), Id::now())
+            .expect("host segment");
+        for (id, uids, proxy_pid, boot) in records {
+            w.append(&ttx_frame::encode(&v1::Frame {
+                time: None,
+                body: Some(Body::Owner(v1::Owner {
+                    id: id.parse::<Id>().expect("id").to_bytes().to_vec(),
+                    uids: uids.to_vec(),
+                    how: "exec".into(),
+                    proxy_pid: *proxy_pid,
+                    boot_id: (*boot).into(),
+                })),
+            }))
+            .expect("append");
+        }
+        w.sync().expect("sync");
+    }
+
+    fn observed(data: &Path) -> String {
+        let id = Id::now().to_string();
+        let d = data.join("terminals").join(&id);
+        fs::create_dir_all(&d).expect("mkdir");
+        fs::write(d.join("a.seg"), b"screen").expect("write");
+        id
+    }
+
+    #[test]
+    fn an_observed_recording_is_its_sole_owners_to_delete() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let d = Deleter::new(data.path().to_owned());
+        let (mine, was_root, unknown) = (
+            observed(data.path()),
+            observed(data.path()),
+            observed(data.path()),
+        );
+        owned_by(
+            data.path(),
+            &[
+                (mine.as_str(), &[1000], 0, "b1"),
+                (was_root.as_str(), &[0, 1000], 0, "b1"),
+            ],
+        );
+        let none = &|_: &str| false;
+        assert_eq!(
+            d.delete(&mine, Some(1000), 1000, 7, none),
+            Ok(vec![mine.clone()])
+        );
+        assert!(
+            d.delete(&was_root, Some(1000), 1000, 7, none).is_err(),
+            "root's once"
+        );
+        assert!(
+            d.delete(&unknown, Some(1000), 1000, 7, none).is_err(),
+            "no owner record"
+        );
+        assert!(d.delete(&unknown, Some(1001), 1001, 7, none).is_err());
+        let live = &|t: &str| t == unknown;
+        assert!(
+            d.delete(&unknown, None, 0, 7, live).is_err(),
+            "still open, even for root"
+        );
+        assert_eq!(
+            d.delete(&unknown, None, 0, 7, none),
+            Ok(vec![unknown.clone()])
+        );
+        assert!(
+            !data
+                .path()
+                .join("terminals")
+                .join(&mine)
+                .join("a.seg")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn an_owned_recording_takes_its_ptys_recording_by_the_daemons_records() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("boot")
+            .trim()
+            .to_owned();
+        let id = recording(data.path(), 1000, u32::MAX - 1);
+        let (twin, others, live) = (
+            observed(data.path()),
+            observed(data.path()),
+            observed(data.path()),
+        );
+        owned_by(
+            data.path(),
+            &[
+                (twin.as_str(), &[1000], u32::MAX - 1, boot.as_str()),
+                // Another uid's terminal under that proxy pid: not taken.
+                (others.as_str(), &[1001], u32::MAX - 1, boot.as_str()),
+                (live.as_str(), &[1000], u32::MAX - 1, boot.as_str()),
+            ],
+        );
+        let d = Deleter::new(data.path().to_owned());
+        let is_live = |t: &str| t == live;
+        let mut got = d
+            .delete(&id, Some(1000), 1000, 7, &is_live)
+            .expect("delete");
+        got.sort();
+        let mut want = vec![id.clone(), twin.clone()];
+        want.sort();
+        assert_eq!(got, want);
+        assert!(
+            data.path()
+                .join("terminals")
+                .join(&others)
+                .join("a.seg")
+                .exists()
+        );
+        assert!(
+            data.path()
+                .join("terminals")
+                .join(&live)
                 .join("a.seg")
                 .exists()
         );

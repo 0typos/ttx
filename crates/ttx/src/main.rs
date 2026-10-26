@@ -306,6 +306,13 @@ fn describe(frame: &v1::Frame) -> String {
         ),
         Some(Body::Chunk(c)) => format!("{} {}", c.kind, preview(c.text.as_bytes())),
         Some(Body::Submission(s)) => clean_opt(s.text.as_deref()),
+        Some(Body::Owner(o)) => format!(
+            "{} uids {:?} by {} proxy {}",
+            ttx_id::Id::from_bytes(o.id.as_slice().try_into().unwrap_or([0; 16])),
+            o.uids,
+            o.how,
+            o.proxy_pid
+        ),
         Some(Body::Command(c)) => format!(
             "{} exit {:?} {}",
             c.method,

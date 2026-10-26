@@ -101,6 +101,8 @@ fn main() -> anyhow::Result<()> {
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
     // Each untracked target's relay partners, to bring back with it.
     let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
+    // Inherited recordings count as open from the first request.
+    store.publish_open();
     server::spawn(
         &ttx_api::socket_path(),
         Arc::clone(&live),
@@ -109,6 +111,7 @@ fn main() -> anyhow::Result<()> {
             requests: request_tx,
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
+            open: store.open_ids(),
         }),
         Arc::new(Mutex::new(grants::Grants::default())),
     )?;
@@ -299,22 +302,55 @@ fn drain(
 ) -> anyhow::Result<bool> {
     let mut live = lock(live)?;
     let mut budget = DRAIN_BUDGET;
+    let mut last_meta = 0u64;
+    // Process events are held, then applied in time order with the bytes:
+    // a release applied before its terminal's last bytes would leave them
+    // to a new recording, which a reused tty would then carry on.
     while budget > 0
         && let Some(item) = cap.meta().next()
     {
         budget -= 1;
+        // The version first: an older build's events are another size.
+        let version = item
+            .get(..4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_ne_bytes);
+        if version.is_some_and(|v| v != EVENT_VERSION) {
+            *bad_version += 1;
+            continue;
+        }
         let Some(ev) = decode::<MetaEvent>(&item) else {
             totals.skipped += 1;
             continue;
         };
-        if ev.version != EVENT_VERSION {
-            *bad_version += 1;
-            continue;
-        }
-        store.meta(&ev, totals).context("write process frame")?;
-        live.meta(&ev);
+        last_meta = last_meta.max(ev.ts_ns);
+        live.held.push_back(ev);
     }
     let meta_exhausted = budget == 0;
+    // How far the process events are known: up to now if the meta ring was
+    // emptied (the kernel stamps both rings from this clock), else up to
+    // the last one read. A byte past that may follow an event not read yet
+    // (a release, then the tty's reuse), so it waits for the next pass.
+    let frontier = if meta_exhausted {
+        last_meta
+    } else {
+        monotonic_ns()
+    };
+    for (h, data) in std::mem::take(&mut live.held_bytes) {
+        if h.ts_ns > frontier {
+            live.held_bytes.push((h, data));
+        } else {
+            write_byte(
+                &h,
+                &data,
+                store,
+                &mut live,
+                totals,
+                cap.counters(),
+                meta_drops,
+            )?;
+        }
+    }
     let mut budget = DRAIN_BUDGET;
     let (ring, counters) = cap.bytes_and_counters();
     while budget > 0
@@ -335,17 +371,76 @@ fn drain(
             totals.skipped += 1;
             continue;
         };
-        // A resume is only sound if no release was lost up to now, and the
-        // per-pass sample cannot see a loss later than its own reading.
-        if store.would_resume(&h) {
-            account_meta_drops(counters, store, totals, meta_drops)?;
+        if h.ts_ns > frontier {
+            live.held_bytes.push((h, data.to_vec()));
+            continue;
         }
-        let id = store.bytes(&h, data, totals).context("write byte frame")?;
-        if id.is_some() {
-            live.bytes(&h, store.time(h.ts_ns).unix_ns, id);
+        write_byte(&h, data, store, &mut live, totals, counters, meta_drops)?;
+    }
+    let bytes_exhausted = budget == 0;
+    // The byte ring is empty up to the frontier: the events held are
+    // before every byte still to come.
+    if !bytes_exhausted {
+        while let Some(ev) = live.held.pop_front() {
+            apply_meta(&ev, store, &mut live, totals)?;
         }
     }
-    Ok(meta_exhausted || budget == 0)
+    store.publish_open();
+    Ok(meta_exhausted || bytes_exhausted || !live.held.is_empty() || !live.held_bytes.is_empty())
+}
+
+/// One driver write, after every process event stamped at or before it.
+fn write_byte(
+    h: &ByteHeader,
+    data: &[u8],
+    store: &mut Store,
+    live: &mut Live,
+    totals: &mut Written,
+    counters: Counters<'_>,
+    meta_drops: &mut u64,
+) -> anyhow::Result<()> {
+    while live.held.front().is_some_and(|ev| ev.ts_ns <= h.ts_ns) {
+        if let Some(ev) = live.held.pop_front() {
+            apply_meta(&ev, store, live, totals)?;
+        }
+    }
+    // A resume is only sound if no release was lost up to now, and the
+    // per-pass sample cannot see a loss later than its own reading.
+    if store.would_resume(h) {
+        account_meta_drops(counters, store, totals, meta_drops)?;
+    }
+    let id = store.bytes(h, data, totals).context("write byte frame")?;
+    if id.is_some() {
+        live.bytes(h, store.time(h.ts_ns).unix_ns, id);
+    }
+    Ok(())
+}
+
+/// `CLOCK_MONOTONIC` now, as `bpf_ktime_get_ns` stamps events.
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
+}
+
+fn apply_meta(
+    ev: &MetaEvent,
+    store: &mut Store,
+    live: &mut Live,
+    totals: &mut Written,
+) -> anyhow::Result<()> {
+    if ev.kind == ttx_bpf_event::KIND_RELEASE
+        && let Some(proxy) = live.owner_proxy(ev.tty_ptr)
+    {
+        store.note_proxy(ev.tty_ptr, proxy);
+    }
+    store.meta(ev, totals).context("write process frame")?;
+    live.meta(ev);
+    Ok(())
 }
 
 /// Apply one tracking change between drain passes. Untrack: owned spools

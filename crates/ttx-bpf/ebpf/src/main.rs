@@ -19,7 +19,7 @@ use core::ptr::read_volatile;
 
 use aya_ebpf::{
     helpers::{
-        bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel,
+        bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
     },
     macros::{fentry, fexit, map, tracepoint},
@@ -385,6 +385,9 @@ macro_rules! meta_init {
                     (&raw mut (*slot).ret).write(0);
                     (&raw mut (*slot).tty_ptr).write(info.tty_ptr);
                     generated::bpf_get_current_comm((&raw mut (*slot).comm).cast(), 16);
+                    let uid_gid = bpf_get_current_uid_gid();
+                    (&raw mut (*slot).uid).write(uid_gid as u32);
+                    (&raw mut (*slot).gid).write((uid_gid >> 32) as u32);
                 }
                 Some((entry, slot))
             }

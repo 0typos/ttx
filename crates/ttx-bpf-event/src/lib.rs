@@ -14,7 +14,7 @@
 #![no_std]
 
 /// Bump on any layout or meaning change to either event type.
-pub const EVENT_VERSION: u32 = 2;
+pub const EVENT_VERSION: u32 = 3;
 
 // ---- Meta event kinds ----
 
@@ -93,7 +93,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ByteHeader {
     pub version: u32,
     pub pid: u32,
@@ -138,7 +138,7 @@ pub struct ByteEvent<const N: usize> {
 /// sets `tty_index`/`target_pgrp`/`ret`; release and ctty set `tty_index`/
 /// `tty_ptr` to the affected tty. A tty is always named by its slave object.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct MetaEvent {
     pub version: u32,
     pub kind: u32,
@@ -162,7 +162,14 @@ pub struct MetaEvent {
     /// reused across devpts instances.
     pub tty_ptr: u64,
     pub comm: [u8; 16],
+    /// The task's real uid and gid when it happened (version 3): who a
+    /// terminal belongs to is read here, not later from /proc, where a pid
+    /// may already be another process's.
+    pub uid: u32,
+    pub gid: u32,
 }
+
+const _: () = assert!(size_of::<MetaEvent>() == 88);
 
 /// Read a `repr(C)` event from the front of a ring item, if the item is long
 /// enough. Extra trailing bytes (the payload after a [`ByteHeader`]) are

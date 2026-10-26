@@ -60,6 +60,12 @@ pub struct Terminal {
 
 #[derive(Debug)]
 pub struct Live {
+    /// Process events read but not yet applied: they wait for the bytes
+    /// written before them (the drain loop merges the rings by time).
+    pub held: std::collections::VecDeque<MetaEvent>,
+    /// Driver writes later than the process events read so far: they wait
+    /// for the next pass's.
+    pub held_bytes: Vec<(ByteHeader, Vec<u8>)>,
     processes: HashMap<u32, Process>,
     terminals: HashMap<u64, Terminal>,
     relay_commands: Vec<String>,
@@ -76,6 +82,8 @@ impl Default for Live {
 impl Live {
     pub fn new(relay_commands: Vec<String>) -> Live {
         Live {
+            held: std::collections::VecDeque::new(),
+            held_bytes: Vec::new(),
             processes: HashMap::new(),
             terminals: HashMap::new(),
             relay_commands,
@@ -608,6 +616,8 @@ mod tests {
             ret: 0,
             tty_ptr: tty,
             comm: *b"proc\0\0\0\0\0\0\0\0\0\0\0\0",
+            uid: 0,
+            gid: 0,
         }
     }
 

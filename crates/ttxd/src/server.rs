@@ -52,6 +52,8 @@ pub struct Tracking {
     pub audit: std::sync::mpsc::Sender<frame::Marker>,
     /// Owned recordings deleted by their owners.
     pub deleter: Arc<crate::delete::Deleter>,
+    /// The recordings the store may still write: never deleted.
+    pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -390,6 +392,11 @@ impl Ttxd for Service {
             .as_ref()
             .map(|t| Arc::clone(&t.deleter))
             .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
+        let open = self
+            .tracking
+            .as_ref()
+            .map(|t| Arc::clone(&t.open))
+            .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
         let live = Arc::clone(&self.live);
         // Irreversible: only by the owner's own hand (as a grant is
         // issued), or root.
@@ -403,7 +410,13 @@ impl Ttxd for Service {
             // recording (unattested callers could flood the log).
             Ok::<_, Status>(
                 deleter
-                    .delete(&id, owner, uid, now_unix_ns())
+                    .delete(&id, owner, uid, now_unix_ns(), &|t: &str| {
+                        // A poisoned set fails safe: live.
+                        let Ok(t) = t.parse::<ttx_id::Id>() else {
+                            return true;
+                        };
+                        open.lock().map_or(true, |o| o.contains(&t))
+                    })
                     .map_err(Status::failed_precondition),
             )
         })
