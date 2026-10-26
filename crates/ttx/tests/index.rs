@@ -169,6 +169,7 @@ fn an_unmarked_bash_command_is_derived_from_the_hosts_process_facts() {
                 tty: Some(tty),
                 subtype: 0,
                 proxy_pid: 0,
+                proxy_start: 0,
             }),
         ),
         frame(
@@ -271,6 +272,7 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
                 tty: Some(tty),
                 subtype: 0,
                 proxy_pid,
+                proxy_start: 0,
             }),
         )
     };

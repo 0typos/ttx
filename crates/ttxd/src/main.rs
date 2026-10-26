@@ -596,6 +596,15 @@ fn write_byte(
     if id.is_some() || (store.in_outage() && pty) {
         live.bytes(h, unix_ns, id);
     }
+    // A new terminal's proxy, while it lives: its start pins which process
+    // it was, for `ttx delete` to match its spool by.
+    for ptr in store.take_fresh() {
+        if let Some(proxy) = live.owner_proxy(ptr)
+            && let Some(start) = live::start_ticks(proxy)
+        {
+            store.note_proxy_start(ptr, proxy, start);
+        }
+    }
     Ok(())
 }
 

@@ -53,6 +53,9 @@ message Owner {
   // The `ttx` proxy owning it, if one did (its inner pty), on this boot.
   uint32 proxy_pid = 4;
   string boot_id = 5;
+  // The proxy's start in clock ticks since boot, as at the pty's first
+  // output (0: not known).
+  uint64 proxy_start = 6;
 }
 
 // The derived-text log (decision 30): what indexing derived, kept past the
@@ -241,6 +244,9 @@ message Terminal {
   TtyRef tty = 3;
   uint32 subtype = 4;
   uint32 proxy_pid = 5;
+  // The proxy's start, in clock ticks since boot: with the pid and boot,
+  // which process it was (a pid is reused).
+  uint64 proxy_start = 6;
 }
 
 // A change in what is recorded, written where it happened: `untracked`

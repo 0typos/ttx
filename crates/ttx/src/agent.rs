@@ -80,6 +80,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         tty: Some(v1::TtyRef { tty_ptr: 0, index }),
         subtype: 0,
         proxy_pid: std::process::id(),
+        proxy_start: crate::shell::own_start_ticks(),
     })));
     let mut queue = Queue::open(
         &queue::socket_path(&id.to_string()),

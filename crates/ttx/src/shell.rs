@@ -147,6 +147,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         tty: Some(v1::TtyRef { tty_ptr: 0, index }),
         subtype: 0,
         proxy_pid: std::process::id(),
+        proxy_start: crate::shell::own_start_ticks(),
     })));
 
     let raw = outer.as_ref().map(RawMode::enter).transpose();
@@ -778,6 +779,19 @@ fn not_the_shell(master: RawFd, shell: u32, shell_comm: &str) -> Option<String> 
         return Some("an unreadable process".into());
     };
     (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&now.as_str())).then_some(now)
+}
+
+/// This process's start in clock ticks since boot (`/proc/self/stat`), 0
+/// when unreadable.
+pub(crate) fn own_start_ticks() -> u64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    stat.rfind(')')
+        .and_then(|i| stat.get(i + 2..))
+        .and_then(|rest| rest.split_whitespace().nth(19))
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0)
 }
 
 pub(crate) fn openpty(

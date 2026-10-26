@@ -161,6 +161,8 @@ pub struct Store {
     outage: Option<(v1::Time, u64)>,
     /// Terminals the kernel made private since the mirror last heard.
     inherited: Vec<u64>,
+    /// Terminals first seen since the drain loop last asked.
+    fresh: Vec<u64>,
 }
 
 /// Whether an error is the storage's (full, over quota, failing, read
@@ -193,6 +195,8 @@ struct Owners {
     /// its uid when it took the terminal.
     leaders: HashMap<u32, (std::collections::BTreeSet<u32>, Option<u32>)>,
     proxy: Option<u32>,
+    /// That proxy's start, as when the pty first wrote.
+    proxy_start: u64,
 }
 
 impl Owners {
@@ -254,6 +258,7 @@ impl Store {
             open_ids: Default::default(),
             outage: None,
             inherited: Vec::new(),
+            fresh: Vec::new(),
             known,
         })
     }
@@ -431,6 +436,18 @@ impl Store {
         self.owners.entry(tty_ptr).or_default().proxy = Some(proxy);
     }
 
+    /// The proxy owning a terminal and its start, at its first output.
+    pub fn note_proxy_start(&mut self, tty_ptr: u64, proxy: u32, start: u64) {
+        let o = self.owners.entry(tty_ptr).or_default();
+        o.proxy = Some(proxy);
+        o.proxy_start = start;
+    }
+
+    /// Terminals first seen since the last call.
+    pub fn take_fresh(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.fresh)
+    }
+
     /// Record one process event from the meta ring.
     pub fn meta(&mut self, ev: &MetaEvent, w: &mut Written) -> io::Result<()> {
         // A release still ends the terminal; everything else about a
@@ -509,6 +526,7 @@ impl Store {
                                 uids,
                                 how: how.into(),
                                 proxy_pid: o.proxy.unwrap_or(0),
+                                proxy_start: o.proxy_start,
                                 boot_id: self.boot_id.clone(),
                             })),
                         })?;
@@ -691,6 +709,7 @@ impl Store {
                         }),
                         subtype: u32::from(h.subtype),
                         proxy_pid: 0,
+                        proxy_start: 0,
                     })),
                 })?;
                 w.frames += 1;
@@ -699,6 +718,7 @@ impl Store {
                     segment.append(gap)?;
                     w.frames += 1;
                 }
+                self.fresh.push(h.tty_ptr);
                 Ok(entry.insert(Terminal {
                     id,
                     index: h.tty_index,

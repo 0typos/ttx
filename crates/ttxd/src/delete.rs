@@ -93,7 +93,7 @@ impl Deleter {
             // boot counts (a reused pid only delays the deletion); the boot
             // is the spool's claim, which only its owner could get wrong.
             let proxy = proxy_of(&dir);
-            if let Some((boot, pid)) = &proxy
+            if let Some((boot, pid, _)) = &proxy
                 && fs::read_to_string("/proc/sys/kernel/random/boot_id")
                     .is_ok_and(|b| b.trim() == boot)
                 && crate::live::uid_of(*pid) == Some(uid)
@@ -104,7 +104,9 @@ impl Deleter {
             }
             // The proxy goes in the tombstone, for a later look for its pty.
             let noted = match &proxy {
-                Some((boot, pid)) => format!("{note}proxy {pid} boot {boot}\n"),
+                Some((boot, pid, start)) => {
+                    format!("{note}proxy {pid} boot {boot} start {start}\n")
+                }
                 None => note.clone(),
             };
             self.bury(&dir, &noted)?;
@@ -116,13 +118,18 @@ impl Deleter {
         // this uid alone. The spool's claim of its proxy can only point at
         // this uid's own recordings.
         let mut failed = Vec::new();
-        if let Some((boot, pid)) = proxy {
+        if let Some((boot, pid, start)) = proxy {
             for (oid, recs) in &records {
                 let twin = self.data.join("terminals").join(oid);
-                if recs
-                    .iter()
-                    .all(|o| o.proxy_pid == pid && o.boot_id == boot && sole(o, uid))
-                    && !is_live(oid)
+                if recs.iter().all(|o| {
+                    o.proxy_pid == pid
+                            && o.boot_id == boot
+                            // The same process, where both know its start
+                            // (a pid is reused); records from before it
+                            // was kept match by pid and boot alone.
+                            && (o.proxy_start == 0 || start == 0 || o.proxy_start == start)
+                            && sole(o, uid)
+                }) && !is_live(oid)
                     && twin.is_dir()
                     && !tombstone::is_tombstoned(&twin)
                 {
@@ -214,11 +221,16 @@ pub(crate) fn sole(o: &ttx_frame::v1::Owner, uid: u32) -> bool {
 }
 
 /// The proxy a deletion's tombstone noted.
-fn proxy_noted(dir: &Path) -> Option<(String, u32)> {
+fn proxy_noted(dir: &Path) -> Option<(String, u32, u64)> {
     let note = fs::read_to_string(dir.join(tombstone::TOMBSTONE)).ok()?;
     let line = note.lines().find_map(|l| l.strip_prefix("proxy "))?;
-    let (pid, boot) = line.split_once(" boot ")?;
-    Some((boot.trim().to_owned(), pid.parse().ok()?))
+    let (pid, rest) = line.split_once(" boot ")?;
+    let (boot, start) = rest.split_once(" start ").unwrap_or((rest, "0"));
+    Some((
+        boot.trim().to_owned(),
+        pid.parse().ok()?,
+        start.trim().parse().unwrap_or(0),
+    ))
 }
 
 /// Every owner record in the host segments, by recording id.
@@ -290,7 +302,7 @@ pub fn finish_all(data: &Path) {
 }
 
 /// The boot and proxy pid an owned recording's terminal frame names.
-fn proxy_of(dir: &Path) -> Option<(String, u32)> {
+fn proxy_of(dir: &Path) -> Option<(String, u32, u64)> {
     let mut segs: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -300,7 +312,7 @@ fn proxy_of(dir: &Path) -> Option<(String, u32)> {
     segs.sort();
     let payload = Reader::open(segs.first()?).ok()?.next()?.ok()?;
     match ttx_frame::decode(&payload).ok()?.body? {
-        Body::Terminal(t) => (t.proxy_pid != 0).then_some((t.boot_id, t.proxy_pid)),
+        Body::Terminal(t) => (t.proxy_pid != 0).then_some((t.boot_id, t.proxy_pid, t.proxy_start)),
         _ => None,
     }
 }
@@ -400,6 +412,7 @@ mod tests {
                     uids: uids.to_vec(),
                     how: "exec".into(),
                     proxy_pid: *proxy_pid,
+                    proxy_start: 0,
                     boot_id: (*boot).into(),
                 })),
             }))
@@ -507,6 +520,62 @@ mod tests {
             data.path()
                 .join("terminals")
                 .join(&live)
+                .join("a.seg")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_pty_twin_of_another_process_at_the_same_pid_is_not_taken() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("boot")
+            .trim()
+            .to_owned();
+        // The spool's proxy started at tick 600.
+        let id = Id::now().to_string();
+        let d = crate::owned::store_dir(data.path(), 1000).join(&id);
+        fs::create_dir_all(&d).expect("mkdir");
+        let mut w = ttx_log::Writer::create(&d.join("a.seg"), Id::now()).expect("segment");
+        w.append(&ttx_frame::encode(&v1::Frame {
+            time: None,
+            body: Some(Body::Terminal(v1::Terminal {
+                boot_id: boot.clone(),
+                proxy_pid: u32::MAX - 1,
+                proxy_start: 600,
+                ..Default::default()
+            })),
+        }))
+        .expect("append");
+        w.sync().expect("sync");
+        // An observed pty whose proxy had that pid but started at 500.
+        let twin = observed(data.path());
+        let host = data.path().join("host").join("b1");
+        fs::create_dir_all(&host).expect("mkdir");
+        let mut h = ttx_log::Writer::create(&host.join(format!("{}.seg", Id::now())), Id::now())
+            .expect("host");
+        h.append(&ttx_frame::encode(&v1::Frame {
+            time: None,
+            body: Some(Body::Owner(v1::Owner {
+                id: twin.parse::<Id>().expect("id").to_bytes().to_vec(),
+                uids: vec![1000],
+                how: "exec".into(),
+                proxy_pid: u32::MAX - 1,
+                boot_id: boot,
+                proxy_start: 500,
+            })),
+        }))
+        .expect("append");
+        h.sync().expect("sync");
+        let d = Deleter::new(data.path().to_owned());
+        assert_eq!(
+            d.delete(&id, Some(1000), 1000, 7, &|_| false),
+            Ok(vec![id.clone()])
+        );
+        assert!(
+            data.path()
+                .join("terminals")
+                .join(&twin)
                 .join("a.seg")
                 .exists()
         );
