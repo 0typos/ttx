@@ -77,7 +77,11 @@ fn main() -> anyhow::Result<()> {
     }
     if args.first().is_some_and(|a| a == "shell") {
         let code = if args.get(1).is_some_and(|a| a == "--agent") {
-            agent::run()?
+            match &args[2..] {
+                [] => agent::run(None)?,
+                [f, name] if f == "--grant" => agent::run(Some(name))?,
+                _ => anyhow::bail!("usage: ttx shell --agent [--grant NAME]"),
+            }
         } else {
             shell::run(&args[1..])?
         };

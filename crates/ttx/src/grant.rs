@@ -50,6 +50,28 @@ impl Verifier for Daemon {
     }
 }
 
+/// Issue a grant `name` with `bits` for `ttl` seconds on the proxy at
+/// `proxy` (0: the caller's own terminal's).
+pub fn issue(
+    name: String,
+    bits: String,
+    ttl: u32,
+    proxy: u32,
+) -> anyhow::Result<ttx_api::v1::Grant> {
+    with_daemon(async move |mut c| {
+        let r = c
+            .issue_grant(IssueGrantRequest {
+                name,
+                bits,
+                ttl_secs: ttl,
+                proxy_pid: proxy,
+            })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(r.into_inner())
+    })
+}
+
 /// `ttx grant`: prints the grant's id, its principal, and the token to set
 /// as TTX_GRANT for the holder.
 pub fn grant(args: &[String]) -> anyhow::Result<()> {

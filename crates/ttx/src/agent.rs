@@ -40,7 +40,12 @@ struct Running {
     cancelled: Option<std::time::Instant>,
 }
 
-pub fn run() -> anyhow::Result<i32> {
+/// `ttx shell --agent [--grant NAME]`. With a name, the agent terminal is
+/// granted `x` for its agent at creation: this command, typed at a human's
+/// `ttx shell`, is attested as a grant's issue is, and the token goes to a
+/// file only this user reads (never the terminal, where it would be
+/// recorded), removed when the terminal ends.
+pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     // SAFETY: prctl with integer arguments.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     // SAFETY: isatty only queries the descriptor.
@@ -81,6 +86,19 @@ pub fn run() -> anyhow::Result<i32> {
         std::sync::Arc::new(crate::grant::Daemon),
     )?;
     eprintln!("ttx: agent terminal {id} on pts{index}");
+    let grant_file = match grant {
+        Some(name) => Some(grant_for_agent(name, &id)?),
+        None => None,
+    };
+    struct Remove(Option<std::path::PathBuf>);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _grant_file = Remove(grant_file);
     let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
     set_nonblocking(master.as_raw_fd())?;
 
@@ -605,4 +623,27 @@ fn resolve(name: &str, cwd: &Path) -> Option<PathBuf> {
         .into_iter()
         .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
         .find(|p| runnable(p))
+}
+
+/// Issue a grant for this agent terminal (its own proxy) and leave the
+/// token in `$XDG_RUNTIME_DIR/ttx/<terminal id>.grant`, mode 0600.
+fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let g = crate::grant::issue(name.to_owned(), "x".into(), 24 * 3600, std::process::id())
+        .context("grant the agent terminal")?;
+    let path = queue::socket_path(&id.to_string()).with_extension("grant");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("write {}", path.display()))?;
+    writeln!(f, "{}", g.token)?;
+    eprintln!(
+        "ttx: {} may run commands here: export TTX_GRANT=$(cat {})",
+        g.principal,
+        path.display()
+    );
+    Ok(path)
 }
