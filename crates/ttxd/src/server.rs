@@ -1340,29 +1340,69 @@ impl Ttxd for Service {
         &self,
         request: Request<ListTerminalsRequest>,
     ) -> Result<Response<ListTerminalsReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let selected = if let Some(bytes) = &request.get_ref().recording_id {
+            if uid != 0 {
+                return Err(Status::permission_denied(
+                    "selecting a live recording requires root",
+                ));
+            }
+            Some(Id::from_bytes(bytes.as_slice().try_into().map_err(
+                |_| Status::invalid_argument("a recording id is 16 bytes"),
+            )?))
+        } else {
+            None
+        };
         // Read /proc and the socket dump before taking the lock the drain
         // loop needs.
         let sockets = self.sockets().await?;
         let untracked = self.untracked_set();
-        let (uid, _) = caller(&request)?;
         let owners = self.tracking.as_ref().and_then(|t| t.owners.as_ref());
-        let (mut terminals, seen) = {
+        let (mut terminals, seen, proxy) = {
             let live = self
                 .live
                 .lock()
                 .map_err(|_| Status::internal("live model poisoned"))?;
-            let terminals = live.list(&sockets, uid);
+            let mut terminals = live.list(&sockets, uid);
+            if let Some(id) = selected {
+                terminals.retain(|t| t.id == id.to_bytes());
+            }
+            let proxy = selected
+                .and_then(|_| terminals.first())
+                .and_then(|t| live.recording_proxy(t.tty_ptr));
             let seen: Vec<_> = terminals
                 .iter()
                 .map(|t| live.first_seen(t.tty_ptr))
                 .collect();
-            (terminals, seen)
+            (terminals, seen, proxy)
         };
         for (t, first_seen) in terminals.iter_mut().zip(seen) {
             t.untracked = untracked.contains(&t.tty_ptr);
             t.owner_uid = owners
                 .and_then(|map| map.observed(t.tty_ptr, first_seen))
                 .filter(|owner| uid == 0 || uid == *owner);
+        }
+        if let (Some(id), Some(t)) = (selected, terminals.first_mut()) {
+            if let Some(proxy) = proxy
+                && let Some(binary) = self.tracking.as_ref().and_then(|t| t.proxy_binary().ok())
+            {
+                t.managed_recording = tokio::task::spawn_blocking(move || {
+                    let uid = crate::live::uid_of(proxy.pid)?;
+                    let recording = proxy_recording(proxy, uid, &binary, RECORDING_ID).ok()?;
+                    Some(format!("owned/{uid}/{recording}"))
+                })
+                .await
+                .map_err(|_| Status::internal("proxy lookup failed"))?;
+            }
+            let live = self
+                .live
+                .lock()
+                .map_err(|_| Status::internal("live model poisoned"))?;
+            if !live.has_recording(t.tty_ptr, id) || live.recording_proxy(t.tty_ptr) != proxy {
+                return Err(Status::failed_precondition(
+                    "the selected terminal changed, refresh the listing",
+                ));
+            }
         }
         Ok(Response::new(ListTerminalsReply { terminals }))
     }

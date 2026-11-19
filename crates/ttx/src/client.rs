@@ -129,7 +129,7 @@ pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> 
 fn fetch() -> anyhow::Result<Vec<Terminal>> {
     with_daemon(async |mut c| {
         let reply = c
-            .list_terminals(ListTerminalsRequest {})
+            .list_terminals(ListTerminalsRequest::default())
             .await
             .context("list terminals")?;
         Ok(reply.into_inner().terminals)
@@ -380,7 +380,7 @@ pub(crate) fn clean(comm: &str) -> String {
         .collect()
 }
 
-fn foreground(t: &Terminal) -> Option<&Process> {
+pub(crate) fn foreground(t: &Terminal) -> Option<&Process> {
     if t.foreground_pgrp == 0 {
         return None;
     }

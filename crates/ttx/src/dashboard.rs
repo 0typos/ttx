@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use ttx_api::v1::{
     GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetRetentionRequest,
-    WatchHealthRequest, ttxd_client::TtxdClient,
+    StoreCommand, WatchHealthRequest, ttxd_client::TtxdClient,
 };
 use ttx_id::Id;
 
@@ -112,6 +112,8 @@ fn router(state: Arc<Dashboard>) -> Router {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("dashboard/dashboard.js"))
         }))
         .route("/api/status", get(status))
+        .route("/api/terminals/{id}", get(terminal))
+        .route("/api/commands/{id}/{*recording}", get(command))
         .route("/api/session", get(|| async { Json(json!({})) }))
         .route("/api/retention", post(retention))
         .layer(DefaultBodyLimit::max(4096))
@@ -176,33 +178,157 @@ async fn status() -> Reply {
         let mut health_client = daemon.clone();
         let (store, sessions, history, health) = tokio::join!(
             daemon.get_storage(GetStorageRequest {}),
-            sessions_client.list_terminals(ListTerminalsRequest {}),
-            history_client.list_store_commands(ListStoreCommandsRequest { limit: 12, ..Default::default() }),
+            sessions_client.list_terminals(ListTerminalsRequest::default()),
+            history_client.list_store_commands(ListStoreCommandsRequest {
+                limit: 12,
+                ..Default::default()
+            }),
             recent_health(&mut health_client),
         );
         let storage = crate::client::storage_json(store?.into_inner());
         let sessions: Vec<_> = sessions?.into_inner().terminals.into_iter().map(|t| json!({
-            "tty": t.index, "session": t.session_leader.map(|p| p.comm),
+            "tty": t.index, "foreground": crate::client::foreground(&t).map(|p| &p.comm),
+            "recording": id_string(&t.id), "session": t.session_leader.as_ref().map(|p| &p.comm),
             "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
         })).collect();
         let (commands, history_error) = match history {
-            Ok(history) => (history.into_inner().commands.into_iter().map(|c| json!({
-                "command": c.text, "recording": c.recording,
-                "id": <[u8; 16]>::try_from(c.id).ok().map(|bytes| Id::from_bytes(bytes).to_string()),
-                "directory": c.cwd, "exit": c.exit,
-            })).collect::<Vec<_>>(), None),
+            Ok(history) => (
+                history
+                    .into_inner()
+                    .commands
+                    .iter()
+                    .map(command_json)
+                    .collect::<Vec<_>>(),
+                None,
+            ),
             Err(error) => (Vec::new(), Some(error.message().to_owned())),
         };
         let (notices, health_error) = match health {
             Ok(notices) => (notices, None),
             Err(error) => (Vec::new(), Some(error.message().to_owned())),
         };
-        Ok::<_, anyhow::Error>(json!({ "storage": storage, "sessions": sessions, "commands": commands,
-            "history_error": history_error, "notices": notices, "health_error": health_error }))
-    }).await;
+        Ok::<_, anyhow::Error>(
+            json!({ "storage": storage, "sessions": sessions, "commands": commands,
+            "history_error": history_error, "notices": notices, "health_error": health_error }),
+        )
+    })
+    .await;
     match report {
         Ok(Ok(report)) => Ok(Json(report)),
         Ok(Err(error)) => Err((StatusCode::BAD_GATEWAY, error.to_string())),
+        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into())),
+    }
+}
+
+fn id_string(bytes: &[u8]) -> Option<String> {
+    Some(Id::from_bytes(bytes.try_into().ok()?).to_string())
+}
+
+fn parse_id(id: &str) -> Result<Vec<u8>, (StatusCode, String)> {
+    id.parse::<Id>()
+        .ok()
+        .filter(|parsed| parsed.to_string() == id)
+        .map(|parsed| parsed.to_bytes().to_vec())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid recording or command ID".into(),
+            )
+        })
+}
+
+fn command_json(command: &StoreCommand) -> Value {
+    json!({
+        "id": id_string(&command.id), "recording": command.recording,
+        "command": command.text, "directory": command.cwd, "exit": command.exit,
+        "started_ms": command.start_ns / 1_000_000,
+        "ended": command.end_ns.is_some(), "method": command.method, "output": command.output,
+    })
+}
+
+/// Inspect an exact live generation then query only its canonical recording.
+async fn terminal(Path(id): Path<String>) -> Reply {
+    let recording_id = parse_id(&id)?;
+    dashboard_call(async {
+        let mut daemon = crate::client::connect().await?;
+        let reply = daemon
+            .list_terminals(ListTerminalsRequest {
+                recording_id: Some(recording_id.clone()),
+            })
+            .await?;
+        let terminal = reply
+            .into_inner()
+            .terminals
+            .into_iter()
+            .find(|t| t.id == recording_id)
+            .ok_or_else(|| tonic::Status::not_found("This terminal is no longer active."))?;
+        let key = terminal.managed_recording.as_deref().unwrap_or(&id);
+        let history = daemon
+            .list_store_commands(ListStoreCommandsRequest {
+                recording: Some(key.to_string()),
+                limit: 40,
+                ..Default::default()
+            })
+            .await;
+        let (commands, history_error) = match history {
+            Ok(reply) => (
+                reply
+                    .into_inner()
+                    .commands
+                    .iter()
+                    .filter(|row| row.recording == key)
+                    .map(command_json)
+                    .collect(),
+                None,
+            ),
+            Err(error) => (Vec::new(), Some(error.message().to_string())),
+        };
+        Ok(json!({
+            "tty": terminal.index, "recording": key, "commands": commands,
+            "foreground": crate::client::foreground(&terminal).map(|p| &p.comm),
+            "history_error": history_error,
+        }))
+    })
+    .await
+}
+
+/// Retrieve one invocation, with the daemon's indexed output preview.
+async fn command(Path((id, recording)): Path<(String, String)>) -> Reply {
+    let id = parse_id(&id)?;
+    dashboard_call(async {
+        let mut daemon = crate::client::connect().await?;
+        let row = daemon
+            .list_store_commands(ListStoreCommandsRequest {
+                recording: Some(recording.clone()),
+                command_id: Some(id.clone()),
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .commands
+            .into_iter()
+            .find(|row| row.recording == recording && row.id == id)
+            .ok_or_else(|| tonic::Status::not_found("This invocation is no longer indexed."))?;
+        Ok(command_json(&row))
+    })
+    .await
+}
+
+async fn dashboard_call(call: impl Future<Output = anyhow::Result<Value>>) -> Reply {
+    match tokio::time::timeout(Duration::from_secs(5), call).await {
+        Ok(Ok(value)) => Ok(Json(value)),
+        Ok(Err(error)) => {
+            let code = match error
+                .downcast_ref::<tonic::Status>()
+                .map(tonic::Status::code)
+            {
+                Some(tonic::Code::NotFound) => StatusCode::NOT_FOUND,
+                Some(tonic::Code::InvalidArgument) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            Err((code, error.to_string()))
+        }
         Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into())),
     }
 }

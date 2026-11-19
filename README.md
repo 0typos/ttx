@@ -144,6 +144,13 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. The tab can view host-wide command metadata and change
 retention. Open it in a browser session you trust.
 
+Under **Active terminals**, the foreground process is the daemon's current
+view of what is at the keyboard. Select a terminal to see its own indexed
+commands and select an invocation to see its output preview. Index updates
+can lag live activity. A command without an indexed preview may have
+retained output. Finished invocations show the command for asciicast export,
+which requires retained output and usable command bounds.
+
 Changes made through the dashboard apply at the next sweep and persist
 across daemon restarts. Once saved, they override the startup
 `--raw-cap` and `--text-cap` defaults. The dashboard requires confirmation

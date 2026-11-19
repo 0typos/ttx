@@ -51,6 +51,8 @@ input[type=text] { display: block; width: 100%; min-width: 0; margin-top: .35rem
 input, button { font: inherit; accent-color: var(--cyan); }
 button { border: 1px solid transparent; border-radius: .4rem; padding: .58rem .8rem; background: var(--cyan); color: #0e2228; cursor: pointer; font-weight: 650; }
 button.secondary, #refresh { background: transparent; border-color: var(--stroke); color: var(--ink); }
+button.inspect { background: none; border: 0; padding: .15rem 0; text-align: left; color: var(--cyan); text-decoration: underline; overflow-wrap: anywhere; }
+#command-output { border: 1px solid var(--stroke); border-radius: .4rem; background: var(--surface); padding: .8rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32rem; overflow: auto; }
 button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
 form .toolbar { margin-top: .8rem; }

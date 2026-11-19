@@ -74,7 +74,20 @@
     <section aria-labelledby="session-title">
       <div class="section-heading"><h2 id="session-title">Active terminals</h2><span id="session-count" class="meta"></span></div>
       <p id="session-empty"></p>
-      <div class="scroll"><table id="sessions" hidden><thead><tr><th>Terminal</th><th>Session</th><th>Owner UID</th><th>Processes</th><th>Capture</th></tr></thead><tbody></tbody></table></div>
+      <div class="scroll"><table id="sessions" hidden><thead><tr><th>Terminal</th><th>Shell</th><th>Foreground process</th><th>Owner UID</th><th>Capture</th></tr></thead><tbody></tbody></table></div>
+    </section>
+    <section id="terminal-detail" aria-labelledby="terminal-detail-title" hidden>
+      <div class="section-heading"><h2 id="terminal-detail-title" tabindex="-1"></h2><button id="close-terminal" class="secondary" type="button">Close terminal history</button></div>
+      <p id="terminal-foreground"></p>
+      <p id="terminal-history-status" role="status"></p>
+      <ul id="terminal-commands"></ul>
+    </section>
+    <section id="command-detail" aria-labelledby="command-detail-title" hidden>
+      <div class="section-heading"><h2 id="command-detail-title" tabindex="-1">Command output</h2><button id="close-command" class="secondary" type="button">Close output</button></div>
+      <p><code id="selected-command"></code></p>
+      <p id="command-detail-status" role="status"></p>
+      <pre id="command-output" hidden></pre>
+      <p id="command-replay" hidden>Export this command’s retained terminal replay with <code id="command-replay-command"></code>.</p>
     </section>
     <div class="activity">
       <section aria-labelledby="command-title"><h2 id="command-title">Recent commands</h2><p id="command-empty"></p><ul id="commands"></ul></section>

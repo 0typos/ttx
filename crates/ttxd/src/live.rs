@@ -55,6 +55,7 @@ pub struct Process {
 #[derive(Debug, Default, Clone)]
 pub struct Terminal {
     pub id: Option<Id>,
+    recording_proxy: Option<crate::grants::Proxy>,
     pub index: i32,
     pub foreground_pgrp: u32,
     pub last_output_unix_ns: u64,
@@ -189,8 +190,11 @@ impl Live {
 
     pub fn bytes(&mut self, h: &ByteHeader, unix_ns: u64, id: Option<Id>) {
         let t = self.terminal(h.tty_ptr, h.tty_index, h.ts_ns);
-        if t.id.is_none() {
-            t.id = id;
+        if let Some(id) = id
+            && t.id != Some(id)
+        {
+            t.id = Some(id);
+            t.recording_proxy = None;
         }
         match h.subtype {
             PTY_TYPE_SLAVE => t.last_output_unix_ns = t.last_output_unix_ns.max(unix_ns),
@@ -213,6 +217,46 @@ impl Live {
     /// First kernel sighting of a terminal, or zero for census-only rows.
     pub fn first_seen(&self, tty_ptr: u64) -> u64 {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
+    }
+
+    /// Verify a recording is still bound to the tty after a blocking lookup.
+    pub fn has_recording(&self, tty_ptr: u64, id: Id) -> bool {
+        self.terminals
+            .get(&tty_ptr)
+            .is_some_and(|terminal| terminal.id == Some(id))
+    }
+
+    /// Remember the proxy lifetime established when raw capture binds the recording.
+    pub fn note_recording_proxy(&mut self, tty_ptr: u64, pid: u32, start: u64) {
+        if let Some(terminal) = self.terminals.get_mut(&tty_ptr) {
+            terminal
+                .recording_proxy
+                .get_or_insert(crate::grants::Proxy { pid, start });
+        }
+    }
+
+    /// The pinned proxy lifetime for the recording bound to a live tty.
+    pub fn recording_proxy(&self, tty_ptr: u64) -> Option<crate::grants::Proxy> {
+        self.terminals.get(&tty_ptr)?.recording_proxy
+    }
+
+    /// Resolve an owner without the pts-index fallback used for display.
+    pub fn recording_owner(&self, tty_ptr: u64) -> Option<u32> {
+        let terminal = self.terminals.get(&tty_ptr)?;
+        self.processes
+            .values()
+            .find(|p| {
+                p.tty_ptr == tty_ptr
+                    && p.tty_index == terminal.index
+                    && p.pid == p.sid
+                    && self.is_proxy(p.ppid)
+            })
+            .map(|p| p.ppid)
+    }
+
+    /// Whether capture has seen the named process run as ttx.
+    pub fn is_proxy(&self, pid: u32) -> bool {
+        self.processes.get(&pid).is_some_and(|p| p.comm == "ttx")
     }
 
     /// The listing, sorted by pts index, including unresolved startup sessions.
@@ -431,10 +475,9 @@ impl Live {
     /// else a proxy seen writing its master. Known from the moment the
     /// command starts, before anyone types.
     pub fn owner_proxy(&self, tty_ptr: u64) -> Option<u32> {
-        let is_proxy = |pid: &u32| self.processes.get(pid).is_some_and(|p| p.comm == "ttx");
         if let Some(leader) = self.session_leader(tty_ptr)
             && let Some(p) = self.processes.get(&leader)
-            && is_proxy(&p.ppid)
+            && self.is_proxy(p.ppid)
         {
             return Some(p.ppid);
         }
@@ -443,7 +486,7 @@ impl Live {
             .master_writers
             .iter()
             .copied()
-            .find(is_proxy)
+            .find(|pid| self.is_proxy(*pid))
     }
 
     /// Every live `ttx` proxy owning a terminal.
@@ -713,6 +756,45 @@ fn comm(raw: &[u8; 16]) -> String {
 mod tests {
     use super::*;
     use ttx_bpf_event::{EVENT_VERSION, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE};
+
+    #[test]
+    fn a_recording_pins_the_first_proxy_lifetime_and_drops_it_on_rebind() {
+        let mut live = Live::default();
+        let header = bytes(41, 3, PTY_TYPE_SLAVE, 100);
+        let original = Id::from_u128(1);
+        live.bytes(&header, 1, Some(original));
+        live.note_recording_proxy(41, 90, 400);
+        live.note_recording_proxy(41, 90, 500);
+        assert_eq!(
+            live.recording_proxy(41),
+            Some(crate::grants::Proxy {
+                pid: 90,
+                start: 400
+            })
+        );
+        let next = Id::from_u128(2);
+        live.bytes(&header, 2, Some(next));
+        assert!(!live.has_recording(41, original));
+        assert!(live.has_recording(41, next));
+        assert_eq!(live.recording_proxy(41), None);
+    }
+
+    #[test]
+    fn a_recording_owner_requires_kernel_evidence_for_its_exact_terminal() {
+        let mut live = Live::default();
+        let mut proxy = meta(KIND_EXEC, 90, 1, 90, 90, 0, -1);
+        proxy.comm = *b"ttx\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        live.meta(&proxy);
+        live.meta(&meta(KIND_EXEC, 100, 90, 100, 100, 0, 3));
+        live.bytes(
+            &bytes(41, 3, PTY_TYPE_SLAVE, 100),
+            1,
+            Some(Id::from_u128(1)),
+        );
+        assert_eq!(live.recording_owner(41), None);
+        live.meta(&meta(KIND_EXEC, 100, 90, 100, 100, 41, 3));
+        assert_eq!(live.recording_owner(41), Some(90));
+    }
 
     fn meta(kind: u32, pid: u32, ppid: u32, pgid: u32, sid: u32, tty: u64, idx: i32) -> MetaEvent {
         MetaEvent {

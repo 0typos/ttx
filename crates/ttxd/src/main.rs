@@ -815,6 +815,20 @@ fn write_byte(
         {
             store.note_proxy_start(ptr, proxy, start);
         }
+        if live.recording_proxy(ptr).is_none()
+            && let Some(proxy) = live.recording_owner(ptr)
+            && let Some(start) = live::start_ticks(proxy)
+        {
+            live.note_recording_proxy(ptr, proxy, start);
+        }
+    }
+    if id.is_some()
+        && h.subtype == ttx_bpf_event::PTY_TYPE_MASTER
+        && live.recording_proxy(h.tty_ptr).is_none()
+        && live.is_proxy(h.tgid)
+        && let Some(start) = live::start_ticks(h.tgid)
+    {
+        live.note_recording_proxy(h.tty_ptr, h.tgid, start);
     }
     Ok(())
 }

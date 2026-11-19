@@ -18,6 +18,10 @@ let dirty = false;
 let busy = false;
 let refreshing = false;
 let mutation = 0;
+let activeTerminal = null;
+let activeCommand = null;
+let terminalRequest = 0;
+let commandRequest = 0;
 const raw = byId("raw-input");
 const text = byId("text-input");
 const save = byId("save");
@@ -112,29 +116,56 @@ function render(report) {
   byId("sessions").hidden = report.sessions.length === 0;
   label("session-empty", report.sessions.length ? "" : "No active terminals reported.");
   const body = byId("sessions").tBodies[0];
+  const focusedRecording = document.activeElement?.dataset.recording;
   body.replaceChildren();
   for (const item of report.sessions) {
     const row = body.insertRow();
-    for (const value of [`pts${item.tty}`, item.session ?? "Unknown", item.owner ?? "Unknown", item.processes, item.paused ? "Paused or untracked" : "Tracking"]) {
+    const terminal = row.insertCell();
+    const title = `pts${item.tty}`;
+    if (item.recording) {
+      const button = inspectButton(title, () => openTerminal(item.recording, title));
+      button.dataset.recording = item.recording;
+      terminal.append(button);
+      if (focusedRecording === item.recording) button.focus({ preventScroll: true });
+    } else {
+      terminal.textContent = title;
+      terminal.title = "No recording ID yet";
+    }
+    for (const value of [item.session ?? "Unknown", item.foreground ?? "Unknown", item.owner ?? "Unknown", item.paused ? "Paused or untracked" : "Tracking"]) {
       row.insertCell().textContent = value;
     }
   }
 
-  entries("commands", report.commands, (item) => [
-    item.command ?? "Command text unavailable",
-    [item.exit === null ? "Exit unknown" : `Exit ${item.exit}`, item.directory, item.recording, item.id].filter(Boolean).join(" · "),
-  ]);
+  commandEntries("commands", report.commands);
   label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
   entries("notices", report.notices, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
   label("health-empty", report.health_error ?? (report.notices.length ? "" : "No capture notices in this daemon run."));
 }
 
-function entries(id, records, describe) {
+function inspectButton(text, inspect) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "inspect";
+  button.textContent = text;
+  button.addEventListener("click", inspect);
+  return button;
+}
+
+function commandEntries(id, commands) {
+  entries(id, commands, (item) => [
+    item.command ?? "Command text unavailable",
+    [item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
+      item.directory, item.recording].filter(Boolean).join(" · "),
+  ], (item) => item.id && item.recording ? () => openCommand(item) : null);
+}
+
+function entries(id, records, describe, action = () => null) {
   const list = byId(id);
   list.replaceChildren(...records.map((record) => {
     const item = document.createElement("li");
     const [name, meta] = describe(record);
-    const primary = document.createElement(id === "commands" ? "code" : "span");
+    const inspect = action(record);
+    const primary = inspect ? inspectButton(name, inspect) : document.createElement("span");
     primary.textContent = name;
     const detail = document.createElement("span");
     detail.className = "meta";
@@ -142,6 +173,77 @@ function entries(id, records, describe) {
     item.append(primary, detail);
     return item;
   }));
+}
+
+function openTerminal(id, title) {
+  activeTerminal = { id, title };
+  byId("terminal-detail").hidden = false;
+  label("terminal-detail-title", `${title} · Command history`);
+  byId("terminal-detail-title").focus();
+  label("terminal-history-status", "Loading indexed commands…");
+  label("terminal-foreground", "");
+  commandEntries("terminal-commands", []);
+  closeCommand();
+  return refreshTerminal();
+}
+
+async function refreshTerminal() {
+  if (!activeTerminal) return;
+  const request = ++terminalRequest;
+  try {
+    const data = await api(`/api/terminals/${encodeURIComponent(activeTerminal.id)}`);
+    if (request !== terminalRequest) return;
+    label("terminal-foreground", data.foreground ? `Foreground process · ${data.foreground}` : "Foreground process unknown");
+    label("terminal-history-status", data.history_error ?? (data.commands.length
+      ? `Recording ${data.recording} · Updated by the indexer`
+      : "No commands indexed for this recording yet."));
+    commandEntries("terminal-commands", data.commands);
+  } catch (error) {
+    if (request !== terminalRequest) return;
+    label("terminal-history-status", error.message);
+    label("terminal-foreground", "");
+    commandEntries("terminal-commands", []);
+  }
+}
+
+function openCommand(item) {
+  activeCommand = item;
+  byId("command-detail").hidden = false;
+  byId("command-detail-title").focus();
+  label("selected-command", item.command ?? "Command text unavailable");
+  label("command-detail-status", "Loading indexed output…");
+  byId("command-output").hidden = true;
+  byId("command-replay").hidden = true;
+  return refreshCommand();
+}
+
+function closeCommand() {
+  activeCommand = null;
+  commandRequest++;
+  byId("command-detail").hidden = true;
+}
+
+async function refreshCommand() {
+  if (!activeCommand) return;
+  const request = ++commandRequest;
+  const key = activeCommand.recording.split("/").map(encodeURIComponent).join("/");
+  try {
+    const detail = await api(`/api/commands/${encodeURIComponent(activeCommand.id)}/${key}`);
+    if (request !== commandRequest) return;
+    label("selected-command", detail.command ?? "Command text unavailable");
+    label("command-detail-status", detail.output
+      ? `Indexed output preview · ${detail.method}`
+      : "No output preview is indexed for this invocation.");
+    label("command-output", detail.output ?? "");
+    byId("command-output").hidden = !detail.output;
+    byId("command-replay").hidden = !detail.ended;
+    label("command-replay-command", `ttx export --store ${detail.recording} --command ${detail.id} > command.cast`);
+  } catch (error) {
+    if (request !== commandRequest) return;
+    label("command-detail-status", error.message);
+    byId("command-output").hidden = true;
+    byId("command-replay").hidden = true;
+  }
 }
 
 async function refresh() {
@@ -155,6 +257,7 @@ async function refresh() {
     label("connection", "Daemon connected");
     byId("connection").classList.remove("error-tone");
     byId("report-error").hidden = true;
+    await Promise.allSettled([refreshTerminal(), refreshCommand()]);
   } catch (error) {
     if (version !== mutation) return;
     label("connection", "Daemon unavailable");
@@ -195,6 +298,19 @@ for (const input of [raw, text]) input.addEventListener("input", () => {
 byId("confirm").addEventListener("change", controls);
 byId("reset").addEventListener("click", fill);
 byId("refresh").addEventListener("click", refresh);
+byId("close-terminal").addEventListener("click", () => {
+  const id = activeTerminal?.id;
+  activeTerminal = null;
+  terminalRequest++;
+  byId("terminal-detail").hidden = true;
+  closeCommand();
+  const button = byId("sessions").querySelector(`button[data-recording="${id}"]`);
+  (button ?? byId("refresh")).focus();
+});
+byId("close-command").addEventListener("click", () => {
+  closeCommand();
+  byId(activeTerminal ? "terminal-detail-title" : "refresh").focus();
+});
 setInterval(refresh, 15000);
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();
