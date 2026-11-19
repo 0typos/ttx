@@ -1,0 +1,53 @@
+[Unit]
+Description=TTX terminal capture
+Requires=sys-kernel-tracing.mount
+After=sys-kernel-tracing.mount
+RequiresMountsFor=/sys/fs/bpf /var/lib/ttx
+AssertPathIsMountPoint=/sys/fs/bpf
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/ttxd
+Restart=on-failure
+RestartSec=2s
+
+RuntimeDirectory=ttx
+RuntimeDirectoryMode=0755
+# The pin lock also coordinates foreground ttxd instances.
+RuntimeDirectoryPreserve=yes
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Read legacy spools even when users keep them under home directories.
+ProtectHome=read-only
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# ProtectKernelTunables would remount the host bpffs read-only.
+ReadOnlyPaths=/sys /proc/sys /proc/sysrq-trigger
+# Let ttxd validate the existing store without systemd changing its owner or mode.
+ReadWritePaths=/sys/fs/bpf /var/lib/ttx
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Relay detection queries the kernel's Unix socket diagnostics.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# Startup reads the host's boot ID, process table and legacy spool paths.
+# The indexer creates its own mount, network and IPC namespaces.
+RestrictNamespaces=mnt net ipc
+SystemCallFilter=@system-service @mount bpf perf_event_open unshare
+# Capture loads BPF and reads other users' process and spool metadata.
+# The indexer needs SYS_ADMIN for its mounts and SETPCAP to drop capabilities.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETPCAP
+
+[Install]
+WantedBy=multi-user.target

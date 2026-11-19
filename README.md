@@ -38,9 +38,34 @@ a Ghostty checkout with
 Run `just root-smoke` for a scratch daemon, managed and observed store replay,
 and the indexer checks. The recipe uses `sudo`, asciinema 2.4, and agg.
 
-Build both binaries together so the daemon finds its sibling indexer. Start
-the daemon in a dedicated terminal. It observes host PTYs and stores recordings
-under `/var/lib/ttx` by default.
+Build both binaries together so the daemon finds its sibling indexer.
+The daemon observes host PTYs and keeps recordings in the root-only
+`/var/lib/ttx` store.
+
+For daily use, install the system service so capture starts at boot.
+Stop any foreground `ttxd` before starting the service.
+
+```sh
+cargo build --release -p ttxd -p ttx
+sudo install -m 0755 target/release/ttx target/release/ttxd /usr/local/bin/
+sudo install -m 0644 crates/ttxd/systemd/ttxd.service /etc/systemd/system/
+```
+
+Before the first start, create the store below if it is absent. An existing
+store must already be trusted, root-owned and mode `0700`. The service uses
+systemd's boot-time bpffs and tracefs mounts.
+
+```sh
+sudo mkdir -m 0700 /var/lib/ttx
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now ttxd.service
+```
+
+To try the daemon in a dedicated terminal first, use the release binaries
+directly:
 
 ```sh
 cargo build --release -p ttxd -p ttx
@@ -72,6 +97,11 @@ sudo "$PWD/target/release/ttx" assert --db /var/lib/ttx/index/index.sqlite rejec
 
 To undo it, use `retract ASSERTION_ID` with the same `--db` path and the
 assertion ID printed by `reject`.
+
+After a week of daily use, search for an earlier build error from an
+unproxied Kitty shell. Check the command, terminal, time, directory,
+attribution, and replay in the result. At two weeks, record whether boundary
+correction felt natural and whether a rebuild preserved the correction (DW-1).
 
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal bytes as they arrive. Use export for an asciicast.
