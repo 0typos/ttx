@@ -129,6 +129,16 @@ pub const DELETED: &str = "deleted";
 /// Newly visible lines bounded by a shell's explicit command markers.
 pub const COMMAND_SCREEN: &str = "command-screen";
 
+/// Choose the innermost/latest command whose interval contains a screen.
+const SCREEN_COMMAND: &str = "
+    SELECT cm.id FROM commands cm
+    WHERE cm.terminal = r.terminal AND cm.end_ns >= r.last_unix_ns
+      AND (cm.start_ns < r.first_unix_ns
+           OR (cm.start_ns = r.first_unix_ns
+               AND cm.start_segment = coalesce(r.from_segment, r.range_start)
+               AND cm.start_offset = r.from_offset))
+    ORDER BY cm.start_ns DESC, cm.id DESC LIMIT 1";
+
 /// Everything derived from one terminal's evidence.
 #[derive(Debug, Default)]
 pub struct Derived {
@@ -357,43 +367,99 @@ impl Index {
 
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
-        self.commands_where(false, limit)
+        self.commands_where(false, limit, "", None)
     }
 
     /// Newest commands in the allowed recordings, filtered before the limit.
     pub fn commands_in(&self, keys: &[String], limit: usize) -> Result<Vec<CommandRow>, Error> {
+        self.find_commands_in(keys, limit, "", None)
+    }
+
+    /// Find literal command text or one command ID within authorized recordings.
+    pub fn find_commands_in(
+        &self,
+        keys: &[String],
+        limit: usize,
+        text: &str,
+        id: Option<&[u8]>,
+    ) -> Result<Vec<CommandRow>, Error> {
         self.allow_keys(keys)?;
-        self.commands_where(true, limit)
+        self.commands_where(true, limit, text, id)
     }
 
     /// Read the command rows after applying any recording filter.
-    fn commands_where(&self, only_allowed: bool, limit: usize) -> Result<Vec<CommandRow>, Error> {
+    fn commands_where(
+        &self,
+        only_allowed: bool,
+        limit: usize,
+        text: &str,
+        id: Option<&[u8]>,
+    ) -> Result<Vec<CommandRow>, Error> {
         let filter = if only_allowed {
-            "WHERE terminal IN (SELECT key FROM temp.allowed)"
+            "AND terminal IN (SELECT key FROM temp.allowed)"
         } else {
             ""
         };
         let sql = format!(
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal
-             FROM commands {filter} ORDER BY start_ns DESC LIMIT ?1"
+             FROM commands
+             WHERE (?2 = '' OR instr(lower(text), lower(?2)) > 0)
+               AND (?3 IS NULL OR id = ?3) {filter}
+             ORDER BY start_ns DESC, id DESC LIMIT ?1"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
-            Ok(CommandRow {
-                id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
-                terminal: r.get(0)?,
-                start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                end_ns: r
-                    .get::<_, Option<i64>>(2)?
-                    .map(|n| u64::try_from(n).unwrap_or(0)),
-                text: r.get(3)?,
-                exit: r.get(4)?,
-                cwd: r.get(5)?,
-                method: r.get(6)?,
-                principal: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![i64::try_from(limit).unwrap_or(i64::MAX), text, id],
+            |r| {
+                Ok(CommandRow {
+                    id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
+                    terminal: r.get(0)?,
+                    start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    end_ns: r
+                        .get::<_, Option<i64>>(2)?
+                        .map(|n| u64::try_from(n).unwrap_or(0)),
+                    text: r.get(3)?,
+                    exit: r.get(4)?,
+                    cwd: r.get(5)?,
+                    method: r.get(6)?,
+                    principal: r.get(8)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Read the latest command-screen text attributed to this exact command.
+    /// Only call this for a row already selected in the caller's scope.
+    pub fn command_screen(
+        &self,
+        row: &CommandRow,
+        max_chars: u32,
+    ) -> Result<Option<String>, Error> {
+        let sql = format!(
+            "SELECT substr(c.text, 1, ?3) FROM chunk_refs r
+             JOIN text_chunks c ON c.id = r.chunk
+             WHERE r.terminal = ?1 AND r.kind = '{COMMAND_SCREEN}'
+               AND r.last_unix_ns BETWEEN ?4 AND ?5 AND ({SCREEN_COMMAND}) = ?2
+             ORDER BY r.last_unix_ns DESC, r.first_unix_ns DESC LIMIT 1"
+        );
+        let Some(end) = row.end_ns else {
+            return Ok(None);
+        };
+        Ok(self
+            .conn
+            .query_row(
+                &sql,
+                params![
+                    row.terminal,
+                    row.id.as_slice(),
+                    max_chars,
+                    sql_u64(row.start_ns),
+                    sql_u64(end)
+                ],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// The newest `limit` submissions, newest first.
@@ -504,17 +570,14 @@ impl Index {
              FROM text_fts
              JOIN text_chunks c ON c.id = text_fts.rowid
              JOIN chunk_refs r ON r.chunk = c.id
-             LEFT JOIN commands cmd ON cmd.id = (
+             LEFT JOIN commands cmd ON cmd.id = CASE r.kind
+                WHEN '{COMMAND_SCREEN}' THEN ({SCREEN_COMMAND})
+                WHEN 'committed' THEN (
                     SELECT cm.id FROM commands cm
-                     WHERE cm.terminal = r.terminal AND (
-                        (r.kind = 'committed' AND cm.start_ns <= r.first_unix_ns
-                         AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns))
-                        OR (r.kind = '{COMMAND_SCREEN}' AND cm.end_ns >= r.last_unix_ns
-                            AND (cm.start_ns < r.first_unix_ns
-                                 OR (cm.start_ns = r.first_unix_ns
-                                     AND cm.start_segment = coalesce(r.from_segment, r.range_start)
-                                     AND cm.start_offset = r.from_offset))))
+                     WHERE cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
+                        AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
                      ORDER BY cm.start_ns DESC LIMIT 1)
+                END
              WHERE text_fts MATCH ?1 {filter}
              ORDER BY r.last_unix_ns DESC
              LIMIT ?2"
@@ -722,6 +785,85 @@ mod tests {
         assert_eq!(own[0].terminal, "mine");
         assert_eq!(own[0].exit, Some(0));
         assert!(idx.commands_in(&[], 1).expect("empty scope").is_empty());
+    }
+
+    #[test]
+    fn a_command_preview_uses_its_own_invocation_and_recording() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        let invoke = |id, start_ns, text: &str| Command {
+            id: Id::from_u128(id),
+            start: Coord {
+                segment: Id::from_u128(1),
+                offset: start_ns,
+                byte: 0,
+            },
+            start_ns,
+            end_ns: Some(start_ns + 8),
+            text: Some(text.into()),
+            exit: Some(0),
+            cwd: None,
+            method: Method::Osc133,
+            submission: None,
+            principal: None,
+        };
+        let snapshot = |at, text: &str| {
+            (
+                Seen {
+                    kind: COMMAND_SCREEN.into(),
+                    last_unix_ns: at + 2,
+                    ..seen("mine", at)
+                },
+                text.to_owned(),
+            )
+        };
+        idx.replace(
+            "mine",
+            "s",
+            &Derived {
+                commands: vec![
+                    invoke(1, 10, "probe --flag"),
+                    invoke(2, 20, "probe --flag"),
+                    invoke(3, 30, "true"),
+                ],
+                chunks: vec![snapshot(11, "first result"), snapshot(21, "second result")],
+                ..Default::default()
+            },
+        )
+        .expect("insert");
+        let allowed = vec!["mine".into()];
+        let filtered = idx
+            .find_commands_in(&allowed, 1, "PROBE --", None)
+            .expect("filter");
+        assert_eq!(
+            filtered[0].id,
+            Id::from_u128(2).to_bytes(),
+            "filter before limit"
+        );
+        for (id, expected) in [
+            (1, Some("first result")),
+            (2, Some("second result")),
+            (3, None),
+        ] {
+            let id = Id::from_u128(id).to_bytes();
+            let rows = idx
+                .find_commands_in(&allowed, 1, "", Some(&id))
+                .expect("select by ID");
+            assert_eq!(
+                idx.command_screen(&rows[0], 50)
+                    .expect("preview")
+                    .as_deref(),
+                expected
+            );
+            assert!(
+                idx.find_commands_in(&["peer".into()], 1, "", Some(&id))
+                    .expect("scope")
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

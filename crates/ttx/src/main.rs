@@ -45,6 +45,7 @@
 
 mod agent;
 mod attach;
+mod browse;
 mod client;
 mod export;
 mod grant;
@@ -150,6 +151,11 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "index" => ingest::index(rest),
         [cmd, rest @ ..] if cmd == "search" => ingest::search(rest),
         [cmd, rest @ ..] if cmd == "commands" => ingest::commands(rest),
+        [cmd] if cmd == "browse" => browse::run(),
+        [cmd, flag] if cmd == "browse" && flag == "--help" => {
+            println!("usage: ttx browse\nBrowse authorized session history in the terminal.");
+            Ok(())
+        }
         [cmd, rest @ ..] if cmd == "submissions" => ingest::submissions(rest),
         [cmd, rest @ ..] if cmd == "assert" => ingest::assert(rest),
         [cmd, rest @ ..] if cmd == "assertions" => ingest::assertions(rest),
@@ -180,7 +186,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] [--pretty] <query> | ttx commands [--db PATH | --store] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx notify | ttx attach <terminal id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] [--pretty] <query> | ttx browse | ttx commands [--db PATH | --store] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx notify | ttx attach <terminal id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

@@ -103,6 +103,16 @@ Use `ttx export --store <recording key> > recording.cast` to export
 the whole recording with the same permissions. Play either with
 `asciinema play recording.cast`.
 
+Type `ttx browse` from a managed shell to explore the daemon store with the
+same access rules as `ttx search --store`. Use `1` for sessions, `2` for command
+input, and `3` to search for a phrase in terminal output. Press `/` to filter, Enter to open a
+recording or load details, and `s` to open the recording from a result. Inside
+a recording, the command and output tabs search just that recording.
+Use `r` to refresh and Esc to go back. The command detail shows indexed
+output where a command-screen snapshot was attributed to that invocation.
+Use the replay instructions to inspect the retained terminal output.
+Rebuild `ttx` and `ttxd` together for the browser.
+
 To reject a wrong boundary in the managed command history, take its command ID
 from `ttx commands --store`. Run the correction as root against the store
 index. The daemon applies it on its next index pass.

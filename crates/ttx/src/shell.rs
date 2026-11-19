@@ -213,6 +213,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         control,
         last_keyboard: false,
         typed_at: None,
+        attested_job: None,
         paused: false,
         resume_output: ResumeOutput::default(),
     };
@@ -292,6 +293,8 @@ struct Relay {
     last_keyboard: bool,
     /// When the last return was typed, in boot ns.
     typed_at: Option<u64>,
+    /// Prior strict proof for an interactive job after it receives a return.
+    attested_job: Option<(u32, u64)>,
     /// Untracked by the daemon: bytes are relayed but not recorded.
     paused: bool,
     resume_output: ResumeOutput,
@@ -518,8 +521,7 @@ impl Relay {
             control::ATTEST_STRICT => {
                 // SAFETY: as above.
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };
-                self.last_keyboard
-                    && control::typed_command(arg, fg, self.shell_pgrp, self.typed_at)
+                self.strict_attestation(arg, fg)
             }
             control::PAUSE | control::RESUME => {
                 let pause = op == control::PAUSE;
@@ -595,6 +597,7 @@ impl Relay {
         self.pending.extend_from_slice(&inj.bytes);
         self.last_keyboard = false;
         self.typed_at = None;
+        self.attested_job = None;
         // Raw keys can sit on the line for the human's return to submit:
         // that return attests nothing until the line has run.
         if inj.raw {
@@ -644,8 +647,18 @@ impl Relay {
             // program starts next.
             // SAFETY: tcgetpgrp on the master reports the foreground.
             let fg = unsafe { libc::tcgetpgrp(self.master()) };
-            self.typed_at =
-                (u32::try_from(fg).ok() == Some(self.shell_pgrp)).then(control::boot_ns);
+            if u32::try_from(fg).ok() == Some(self.shell_pgrp) {
+                self.typed_at = Some(control::boot_ns());
+                self.attested_job = None;
+            } else {
+                self.typed_at = None;
+                if self
+                    .attested_job
+                    .is_some_and(|(pid, _)| i64::from(pid) != i64::from(fg))
+                {
+                    self.attested_job = None;
+                }
+            }
         }
         self.line.keys();
         self.note_state();
@@ -677,6 +690,26 @@ impl Relay {
         if !self.paused {
             self.spool.record(frame(Body::Input(input)));
         }
+    }
+
+    /// An interactive job keeps its own prior proof without vouching for any next job.
+    fn strict_attestation(&mut self, pid: u32, fg: i32) -> bool {
+        if !self.last_keyboard {
+            return false;
+        }
+        let foreground_leader = i64::from(pid) == i64::from(fg) && pid != self.shell_pgrp;
+        if let Some(started) =
+            control::typed_command_started(pid, fg, self.shell_pgrp, self.typed_at)
+        {
+            if foreground_leader {
+                self.attested_job = Some((pid, started));
+            }
+            return true;
+        }
+        foreground_leader
+            && self.attested_job.is_some_and(|(job, start)| {
+                pid == job && control::stat_of(pid) == Some((self.shell_pgrp, fg, start))
+            })
     }
 
     /// Record the slave's line flags and size when either changed.

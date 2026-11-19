@@ -98,21 +98,31 @@ message QueueOwnedSpoolRequest {
 
 message QueueOwnedSpoolReply {}
 
+// Browse selectors are additive on the wire. Generated Rust struct
+// literals can use ..Default::default() for fields they do not select.
 message SearchStoreRequest {
   string query = 1;
   uint32 limit = 2;
+  optional string recording = 3;
 }
 
 message SearchGrantedStoreRequest {
   string query = 1;
   uint32 limit = 2;
   string token = 3;
+  optional string recording = 4;
 }
 
 message ListStoreCommandsRequest {
   uint32 limit = 1;
   // If present, authorize only this live read grant.
   optional string token = 2;
+  optional string recording = 3;
+  // Literal substring of the command text, or of the key for a recording list.
+  string query = 4;
+  // Select one command and return its indexed command-screen output, if available.
+  optional bytes command_id = 5;
+  bool recordings_only = 6;
 }
 
 message WatchLiveRequest {
@@ -127,6 +137,12 @@ message LiveOutput {
 message ListStoreCommandsReply {
   // Newest first.
   repeated StoreCommand commands = 1;
+  // Present for a recordings_only query, even if it returned zero rows.
+  optional StoreRecordings recordings = 2;
+}
+
+message StoreRecordings {
+  repeated string keys = 1;
 }
 
 message StoreCommand {
@@ -139,6 +155,7 @@ message StoreCommand {
   optional string cwd = 7;
   string method = 8;
   optional string principal = 9;
+  optional string output = 10;
 }
 
 message ExportStoreRequest {
@@ -185,13 +202,14 @@ message SearchStoreReply {
 }
 
 // What ttxd asks its sandboxed history child, on stdin. The worker
-// subcommand selects search or command listing. Only search uses query/all.
+// subcommand selects output search or command listing. Only search uses all.
 message SearchChildRequest {
   string query = 1;
   repeated string keys = 2;
   uint32 limit = 3;
   // Root's search: no filter.
   bool all = 4;
+  optional bytes command_id = 5;
 }
 
 message WatchHealthRequest {

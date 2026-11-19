@@ -33,7 +33,8 @@ use ttx_api::v1::{
     ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
     QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
     RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest, WatchLiveRequest,
+    SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings, WatchHealthRequest,
+    WatchLiveRequest,
 };
 
 use ttx_frame::{Message, v1 as frame};
@@ -233,6 +234,29 @@ impl HistoryScope {
     }
 }
 
+/// Intersect a request's recording with its already authorized scope.
+fn restrict_recording(
+    data: &Path,
+    keys: &mut Option<Vec<String>>,
+    recording: Option<String>,
+) -> Result<(), Status> {
+    let Some(recording) = recording else {
+        return Ok(());
+    };
+    let key = RecordingKey::parse(&recording)
+        .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
+    if let Some(keys) = keys {
+        keys.retain(|candidate| *candidate == recording);
+    } else {
+        *keys = Some(if recording_available(data, &key.dir(data)) {
+            vec![recording]
+        } else {
+            Vec::new()
+        });
+    }
+    Ok(())
+}
+
 /// Run one search in the sandboxed child and keep only hits it may show.
 fn search_child(
     binary: &Path,
@@ -240,11 +264,14 @@ fn search_child(
     scope: HistoryScope,
     query: String,
     limit: u32,
+    recording: Option<String>,
 ) -> Result<SearchStoreReply, Status> {
     if query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
     }
-    let keys = scope.keys(data);
+    let mut keys = scope.keys(data);
+    let requires_root = keys.is_some();
+    restrict_recording(data, &mut keys, recording)?;
     if keys.as_ref().is_some_and(Vec::is_empty) {
         return Ok(SearchStoreReply::default());
     }
@@ -254,6 +281,7 @@ fn search_child(
         keys: keys.clone().unwrap_or_default(),
         limit: limit.clamp(1, 200),
         all,
+        ..Default::default()
     };
     let mut reply: SearchStoreReply = history_child(binary, data, "__search", request)?;
     if let Some(keys) = keys {
@@ -262,7 +290,7 @@ fn search_child(
     }
     reply
         .hits
-        .retain_mut(|hit| resolve_store_hit(data, hit, !all));
+        .retain_mut(|hit| resolve_store_hit(data, hit, requires_root));
     Ok(reply)
 }
 
@@ -272,28 +300,65 @@ fn commands_child(
     binary: &Path,
     data: &Path,
     scope: HistoryScope,
-    limit: u32,
+    req: &ListStoreCommandsRequest,
 ) -> Result<ListStoreCommandsReply, Status> {
-    let keys = scope
-        .keys(data)
-        .unwrap_or_else(|| live_recording_keys(data));
+    if req.query.len() > 4096 {
+        return Err(Status::invalid_argument("a query is at most 4 KiB"));
+    }
+    if req.command_id.as_ref().is_some_and(|id| id.len() != 16) {
+        return Err(Status::invalid_argument("a command id is 16 bytes"));
+    }
+    let mut keys = scope.keys(data);
+    restrict_recording(data, &mut keys, req.recording.clone())?;
+    let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
+    let limit = req.limit.clamp(1, 200);
+    if req.recordings_only {
+        let query = req.query.to_ascii_uppercase();
+        keys.retain(|key| {
+            key.to_ascii_uppercase().contains(&query)
+                && RecordingKey::parse(key)
+                    .is_some_and(|key| recording_available(data, &key.dir(data)))
+        });
+        // All key forms end in a 26-character time-ordered ID.
+        keys.sort_unstable_by(|a, b| {
+            b[b.len() - 26..]
+                .cmp(&a[a.len() - 26..])
+                .then_with(|| a.cmp(b))
+        });
+        keys.truncate(limit as usize);
+        return Ok(ListStoreCommandsReply {
+            recordings: Some(StoreRecordings { keys }),
+            ..Default::default()
+        });
+    }
     if keys.is_empty() {
         return Ok(ListStoreCommandsReply::default());
     }
     let request = ttx_api::v1::SearchChildRequest {
         keys: keys.clone(),
-        limit: limit.clamp(1, 200),
+        limit,
+        query: req.query.clone(),
+        command_id: req.command_id.clone(),
         ..Default::default()
     };
     let mut reply: ListStoreCommandsReply = history_child(binary, data, "__commands", request)?;
     let keys: std::collections::HashSet<_> = keys.into_iter().collect();
     reply.commands.retain(|row| {
         row.id.len() == 16
+            && req.command_id.as_ref().is_none_or(|id| *id == row.id)
             && keys.contains(&row.recording)
             && RecordingKey::parse(&row.recording)
                 .is_some_and(|key| recording_available(data, &key.dir(data)))
     });
-    Ok(reply)
+    if req.command_id.is_none() {
+        for row in &mut reply.commands {
+            row.output = None;
+        }
+    }
+    Ok(ListStoreCommandsReply {
+        commands: reply.commands,
+        recordings: None,
+    })
 }
 
 /// Root's command query includes retained directories regardless of owner.
@@ -1261,7 +1326,7 @@ impl Ttxd for Service {
         let live = Arc::clone(&self.live);
         self.run_history(uid, move |binary, data| {
             let scope = owner_history_scope(&live, uid, pid, "the store is searched")?;
-            search_child(binary, data, scope, req.query, req.limit)
+            search_child(binary, data, scope, req.query, req.limit, req.recording)
         })
         .await
     }
@@ -1276,7 +1341,7 @@ impl Ttxd for Service {
         self.run_history(uid, move |binary, data| {
             let id = grant_recording(&grants, &req.token, uid, binary)?;
             let scope = HistoryScope::OwnedRecording { uid, id };
-            let reply = search_child(binary, data, scope, req.query, req.limit)?;
+            let reply = search_child(binary, data, scope, req.query, req.limit, req.recording)?;
             grant_recording(&grants, &req.token, uid, binary)?;
             Ok(reply)
         })
@@ -1299,7 +1364,7 @@ impl Ttxd for Service {
                 },
                 None => owner_history_scope(&live, uid, pid, "store commands are listed")?,
             };
-            let reply = commands_child(binary, data, scope, req.limit)?;
+            let reply = commands_child(binary, data, scope, &req)?;
             if let Some(token) = &req.token {
                 grant_recording(&grants, token, uid, binary)?;
             }

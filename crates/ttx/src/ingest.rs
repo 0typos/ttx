@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use ttx_api::v1::StoreHit;
+use ttx_api::v1::{ListStoreCommandsReply, ListStoreCommandsRequest, StoreHit};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -106,7 +106,7 @@ pub fn search(mut args: &[String]) -> anyhow::Result<()> {
     }
     anyhow::ensure!(!args.is_empty() && !(store && db.is_some()), USAGE);
     let hits = if store {
-        search_store(args)?
+        search_store(args, None)?
             .into_iter()
             .map(SearchResult::from)
             .collect()
@@ -146,14 +146,14 @@ pub fn search(mut args: &[String]) -> anyhow::Result<()> {
 }
 
 /// One search hit, independent of whether it came from SQLite or the daemon.
-struct SearchResult {
-    snippet: String,
-    kind: String,
-    recording: String,
-    unix_ns: u64,
-    command: Option<String>,
-    directory: Option<String>,
-    attribution: Option<String>,
+pub(crate) struct SearchResult {
+    pub(crate) snippet: String,
+    pub(crate) kind: String,
+    pub(crate) recording: String,
+    pub(crate) unix_ns: u64,
+    pub(crate) command: Option<String>,
+    pub(crate) directory: Option<String>,
+    pub(crate) attribution: Option<String>,
     replay: Option<SearchReplay>,
 }
 
@@ -242,6 +242,15 @@ impl From<StoreHit> for SearchResult {
 }
 
 impl SearchResult {
+    /// Show the same replay instruction in the browse view and CLI.
+    pub(crate) fn replay_hint(&self) -> Option<&str> {
+        match &self.replay {
+            Some(SearchReplay::Available { command, .. }) => Some(command),
+            Some(SearchReplay::Expired) => Some("Raw output has expired."),
+            None => None,
+        }
+    }
+
     /// Serialize a hit with matched text separate from its context and replay.
     fn json(&self) -> Value {
         let replay = match &self.replay {
@@ -298,12 +307,8 @@ impl SearchResult {
                 writeln!(out, "  {label:<12} {}", clean(value))?;
             }
         }
-        if let Some(replay) = &self.replay {
-            let line = match replay {
-                SearchReplay::Available { command, .. } => clean(command),
-                SearchReplay::Expired => "Raw output has expired.".into(),
-            };
-            writeln!(out, "{}\n  {line}", heading("Replay", 35))?;
+        if let Some(line) = self.replay_hint() {
+            writeln!(out, "{}\n  {}", heading("Replay", 35), clean(line))?;
         }
         Ok(())
     }
@@ -326,13 +331,9 @@ pub fn commands(args: &[String]) -> anyhow::Result<()> {
 
 /// List the newest commands from the daemon's authorized recording scope.
 fn commands_store() -> anyhow::Result<()> {
-    let token = crate::client::optional_grant()?;
-    let reply = crate::client::with_daemon(async move |mut client| {
-        let response = client
-            .list_store_commands(ttx_api::v1::ListStoreCommandsRequest { limit: 50, token })
-            .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
-        Ok(response.into_inner())
+    let reply = list_store(ListStoreCommandsRequest {
+        limit: 50,
+        ..Default::default()
     })?;
     let rows = reply
         .commands
@@ -355,6 +356,20 @@ fn commands_store() -> anyhow::Result<()> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     print_commands(&rows, true)
+}
+
+/// Send a history listing request with the same grant handling as search.
+pub(crate) fn list_store(
+    mut req: ListStoreCommandsRequest,
+) -> anyhow::Result<ListStoreCommandsReply> {
+    req.token = crate::client::optional_grant()?;
+    crate::client::with_daemon(async move |mut client| {
+        Ok(client
+            .list_store_commands(req)
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .into_inner())
+    })
 }
 
 /// Print the selected commands in chronological order.
@@ -739,7 +754,10 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
 /// `ttx search --store <query>`: the daemon's index of the store, over
 /// the caller's own recordings (root's: all), searched in a sandboxed
 /// child of the daemon.
-fn search_store(words: &[String]) -> anyhow::Result<Vec<StoreHit>> {
+pub(crate) fn search_store(
+    words: &[String],
+    recording: Option<String>,
+) -> anyhow::Result<Vec<StoreHit>> {
     let query = fts_query(words);
     let token = crate::client::optional_grant()?;
     let reply = crate::client::with_daemon(async move |mut c| {
@@ -748,11 +766,16 @@ fn search_store(words: &[String]) -> anyhow::Result<Vec<StoreHit>> {
                 query,
                 limit: 50,
                 token,
+                recording,
             })
             .await
         } else {
-            c.search_store(ttx_api::v1::SearchStoreRequest { query, limit: 50 })
-                .await
+            c.search_store(ttx_api::v1::SearchStoreRequest {
+                query,
+                limit: 50,
+                recording,
+            })
+            .await
         }
         .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(r.into_inner())
@@ -824,23 +847,38 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
 pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
-    let limit = usize::try_from(req.limit.clamp(1, 200)).unwrap_or(50);
+    let limit = req.limit.clamp(1, 200) as usize;
+    let id = req.command_id.as_deref();
+    let rows = idx.find_commands_in(
+        &req.keys,
+        if id.is_some() { 1 } else { limit },
+        &req.query,
+        id,
+    )?;
     let reply = ttx_api::v1::ListStoreCommandsReply {
-        commands: idx
-            .commands_in(&req.keys, limit)?
+        commands: rows
             .into_iter()
-            .map(|c| ttx_api::v1::StoreCommand {
-                id: c.id.to_vec(),
-                recording: cut(c.terminal),
-                start_ns: c.start_ns,
-                end_ns: c.end_ns,
-                text: c.text.map(cut),
-                exit: c.exit,
-                cwd: c.cwd.map(cut),
-                method: cut(c.method),
-                principal: c.principal.map(cut),
+            .map(|c| {
+                let output = if id.is_some() {
+                    idx.command_screen(&c, 2049)?.map(cut)
+                } else {
+                    None
+                };
+                Ok(ttx_api::v1::StoreCommand {
+                    id: c.id.to_vec(),
+                    recording: cut(c.terminal),
+                    start_ns: c.start_ns,
+                    end_ns: c.end_ns,
+                    text: c.text.map(cut),
+                    exit: c.exit,
+                    cwd: c.cwd.map(cut),
+                    method: cut(c.method),
+                    principal: c.principal.map(cut),
+                    output,
+                })
             })
-            .collect(),
+            .collect::<Result<_, ttx_index::Error>>()?,
+        recordings: None,
     };
     std::io::stdout().write_all(&reply.encode_to_vec())?;
     Ok(())

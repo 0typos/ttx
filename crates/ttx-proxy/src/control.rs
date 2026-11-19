@@ -243,18 +243,23 @@ pub fn boot_ns() -> u64 {
 /// the last return typed at the keyboard (`typed_at`, boot ns). A command
 /// an agent runs is the agent's child, not the shell's.
 pub fn typed_command(pid: u32, fg: i32, shell: u32, typed_at: Option<u64>) -> bool {
-    let (Some((ppid, pgrp, started)), Some(typed_at)) = (stat_of(pid), typed_at) else {
-        return false;
-    };
+    typed_command_started(pid, fg, shell, typed_at).is_some()
+}
+
+/// The start identity from the same snapshot that proved a typed command.
+pub fn typed_command_started(pid: u32, fg: i32, shell: u32, typed_at: Option<u64>) -> Option<u64> {
+    let typed_at = typed_at?;
+    let (ppid, pgrp, started) = stat_of(pid)?;
     // Clock ticks are coarse: a start within one tick before counts.
     let tick = 10_000_000;
     // It leads its own foreground job, or it is the shell's own `$(...)`
     // (which stays in the shell's group).
     let shell_group = i64::from(shell) == i64::from(pgrp);
-    (i64::from(pid) == i64::from(pgrp) || shell_group)
+    ((i64::from(pid) == i64::from(pgrp) || shell_group)
         && pgrp == fg
         && ppid == shell
-        && started + tick >= typed_at
+        && started + tick >= typed_at)
+        .then_some(started)
 }
 
 #[cfg(test)]

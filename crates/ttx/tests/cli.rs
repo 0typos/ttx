@@ -177,6 +177,7 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
         keys: vec!["mine".into()],
         limit: 10,
         all: false,
+        ..Default::default()
     };
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["__search", &db.display().to_string()])
