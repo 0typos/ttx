@@ -15,11 +15,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_index::{CommandRow, Derived, Index, Seen};
+use ttx_index::{COMMAND_SCREEN, CommandRow, Derived, Index, Seen};
 use ttx_log::Reader;
 use ttx_model::{Assert, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
@@ -804,6 +804,8 @@ pub(crate) struct Session {
     torn: bool,
     /// How many of the terminal's process facts have been fed.
     facts_fed: usize,
+    size: (u16, u16),
+    screen_start: Option<ScreenStart>,
     /// The segment being read and the offset of its next frame; segments
     /// sorted before it are done.
     at: Option<(PathBuf, u64)>,
@@ -829,6 +831,8 @@ impl Session {
             last: 0,
             torn: false,
             facts_fed: 0,
+            size: (80, 24),
+            screen_start: None,
             at: None,
         })
     }
@@ -861,6 +865,7 @@ impl Session {
             if self.torn {
                 self.scanner.reset();
                 self.deriver.gap(self.last);
+                self.screen_start = None;
                 self.torn = false;
             }
             let mut reader =
@@ -880,6 +885,8 @@ impl Session {
                 };
                 self.at = Some((seg.clone(), reader.offset()));
                 let Ok(frame) = ttx_frame::decode(&payload) else {
+                    self.scanner.reset();
+                    self.screen_start = None;
                     continue;
                 };
                 self.frame(segment, frame_at, frame, facts)?;
@@ -895,16 +902,28 @@ impl Session {
         frame: v1::Frame,
         facts: &[(u64, Fact)],
     ) -> anyhow::Result<()> {
-        let (r, chunks, scanner, deriver, texts) = (
+        let (r, chunks, scanner, deriver, texts, screen_start) = (
             &mut self.r,
             &mut self.chunks,
             &mut self.scanner,
             &mut self.deriver,
             &mut self.texts,
+            &mut self.screen_start,
         );
         let at = frame.time.map_or(self.last, |t| t.unix_ns);
+        // The advertised replay is a single segment. Its opening marker
+        // must be in the same segment as the witnessed screen.
+        if screen_start
+            .as_ref()
+            .is_some_and(|start| start.from.0 != segment.to_bytes())
+        {
+            *screen_start = None;
+        }
         // Process facts up to this frame's time come first.
         while let Some((t, f)) = facts.get(self.facts_fed).filter(|(t, _)| *t <= at) {
+            if matches!(f, Fact::Gap) {
+                *screen_start = None;
+            }
             deriver.fact(*t, f.clone());
             self.facts_fed += 1;
         }
@@ -915,10 +934,15 @@ impl Session {
         };
         match frame.body {
             Some(Body::State(s)) if s.cols > 0 && s.rows > 0 => {
-                r.resize(
+                let size = (
                     u16::try_from(s.cols).unwrap_or(u16::MAX),
                     u16::try_from(s.rows).unwrap_or(u16::MAX),
-                )?;
+                );
+                if size != self.size {
+                    *screen_start = None;
+                    self.size = size;
+                }
+                r.resize(size.0, size.1)?;
             }
             Some(Body::Output(o)) => {
                 self.last = at;
@@ -937,20 +961,41 @@ impl Session {
                         None
                     };
                     let part = &o.data[from..end.unwrap_or(o.data.len())];
-                    // Where each B (input starts) ends: the line up to
-                    // there is the prompt, cut from what is submitted.
-                    let mut inputs = Vec::new();
-                    scanner.feed(part, |byte, mark| {
-                        if mark == Mark::InputStart {
-                            inputs.push(byte + 1);
-                        }
-                        deriver.mark(coord(from + byte), at, mark);
-                    });
+                    let mut marks = Vec::new();
+                    scanner.feed(part, |byte, mark| marks.push((byte, mark)));
                     let mut fed = 0;
-                    for b in inputs {
-                        r.feed(&part[fed..b], texts)?;
-                        fed = b;
-                        if let Some(prompt) = r.cursor_line()? {
+                    for (byte, mark) in marks {
+                        r.feed(&part[fed..=byte], texts)?;
+                        fed = byte + 1;
+                        match &mark {
+                            Mark::Executed { cmdline: Some(_) } => {
+                                let nested = screen_start.take().is_some();
+                                if !nested && r.cursor_line()?.is_some() {
+                                    let before = r.peek(texts)?;
+                                    chunks.rendered(texts, screen_start, at);
+                                    *screen_start = Some(ScreenStart {
+                                        lines: screen_lines(&before).map(str::to_owned).collect(),
+                                        at,
+                                        from: (segment.to_bytes(), offset),
+                                    });
+                                }
+                            }
+                            Mark::Finished { .. } if screen_start.is_some() => {
+                                if r.cursor_line()?.is_some() {
+                                    let after = r.peek(texts)?;
+                                    chunks.rendered(texts, screen_start, at);
+                                    if let Some(start) = screen_start.take() {
+                                        chunks.command_screen(start, &after, at);
+                                    }
+                                }
+                                *screen_start = None;
+                            }
+                            Mark::Executed { .. } | Mark::PromptStart => *screen_start = None,
+                            _ => {}
+                        }
+                        let input_start = mark == Mark::InputStart;
+                        deriver.mark(coord(from + byte), at, mark);
+                        if input_start && let Some(prompt) = r.cursor_line()? {
                             deriver.prompt(&prompt);
                         }
                     }
@@ -965,9 +1010,7 @@ impl Session {
                         None => break,
                     }
                 }
-                for t in texts.drain(..) {
-                    chunks.add(&t, at);
-                }
+                chunks.rendered(texts, screen_start, at);
             }
             // An agent-owned terminal's spool: the recorder started a
             // submitted argv, and it ended.
@@ -995,10 +1038,12 @@ impl Session {
             // Nothing captured in between: a gap to the marks and the
             // commands as much as lost evidence is.
             Some(Body::Gap(_)) => {
+                *screen_start = None;
                 scanner.reset();
                 deriver.gap(at);
             }
             Some(Body::Marker(m)) if stops_capture(&m) => {
+                *screen_start = None;
                 scanner.reset();
                 deriver.gap(at);
             }
@@ -1011,9 +1056,8 @@ impl Session {
     /// the screen showing is provisional, and the session goes on.
     pub(crate) fn snapshot(&mut self, facts: &[(u64, Fact)]) -> anyhow::Result<Derived> {
         let now = self.r.peek(&mut self.texts)?;
-        for t in self.texts.drain(..) {
-            self.chunks.add(&t, self.last);
-        }
+        self.chunks
+            .rendered(&mut self.texts, &mut self.screen_start, self.last);
         let mut chunks = self.chunks.clone();
         for t in &now {
             chunks.add(t, self.last);
@@ -1288,6 +1332,34 @@ pub(crate) fn host_facts(host: &Path) -> Host {
     }
 }
 
+/// Primary-screen lines present when an explicit shell command began.
+struct ScreenStart {
+    lines: VecDeque<String>,
+    at: u64,
+    from: ([u8; 16], u64),
+}
+
+impl ScreenStart {
+    /// Account for old lines that the renderer actually saw scroll away.
+    fn scrolled(&mut self, text: &Text) -> bool {
+        text.kind == Kind::Committed
+            && text
+                .text
+                .lines()
+                .filter(|line| !line.is_empty())
+                .all(|line| self.lines.pop_front().is_none_or(|old| old == line))
+    }
+}
+
+/// Nonblank logical lines for comparing primary screens across a command.
+fn screen_lines(texts: &[Text]) -> impl Iterator<Item = &str> {
+    texts
+        .iter()
+        .filter(|text| text.kind == Kind::Screen)
+        .flat_map(|text| text.text.lines())
+        .filter(|line| !line.is_empty())
+}
+
 /// Lines gathered into chunks of [`CHUNK_LINES`], one kind per chunk.
 #[derive(Clone)]
 struct Chunks {
@@ -1323,6 +1395,43 @@ impl Chunks {
         self.current = Some(at);
         if self.from.is_none() {
             self.from = Some(at);
+        }
+    }
+
+    /// Preserve ordinary rendered text and verify any older rows scrolled off.
+    fn rendered(&mut self, texts: &mut Vec<Text>, start: &mut Option<ScreenStart>, at: u64) {
+        for text in texts.drain(..) {
+            if start.as_mut().is_some_and(|start| !start.scrolled(&text)) {
+                *start = None;
+            }
+            self.add(&text, at);
+        }
+    }
+
+    /// Add new rows only when all the earlier ones are accounted for.
+    fn command_screen(&mut self, start: ScreenStart, after: &[Text], at: u64) {
+        let mut lines = screen_lines(after);
+        if start.at >= at
+            || !start
+                .lines
+                .iter()
+                .all(|old| lines.next() == Some(old.as_str()))
+        {
+            return;
+        }
+        let text = lines.collect::<Vec<_>>().join("\n");
+        if !text.is_empty() {
+            self.out.push((
+                Seen {
+                    terminal: self.terminal.clone(),
+                    kind: COMMAND_SCREEN.into(),
+                    first_unix_ns: start.at,
+                    last_unix_ns: at,
+                    from: Some(start.from),
+                    to: self.current,
+                },
+                text,
+            ));
         }
     }
 
@@ -1401,6 +1510,77 @@ mod tests {
             .map(|i| format!("line-{i}\r\n"))
             .collect::<String>()
             .into_bytes()
+    }
+
+    #[test]
+    fn a_short_build_names_its_command_without_claiming_earlier_screen_text() {
+        let dir = tempfile::tempdir().expect("recording");
+        let terminal = Id::from_u128(1).to_string();
+        let segment = dir.path().join("capture.seg");
+        let mut log = ttx_log::Writer::create(&segment, Id::from_u128(2)).expect("segment");
+        for (time, bytes) in [
+            (1, b"earliererror\r\n".as_slice()),
+            (
+                2,
+                b"make broken\r\n\x1b]7;file://host/src\x07\x1b]133;C;cmdline_url=make%20broken\x07",
+            ),
+            (3, b"buildfailure\r\n"),
+            (4, b"\x1b]133;D;2\x07\x1b]133;A\x07prompt> "),
+        ] {
+            log.append(&output(time, bytes)).expect("output");
+        }
+        log.sync().expect("sync");
+        let mut session = Session::new(&terminal).expect("session");
+        session.feed(&[segment], &[]).expect("replay");
+        let derived = session.finish(&[]).expect("finish");
+
+        let mut index = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        index.replace(&terminal, "test", &derived).expect("derive");
+        let build = index.search("buildfailure", 10).expect("find build error");
+        assert!(build.iter().any(|hit| {
+            hit.command.as_deref() == Some("make broken")
+                && hit.cwd.as_deref() == Some("/src")
+                && hit.attribution.as_deref() == Some("osc133")
+        }));
+        let earlier = index.search("earliererror", 10).expect("find earlier text");
+        assert!(!earlier.is_empty() && earlier.iter().all(|hit| hit.command.is_none()));
+    }
+
+    #[test]
+    fn a_command_crossing_rotation_has_no_single_segment_command_screen() {
+        let dir = tempfile::tempdir().expect("recording");
+        let before = dir.path().join("before.seg");
+        let after = dir.path().join("later.seg");
+        for (path, sid, frames) in [
+            (
+                &before,
+                2,
+                vec![output(10, b"\x1b]133;C;cmdline_url=make%20broken\x07")],
+            ),
+            (
+                &after,
+                3,
+                vec![
+                    output(11, b"buildfailure\r\n"),
+                    output(12, b"\x1b]133;D;2\x07"),
+                ],
+            ),
+        ] {
+            let mut log = ttx_log::Writer::create(path, Id::from_u128(sid)).expect("segment");
+            for bytes in frames {
+                log.append(&bytes).expect("output");
+            }
+            log.sync().expect("sync");
+        }
+        let mut session = Session::new(&Id::from_u128(1).to_string()).expect("session");
+        session.feed(&[before, after], &[]).expect("replay");
+        let d = session.finish(&[]).expect("finish");
+        assert!(
+            d.chunks
+                .iter()
+                .any(|(_, text)| text.contains("buildfailure"))
+        );
+        assert!(d.chunks.iter().all(|(seen, _)| seen.kind != COMMAND_SCREEN));
     }
 
     #[test]

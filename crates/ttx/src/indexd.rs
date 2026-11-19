@@ -229,7 +229,6 @@ fn one(
         asserts,
         &source,
         ended,
-        closed,
         text_expired,
         idx,
         open,
@@ -247,7 +246,6 @@ fn index_one(
     asserts: &[ttx_model::Assert],
     source: &str,
     ended: bool,
-    closed: bool,
     text_expired: usize,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
@@ -277,23 +275,20 @@ fn index_one(
         ended_log = o.log;
         // The completed log already holds the full screen and seam between
         // segments. Replaying a retained suffix cuts the same lines again.
-        let final_text_logged = closed
-            && text_expired == 0
+        let final_text_logged = text_expired == 0
             && fs::read_to_string(text.join(RENDERED)).is_ok_and(|watermark| {
                 segments
                     .last()
                     .and_then(|p| p.file_name())
                     .is_none_or(|name| name <= std::ffi::OsStr::new(watermark.trim()))
             });
-        if !final_text_logged {
-            ended_log.chunks(&d.chunks)?;
-        }
+        ended_log.chunks(&d.chunks, final_text_logged)?;
         finals = d.chunks.len();
         (d, &mut ended_log)
     } else {
         let o = open.get_mut(dir).context("open terminal")?;
         let d = o.session.snapshot(facts)?;
-        o.log.chunks(o.session.final_chunks())?;
+        o.log.chunks(o.session.final_chunks(), false)?;
         pending = o.session.pending_segment();
         finals = o.session.final_chunks().len();
         (d, &mut o.log)

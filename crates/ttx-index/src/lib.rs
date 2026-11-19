@@ -98,11 +98,7 @@ pub struct Seen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub seen: Seen,
-    /// For committed lines, the text of the command running when the
-    /// chunk's first line scrolled off. Lines are dated by when they
-    /// scrolled off, not when they were printed, so output still on screen
-    /// when the next command starts is credited to that one; a snapshot
-    /// (alternate screen, last screen) spans commands and names none.
+    /// The command associated with the chunk's rendered interval.
     pub command: Option<String>,
     /// Directory and derivation method of the same command, when known.
     pub cwd: Option<String>,
@@ -118,6 +114,8 @@ pub struct Index {
 
 /// The source of a terminal deleted by its owner.
 pub const DELETED: &str = "deleted";
+/// Newly visible lines bounded by a shell's explicit command markers.
+pub const COMMAND_SCREEN: &str = "command-screen";
 
 /// Everything derived from one terminal's evidence.
 #[derive(Debug, Default)]
@@ -491,9 +489,14 @@ impl Index {
              JOIN chunk_refs r ON r.chunk = c.id
              LEFT JOIN commands cmd ON cmd.id = (
                     SELECT cm.id FROM commands cm
-                     WHERE r.kind = 'committed'
-                       AND cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
-                       AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
+                     WHERE cm.terminal = r.terminal AND (
+                        (r.kind = 'committed' AND cm.start_ns <= r.first_unix_ns
+                         AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns))
+                        OR (r.kind = '{COMMAND_SCREEN}' AND cm.end_ns >= r.last_unix_ns
+                            AND (cm.start_ns < r.first_unix_ns
+                                 OR (cm.start_ns = r.first_unix_ns
+                                     AND cm.start_segment = r.from_segment
+                                     AND cm.start_offset = r.from_offset))))
                      ORDER BY cm.start_ns DESC LIMIT 1)
              WHERE text_fts MATCH ?1 {filter}
              ORDER BY r.last_unix_ns DESC
@@ -619,6 +622,22 @@ mod tests {
             chunks: vec![
                 (seen("a", 150), "error: linker failed".into()),
                 (seen("a", 250), "later error".into()),
+                (
+                    Seen {
+                        kind: COMMAND_SCREEN.into(),
+                        last_unix_ns: 175,
+                        ..seen("a", 150)
+                    },
+                    "covered witness".into(),
+                ),
+                (
+                    Seen {
+                        kind: COMMAND_SCREEN.into(),
+                        last_unix_ns: 125,
+                        ..seen("a", 100)
+                    },
+                    "different opening frame".into(),
+                ),
             ],
             submissions: Vec::new(),
             commands: vec![cmd],
@@ -630,6 +649,10 @@ mod tests {
         assert_eq!(hits[0].cwd.as_deref(), Some("/src"));
         assert_eq!(hits[0].attribution.as_deref(), Some("osc133"));
         assert_eq!(hits[1].command, None, "printed after it ended");
+        let covered = idx.search("witness", 10).expect("covered interval");
+        assert_eq!(covered[0].command.as_deref(), Some("cargo build"));
+        let other = idx.search("different", 10).expect("different start frame");
+        assert_eq!(other[0].command, None, "equal times need matching evidence");
         let cmds = idx.commands(10).expect("commands");
         assert_eq!(cmds.len(), 1);
         assert_eq!(
