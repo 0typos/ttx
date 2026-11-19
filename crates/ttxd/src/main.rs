@@ -34,7 +34,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use ttx_bpf::Capture;
 use ttx_bpf::loader::Counters;
-use ttx_bpf_event::{ByteHeader, EVENT_VERSION, MetaEvent, STAT_BYTE_DROP, STAT_META_DROP, decode};
+use ttx_bpf_event::{
+    ByteHeader, EVENT_VERSION, MetaEvent, STAT_BYTE_DROP, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
+    decode,
+};
 
 use live::Live;
 use server::SharedLive;
@@ -208,7 +211,15 @@ fn main() -> anyhow::Result<()> {
     // Pinned counters outlive the daemon, so a takeover continues from what
     // the last run had accounted for. Sample before the first drain: a meta
     // loss while the daemon was away ends the bindings before any is used.
-    let (mut byte_drops, mut meta_drops) = clean.filter(|_| took_over).unwrap_or((0, 0));
+    let (mut byte_drops, mut meta_drops, mut output_drops) =
+        clean.filter(|_| took_over).unwrap_or_default();
+    if took_over && clean.is_none() {
+        // Without a checkpoint, a pinned total may include loss already
+        // recorded by the previous daemon.
+        output_drops = cap
+            .stat(STAT_LOST_OUTPUT_BYTES)
+            .context("read output drop counter")?;
+    }
     let mut last_sync = Instant::now();
     // What the notices have told of so far.
     let (mut told_bytes, mut told_meta) = (byte_drops, meta_drops);
@@ -219,6 +230,7 @@ fn main() -> anyhow::Result<()> {
         &mut totals,
         &mut byte_drops,
         &mut meta_drops,
+        &mut output_drops,
     )?;
     eprintln!("ttxd: {} terminals to resume", store.bindings());
 
@@ -378,13 +390,16 @@ fn main() -> anyhow::Result<()> {
             &mut totals,
             &mut byte_drops,
             &mut meta_drops,
+            &mut output_drops,
         )?;
         if byte_drops > told_bytes {
             let n = byte_drops - told_bytes;
             health.emit(
                 "byte-drop",
                 n,
-                &format!("{n} terminal writes were lost (a gap in the recordings)"),
+                &format!(
+                    "capture missed part or all of {n} terminal writes (a gap in the recordings)"
+                ),
             );
         }
         if meta_drops > told_meta {
@@ -445,6 +460,7 @@ fn main() -> anyhow::Result<()> {
         &mut totals,
         &mut byte_drops,
         &mut meta_drops,
+        &mut output_drops,
     )?;
     stored(&mut store, Store::sync).context("final sync")?;
     // A stop in an outage is not clean: the next start must not trust a
@@ -455,8 +471,11 @@ fn main() -> anyhow::Result<()> {
     if store.in_outage() {
         eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
     } else {
-        std::fs::write(&clean_file, format!("{byte_drops} {meta_drops}"))
-            .with_context(|| format!("write {}", clean_file.display()))?;
+        std::fs::write(
+            &clean_file,
+            format!("{byte_drops} {meta_drops} {output_drops}"),
+        )
+        .with_context(|| format!("write {}", clean_file.display()))?;
     }
     eprintln!(
         "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
@@ -1007,16 +1026,23 @@ fn account_drops(
     totals: &mut Written,
     byte_drops: &mut u64,
     meta_drops: &mut u64,
+    output_drops: &mut u64,
 ) -> anyhow::Result<()> {
     let bytes = cap.stat(STAT_BYTE_DROP).context("read byte drop counter")?;
+    let output = cap
+        .stat(STAT_LOST_OUTPUT_BYTES)
+        .context("read output drop counter")?;
     let n = bytes.saturating_sub(*byte_drops);
-    if n == 0 {
+    let lost_output = output.saturating_sub(*output_drops);
+    let measured = (lost_output > 0).then_some(lost_output);
+    if n == 0 && measured.is_none() {
         // Writes nothing: clears the pending gap of a batch with no loss.
-        store.byte_drops(0, totals)?;
+        store.byte_drops(0, None, totals)?;
     } else {
-        stored(store, |s| s.byte_drops(n, totals))?;
+        stored(store, |s| s.byte_drops(n, measured, totals))?;
     }
     *byte_drops = bytes;
+    *output_drops = output;
     account_meta_drops(cap.counters(), store, totals, meta_drops)
 }
 
@@ -1070,11 +1096,14 @@ fn recover_store(
     store.try_recover(w)
 }
 
-/// The byte and meta drop counts a clean stop recorded.
-fn read_counters(path: &Path) -> Option<(u64, u64)> {
+/// The write, metadata, and output-byte drop counts a clean stop recorded.
+fn read_counters(path: &Path) -> Option<(u64, u64, u64)> {
     let text = std::fs::read_to_string(path).ok()?;
-    let (bytes, meta) = text.trim().split_once(' ')?;
-    Some((bytes.parse().ok()?, meta.parse().ok()?))
+    let mut fields = text.split_whitespace();
+    let writes = fields.next()?.parse().ok()?;
+    let meta = fields.next()?.parse().ok()?;
+    let output = fields.next().map_or(Some(0), |s| s.parse().ok())?;
+    fields.next().is_none().then_some((writes, meta, output))
 }
 
 struct Options {
@@ -1178,7 +1207,7 @@ fn capture(
         .ok()
         .and_then(|s| s.trim().parse().ok());
     match (Capture::pins_complete(dir), recorded) {
-        (true, Some(recorded)) if recorded == id && Capture::owner_map_pinned(dir) => {
+        (true, Some(recorded)) if recorded == id && Capture::current_pins(dir) => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
@@ -1206,24 +1235,7 @@ fn capture(
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;
-    // Untracked terminals stay untracked across a replace.
-    let carried = Capture::pinned_untracked(dir)
-        .map(|u| u.all())
-        .unwrap_or_default();
-    Capture::unload(dir).context("remove stale pins")?;
-    let mut cap = Capture::attach(object, Some(dir)).context("load and pin eBPF object")?;
-    if !carried.is_empty() {
-        let mut set = cap
-            .take_untracked()
-            .context("new set has no untracked map")?;
-        for ptr in &carried {
-            // Fail closed: a daemon that cannot keep them dark does not run.
-            set.insert(*ptr)
-                .context("carry an untracked terminal over")?;
-        }
-        cap.put_untracked(set);
-        eprintln!("ttxd: kept {} terminals untracked", carried.len());
-    }
+    let cap = Capture::replace(object, dir).context("replace and pin eBPF object")?;
     std::fs::write(&id_file, id.to_string())
         .with_context(|| format!("write {}", id_file.display()))?;
     Ok((cap, false))

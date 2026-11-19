@@ -635,21 +635,33 @@ impl Store {
     /// open terminal gets a gap frame dated from its own last frame, the
     /// host segment records the loss itself, and a terminal first seen in
     /// the next batch starts with the gap. A batch with no loss clears that.
-    pub fn byte_drops(&mut self, dropped: u64, w: &mut Written) -> io::Result<()> {
-        if dropped == 0 {
+    pub fn byte_drops(
+        &mut self,
+        dropped: u64,
+        lost_output_bytes: Option<u64>,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        if dropped == 0 && lost_output_bytes.is_none() {
             self.pending_gap = None;
             return Ok(());
         }
         let now = self.clock.current();
+        let gap = |last| {
+            let mut frame = recovery_gap(now, last, dropped, "kernel capture loss");
+            if let Some(Body::Gap(g)) = &mut frame.body {
+                g.lost_output_bytes = lost_output_bytes;
+            }
+            frame
+        };
         for terminal in self.terminals.values_mut() {
             let last = terminal.segment.last;
-            terminal.segment.append(&gap(now, dropped, last))?;
+            terminal.segment.append(&gap(last))?;
             w.frames += 1;
         }
         let last = self.host.last;
-        self.host.append(&gap(now, dropped, last))?;
+        self.host.append(&gap(last))?;
         w.frames += 1;
-        self.pending_gap = Some(gap(now, dropped, None));
+        self.pending_gap = Some(gap(None));
         Ok(())
     }
 
@@ -662,10 +674,7 @@ impl Store {
         self.ownerless.clear();
         let now = self.clock.current();
         let last = self.host.last;
-        let mut frame = gap(now, dropped, last);
-        if let Some(Body::Gap(g)) = &mut frame.body {
-            g.reason = META_GAP.into();
-        }
+        let frame = recovery_gap(now, last, dropped, META_GAP);
         self.host.append(&frame)?;
         w.frames += 1;
         Ok(())
@@ -903,10 +912,6 @@ fn input(h: &ByteHeader, data: &[u8], writer: Option<v1::Writer>, withheld: bool
     }
 }
 
-fn gap(now: v1::Time, dropped: u64, last: Option<v1::Time>) -> v1::Frame {
-    recovery_gap(now, last, dropped, "ring overrun")
-}
-
 /// Construct a timed break in the evidence with the available loss count.
 fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &str) -> v1::Frame {
     v1::Frame {
@@ -1139,7 +1144,7 @@ mod tests {
         store
             .bytes(&header(2, 2, PTY_TYPE_SLAVE, 20, 1), b"b", &mut w)
             .expect("t2");
-        store.byte_drops(42, &mut w).expect("gap");
+        store.byte_drops(42, Some(137), &mut w).expect("gap");
         store.sync().expect("sync");
         for dir in terminal_dirs(root.path()) {
             let got = frames(&dir);
@@ -1148,6 +1153,7 @@ mod tests {
                 panic!("second frame is a gap");
             };
             assert_eq!(gap.dropped, 42);
+            assert_eq!(gap.lost_output_bytes, Some(137));
             assert_eq!(gap.last, got[0].time);
         }
     }
@@ -1157,11 +1163,11 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
         let mut w = Written::default();
-        store.byte_drops(5, &mut w).expect("gap");
+        store.byte_drops(5, None, &mut w).expect("gap");
         store
             .bytes(&header(1, 1, PTY_TYPE_SLAVE, 10, 1), b"a", &mut w)
             .expect("t1");
-        store.byte_drops(0, &mut w).expect("clear");
+        store.byte_drops(0, None, &mut w).expect("clear");
         store
             .bytes(&header(2, 2, PTY_TYPE_SLAVE, 20, 1), b"b", &mut w)
             .expect("t2");

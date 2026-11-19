@@ -20,7 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use aya::maps::{HashMap, Map, MapData, PerCpuArray, RingBuf};
-use aya::programs::links::FdLink;
+use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::{FEntry, FExit, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
@@ -97,6 +97,7 @@ const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
 const UNTRACKED_MAP: &str = "UNTRACKED";
 const OWNERS_MAP: &str = "PTY_OWNERS";
 const OWNER_HOOK: (&str, &str) = ("on_pty_owner", "devpts_pty_new");
+const OUTPUT_HOOK: (&str, &str) = ("on_pty_output", "pty_write");
 
 /// Every program name, for link pins.
 fn programs() -> impl Iterator<Item = &'static str> {
@@ -241,6 +242,7 @@ impl Capture {
         for hook in FEXITS {
             attach_fexit(&mut ebpf, &kbtf, pins, hook)?;
         }
+        attach_fexit(&mut ebpf, &kbtf, pins, OUTPUT_HOOK)?;
         let owner_available = owner_offsets.into_iter().all(|off| off.is_ok())
             && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
         let bytes = ring(&mut ebpf, "BYTES")?;
@@ -296,22 +298,48 @@ impl Capture {
         MAPS.iter().all(|m| pins.join(m).exists()) && programs().all(|p| link_pin(pins, p).exists())
     }
 
-    /// This build pins the map even on kernels without the optional owner hook.
-    pub fn owner_map_pinned(pins: &Path) -> bool {
-        pins.join(OWNERS_MAP).exists()
+    /// Pins added after the core set, needed to take over the current build.
+    pub fn current_pins(pins: &Path) -> bool {
+        pins.join(OWNERS_MAP).exists() && link_pin(pins, OUTPUT_HOOK.0).exists()
     }
 
     /// Removes every pin under `pins`, detaching the programs once no
     /// process holds them. Missing pins are not an error, so a partial set
     /// from an interrupted `attach` is cleaned the same way.
     pub fn unload(pins: &Path) -> Result<(), LoadError> {
+        Self::remove_pins(pins, false)
+    }
+
+    /// Replace the capture hooks while keeping untracked and private PTYs
+    /// dark from the first event collected by the new hooks.
+    pub fn replace(object: &[u8], pins: &Path) -> Result<Capture, LoadError> {
+        // Keep inheriting privacy and retiring released keys while the
+        // old programs are unpinned and their replacements attach.
+        let mut lifecycle = Vec::new();
+        for name in ["on_ctty", "on_release"] {
+            let path = link_pin(pins, name);
+            if path.exists() {
+                lifecycle.push(PinnedLink::from_pin(path).map_err(|e| LoadError::Link(name, e))?);
+            }
+        }
+        Self::remove_pins(pins, true)?;
+        let capture = Self::attach(object, Some(pins));
+        drop(lifecycle);
+        capture
+    }
+
+    fn remove_pins(pins: &Path, keep_untracked: bool) -> Result<(), LoadError> {
         let mut paths: Vec<PathBuf> = MAPS
             .iter()
-            .chain([&UNTRACKED_MAP, &OWNERS_MAP])
+            .chain([&OWNERS_MAP])
             .map(|m| pins.join(m))
             .collect();
+        if !keep_untracked {
+            paths.push(pins.join(UNTRACKED_MAP));
+        }
         paths.extend(programs().map(|p| link_pin(pins, p)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
+        paths.push(link_pin(pins, OUTPUT_HOOK.0));
         for path in paths {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -448,9 +476,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(!Capture::pins_complete(dir.path()));
         fs::write(dir.path().join("BYTES"), b"").expect("touch");
+        let untracked = dir.path().join(UNTRACKED_MAP);
+        fs::write(&untracked, b"private").expect("untracked state");
         assert!(!Capture::pins_complete(dir.path()));
-        Capture::unload(dir.path()).expect("unload");
+        Capture::remove_pins(dir.path(), true).expect("prepare replacement");
         assert!(!dir.path().join("BYTES").exists());
+        assert_eq!(fs::read(&untracked).expect("untracked pin"), b"private");
+        Capture::unload(dir.path()).expect("unload");
+        assert!(!untracked.exists());
     }
 
     #[test]

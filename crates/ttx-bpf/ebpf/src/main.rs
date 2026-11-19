@@ -18,6 +18,7 @@
 use core::ptr::read_volatile;
 
 use aya_ebpf::{
+    bindings::{BPF_F_NO_PREALLOC, BPF_NOEXIST},
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
@@ -28,10 +29,10 @@ use aya_ebpf::{
 };
 use ttx_bpf_event::{
     ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY, KIND_EXEC, KIND_EXIT, KIND_HANDOFF,
-    KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER, SMALL, STAT_BYTE_DROP,
-    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
-    STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_META_DROP, STAT_PTY_CALLS, STAT_RELEASE,
-    STAT_UNTRACKED, TIOCSPGRP,
+    KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL,
+    STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
+    STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
+    STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -165,6 +166,10 @@ static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
 #[map]
 static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
 
+/// Eligibility and terminal state sampled before the write wakes the reader.
+#[map]
+static OUTPUT_WRITES: HashMap<[u64; 3], Meta> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
+
 /// Slave tty objects whose bytes are not captured (`ttx untrack`); the
 /// daemon fills and empties it. Pinned, so an untrack outlives a restart.
 /// A value of [`PRIVATE`] (`ttx private`) is inherited: a terminal a
@@ -179,8 +184,12 @@ static PTY_OWNERS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(32768, 0);
 const PRIVATE: u8 = 2;
 
 fn stat(index: u32) {
+    add_stat(index, 1);
+}
+
+fn add_stat(index: u32, value: u64) {
     if let Some(slot) = STATS.get_ptr_mut(index) {
-        unsafe { *slot += 1 };
+        unsafe { *slot += value };
     }
 }
 
@@ -226,20 +235,23 @@ pub fn on_do_writev_ret(_ctx: FExitContext) -> u32 {
     0
 }
 
-// ---- TTY bytes: fentry on pty_write ----
+// ---- TTY bytes: fentry and fexit on pty_write ----
 
 /// Per-write scalars gathered once, then copied into each chunk's header.
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct Meta {
     pid_tgid: u64,
     ts_ns: u64,
     tty_ptr: u64,
     fd: u32,
     tty_index: i32,
-    subtype: u16,
     total: u32,
     lflag: u32,
+    subtype: u16,
     rows: u16,
     cols: u16,
+    reserved: u16,
 }
 
 /// Reserve a byte event of payload class `N`, fill it in place, submit it.
@@ -255,7 +267,6 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
         return false;
     }
     let Some(mut entry) = BYTES.reserve::<ByteEvent<N>>(0) else {
-        stat(STAT_BYTE_DROP);
         return false;
     };
     let slot: *mut ByteEvent<N> = entry.as_mut_ptr();
@@ -290,28 +301,72 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
 }
 
 // ssize_t pty_write(struct tty_struct *tty, const u8 *buf, size_t c)
-//
-// Runs in the writer's task context. `tty` is the side written: the slave
-// when a process produces output, the master when the emulator sends input.
 #[fentry(function = "pty_write")]
 pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     stat(STAT_PTY_CALLS);
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
+    let side = pty(tty);
     let total: u64 = ctx.arg(2);
-    if total == 0 {
+    let key = [bpf_get_current_pid_tgid(), tty as u64, buf as u64];
+    let output = side.subtype == PTY_TYPE_SLAVE;
+    let Some(meta) = write_meta(tty, total, side) else {
+        if output {
+            let _ = OUTPUT_WRITES.remove(key);
+        }
         return 0;
+    };
+    match meta.subtype {
+        // Snapshot the input modes before these keys wake the reader.
+        PTY_TYPE_MASTER => capture_write(meta, buf, total),
+        PTY_TYPE_SLAVE => {
+            if OUTPUT_WRITES
+                .insert(key, meta, u64::from(BPF_NOEXIST))
+                .is_err()
+            {
+                // Neither call can claim a permit if their keys collide.
+                let _ = OUTPUT_WRITES.remove(key);
+                stat(STAT_BYTE_DROP);
+            }
+        }
+        _ => {}
+    }
+    0
+}
+
+#[fexit(function = "pty_write")]
+pub fn on_pty_output(ctx: FExitContext) -> u32 {
+    let tty: *const u8 = ctx.arg(0);
+    let buf: *const u8 = ctx.arg(1);
+    let accepted: i64 = ctx.arg(3);
+    let key = [bpf_get_current_pid_tgid(), tty as u64, buf as u64];
+    let Some(mut meta) = (unsafe { OUTPUT_WRITES.get(key).copied() }) else {
+        return 0;
+    };
+    if OUTPUT_WRITES.remove(key).is_ok()
+        && accepted > 0
+        && UNTRACKED.get_ptr(&meta.tty_ptr).is_none()
+    {
+        // Short writes can be retried. Record only what reached the master.
+        let accepted = (accepted as u64).min(ctx.arg(2));
+        meta.total = accepted.min(u64::from(u32::MAX)) as u32;
+        capture_write(meta, buf, accepted);
+    }
+    0
+}
+
+#[inline(always)]
+fn write_meta(tty: *const u8, total: u64, side: Pty) -> Option<Meta> {
+    let Pty { subtype, slave } = side;
+    if total == 0 || slave.is_null() {
+        return None;
     }
 
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
-    let Pty { subtype, slave } = pty(tty);
-    if slave.is_null() {
-        return 0;
-    }
     // Untracked: neither direction leaves the kernel.
     if unsafe { UNTRACKED.get(&(slave as u64)) }.is_some() {
         stat(STAT_UNTRACKED);
-        return 0;
+        return None;
     }
     // struct winsize opens with ws_row, ws_col (uapi, fixed).
     let winsize: [u16; 2] = kread(slave, off(&OFF_TTY_WINSIZE), [0; 2]);
@@ -327,7 +382,7 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
             FD_UNKNOWN
         }
     };
-    let m = Meta {
+    Some(Meta {
         pid_tgid,
         ts_ns: unsafe { bpf_ktime_get_ns() },
         tty_ptr: slave as u64,
@@ -338,8 +393,12 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
         lflag: kread(slave, off(&OFF_TTY_TERMIOS) + off(&OFF_TERMIOS_LFLAG), 0u32),
         rows: winsize[0],
         cols: winsize[1],
-    };
+        reserved: 0,
+    })
+}
 
+#[inline(always)]
+fn capture_write(m: Meta, buf: *const u8, total: u64) {
     let mut offset: u32 = 0;
     for seq in 0..MAX_CHUNKS {
         if offset >= m.total {
@@ -360,11 +419,16 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
             emit::<LARGE>(&m, src, seq, len)
         };
         if !ok {
-            return 0;
+            break;
         }
         offset += len;
     }
-    0
+    if u64::from(offset) < total {
+        if m.subtype == PTY_TYPE_SLAVE {
+            add_stat(STAT_LOST_OUTPUT_BYTES, total - u64::from(offset));
+        }
+        stat(STAT_BYTE_DROP);
+    }
 }
 
 // ---- meta events: exec, exit, handoff ----

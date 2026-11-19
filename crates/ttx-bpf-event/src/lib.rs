@@ -60,6 +60,7 @@ pub const TIOCSCTTY: u32 = 0x540e;
 // ---- Kernel-side counters (one slot each in the STATS per-CPU array) ----
 
 pub const STAT_PTY_CALLS: u32 = 0;
+/// Terminal writes only partially captured or wholly missed.
 pub const STAT_BYTE_DROP: u32 = 1;
 pub const STAT_BYTE_READ_ERR: u32 = 2;
 pub const STAT_FD_HIT: u32 = 3;
@@ -73,11 +74,13 @@ pub const STAT_RELEASE: u32 = 10;
 pub const STAT_CTTY: u32 = 11;
 /// pty writes skipped because their terminal is untracked.
 pub const STAT_UNTRACKED: u32 = 12;
-pub const STAT_COUNT: u32 = 13;
+/// Tracked PTY output bytes accepted by the driver but not enqueued.
+pub const STAT_LOST_OUTPUT_BYTES: u32 = 13;
+pub const STAT_COUNT: u32 = 14;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
-    "byte ring drop",
+    "incomplete tty writes",
     "byte probe read err",
     "fd stash hit",
     "fd stash miss",
@@ -89,6 +92,7 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "tty release",
     "ctty acquired",
     "untracked skip",
+    "output bytes lost before enqueue",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
