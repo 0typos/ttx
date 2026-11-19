@@ -20,7 +20,13 @@ Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are
   output preview. The command CLI filters by exit status, directory,
   principal, start time and duration. Output search uses the same filters
   on attributed command-screen snapshots. Replay bounded to one command
-  remains open.
+  has exact output coordinates in the index and derived archive. The
+  playback command is still open. The added index table preserves existing
+  search history, including rows whose raw segments have expired. Bounds
+  identify a shell-marked interval with a reported exit status or a
+  recorder-managed Exec/Exit pair. Assertion edits invalidate affected bounds.
+  Earlier binaries still read the archive and index. Re-index retained
+  evidence after upgrading again to recover bounds an older writer omitted.
   Metadata filter fields are additive on the wire. Generated Rust struct
   literals and patterns can use `..Default::default()` and `..`.
   Requests with metadata filters require acknowledgment from both the daemon

@@ -15,7 +15,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_index::{COMMAND_SCREEN, Seen};
 use ttx_log::{Reader, Rotating};
-use ttx_model::{Command, Coord, Method, Submission};
+use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
 pub struct TextLog {
     dir: PathBuf,
@@ -201,6 +201,14 @@ impl TextLog {
                     submission: c.submission.map(|s| s.to_bytes().to_vec()),
                     principal: c.principal.clone(),
                     rule_version: ttx_model::RULE_VERSION,
+                    output_from: c.output.map(|range| coord(range.from)),
+                    output_to: c.output.map(|range| coord(range.to)),
+                    output_first_witness: c
+                        .output
+                        .map_or_else(Vec::new, |range| range.first_witness.to_bytes().to_vec()),
+                    output_last_witness: c
+                        .output
+                        .map_or_else(Vec::new, |range| range.last_witness.to_bytes().to_vec()),
                 }))?;
                 self.commands
                     .insert(c.id, (c.clone(), ttx_model::RULE_VERSION));
@@ -255,6 +263,10 @@ impl TextLog {
             .filter(|c| {
                 expired.binary_search(&c.start.segment).is_ok()
                     || interrupted.contains(&(c.start.segment, c.start.offset))
+                    || c.output.is_some_and(|range| {
+                        let at = expired.partition_point(|id| *id < range.first_witness);
+                        expired.get(at).is_some_and(|id| *id <= range.last_witness)
+                    })
             })
             .cloned()
             .collect();
@@ -322,6 +334,16 @@ fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
         start: coord_of(c.start.as_ref())?,
         start_ns: c.start_ns,
         end_ns: c.end_ns,
+        output: coord_of(c.output_from.as_ref())
+            .zip(coord_of(c.output_to.as_ref()))
+            .and_then(|(from, to)| {
+                OutputBounds::new(
+                    from,
+                    to,
+                    id_of(&c.output_first_witness)?,
+                    id_of(&c.output_last_witness)?,
+                )
+            }),
         text: c.text.clone(),
         exit: c.exit,
         cwd: c.cwd.clone(),
@@ -366,6 +388,7 @@ mod tests {
             },
             start_ns: n,
             end_ns: Some(n + 1),
+            output: None,
             text: Some(text.into()),
             exit: Some(0),
             cwd: None,
@@ -430,6 +453,26 @@ mod tests {
         let mut want = chunks.clone();
         want.extend(chunks[3..].iter().cloned());
         assert_eq!(TextLog::open(dir.path(), "t").chunks, want);
+    }
+
+    #[test]
+    fn expired_boundary_witnesses_retain_archived_command_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (first, start, end) = (Id::from_u128(1), Id::from_u128(2), Id::from_u128(3));
+        let mut entry = command(start, 1, "make");
+        entry.output = OutputBounds::new(entry.start, entry.start, first, end);
+        let mut log = TextLog::open(dir.path(), "t");
+        log.records(&[], std::slice::from_ref(&entry))
+            .expect("records");
+        log.sync().expect("archive");
+        drop(log);
+        let log = TextLog::open(dir.path(), "t");
+        for expired in [first, end] {
+            assert_eq!(
+                log.frozen(&[expired]).1.as_slice(),
+                std::slice::from_ref(&entry)
+            );
+        }
     }
 
     #[test]

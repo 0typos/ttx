@@ -13,7 +13,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, named_params, params};
-use ttx_model::{Command, RULE_VERSION, Submission};
+use ttx_id::Id;
+use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -66,6 +67,25 @@ CREATE TABLE IF NOT EXISTS commands (
     principal TEXT
 );
 CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
+CREATE TABLE IF NOT EXISTS command_output_bounds (
+    id BLOB PRIMARY KEY,
+    from_segment BLOB NOT NULL,
+    from_offset INTEGER NOT NULL,
+    from_byte INTEGER NOT NULL,
+    to_segment BLOB NOT NULL,
+    to_offset INTEGER NOT NULL,
+    to_byte INTEGER NOT NULL,
+    first_witness BLOB NOT NULL,
+    last_witness BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_command_bounds_on_delete AFTER DELETE ON commands
+BEGIN
+    DELETE FROM command_output_bounds WHERE id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS clear_command_bounds_on_insert AFTER INSERT ON commands
+BEGIN
+    DELETE FROM command_output_bounds WHERE id = NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS submissions (
     id BLOB PRIMARY KEY,
     terminal TEXT NOT NULL,
@@ -222,6 +242,7 @@ impl Index {
             conn.execute_batch(
                 "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
                  DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
+                 DROP TABLE IF EXISTS command_output_bounds;
                  DROP TABLE IF EXISTS submissions; DROP TABLE IF EXISTS ingested;",
             )?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -273,6 +294,22 @@ impl Index {
                     c.principal,
                 ],
             )?;
+            if let Some(bounds) = c.output {
+                tx.execute(
+                    "INSERT INTO command_output_bounds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        c.id.to_bytes().as_slice(),
+                        bounds.from.segment.to_bytes().as_slice(),
+                        sql_u64(bounds.from.offset),
+                        bounds.from.byte,
+                        bounds.to.segment.to_bytes().as_slice(),
+                        sql_u64(bounds.to.offset),
+                        bounds.to.byte,
+                        bounds.first_witness.to_bytes().as_slice(),
+                        bounds.last_witness.to_bytes().as_slice(),
+                    ],
+                )?;
+            }
         }
         for s in &d.submissions {
             tx.execute(
@@ -338,6 +375,44 @@ impl Index {
             [terminal, source],
         )?;
         Ok(tx.commit()?)
+    }
+
+    /// Look up verified endpoints by both recording and command identity.
+    /// Old read-only indexes have no bounds until the writer opens and rebuilds them.
+    pub fn command_output_bounds(
+        &self,
+        terminal: &str,
+        id: Id,
+    ) -> Result<Option<OutputBounds>, Error> {
+        let has_bounds: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE type = 'table' AND name = 'command_output_bounds')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_bounds {
+            return Ok(None);
+        }
+        Ok(self.conn.query_row(
+            "SELECT b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
+                    b.first_witness, b.last_witness
+             FROM command_output_bounds b JOIN commands c ON c.id = b.id
+             WHERE c.terminal = ?1 AND b.id = ?2 AND b.from_offset >= 0 AND b.to_offset >= 0",
+            params![terminal, id.to_bytes().as_slice()],
+            |row| {
+                let from = Coord {
+                    segment: Id::from_bytes(row.get(0)?),
+                    offset: row.get::<_, i64>(1)? as u64,
+                    byte: row.get(2)?,
+                };
+                let to = Coord {
+                    segment: Id::from_bytes(row.get(3)?),
+                    offset: row.get::<_, i64>(4)? as u64,
+                    byte: row.get(5)?,
+                };
+                Ok(OutputBounds::new(from, to, Id::from_bytes(row.get(6)?), Id::from_bytes(row.get(7)?)))
+            },
+        ).optional()?.flatten())
     }
 
     /// Mark `terminal` deleted: everything derived from it goes, and
@@ -760,6 +835,7 @@ mod tests {
             },
             start_ns: 100,
             end_ns: Some(200),
+            output: None,
             text: Some("cargo build".into()),
             exit: Some(101),
             cwd: Some("/src".into()),
@@ -853,6 +929,7 @@ mod tests {
                 },
                 start_ns: time,
                 end_ns: Some(time + 1),
+                output: None,
                 text: Some(format!("printf {key}")),
                 exit: Some(0),
                 cwd: Some("/src".into()),
@@ -895,6 +972,7 @@ mod tests {
             },
             start_ns: start,
             end_ns: end,
+            output: None,
             text: Some("make".into()),
             exit,
             cwd: Some(cwd.into()),
@@ -967,6 +1045,7 @@ mod tests {
             },
             start_ns,
             end_ns: Some(start_ns + 8),
+            output: None,
             text: Some(text.into()),
             exit: Some(0),
             cwd: None,
@@ -1028,6 +1107,40 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn adding_output_bounds_preserves_existing_version_four_search_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("index.sqlite");
+        let mut idx = Index::open(&path).expect("index");
+        idx.replace(
+            "a",
+            "expired",
+            &chunks(&[(seen("a", 1), "archived output")]),
+        )
+        .expect("archive");
+        idx.conn
+            .execute_batch(
+                "DROP TRIGGER clear_command_bounds_on_delete;
+             DROP TRIGGER clear_command_bounds_on_insert;
+             DROP TABLE command_output_bounds;",
+            )
+            .expect("simulate version four before bounds");
+        drop(idx);
+        let old = Index::open_read(&path).expect("old read-only index");
+        assert!(
+            old.command_output_bounds("a", Id::from_u128(1))
+                .expect("lookup")
+                .is_none()
+        );
+        drop(old);
+        let upgraded = Index::open(&path).expect("upgrade");
+        assert_eq!(
+            upgraded.ingested("a").expect("source").as_deref(),
+            Some("expired")
+        );
+        assert_eq!(upgraded.search("archived", 1).expect("search").len(), 1);
     }
 
     #[test]

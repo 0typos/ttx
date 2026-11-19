@@ -111,6 +111,12 @@ message DerivedCommand {
   optional string principal = 10;
   // The rules that derived it: frozen once its raw expired.
   uint32 rule_version = 11;
+  // Half-open range of output bytes, when both raw endpoints are known.
+  Coord output_from = 12;
+  Coord output_to = 13;
+  // Marker evidence can span segments outside the clipped payload.
+  bytes output_first_witness = 14;
+  bytes output_last_witness = 15;
 }
 
 // The task that made a driver write.

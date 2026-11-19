@@ -1421,8 +1421,7 @@ impl Session {
                 };
                 self.at = Some((seg.clone(), reader.offset()));
                 let Ok(frame) = ttx_frame::decode(&payload) else {
-                    self.scanner.reset();
-                    self.screen_start = None;
+                    self.evidence_gap();
                     continue;
                 };
                 self.frame(segment, frame_at, frame, facts)?;
@@ -1458,6 +1457,7 @@ impl Session {
         while let Some((t, f)) = facts.get(self.facts_fed).filter(|(t, _)| *t <= at) {
             if matches!(f, Fact::Gap) {
                 *screen_start = None;
+                scanner.reset();
             }
             deriver.fact(*t, f.clone());
             self.facts_fed += 1;
@@ -1497,9 +1497,11 @@ impl Session {
                     };
                     let part = &o.data[from..end.unwrap_or(o.data.len())];
                     let mut marks = Vec::new();
-                    scanner.feed(part, |byte, mark| marks.push((byte, mark)));
+                    scanner.feed_at(part, coord(from), |byte, opening, mark| {
+                        marks.push((byte, opening, mark));
+                    });
                     let mut fed = 0;
-                    for (byte, mark) in marks {
+                    for (byte, opening, mark) in marks {
                         r.feed(&part[fed..=byte], texts)?;
                         fed = byte + 1;
                         match &mark {
@@ -1529,7 +1531,7 @@ impl Session {
                             _ => {}
                         }
                         let input_start = mark == Mark::InputStart;
-                        deriver.mark(coord(from + byte), at, mark);
+                        deriver.mark_at(coord(from + byte), opening, at, mark);
                         if input_start && let Some(prompt) = r.cursor_line()? {
                             deriver.prompt(&prompt);
                         }
@@ -1552,7 +1554,7 @@ impl Session {
             Some(Body::Exec(e)) if !e.argv.is_empty() => {
                 deriver.executed(coord(0), at, &e.argv, &e.cwd);
             }
-            Some(Body::Exit(e)) => deriver.exited(at, e.exit_code),
+            Some(Body::Exit(e)) => deriver.exited_at(Some(coord(0)), at, e.exit_code),
             Some(Body::Input(i)) => {
                 let queued = i.source == i32::from(v1::Source::Queue);
                 if i.enters > 0 {
@@ -2137,6 +2139,91 @@ mod tests {
     }
 
     #[test]
+    fn command_bounds_use_bytes_even_when_markers_share_frames_or_span_rotation() {
+        let dir = tempfile::tempdir().expect("recording");
+        let terminal = Id::from_u128(1).to_string();
+        let lead = Id::from_u128(1);
+        let first = Id::from_u128(2);
+        let next = Id::from_u128(3);
+        let lead_path = dir.path().join(format!("{lead}.seg"));
+        let path = dir.path().join(format!("{first}.seg"));
+        let next_path = dir.path().join(format!("{next}.seg"));
+        let c = b"\x1b]133;C\x07";
+        let d = b"\x1b]133;D;0\x07";
+        let first_data = [&c[1..], b"one", d, b"prompt ", c, b"two\x1b]133;D"].concat();
+        let mut writer = ttx_log::Writer::create(&lead_path, lead).expect("leading segment");
+        writer
+            .append(&output(0, b"before \x1b"))
+            .expect("opening escape");
+        writer.sync().expect("leading sync");
+        let mut writer = ttx_log::Writer::create(&path, first).expect("segment");
+        let offset = writer.position();
+        writer
+            .append(&output(1, &first_data))
+            .expect("first output");
+        writer.sync().expect("first sync");
+        let mut writer = ttx_log::Writer::create(&next_path, next).expect("next segment");
+        writer
+            .append(&output(
+                2,
+                b";0\x07later prompt\x1b]133;C\x07bare\x1b]133;D\x07",
+            ))
+            .expect("finish mark");
+        writer.sync().expect("next sync");
+
+        let mut session = Session::new(&terminal).expect("session");
+        session
+            .feed(&[lead_path, path, next_path], &[], &[])
+            .expect("derive bounds");
+        let derived = session.finish(&[]).expect("finish");
+        assert_eq!(derived.commands.len(), 3);
+        assert!(
+            derived.commands[2].output.is_none(),
+            "a bare D is not a completion witness"
+        );
+        let mut index = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        index
+            .replace(&terminal, "test", &derived)
+            .expect("store bounds");
+        for ((command, expected), witnesses) in derived
+            .commands
+            .iter()
+            .zip([b"one", b"two"])
+            .zip([(lead, first), (first, next)])
+        {
+            let range = index
+                .command_output_bounds(&terminal, command.id)
+                .expect("query")
+                .expect("output bounds");
+            assert_eq!(
+                command.start.byte + 1,
+                range.from.byte,
+                "same command anchor"
+            );
+            assert_eq!((range.from.segment, range.from.offset), (first, offset));
+            assert_eq!((range.to.segment, range.to.offset), (first, offset));
+            assert_eq!((range.first_witness, range.last_witness), witnesses);
+            assert_eq!(
+                &first_data[range.from.byte as usize..range.to.byte as usize],
+                expected
+            );
+            assert!(
+                index
+                    .command_output_bounds("another recording", command.id)
+                    .expect("wrong recording")
+                    .is_none()
+            );
+        }
+        index.forget(&terminal).expect("forget");
+        assert!(
+            index
+                .command_output_bounds(&terminal, derived.commands[0].id)
+                .expect("deleted command")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_short_build_names_its_command_without_claiming_earlier_screen_text() {
         let dir = tempfile::tempdir().expect("recording");
         let terminal = Id::from_u128(1).to_string();
@@ -2204,6 +2291,7 @@ mod tests {
             &[],
         )
         .expect("complete recording");
+        assert!(d.commands[0].output.is_some());
         let (seen, text) = d
             .chunks
             .iter()
@@ -2216,6 +2304,12 @@ mod tests {
         );
         let partial = render(&terminal, &[before, after], &[Id::from_u128(3)], &[], &[])
             .expect("recording with expiry");
+        assert!(
+            partial
+                .commands
+                .iter()
+                .all(|command| command.output.is_none())
+        );
         assert!(
             partial
                 .chunks

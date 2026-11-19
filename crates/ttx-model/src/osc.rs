@@ -3,6 +3,8 @@
 //! (working directory). State carries across feeds, so a marker split
 //! between two driver writes is still seen; [`Scanner::reset`] after a gap.
 
+use crate::Coord;
+
 /// Longest OSC body kept; longer ones (an image, a clipboard paste) are
 /// skipped whole.
 const MAX_BODY: usize = 64 * 1024;
@@ -28,6 +30,8 @@ pub struct Scanner {
     state: State,
     body: Vec<u8>,
     overflow: bool,
+    escape: Option<Coord>,
+    opening: Option<Coord>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -48,13 +52,39 @@ impl Scanner {
     /// Scan `data`; `found` gets each mark with the index of the byte that
     /// ended its sequence.
     pub fn feed(&mut self, data: &[u8], mut found: impl FnMut(usize, Mark)) {
+        self.feed_inner(data, None, |end, _, mark| found(end, mark));
+    }
+
+    /// Report the opening escape coordinate even when the mark spans outputs.
+    pub fn feed_at(
+        &mut self,
+        data: &[u8],
+        start: Coord,
+        found: impl FnMut(usize, Option<Coord>, Mark),
+    ) {
+        self.feed_inner(data, Some(start), found);
+    }
+
+    fn feed_inner(
+        &mut self,
+        data: &[u8],
+        start: Option<Coord>,
+        mut found: impl FnMut(usize, Option<Coord>, Mark),
+    ) {
         for (i, &b) in data.iter().enumerate() {
+            if b == 0x1b {
+                self.escape = start.and_then(|at| {
+                    let byte = at.byte.checked_add(u32::try_from(i).ok()?)?;
+                    Some(Coord { byte, ..at })
+                });
+            }
             self.state = match (self.state, b) {
                 (State::Ground, 0x1b) => State::Esc,
                 (State::Ground, _) => State::Ground,
-                (State::Esc, b']') => {
+                (State::Esc | State::OscEsc, b']') => {
                     self.body.clear();
                     self.overflow = false;
+                    self.opening = self.escape;
                     State::Osc
                 }
                 (State::Esc, b'P' | b'X' | b'^' | b'_') => State::Str,
@@ -84,11 +114,6 @@ impl Scanner {
                 }
                 // ESC then anything else ends the OSC unterminated and
                 // starts a new escape.
-                (State::OscEsc, b']') => {
-                    self.body.clear();
-                    self.overflow = false;
-                    State::Osc
-                }
                 (State::OscEsc, 0x1b) => State::Esc,
                 (State::OscEsc, _) => State::Ground,
                 (State::Str, 0x1b) => State::StrEsc,
@@ -105,12 +130,12 @@ impl Scanner {
         *self = Scanner::default();
     }
 
-    fn dispatch(&mut self, at: usize, found: &mut impl FnMut(usize, Mark)) {
+    fn dispatch(&mut self, at: usize, found: &mut impl FnMut(usize, Option<Coord>, Mark)) {
         if self.overflow {
             return;
         }
         if let Some(mark) = parse(&self.body) {
-            found(at, mark);
+            found(at, self.opening, mark);
         }
     }
 }

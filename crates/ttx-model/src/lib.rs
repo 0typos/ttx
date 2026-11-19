@@ -27,7 +27,7 @@ pub use osc::{Mark, Scanner};
 use ttx_id::Id;
 
 /// Bump when derivation changes what it produces from the same evidence.
-pub const RULE_VERSION: u32 = 5;
+pub const RULE_VERSION: u32 = 6;
 
 /// Foreground commands whose far side is across a network hop: a return
 /// while one holds the foreground is a remote command (DISCOVERY, Relay
@@ -82,6 +82,30 @@ pub struct Coord {
     pub segment: Id,
     pub offset: u64,
     pub byte: u32,
+}
+
+/// The exact half-open byte range for the output of a completed command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputBounds {
+    pub from: Coord,
+    pub to: Coord,
+    /// Segments containing the beginning and confirmation of the boundary evidence.
+    pub first_witness: Id,
+    pub last_witness: Id,
+}
+
+impl OutputBounds {
+    /// Keep a range only if its coordinates are ordered in the recording.
+    pub fn new(from: Coord, to: Coord, first_witness: Id, last_witness: Id) -> Option<Self> {
+        (first_witness <= from.segment && from <= to && to.segment <= last_witness).then_some(
+            Self {
+                from,
+                to,
+                first_witness,
+                last_witness,
+            },
+        )
+    }
 }
 
 /// Derivation method, weakest first (decision 25f's vocabulary).
@@ -141,6 +165,8 @@ pub struct Command {
     pub start_ns: u64,
     /// `None` while running, or when the end was never seen.
     pub end_ns: Option<u64>,
+    /// Present when raw evidence established both output endpoints.
+    pub output: Option<OutputBounds>,
     pub text: Option<String>,
     /// As the shell reported it (OSC 133 D), not a wait status.
     pub exit: Option<i32>,
@@ -157,6 +183,7 @@ pub struct Deriver {
     terminal: Id,
     cwd: Option<String>,
     open: Option<Command>,
+    open_witness: Option<Id>,
     /// Submissions not yet claimed by a command, oldest first (indices
     /// into `submissions`).
     unclaimed: std::collections::VecDeque<usize>,
@@ -206,6 +233,7 @@ impl Deriver {
             terminal,
             cwd: None,
             open: None,
+            open_witness: None,
             unclaimed: std::collections::VecDeque::new(),
             awaiting: None,
             claims: Vec::new(),
@@ -329,6 +357,11 @@ impl Deriver {
     }
 
     pub fn mark(&mut self, at: Coord, unix_ns: u64, mark: Mark) {
+        self.mark_at(at, None, unix_ns, mark);
+    }
+
+    /// Derive a marker using its terminal byte for identity and opening for clipping.
+    pub fn mark_at(&mut self, at: Coord, opening: Option<Coord>, unix_ns: u64, mark: Mark) {
         if !matches!(mark, Mark::Cwd(_)) {
             if !self.marked {
                 self.marked_by_child = self
@@ -341,6 +374,7 @@ impl Deriver {
             Mark::Executed { cmdline } => {
                 self.ran_since_b = true;
                 self.close(unix_ns, None);
+                self.open_witness = opening.map(|opening| opening.segment);
                 self.job = None;
                 self.job_execs = 0;
                 self.lead = None;
@@ -354,6 +388,7 @@ impl Deriver {
                     start: at,
                     start_ns: unix_ns,
                     end_ns: None,
+                    output: None,
                     text,
                     exit: None,
                     cwd: self.cwd.clone(),
@@ -362,7 +397,12 @@ impl Deriver {
                     principal: sub.and_then(|s| s.principal.clone()),
                 });
             }
-            Mark::Finished { exit } => self.close(unix_ns, exit),
+            Mark::Finished { exit } => {
+                if let (Some(_), Some(opening)) = (exit, opening) {
+                    self.set_output_bounds(Method::Osc133, opening, at.segment);
+                }
+                self.close(unix_ns, exit);
+            }
             // A new prompt without a D: the command ended unreported.
             // Returns still unclaimed were continuation lines (PS2,
             // heredoc), input to the command that ran, or typeahead, which
@@ -400,12 +440,14 @@ impl Deriver {
     /// direct execution): a command, exact from its start.
     pub fn executed(&mut self, at: Coord, unix_ns: u64, argv: &[String], cwd: &str) {
         self.close(unix_ns, None);
+        self.open_witness = Some(at.segment);
         self.claims.push(None);
         self.open = Some(Command {
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
             end_ns: None,
+            output: None,
             text: Some(shell_words(argv)),
             exit: None,
             cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
@@ -417,11 +459,19 @@ impl Deriver {
 
     /// The program the recorder started ended with this wait status.
     pub fn exited(&mut self, unix_ns: u64, status: i32) {
+        self.exited_at(None, unix_ns, status);
+    }
+
+    /// Close a direct execution at its exit frame, when that coordinate is known.
+    pub fn exited_at(&mut self, at: Option<Coord>, unix_ns: u64, status: i32) {
         if self
             .open
             .as_ref()
             .is_some_and(|c| c.method == Method::ExecArgv)
         {
+            if let Some(at) = at {
+                self.set_output_bounds(Method::ExecArgv, at, at.segment);
+            }
             self.close(unix_ns, Some(exit_code(status)));
         }
     }
@@ -471,6 +521,7 @@ impl Deriver {
             start: at,
             start_ns: unix_ns,
             end_ns: None,
+            output: None,
             text: None,
             exit: None,
             cwd: self.cwd.clone(),
@@ -563,6 +614,7 @@ impl Deriver {
                 let c = self.commands.remove(i);
                 let prev = &mut self.commands[i - 1];
                 prev.end_ns = c.end_ns;
+                prev.output = None;
                 prev.exit = c.exit.or(prev.exit);
                 if let Some(t) = c.text {
                     let joined = prev.text.take().map_or(t.clone(), |p| format!("{p}\n{t}"));
@@ -597,6 +649,7 @@ impl Deriver {
                         let c = &mut self.commands[i];
                         let taken = (c.end_ns, c.exit, c.cwd.clone());
                         c.end_ns = Some(sub.unix_ns);
+                        c.output = None;
                         c.exit = None;
                         taken
                     }
@@ -607,6 +660,7 @@ impl Deriver {
                     start: at,
                     start_ns: sub.unix_ns,
                     end_ns,
+                    output: None,
                     text: sub.text.clone(),
                     exit,
                     cwd,
@@ -624,11 +678,31 @@ impl Deriver {
         }
     }
 
+    /// Capture output between matching explicit boundaries. Keep the command ID anchored
+    /// on the terminator of C, while output starts immediately after that byte.
+    fn set_output_bounds(&mut self, method: Method, to: Coord, last_witness: Id) {
+        let (Some(command), Some(first_witness)) = (self.open.as_mut(), self.open_witness) else {
+            return;
+        };
+        if command.method != method {
+            return;
+        }
+        let mut from = command.start;
+        if method == Method::Osc133 {
+            let Some(byte) = from.byte.checked_add(1) else {
+                return;
+            };
+            from.byte = byte;
+        }
+        command.output = OutputBounds::new(from, to, first_witness, last_witness);
+    }
+
     /// End the open command; `exit` overrides one already known. A weak
     /// command takes its job's exit only when the job was one process: a
     /// pipeline's status is its last member's, which exec order cannot
     /// tell.
     fn close(&mut self, unix_ns: u64, exit: Option<i32>) {
+        self.open_witness = None;
         if let Some(mut c) = self.open.take() {
             c.end_ns = Some(unix_ns);
             // A shell's own report wins; without one, the exit frames.
