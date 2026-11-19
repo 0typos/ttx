@@ -212,6 +212,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         last_keyboard: false,
         typed_at: None,
         paused: false,
+        resume_output: ResumeOutput::default(),
     };
     let status = match raw {
         Ok(_raw) => relay.run(pid, &wake),
@@ -244,6 +245,9 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
         exit_code: status,
     })));
+    if let Some(control) = &relay.control {
+        control.finish_output();
+    }
     finish_spool(relay.spool, spool_root);
     Ok(exit_code(status))
 }
@@ -286,6 +290,7 @@ struct Relay {
     typed_at: Option<u64>,
     /// Untracked by the daemon: bytes are relayed but not recorded.
     paused: bool,
+    resume_output: ResumeOutput,
     /// Input admitted but not yet taken by the slave.
     pending: Vec<u8>,
     /// Capture-health notices to show at a clear prompt.
@@ -402,17 +407,21 @@ impl Relay {
                         self.note_state();
                         self.line.output(&buf[..n]);
                         self.last_output = std::time::Instant::now();
-                        if !write_all(1, &buf[..n]) {
-                            // The outer terminal is gone; closing the master
-                            // hangs up the command.
-                            break;
-                        }
-                        if !self.paused {
+                        let master = self.master();
+                        if self.resume_output.accepts(self.paused, master) {
+                            if let Some(control) = &self.control {
+                                control.publish_output(&buf[..n]);
+                            }
                             self.spool.record(frame(Body::Output(v1::Output {
                                 data: buf[..n].to_vec(),
                                 total: u32::try_from(n).unwrap_or(u32::MAX),
                                 ..v1::Output::default()
                             })));
+                        }
+                        if !write_all(1, &buf[..n]) {
+                            // The outer terminal is gone; closing the master
+                            // hangs up the command.
+                            break;
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -529,6 +538,10 @@ impl Relay {
                         ..v1::Marker::default()
                     })));
                     self.paused = pause;
+                    if !pause {
+                        let master = self.master();
+                        self.resume_output.begin(master);
+                    }
                 }
                 true
             }
@@ -702,6 +715,62 @@ impl Relay {
                 self.spool.record(frame(Body::State(state)));
             }
         }
+    }
+}
+
+/// Withhold any output already waiting on the master when capture resumes.
+#[derive(Default)]
+pub(crate) struct ResumeOutput(bool);
+
+impl ResumeOutput {
+    /// Establish the boundary while the proxy still owns the pause.
+    pub(crate) fn begin(&mut self, master: RawFd) {
+        self.0 = !master_empty(master);
+    }
+
+    /// Test after a read. The last block of the backlog remains withheld.
+    pub(crate) fn accepts(&mut self, paused: bool, master: RawFd) -> bool {
+        if paused {
+            return false;
+        }
+        if !self.0 {
+            return true;
+        }
+        self.0 = !master_empty(master);
+        false
+    }
+}
+
+/// An empty master is the boundary after which newly read output may be captured.
+fn master_empty(master: RawFd) -> bool {
+    let mut fd = pollfd(master, libc::POLLIN);
+    // SAFETY: a valid pollfd and a zero timeout.
+    (unsafe { libc::poll(&raw mut fd, 1, 0) }) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn resumed_capture_waits_until_the_already_queued_blocks_have_drained() {
+        let (mut writer, mut master) = UnixStream::pair().expect("output pair");
+        writer
+            .write_all(b"paused")
+            .expect("queue bytes while paused");
+        let mut gate = ResumeOutput::default();
+        gate.begin(master.as_raw_fd());
+        let mut block = [0; 3];
+        for expected in [b"pau", b"sed"] {
+            master.read_exact(&mut block).expect("read queued bytes");
+            assert_eq!(&block, expected);
+            assert!(!gate.accepts(false, master.as_raw_fd()));
+        }
+        writer.write_all(b"new").expect("new output");
+        master.read_exact(&mut block).expect("read new bytes");
+        assert!(gate.accepts(false, master.as_raw_fd()));
     }
 }
 

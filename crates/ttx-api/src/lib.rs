@@ -36,6 +36,11 @@ pub mod proxy {
     /// A recorded terminal's 16-byte id. An unrecorded terminal closes
     /// the connection without returning an id.
     pub const RECORDING_ID: u8 = b'i';
+    /// Subscribe to output. After byte 1, each frame is a little-endian
+    /// length and its data. A zero length marks orderly completion.
+    pub const WATCH_OUTPUT: u8 = b'o';
+    /// Maximum payload of one live output frame.
+    pub const LIVE_BLOCK: usize = 64 * 1024;
 
     pub fn name(proxy_pid: u32) -> String {
         format!("ttx-proxy-{proxy_pid}")

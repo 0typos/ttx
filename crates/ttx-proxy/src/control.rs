@@ -2,7 +2,7 @@
 //! human's authority is attested by the proxy"). An abstract unix socket
 //! named `ttx-proxy-<pid>`, served only to root (the daemon), with one
 //! request per connection: a byte naming the operation and a little-endian
-//! u32 argument, answered with one byte.
+//! u32 argument. Most replies are one byte.
 //!
 //! - `a <pid>`: attest. 1 when `pid` is in the owned terminal's foreground
 //!   and the terminal's most recent input came from the keyboard, so a
@@ -10,11 +10,13 @@
 //!   (a queued line, an agent's `ttx run`, a background job).
 //! - `p 0` / `r 0`: the daemon untracked or re-tracked this terminal; the
 //!   proxy stops or resumes its own spool and marks the change in it.
+//! - `o 0`: subscribe to framed live output after a positive reply.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, PAUSE, RESUME, name};
@@ -22,7 +24,11 @@ pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, PAUSE, RESUME, name};
 pub struct Control {
     listener: UnixListener,
     recording: Option<[u8; 16]>,
+    watchers: Mutex<Vec<UnixStream>>,
 }
+
+/// Root's subscriptions to a proxy are bounded independently of the daemon.
+const MAX_WATCHERS: usize = 4;
 
 impl Control {
     pub fn open() -> std::io::Result<Control> {
@@ -37,6 +43,7 @@ impl Control {
         Ok(Control {
             listener,
             recording,
+            watchers: Mutex::default(),
         })
     }
 
@@ -66,10 +73,61 @@ impl Control {
                 }
                 continue;
             }
+            if req[0] == ttx_api::proxy::WATCH_OUTPUT {
+                self.watch_output(s);
+                continue;
+            }
             let arg = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
             let yes = answer(req[0], arg);
             let _ = s.write_all(&[u8::from(yes)]);
         }
+    }
+
+    /// Admit a root peer to future output only, pruning disconnected peers.
+    fn watch_output(&self, mut socket: UnixStream) {
+        let mut watchers = self.watchers();
+        watchers.retain_mut(|watcher| {
+            matches!(
+                watcher.read(&mut [0; 1]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+            )
+        });
+        let accepted = self.recording.is_some() && watchers.len() < MAX_WATCHERS;
+        if socket.set_nonblocking(true).is_ok()
+            && socket.write_all(&[u8::from(accepted)]).is_ok()
+            && accepted
+        {
+            watchers.push(socket);
+        }
+    }
+
+    /// Forward output without delaying the terminal for a slow peer.
+    pub fn publish_output(&self, bytes: &[u8]) {
+        let mut watchers = self.watchers();
+        if watchers.is_empty() {
+            return;
+        }
+        let mut frame = Vec::with_capacity(bytes.len().min(ttx_api::proxy::LIVE_BLOCK) + 4);
+        for data in bytes.chunks(ttx_api::proxy::LIVE_BLOCK) {
+            frame.clear();
+            frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            frame.extend_from_slice(data);
+            watchers.retain_mut(|s| s.write(&frame).is_ok_and(|n| n == frame.len()));
+        }
+    }
+
+    /// Close watchers after the terminal's final output.
+    pub fn finish_output(&self) {
+        for mut s in self.watchers().drain(..) {
+            let _ = s.write_all(&0u32.to_le_bytes());
+        }
+    }
+
+    /// Access the nonblocking sockets without changing Control's thread traits.
+    fn watchers(&self) -> MutexGuard<'_, Vec<UnixStream>> {
+        self.watchers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -180,6 +238,51 @@ mod tests {
         let mut b = [0u8; 1];
         // Dropped unanswered: the read sees a close or a reset, no byte.
         assert!(!matches!(s.read(&mut b), Ok(1)));
+    }
+
+    fn watch_control(test: &str) -> Control {
+        let addr =
+            SocketAddr::from_abstract_name(format!("ttx-watch-{test}-{}", std::process::id()))
+                .expect("address");
+        Control {
+            listener: UnixListener::bind_addr(&addr).expect("listen"),
+            recording: Some([1; 16]),
+            watchers: Mutex::default(),
+        }
+    }
+
+    #[test]
+    fn live_output_starts_at_subscription_and_has_an_orderly_end() {
+        let control = watch_control("framing");
+        control.publish_output(b"old bytes");
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        reader
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("deadline");
+        control.watch_output(writer);
+        control.publish_output(b"new");
+        control.finish_output();
+        let mut wire = Vec::new();
+        reader.read_to_end(&mut wire).expect("watch stream");
+        assert_eq!(wire, b"\x01\x03\0\0\0new\0\0\0\0");
+    }
+
+    #[test]
+    fn live_output_disconnects_an_observer_that_stops_reading() {
+        let control = watch_control("stalled");
+        let (writer, _stalled) = UnixStream::pair().expect("socket pair");
+        control.watch_output(writer);
+        let payload = vec![b'x'; ttx_api::proxy::LIVE_BLOCK];
+        for _ in 0..256 {
+            control.publish_output(&payload);
+            if control.watchers().is_empty() {
+                break;
+            }
+        }
+        assert!(
+            control.watchers().is_empty(),
+            "a stalled watcher was disconnected"
+        );
     }
 
     #[test]

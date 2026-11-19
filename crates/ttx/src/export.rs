@@ -59,7 +59,7 @@ fn export_store(recording: &str, segment: Option<&str>, offset: Option<u64>) -> 
     let request = ExportStoreRequest {
         recording: recording.to_owned(),
         segment: segment.map(str::to_owned),
-        token: crate::client::history_token()?,
+        token: crate::client::optional_grant()?,
         offset,
     };
     crate::client::with_daemon(async move |mut client| {

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use ttx_api::v1::WatchLiveRequest;
 use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
 use ttx_log::Reader;
 
 pub fn attach(args: &[String]) -> anyhow::Result<()> {
@@ -16,9 +18,12 @@ pub fn attach(args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("usage: ttx attach <terminal id>   (a terminal of yours under ttx shell)");
     };
     let id = id
-        .parse::<ttx_id::Id>()
-        .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?
-        .to_string();
+        .parse::<Id>()
+        .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
+    if let Some(token) = crate::client::optional_grant()? {
+        return attach_granted(id, token);
+    }
+    let id = id.to_string();
     let dir = crate::shell::spool_dir()?.join(&id);
     let found = segments(&dir);
     anyhow::ensure!(!found.is_empty(), "no recording {id} in {}", dir.display());
@@ -60,6 +65,33 @@ pub fn attach(args: &[String]) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Print the authorized proxy stream. Only the observer's stdout is used.
+fn attach_granted(id: Id, token: String) -> anyhow::Result<()> {
+    crate::client::with_daemon(async move |mut daemon| {
+        let response = daemon
+            .watch_live(WatchLiveRequest {
+                recording: id.to_bytes().to_vec(),
+                token,
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        let mut stream = response.into_inner();
+        eprintln!("ttx: attached to {id}, from now on (observe only; Ctrl-C leaves)");
+        let out = std::io::stdout();
+        let mut out = out.lock();
+        while let Some(chunk) = stream
+            .message()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?
+        {
+            out.write_all(&chunk.data)?;
+            out.flush()?;
+        }
+        eprintln!("\r\nttx: {id} has ended");
+        Ok(())
+    })
 }
 
 fn segments(dir: &Path) -> Vec<PathBuf> {

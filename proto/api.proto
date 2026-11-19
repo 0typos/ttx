@@ -52,6 +52,8 @@ service Ttxd {
   rpc SearchGrantedStore(SearchGrantedStoreRequest) returns (SearchStoreReply);
   // List derived commands with the same authority as a store search.
   rpc ListStoreCommands(ListStoreCommandsRequest) returns (ListStoreCommandsReply);
+  // Observe new output of the owned recording named by a live l grant.
+  rpc WatchLive(WatchLiveRequest) returns (stream LiveOutput);
   // Export retained history with the same authority as a store search.
   rpc ExportStore(ExportStoreRequest) returns (stream ExportStoreChunk);
   // Queue a spool directory for mirroring after its proxy flushes.
@@ -81,6 +83,15 @@ message ListStoreCommandsRequest {
   uint32 limit = 1;
   // If present, authorize only this live read grant.
   optional string token = 2;
+}
+
+message WatchLiveRequest {
+  bytes recording = 1;
+  string token = 2;
+}
+
+message LiveOutput {
+  bytes data = 1;
 }
 
 message ListStoreCommandsReply {

@@ -1,5 +1,8 @@
 //! Questions to a `ttx` proxy over its control socket (`ttx_api::proxy`).
 
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 /// Ask the `ttx` proxy `pid` over its control socket; `None` when nobody
@@ -16,10 +19,33 @@ pub fn recording_id(pid: u32) -> Option<ttx_id::Id> {
     request(pid, ttx_api::proxy::RECORDING_ID, 0).map(ttx_id::Id::from_bytes)
 }
 
+/// Subscribe to the proxy's next output on a nonblocking socket.
+pub fn watch_output(pid: u32) -> Option<UnixStream> {
+    let mut socket = open_verified(pid)?;
+    let op = ttx_api::proxy::WATCH_OUTPUT;
+    socket.write_all(&[op, 0, 0, 0, 0]).ok()?;
+    let mut ready = [0u8; 1];
+    socket.read_exact(&mut ready).ok()?;
+    if ready != [1] {
+        return None;
+    }
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
+}
+
 /// Exchange one fixed-size request and reply with the named proxy.
 fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let mut s = open_verified(pid)?;
+    let mut req = [op, 0, 0, 0, 0];
+    req[1..].copy_from_slice(&arg.to_le_bytes());
+    s.write_all(&req).ok()?;
+    let mut answer = [0u8; N];
+    s.read_exact(&mut answer).ok()?;
+    Some(answer)
+}
+
+/// Connect to the proxy by its kernel-authenticated peer PID.
+fn open_verified(pid: u32) -> Option<UnixStream> {
     let name = ttx_api::proxy::name(pid);
     // SAFETY: plain socket(2); the fd is owned below.
     let fd = unsafe {
@@ -76,14 +102,9 @@ fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
     if rc != 0 || u32::try_from(cred.pid).ok() != Some(pid) {
         return None;
     }
-    let mut s = std::os::unix::net::UnixStream::from(fd);
+    let s = UnixStream::from(fd);
     s.set_nonblocking(false).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(150))).ok()?;
     s.set_write_timeout(Some(Duration::from_millis(150))).ok()?;
-    let mut req = [op, 0, 0, 0, 0];
-    req[1..].copy_from_slice(&arg.to_le_bytes());
-    s.write_all(&req).ok()?;
-    let mut answer = [0u8; N];
-    s.read_exact(&mut answer).ok()?;
-    Some(answer)
+    Some(s)
 }

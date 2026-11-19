@@ -1,17 +1,19 @@
 //! The control API server: tonic over a Unix socket on its own thread with
 //! its own tokio runtime, so the drain loop stays a plain blocking loop.
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
@@ -19,11 +21,11 @@ use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
     DeleteRecordingReply, DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest,
     HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply,
-    ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply,
+    ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply,
     PreemptLockRequest, QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply,
     ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest,
     SearchStoreReply, SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
-    WatchHealthRequest,
+    WatchHealthRequest, WatchLiveRequest,
 };
 
 use ttx_frame::{Message, v1 as frame};
@@ -82,38 +84,51 @@ pub struct Tracking {
 const HISTORY_INPUT: usize = 8 << 20;
 const HISTORY_OUTPUT: usize = 4 << 20;
 
-/// History children running per uid: each is a process.
-static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, usize>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Concurrent history children and live subscribers have independent budgets.
+static HISTORY_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+static LIVE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 const HISTORY_PER_UID: usize = 2;
-/// And in all: each runs a process and a blocking thread.
 const HISTORY_CHILDREN: usize = 6;
+const LIVE_PER_UID: usize = 2;
+const LIVE_STREAMS: usize = 16;
 
-/// A history child's place under the per-uid cap.
-struct HistorySlot(u32);
+/// One UID's place under a resource budget.
+struct UserSlot {
+    counts: &'static Mutex<HashMap<u32, usize>>,
+    uid: u32,
+}
 
-impl HistorySlot {
-    fn take(uid: u32) -> Option<HistorySlot> {
-        let mut s = RUNNING
+impl UserSlot {
+    /// Reserve one place if both the caller and the daemon have room.
+    fn take(
+        counts: &'static Mutex<HashMap<u32, usize>>,
+        uid: u32,
+        per_uid: usize,
+        all: usize,
+    ) -> Option<Self> {
+        let mut active = counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let total: usize = s.values().sum();
-        let n = s.entry(uid).or_default();
-        if *n >= HISTORY_PER_UID || total >= HISTORY_CHILDREN {
+        let total: usize = active.values().sum();
+        if total >= all || active.get(&uid).copied().unwrap_or(0) >= per_uid {
             return None;
         }
-        *n += 1;
-        Some(HistorySlot(uid))
+        *active.entry(uid).or_default() += 1;
+        Some(Self { counts, uid })
     }
 }
 
-impl Drop for HistorySlot {
+impl Drop for UserSlot {
     fn drop(&mut self) {
-        let mut s = RUNNING
+        let mut active = self
+            .counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = s.get_mut(&self.0) {
-            *n = n.saturating_sub(1);
+        if let Some(count) = active.get_mut(&self.uid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.uid);
+            }
         }
     }
 }
@@ -567,6 +582,56 @@ async fn export_progress<T>(operation: impl Future<Output = T>) -> Result<T, Sta
         .map_err(|_| Status::deadline_exceeded("export stopped making progress"))
 }
 
+/// Forward a proxy stream with bounded backpressure and live grant checks.
+async fn stream_live(
+    mut socket: UnixStream,
+    tx: mpsc::Sender<Result<LiveOutput, Status>>,
+    error: mpsc::OwnedPermit<Result<LiveOutput, Status>>,
+    check: impl Fn() -> Result<(), Status>,
+) {
+    let output = async {
+        loop {
+            let len =
+                socket.read_u32_le().await.map_err(|_| {
+                    Status::data_loss("live proxy disconnected before the end marker")
+                })? as usize;
+            if len == 0 {
+                return Ok(());
+            }
+            if len > ttx_api::proxy::LIVE_BLOCK {
+                return Err(Status::data_loss("invalid live output frame"));
+            }
+            let mut data = vec![0; len];
+            socket
+                .read_exact(&mut data)
+                .await
+                .map_err(|_| Status::data_loss("live output frame was cut short"))?;
+            let permit = tokio::time::timeout(Duration::from_secs(2), tx.reserve())
+                .await
+                .map_err(|_| Status::data_loss("live observer fell behind"))?
+                .map_err(|_| Status::cancelled("live observer closed"))?;
+            check()?;
+            permit.send(Ok(LiveOutput { data }));
+        }
+    };
+    let idle_check = async {
+        let mut ticks = tokio::time::interval(Duration::from_millis(100));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            check()?;
+        }
+    };
+    let result = tokio::select! {
+        _ = tx.closed() => Ok(()),
+        result = output => result,
+        result = idle_check => result,
+    };
+    if let Err(status) = result {
+        error.send(Err(status));
+    }
+}
+
 /// Reuse a socket snapshot this young: every listing costs root a walk of
 /// every process's descriptors, and the socket is open to every user.
 const SNAPSHOT_TTL: Duration = Duration::from_secs(1);
@@ -634,7 +699,7 @@ impl Service {
         query: impl FnOnce(&Path, &Path) -> Result<T, Status> + Send + 'static,
     ) -> Result<Response<T>, Status> {
         let (binary, data) = self.history_store()?;
-        let slot = HistorySlot::take(uid)
+        let slot = UserSlot::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
             .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
         let reply = tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -1088,6 +1153,72 @@ impl Ttxd for Service {
         .await
     }
 
+    type WatchLiveStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<LiveOutput, Status>> + Send + 'static>,
+    >;
+
+    async fn watch_live(
+        &self,
+        request: Request<WatchLiveRequest>,
+    ) -> Result<Response<Self::WatchLiveStream>, Status> {
+        let (uid, _) = caller(&request)?;
+        let req = request.into_inner();
+        let id = <[u8; 16]>::try_from(req.recording.as_slice())
+            .map(Id::from_bytes)
+            .map_err(|_| Status::invalid_argument("the recording id is 16 bytes"))?;
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let binary = tracking
+            .search
+            .as_ref()
+            .map(|(binary, _)| binary.clone())
+            .or_else(crate::indexer::default_binary)
+            .ok_or_else(|| Status::unavailable("this daemon has no configured ttx proxy binary"))?;
+        let slot = UserSlot::take(&LIVE_RUNNING, uid, LIVE_PER_UID, LIVE_STREAMS)
+            .ok_or_else(|| Status::resource_exhausted("too many live observers"))?;
+        let grants = Arc::clone(&self.grants);
+        let (socket, slot, token) = tokio::task::spawn_blocking(move || {
+            let proxy = granted_proxy(&grants, &req.token, uid, 'l')?;
+            if proxy_recording(proxy, uid, &binary)? != id {
+                return Err(Status::permission_denied(
+                    "the grant is for another recording",
+                ));
+            }
+            let socket = crate::proxyctl::watch_output(proxy.pid)
+                .ok_or_else(|| Status::unavailable("the proxy did not accept a live observer"))?;
+            require_read_proxy(proxy, uid)?;
+            require_configured_proxy(proxy, &binary)?;
+            granted_proxy(&grants, &req.token, uid, 'l')?;
+            Ok((socket, slot, req.token))
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        let socket = UnixStream::from_std(socket).map_err(|e| Status::internal(e.to_string()))?;
+        let (tx, rx) = mpsc::channel(5);
+        let error = tx
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| Status::internal("cannot reserve a live error slot"))?;
+        let grants = Arc::clone(&self.grants);
+        let slot = Arc::new(slot);
+        let producer_slot = Arc::clone(&slot);
+        tokio::spawn(async move {
+            let _slot = producer_slot;
+            stream_live(socket, tx, error, || {
+                granted_proxy(&grants, &token, uid, 'l').map(|_| ())
+            })
+            .await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx).map(
+            move |item| {
+                let _slot = &slot;
+                item
+            },
+        ))))
+    }
+
     type ExportStoreStream = ReceiverStream<Result<ExportStoreChunk, Status>>;
 
     async fn export_store(
@@ -1108,7 +1239,7 @@ impl Ttxd for Service {
         }
         let selection = segment.map(|id| (id, req.offset));
         let (binary, data) = self.history_store()?;
-        let slot = HistorySlot::take(uid)
+        let slot = UserSlot::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
             .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
         let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
@@ -1450,26 +1581,37 @@ fn owner_history_scope(
     Ok(HistoryScope::Owner(uid))
 }
 
+/// Authorize a granted operation under the requested permission bit.
+fn granted_proxy(
+    grants: &Mutex<crate::grants::Grants>,
+    token: &str,
+    uid: u32,
+    bit: char,
+) -> Result<crate::grants::Proxy, Status> {
+    let grants = grants
+        .lock()
+        .map_err(|_| Status::internal("grants poisoned"))?;
+    let grant = grants
+        .usable(token, uid, now_unix_ns())
+        .map_err(Status::permission_denied)?;
+    if grant.any_proxy || !grant.bits.contains(bit) {
+        let message = if bit == 'l' {
+            "the grant does not allow live observation"
+        } else {
+            "the grant does not identify readable history"
+        };
+        return Err(Status::permission_denied(message));
+    }
+    Ok(grant.proxy)
+}
+
 /// Authorize read access with a grant bound to a live owned proxy.
 fn read_grant(
     grants: &Mutex<crate::grants::Grants>,
     token: &str,
     uid: u32,
 ) -> Result<crate::grants::Proxy, Status> {
-    let proxy = {
-        let grants = grants
-            .lock()
-            .map_err(|_| Status::internal("grants poisoned"))?;
-        let grant = grants
-            .usable(token, uid, now_unix_ns())
-            .map_err(Status::permission_denied)?;
-        if grant.any_proxy || !grant.bits.contains('r') {
-            return Err(Status::permission_denied(
-                "the grant does not identify readable history",
-            ));
-        }
-        grant.proxy
-    };
+    let proxy = granted_proxy(grants, token, uid, 'r')?;
     require_read_proxy(proxy, uid)?;
     Ok(proxy)
 }
@@ -1481,7 +1623,12 @@ fn grant_recording(
     uid: u32,
     binary: &Path,
 ) -> Result<Id, Status> {
-    let proxy = read_grant(grants, token, uid)?;
+    proxy_recording(granted_proxy(grants, token, uid, 'r')?, uid, binary)
+}
+
+/// Verify the proxy lifetime and binary around its recording lookup.
+fn proxy_recording(proxy: crate::grants::Proxy, uid: u32, binary: &Path) -> Result<Id, Status> {
+    require_read_proxy(proxy, uid)?;
     require_configured_proxy(proxy, binary)?;
     let id = crate::proxyctl::recording_id(proxy.pid)
         .ok_or_else(|| Status::failed_precondition("the proxy did not identify a recording"))?;
@@ -1663,6 +1810,35 @@ mod tests {
     use ttx_frame::v1;
 
     #[tokio::test]
+    async fn a_cut_live_frame_reports_loss_even_after_valid_output() {
+        let (socket, mut proxy) = UnixStream::pair().expect("socket pair");
+        proxy
+            .write_all(b"\x03\0\0\0one\x03\0\0\0x")
+            .await
+            .expect("proxy frames");
+        drop(proxy);
+        let (tx, mut rx) = mpsc::channel(2);
+        let error = tx
+            .clone()
+            .try_reserve_owned()
+            .expect("terminal status slot");
+        stream_live(socket, tx, error, || Ok(())).await;
+        assert_eq!(
+            rx.recv().await.expect("valid frame").expect("bytes").data,
+            b"one"
+        );
+        assert_eq!(
+            rx.recv()
+                .await
+                .expect("terminal status")
+                .expect_err("cut frame")
+                .code(),
+            tonic::Code::DataLoss
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_failed_export_reports_an_error_after_its_buffered_stdout() {
         let child = tokio::process::Command::new("/bin/sh")
             .args(["-c", "printf prefix; exit 7"])
@@ -1716,6 +1892,13 @@ mod tests {
         let (grant, token) = issue("r", proxy);
         assert_eq!(read_grant(&grants, &token, uid).expect("own read"), proxy);
         assert!(read_grant(&grants, &token, uid + 1).is_err());
+        assert!(granted_proxy(&grants, &token, uid, 'l').is_err());
+        let (_, observer) = issue("l", proxy);
+        assert_eq!(
+            granted_proxy(&grants, &observer, uid, 'l').expect("live observer"),
+            proxy
+        );
+        assert!(read_grant(&grants, &observer, uid).is_err());
         let (_, write_only) = issue("x", proxy);
         assert!(read_grant(&grants, &write_only, uid).is_err());
         let (_, stale) = issue(

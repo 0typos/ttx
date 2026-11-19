@@ -120,7 +120,7 @@ pub fn commands(args: &[String]) -> anyhow::Result<()> {
 
 /// List the newest commands from the daemon's authorized recording scope.
 fn commands_store() -> anyhow::Result<()> {
-    let token = crate::client::history_token()?;
+    let token = crate::client::optional_grant()?;
     let reply = crate::client::with_daemon(async move |mut client| {
         let response = client
             .list_store_commands(ttx_api::v1::ListStoreCommandsRequest { limit: 50, token })
@@ -479,7 +479,7 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
 fn search_store(words: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!words.is_empty(), "usage: ttx search --store <query>");
     let query = fts_query(words);
-    let token = crate::client::history_token()?;
+    let token = crate::client::optional_grant()?;
     let reply = crate::client::with_daemon(async move |mut c| {
         let r = if let Some(token) = token {
             c.search_granted_store(ttx_api::v1::SearchGrantedStoreRequest {

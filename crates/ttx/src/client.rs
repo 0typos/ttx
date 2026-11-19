@@ -22,8 +22,8 @@ pub(crate) fn with_daemon<T>(
     daemon_call(None, f)
 }
 
-/// The optional history grant. A malformed value must not broaden the request.
-pub(crate) fn history_token() -> anyhow::Result<Option<String>> {
+/// The optional bearer grant. A malformed value must not broaden the request.
+pub(crate) fn optional_grant() -> anyhow::Result<Option<String>> {
     std::env::var_os("TTX_GRANT")
         .map(|token| {
             token

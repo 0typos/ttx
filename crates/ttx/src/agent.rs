@@ -24,8 +24,8 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 
 use crate::shell::{
-    RawMode, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd, pts_index,
-    read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize, write, write_all,
+    RawMode, ResumeOutput, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd,
+    pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize, write, write_all,
 };
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
@@ -112,6 +112,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     let control = Control::open_with_recording(Some(id.to_bytes())).context("control socket")?;
     // Untracked, it relays without recording.
     let mut paused = false;
+    let mut resume_output = ResumeOutput::default();
     let mut running: Option<Running> = None;
     let mut pending: Vec<u8> = Vec::new();
     let mut stdin_open = true;
@@ -224,6 +225,9 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                             ..v1::Marker::default()
                         })));
                         paused = pause;
+                        if !pause {
+                            resume_output.begin(master.as_raw_fd());
+                        }
                     }
                     true
                 }
@@ -238,8 +242,8 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
             && n > 0
         {
             out(&buf[..n]);
-            if !paused {
-                record_output(&spool, &buf[..n]);
+            if resume_output.accepts(paused, master.as_raw_fd()) {
+                record_output(&spool, &control, &buf[..n]);
             }
         }
 
@@ -255,9 +259,11 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                 master.as_raw_fd(),
                 &mut buf,
                 &spool,
+                &control,
                 index,
                 &out,
                 paused,
+                &mut resume_output,
             );
         }
 
@@ -384,14 +390,17 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
             master.as_raw_fd(),
             &mut buf,
             &spool,
+            &control,
             index,
             &out,
             paused,
+            &mut resume_output,
         );
     }
     drop(slave);
     drop(master);
     drop(queue);
+    control.finish_output();
     finish_spool(spool, spool_root);
     Ok(0)
 }
@@ -407,9 +416,11 @@ fn finish(
     master: RawFd,
     buf: &mut [u8],
     spool: &Spool,
+    control: &Control,
     index: i32,
     out: &impl Fn(&[u8]),
     paused: bool,
+    resume_output: &mut ResumeOutput,
 ) {
     // Bounded: a writer that outlived the command and still holds the pty
     // must not hold the exit back.
@@ -417,8 +428,8 @@ fn finish(
         match read(master, buf) {
             Ok(n) if n > 0 => {
                 out(&buf[..n]);
-                if !paused {
-                    record_output(spool, &buf[..n]);
+                if resume_output.accepts(paused, master) {
+                    record_output(spool, control, &buf[..n]);
                 }
             }
             _ => break,
@@ -444,7 +455,8 @@ fn finish(
     );
 }
 
-fn record_output(spool: &Spool, data: &[u8]) {
+fn record_output(spool: &Spool, control: &Control, data: &[u8]) {
+    control.publish_output(data);
     spool.record(frame(Body::Output(v1::Output {
         data: data.to_vec(),
         total: u32::try_from(data.len()).unwrap_or(u32::MAX),

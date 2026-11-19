@@ -59,6 +59,9 @@ frame. Use `ttx export --store <recording key> > recording.cast` to export
 the whole recording with the same permissions. Play either with
 `asciinema play recording.cast`.
 
+A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
+Attach shows new terminal bytes as they arrive. Use export for an asciicast.
+
 Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
 also reports when preemption bars that grant from taking another lock.
 
