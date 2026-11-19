@@ -22,6 +22,7 @@ let socket = null;
 let reconnect = null;
 let socketDelay = 1000;
 let manageRetention = false;
+let focusAfterSignIn = false;
 let latest = null;
 let baseline = null;
 let dirty = false;
@@ -156,25 +157,62 @@ function renderTerminals(sessions) {
   liveTerminals = new Map(sessions.filter(item => item.recording).map(item => [
     item.recording, { ...item, managed: item.managed ?? previous.get(item.recording)?.managed },
   ]));
-  label("session-count", `${liveTerminals.size} active`);
-  byId("sessions").hidden = liveTerminals.size === 0;
-  label("session-empty", liveTerminals.size ? "" : "No active terminals with recordings yet.");
-  const body = byId("sessions").tBodies[0];
-  const focusedRecording = document.activeElement?.dataset.recording;
-  body.replaceChildren();
-  for (const item of liveTerminals.values()) {
-    const row = body.insertRow();
-    const title = `pts${item.tty}`;
-    const button = inspectButton(title, () => openTerminal(item.recording, title, true));
-    button.dataset.recording = item.recording;
-    row.insertCell().append(button);
-    if (focusedRecording === item.recording) button.focus({ preventScroll: true });
-    for (const value of [item.session ?? "Unknown", item.foreground ?? "Unknown", item.owner ?? "Unknown", item.paused ? "Paused or untracked" : "Tracking"]) {
-      row.insertCell().textContent = value;
-    }
+  label("session-count", liveTerminals.size);
+  label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
+  byId("browse-retained").hidden = liveTerminals.size > 0;
+  const list = byId("sessions");
+  const snapshot = JSON.stringify([...liveTerminals.values()]);
+  if (list.dataset.snapshot !== snapshot) {
+    list.dataset.snapshot = snapshot;
+    const focused = document.activeElement?.dataset.recording;
+    list.replaceChildren(...[...liveTerminals.values()].map(item => {
+      const title = `pts${item.tty}`;
+      const meta = [item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
+        item.owner == null ? null : `UID ${item.owner}`].filter(Boolean).join(" · ");
+      return sessionRow(item.recording, title, meta, item.paused ? "Paused" : "Live", true, item.paused);
+    }));
+    if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.recording === focused)?.focus({ preventScroll: true });
   }
   renderRecordings();
   updateFollowing();
+}
+
+function sessionRow(id, title, meta, state, live = false, paused = false) {
+  const row = document.createElement("li");
+  const button = document.createElement("button");
+  const heading = document.createElement("span");
+  const status = document.createElement("span");
+  const details = document.createElement("span");
+  button.type = "button";
+  button.className = "session-row";
+  button.dataset.recording = id;
+  button.onclick = () => openTerminal(id, live ? title : "Retained session", live, button);
+  heading.className = "session-row-title";
+  heading.textContent = title;
+  status.className = "meta session-row-state";
+  status.textContent = state;
+  if (live) status.setAttribute(paused ? "data-paused" : "data-live", "");
+  heading.append(status);
+  details.className = "meta";
+  details.textContent = meta;
+  button.append(heading, details);
+  row.append(button);
+  return row;
+}
+
+function markSession() {
+  for (const button of document.querySelectorAll(".session-row")) {
+    if (button.dataset.recording === activeTerminal?.id) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+  }
+}
+
+function showSessionList(retained) {
+  byId("active-list").hidden = retained;
+  byId("retained-list").hidden = !retained;
+  for (const button of document.querySelectorAll("[data-session-list]")) {
+    button.setAttribute("aria-pressed", String((button.dataset.sessionList === "retained") === retained));
+  }
 }
 
 function activeRecording(key) {
@@ -192,10 +230,12 @@ function renderRecordings() {
   const signature = JSON.stringify(rows);
   if (list.dataset.snapshot === signature) return;
   list.dataset.snapshot = signature;
-  entries(list, rows, item => [
-    item.recording,
-    [item.recording.startsWith("owned/") ? "Retained" : "Ended", timestamp(item.created_ms)].join(" · "),
-  ], item => () => openTerminal(item.recording, "Recorded session"));
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.recording;
+  list.replaceChildren(...rows.map(item => sessionRow(item.recording,
+    item.created_ms ? timestamp(item.created_ms) : item.recording,
+    item.created_ms ? item.recording : "", item.recording.startsWith("owned/") ? "Retained" : "Ended")));
+  if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.recording === focused)?.focus({ preventScroll: true });
+  markSession();
 }
 
 async function refreshRecordings(force = false) {
@@ -241,7 +281,7 @@ function commandEntries(id, commands) {
   entries(id, commands, (item) => [
     item.command ?? "Command text unavailable",
     [timestamp(item.started_ms), item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
-      item.directory, item.recording].filter(Boolean).join(" · "),
+      item.directory, id === "terminal-commands" ? null : item.recording].filter(Boolean).join(" · "),
   ], (item) => item.id && item.recording ? () => openCommand(item) : null);
 }
 
@@ -256,6 +296,8 @@ function entries(id, records, describe, action = () => null) {
     const primary = inspect ? inspectButton(name, inspect) : document.createElement("span");
     primary.textContent = name;
     if (inspect && record.id) {
+      item.classList.add("command-entry");
+      item.toggleAttribute("data-open", outputPanels.has(invocation(record)));
       primary.dataset.invocation = invocation(record);
       if (primary.dataset.invocation === focused) focusTarget = primary;
     }
@@ -268,14 +310,19 @@ function entries(id, records, describe, action = () => null) {
   focusTarget?.focus({ preventScroll: true });
 }
 
-async function openTerminal(id, title, live = false) {
+async function openTerminal(id, title, live, opener) {
   const request = ++terminalRequest;
-  const terminal = { id, recording: id, opener: document.activeElement };
+  const terminal = { id, recording: id, opener };
   activeTerminal = terminal;
   terminalPage = null;
   byId("terminal-detail").hidden = false;
-  label("terminal-detail-title", `${title} · Command history`);
-  byId("terminal-detail-title").focus();
+  byId("session-placeholder").hidden = true;
+  label("terminal-detail-title", title);
+  label("terminal-recording", "");
+  markSession();
+  const heading = byId("terminal-detail-title");
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
   label("terminal-history-status", "Loading indexed commands…");
   byId("terminal-replay").hidden = true;
   byId("older-terminal").hidden = true;
@@ -296,6 +343,7 @@ async function openTerminal(id, title, live = false) {
 }
 
 function loadTerminalPage(terminal) {
+  label("terminal-recording", terminal.recording);
   byId("terminal-replay").hidden = false;
   terminalPage = commandPage("terminal-commands", "terminal-history-status", "older-terminal", { recording: terminal.recording }, true);
   return terminalPage.load();
@@ -304,9 +352,11 @@ function loadTerminalPage(terminal) {
 function updateFollowing() {
   if (!activeTerminal) return;
   const terminal = activeRecording(activeTerminal.id);
+  markSession();
   const foreground = terminal?.foreground;
   const process = terminal ? (foreground ? `Foreground process · ${foreground}` : "Waiting for foreground activity") : "";
   if (byId("terminal-foreground").textContent !== process) label("terminal-foreground", process);
+  byId("terminal-follow").toggleAttribute("data-live", Boolean(terminal));
   label("terminal-follow", terminal ? "Following this session. Commands appear as the index updates."
     : "Viewing retained command history.");
 }
@@ -395,6 +445,7 @@ function loadHistory(query = "") {
 
 async function searchHistory(query) {
   const request = ++searchRequest;
+  byId("search-results").hidden = !query;
   byId("search-output").hidden = !query;
   byId("clear-search").hidden = !query;
   loadHistory(query);
@@ -413,9 +464,18 @@ async function searchHistory(query) {
       match.textContent = item.match;
       byId("output-matches").children[index].prepend(match);
     }
-    label("search-status", data.hits.length ? `${data.hits.length} matches shown` : "No indexed output matches.");
+    label("search-status", data.hits.length ? `${data.hits.length} ${data.hits.length === 1 ? "match" : "matches"} shown` : "No indexed output matches.");
   } catch (error) {
     if (request === searchRequest) label("search-status", error.message);
+  }
+}
+
+function updateOutputCount() {
+  const count = outputPanels.size;
+  byId("command-details").hidden = count === 0;
+  label("output-count", `${count} open`);
+  for (const button of document.querySelectorAll("[data-invocation]")) {
+    button.parentElement.toggleAttribute("data-open", outputPanels.has(button.dataset.invocation));
   }
 }
 
@@ -437,7 +497,7 @@ function openCommand(item) {
   element.querySelector(".play-command").onclick = () => openReplay(panel.item.recording, panel.item);
   element.querySelector(".play-session").onclick = () => openReplay(panel.item.recording);
   byId("output-panels").append(element);
-  byId("command-details").hidden = false;
+  updateOutputCount();
   element.querySelector(".command-input").focus();
   return refreshCommand(panel);
 }
@@ -445,9 +505,9 @@ function openCommand(item) {
 function closeCommand(panel) {
   outputPanels.delete(panel.id);
   panel.element.remove();
-  byId("command-details").hidden = outputPanels.size === 0;
+  updateOutputCount();
   const next = byId("output-panels").querySelector(".command-input");
-  const fallback = byId(activeTerminal ? "terminal-detail-title" : "refresh");
+  const fallback = byId("history").hidden ? byId(activeTerminal ? "terminal-detail-title" : "session-title") : byId("search-query");
   (panel.opener?.isConnected && !panel.opener.closest("[hidden]") ? panel.opener : next ?? fallback).focus();
 }
 
@@ -506,9 +566,28 @@ async function refreshOutputs(force) {
   }
 }
 
+function showView(focus = false) {
+  const requested = location.hash.slice(1);
+  const view = requested === "history" || requested === "storage" ? requested : "session-list";
+  for (const id of ["session-list", "history", "storage"]) byId(id).hidden = id !== view;
+  for (const link of byId("dashboard-nav").querySelectorAll("a")) {
+    if (link.hash === `#${view}`) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  const inspector = byId(view === "history" ? "search-inspector" : "session-inspector");
+  if (byId("command-details").parentElement !== inspector) {
+    inspector.append(byId("command-details"), byId("replay"));
+  }
+  if (view === "storage") closeReplay(false);
+  if (focus) {
+    byId(view).querySelector("h1").focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
+}
+
 function showConnection(error) {
   label("connection", error ? "Daemon unavailable" : manageRetention ? "Live · Manage retention" : "Live · Monitor");
-  byId("connection").classList.toggle("error-tone", Boolean(error));
+  byId("connection").dataset.state = error ? "error" : "live";
   byId("report-error").hidden = !error;
   if (error) {
     label("report-error", error);
@@ -561,6 +640,8 @@ function lock(message = "") {
   recordingLimit = null;
   recordingRows = [];
   liveTerminals.clear();
+  byId("sessions").replaceChildren();
+  delete byId("sessions").dataset.snapshot;
   byId("recording-query").value = "";
   renderRecordings();
   byId("terminal-detail").hidden = true;
@@ -568,20 +649,23 @@ function lock(message = "") {
   byId("output-panels").replaceChildren();
   byId("command-details").hidden = true;
   byId("dashboard").hidden = true;
-  byId("history-link").hidden = true;
+  byId("dashboard-nav").hidden = true;
+  byId("session-placeholder").hidden = false;
   byId("refresh").hidden = true;
   byId("sign-out").hidden = true;
   byId("approval").hidden = true;
   byId("unlock").hidden = false;
-  byId("connection").classList.remove("error-tone");
+  byId("connection").dataset.state = "locked";
   label("connection", "Locked");
   label("unlock-error", message);
+  byId("sign-in").focus();
 }
 
 function connect() {
   if (!key) return;
   byId("sign-in").disabled = true;
   label("connection", "Connecting…");
+  byId("connection").dataset.state = "pending";
   socket?.close();
   const connection = new WebSocket(`ws://${location.host}/api/events`);
   socket = connection;
@@ -596,7 +680,10 @@ function connect() {
     if (byId("dashboard").hidden) {
       byId("unlock").hidden = true;
       byId("dashboard").hidden = false;
-      byId("history-link").hidden = false;
+      byId("dashboard-nav").hidden = false;
+      showSessionList(false);
+      showView(focusAfterSignIn);
+      focusAfterSignIn = false;
       byId("refresh").hidden = false;
       byId("sign-out").hidden = false;
       byId("search-query").value = "";
@@ -613,6 +700,7 @@ function connect() {
     if (socket !== connection || !key) return;
     if (code === 1008) return lock("The session expired. Sign in again.");
     label("connection", "Reconnecting…");
+    byId("connection").dataset.state = "pending";
     byId("limit-fields").disabled = true;
     reconnect = setTimeout(connect, socketDelay);
     socketDelay = Math.min(socketDelay * 2, 15000);
@@ -659,7 +747,7 @@ function closeReplay(restoreFocus = true) {
   player = null;
   byId("player").replaceChildren();
   byId("replay").hidden = true;
-  if (restoreFocus && replayOpener?.isConnected) replayOpener.focus();
+  if (restoreFocus && replayOpener?.isConnected && !replayOpener.closest("[hidden]")) replayOpener.focus();
   replayOpener = null;
 }
 
@@ -679,6 +767,7 @@ byId("sign-in").addEventListener("click", async () => {
       });
       if (result.approved) {
         key = challenge.secret;
+        focusAfterSignIn = true;
         try { sessionStorage.setItem(sessionKey, key); } catch {}
         connect();
         return;
@@ -729,9 +818,20 @@ byId("close-terminal").addEventListener("click", () => {
   activeTerminal = terminalPage = null;
   terminalRequest++;
   byId("terminal-detail").hidden = true;
-  const button = [...byId("sessions").querySelectorAll("button")].find(button => button.dataset.recording === id);
-  (opener?.isConnected ? opener : button ?? byId("recording-query")).focus();
+  byId("session-placeholder").hidden = false;
+  markSession();
+  const buttons = [opener, ...document.querySelectorAll(".session-row")];
+  const visible = buttons.find(button => button?.isConnected && button.dataset.recording === id && !button.closest("[hidden]"));
+  (visible ?? document.querySelector("[data-session-list][aria-pressed=true]")).focus();
 });
+window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
+for (const button of document.querySelectorAll("[data-session-list]")) {
+  button.onclick = () => showSessionList(button.dataset.sessionList === "retained");
+}
+byId("browse-retained").onclick = () => {
+  showSessionList(true);
+  byId("recording-query").focus();
+};
 byId("recording-search").addEventListener("submit", event => {
   event.preventDefault();
   recordingQuery = byId("recording-query").value.trim();

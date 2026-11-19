@@ -145,16 +145,18 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-Sessions list inspectable active terminals and retained recordings. Open
-either to review its commands. An open active session follows foreground
-activity over the WebSocket and refreshes command history when the index
-commits new entries. The index normally runs once a minute. Select several
-commands to compare their outputs side by side. Use **Search command
-history** for cross-session queries. The latest eight system commands are
-at the bottom of the dashboard. Each command shows its
-recorded start and, when known, end time. Use **Replay command** to play its
-retained output, or **Replay session from start** to play the full retained
-cast in the browser. For recordings over 64 MiB, stream the cast using
+**Sessions** shows active terminals and retained recordings. Select a
+session to open its commands in the adjacent workspace. An open active
+session follows foreground activity over the WebSocket and refreshes
+history when the index commits new entries, normally once a minute.
+Select several commands to compare their outputs side by side. Use
+**Search** for cross-session queries and **Storage** for retention
+settings and capture notices. The latest eight system commands are at
+the bottom of **Sessions**.
+
+Each command shows its recorded start and, when known, end time. Use
+**Replay command** or **Replay session** to play the retained cast in the
+browser. For recordings over 64 MiB, stream the cast using
 `ttx export --store RECORDING`.
 
 Changes made through the dashboard apply at the next sweep and persist
