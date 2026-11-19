@@ -74,6 +74,13 @@ fn main() -> anyhow::Result<()> {
     let clock = Clock::now();
     // A store from an earlier run: its absence of a clean stop is news.
     let had_store = data_dir.join("host").exists();
+    // A second daemon must not touch the store before it owns the pins.
+    let _pins_lock = match opts.pin_dir.as_deref() {
+        Some(dir) => {
+            Some(lock_pins(Path::new(PIN_LOCK_DIR), dir).context("lock the pin directory")?)
+        }
+        None => None,
+    };
     let health = Arc::new(health::Health::new(format!(
         "{boot_id}/{}",
         health::unix_ns()
@@ -92,25 +99,16 @@ fn main() -> anyhow::Result<()> {
         }
         _ => {}
     }
-    if clean.is_none() {
-        store.forget_all().context("forget bindings")?;
-        if had_store {
-            health.emit(
-                "unclean-start",
-                1,
-                "ttxd did not stop cleanly last time: what it missed meanwhile shows as gaps",
-            );
-        }
+    if clean.is_none() && had_store {
+        stored(&mut store, Store::end_unclean).context("close recordings after an unclean stop")?;
+        health.emit(
+            "unclean-start",
+            1,
+            "ttxd did not stop cleanly last time: what it missed meanwhile shows as gaps",
+        );
     }
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
-    // Two daemons on one pin directory would drain each other's rings.
-    let _pins_lock = match opts.pin_dir.as_deref() {
-        Some(dir) => {
-            Some(lock_pins(Path::new(PIN_LOCK_DIR), dir).context("lock the pin directory")?)
-        }
-        None => None,
-    };
     let (mut cap, took_over) = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
@@ -396,7 +394,7 @@ fn main() -> anyhow::Result<()> {
         health.flush();
         if last_sync.elapsed() >= SYNC_EVERY {
             if store.in_outage() {
-                match store.try_recover(&mut totals) {
+                match recover_store(&mut store, &mut totals, &deleter) {
                     Ok(Some(lost)) => {
                         health.emit(
                             "storage-recovered",
@@ -447,7 +445,7 @@ fn main() -> anyhow::Result<()> {
     // A stop in an outage is not clean: the next start must not trust a
     // replay whose gap and releases never reached the disk.
     if store.in_outage() {
-        let _ = store.try_recover(&mut totals);
+        let _ = recover_store(&mut store, &mut totals, &deleter);
     }
     if store.in_outage() {
         eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
@@ -1048,6 +1046,20 @@ fn stored(
         }
         r => Ok(r?),
     }
+}
+
+/// Gap writes touch closed recordings. Keep eviction and deletion out of that pass.
+fn recover_store(
+    store: &mut Store,
+    w: &mut Written,
+    deleter: &delete::Deleter,
+) -> std::io::Result<Option<u64>> {
+    let _guard = match deleter.mirror.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+    };
+    store.try_recover(w)
 }
 
 /// The byte and meta drop counts a clean stop recorded.

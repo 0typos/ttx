@@ -1109,11 +1109,20 @@ pub(crate) fn host_facts(host: &Path) -> Host {
                     None => continue,
                 },
                 // Lost process events concern every bound terminal.
-                Some(Body::Gap(_)) => {
+                Some(Body::Gap(g)) => {
                     for terminal in bound.values() {
                         out.entry(terminal.clone())
                             .or_default()
                             .push((at, Fact::Gap));
+                    }
+                    if matches!(
+                        g.reason.as_str(),
+                        "process events lost"
+                            | "storage unavailable"
+                            | "unclean daemon stop (loss count unknown)"
+                    ) {
+                        released.extend(bound.drain().map(|(_, id)| id));
+                        orphans.clear();
                     }
                     continue;
                 }
@@ -1255,6 +1264,66 @@ mod tests {
             .map(|i| format!("line-{i}\r\n"))
             .collect::<String>()
             .into_bytes()
+    }
+
+    #[test]
+    fn pinned_process_facts_after_a_crash_belong_to_the_new_recording() {
+        let host = tempfile::tempdir().expect("host directory");
+        let mut writer = ttx_log::Writer::create(&host.path().join("host.seg"), Id::now())
+            .expect("host segment");
+        let mut append = |time, body| {
+            writer
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: time,
+                        unix_ns: time,
+                    }),
+                    body: Some(body),
+                }))
+                .expect("host frame");
+        };
+        let tty = v1::TtyRef {
+            tty_ptr: 17,
+            index: 3,
+        };
+        let terminal = |id: Id| {
+            Body::Terminal(v1::Terminal {
+                id: id.to_bytes().to_vec(),
+                tty: Some(tty),
+                ..Default::default()
+            })
+        };
+        let old = Id::from_u128(1);
+        let new = Id::from_u128(2);
+        append(1, terminal(old));
+        append(
+            10,
+            Body::Gap(v1::Gap {
+                reason: "unclean daemon stop (loss count unknown)".into(),
+                ..Default::default()
+            }),
+        );
+        append(
+            5,
+            Body::Exec(v1::Exec {
+                ctty: Some(tty),
+                process: Some(v1::Process::default()),
+                ..Default::default()
+            }),
+        );
+        append(6, terminal(new));
+        writer.sync().expect("sync");
+
+        let host = host_facts(host.path());
+        assert!(host.released.contains(&old.to_string()));
+        assert!(matches!(
+            host.facts[&old.to_string()].as_slice(),
+            [(10, Fact::Gap)]
+        ));
+        assert!(matches!(
+            host.facts[&new.to_string()].as_slice(),
+            [(5, Fact::Exec { .. })]
+        ));
     }
 
     #[test]

@@ -159,6 +159,9 @@ pub struct Store {
     /// Storage failing: since when, and how many records were dropped.
     /// Nothing is written meanwhile; the host's gap, synced, ends it.
     outage: Option<(v1::Time, u64)>,
+    /// Recordings still owed the storage outage gap.
+    interrupted: HashSet<Id>,
+    pending_crash: bool,
     /// Terminals the kernel made private since the mirror last heard.
     inherited: Vec<u64>,
     /// Terminals first seen since the drain loop last asked.
@@ -257,6 +260,8 @@ impl Store {
             ownerless: known.keys().copied().collect(),
             open_ids: Default::default(),
             outage: None,
+            interrupted: HashSet::new(),
+            pending_crash: false,
             inherited: Vec::new(),
             fresh: Vec::new(),
             known,
@@ -268,7 +273,9 @@ impl Store {
     /// go unwritten), and nothing is written until it has room again.
     pub fn enter_outage(&mut self) {
         if self.outage.is_none() {
+            self.interrupted.extend(self.known.values().map(|k| k.id));
             for (_, mut t) in self.terminals.drain() {
+                self.interrupted.insert(t.id);
                 let _ = t.segment.sync();
             }
             self.known.clear();
@@ -307,18 +314,61 @@ impl Store {
             return Ok(None);
         };
         self.host.sync()?;
-        self.host.append(&v1::Frame {
-            time: Some(self.clock.current()),
-            body: Some(Body::Gap(v1::Gap {
-                dropped: lost,
-                last: Some(since),
-                reason: STORAGE_GAP.into(),
-            })),
-        })?;
+        if self.pending_crash {
+            self.persist_crash_boundary()?;
+        }
+        let now = self.clock.current();
+        let terminal_gap = recovery_gap(
+            now,
+            Some(since),
+            lost,
+            "storage unavailable (host-wide record count)",
+        );
+        while let Some(&id) = self.interrupted.iter().next() {
+            self.record_boundary(id, &terminal_gap)?;
+            self.interrupted.remove(&id);
+        }
+        self.host
+            .append(&recovery_gap(now, Some(since), lost, STORAGE_GAP))?;
         self.host.sync()?;
         w.frames += 1;
         self.outage = None;
         Ok(Some(lost))
+    }
+
+    /// Close pre-crash recordings explicitly without reusing their tty bindings.
+    pub fn end_unclean(&mut self) -> io::Result<()> {
+        let host = self.root.join("host").join(&self.boot_id);
+        let recoverable = replay(&host, &self.boot_id, false).unwrap_or_default();
+        self.interrupted
+            .extend(recoverable.into_values().map(|k| k.id));
+        self.forget_all()?;
+        self.pending_crash = true;
+        self.persist_crash_boundary()
+    }
+
+    /// Make the crash boundary durable before accepting another binding.
+    fn persist_crash_boundary(&mut self) -> io::Result<()> {
+        let frame = recovery_gap(self.clock.current(), None, 0, UNCLEAN_GAP);
+        while let Some(&id) = self.interrupted.iter().next() {
+            self.record_boundary(id, &frame)?;
+            self.interrupted.remove(&id);
+        }
+        self.host.append(&frame)?;
+        self.host.sync()?;
+        self.pending_crash = false;
+        Ok(())
+    }
+
+    /// Append a discontinuity in its own segment without reopening the capture.
+    fn record_boundary(&self, id: Id, frame: &v1::Frame) -> io::Result<()> {
+        let dir = self.root.join("terminals").join(id.to_string());
+        if dir.is_dir() && !ttx_log::tombstone::is_tombstoned(&dir) {
+            let mut segment = Segment::open(&dir)?;
+            segment.append(frame)?;
+            segment.sync()?;
+        }
+        Ok(())
     }
 
     /// How many tty objects have an id to resume.
@@ -508,11 +558,11 @@ impl Store {
             }),
             ttx_bpf_event::KIND_CTTY => Body::Ctty(v1::Ctty { process, tty }),
             ttx_bpf_event::KIND_RELEASE => {
-                let mut id = self.known.remove(&ev.tty_ptr).map(|k| k.id);
-                if let Some(mut old) = self.terminals.remove(&ev.tty_ptr) {
+                if let Some(old) = self.terminals.get_mut(&ev.tty_ptr) {
                     old.segment.sync()?;
-                    id = Some(old.id);
                 }
+                let known = self.known.remove(&ev.tty_ptr).map(|k| k.id);
+                let id = self.terminals.remove(&ev.tty_ptr).map(|t| t.id).or(known);
                 let unknown = self.ownerless.remove(&ev.tty_ptr);
                 if let (Some(id), Some(o), false) = (id, self.owners.remove(&ev.tty_ptr), unknown)
                     && o.complete()
@@ -678,10 +728,9 @@ impl Store {
             .terminals
             .get(&h.tty_ptr)
             .is_some_and(|t| t.index != h.tty_index);
-        if reused {
-            if let Some(mut old) = self.terminals.remove(&h.tty_ptr) {
-                old.segment.sync()?;
-            }
+        if reused && let Some(old) = self.terminals.get_mut(&h.tty_ptr) {
+            old.segment.sync()?;
+            self.terminals.remove(&h.tty_ptr);
         }
         match self.terminals.entry(h.tty_ptr) {
             Entry::Occupied(entry) => {
@@ -690,7 +739,7 @@ impl Store {
                 Ok(terminal)
             }
             Entry::Vacant(entry) => {
-                let id = match self.known.remove(&h.tty_ptr) {
+                let id = match self.known.get(&h.tty_ptr) {
                     Some(known) if known.index == h.tty_index => {
                         w.terminals_resumed += 1;
                         known.id
@@ -723,6 +772,7 @@ impl Store {
                     segment.append(gap)?;
                     w.frames += 1;
                 }
+                self.known.remove(&h.tty_ptr);
                 self.fresh.push(h.tty_ptr);
                 Ok(entry.insert(Terminal {
                     id,
@@ -741,14 +791,15 @@ impl Store {
 /// a terminal id. A lost terminal frame costs a fresh id, but a lost release
 /// would resume a wrong one, so anything unreadable voids the whole replay.
 fn bindings(host: &Path, boot_id: &str) -> HashMap<u64, Known> {
-    replay(host, boot_id).unwrap_or_default()
+    replay(host, boot_id, true).unwrap_or_default()
 }
 
 /// Host gap reasons after which no binding holds: a release may be missing.
 const META_GAP: &str = "process events lost";
 const STORAGE_GAP: &str = "storage unavailable";
+const UNCLEAN_GAP: &str = "unclean daemon stop (loss count unknown)";
 
-fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
+fn replay(host: &Path, boot_id: &str, require_complete: bool) -> Option<HashMap<u64, Known>> {
     let mut known = HashMap::new();
     let Ok(entries) = fs::read_dir(host) else {
         return Some(known);
@@ -760,13 +811,22 @@ fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
             segments.push(path);
         }
     }
-    // Segment names order only to the millisecond, so order the events by
-    // their own stamps. A release from an earlier boot can only unbind.
+    // Read the physical stream in order to find the last crash boundary.
+    // Within that run, events are ordered by their kernel stamps.
+    segments.sort();
     // (when, tty, bound or released); tty 0 with a release: all of them.
     let mut events: Vec<(u64, u64, Option<Known>)> = Vec::new();
+    let mut complete = true;
     for path in segments {
-        for payload in ttx_log::Reader::open(&path).ok()? {
-            let frame = ttx_frame::decode(&payload.ok()?).ok()?;
+        let Ok(reader) = ttx_log::Reader::open(&path) else {
+            complete = false;
+            continue;
+        };
+        for payload in reader {
+            let Some(frame) = payload.ok().and_then(|p| ttx_frame::decode(&p).ok()) else {
+                complete = false;
+                break;
+            };
             let at = frame.time?.mono_ns;
             match frame.body {
                 Some(Body::Terminal(t)) if t.boot_id == boot_id => {
@@ -780,12 +840,20 @@ fn replay(host: &Path, boot_id: &str) -> Option<HashMap<u64, Known>> {
                 Some(Body::Release(release)) => {
                     events.push((at, release.tty?.tty_ptr, None));
                 }
-                Some(Body::Gap(g)) if g.reason == META_GAP || g.reason == STORAGE_GAP => {
+                // A pinned event read after this marker can predate the marker.
+                Some(Body::Gap(g)) if g.reason == UNCLEAN_GAP || g.reason == STORAGE_GAP => {
+                    events.clear();
+                    complete = true;
+                }
+                Some(Body::Gap(g)) if g.reason == META_GAP => {
                     events.push((at, 0, None));
                 }
                 _ => {}
             }
         }
+    }
+    if require_complete && !complete {
+        return None;
     }
     events.sort_by_key(|e| e.0);
     for (_, ptr, bound) in events {
@@ -823,12 +891,17 @@ fn input(h: &ByteHeader, data: &[u8], writer: Option<v1::Writer>, withheld: bool
 }
 
 fn gap(now: v1::Time, dropped: u64, last: Option<v1::Time>) -> v1::Frame {
+    recovery_gap(now, last, dropped, "ring overrun")
+}
+
+/// Construct a timed break in the evidence with the available loss count.
+fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &str) -> v1::Frame {
     v1::Frame {
         time: Some(now),
         body: Some(Body::Gap(v1::Gap {
             dropped,
             last,
-            reason: "ring overrun".into(),
+            reason: reason.into(),
         })),
     }
 }
@@ -1437,6 +1510,56 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_ends_the_old_recording_and_keeps_pinned_events_in_the_new_epoch() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut w = Written::default();
+        let boot = "boot";
+        let mut store = Store::open(root.path(), boot.into(), Clock::now()).expect("store");
+        let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        let old = store
+            .bytes(&h, b"a", &mut w)
+            .expect("before crash")
+            .expect("id");
+        store.sync().expect("sync");
+        drop(store);
+
+        use std::io::Write;
+        let host_dir = root.path().join("host").join(boot);
+        let seg = fs::read_dir(&host_dir)
+            .expect("host")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .expect("host segment");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(seg)
+            .expect("open tail")
+            .write_all(&[0])
+            .expect("torn tail");
+        let mut store = Store::open(root.path(), boot.into(), Clock::now()).expect("reopen");
+        assert_eq!(store.bindings(), 0, "strict replay rejects the torn tail");
+        store.end_unclean().expect("end old recording");
+        // A pinned event from while the daemon was down predates recovery.
+        let queued = header(0xabc, 3, PTY_TYPE_SLAVE, 2, 1);
+        let new = store
+            .bytes(&queued, b"b", &mut w)
+            .expect("drain")
+            .expect("id");
+        assert_ne!(old, new);
+        store.sync().expect("sync");
+        let old_dir = root.path().join("terminals").join(old.to_string());
+        assert!(
+            all_frames(&old_dir)
+                .iter()
+                .any(|f| matches!(&f.body, Some(Body::Gap(g)) if g.reason == UNCLEAN_GAP))
+        );
+        drop(store);
+        let resumed = Store::open(root.path(), boot.into(), Clock::now()).expect("reopen again");
+        assert_eq!(resumed.known.get(&0xabc).map(|k| k.id), Some(new));
+    }
+
+    #[test]
     fn a_full_disk_ends_terminals_drops_records_and_leaves_one_gap_once_synced() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
@@ -1449,7 +1572,9 @@ mod tests {
         store.sync().expect("sync");
 
         FAIL.with(|f| f.set(true));
-        let e = store.bytes(&h, b"b", &mut w).expect_err("disk full");
+        let e = store
+            .meta(&release(0xabc, 3), &mut w)
+            .expect_err("release sync finds disk full");
         assert!(storage_trouble(&e));
         store.enter_outage();
         store.lost_to_storage();
@@ -1476,6 +1601,8 @@ mod tests {
             .filter(|f| matches!(&f.body, Some(Body::Gap(g)) if g.reason == STORAGE_GAP))
             .collect();
         assert_eq!(gaps.len(), 1);
+        let old_dir = root.path().join("terminals").join(first.to_string());
+        assert!(all_frames(&old_dir).iter().any(|f| matches!(&f.body, Some(Body::Gap(g)) if g.dropped == 2 && g.reason.starts_with(STORAGE_GAP))));
         let dir = root.path().join("terminals").join(second.to_string());
         assert!(matches!(all_frames(&dir)[0].body, Some(Body::State(_))));
 

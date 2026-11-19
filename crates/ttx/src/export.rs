@@ -90,7 +90,11 @@ fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
                 }
                 Some(Body::Output(o)) => c.output(out, at, &o.data)?,
                 Some(Body::Gap(g)) => {
-                    let mut label = format!("gap: {} events lost", g.dropped);
+                    let mut label = if g.dropped == 0 {
+                        String::from("gap: recording interrupted")
+                    } else {
+                        format!("gap: {} events lost", g.dropped)
+                    };
                     if !g.reason.is_empty() {
                         label.push_str(" — ");
                         label.push_str(&g.reason);
