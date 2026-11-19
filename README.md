@@ -35,6 +35,9 @@ a Ghostty checkout with
 
 ## Dogfood
 
+Run `just root-smoke` for a scratch daemon, managed and observed store replay,
+and the indexer checks. The recipe uses `sudo`, asciinema 2.4, and agg.
+
 Build both binaries together so the daemon finds its sibling indexer. Start
 the daemon in a dedicated terminal. It observes host PTYs and stores recordings
 under `/var/lib/ttx` by default.

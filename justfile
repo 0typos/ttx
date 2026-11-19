@@ -40,7 +40,7 @@ root-smoke:
     sudo chgrp root "$run"
     chmod 0710 "$run"
     export TTX_SOCKET="$run/ttxd.sock"
-    export TTX_SPOOL="$run/spool"
+    unset TTX_SPOOL TTX_GRANT
     sudo sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$run/ttxd.pid" \
         env TTX_SOCKET="$TTX_SOCKET" "$bin/ttxd" --data-dir "$run/store" \
         --no-pin --raw-cap 64M >"$run/ttxd.log" 2>&1 &
@@ -51,7 +51,9 @@ root-smoke:
     check() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi; }
     check "daemon up" "[ -S '$TTX_SOCKET' ]"
     check "ttx list" "'$bin/ttx' list"
-    check "owned command runs" "'$bin/ttx' exec -- sh -c 'echo SMOKE-OWNED-42; sleep 1'"
+    check "managed owned command runs" \
+        "timeout --kill-after=2s 15s '$bin/ttx' exec -- sh -c 'echo SMOKE-OWNED-42' </dev/null >'$run/owned.txt'"
+    check "owned output reaches the terminal" "grep -qF SMOKE-OWNED-42 '$run/owned.txt'"
     SHELL=/bin/sh script -qec 'echo SMOKE-OBSERVED-42; sleep 4' /dev/null </dev/null >"$run/observed.txt" &
     observed=$!
     sleep 1
@@ -60,10 +62,18 @@ root-smoke:
     sleep 3
     check "observed bytes in the store" "sudo grep -rqa SMOKE-OBSERVED-42 '$run/store/terminals'"
     check "owner record names you" "sudo sh -c '\"\$1\" dump \"\$2\"/host/*/*.seg' sh '$bin/ttx' '$run/store' | grep 'uids \[$(id -u)\]'"
-    owned_dir="$(find "$TTX_SPOOL" -mindepth 1 -maxdepth 1 -type d -print -quit || true)"
+    uid="$(id -u)"
+    owned_id="$(sudo find "$run/store/owned/$uid" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' -quit || true)"
     observed_seg="$(sudo grep -raFl --include='*.seg' SMOKE-OBSERVED-42 "$run/store/terminals" || true)"
-    check "owned playback" "'$bin/ttx' export '$owned_dir' > '$run/owned.cast' && asciinema cat '$run/owned.cast' | grep SMOKE-OWNED-42"
-    check "observed playback" "sudo test -f '$observed_seg' && sudo '$bin/ttx' export '${observed_seg%/*}' > '$run/observed.cast' && asciinema cat '$run/observed.cast' | grep SMOKE-OBSERVED-42"
+    observed_dir="${observed_seg%/*}"
+    playback() {
+        local kind="$1" key="$2"
+        sudo env TTX_SOCKET="$TTX_SOCKET" "$bin/ttx" export --store "$key" >"$run/$kind.cast" &&
+            asciinema play -s 100 "$run/$kind.cast" >"$run/$kind.replayed" &&
+            cmp "$run/$kind.txt" "$run/$kind.replayed"
+    }
+    check "managed owned store playback" "[ -n '$owned_id' ] && playback owned 'owned/$uid/$owned_id'"
+    check "observed store playback" "[ -n '$observed_dir' ] && playback observed '${observed_dir##*/}'"
     check "agg renders both recordings" "agg '$run/owned.cast' '$run/owned.gif' && agg '$run/observed.cast' '$run/observed.gif'"
     pid="$(pgrep -x -P "$(cat "$run/ttxd.pid")" ttx || true)"
     check "indexer running" "[ -n '$pid' ]"
