@@ -436,11 +436,26 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
 fn search_store(words: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!words.is_empty(), "usage: ttx search --store <query>");
     let query = fts_query(words);
+    let token = std::env::var_os("TTX_GRANT")
+        .map(|token| {
+            token
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("TTX_GRANT is not valid UTF-8"))
+        })
+        .transpose()?;
     let reply = crate::client::with_daemon(async move |mut c| {
-        let r = c
-            .search_store(ttx_api::v1::SearchStoreRequest { query, limit: 50 })
+        let r = if let Some(token) = token {
+            c.search_granted_store(ttx_api::v1::SearchGrantedStoreRequest {
+                query,
+                limit: 50,
+                token,
+            })
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        } else {
+            c.search_store(ttx_api::v1::SearchStoreRequest { query, limit: 50 })
+                .await
+        }
+        .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(r.into_inner())
     })?;
     let out = std::io::stdout();

@@ -7,6 +7,17 @@ use std::time::Duration;
 /// abstract and anyone can bind it, so the listener's credentials must be
 /// the proxy's own; the connect never blocks (a full backlog is no answer).
 pub fn ask(pid: u32, op: u8, arg: u32) -> Option<bool> {
+    let answer = request::<1>(pid, op, arg)?;
+    Some(answer[0] == 1)
+}
+
+/// Read the recording id from the authenticated proxy.
+pub fn recording_id(pid: u32) -> Option<ttx_id::Id> {
+    request(pid, ttx_api::proxy::RECORDING_ID, 0).map(ttx_id::Id::from_bytes)
+}
+
+/// Exchange one fixed-size request and reply with the named proxy.
+fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let name = ttx_api::proxy::name(pid);
@@ -72,7 +83,7 @@ pub fn ask(pid: u32, op: u8, arg: u32) -> Option<bool> {
     let mut req = [op, 0, 0, 0, 0];
     req[1..].copy_from_slice(&arg.to_le_bytes());
     s.write_all(&req).ok()?;
-    let mut answer = [0u8; 1];
+    let mut answer = [0u8; N];
     s.read_exact(&mut answer).ok()?;
-    Some(answer[0] == 1)
+    Some(answer)
 }

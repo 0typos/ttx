@@ -48,6 +48,8 @@ service Ttxd {
   // under their uid; observed ones every owner record names them alone);
   // root's, everything. Run in a sandboxed child, never parsed by root.
   rpc SearchStore(SearchStoreRequest) returns (SearchStoreReply);
+  // Search only the owned recording named by a live read grant.
+  rpc SearchGrantedStore(SearchGrantedStoreRequest) returns (SearchStoreReply);
   // Queue a spool directory for mirroring after its proxy flushes.
   // Success means the daemon opened and queued it; copying runs separately.
   rpc QueueOwnedSpool(QueueOwnedSpoolRequest) returns (QueueOwnedSpoolReply);
@@ -63,6 +65,12 @@ message QueueOwnedSpoolReply {}
 message SearchStoreRequest {
   string query = 1;
   uint32 limit = 2;
+}
+
+message SearchGrantedStoreRequest {
+  string query = 1;
+  uint32 limit = 2;
+  string token = 3;
 }
 
 message StoreHit {

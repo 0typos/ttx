@@ -21,14 +21,23 @@ pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, PAUSE, RESUME, name};
 
 pub struct Control {
     listener: UnixListener,
+    recording: Option<[u8; 16]>,
 }
 
 impl Control {
     pub fn open() -> std::io::Result<Control> {
+        Self::open_with_recording(None)
+    }
+
+    /// Open a control socket that can identify its owned recording.
+    pub fn open_with_recording(recording: Option<[u8; 16]>) -> std::io::Result<Control> {
         let addr = SocketAddr::from_abstract_name(name(std::process::id()))?;
         let listener = UnixListener::bind_addr(&addr)?;
         listener.set_nonblocking(true)?;
-        Ok(Control { listener })
+        Ok(Control {
+            listener,
+            recording,
+        })
     }
 
     pub fn fd(&self) -> RawFd {
@@ -49,6 +58,12 @@ impl Control {
             }
             let mut req = [0u8; 5];
             if s.read_exact(&mut req).is_err() {
+                continue;
+            }
+            if req[0] == ttx_api::proxy::RECORDING_ID {
+                if let Some(recording) = self.recording {
+                    let _ = s.write_all(&recording);
+                }
                 continue;
             }
             let arg = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);

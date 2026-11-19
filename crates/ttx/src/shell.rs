@@ -202,7 +202,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         spool_failing: false,
         raw_taint: None,
         eofs_owed: 0,
-        control: match Control::open() {
+        control: match Control::open_with_recording((!private).then(|| id.to_bytes())) {
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!("ttx: no control socket for the daemon: {e}");

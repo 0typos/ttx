@@ -16,8 +16,8 @@ use ttx_api::v1::{
     DeleteRecordingReply, DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
     ListGrantsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest,
     QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
-    RevokeGrantReply, RevokeGrantRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
-    WatchHealthRequest,
+    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
+    SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -173,26 +173,33 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
     keys
 }
 
+/// The set of recordings a search is authorized to return.
+enum SearchScope {
+    All,
+    Owner(u32),
+    OwnedRecording { uid: u32, id: ttx_id::Id },
+}
+
 /// Run one search in the sandboxed child and keep only hits it may show.
 /// The second check catches bugs, not a compromised child: the indexer
 /// reads every recording, and could put any text under an allowed key.
 fn search_child(
     binary: &Path,
     data: &Path,
-    uid: u32,
+    scope: SearchScope,
     query: String,
     limit: u32,
-) -> Result<ttx_api::v1::SearchStoreReply, Status> {
+) -> Result<SearchStoreReply, Status> {
     use std::io::{Read, Write};
     use ttx_frame::Message;
     if query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
     }
-    let all = uid == 0;
-    let keys = if all {
-        Vec::new()
-    } else {
-        allowed_keys(data, uid, &owners_cached(data))
+    let all = matches!(scope, SearchScope::All);
+    let keys = match scope {
+        SearchScope::All => Vec::new(),
+        SearchScope::Owner(uid) => allowed_keys(data, uid, &owners_cached(data)),
+        SearchScope::OwnedRecording { uid, id } => vec![format!("owned/{uid}/{id}")],
     };
     if !all && keys.is_empty() {
         return Ok(ttx_api::v1::SearchStoreReply::default());
@@ -369,6 +376,28 @@ impl Service {
             .map_err(|e| Status::internal(e.to_string()))?;
         *cached = Some((Instant::now(), Arc::clone(&fresh)));
         Ok(fresh)
+    }
+
+    /// Run an authorized store query within the shared search process budget.
+    async fn run_search(
+        &self,
+        uid: u32,
+        search: impl FnOnce(&Path, &Path) -> Result<SearchStoreReply, Status> + Send + 'static,
+    ) -> Result<Response<SearchStoreReply>, Status> {
+        let (binary, data) = self
+            .tracking
+            .as_ref()
+            .and_then(|t| t.search.clone())
+            .ok_or_else(|| Status::unavailable("this daemon has no indexer to search with"))?;
+        let slot = SearchSlot::take(uid)
+            .ok_or_else(|| Status::resource_exhausted("too many searches running"))?;
+        let reply = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            search(&binary, &data)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(reply))
     }
 }
 
@@ -752,31 +781,46 @@ impl Ttxd for Service {
 
     async fn search_store(
         &self,
-        request: Request<ttx_api::v1::SearchStoreRequest>,
-    ) -> Result<Response<ttx_api::v1::SearchStoreReply>, Status> {
-        let (uid, caller_pid) = caller(&request)?;
+        request: Request<SearchStoreRequest>,
+    ) -> Result<Response<SearchStoreReply>, Status> {
+        let (uid, pid) = caller(&request)?;
         let req = request.into_inner();
-        let (binary, data) = self
-            .tracking
-            .as_ref()
-            .and_then(|t| t.search.clone())
-            .ok_or_else(|| Status::unavailable("this daemon has no indexer to search with"))?;
-        let slot = SearchSlot::take(uid)
-            .ok_or_else(|| Status::resource_exhausted("too many searches running"))?;
         let live = Arc::clone(&self.live);
-        let (_, pid) = (uid, caller_pid);
-        let reply = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+        self.run_search(uid, move |binary, data| {
             // A uid confers nothing (an agent runs as the human's): the
             // human types it at a `ttx shell`, or root asks.
-            if uid != 0 {
+            let scope = if uid == 0 {
+                SearchScope::All
+            } else {
                 typed_by_hand(&live, pid, "the store is searched")?;
-            }
-            search_child(&binary, &data, uid, req.query, req.limit)
+                SearchScope::Owner(uid)
+            };
+            search_child(binary, data, scope, req.query, req.limit)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
-        Ok(Response::new(reply))
+    }
+
+    async fn search_granted_store(
+        &self,
+        request: Request<SearchGrantedStoreRequest>,
+    ) -> Result<Response<SearchStoreReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let req = request.into_inner();
+        let grants = Arc::clone(&self.grants);
+        self.run_search(uid, move |binary, data| {
+            let proxy = read_grant(&grants, &req.token, uid)?;
+            require_configured_proxy(proxy, binary)?;
+            let id = crate::proxyctl::recording_id(proxy.pid).ok_or_else(|| {
+                Status::failed_precondition("the proxy did not identify a recording")
+            })?;
+            require_read_proxy(proxy, uid)?;
+            require_configured_proxy(proxy, binary)?;
+            let scope = SearchScope::OwnedRecording { uid, id };
+            let reply = search_child(binary, data, scope, req.query, req.limit)?;
+            read_grant(&grants, &req.token, uid)?;
+            Ok(reply)
+        })
+        .await
     }
 
     async fn acquire_lock(
@@ -1056,6 +1100,51 @@ fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
     Ok((cred.uid(), pid))
 }
 
+/// Authorize read access with a grant bound to a live owned proxy.
+fn read_grant(
+    grants: &Mutex<crate::grants::Grants>,
+    token: &str,
+    uid: u32,
+) -> Result<crate::grants::Proxy, Status> {
+    let proxy = {
+        let grants = grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?;
+        let grant = grants
+            .usable(token, uid, now_unix_ns())
+            .map_err(Status::permission_denied)?;
+        if grant.any_proxy || !grant.bits.contains('r') {
+            return Err(Status::permission_denied(
+                "the grant does not identify readable history",
+            ));
+        }
+        grant.proxy
+    };
+    require_read_proxy(proxy, uid)?;
+    Ok(proxy)
+}
+
+/// Refuse reads after the scoped proxy exits, changes UID or its PID is reused.
+fn require_read_proxy(proxy: crate::grants::Proxy, uid: u32) -> Result<(), Status> {
+    if crate::live::start_ticks(proxy.pid) != Some(proxy.start)
+        || crate::live::uid_of(proxy.pid) != Some(uid)
+    {
+        return Err(Status::failed_precondition("the grant's proxy has ended"));
+    }
+    Ok(())
+}
+
+/// Only the daemon's configured executable may name a grant's recording.
+fn require_configured_proxy(proxy: crate::grants::Proxy, binary: &Path) -> Result<(), Status> {
+    let exe = format!("/proc/{}/exe", proxy.pid);
+    if !same_file(Path::new(&exe), binary) {
+        return Err(Status::failed_precondition(
+            "the grant's proxy must run the daemon's configured ttx binary",
+        ));
+    }
+    Ok(())
+}
+
 /// Who may issue a grant, and for which proxy. Root names any proxy. Anyone
 /// else issues only from an owned terminal whose proxy attests, strictly,
 /// that the issuing command was typed at its keyboard as a command of its
@@ -1136,9 +1225,17 @@ fn typed_by_hand(live: &SharedLive, pid: u32, what: &str) -> Result<(u32, i32), 
 
 /// Whether two processes run the same executable file (device and inode).
 fn same_exe(a: u32, b: u32) -> bool {
+    same_file(
+        Path::new(&format!("/proc/{a}/exe")),
+        Path::new(&format!("/proc/{b}/exe")),
+    )
+}
+
+/// Whether both paths refer to the same device and inode.
+fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let exe = |p: u32| std::fs::metadata(format!("/proc/{p}/exe")).map(|m| (m.dev(), m.ino()));
-    matches!((exe(a), exe(b)), (Ok(x), Ok(y)) if x == y)
+    let identity = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+    matches!((identity(a), identity(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 fn to_api(g: &crate::grants::Grant) -> ttx_api::v1::Grant {
@@ -1196,7 +1293,54 @@ mod tests {
         assert!(!hit.raw_expired && hit.replay_path.is_empty());
     }
     use super::*;
+    use crate::grants::{Grants, Proxy};
     use ttx_frame::v1;
+
+    #[test]
+    fn reading_history_requires_the_right_bit_uid_and_proxy_lifetime() {
+        let grants = Mutex::new(Grants::default());
+        let pid = std::process::id();
+        let uid = crate::live::uid_of(pid).expect("current UID");
+        let start = crate::live::start_ticks(pid).expect("current process start");
+        let proxy = Proxy { pid, start };
+        let exe = std::env::current_exe().expect("test binary");
+        require_configured_proxy(proxy, &exe).expect("matching binary");
+        assert!(require_configured_proxy(proxy, exe.parent().expect("binary directory")).is_err());
+        let issue = |bits, proxy| {
+            grants
+                .lock()
+                .expect("grants")
+                .issue(
+                    uid,
+                    "read-test",
+                    bits,
+                    60,
+                    proxy,
+                    "test".into(),
+                    now_unix_ns(),
+                )
+                .expect("grant")
+        };
+        let (grant, token) = issue("r", proxy);
+        assert_eq!(read_grant(&grants, &token, uid).expect("own read"), proxy);
+        assert!(read_grant(&grants, &token, uid + 1).is_err());
+        let (_, write_only) = issue("x", proxy);
+        assert!(read_grant(&grants, &write_only, uid).is_err());
+        let (_, stale) = issue(
+            "r",
+            Proxy {
+                start: start + 1,
+                ..proxy
+            },
+        );
+        assert!(read_grant(&grants, &stale, uid).is_err());
+        grants
+            .lock()
+            .expect("grants")
+            .revoke(grant.id, uid)
+            .expect("revoke");
+        assert!(read_grant(&grants, &token, uid).is_err());
+    }
 
     fn owner(uids: &[u32]) -> v1::Owner {
         v1::Owner {

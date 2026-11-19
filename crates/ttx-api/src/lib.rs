@@ -18,8 +18,8 @@ pub fn socket_path() -> std::path::PathBuf {
 
 /// The `ttx` proxy's control socket for the daemon: an abstract unix socket
 /// named [`proxy::name`], served to root only, one request per connection:
-/// an operation byte and a little-endian u32 argument, answered with one
-/// byte (1 yes, 0 no).
+/// an operation byte and a little-endian u32 argument. Unless specified
+/// below, the answer is one byte (1 yes, 0 no).
 pub mod proxy {
     /// Is the process `arg` in the owned terminal's foreground, with the
     /// terminal's last submitted line typed at its keyboard?
@@ -33,6 +33,9 @@ pub mod proxy {
     pub const PAUSE: u8 = b'p';
     /// The terminal was tracked again: resume recording.
     pub const RESUME: u8 = b'r';
+    /// A recorded terminal's 16-byte id. An unrecorded terminal closes
+    /// the connection without returning an id.
+    pub const RECORDING_ID: u8 = b'i';
 
     pub fn name(proxy_pid: u32) -> String {
         format!("ttx-proxy-{proxy_pid}")

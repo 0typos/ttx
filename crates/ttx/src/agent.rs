@@ -109,7 +109,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
     set_nonblocking(master.as_raw_fd())?;
 
-    let control = Control::open().context("control socket")?;
+    let control = Control::open_with_recording(Some(id.to_bytes())).context("control socket")?;
     // Untracked, it relays without recording.
     let mut paused = false;
     let mut running: Option<Running> = None;
