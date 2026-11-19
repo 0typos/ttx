@@ -717,6 +717,10 @@ impl Session {
             None => (0, 0),
         };
         for seg in &segments[first..] {
+            // The writer can publish its next file before flushing the header.
+            if Some(seg) == segments.last() && fs::metadata(seg).is_ok_and(|m| m.len() == 0) {
+                break;
+            }
             if self.torn {
                 self.scanner.reset();
                 self.deriver.gap(self.last);

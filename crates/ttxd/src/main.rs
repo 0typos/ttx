@@ -23,8 +23,9 @@ mod sockets;
 mod store;
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, DirBuilder};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +52,7 @@ fn main() -> anyhow::Result<()> {
          [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G]",
     )?;
     let data_dir = opts.data_dir;
+    prepare_store(&data_dir)?;
     // Every stream and connection is a descriptor: the soft limit (often
     // 1024) up to the hard one, so a crowd of clients meets the caps, not
     // a lack of descriptors (which would stop the daemon).
@@ -462,6 +464,22 @@ fn main() -> anyhow::Result<()> {
         byte_drops,
         meta_drops,
         bad_version
+    );
+    Ok(())
+}
+
+/// Ensure recordings never start in a store readable by other users.
+fn prepare_store(dir: &Path) -> anyhow::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o777 == 0o700,
+        "{} must be a root-owned directory accessible only to root (mode 0700)",
+        dir.display(),
     );
     Ok(())
 }

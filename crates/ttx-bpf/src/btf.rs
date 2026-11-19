@@ -3,7 +3,8 @@
 //! compile-time CO-RE field relocations, which Rust-built BPF objects do not
 //! carry, and which aya's BTF API does not expose as member offsets.
 //!
-//! Only what ttx needs is parsed: struct member offsets. Every other type
+//! Only what ttx needs is parsed: struct member offsets and the PTY type.
+//! Every other type
 //! kind is skipped by its encoded length so the type section can be walked.
 //! A missing struct or member is an error the loader turns into a startup
 //! self-test failure, not a silent wrong read.
@@ -46,6 +47,7 @@ pub enum BtfError {
 pub struct Btf {
     /// (struct name) -> [(member name, byte offset)].
     structs: HashMap<String, Vec<(String, u32)>>,
+    tty_driver_pty_type: u16,
 }
 
 fn u32_at(b: &[u8], at: usize) -> Result<u32, BtfError> {
@@ -77,9 +79,12 @@ impl Btf {
         let strings = raw
             .get(hdr_len + str_off..hdr_len + str_off + str_len)
             .ok_or(BtfError::Truncated(hdr_len + str_off))?;
-        Ok(Btf {
-            structs: index_structs(types, strings)?,
-        })
+        index_types(types, strings)
+    }
+
+    /// Driver type for PTYs, including kernels that expose it as an enum.
+    pub(crate) fn tty_driver_pty_type(&self) -> u16 {
+        self.tty_driver_pty_type
     }
 
     /// Byte offset of `member` within `struct_name`.
@@ -106,15 +111,14 @@ fn string_at(strings: &[u8], off: u32) -> &str {
     std::str::from_utf8(&rest[..end]).unwrap_or("")
 }
 
-/// Walk the type section, collecting every named struct's members. Non-struct
-/// kinds are skipped by the byte length their encoding adds after the common
-/// 12-byte type header.
-fn index_structs(
-    types: &[u8],
-    strings: &[u8],
-) -> Result<HashMap<String, Vec<(String, u32)>>, BtfError> {
+/// Walk the type section, collecting struct members and the PTY driver enum.
+fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
     let mut at = 0usize;
-    let mut found = HashMap::new();
+    let mut btf = Btf {
+        structs: HashMap::new(),
+        // Before tty_driver_type became an enum, PTY was the macro 0x0004.
+        tty_driver_pty_type: 4,
+    };
     while at + 12 <= types.len() {
         let name_off = u32_at(types, at)?;
         let info = u32_at(types, at + 4)?;
@@ -146,11 +150,21 @@ fn index_structs(
                 };
                 members.push((m_name, bit_off / 8));
             }
-            found.insert(string_at(strings, name_off).to_owned(), members);
+            btf.structs
+                .insert(string_at(strings, name_off).to_owned(), members);
+        } else if kind == KIND_ENUM && string_at(strings, name_off) == "tty_driver_type" {
+            for i in 0..vlen {
+                let entry = at + 8 * i;
+                let name = string_at(strings, u32_at(types, entry)?);
+                if name == "TTY_DRIVER_TYPE_PTY" {
+                    btf.tty_driver_pty_type = u32_at(types, entry + 4)? as u16;
+                    break;
+                }
+            }
         }
         at += extra;
     }
-    Ok(found)
+    Ok(btf)
 }
 
 #[cfg(test)]
@@ -214,6 +228,20 @@ mod tests {
         let btf = Btf::parse(&synthetic_btf()).unwrap();
         assert_eq!(btf.member_offset("myst", "index").unwrap(), 4);
         assert_eq!(btf.member_offset("myst", "driver").unwrap(), 16);
+        assert_eq!(btf.tty_driver_pty_type(), 4);
+    }
+
+    #[test]
+    fn the_kernel_enum_supplies_the_pty_driver_type() {
+        let strings = b"\0tty_driver_type\0TTY_DRIVER_TYPE_PTY\0";
+        let words: [u32; 5] = [1, (KIND_ENUM << 24) | 1, 4, 17, 3];
+        let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(
+            index_types(&types, strings)
+                .expect("enum")
+                .tty_driver_pty_type(),
+            3
+        );
     }
 
     #[test]

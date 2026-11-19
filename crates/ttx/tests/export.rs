@@ -1,17 +1,46 @@
-//! E7, the proxy half: a recording exported as an asciicast plays back
-//! through asciinema to exactly the bytes `ttx cat` gives. Skipped where
-//! asciinema is not installed.
+//! E7: asciicast exports played by asciinema and rendered by agg.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn ttx(args: &[&str], env: &[(&str, &std::path::Path)]) -> Vec<u8> {
+use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
+use ttx_log::Writer;
+
+fn ttx(args: &[&str], env: &[(&str, &Path)]) -> Vec<u8> {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ttx"));
     c.args(args).stdin(Stdio::null());
     for (k, v) in env {
         c.env(k, v);
     }
     let out = c.output().expect("run ttx");
+    assert!(
+        out.status.success(),
+        "ttx {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     out.stdout
+}
+
+fn render(cast: &Path) -> Option<Vec<u8>> {
+    if Command::new("agg").arg("--version").output().is_err() {
+        eprintln!("agg not installed; render skipped");
+        return None;
+    }
+    let gif = cast.with_extension("gif");
+    let out = Command::new("agg")
+        .arg(cast)
+        .arg(&gif)
+        .output()
+        .expect("agg");
+    assert!(
+        out.status.success(),
+        "agg: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(fs::read(gif).expect("rendered GIF"))
 }
 
 #[test]
@@ -56,4 +85,87 @@ fn an_exported_recording_plays_back_byte_for_byte() {
     assert!(played.status.success());
     assert!(oracle.len() > 8000);
     assert_eq!(played.stdout, oracle);
+    if let Some(gif) = render(&cast) {
+        assert!(gif.starts_with(b"GIF89a"));
+    }
+}
+
+#[test]
+fn observed_export_matches_reference_playback_and_marks_loss() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let recording = tmp.path().join("observed");
+    fs::create_dir(&recording).expect("recording directory");
+    let segment = recording.join("1.seg");
+    let id = Id::from_u128(1);
+    let mut writer = Writer::create(&segment, id).expect("segment");
+    let append = |w: &mut Writer, seconds, body| {
+        let nanos = seconds * 1_000_000_000u64;
+        let bytes = ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: nanos,
+                unix_ns: if seconds == 3 { 1_000_000_000 } else { nanos },
+            }),
+            body: Some(body),
+        });
+        w.append(&bytes).expect("frame");
+    };
+    let state = |cols, rows| {
+        Body::State(v1::State {
+            cols,
+            rows,
+            ..Default::default()
+        })
+    };
+    let output = |data: &[u8]| {
+        Body::Output(v1::Output {
+            data: data.to_vec(),
+            ..Default::default()
+        })
+    };
+    append(&mut writer, 1, state(20, 6));
+    append(&mut writer, 1, output(b"hello \xc3"));
+    append(&mut writer, 2, state(24, 7));
+    append(&mut writer, 3, output(b"\xa9\r\n"));
+    append(
+        &mut writer,
+        4,
+        Body::Gap(v1::Gap {
+            dropped: 3,
+            ..Default::default()
+        }),
+    );
+    writer.sync().expect("first segment");
+    OpenOptions::new()
+        .append(true)
+        .open(segment)
+        .expect("tail")
+        .write_all(&[0])
+        .expect("short prefix");
+    let mut writer = Writer::create(&recording.join("2.seg"), id).expect("next segment");
+    append(&mut writer, 5, output(b"after\r\n"));
+    writer.sync().expect("next segment");
+    fs::File::create(recording.join("3.seg")).expect("newest segment with buffered header");
+
+    let cast = tmp.path().join("observed.cast");
+    let reference = tmp.path().join("reference.cast");
+    let expected = concat!(
+        "{\"version\": 2, \"width\": 20, \"height\": 6, \"timestamp\": 1}\n",
+        "[0.000000, \"o\", \"hello \"]\n",
+        "[1.000000, \"r\", \"24x7\"]\n",
+        "[2.000000, \"o\", \"é\\r\\n\"]\n",
+        "[3.000000, \"m\", \"gap: 3 events lost\"]\n",
+        "[3.000000, \"m\", \"gap: unreadable segment tail\"]\n",
+        "[4.000000, \"o\", \"after\\r\\n\"]\n",
+    );
+    let exported = ttx(&["export", recording.to_str().expect("utf-8")], &[]);
+    assert_eq!(exported, expected.as_bytes());
+    fs::write(&cast, exported).expect("cast");
+    fs::write(&reference, expected).expect("reference");
+    if let Ok(played) = Command::new("asciinema").arg("cat").arg(&cast).output() {
+        assert!(played.status.success());
+        assert_eq!(played.stdout, "hello é\r\nafter\r\n".as_bytes());
+    }
+    if let Some(gif) = render(&cast) {
+        assert_eq!(gif, render(&reference).expect("reference GIF"));
+    }
 }

@@ -17,7 +17,19 @@ just check          # workspace formatting, lint, tests, and eBPF formatting
 just check-spikes   # detached spike workspaces, also required by repo-guard
 ```
 
+Export an owned or observed recording directory while its raw segments are
+retained. The `.cast` file includes terminal resize events and gap markers.
+
+```sh
+ttx export /path/to/recording > recording.cast
+asciinema play recording.cast
+agg recording.cast recording.gif
+```
+
 The build needs a nightly toolchain with `rust-src` for the eBPF object, and
 libghostty-vt for rendered text: a Ghostty checkout built with
 `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`, its `zig-out` named by
 `GHOSTTY_OUT` (default `~/work/sandbox/ghostty/zig-out`).
+
+`ttxd` creates its store with mode `0700`. An existing `--data-dir` must be
+owned by root and accessible only to root before `ttxd` starts.

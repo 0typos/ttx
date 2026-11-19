@@ -94,7 +94,8 @@ fn signal_pid_nr(signal: *const u8, which: usize) -> u32 {
 }
 
 /// `tty_driver.type` of the pty driver.
-const TTY_DRIVER_TYPE_PTY: u16 = 4;
+#[unsafe(no_mangle)]
+static TTY_DRIVER_TYPE_PTY: u16 = 4;
 
 /// A pty side and the slave object that names its terminal.
 struct Pty {
@@ -105,7 +106,7 @@ struct Pty {
 
 fn pty(tty: *const u8) -> Pty {
     let driver = kread(tty, off(&OFF_TTY_DRIVER), 0u64) as usize as *const u8;
-    if kread(driver, off(&OFF_DRV_TYPE), 0u16) != TTY_DRIVER_TYPE_PTY {
+    if kread(driver, off(&OFF_DRV_TYPE), 0u16) != unsafe { read_volatile(&TTY_DRIVER_TYPE_PTY) } {
         return Pty {
             subtype: 0,
             slave: tty,

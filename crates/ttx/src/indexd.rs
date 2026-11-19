@@ -408,6 +408,9 @@ mod tests {
         let old = segment(&t, 1_000, "oldword");
         let mid = segment(&t, 2_000, "midword");
         segment(&t, 3_000, "newword");
+        let next = Id::from_u128(4_000);
+        fs::File::create(t.join(format!("{next}.seg")))
+            .expect("newest segment with buffered header");
         let db = data.path().join("index").join("index.sqlite");
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
         let mut idx = ingest::open(&db).expect("index");

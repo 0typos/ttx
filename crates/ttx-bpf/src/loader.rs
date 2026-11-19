@@ -173,6 +173,8 @@ impl Capture {
         for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
             loader.override_global(global, off, true);
         }
+        let pty_type = resolver.tty_driver_pty_type();
+        loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
             for name in MAPS.into_iter().chain([UNTRACKED_MAP]) {
