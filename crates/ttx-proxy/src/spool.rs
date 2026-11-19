@@ -7,7 +7,7 @@
 use std::io;
 use std::mem::take;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ pub struct Spool {
     /// Frames the queue refused since the writer last reported.
     refused: Arc<AtomicU64>,
     /// The last write failed (a full disk): the proxy tells the human.
-    failing: Arc<std::sync::atomic::AtomicBool>,
+    failing: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -45,14 +45,23 @@ impl Spool {
 
     /// Start the writer on an open segment.
     pub fn start(segment: Rotating) -> std::io::Result<Spool> {
+        Self::start_with_health(segment, |_| {})
+    }
+
+    /// Start the writer and report storage failure or recovery on its thread.
+    /// The callback must return promptly. Recovery follows a successful sync.
+    pub fn start_with_health(
+        segment: Rotating,
+        on_change: impl FnMut(bool) + Send + 'static,
+    ) -> io::Result<Spool> {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let refused = Arc::new(AtomicU64::new(0));
-        let failing: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let failing: Arc<AtomicBool> = Arc::default();
         let thread = {
             let (refused, failing) = (Arc::clone(&refused), Arc::clone(&failing));
             std::thread::Builder::new()
                 .name("ttx-spool".into())
-                .spawn(move || write(segment, &rx, &refused, &failing))?
+                .spawn(move || write(segment, &rx, &refused, &failing, on_change))?
         };
         Ok(Spool {
             tx: Some(tx),
@@ -101,8 +110,14 @@ fn write(
     mut segment: Rotating,
     rx: &mpsc::Receiver<v1::Frame>,
     refused: &AtomicU64,
-    failing: &std::sync::atomic::AtomicBool,
+    failing: &AtomicBool,
+    mut on_change: impl FnMut(bool),
 ) -> io::Result<()> {
+    let mut set_failing = |state| {
+        if failing.swap(state, Ordering::Relaxed) != state {
+            on_change(state);
+        }
+    };
     let mut last = None;
     let mut at = None;
     let mut pending_at = None;
@@ -121,20 +136,18 @@ fn write(
         if closing || synced.elapsed() >= SYNC_EVERY {
             if segment.sync().is_ok() {
                 if pending != 0 {
-                    failing.store(failed != 0, Ordering::Relaxed);
+                    set_failing(failed != 0);
                 }
                 pending = 0;
                 last = pending_at.take().or(last);
             } else {
                 failed += take(&mut pending);
                 pending_at = None;
-                failing.store(true, Ordering::Relaxed);
+                set_failing(true);
             }
             synced = Instant::now();
         }
-        if matches!(received, Err(RecvTimeoutError::Timeout)) {
-            continue;
-        }
+        // A tick also retries the gap while the terminal is idle.
         let frame = received.ok();
         at = frame.as_ref().and_then(|f| f.time).or(at);
         let backlog = refused.swap(0, Ordering::Relaxed);
@@ -172,12 +185,18 @@ fn write(
             }
         }
         if failed > 0 {
-            failing.store(true, Ordering::Relaxed);
+            set_failing(true);
         }
         if closing {
-            segment.sync()?;
+            if let Err(error) = segment.sync() {
+                set_failing(true);
+                return Err(error);
+            }
             if failed > 0 {
                 return Err(io::Error::other("could not write the final spool gap"));
+            }
+            if pending != 0 {
+                set_failing(false);
             }
             return Ok(());
         }
@@ -192,8 +211,10 @@ fn append(segment: &mut Rotating, frame: &v1::Frame) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::path::Path;
-    use ttx_log::Reader;
+    use ttx_log::{IndexWriter, Reader, Writer};
 
     fn read(dir: &Path) -> Vec<v1::Frame> {
         let mut segs: Vec<_> = std::fs::read_dir(dir)
@@ -219,6 +240,66 @@ mod tests {
                 ..v1::Output::default()
             })),
         }
+    }
+
+    #[test]
+    fn the_spool_commits_a_storage_gap_without_more_terminal_output() {
+        let dir = tempfile::tempdir().expect("spool directory");
+        let path = dir.path().to_owned();
+        let space = Arc::new(AtomicBool::new(false));
+        let writable = Arc::clone(&space);
+        let mut first = true;
+        let segment = Rotating::open_with(None, move |id| {
+            let index = path.join(format!("{id}.idx"));
+            if take(&mut first) {
+                // SAFETY: a static C string and memfd creation flags.
+                let fd = unsafe {
+                    libc::memfd_create(
+                        c"ttx-spool-test".as_ptr(),
+                        libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+                    )
+                };
+                assert!(fd >= 0);
+                // SAFETY: fd is a new open file, owned here.
+                let sealed = unsafe { File::from_raw_fd(fd) };
+                let writer = Writer::from_file(sealed.try_clone()?, id)?;
+                // The next sync cannot grow this file past its header.
+                // SAFETY: a valid memfd that supports sealing.
+                assert_eq!(
+                    unsafe {
+                        libc::fcntl(sealed.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_GROW)
+                    },
+                    0
+                );
+                return Ok((writer, IndexWriter::create(&index)?));
+            }
+            if !writable.load(Ordering::Relaxed) {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            Ok((
+                Writer::create(&path.join(format!("{id}.seg")), id)?,
+                IndexWriter::create(&index)?,
+            ))
+        })
+        .expect("open");
+        let (tx, rx) = mpsc::sync_channel(2);
+        let spool = Spool::start_with_health(segment, move |failing| {
+            let _ = tx.try_send(failing);
+        })
+        .expect("start");
+        spool.record(output(1));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("failure"));
+        space.store(true, Ordering::Relaxed);
+        assert!(
+            !rx.recv_timeout(Duration::from_secs(5))
+                .expect("idle recovery")
+        );
+        assert!(
+            read(dir.path())
+                .iter()
+                .any(|frame| { matches!(&frame.body, Some(Body::Gap(gap)) if gap.dropped == 1) })
+        );
+        spool.finish_checked().expect("finish");
     }
 
     #[test]

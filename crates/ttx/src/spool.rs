@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,9 +19,42 @@ use ttx_id::Id;
 use ttx_log::{IndexWriter, Rotating, Writer};
 use ttx_proxy::{Spool, control::Control};
 
-use crate::{client, shell::Wake};
+use crate::{client, notify, shell::Wake};
 
 const RETRY: Duration = Duration::from_millis(250);
+
+/// Keep notification delivery off the keyboard and disk writer threads.
+pub(crate) fn start_writer(segment: Rotating) -> io::Result<Spool> {
+    let mut notices: Option<(Arc<AtomicBool>, SyncSender<()>)> = None;
+    Spool::start_with_health(segment, move |failing| {
+        if notices.is_none() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let status = Arc::new(AtomicBool::new(failing));
+            let latest = Arc::clone(&status);
+            let started = thread::Builder::new()
+                .name("ttx-storage-notice".into())
+                .spawn(move || {
+                    let mut reported = failing;
+                    notify::spool_health(reported);
+                    while rx.recv().is_ok() {
+                        let current = latest.load(Ordering::Acquire);
+                        if current != reported {
+                            notify::spool_health(current);
+                            reported = current;
+                        }
+                    }
+                });
+            if started.is_ok() {
+                notices = Some((status, tx));
+            }
+        }
+        if let Some((status, tx)) = &notices {
+            // One wake is enough even when the desktop worker is behind.
+            status.store(failing, Ordering::Release);
+            let _ = tx.try_send(());
+        }
+    })
+}
 
 /// Delivery of a live or closing owned recording.
 pub(crate) enum Delivery {

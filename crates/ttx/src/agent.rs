@@ -28,6 +28,7 @@ use crate::shell::{
     protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize,
     write, write_all,
 };
+use crate::spool::start_writer;
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
 use ttx_proxy::queue::{self, Queue};
@@ -113,7 +114,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         // stop the terminal.
         set_nonblocking(1)?;
     }
-    let spool = Spool::start(segment).context("start spool writer")?;
+    let spool = start_writer(segment).context("start spool writer")?;
     delivery.start().context("start spool delivery")?;
     spool.record(frame(Body::Terminal(v1::Terminal {
         id: id.to_bytes().to_vec(),

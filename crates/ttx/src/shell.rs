@@ -33,7 +33,7 @@ use ttx_id::Id;
 
 use ttx_log::Rotating;
 
-use crate::spool::Delivery;
+use crate::spool::{Delivery, start_writer};
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
 use ttx_proxy::queue::{self, Line, Queue};
@@ -141,7 +141,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
     let pid = u32::try_from(pid).unwrap_or(0);
     let (spool, delivery) = match recording {
         Some((segment, mut delivery)) => {
-            let spool = Spool::start(segment).context("start spool writer")?;
+            let spool = start_writer(segment).context("start spool writer")?;
             delivery.start().context("start spool delivery")?;
             (spool, Some(delivery))
         }
@@ -483,11 +483,7 @@ impl Relay {
             if failing != self.spool_failing {
                 self.spool_failing = failing;
                 if let Some(n) = self.notices.as_mut() {
-                    n.local(if failing {
-                        "this terminal's recording cannot be written (disk full?): it is lost until there is room".into()
-                    } else {
-                        "this terminal is recorded again; the outage is a gap".into()
-                    });
+                    n.local(crate::notify::spool_health_text(failing).to_owned());
                 }
             }
             self.serve_notices();

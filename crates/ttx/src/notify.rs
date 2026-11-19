@@ -5,6 +5,9 @@
 //! daemon goes, and says so once. With TTX_GRANT, also report whether
 //! preemption has barred that grant from taking another lock.
 
+use std::io::{self, IsTerminal, Write};
+use std::process::{Command, Stdio};
+
 use crate::notices::{History, follow};
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
@@ -23,12 +26,46 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 }
 
 fn show(title: &str, text: &str) {
-    let shown = std::process::Command::new("notify-send")
-        .env_remove("TTX_GRANT")
-        .args(["--app-name=ttx", "--urgency=critical", title, text])
+    let shown = notification(title, text)
         .status()
         .is_ok_and(|s| s.success());
     if !shown {
         eprintln!("{title}: {text}");
     }
+}
+
+/// Report a local spool failure without writing into an active terminal.
+pub(crate) fn spool_health(failing: bool) {
+    let title = if failing {
+        "ttx: owned storage failing"
+    } else {
+        "ttx: owned storage recovered"
+    };
+    let text = spool_health_text(failing);
+    let shown = notification(title, text)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !shown && !io::stderr().is_terminal() {
+        let _ = writeln!(io::stderr().lock(), "{title}: {text}");
+    }
+}
+
+/// The same storage message is available at the next clear shell prompt.
+pub(crate) fn spool_health_text(failing: bool) -> &'static str {
+    if failing {
+        "This terminal's recording cannot be written. Some frames may be lost."
+    } else {
+        "This terminal's recording has resumed."
+    }
+}
+
+/// Build the desktop notification command without exposing a grant.
+fn notification(title: &str, text: &str) -> Command {
+    let mut cmd = Command::new("notify-send");
+    cmd.env_remove("TTX_GRANT")
+        .args(["--app-name=ttx", "--urgency=critical", title, text]);
+    cmd
 }
