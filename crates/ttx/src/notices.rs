@@ -9,7 +9,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use ttx_api::v1::WatchHealthRequest;
+use ttx_api::v1::{HealthNotice, WatchHealthRequest};
+
+use crate::client::with_daemon;
 
 /// The notices a proxy has to show, and the pipe that wakes it for them.
 pub struct Notices {
@@ -32,7 +34,16 @@ impl Notices {
         let since = crate::now_unix_ns();
         std::thread::Builder::new()
             .name("ttx-notices".into())
-            .spawn(move || watch(&tx, &w, since))
+            .spawn(move || {
+                follow(History::Terminal(since), String::new(), |_, text| {
+                    if tx.send(text.to_owned()).is_err() {
+                        return false;
+                    }
+                    // SAFETY: one byte to our own pipe; a full pipe already wakes the reader.
+                    unsafe { libc::write(w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+                    true
+                });
+            })
             .ok()?;
         Some(Notices {
             rx,
@@ -98,44 +109,138 @@ impl Notices {
 /// At most this many notices wait; older ones are counted instead.
 const KEEP: usize = 5;
 
-/// Stream the daemon's notices from `since` to the proxy, reconnecting,
-/// until the proxy is gone.
-fn watch(tx: &mpsc::Sender<String>, wake: &OwnedFd, since: u64) {
+/// Show desktop history or only notices that arrived after the terminal opened.
+#[derive(Clone, Copy)]
+pub(crate) enum History {
+    Desktop,
+    Terminal(u64),
+}
+
+impl History {
+    /// A reconnect uses its cursor. The terminal also skips old notices on a new run.
+    fn includes(self, notice: &HealthNotice, first_since: Option<u64>) -> bool {
+        match self {
+            Self::Desktop => {
+                first_since.is_none_or(|since| notice.unix_ns >= since && notice.kind != "lost")
+            }
+            Self::Terminal(since) => notice.unix_ns >= since && notice.kind != "lost",
+        }
+    }
+}
+
+/// Whether the transport dropped or the daemon refused a new health subscription.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Issue {
+    Connection,
+    Subscription,
+}
+
+impl Issue {
+    /// Describe what the health watcher can establish about the capture outage.
+    fn text(self) -> &'static str {
+        match self {
+            Self::Connection => {
+                "Cannot reach ttxd. Owned terminals can still spool locally. Observed capture may have gaps."
+            }
+            Self::Subscription => "ttxd could not start a health notice stream.",
+        }
+    }
+
+    /// Describe the part of the service that recovered.
+    fn restored(self) -> &'static str {
+        match self {
+            Self::Connection => "Connection to ttxd restored.",
+            Self::Subscription => "ttxd health notices restored.",
+        }
+    }
+}
+
+/// Follow the daemon across reconnects. The sink returns false once it has closed.
+pub(crate) fn follow(
+    history: History,
+    mut grant: String,
+    mut emit: impl FnMut(&str, &str) -> bool,
+) {
+    const RECENT_NS: u64 = 10 * 60 * 1_000_000_000;
+    const RETRY: Duration = Duration::from_secs(1);
     let (mut run, mut after) = (String::new(), 0u64);
+    let mut pause = RETRY;
+    let mut joined = false;
+    let mut reported: Option<Issue> = None;
     loop {
-        let r = crate::client::with_daemon(async |mut c| {
-            let mut stream = c
-                .watch_health(WatchHealthRequest {
+        let first_since = run
+            .is_empty()
+            .then(|| crate::now_unix_ns().saturating_sub(RECENT_NS));
+        let mut issue = Issue::Connection;
+        let stream = with_daemon(async |mut client| {
+            issue = Issue::Subscription;
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.watch_health(WatchHealthRequest {
                     run: run.clone(),
                     after_seq: after,
-                    grant_token: String::new(),
-                })
-                .await
-                .map_err(|s| anyhow::anyhow!("{}", s.message()))?
-                .into_inner();
-            while let Some(n) = stream
-                .message()
-                .await
-                .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+                    grant_token: grant.clone(),
+                }),
+            )
+            .await??;
+            issue = Issue::Connection;
+            joined = true;
+            pause = RETRY;
+            if let Some(previous) = reported.take()
+                && !emit("", previous.restored())
             {
-                run.clone_from(&n.run);
-                after = n.seq;
-                if n.unix_ns < since || n.kind == "lost" {
+                return Ok(false);
+            }
+            let mut stream = response.into_inner();
+            while let Some(n) = stream.message().await? {
+                if n.kind == "lock-preempted" {
+                    if !grant.is_empty() && !emit("lock", &n.text) {
+                        return Ok(false);
+                    }
+                    grant.clear();
                     continue;
                 }
-                if tx.send(n.text).is_err() {
-                    // The proxy is gone.
-                    return Ok(true);
+                run.clone_from(&n.run);
+                after = n.seq;
+                if history.includes(&n, first_since) && !emit(&n.kind, &n.text) {
+                    return Ok(false);
                 }
-                // SAFETY: one byte to our own pipe; a full pipe is a wake
-                // already pending.
-                unsafe { libc::write(wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
             }
-            Ok(false)
+            Ok(true)
         });
-        if matches!(r, Ok(true)) {
+        if matches!(stream, Ok(false)) {
             return;
         }
-        std::thread::sleep(Duration::from_secs(30));
+        // A terminal that has always been standalone stays quiet. EOF on a live
+        // subscription counts as a disconnect even when the RPC returns Ok.
+        if (joined || matches!(history, History::Desktop)) && reported != Some(issue) {
+            if !emit("", issue.text()) {
+                return;
+            }
+            reported = Some(issue);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_replays_missed_notices_while_the_terminal_keeps_its_start_boundary() {
+        let mut n = HealthNotice {
+            unix_ns: 7,
+            kind: "storage-failing".into(),
+            ..Default::default()
+        };
+        assert!(History::Desktop.includes(&n, None));
+        assert!(!History::Desktop.includes(&n, Some(8)));
+        assert!(!History::Terminal(8).includes(&n, None));
+        assert!(History::Terminal(7).includes(&n, None));
+        n.kind = "lost".into();
+        assert!(History::Desktop.includes(&n, None));
+        assert!(!History::Terminal(7).includes(&n, None));
     }
 }
