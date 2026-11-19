@@ -176,6 +176,7 @@ fn main() -> anyhow::Result<()> {
         opts.text_cap.unwrap_or(opts.raw_cap.saturating_mul(4)),
         Arc::clone(&deleter.mirror),
         Arc::clone(&health),
+        store.open_ids(),
         &STOP,
     )
     .context("start retention")?;

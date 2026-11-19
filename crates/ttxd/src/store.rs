@@ -697,6 +697,11 @@ impl Store {
                     }
                     _ => Id::now(),
                 };
+                // Retention must see the id as writable before the directory appears.
+                self.open_ids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(id);
                 let mut segment = Segment::open(&self.root.join("terminals").join(id.to_string()))?;
                 self.host.append(&v1::Frame {
                     time: Some(*time),

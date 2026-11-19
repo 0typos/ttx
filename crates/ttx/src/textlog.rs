@@ -70,7 +70,10 @@ impl TextLog {
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+            .filter(|p| {
+                p.extension().is_some_and(|e| e == "seg")
+                    && !ttx_log::tombstone::expired_marker(p).exists()
+            })
             .collect();
         segs.sort();
         for seg in segs {

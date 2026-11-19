@@ -154,10 +154,17 @@ impl Reader {
                 });
             }
         }
-        let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+        let len = u64::from(u32::from_le_bytes([
+            prefix[0], prefix[1], prefix[2], prefix[3],
+        ]));
         let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
-        let mut payload = vec![0u8; len];
-        if read_fully(&mut self.file, &mut payload).is_err() {
+        let mut payload = Vec::new();
+        if (&mut self.file)
+            .take(len)
+            .read_to_end(&mut payload)
+            .is_err()
+            || payload.len() as u64 != len
+        {
             return self.stop(ReadError::Truncated {
                 offset: frame_start,
             });
@@ -167,7 +174,7 @@ impl Reader {
                 offset: frame_start,
             });
         }
-        self.offset = frame_start + FRAME_PREFIX_LEN as u64 + len as u64;
+        self.offset = frame_start + FRAME_PREFIX_LEN as u64 + len;
         Some(Ok(payload))
     }
 
@@ -189,18 +196,21 @@ impl Iterator for Reader {
 /// frame, returning the stream id.
 fn read_header(file: &mut BufReader<File>) -> Result<Id, ReadError> {
     let mut magic = [0u8; 6];
-    read_fully(file, &mut magic).map_err(|_| ReadError::BadMagic)?;
+    file.read_exact(&mut magic)
+        .map_err(|_| ReadError::BadMagic)?;
     if &magic != MAGIC {
         return Err(ReadError::BadMagic);
     }
     let mut version = [0u8; 2];
-    read_fully(file, &mut version).map_err(|_| ReadError::Truncated { offset: 6 })?;
+    file.read_exact(&mut version)
+        .map_err(|_| ReadError::Truncated { offset: 6 })?;
     let version = u16::from_le_bytes(version);
     if version != VERSION {
         return Err(ReadError::UnsupportedVersion(version));
     }
     let mut stream = [0u8; 16];
-    read_fully(file, &mut stream).map_err(|_| ReadError::Truncated { offset: 8 })?;
+    file.read_exact(&mut stream)
+        .map_err(|_| ReadError::Truncated { offset: 8 })?;
     Ok(Id::from_bytes(stream))
 }
 
@@ -300,6 +310,29 @@ mod tests {
             reader.next().is_none(),
             "reader stops after reporting truncation"
         );
+    }
+
+    #[test]
+    fn a_cut_before_a_required_field_is_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cut.seg");
+        write_segment(&path, &[&[0; 32]]);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("file");
+        file.set_len(HEADER_LEN + FRAME_PREFIX_LEN as u64)
+            .expect("cut frame payload");
+        let mut reader = Reader::open(&path).expect("complete header");
+        assert!(matches!(
+            reader.next(),
+            Some(Err(ReadError::Truncated { offset: HEADER_LEN }))
+        ));
+        file.set_len(8).expect("cut stream id");
+        assert!(matches!(
+            Reader::open(&path),
+            Err(ReadError::Truncated { offset: 8 })
+        ));
     }
 
     #[test]

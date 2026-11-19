@@ -1,18 +1,20 @@
 //! Retention (decisions 13 and 30): raw segments over the size cap go,
 //! oldest first across every terminal, by the daemon's own copy's mtime (a
-//! spool names its segments as it likes). Never a terminal's newest
-//! segment, which may still be written; only segments whose text the
-//! indexer has logged (at or below its `rendered` watermark), unless the
+//! spool names its segments as it likes). Protect the newest segment of
+//! writable observed recordings and owned mirrors. Take only segments whose
+//! text the indexer has logged (at or below its `rendered` watermark), unless the
 //! store is past the hard limit, when the oldest go anyway, marked
 //! unrendered. Each leaves `<segment id>.expired`, synced before the
 //! segment and its index are removed; host segments are never taken.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use ttx_id::Id;
 use ttx_log::tombstone;
 
 const EVERY: Duration = Duration::from_secs(60);
@@ -24,6 +26,7 @@ struct Candidate {
     mtime: SystemTime,
     bytes: u64,
     rendered: bool,
+    newest: bool,
 }
 
 pub fn spawn(
@@ -32,6 +35,7 @@ pub fn spawn(
     text_cap: u64,
     mirror: Arc<Mutex<()>>,
     health: Arc<crate::health::Health>,
+    open: Arc<Mutex<HashSet<Id>>>,
     stop: &'static AtomicBool,
 ) -> std::io::Result<()> {
     finish(&data);
@@ -47,8 +51,8 @@ pub fn spawn(
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
-                match evict(&data, cap, now) {
-                    Ok(gone) => {
+                match evict(&data, cap, now, &open) {
+                    Ok((gone, held)) => {
                         let unrendered = gone.iter().filter(|(_, rendered)| !rendered).count();
                         if unrendered > 0 {
                             health.emit(
@@ -58,6 +62,13 @@ pub fn spawn(
                                     "{unrendered} raw segments went past the hard limit before \
                                      their text was indexed (is the indexer running?)"
                                 ),
+                            );
+                        }
+                        if held > cap.saturating_add(cap / 4) {
+                            health.emit(
+                                "retention-over-limit",
+                                1,
+                                &format!("raw retention remains over the hard limit: {held} bytes held with no more eligible segments"),
                             );
                         }
                     }
@@ -79,6 +90,18 @@ pub fn spawn(
             }
         })?;
     Ok(())
+}
+
+/// Whether the newest segment could still grow. Owned mirrors may get
+/// more bytes on a later pass; the daemon can prove closure for its own logs.
+fn protect_newest(dir: &Path, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bool {
+    if dir.parent() != Some(terminals) {
+        return true;
+    }
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse().ok())
+        .is_none_or(|id| open.lock().map_or(true, |ids| ids.contains(&id)))
 }
 
 /// The derived-text log's directories under `<data>/text/`, written by the
@@ -251,9 +274,13 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Evict until the raw is under `cap`; the segments evicted, each with
-/// whether its text had been logged.
-fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<(PathBuf, bool)>> {
+/// Return evictions with their rendered status, and the raw bytes still held.
+fn evict(
+    data: &Path,
+    cap: u64,
+    now_ns: u128,
+    open: &Mutex<HashSet<Id>>,
+) -> std::io::Result<(Vec<(PathBuf, bool)>, u64)> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
     for dir in recordings(data) {
@@ -284,9 +311,6 @@ fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<(PathBuf, b
         for (i, (seg, m)) in segs.into_iter().enumerate() {
             let bytes = m.len() + fs::metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             held += bytes;
-            if i == newest {
-                continue;
-            }
             let rendered = watermark
                 .as_ref()
                 .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()));
@@ -295,15 +319,17 @@ fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<(PathBuf, b
                 mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                 bytes,
                 rendered,
+                newest: i == newest,
             });
         }
     }
     if held <= cap {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), held));
     }
     candidates.sort_by_key(|c| c.mtime);
     // Past this, text not yet logged goes too, rather than the disk.
     let hard = cap.saturating_add(cap / 4);
+    let terminals = data.join("terminals");
     let mut out = Vec::new();
     for pass_unrendered in [false, true] {
         for c in &candidates {
@@ -311,6 +337,13 @@ fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<(PathBuf, b
                 break;
             }
             if c.rendered == pass_unrendered || out.iter().any(|(s, _)| s == &c.seg) {
+                continue;
+            }
+            if c.newest
+                && c.seg
+                    .parent()
+                    .is_none_or(|d| protect_newest(d, &terminals, open))
+            {
                 continue;
             }
             let why = if c.rendered {
@@ -323,7 +356,7 @@ fn evict(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<Vec<(PathBuf, b
             out.push((c.seg.clone(), c.rendered));
         }
     }
-    Ok(out)
+    Ok((out, held))
 }
 
 /// Mark a segment expired, then remove it and its index.
@@ -427,7 +460,8 @@ mod tests {
         let b = recording(data.path(), "B", &["b1"], 100);
         rendered(data.path(), "A", "a2");
         // 400 held, cap 250: a1 and a2 go (rendered), a3 and b1 are newest.
-        let gone = evict(data.path(), 250, 7).expect("evict");
+        let open = Mutex::default();
+        let (gone, _) = evict(data.path(), 250, 7, &open).expect("evict");
         assert_eq!(
             gone,
             vec![(a.join("a1.seg"), true), (a.join("a2.seg"), true)]
@@ -435,22 +469,60 @@ mod tests {
         assert!(a.join("a1.expired").exists() && !a.join("a1.seg").exists());
         assert!(a.join("a3.seg").exists() && b.join("b1.seg").exists());
         // Under the cap: nothing more.
-        assert!(evict(data.path(), 250, 8).expect("again").is_empty());
+        assert!(
+            evict(data.path(), 250, 8, &open)
+                .expect("again")
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
     fn unrendered_raw_waits_until_the_hard_limit() {
         let data = tempfile::tempdir().expect("tempdir");
         let a = recording(data.path(), "A", &["a1", "a2", "a3"], 100);
+        let open = Mutex::default();
         // No watermark: 300 held, cap 250, hard 312: nothing goes.
-        assert!(evict(data.path(), 250, 7).expect("evict").is_empty());
+        assert!(
+            evict(data.path(), 250, 7, &open)
+                .expect("evict")
+                .0
+                .is_empty()
+        );
         // Cap 200, hard 250: the oldest goes, marked unrendered.
         assert_eq!(
-            evict(data.path(), 200, 7).expect("evict"),
+            evict(data.path(), 200, 7, &open).expect("evict").0,
             vec![(a.join("a1.seg"), false)]
         );
         let why = fs::read_to_string(a.join("a1.expired")).expect("marker");
         assert!(why.contains("before its text was logged"), "{why}");
+    }
+
+    #[test]
+    fn retention_can_expire_a_closed_recordings_only_segment() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let closed_id = Id::from_u128(1).to_string();
+        let active_id = Id::from_u128(2);
+        let closed = recording(data.path(), &closed_id, &["only"], 100);
+        let active = recording(data.path(), &active_id.to_string(), &["only"], 100);
+        rendered(data.path(), &closed_id, "only");
+        rendered(data.path(), &active_id.to_string(), "only");
+        let owned = data
+            .path()
+            .join("owned/1000")
+            .join(Id::from_u128(3).to_string());
+        fs::create_dir_all(&owned).expect("owned recording");
+        fs::write(owned.join("only.seg"), [0; 100]).expect("owned segment");
+        let open = Mutex::new(HashSet::from([active_id]));
+
+        let (gone, held) = evict(data.path(), 100, 7, &open).expect("evict");
+        assert_eq!(gone, [(closed.join("only.seg"), true)]);
+        assert_eq!(
+            held, 200,
+            "the remaining protected bytes explain the overage"
+        );
+        assert!(active.join("only.seg").exists());
+        assert!(owned.join("only.seg").exists());
     }
 
     #[test]

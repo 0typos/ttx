@@ -34,6 +34,7 @@ struct Open {
     session: Session,
     log: TextLog,
     seen: Instant,
+    text_expired: usize,
 }
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
@@ -160,6 +161,14 @@ fn one(
         .iter()
         .filter(|p| p.extension().is_some_and(|x| x == "expired"))
         .count();
+    let text_expired = match fs::read_dir(&text) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "expired"))
+            .count(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
     let facts = if observed {
         host.facts.get(&id).map_or(&[][..], Vec::as_slice)
     } else {
@@ -167,7 +176,7 @@ fn one(
     };
     let asserts = assertions.in_force.get(&id).map_or(&[][..], Vec::as_slice);
     let source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired}, {}",
+        "rules {}, facts {} to {}, assertions {}, expired {expired}, text expired {text_expired}, {}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -202,7 +211,18 @@ fn one(
     }
     let ended = observed && host.released.contains(&id);
     index_one(
-        &key, &id, dir, &text, &segments, facts, asserts, &source, ended, idx, open,
+        &key,
+        &id,
+        dir,
+        &text,
+        &segments,
+        facts,
+        asserts,
+        &source,
+        ended,
+        text_expired,
+        idx,
+        open,
     )
 }
 
@@ -217,16 +237,18 @@ fn index_one(
     asserts: &[ttx_model::Assert],
     source: &str,
     ended: bool,
+    text_expired: usize,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
 ) -> anyhow::Result<()> {
-    if !open.contains_key(dir) {
+    if open.get(dir).is_none_or(|o| o.text_expired != text_expired) {
         open.insert(
             dir.to_owned(),
             Open {
                 session: Session::keyed(key, id)?,
                 log: TextLog::open(text, key),
                 seen: Instant::now(),
+                text_expired,
             },
         );
     }
@@ -418,6 +440,38 @@ mod tests {
         );
         assert_eq!(hits(&idx, "midword"), before_mid);
         assert!(hits(&idx, "newword") > 0, "derived again from raw");
+    }
+
+    #[test]
+    fn expiring_derived_text_refreshes_a_quiet_recording() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        let old = segment(&dir, 1_000, "oldword");
+        segment(&dir, 2_000, "newword");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
+        fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("mark raw");
+        fs::remove_file(old).expect("evict raw");
+        pass(data.path(), &db, &mut idx, &mut open).expect("raw expiry pass");
+        assert!(hits(&idx, "oldword") > 0, "search retained derived text");
+
+        let text = text_dir(data.path(), &dir).expect("text directory");
+        let log = fs::read_dir(&text)
+            .expect("derived text files")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .expect("derived text segment");
+        let mut next = ttx_log::Rotating::open(&text).expect("next derived segment");
+        next.sync().expect("sync");
+        fs::write(ttx_log::tombstone::expired_marker(&log), "retention").expect("mark text");
+        // The marker is durable before the daemon removes the segment.
+        pass(data.path(), &db, &mut idx, &mut open).expect("text expiry pass");
+        assert_eq!(hits(&idx, "oldword"), 0);
+        assert!(hits(&idx, "newword") > 0);
     }
 
     #[test]

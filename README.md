@@ -8,12 +8,13 @@ results are derived from that evidence with their provenance attached. History
 is searchable across every terminal, and any recording plays back through
 asciinema.
 
-Status: phase 1, MVP-0 build steps 1 to 4 (capture, proxy, search). The design is in `DISCOVERY.md` (living model, decisions),
+Status: phase 2 is underway. MVP-0 root verification and the two-week dogfood exit are pending. The design is in `DISCOVERY.md` (living model, decisions),
 `DELIVERABLES.md` (approved requirements), and `IMPLEMENTATION.md` (phases,
 build order, technology choices).
 
 ```sh
-just check   # fmt, clippy, tests: the same checks repo-guard runs
+just check          # workspace formatting, lint, tests, and eBPF formatting
+just check-spikes   # detached spike workspaces, also required by repo-guard
 ```
 
 The build needs a nightly toolchain with `rust-src` for the eBPF object, and

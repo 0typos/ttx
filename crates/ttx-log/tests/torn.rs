@@ -5,18 +5,38 @@
 
 use ttx_log::{ReadError, Reader, Rotating};
 
+fn limit_file_size(bytes: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: the test binary owns its process-wide limit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
+}
+
 #[test]
 fn a_failed_write_moves_on_to_a_fresh_segment() {
     // SAFETY: plain libc calls; SIGXFSZ would otherwise kill the test
     // instead of failing the write with EFBIG.
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        let limit = libc::rlimit {
-            rlim_cur: 64 * 1024,
-            rlim_max: libc::RLIM_INFINITY,
-        };
-        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
     }
+    let rollover = tempfile::tempdir().expect("rollover tempdir");
+    let mut seg = Rotating::open(rollover.path()).expect("open");
+    let limit = (64 << 20) - 1024;
+    limit_file_size(limit);
+    seg.append(None, &vec![1; limit as usize - 32])
+        .expect("fill to limit");
+    seg.sync().expect("persist up to limit");
+    assert!(
+        seg.append(None, &[1; 1016]).is_err(),
+        "the flush at rollover failed"
+    );
+    seg.append(None, b"after rollover failure")
+        .expect("fresh segment");
+    seg.sync().expect("persist fresh segment");
+
+    limit_file_size(64 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     let mut seg = Rotating::open(dir.path()).expect("open");
     let frame = vec![b'x'; 10_000];

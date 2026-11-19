@@ -193,10 +193,7 @@ fn expired(path: &Path) -> anyhow::Result<()> {
     if !path.exists()
         && let Some(why) = ttx_log::tombstone::expiry(path)
     {
-        anyhow::bail!(
-            "{}: raw expired ({why}); its text is still searchable",
-            path.display()
-        );
+        anyhow::bail!("{}: raw expired ({why})", path.display());
     }
     Ok(())
 }

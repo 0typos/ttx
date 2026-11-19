@@ -90,9 +90,11 @@ impl Rotating {
             .open
             .as_ref()
             .is_some_and(|(w, _)| w.position() >= SEGMENT_BYTES);
-        if full && self.rotate().is_err() {
-            // The payload is written; the next append retries the open.
+        if full {
+            self.sync()?;
             self.open = None;
+            // The payload is durable; the next append can retry the open.
+            let _ = self.start();
         }
         Ok(())
     }
