@@ -53,7 +53,7 @@ pub fn spawn(
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
-                match evict(&data, cap, now, &open) {
+                match evict(&data, cap, now, &open, Some(&health)) {
                     Ok((gone, held)) => {
                         let unrendered = gone.iter().filter(|(_, rendered)| !rendered).count();
                         if unrendered > 0 {
@@ -282,6 +282,7 @@ fn evict(
     cap: u64,
     now_ns: u128,
     open: &Mutex<HashSet<Id>>,
+    health: Option<&crate::health::Health>,
 ) -> std::io::Result<(Vec<(PathBuf, bool)>, u64)> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
@@ -291,9 +292,20 @@ fn evict(
         if dir.parent() != Some(terminals.as_path())
             && let Some(boot) = &boot
             && tombstone::no_links(data, &dir)
-            && let Err(error) = owned::close_ended_private(&dir, boot.trim())
         {
-            eprintln!("ttxd: cannot close {}: {error}", dir.display());
+            match owned::close_ended_private(&dir, boot.trim()) {
+                Ok(true) => {
+                    if let Some(health) = health {
+                        health.emit(
+                            "proxy-interrupted",
+                            1,
+                            "An owned recording ended before its proxy confirmed completion. Its uncommitted tail may be missing.",
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("ttxd: cannot close {}: {error}", dir.display()),
+            }
         }
         let mut segs: Vec<(PathBuf, fs::Metadata)> = fs::read_dir(&dir)?
             .flatten()
@@ -469,7 +481,7 @@ mod tests {
         rendered(data.path(), "A", "a2");
         // 400 held, cap 250: a1 and a2 go (rendered), a3 and b1 are newest.
         let open = Mutex::default();
-        let (gone, _) = evict(data.path(), 250, 7, &open).expect("evict");
+        let (gone, _) = evict(data.path(), 250, 7, &open, None).expect("evict");
         assert_eq!(
             gone,
             vec![(a.join("a1.seg"), true), (a.join("a2.seg"), true)]
@@ -478,7 +490,7 @@ mod tests {
         assert!(a.join("a3.seg").exists() && b.join("b1.seg").exists());
         // Under the cap: nothing more.
         assert!(
-            evict(data.path(), 250, 8, &open)
+            evict(data.path(), 250, 8, &open, None)
                 .expect("again")
                 .0
                 .is_empty()
@@ -492,14 +504,14 @@ mod tests {
         let open = Mutex::default();
         // No watermark: 300 held, cap 250, hard 312: nothing goes.
         assert!(
-            evict(data.path(), 250, 7, &open)
+            evict(data.path(), 250, 7, &open, None)
                 .expect("evict")
                 .0
                 .is_empty()
         );
         // Cap 200, hard 250: the oldest goes, marked unrendered.
         assert_eq!(
-            evict(data.path(), 200, 7, &open).expect("evict").0,
+            evict(data.path(), 200, 7, &open, None).expect("evict").0,
             vec![(a.join("a1.seg"), false)]
         );
         let why = fs::read_to_string(a.join("a1.expired")).expect("marker");
@@ -523,7 +535,7 @@ mod tests {
         fs::write(owned.join("only.seg"), [0; 100]).expect("owned segment");
         let open = Mutex::new(HashSet::from([active_id]));
 
-        let (gone, held) = evict(data.path(), 100, 7, &open).expect("evict");
+        let (gone, held) = evict(data.path(), 100, 7, &open, None).expect("evict");
         assert_eq!(gone, [(closed.join("only.seg"), true)]);
         assert_eq!(
             held, 200,
@@ -552,7 +564,7 @@ mod tests {
             .expect("binding");
         }
         let open = Mutex::default();
-        assert!(evict(root, 170, 7, &open).expect("scan").0.is_empty());
+        assert!(evict(root, 170, 7, &open, None).expect("scan").0.is_empty());
         assert!(closed.join(tombstone::PRIVATE_CLOSED).is_file());
         assert!(!active.join(tombstone::PRIVATE_CLOSED).exists());
 
@@ -563,7 +575,7 @@ mod tests {
             fs::create_dir_all(&text).expect("text directory");
             fs::write(text.join(tombstone::RENDERED), "only.seg").expect("watermark");
         }
-        let (gone, held) = evict(root, 170, 8, &open).expect("evict");
+        let (gone, held) = evict(root, 170, 8, &open, None).expect("evict");
         assert_eq!(gone, [(closed.join("only.seg"), true)]);
         assert_eq!(held, 100);
         assert!(closed.join("only.expired").is_file());

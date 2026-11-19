@@ -69,7 +69,9 @@ During that wait, Ctrl-C discards the uncommitted data. To save ordinary
 files for daemonless use, set `TTX_SPOOL` to a directory. Those files are
 readable by processes running as your UID.
 Run matching versions of `ttx` and `ttxd` for managed spooling. An abrupt
-proxy kill can lose bytes that the daemon has yet to acknowledge.
+proxy kill can lose bytes that the daemon has yet to acknowledge. After
+the daemon's retention sweep finds that a proxy ended without confirming
+completion, whole-recording exports show an interruption marker.
 
 Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
 also reports when preemption bars that grant from taking another lock.

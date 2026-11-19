@@ -12,8 +12,8 @@ use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
-    CommitPrivateSegmentReply, CommitPrivateSegmentRequest, ListTerminalsRequest, Process,
-    QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
+    CommitPrivateSegmentReply, CommitPrivateSegmentRequest, FinishPrivateRecordingRequest,
+    ListTerminalsRequest, Process, QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
 };
 
 /// Run `f` against the daemon on a fresh connection.
@@ -53,6 +53,18 @@ pub(crate) fn commit_private_segment(
 ) -> anyhow::Result<CommitPrivateSegmentReply> {
     daemon_call(Some(deadline), async |mut client| {
         Ok(client.commit_private_segment(request).await?.into_inner())
+    })
+}
+
+/// Confirm completion after all synced data and index prefixes were acknowledged.
+pub(crate) fn finish_private_recording(id: ttx_id::Id, deadline: Duration) -> anyhow::Result<()> {
+    daemon_call(Some(deadline), async |mut client| {
+        client
+            .finish_private_recording(FinishPrivateRecordingRequest {
+                recording: id.to_bytes().into(),
+            })
+            .await?;
+        Ok(())
     })
 }
 

@@ -7,14 +7,16 @@
 //! 4). Each event's text is valid UTF-8: a character split across driver
 //! writes waits for the rest, and bytes that are not UTF-8 are replaced.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ttx_api::v1::ExportStoreRequest;
 use ttx_frame::v1::{Time, frame::Body};
 use ttx_id::Id;
+use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED};
 use ttx_log::{ReadError, Reader};
 
 /// Writes closer together than this share an event.
@@ -126,6 +128,26 @@ fn segments(dir: &Path, segment: Option<Id>) -> anyhow::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Read bounded closure metadata in a caller-supplied directory.
+fn recording_interrupted(dir: &Path) -> io::Result<bool> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(PRIVATE_CLOSED))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut marker = Vec::new();
+    file.take(PRIVATE_INTERRUPTED.len() as u64 + 1)
+        .read_to_end(&mut marker)?;
+    Ok(marker == PRIVATE_INTERRUPTED)
+}
+
 fn cast(
     dir: &Path,
     segment: Option<Id>,
@@ -133,6 +155,8 @@ fn cast(
     store: bool,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
+    // Once closed, the daemon can no longer add raw segments to this snapshot.
+    let interrupted = segment.is_none() && recording_interrupted(dir)?;
     let snapshot: Vec<_> = segments(dir, segment)?
         .into_iter()
         .map(|path| {
@@ -225,6 +249,13 @@ fn cast(
         }
     }
     anyhow::ensure!(found_start, "offset is not a retained frame");
+    if interrupted {
+        c.gap(
+            out,
+            c.last_frame,
+            "gap: recording interrupted — proxy exited before confirming completion",
+        )?;
+    }
     c.flush(out, true)?;
     if !c.started {
         c.header(out, 0)?;
@@ -423,6 +454,45 @@ fn json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_whole_replay_marks_an_unconfirmed_tail() {
+        use ttx_frame::v1::{Frame, Output};
+
+        let dir = tempfile::tempdir().expect("recording");
+        let id = Id::from_u128(1);
+        let mut writer =
+            ttx_log::Writer::create(&dir.path().join(format!("{id}.seg")), id).expect("segment");
+        writer
+            .append(&ttx_frame::encode(&Frame {
+                time: None,
+                body: Some(Body::Output(Output {
+                    data: b"acknowledged".to_vec(),
+                    ..Default::default()
+                })),
+            }))
+            .expect("frame");
+        writer.sync().expect("durable prefix");
+        let closed = dir.path().join(PRIVATE_CLOSED);
+        fs::write(&closed, PRIVATE_INTERRUPTED).expect("interrupted");
+        let mut out = Vec::new();
+        cast(dir.path(), None, None, true, &mut out).expect("whole replay");
+        let whole = String::from_utf8(out).expect("cast");
+        let events: Vec<_> = whole.lines().skip(1).collect();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].contains("\"o\", \"acknowledged\""));
+        assert!(events[1].contains("\"m\", \"gap: recording interrupted"));
+
+        let mut out = Vec::new();
+        cast(dir.path(), Some(id), None, true, &mut out).expect("segment replay");
+        let partial = String::from_utf8(out).expect("cast");
+        assert!(partial.contains("partial recording: selected segment"));
+        assert!(!partial.contains("proxy exited before confirming completion"));
+        fs::write(closed, b"").expect("ordinary completion");
+        let mut out = Vec::new();
+        cast(dir.path(), None, None, true, &mut out).expect("completed replay");
+        assert_eq!(String::from_utf8(out).expect("cast").lines().count(), 2);
+    }
 
     #[test]
     fn a_retained_hit_replays_from_its_frame_with_the_known_size() {

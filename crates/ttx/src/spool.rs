@@ -110,7 +110,7 @@ impl Delivery {
                 flushed
             }
             Self::Private(mut recording) => {
-                let delivered = recording.finish(control, wake);
+                let delivered = recording.finish(control, wake, flushed.is_ok());
                 delivered.and(flushed)
             }
         }
@@ -131,6 +131,7 @@ struct Segment {
 struct Pending {
     segments: VecDeque<Segment>,
     closed: bool,
+    writer_synced: bool,
     cancelled: bool,
     last_error: Option<String>,
 }
@@ -206,6 +207,7 @@ impl Outbox {
 
     /// Run disk and network work on separate threads so a delayed daemon cannot stall the writer.
     fn upload(&self, id: Id) -> anyhow::Result<()> {
+        let mut bound = false;
         loop {
             let mut pending = self.pending();
             let request = loop {
@@ -213,9 +215,12 @@ impl Outbox {
                     anyhow::bail!("private recording {id} stopped before delivery");
                 }
                 if let Some(request) = pending.request(id) {
-                    break request;
+                    break Some(request);
                 }
                 if pending.closed {
+                    if pending.writer_synced && bound {
+                        break None;
+                    }
                     return Ok(());
                 }
                 pending = self
@@ -224,10 +229,18 @@ impl Outbox {
                     .unwrap_or_else(PoisonError::into_inner);
             };
             drop(pending);
-            match client::commit_private_segment(request.clone(), RETRY) {
-                Ok(reply) => {
+            let result = if let Some(request) = request {
+                client::commit_private_segment(request.clone(), RETRY)
+                    .map(|reply| Some((request, reply)))
+            } else {
+                client::finish_private_recording(id, RETRY).map(|()| None)
+            };
+            match result {
+                Ok(None) => return Ok(()),
+                Ok(Some((request, reply))) => {
                     let mut pending = self.pending();
                     pending.acknowledge(&request, reply)?;
+                    bound = true;
                     pending.last_error = None;
                 }
                 Err(error) if permanently_refused(&error) => return Err(error),
@@ -309,8 +322,17 @@ impl PrivateDelivery {
         Ok(())
     }
 
-    fn finish(&mut self, control: Option<&Control>, wake: &Wake) -> anyhow::Result<()> {
-        self.outbox.pending().closed = true;
+    fn finish(
+        &mut self,
+        control: Option<&Control>,
+        wake: &Wake,
+        writer_synced: bool,
+    ) -> anyhow::Result<()> {
+        {
+            let mut pending = self.outbox.pending();
+            pending.closed = true;
+            pending.writer_synced = writer_synced;
+        }
         self.outbox.changed.notify_one();
         let uploader = self
             .uploader
@@ -341,7 +363,7 @@ impl PrivateDelivery {
         uploader
             .join()
             .map_err(|_| anyhow::anyhow!("private spool uploader failed"))?
-            .with_context(|| format!("private recording {} has undelivered bytes", self.id))
+            .with_context(|| format!("private recording {} did not confirm completion", self.id))
     }
 }
 

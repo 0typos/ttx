@@ -16,6 +16,8 @@ pub const COPY_OF_OWNED: &str = "copy-of-owned";
 
 /// The daemon has closed this managed spool to further writes.
 pub const PRIVATE_CLOSED: &str = ".private-closed";
+/// Closure without a confirmed final upload. An empty marker is neutral.
+pub const PRIVATE_INTERRUPTED: &[u8] = b"interrupted\n";
 
 /// Where retention records that a segment's raw bytes expired: beside it,
 /// `<segment id>.expired`, saying when and why.

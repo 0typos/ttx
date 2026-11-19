@@ -61,7 +61,15 @@ service Ttxd {
   rpc QueueOwnedSpool(QueueOwnedSpoolRequest) returns (QueueOwnedSpoolReply);
   // Persist a bounded range of an owned proxy's anonymous segment.
   rpc CommitPrivateSegment(CommitPrivateSegmentRequest) returns (CommitPrivateSegmentReply);
+  // Seal a private recording after the producer has drained all its commits.
+  rpc FinishPrivateRecording(FinishPrivateRecordingRequest) returns (FinishPrivateRecordingReply);
 }
+
+message FinishPrivateRecordingRequest {
+  bytes recording = 1;
+}
+
+message FinishPrivateRecordingReply {}
 
 message CommitPrivateSegmentRequest {
   bytes recording = 1;

@@ -26,13 +26,13 @@ use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
     CommitPrivateSegmentReply, CommitPrivateSegmentRequest, DeleteRecordingReply,
-    DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest, HealthNotice, IssueGrantRequest,
-    ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest,
-    ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest,
-    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
-    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
-    SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest,
-    WatchLiveRequest,
+    DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest, FinishPrivateRecordingReply,
+    FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
+    ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest, ListTerminalsReply,
+    ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
+    QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
+    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
+    SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest, WatchLiveRequest,
 };
 
 use ttx_frame::{Message, v1 as frame};
@@ -744,12 +744,7 @@ impl Ttxd for Service {
         &self,
         request: Request<CommitPrivateSegmentRequest>,
     ) -> Result<Response<CommitPrivateSegmentReply>, Status> {
-        let (uid, pid) = caller(&request)?;
-        let peer_pid = request
-            .extensions()
-            .get::<Peer>()
-            .and_then(|peer| peer.pid.as_ref().cloned())
-            .ok_or_else(|| Status::failed_precondition("private spooling needs SO_PEERPIDFD"))?;
+        let (uid, pid, peer_pid) = private_peer(&request)?;
         let req = request.into_inner();
         let id = |bytes: Vec<u8>| {
             <[u8; 16]>::try_from(bytes)
@@ -777,9 +772,8 @@ impl Ttxd for Service {
             .ok_or_else(|| Status::resource_exhausted("too many private spool commits"))?;
         let reply = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let start = crate::live::start_ticks(pid)
-                .ok_or_else(|| Status::permission_denied("the proxy has ended"))?;
-            let proxy = crate::grants::Proxy { pid, start };
+            let owner = private_producer(pid)?;
+            let proxy = owner.proxy;
             require_configured_proxy(proxy, &binary)?;
             let procfs =
                 std::fs::File::open(format!("/proc/{pid}")).map_err(private_spool_status)?;
@@ -795,11 +789,6 @@ impl Ttxd for Service {
             .map_err(private_spool_status)?;
             require_configured_proxy(proxy, &binary)?;
             require_live_peer(&peer_pid)?;
-            let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .map_err(private_spool_status)?
-                .trim()
-                .to_owned();
-            let owner = crate::owned::PrivateOwner { boot, proxy };
             let data = deleter.data_dir();
             let lock_mirror = || {
                 deleter
@@ -827,6 +816,40 @@ impl Ttxd for Service {
         .await
         .map_err(|_| Status::internal("private spool commit task failed"))??;
         Ok(Response::new(reply))
+    }
+
+    async fn finish_private_recording(
+        &self,
+        request: Request<FinishPrivateRecordingRequest>,
+    ) -> Result<Response<FinishPrivateRecordingReply>, Status> {
+        let (uid, pid, peer_pid) = private_peer(&request)?;
+        let id = <[u8; 16]>::try_from(request.into_inner().recording)
+            .map(Id::from_bytes)
+            .map_err(|_| Status::invalid_argument("a private spool id is 16 bytes"))?;
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let binary = tracking.proxy_binary()?;
+        let deleter = Arc::clone(&tracking.deleter);
+        let slot = UserSlot::take(&PRIVATE_RUNNING, uid, 1, 4)
+            .ok_or_else(|| Status::resource_exhausted("too many private spool commits"))?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let owner = private_producer(pid)?;
+            let _mirror = deleter
+                .mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            require_read_proxy(owner.proxy, uid)?;
+            require_configured_proxy(owner.proxy, &binary)?;
+            require_live_peer(&peer_pid)?;
+            crate::owned::finish_private(deleter.data_dir(), uid, id, &owner)
+                .map_err(private_spool_status)
+        })
+        .await
+        .map_err(|_| Status::internal("private spool finish task failed"))??;
+        Ok(Response::new(FinishPrivateRecordingReply {}))
     }
 
     async fn queue_owned_spool(
@@ -1741,6 +1764,31 @@ fn require_live_peer(pid: &OwnedFd) -> Result<(), Status> {
         return Err(Status::permission_denied("the socket peer has ended"));
     }
     Ok(())
+}
+
+/// Require the original socket peer's kernel process handle for private writes.
+fn private_peer<T>(request: &Request<T>) -> Result<(u32, u32, Arc<OwnedFd>), Status> {
+    let (uid, pid) = caller(request)?;
+    let handle = request
+        .extensions()
+        .get::<Peer>()
+        .and_then(|peer| peer.pid.as_ref().cloned())
+        .ok_or_else(|| Status::failed_precondition("private spooling needs SO_PEERPIDFD"))?;
+    Ok((uid, pid, handle))
+}
+
+/// Read the producer lifetime that a private recording binds to.
+fn private_producer(pid: u32) -> Result<crate::owned::PrivateOwner, Status> {
+    let start = crate::live::start_ticks(pid)
+        .ok_or_else(|| Status::permission_denied("the proxy has ended"))?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(private_spool_status)?
+        .trim()
+        .to_owned();
+    Ok(crate::owned::PrivateOwner {
+        boot,
+        proxy: crate::grants::Proxy { pid, start },
+    })
 }
 
 /// The caller's uid and pid, from its socket credentials.

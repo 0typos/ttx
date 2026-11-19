@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use ttx_api::v1::CommitPrivateSegmentReply;
 use ttx_id::Id;
-use ttx_log::tombstone::{PRIVATE_CLOSED, expired_marker, is_tombstoned, no_links};
+use ttx_log::tombstone::{
+    PRIVATE_CLOSED, PRIVATE_INTERRUPTED, expired_marker, is_tombstoned, no_links,
+};
 
 use crate::grants::Proxy;
 use crate::live;
@@ -359,18 +361,54 @@ pub(crate) fn private_owner(dir: &Path) -> io::Result<Option<PrivateOwner>> {
 }
 
 /// Publish closure under the mirror lock once the bound producer is gone.
-pub(crate) fn close_ended_private(dir: &Path, boot: &str) -> io::Result<()> {
+pub(crate) fn close_ended_private(dir: &Path, boot: &str) -> io::Result<bool> {
     let closed = dir.join(PRIVATE_CLOSED);
     if closed.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(owner) = private_owner(dir)? else {
-        return Ok(());
+        return Ok(false);
     };
     if owner.boot == boot && !live::lifetime_ended(owner.proxy.pid, owner.proxy.start)? {
-        return Ok(());
+        return Ok(false);
     }
-    File::create_new(closed)?.sync_all()?;
+    seal_private(dir, PRIVATE_INTERRUPTED)?;
+    Ok(true)
+}
+
+/// Record the bound producer's completion or acknowledge an identical retry.
+pub(crate) fn finish_private(
+    data: &Path,
+    uid: u32,
+    id: Id,
+    owner: &PrivateOwner,
+) -> io::Result<()> {
+    let dir = store_dir(data, uid).join(id.to_string());
+    if !no_links(data, &dir) || is_tombstoned(&dir) || private_owner(&dir)?.as_ref() != Some(owner)
+    {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    match fs::read(dir.join(PRIVATE_CLOSED)) {
+        Ok(marker) if marker.is_empty() => File::open(&dir)?.sync_all(),
+        Ok(_) => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => seal_private(&dir, b""),
+        Err(error) => Err(error),
+    }
+}
+
+/// Publish a synced closure atomically while holding the mirror lock.
+fn seal_private(dir: &Path, marker: &[u8]) -> io::Result<()> {
+    let pending = dir.join(".private-closed.next");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pending)?;
+    file.write_all(marker)?;
+    file.sync_all()?;
+    fs::rename(pending, dir.join(PRIVATE_CLOSED))?;
     File::open(dir)?.sync_all()
 }
 
@@ -793,6 +831,41 @@ mod tests {
     /// Open a fixture spool before exercising the descriptor-based mirror.
     fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
         super::mirror(&File::open(src)?, dst, uid, budget, cap)
+    }
+
+    #[test]
+    fn only_the_bound_producer_can_finish_and_a_retry_cannot_hide_an_interruption() {
+        let tmp = tempfile::tempdir().expect("store");
+        let id = Id::from_u128(1);
+        let crashed_id = Id::from_u128(2);
+        let owner = PrivateOwner {
+            boot: "earlier-boot".into(),
+            proxy: Proxy { pid: 7, start: 1 },
+        };
+        let other = PrivateOwner {
+            boot: owner.boot.clone(),
+            proxy: Proxy { pid: 7, start: 2 },
+        };
+        let dir = store_dir(tmp.path(), me()).join(id.to_string());
+        bind_private(&dir, &owner).expect("bound");
+        assert!(finish_private(tmp.path(), me(), id, &other).is_err());
+        assert!(!dir.join(PRIVATE_CLOSED).exists());
+        for _ in 0..2 {
+            finish_private(tmp.path(), me(), id, &owner).expect("authorized completion");
+        }
+        assert_eq!(fs::read(dir.join(PRIVATE_CLOSED)).expect("sealed"), b"");
+        assert!(!close_ended_private(&dir, "current-boot").expect("already complete"));
+        assert!(private_bound(tmp.path(), me(), id, &owner).is_err());
+
+        let crashed = store_dir(tmp.path(), me()).join(crashed_id.to_string());
+        bind_private(&crashed, &owner).expect("bound before crash");
+        assert!(close_ended_private(&crashed, "current-boot").expect("interrupted"));
+        assert!(!close_ended_private(&crashed, "current-boot").expect("already interrupted"));
+        assert!(finish_private(tmp.path(), me(), crashed_id, &owner).is_err());
+        assert_eq!(
+            fs::read(crashed.join(PRIVATE_CLOSED)).expect("sealed"),
+            PRIVATE_INTERRUPTED
+        );
     }
 
     #[test]
