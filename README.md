@@ -128,21 +128,22 @@ With matching versions of `ttx` and `ttxd` installed and the daemon
 running, start an operator session:
 
 ```sh
-sudo ttx dashboard --browser-uid "$(id -u)"
+sudo ttx dashboard
 ```
 
-Open the printed loopback URL and select the access file named in the
-terminal. The file is readable by processes running as the UID you
-explicitly select. Choose a trusted UID. The server
-removes the file after the browser authenticates and the browser keeps
-access in that tab until it reloads or closes. Restart the command for a
-new tab. Press Ctrl-C in the launcher to end access.
+Open the printed loopback URL and click **Start sign-in**. Run the approval
+command displayed in the browser. It grants read-only monitoring by
+default. Add `--manage-retention` when approving to allow changes to
+retention. The code expires after two minutes and is tied to the tab that
+requested it. Approved sessions last up to eight hours. Reloading the page
+or opening a new tab requires a new approval. Use **Sign out** to end the
+tab's session, or Ctrl-C in the launcher to end all its sessions.
 
 The dashboard shows active terminals, recent indexed commands and capture
 notices, effective retention targets, and storage measurements. Open
 **Daemon startup options** to see the configured capture pins, indexer, and
-relay commands. The tab can view host-wide command metadata and change
-retention. Open it in a browser session you trust.
+relay commands. An approved tab can view host-wide command metadata.
+Open it in a browser session you trust.
 
 Under **Active terminals**, the foreground process is the daemon's current
 view of what is at the keyboard. Select a terminal to see its own indexed

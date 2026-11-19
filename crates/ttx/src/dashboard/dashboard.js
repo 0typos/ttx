@@ -7,11 +7,16 @@ const api = async (path, init = {}) => {
     headers: { "X-Ttx-Access": key, ...init.headers },
     cache: "no-store",
   });
-  if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(await response.text() || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 };
 
 let key = "";
+let manageRetention = false;
 let latest = null;
 let baseline = null;
 let dirty = false;
@@ -110,7 +115,8 @@ function render(report) {
   label("indexer", latest.indexer ?? "Disabled");
   label("relay-commands", latest.relay_commands?.join(", ") || "None");
   if (!dirty && !busy) fill();
-  byId("limit-fields").disabled = false;
+  byId("limit-fields").disabled = !manageRetention;
+  byId("retention-scope").hidden = manageRetention;
 
   label("session-count", `${report.sessions.length} active`);
   byId("sessions").hidden = report.sessions.length === 0;
@@ -254,12 +260,24 @@ async function refresh() {
     const report = await api("/api/status");
     if (version !== mutation) return;
     render(report);
-    label("connection", "Daemon connected");
+    label("connection", manageRetention ? "Connected · Manage retention" : "Connected · Monitor");
     byId("connection").classList.remove("error-tone");
     byId("report-error").hidden = true;
     await Promise.allSettled([refreshTerminal(), refreshCommand()]);
   } catch (error) {
     if (version !== mutation) return;
+    if (error.status === 401) {
+      key = "";
+      manageRetention = false;
+      byId("dashboard").hidden = true;
+      byId("refresh").hidden = true;
+      byId("sign-out").hidden = true;
+      byId("approval").hidden = true;
+      byId("unlock").hidden = false;
+      label("connection", "Locked");
+      label("unlock-error", "The session expired. Sign in again.");
+      return;
+    }
     label("connection", "Daemon unavailable");
     byId("connection").classList.add("error-tone");
     label("report-error", error.message);
@@ -270,22 +288,56 @@ async function refresh() {
   }
 }
 
-byId("access").addEventListener("change", async (event) => {
-  const file = event.target.files[0];
-  if (!file) return;
+byId("sign-in").addEventListener("click", async () => {
+  const start = byId("sign-in");
+  start.disabled = true;
+  label("unlock-error", "");
   try {
-    key = (await file.text()).trim();
-    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Choose the dashboard access file.");
-    await api("/api/session");
-    byId("unlock").hidden = true;
-    byId("dashboard").hidden = false;
-    byId("refresh").hidden = false;
-    await refresh();
+    const challenge = await api("/api/login", { method: "POST" });
+    label("approval-command", challenge.approval);
+    label("approval-status", "Waiting for approval…");
+    byId("approval").hidden = false;
+    while (true) {
+      const result = await api(`/api/login/${encodeURIComponent(challenge.code)}`, {
+        method: "POST", headers: { "X-Ttx-Access": challenge.secret },
+      });
+      if (result.approved) {
+        key = challenge.secret;
+        manageRetention = result.manage;
+        byId("unlock").hidden = true;
+        byId("dashboard").hidden = false;
+        byId("refresh").hidden = false;
+        byId("sign-out").hidden = false;
+        await refresh();
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
   } catch (error) {
-    key = "";
-    label("unlock-error", error.message === "HTTP 401" ? "This file did not unlock the dashboard." : error.message);
+    label("unlock-error", error.message);
+    byId("approval").hidden = true;
   } finally {
-    event.target.value = "";
+    start.disabled = false;
+  }
+});
+
+byId("copy-approval").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(byId("approval-command").textContent);
+    label("approval-status", "Copied. Run the command in a local terminal.");
+  } catch {
+    label("approval-status", "Select and copy the command above.");
+  }
+});
+
+byId("sign-out").addEventListener("click", async () => {
+  try {
+    await api("/api/logout", { method: "POST" });
+    window.location.reload();
+  } catch (error) {
+    if (error.status === 401) return window.location.reload();
+    label("report-error", error.message);
+    byId("report-error").hidden = false;
   }
 });
 
@@ -314,7 +366,7 @@ byId("close-command").addEventListener("click", () => {
 setInterval(refresh, 15000);
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (save.disabled || busy) return;
+  if (!manageRetention || save.disabled || busy) return;
   const { proposed, lowers } = controls();
   busy = true;
   mutation++;

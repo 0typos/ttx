@@ -57,8 +57,9 @@ The fleet phase and deferred features remain tracked below and in
 ### Local operator dashboard
 
 `ttx dashboard` uses the existing Unix socket and serves only loopback. A
-root operator explicitly selects the browser UID that can read the one-time
-access file. The tab displays session and command activity, capture notices,
+root operator approves a browser challenge over a private Unix socket.
+Monitoring and retention management are separate approval scopes. The
+tab displays session and command activity, capture notices,
 effective startup options, and the last retention sample. Only retention
 targets are editable while running. Daemon-side changes compare the current
 pair, require confirmation for decreases, and persist an override under

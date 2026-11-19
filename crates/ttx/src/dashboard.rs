@@ -1,13 +1,10 @@
 //! Loopback operator dashboard. The daemon retains authority over Unix credentials.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+mod login;
+
 use std::net::Ipv4Addr;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -25,77 +22,85 @@ use ttx_id::Id;
 
 type Reply = Result<Json<Value>, (StatusCode, String)>;
 
-struct AccessFile(PathBuf);
-
-impl Drop for AccessFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 struct Dashboard {
     host: String,
     origin: String,
-    key: String,
-    access: AccessFile,
+    port: u16,
+    launcher: String,
+    logins: Arc<Mutex<login::Logins>>,
     requests: tokio::sync::Semaphore,
 }
 
-/// Start a root operator session. Only the chosen browser UID can read the one-time file.
+/// Start the loopback dashboard or approve a browser session from the local CLI.
 pub fn run(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx dashboard --browser-uid UID\nThe access file authorizes host-wide command metadata and changes to retention. Use a trusted browser UID.";
+    const USAGE: &str =
+        "usage: sudo ttx dashboard | sudo ttx dashboard approve CODE [--manage-retention]";
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
     }
-    let [flag, uid] = args else {
-        anyhow::bail!(USAGE);
-    };
-    anyhow::ensure!(flag == "--browser-uid", "{USAGE}");
-    let browser_uid = uid.parse::<u32>().context("invalid browser UID")?;
-    anyhow::ensure!(browser_uid != u32::MAX, "invalid browser UID");
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let approval = match args {
+        [] => None,
+        [verb, code] if verb == "approve" => Some((code, login::Scope::Monitor)),
+        [verb, code, option] if verb == "approve" && option == "--manage-retention" => {
+            Some((code, login::Scope::Manage))
+        }
+        _ => anyhow::bail!(USAGE),
+    };
+    if let Some((code, scope)) = approval {
+        runtime.block_on(login::confirm(code, scope))?;
+        println!(
+            "Approved dashboard login {code} for {}.",
+            if scope == login::Scope::Manage {
+                "monitoring and retention changes"
+            } else {
+                "read-only monitoring"
+            }
+        );
+        return Ok(());
+    }
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let host = listener.local_addr()?.to_string();
+        let address = listener.local_addr()?;
+        let host = address.to_string();
         let origin = format!("http://{host}");
-        let mut random = [0; 32];
-        File::open("/dev/urandom")?.read_exact(&mut random)?;
-        let key = random
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let path = PathBuf::from(format!("/run/ttx-dashboard-{}.key", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        let access = AccessFile(path);
-        file.write_all(key.as_bytes())?;
-        // SAFETY: file is our newly created, root-owned inode and the fd remains open.
-        if unsafe { libc::fchown(file.as_raw_fd(), browser_uid, !0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        drop(file);
-        eprintln!(
-            "Open {origin} and select access file {}",
-            access.0.display()
+        let port = address.port();
+        let executable = std::env::current_exe()?;
+        let executable = executable
+            .to_str()
+            .context("dashboard executable path is not UTF-8")?;
+        let launcher = format!(
+            "sudo '{}' dashboard approve",
+            executable.replace('\'', "'\\''")
         );
+        let (_directory, approvals) = login::SocketDir::bind(port)?;
+        let logins = Arc::new(Mutex::new(login::Logins::default()));
+        tokio::spawn(login::serve(approvals, port, Arc::clone(&logins)));
+        eprintln!("Open {origin}");
         let state = Arc::new(Dashboard {
             host,
             origin,
-            key,
-            access,
+            port,
+            launcher,
+            logins,
             requests: tokio::sync::Semaphore::new(4),
         });
         axum::serve(listener, router(state))
             .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
+                use tokio::signal::unix::{SignalKind, signal};
+                if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = terminate.recv() => {},
+                    }
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
             })
             .await?;
         Ok(())
@@ -114,7 +119,9 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/status", get(status))
         .route("/api/terminals/{id}", get(terminal))
         .route("/api/commands/{id}/{*recording}", get(command))
-        .route("/api/session", get(|| async { Json(json!({})) }))
+        .route("/api/login", post(begin_login))
+        .route("/api/login/{code}", post(check_login))
+        .route("/api/logout", post(end_login))
         .route("/api/retention", post(retention))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), authorize))
@@ -150,24 +157,89 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let key = headers
-        .get("x-ttx-access")
-        .map_or(&[][..], |value| value.as_bytes());
-    if key.len() != state.key.len()
-        || key
-            .iter()
-            .zip(state.key.bytes())
-            .fold(0, |difference, (&a, b)| difference | (a ^ b))
-            != 0
-    {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    // Keep the capability in the tab only once the browser has proved it read the file.
-    let _ = fs::remove_file(&state.access.0);
     let Ok(_request) = state.requests.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    next.run(request).await
+    let path = request.uri().path();
+    if path == "/api/login" || path.starts_with("/api/login/") {
+        return next.run(request).await;
+    }
+    let scope = state
+        .logins
+        .lock()
+        .ok()
+        .and_then(|logins| logins.authorized(access(headers), Instant::now()));
+    match scope {
+        None => StatusCode::UNAUTHORIZED.into_response(),
+        Some(login::Scope::Monitor) if path == "/api/retention" => {
+            StatusCode::FORBIDDEN.into_response()
+        }
+        Some(_) => next.run(request).await,
+    }
+}
+
+fn access(headers: &axum::http::HeaderMap) -> &[u8] {
+    headers
+        .get("x-ttx-access")
+        .map_or(&[][..], |value| value.as_bytes())
+}
+
+async fn begin_login(State(state): State<Arc<Dashboard>>) -> Reply {
+    let (code, secret) = state
+        .logins
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dashboard login unavailable".into(),
+            )
+        })?
+        .begin(state.port, Instant::now())
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let approval = format!("{} {}", state.launcher, code);
+    Ok(Json(
+        json!({"code": code, "secret": secret, "approval": approval}),
+    ))
+}
+
+async fn check_login(
+    State(state): State<Arc<Dashboard>>,
+    Path(code): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
+    let scope = state
+        .logins
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dashboard login unavailable".into(),
+            )
+        })?
+        .pending(&code, access(&headers), Instant::now())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "dashboard login expired or invalid".into(),
+            )
+        })?;
+    Ok(Json(
+        json!({"approved": scope.is_some(), "manage": scope == Some(login::Scope::Manage)}),
+    ))
+}
+
+async fn end_login(State(state): State<Arc<Dashboard>>, headers: axum::http::HeaderMap) -> Reply {
+    state
+        .logins
+        .lock()
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dashboard login unavailable".into(),
+            )
+        })?
+        .end(access(&headers));
+    Ok(Json(json!({})))
 }
 
 async fn status() -> Reply {
@@ -396,44 +468,63 @@ mod tests {
 
     #[tokio::test]
     async fn access_needs_the_capability_exact_host_and_mutation_origin() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("access");
-        fs::write(&path, "private key").unwrap();
+        let mut logins = login::Logins::default();
+        let now = Instant::now();
+        let (pending, pending_secret) = logins.begin(3000, now).unwrap();
+        let (approved, monitor) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&approved, login::Scope::Monitor, now));
         let app = router(Arc::new(Dashboard {
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
-            key: "test capability".into(),
-            access: AccessFile(path.clone()),
+            port: 3000,
+            launcher: "sudo ttx dashboard approve".into(),
+            logins: Arc::new(Mutex::new(logins)),
             requests: tokio::sync::Semaphore::new(1),
         }));
+        let pending_path = format!("/api/login/{pending}");
         for (host, uri, token, origin, expected) in [
-            (
-                "other.test",
-                "/api/session",
-                "test capability",
-                None,
-                StatusCode::FORBIDDEN,
-            ),
+            ("other.test", "/api/status", "", None, StatusCode::FORBIDDEN),
             (
                 "127.0.0.1:3000",
-                "/api/session",
+                "/api/status",
                 "",
                 None,
                 StatusCode::UNAUTHORIZED,
             ),
             (
                 "127.0.0.1:3000",
-                "/api/retention",
-                "test capability",
+                "/api/status",
+                &pending_secret,
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "127.0.0.1:3000",
+                &pending_path,
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "127.0.0.1:3000",
+                &pending_path,
+                &pending_secret,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::OK,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/login",
+                "",
                 Some("http://other.test"),
                 StatusCode::FORBIDDEN,
             ),
             (
                 "127.0.0.1:3000",
-                "/api/session",
-                "test capability",
-                None,
-                StatusCode::OK,
+                "/api/retention",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
             ),
         ] {
             let mut request = Request::builder()
@@ -449,7 +540,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), expected);
-            assert_eq!(path.exists(), expected != StatusCode::OK);
         }
     }
 }

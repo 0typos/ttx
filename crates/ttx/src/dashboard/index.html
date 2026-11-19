@@ -14,15 +14,21 @@
     <div class="toolbar">
       <span id="connection" role="status">Locked</span>
       <button id="refresh" type="button" hidden>Refresh</button>
+      <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
     </div>
   </div>
 </header>
 <main class="shell">
   <section id="unlock" aria-labelledby="unlock-title">
-    <h1 id="unlock-title">Unlock the dashboard</h1>
-    <p>Choose the access file printed by the dashboard launcher. It authorizes this tab to view host activity and change retention.</p>
-    <label for="access">Dashboard access file</label>
-    <input id="access" type="file">
+    <h1 id="unlock-title">Sign in to the dashboard</h1>
+    <p>Approve this browser from a local terminal. Your sudo password stays in the terminal.</p>
+    <button id="sign-in" type="button">Start sign-in</button>
+    <div id="approval" hidden>
+      <p>Run <code id="approval-command"></code>.</p>
+      <button id="copy-approval" class="secondary" type="button">Copy approval command</button>
+      <p>For retention changes, add <code>--manage-retention</code> when approving.</p>
+      <p id="approval-status" role="status">Waiting for approval…</p>
+    </div>
     <p id="unlock-error" class="error" role="alert"></p>
   </section>
   <div id="dashboard" hidden>
@@ -40,6 +46,7 @@
       <div class="settings">
         <form id="retention">
           <h2>Retention targets</h2>
+          <p id="retention-scope" hidden>This session can monitor storage. Retention changes require approval with <code>--manage-retention</code>.</p>
           <fieldset id="limit-fields" disabled>
             <div class="fields">
               <label>Raw target<input id="raw-input" type="text" required maxlength="24" spellcheck="false"></label>
