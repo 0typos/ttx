@@ -54,6 +54,16 @@ Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are
 The fleet phase and deferred features remain tracked below and in
 `DISCOVERY.md`.
 
+### Local operator dashboard
+
+`ttx dashboard` uses the existing Unix socket and serves only loopback. A
+root operator explicitly selects the browser UID that can read the one-time
+access file. The tab displays session and command activity, capture notices,
+effective startup options, and the last retention sample. Only retention
+targets are editable while running. Daemon-side changes compare the current
+pair, require confirmation for decreases, and persist an override under
+the same lock as the retention sweep.
+
 ## 2. Build order inside phase 1
 
 Each step is usable on its own and is the smallest thing that lets the next step be tested against real data.
@@ -167,4 +177,4 @@ Spikes that produce a keeper, the log format and the harness, are written to kee
 
 ## 7. What is not in this proposal
 
-Fleet transport, signed grants, encryption, `ttx ignore`, pipe bytes, hide state, global locks, web UI, and any network transport. Each is in DISCOVERY.md under deferred.
+Fleet transport, signed grants, encryption, `ttx ignore`, pipe bytes, hide state, global locks, remote web access, and daemon network transport. Each is in DISCOVERY.md under deferred.

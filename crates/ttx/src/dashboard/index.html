@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ttx · Capture dashboard</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="shell masthead">
+    <a class="brand" href="/">ttx <span>Capture dashboard</span></a>
+    <div class="toolbar">
+      <span id="connection" role="status">Locked</span>
+      <button id="refresh" type="button" hidden>Refresh</button>
+    </div>
+  </div>
+</header>
+<main class="shell">
+  <section id="unlock" aria-labelledby="unlock-title">
+    <h1 id="unlock-title">Unlock the dashboard</h1>
+    <p>Choose the access file printed by the dashboard launcher. It authorizes this tab to view host activity and change retention.</p>
+    <label for="access">Dashboard access file</label>
+    <input id="access" type="file">
+    <p id="unlock-error" class="error" role="alert"></p>
+  </section>
+  <div id="dashboard" hidden>
+    <section aria-labelledby="storage-title">
+      <div class="section-heading">
+        <div><h1 id="storage-title">Storage and retention</h1><p id="store-path"></p></div>
+        <span id="sample-time" class="meta"></span>
+      </div>
+      <p id="report-error" class="error" role="alert" hidden></p>
+      <div class="storage-grid">
+        <article><h2>Raw recordings</h2><strong id="raw-used"></strong><meter id="raw-meter" min="0" max="1"></meter><p id="raw-target"></p></article>
+        <article><h2>Derived text</h2><strong id="text-used"></strong><meter id="text-meter" min="0" max="1"></meter><p id="text-target"></p></article>
+        <article><h2>Volume available</h2><strong id="available"></strong><meter id="free-meter" min="0" max="1"></meter><p id="volume-total"></p></article>
+      </div>
+      <div class="settings">
+        <form id="retention">
+          <h2>Retention targets</h2>
+          <fieldset id="limit-fields" disabled>
+            <div class="fields">
+              <label>Raw target<input id="raw-input" type="text" required maxlength="24" spellcheck="false"></label>
+              <label>Derived-text target<input id="text-input" type="text" required maxlength="24" spellcheck="false"></label>
+            </div>
+            <p class="meta">Use bytes or a binary suffix such as <code>10G</code> or <code>512M</code>.</p>
+            <label class="confirm" id="decrease" hidden><input id="confirm" type="checkbox"> I understand older history may expire permanently.</label>
+            <div class="toolbar">
+              <button id="save" type="submit">Apply targets</button>
+              <button id="reset" class="secondary" type="button" hidden>Use current targets</button>
+            </div>
+          </fieldset>
+          <p id="save-result" role="status"></p>
+        </form>
+        <aside aria-labelledby="budget-title">
+          <h2 id="budget-title">Plan your budget</h2>
+          <p id="cap-summary"></p>
+          <p>Leave room for the SQLite index, host logs, and active recordings. The targets apply at the next retention sweep and can be exceeded between sweeps.</p>
+          <p>Identical rendered text is deduplicated in the search index. Raw segments and the derived-text archive are uncompressed.</p>
+        </aside>
+      </div>
+      <details>
+        <summary>Daemon startup options</summary>
+        <dl class="options">
+          <dt>Capture pins <code>--pin-dir</code></dt><dd id="pin-dir"></dd>
+          <dt>History indexer <code>--indexer</code></dt><dd id="indexer"></dd>
+          <dt>Relay commands <code>--relay-commands</code></dt><dd id="relay-commands"></dd>
+        </dl>
+        <p>Change these startup options when you restart the daemon.</p>
+      </details>
+    </section>
+    <section aria-labelledby="session-title">
+      <div class="section-heading"><h2 id="session-title">Active terminals</h2><span id="session-count" class="meta"></span></div>
+      <p id="session-empty"></p>
+      <div class="scroll"><table id="sessions" hidden><thead><tr><th>Terminal</th><th>Session</th><th>Owner UID</th><th>Processes</th><th>Capture</th></tr></thead><tbody></tbody></table></div>
+    </section>
+    <div class="activity">
+      <section aria-labelledby="command-title"><h2 id="command-title">Recent commands</h2><p id="command-empty"></p><ul id="commands"></ul></section>
+      <section aria-labelledby="health-title"><h2 id="health-title">Capture notices</h2><p id="health-empty"></p><ul id="notices"></ul></section>
+    </div>
+  </div>
+</main>
+</body>
+</html>

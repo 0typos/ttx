@@ -20,6 +20,7 @@ mod owned;
 mod proxyctl;
 mod receipts;
 mod retention;
+mod retention_policy;
 mod server;
 mod sockets;
 mod store;
@@ -86,6 +87,17 @@ fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let mut storage = ttx_api::v1::StorageStatus {
+        data_dir: data_dir.display().to_string(),
+        raw_cap_bytes: opts.raw_cap,
+        text_cap_bytes: opts.text_cap.unwrap_or(opts.raw_cap.saturating_mul(4)),
+        pin_dir: opts.pin_dir.as_ref().map(|path| path.display().to_string()),
+        indexer: opts.indexer.as_ref().map(|path| path.display().to_string()),
+        relay_commands: opts.relay_commands.clone(),
+        ..Default::default()
+    };
+    retention_policy::load(&data_dir, &mut storage).context("read saved retention policy")?;
+    let storage = Arc::new(Mutex::new(storage));
     let health = Arc::new(health::Health::new(format!(
         "{boot_id}/{}",
         health::unix_ns()
@@ -168,6 +180,7 @@ fn main() -> anyhow::Result<()> {
         &ttx_api::socket_path(),
         Arc::clone(&live),
         Some(server::Tracking {
+            storage: Arc::clone(&storage),
             untracked: Arc::clone(&mirror),
             owners,
             requests: request_tx,
@@ -208,8 +221,7 @@ fn main() -> anyhow::Result<()> {
     }
     retention::spawn(
         data_dir.clone(),
-        opts.raw_cap,
-        opts.text_cap.unwrap_or(opts.raw_cap.saturating_mul(4)),
+        storage,
         Arc::clone(&deleter.mirror),
         Arc::clone(&health),
         store.open_ids(),

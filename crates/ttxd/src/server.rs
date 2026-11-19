@@ -37,6 +37,7 @@ use ttx_api::v1::{
     SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings, WatchCommandsRequest,
     WatchHealthRequest, WatchLiveRequest,
 };
+use ttx_api::v1::{GetStorageRequest, SetRetentionRequest, StorageStatus};
 
 use ttx_frame::{Message, v1 as frame};
 use ttx_id::Id;
@@ -73,6 +74,8 @@ pub struct TrackRequest {
 /// What `SetTracking` reaches: the drain loop, and a mirror of the set for
 /// listings.
 pub struct Tracking {
+    /// Effective caps and the last completed retention sample.
+    pub storage: Arc<Mutex<StorageStatus>>,
     pub untracked: Arc<Mutex<std::collections::HashSet<u64>>>,
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
@@ -1121,6 +1124,64 @@ impl Service {
 
 #[tonic::async_trait]
 impl Ttxd for Service {
+    async fn get_storage(
+        &self,
+        request: Request<GetStorageRequest>,
+    ) -> Result<Response<StorageStatus>, Status> {
+        let (uid, _) = caller(&request)?;
+        if uid != 0 {
+            return Err(Status::permission_denied("storage status requires root"));
+        }
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let storage = tracking
+            .storage
+            .lock()
+            .map_err(|_| Status::internal("storage status lock poisoned"))?;
+        Ok(Response::new(storage.clone()))
+    }
+
+    async fn set_retention(
+        &self,
+        request: Request<SetRetentionRequest>,
+    ) -> Result<Response<StorageStatus>, Status> {
+        let (uid, _) = caller(&request)?;
+        if uid != 0 {
+            return Err(Status::permission_denied(
+                "changing retention requires root",
+            ));
+        }
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let storage = Arc::clone(&tracking.storage);
+        let deleter = Arc::clone(&tracking.deleter);
+        let request = request.into_inner();
+        let status = tokio::task::spawn_blocking(move || {
+            let _pass = deleter
+                .mirror
+                .lock()
+                .map_err(|_| Status::internal("retention lock poisoned"))?;
+            let snapshot = || {
+                storage
+                    .lock()
+                    .map_err(|_| Status::internal("storage status lock poisoned"))
+            };
+            let mut proposed = snapshot()?.clone();
+            let result =
+                crate::retention_policy::update(deleter.data_dir(), &mut proposed, request);
+            *snapshot()? = proposed.clone();
+            result?;
+            Ok::<_, Status>(proposed)
+        })
+        .await
+        .map_err(|_| Status::internal("retention change worker failed"))??;
+        Ok(Response::new(status))
+    }
+
     async fn commit_private_segment(
         &self,
         request: Request<CommitPrivateSegmentRequest>,

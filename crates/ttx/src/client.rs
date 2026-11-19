@@ -10,6 +10,7 @@ use anyhow::Context;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
+use ttx_api::v1::GetStorageRequest;
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
     CommitPrivateSegmentReply, CommitPrivateSegmentRequest, FinishPrivateRecordingRequest,
@@ -21,6 +22,32 @@ pub(crate) fn with_daemon<T>(
     f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     daemon_call(None, f)
+}
+
+/// Print effective retention targets and the daemon's last storage sample.
+pub fn storage() -> anyhow::Result<()> {
+    let storage = with_daemon(async |mut client| {
+        Ok(client.get_storage(GetStorageRequest {}).await?.into_inner())
+    })?;
+    println!("{}", serde_json::to_string_pretty(&storage_json(storage))?);
+    Ok(())
+}
+
+/// Use decimal strings so a browser can round-trip any u64 cap exactly.
+pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
+    serde_json::json!({
+        "data_dir": storage.data_dir,
+        "raw_cap_bytes": storage.raw_cap_bytes.to_string(),
+        "text_cap_bytes": storage.text_cap_bytes.to_string(),
+        "raw_bytes": storage.raw_bytes.map(|n| n.to_string()),
+        "text_bytes": storage.text_bytes.map(|n| n.to_string()),
+        "filesystem_available_bytes": storage.filesystem_available_bytes.map(|n| n.to_string()),
+        "filesystem_total_bytes": storage.filesystem_total_bytes.map(|n| n.to_string()),
+        "sampled_unix_ns": (storage.sampled_unix_ns != 0).then(|| storage.sampled_unix_ns.to_string()),
+        "pin_dir": storage.pin_dir,
+        "indexer": storage.indexer,
+        "relay_commands": storage.relay_commands,
+    })
 }
 
 /// The optional bearer grant. A malformed value must not broaden the request.
@@ -73,19 +100,7 @@ pub(crate) fn daemon_call<T>(
     deadline: Option<Duration>,
     f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let call = async {
-        // The URI is required by the API but ignored: the connector below
-        // always dials the Unix socket.
-        let path = ttx_api::socket_path();
-        let channel = Endpoint::try_from("http://ttxd")?
-            .connect_with_connector(tower::service_fn(move |_: Uri| {
-                let path = path.clone();
-                async move { UnixStream::connect(path).await.map(TokioIo::new) }
-            }))
-            .await
-            .with_context(|| format!("connect to ttxd at {}", ttx_api::socket_path().display()))?;
-        f(TtxdClient::new(channel)).await
-    };
+    let call = async { f(connect().await?).await };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -95,6 +110,20 @@ pub(crate) fn daemon_call<T>(
                 None => call.await,
             }
         })
+}
+
+/// Connect to the daemon's Unix socket from an existing Tokio runtime.
+pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> {
+    // The URI is required by tonic. All connections go to the Unix socket.
+    let path = ttx_api::socket_path();
+    let channel = Endpoint::try_from("http://ttxd")?
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move { UnixStream::connect(path).await.map(TokioIo::new) }
+        }))
+        .await
+        .with_context(|| format!("connect to ttxd at {}", ttx_api::socket_path().display()))?;
+    Ok(TtxdClient::new(channel))
 }
 
 fn fetch() -> anyhow::Result<Vec<Terminal>> {

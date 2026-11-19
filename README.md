@@ -89,6 +89,68 @@ Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search
 features.
 
+### Choose a storage budget
+
+Run `sudo ttx storage` to see the effective retention targets, the last
+retention sweep's raw and derived-text totals, and free space on the store
+filesystem. The sweep runs about once a minute. Unavailable measurements
+are reported as `null`.
+
+| Daemon option | Default | What it controls |
+|---|---|---|
+| `--data-dir DIR` | `/var/lib/ttx` | Root-only recording store and index location |
+| `--raw-cap SIZE` | `20G` | Recorded terminal bytes and their segment indexes |
+| `--text-cap SIZE` | Four times the raw cap | Derived-text archive and its segment indexes |
+| `--pin-dir DIR` / `--no-pin` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
+| `--indexer TTX` / `--no-indexer` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
+| `--relay-commands A,B` | Built-in remote-client list | Commands considered possible relays to another terminal |
+
+Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes. With both
+defaults, plan for 100 GiB of retention targets plus headroom. Active
+segments, the SQLite index, host process logs, and recent writes can make
+actual disk usage higher. Above 125% of the raw target, the daemon can
+expire eligible raw segments before their text is indexed. Lowering a
+target may permanently remove old history or replay data.
+
+If your disk can spare about 30 GiB plus headroom, one starting point is
+`--raw-cap 10G --text-cap 20G`. Measure usage after normal work before
+increasing either target. Larger raw limits retain more asciinema replay.
+Larger text limits retain more searchable history after raw data expires.
+
+The SQLite search index stores each identical rendered text chunk once,
+with a reference for every occurrence. The raw recording segments and
+derived-text archive are currently uncompressed. There is no raw-output
+deduplication or compressed long-term archive tier yet.
+
+### Open the local dashboard
+
+With matching versions of `ttx` and `ttxd` installed and the daemon
+running, start an operator session:
+
+```sh
+sudo ttx dashboard --browser-uid "$(id -u)"
+```
+
+Open the printed loopback URL and select the access file named in the
+terminal. The file is readable by processes running as the UID you
+explicitly select. Choose a trusted UID. The server
+removes the file after the browser authenticates and the browser keeps
+access in that tab until it reloads or closes. Restart the command for a
+new tab. Press Ctrl-C in the launcher to end access.
+
+The dashboard shows active terminals, recent indexed commands and capture
+notices, effective retention targets, and storage measurements. Open
+**Daemon startup options** to see the configured capture pins, indexer, and
+relay commands. The tab can view host-wide command metadata and change
+retention. Open it in a browser session you trust.
+
+Changes made through the dashboard apply at the next sweep and persist
+across daemon restarts. Once saved, they override the startup
+`--raw-cap` and `--text-cap` defaults. The dashboard requires confirmation
+before lowering either target because older recordings may expire.
+To return to startup targets, stop the daemon, move its
+`retention-policy` file out of the store, and restart it.
+
 ### Try a foreground daemon
 
 To try the daemon in a dedicated terminal first, use the release binaries

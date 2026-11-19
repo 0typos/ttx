@@ -9,11 +9,13 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use ttx_api::v1::StorageStatus;
 use ttx_id::Id;
 use ttx_log::tombstone;
 
@@ -33,8 +35,7 @@ struct Candidate {
 
 pub fn spawn(
     data: PathBuf,
-    cap: u64,
-    text_cap: u64,
+    storage: Arc<Mutex<StorageStatus>>,
     mirror: Arc<Mutex<()>>,
     health: Arc<crate::health::Health>,
     open: Arc<Mutex<HashSet<Id>>>,
@@ -53,8 +54,14 @@ pub fn spawn(
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
+                let (cap, text_cap) = {
+                    let status = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (status.raw_cap_bytes, status.text_cap_bytes)
+                };
+                let mut raw_bytes = None;
                 match evict(&data, cap, now, &open, Some(&health)) {
                     Ok((gone, held)) => {
+                        raw_bytes = Some(held);
                         let unrendered = gone.iter().filter(|(_, rendered)| !rendered).count();
                         if unrendered > 0 {
                             health.emit(
@@ -76,22 +83,49 @@ pub fn spawn(
                     }
                     Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
                 }
-                match evict_text(&data, text_cap, now) {
-                    Ok(0) => {}
-                    Ok(n) => health.emit(
-                        "retention-text",
-                        n as u64,
-                        &format!("{n} segments of derived text expired past the text cap"),
-                    ),
-                    Err(e) => health.emit(
-                        "retention-failed",
-                        1,
-                        &format!("text retention failed: {e}"),
-                    ),
-                }
+                let text_bytes = match evict_text(&data, text_cap, now) {
+                    Ok((n, held)) => {
+                        if n != 0 {
+                            health.emit(
+                                "retention-text",
+                                n as u64,
+                                &format!("{n} segments of derived text expired past the text cap"),
+                            );
+                        }
+                        Some(held)
+                    }
+                    Err(e) => {
+                        health.emit("retention-failed", 1, &format!("text retention failed: {e}"));
+                        None
+                    }
+                };
+                let filesystem = filesystem_bytes(&data);
+                let mut status = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                status.raw_bytes = raw_bytes;
+                status.text_bytes = text_bytes;
+                status.filesystem_available_bytes = filesystem.map(|(available, _)| available);
+                status.filesystem_total_bytes = filesystem.map(|(_, total)| total);
+                status.sampled_unix_ns = crate::health::unix_ns();
             }
         })?;
     Ok(())
+}
+
+/// Bytes available to unprivileged writers and total bytes on the store volume.
+fn filesystem_bytes(data: &Path) -> Option<(u64, u64)> {
+    let file = fs::File::open(data).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor stays open, and fstatvfs writes the struct on success.
+    let stats = unsafe {
+        if libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stats.assume_init()
+    };
+    Some((
+        stats.f_bavail.saturating_mul(stats.f_frsize),
+        stats.f_blocks.saturating_mul(stats.f_frsize),
+    ))
 }
 
 /// Whether the newest segment could still grow. A managed recording closes
@@ -137,8 +171,8 @@ fn text_dirs(data: &Path) -> Vec<PathBuf> {
 /// The derived text past its cap (decision 13: kept much longer than raw,
 /// not for ever): its oldest segments go, by mtime across every log, never
 /// a log's newest (the indexer may be writing it), each leaving
-/// `.expired`. How many went.
-fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<usize> {
+/// `.expired`. Returns the evicted count and the bytes still held.
+fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u64)> {
     let mut held = 0u64;
     let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for dir in text_dirs(data) {
@@ -161,7 +195,7 @@ fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<usize> {
         }
     }
     if held <= cap {
-        return Ok(0);
+        return Ok((0, held));
     }
     candidates.sort_by_key(|c| c.0);
     let mut n = 0;
@@ -176,7 +210,7 @@ fn evict_text(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<usize> {
         held = held.saturating_sub(bytes);
         n += 1;
     }
-    Ok(n)
+    Ok((n, held))
 }
 
 /// [`expire`] in a directory the indexer can write: the directory opened
@@ -611,8 +645,8 @@ mod tests {
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(10 + i as u64))
                 .expect("mtime");
         }
-        assert_eq!(evict_text(data.path(), 1_000, 7).expect("under"), 0);
-        assert_eq!(evict_text(data.path(), 150, 7).expect("over"), 2);
+        assert_eq!(evict_text(data.path(), 1_000, 7).expect("under"), (0, 300));
+        assert_eq!(evict_text(data.path(), 150, 7).expect("over"), (2, 100));
         assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
         assert!(t.join("t3.seg").exists());
     }

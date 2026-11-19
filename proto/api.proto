@@ -5,6 +5,10 @@ syntax = "proto3";
 package ttx.api.v1;
 
 service Ttxd {
+  // Root only. Read the effective retention settings and last sweep totals.
+  rpc GetStorage(GetStorageRequest) returns (StorageStatus);
+  // Root only. Persist and apply a retention change if the displayed pair is still current.
+  rpc SetRetention(SetRetentionRequest) returns (StorageStatus);
   // Every terminal the daemon currently knows about.
   rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsReply);
   // Stop or resume capturing a terminal's bytes (`ttx untrack`, `ttx
@@ -69,6 +73,30 @@ service Ttxd {
   rpc CommitPrivateSegment(CommitPrivateSegmentRequest) returns (CommitPrivateSegmentReply);
   // Seal a private recording after the producer has drained all its commits.
   rpc FinishPrivateRecording(FinishPrivateRecordingRequest) returns (FinishPrivateRecordingReply);
+}
+
+message GetStorageRequest {}
+
+message SetRetentionRequest {
+  uint64 expected_raw_cap_bytes = 1;
+  uint64 expected_text_cap_bytes = 2;
+  uint64 raw_cap_bytes = 3;
+  uint64 text_cap_bytes = 4;
+  bool confirm_lower_caps = 5;
+}
+
+message StorageStatus {
+  string data_dir = 1;
+  uint64 raw_cap_bytes = 2;
+  uint64 text_cap_bytes = 3;
+  optional uint64 raw_bytes = 4;
+  optional uint64 text_bytes = 5;
+  optional uint64 filesystem_available_bytes = 6;
+  optional uint64 filesystem_total_bytes = 7;
+  uint64 sampled_unix_ns = 8;
+  optional string pin_dir = 9;
+  optional string indexer = 10;
+  repeated string relay_commands = 11;
 }
 
 message FinishPrivateRecordingRequest {
