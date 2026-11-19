@@ -493,11 +493,17 @@ impl Ttxd for Service {
     ) -> Result<Response<ttx_api::v1::WhoHoldsReply>, Status> {
         let (uid, _) = caller(&request)?;
         let token = request.into_inner().token;
-        let principal = self
-            .grants()?
-            .principal_of(&token, uid, now_unix_ns())
+        let grants = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?;
+        let grant = grants
+            .usable(&token, uid, now_unix_ns())
             .map_err(Status::permission_denied)?;
-        Ok(Response::new(ttx_api::v1::WhoHoldsReply { principal }))
+        Ok(Response::new(ttx_api::v1::WhoHoldsReply {
+            principal: grant.principal.clone(),
+            lock_preempted: grant.no_lock,
+        }))
     }
 
     async fn attenuate_grant(

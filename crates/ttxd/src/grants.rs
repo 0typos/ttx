@@ -365,13 +365,6 @@ impl Grants {
         Ok(g)
     }
 
-    /// The principal of the live grant `token` names, for a process of
-    /// `uid` (its holder).
-    pub fn principal_of(&self, token: &str, uid: u32, now_unix_ns: u64) -> Result<String, String> {
-        self.usable(token, uid, now_unix_ns)
-            .map(|g| g.principal.clone())
-    }
-
     /// A narrower grant from the one `token` names, for its holder (a
     /// process of `uid`) to pass on: some of its bits, for no longer than it
     /// lives, on the same terminal, named under it (`uid1000/claude/tests`).
@@ -598,7 +591,7 @@ impl Grants {
     }
 
     /// A grant its holder may still use, from a process of its uid.
-    fn usable(&self, token: &str, uid: u32, now_unix_ns: u64) -> Result<&Grant, String> {
+    pub(crate) fn usable(&self, token: &str, uid: u32, now_unix_ns: u64) -> Result<&Grant, String> {
         let g = self.by_hash.get(&hash(token)).ok_or("no such grant")?;
         if g.revoked || now_unix_ns >= g.expires_unix_ns {
             return Err("the grant is revoked or expired".into());
@@ -947,13 +940,19 @@ mod tests {
     fn a_holder_learns_its_principal_and_nobody_else_does() {
         let mut g = Grants::default();
         let (grant, token) = issue(&mut g, "claude", "x").expect("issue");
-        assert_eq!(
-            g.principal_of(&token, 1000, NOW),
-            Ok("uid1000/claude".into())
+        let live = g.usable(&token, 1000, NOW).expect("holder");
+        assert_eq!(live.principal, "uid1000/claude");
+        assert!(!live.no_lock);
+        g.lock(&token, 1000, 60, NOW).expect("lock");
+        g.preempt(grant.proxy, NOW).expect("preempt");
+        assert!(
+            g.usable(&token, 1000, NOW)
+                .expect("preempted holder")
+                .no_lock
         );
-        assert!(g.principal_of(&token, 1001, NOW).is_err(), "another uid");
+        assert!(g.usable(&token, 1001, NOW).is_err(), "another uid");
         g.revoke(grant.id, 1000).expect("revoke");
-        assert!(g.principal_of(&token, 1000, NOW).is_err(), "revoked");
+        assert!(g.usable(&token, 1000, NOW).is_err(), "revoked");
     }
 
     #[test]

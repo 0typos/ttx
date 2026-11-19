@@ -2,11 +2,12 @@
 //! desktop, through `notify-send` (libnotify's command), or on stderr where
 //! there is none. Meant to run as a user service (`systemctl --user`), so
 //! the root daemon never touches a user's session bus. Reconnects when the
-//! daemon goes, and says so once.
+//! daemon goes, and says so once. With TTX_GRANT, also report whether
+//! preemption has barred that grant from taking another lock.
 
 use std::time::Duration;
 
-use ttx_api::v1::WatchHealthRequest;
+use ttx_api::v1::{WatchHealthRequest, WhoHoldsRequest};
 
 use crate::client::with_daemon;
 
@@ -18,6 +19,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let (mut run, mut after) = (String::new(), 0u64);
     let mut told_down = false;
     let mut pause = Duration::from_secs(1);
+    let mut grant = std::env::var("TTX_GRANT").ok().filter(|s| !s.is_empty());
     loop {
         let started = now_ns();
         // Until a stream has said which run this is, old notices are
@@ -37,11 +39,38 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 told_down = false;
             }
             pause = Duration::from_secs(1);
-            while let Some(n) = stream
-                .message()
-                .await
-                .map_err(|s| anyhow::anyhow!("{}", s.message()))?
-            {
+            let watched = grant.clone();
+            let preempted = async move {
+                let Some(token) = watched else { return false };
+                let mut check = tokio::time::interval(Duration::from_secs(1));
+                check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    check.tick().await;
+                    let request = WhoHoldsRequest {
+                        token: token.clone(),
+                    };
+                    match c.who_holds(request).await {
+                        Ok(reply) if reply.get_ref().lock_preempted => return true,
+                        Err(e) if e.code() == tonic::Code::PermissionDenied => return false,
+                        _ => {}
+                    }
+                }
+            };
+            tokio::pin!(preempted);
+            loop {
+                let next = tokio::select! {
+                    next = stream.message() => next,
+                    barred = &mut preempted, if grant.is_some() => {
+                        if barred {
+                            show("ttx: lock", "Your grant can no longer lock after preemption");
+                        }
+                        grant = None;
+                        continue;
+                    }
+                };
+                let Some(n) = next.map_err(|s| anyhow::anyhow!("{}", s.message()))? else {
+                    break;
+                };
                 if n.run != run {
                     run.clone_from(&n.run);
                 }
@@ -74,6 +103,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 
 fn show(title: &str, text: &str) {
     let shown = std::process::Command::new("notify-send")
+        .env_remove("TTX_GRANT")
         .args(["--app-name=ttx", "--urgency=critical", title, text])
         .status()
         .is_ok_and(|s| s.success());

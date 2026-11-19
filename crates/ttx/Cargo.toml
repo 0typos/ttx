@@ -18,7 +18,7 @@ ttx-render = { path = "../ttx-render" }
 anyhow = "1"
 libc = "0.2"
 hyper-util = { version = "0.1", features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 tonic = "0.14"
 tower = "0.5"
 

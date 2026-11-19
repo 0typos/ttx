@@ -169,6 +169,8 @@ message WhoHoldsRequest {
 
 message WhoHoldsReply {
   string principal = 1;
+  // Preemption barred this grant from taking another lock.
+  bool lock_preempted = 2;
 }
 
 message AttenuateGrantRequest {

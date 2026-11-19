@@ -53,5 +53,8 @@ that shell so the daemon can record its owner. From the checkout, use
 `target/release/ttx search --store 'a phrase from the build error'`.
 The store index refreshes once a minute.
 
+Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
+also reports when preemption bars that grant from taking another lock.
+
 `ttxd` creates its store with mode `0700`. An existing `--data-dir` must be
 owned by root and accessible only to root before `ttxd` starts.
