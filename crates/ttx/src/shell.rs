@@ -21,9 +21,11 @@
 //! `$XDG_STATE_HOME/ttx/owned` (`~/.local/state/ttx/owned`).
 
 use std::ffi::{CString, OsString};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -107,11 +109,11 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
     // Opened before the fork so a spool that cannot be written stops us
     // before the command starts, and the signals are caught before it can
     // exit.
-    let segment = if private {
-        None
+    let (segment, spool_root) = if private {
+        (None, None)
     } else {
-        let dir = spool_dir()?.join(id.to_string());
-        Some(Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?)
+        let (segment, spool_root) = open_spool(id)?;
+        (Some(segment), spool_root)
     };
     let wake = Wake::install()?;
 
@@ -222,7 +224,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         Ok(None) => wait(pid),
         Err(e) => {
             wait(pid);
-            relay.spool.finish();
+            finish_spool(relay.spool, spool_root);
             return Err(e);
         }
     };
@@ -242,7 +244,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
         exit_code: status,
     })));
-    relay.spool.finish();
+    finish_spool(relay.spool, spool_root);
     Ok(exit_code(status))
 }
 
@@ -759,6 +761,27 @@ pub(crate) fn env(id: Id) -> anyhow::Result<Vec<CString>> {
     }
     out.push(CString::new(format!("TTX_TERMINAL={id}")).context("id")?);
     Ok(out)
+}
+
+/// Open a recording and keep a descriptor to its spool for the daemon.
+pub(crate) fn open_spool(id: Id) -> anyhow::Result<(Rotating, Option<File>)> {
+    let root = spool_dir()?;
+    let dir = root.join(id.to_string());
+    let segment = Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?;
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(root)
+        .ok();
+    Ok((segment, root))
+}
+
+/// Flush the local spool and hand its directory to a reachable daemon.
+pub(crate) fn finish_spool(spool: Spool, root: Option<File>) {
+    spool.finish();
+    if let Some(root) = root {
+        crate::client::hand_off_spool(&root);
+    }
 }
 
 pub(crate) fn spool_dir() -> anyhow::Result<PathBuf> {

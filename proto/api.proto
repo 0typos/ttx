@@ -48,7 +48,17 @@ service Ttxd {
   // under their uid; observed ones every owner record names them alone);
   // root's, everything. Run in a sandboxed child, never parsed by root.
   rpc SearchStore(SearchStoreRequest) returns (SearchStoreReply);
+  // Queue a spool directory for mirroring after its proxy flushes.
+  // Success means the daemon opened and queued it; copying runs separately.
+  rpc QueueOwnedSpool(QueueOwnedSpoolRequest) returns (QueueOwnedSpoolReply);
 }
+
+message QueueOwnedSpoolRequest {
+  // A directory descriptor the Unix socket peer keeps open through the reply.
+  optional uint32 fd = 1;
+}
+
+message QueueOwnedSpoolReply {}
 
 message SearchStoreRequest {
   string query = 1;

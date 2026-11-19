@@ -629,7 +629,7 @@ pub fn uid_of(pid: u32) -> Option<u32> {
 }
 
 /// Read real UID evidence from a proc status file.
-fn read_uid(path: &Path) -> Option<u32> {
+pub(crate) fn read_uid(path: &Path) -> Option<u32> {
     let status = fs::read_to_string(path).ok()?;
     status
         .lines()

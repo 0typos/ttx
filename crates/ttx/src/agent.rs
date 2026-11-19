@@ -22,11 +22,10 @@ use anyhow::Context;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_log::Rotating;
 
 use crate::shell::{
-    RawMode, Wake, env, exit_code, frame, openpty, pollfd, pts_index, read, reap, refusal_frame,
-    set_nonblocking, spool_dir, tcgetattr, winsize, write, write_all,
+    RawMode, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd, pts_index,
+    read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize, write, write_all,
 };
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
@@ -67,8 +66,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     let index = pts_index(&master)?;
     let id = Id::now();
     let env = env(id)?;
-    let dir = spool_dir()?.join(id.to_string());
-    let segment = Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?;
+    let (segment, spool_root) = open_spool(id)?;
     let wake = Wake::install()?;
     let spool = Spool::start(segment).context("start spool writer")?;
     spool.record(frame(Body::Terminal(v1::Terminal {
@@ -394,7 +392,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     drop(slave);
     drop(master);
     drop(queue);
-    spool.finish();
+    finish_spool(spool, spool_root);
     Ok(0)
 }
 

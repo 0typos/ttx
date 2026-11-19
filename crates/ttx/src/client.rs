@@ -1,7 +1,9 @@
 //! `ttx list` and `ttx tree`: the daemon's live picture over its socket.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -9,16 +11,35 @@ use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
 use ttx_api::v1::ttxd_client::TtxdClient;
-use ttx_api::v1::{ListTerminalsRequest, Process, SetTrackingRequest, Terminal};
+use ttx_api::v1::{
+    ListTerminalsRequest, Process, QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
+};
 
 /// Run `f` against the daemon on a fresh connection.
 pub(crate) fn with_daemon<T>(
     f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
+    daemon_call(None, f)
+}
+
+/// Ask a live daemon to keep the spool open after this proxy exits.
+pub(crate) fn hand_off_spool(spool: &File) {
+    let _ = daemon_call(Some(Duration::from_millis(250)), async |mut client| {
+        client
+            .queue_owned_spool(QueueOwnedSpoolRequest {
+                fd: Some(spool.as_raw_fd() as u32),
+            })
+            .await?;
+        Ok(())
+    });
+}
+
+/// Run the whole Unix-socket call, optionally with a deadline.
+fn daemon_call<T>(
+    deadline: Option<Duration>,
+    f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let call = async {
         // The URI is required by the API but ignored: the connector below
         // always dials the Unix socket.
         let path = ttx_api::socket_path();
@@ -30,7 +51,16 @@ pub(crate) fn with_daemon<T>(
             .await
             .with_context(|| format!("connect to ttxd at {}", ttx_api::socket_path().display()))?;
         f(TtxdClient::new(channel)).await
-    })
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            match deadline {
+                Some(deadline) => tokio::time::timeout(deadline, call).await?,
+                None => call.await,
+            }
+        })
 }
 
 fn fetch() -> anyhow::Result<Vec<Terminal>> {

@@ -15,8 +15,9 @@ use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
     DeleteRecordingReply, DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
     ListGrantsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest,
-    ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply,
-    SetTrackingRequest, StoreHit, WatchHealthRequest,
+    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
+    RevokeGrantReply, RevokeGrantRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
+    WatchHealthRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -59,6 +60,8 @@ pub struct Tracking {
     pub audit: std::sync::mpsc::Sender<frame::Marker>,
     /// Owned recordings deleted by their owners.
     pub deleter: Arc<crate::delete::Deleter>,
+    /// Closed owned spools waiting for the mirror worker.
+    pub pending_spools: Arc<crate::owned::PendingSpools>,
     /// The recordings the store may still write: never deleted.
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Capture-health notices.
@@ -371,6 +374,41 @@ impl Service {
 
 #[tonic::async_trait]
 impl Ttxd for Service {
+    async fn queue_owned_spool(
+        &self,
+        request: Request<QueueOwnedSpoolRequest>,
+    ) -> Result<Response<QueueOwnedSpoolReply>, Status> {
+        // Directory opening can block, even without reading any segment.
+        static OPENING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let (uid, pid) = caller(&request)?;
+        let fd = request
+            .into_inner()
+            .fd
+            .ok_or_else(|| Status::invalid_argument("missing spool directory descriptor"))?;
+        let pending = Arc::clone(&tracking.pending_spools);
+        let permit = OPENING
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("too many spool handoffs"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pending.queue(uid, pid, fd)
+        })
+        .await
+        .map_err(|_| Status::internal("spool handoff task failed"))?
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock => Status::resource_exhausted("owned spool queue full"),
+            std::io::ErrorKind::PermissionDenied => {
+                Status::permission_denied("spool access refused")
+            }
+            _ => Status::invalid_argument("cannot open peer's spool directory"),
+        })?;
+        Ok(Response::new(QueueOwnedSpoolReply {}))
+    }
+
     async fn list_terminals(
         &self,
         request: Request<ListTerminalsRequest>,

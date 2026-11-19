@@ -1,8 +1,8 @@
 //! Owned recordings into the daemon's store (DELIVERABLES section 9: "proxy
 //! spools locally; daemon ingests spool on return"; DISCOVERY decision 22:
 //! the store is root-only and laid out per uid). Every few seconds the
-//! daemon finds each live `ttx` proxy's spool directory and mirrors what
-//! has grown there into `<data>/owned/<uid>/<terminal id>/`.
+//! daemon mirrors live and recently closed proxies' spools into
+//! `<data>/owned/<uid>/<terminal id>/`.
 //!
 //! Segments and their seek indexes are append-only, so mirroring is copying
 //! the bytes past what the store already holds. The spool belongs to the
@@ -10,10 +10,12 @@
 //! id, only regular files (never a symlink) that the proxy's uid owns, and
 //! a file that shrank or changed under its name is left alone and reported.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ttx_id::Id;
 
@@ -91,6 +93,8 @@ pub struct Mirrored {
     pub refused: Vec<String>,
     /// Refusals beyond those named.
     pub more_refused: usize,
+    /// A full store can accept the closed spool after space returns.
+    retry: bool,
 }
 
 impl Mirrored {
@@ -190,7 +194,13 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
                     };
                     room = room.saturating_sub(cost);
                 }
-                Err(e) => done.refuse(format!("{terminal}/{fname}: {e}")),
+                Err(e) => {
+                    done.retry |= matches!(
+                        e.kind(),
+                        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                    );
+                    done.refuse(format!("{terminal}/{fname}: {e}"));
+                }
             }
         }
     }
@@ -293,6 +303,73 @@ const BUDGET: u64 = 8 << 20;
 const CAP: u64 = 8 << 30;
 /// Refusals logged per uid over the daemon's life.
 const LOGGED_PER_UID: usize = 32;
+const PENDING_SPOOLS: usize = 128;
+const PENDING_PER_UID: usize = 16;
+
+/// A spool directory's device, inode, and owner.
+type SpoolKey = (u64, u64, u32);
+
+/// Open spool directories queued by proxies that are shutting down.
+#[derive(Default)]
+pub struct PendingSpools(Mutex<BTreeMap<SpoolKey, Arc<File>>>);
+
+impl PendingSpools {
+    /// Take a directory descriptor from the authenticated Unix socket peer.
+    pub fn queue(&self, uid: u32, pid: u32, fd: u32) -> io::Result<()> {
+        // Keep the proc directory open across the UID check and descriptor
+        // lookup. A reused PID cannot redirect the second lookup.
+        let process = File::open(format!("/proc/{pid}"))?;
+        let process_path = fd_path(&process);
+        if uid == 0 || crate::live::read_uid(&process_path.join("status")) != Some(uid) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        let spool = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(process_path.join("fd").join(fd.to_string()))?;
+        let key = spool_key(&spool, uid)?;
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pending.contains_key(&key)
+            && (pending.len() >= PENDING_SPOOLS
+                || pending.keys().filter(|(_, _, owner)| *owner == uid).count() >= PENDING_PER_UID)
+        {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        pending.insert(key, Arc::new(spool));
+        Ok(())
+    }
+
+    /// Keep the descriptors open without holding the registration lock while copying.
+    fn snapshot(&self) -> BTreeMap<SpoolKey, Arc<File>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Retire the copied registration if a proxy has not since queued more data.
+    fn complete(&self, key: SpoolKey, copied: &Arc<File>) {
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending
+            .get(&key)
+            .is_some_and(|file| Arc::ptr_eq(file, copied))
+        {
+            pending.remove(&key);
+        }
+    }
+}
+
+/// The directory identity used to merge queued spools with the live census.
+fn spool_key(spool: &File, uid: u32) -> io::Result<SpoolKey> {
+    let m = spool.metadata()?;
+    Ok((m.dev(), m.ino(), uid))
+}
 
 /// Mirror on a thread of its own, so a slow or hostile spool can never hold
 /// up the rings. `proxies` names the live proxies; it is called with no
@@ -300,14 +377,14 @@ const LOGGED_PER_UID: usize = 32;
 pub fn spawn(
     data: PathBuf,
     proxies: impl Fn() -> Vec<u32> + Send + 'static,
-    lock: std::sync::Arc<std::sync::Mutex<()>>,
+    lock: Arc<Mutex<()>>,
+    pending: Arc<PendingSpools>,
     stop: &'static std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("ttxd-owned".into())
         .spawn(move || {
-            let mut logged: std::collections::HashMap<u32, std::collections::HashSet<String>> =
-                Default::default();
+            let mut logged = HashMap::new();
             let mut pass = 0usize;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
@@ -317,35 +394,34 @@ pub fn spawn(
                 let _pass = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                once(&data, &proxies, pass, &mut logged);
+                once(&data, &proxies, &pending, pass, &mut logged);
             }
         })?;
     Ok(())
 }
 
-/// A spool to mirror: its directory's (device, inode), the owner's uid,
-/// and the open directory.
-type Spool = ((u64, u64), u32, File);
-
-/// One pass over every live proxy's spool.
+/// One pass over live and queued spool directories.
 fn once(
     data: &Path,
     proxies: &[u32],
+    pending: &PendingSpools,
     pass: usize,
-    logged: &mut std::collections::HashMap<u32, std::collections::HashSet<String>>,
+    logged: &mut HashMap<u32, HashSet<String>>,
 ) {
-    // One walk per spool directory however many proxies share it.
-    let mut spools: Vec<Spool> = proxies
-        .iter()
-        .filter_map(|&pid| {
-            let uid = crate::live::uid_of(pid)?;
-            let spool = spool_of(pid)?;
-            let m = spool.metadata().ok()?;
-            Some(((m.dev(), m.ino()), uid, spool))
-        })
-        .collect();
-    spools.sort_by_key(|(key, uid, _)| (*key, *uid));
-    spools.dedup_by_key(|(key, uid, _)| (*key, *uid));
+    let mut spools = pending.snapshot();
+    for pid in proxies {
+        let Some(uid) = crate::live::uid_of(*pid) else {
+            continue;
+        };
+        let Some(spool) = spool_of(*pid) else {
+            continue;
+        };
+        let Ok(key) = spool_key(&spool, uid) else {
+            continue;
+        };
+        spools.entry(key).or_insert_with(|| Arc::new(spool));
+    }
+    let mut spools: Vec<_> = spools.into_iter().collect();
     // A different spool goes first each pass, so one busy user cannot take
     // every pass's budget.
     if !spools.is_empty() {
@@ -353,9 +429,12 @@ fn once(
         spools.rotate_left(pass % n);
     }
     let mut budget = BUDGET;
-    for (_, uid, spool) in spools {
+    for (key @ (_, _, uid), spool) in spools {
         match mirror(&spool, &store_dir(data, uid), uid, budget, CAP) {
             Ok(m) => {
+                if m.bytes < budget && !m.retry {
+                    pending.complete(key, &spool);
+                }
                 budget = budget.saturating_sub(m.bytes);
                 let seen = logged.entry(uid).or_default();
                 for r in m.refused.iter().chain(
@@ -386,6 +465,7 @@ pub fn store_dir(data: &Path, uid: u32) -> PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::fd::AsRawFd;
 
     fn me() -> u32 {
         // SAFETY: getuid cannot fail.
@@ -531,11 +611,57 @@ mod tests {
             .read_exact(&mut probe)
             .expect("read probe");
         assert_eq!(probe, *b"x");
-        once(tmp.path(), &[proxy.id()], 0, &mut Default::default());
+        once(
+            tmp.path(),
+            &[proxy.id()],
+            &PendingSpools::default(),
+            0,
+            &mut Default::default(),
+        );
         drop(proxy.stdin.take());
         assert!(proxy.wait().expect("wait for proxy").success());
         let mirrored = store_dir(tmp.path(), me()).join(&id).join("a.seg");
         assert_eq!(fs::read(mirrored).expect("mirrored segment"), b"recorded");
+    }
+
+    #[test]
+    fn a_closed_spool_is_mirrored_across_the_pass_budget() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("spool");
+        let id = Id::now().to_string();
+        fs::create_dir_all(src.join(&id)).expect("recording");
+        let segment = src.join(&id).join("a.seg");
+        let mut file = File::create(&segment).expect("segment");
+        file.set_len(BUDGET).expect("fill a pass");
+        file.seek(SeekFrom::End(0)).expect("seek");
+        file.write_all(b"tail").expect("write tail");
+        drop(file);
+
+        let pending = PendingSpools::default();
+        let root = File::open(src).expect("spool directory");
+        let fd = root.as_raw_fd() as u32;
+        let pid = std::process::id();
+        assert_eq!(
+            pending
+                .queue(me() + 1, pid, fd)
+                .expect_err("other UID")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        pending.queue(me(), pid, fd).expect("queue own spool");
+        drop(root);
+
+        let mut logged = HashMap::new();
+        let mirrored = store_dir(tmp.path(), me()).join(id).join("a.seg");
+        once(tmp.path(), &[], &pending, 0, &mut logged);
+        assert_eq!(mirrored.metadata().expect("first copy").len(), BUDGET);
+        once(tmp.path(), &[], &pending, 1, &mut logged);
+        let mut copy = File::open(mirrored).expect("completed copy");
+        copy.seek(SeekFrom::Start(BUDGET)).expect("seek");
+        let mut tail = Vec::new();
+        copy.read_to_end(&mut tail).expect("read tail");
+        assert_eq!(tail, b"tail");
+        assert!(pending.snapshot().is_empty());
     }
 
     #[test]

@@ -159,6 +159,7 @@ fn main() -> anyhow::Result<()> {
     if owners.is_none() {
         health.emit("pty-owner", 1, "the kernel PTY owner hook is unavailable");
     }
+    let pending_spools = Arc::new(owned::PendingSpools::default());
     server::spawn(
         &ttx_api::socket_path(),
         Arc::clone(&live),
@@ -168,6 +169,7 @@ fn main() -> anyhow::Result<()> {
             requests: request_tx,
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
+            pending_spools: Arc::clone(&pending_spools),
             open: store.open_ids(),
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
@@ -184,6 +186,7 @@ fn main() -> anyhow::Result<()> {
             data_dir.clone(),
             move || live.lock().map(|l| l.all_proxies()).unwrap_or_default(),
             Arc::clone(&deleter.mirror),
+            pending_spools,
             &STOP,
         )
         .context("start the owned-spool mirror")?;
