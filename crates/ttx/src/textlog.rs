@@ -17,6 +17,8 @@ use ttx_index::{COMMAND_SCREEN, Seen};
 use ttx_log::{Reader, Rotating};
 use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
+pub const ALTERNATE_SCREEN: &str = "alternate-screen";
+
 pub struct TextLog {
     dir: PathBuf,
     w: Option<Rotating>,
@@ -24,6 +26,7 @@ pub struct TextLog {
     /// flushed, so a replay re-renders them and only later ones are new.
     last_chunk: Option<ChunkKey>,
     command_screens: HashSet<CommandScreenKey>,
+    unmatched_alternate_screens: HashMap<([u8; 16], u64), Vec<usize>>,
     /// How many of this session's final chunks were handled already: the
     /// log opens with a session, and is fed its whole list each time.
     fed: usize,
@@ -65,6 +68,7 @@ impl TextLog {
             w: None,
             last_chunk: None,
             command_screens: HashSet::new(),
+            unmatched_alternate_screens: HashMap::new(),
             fed: 0,
             chunks: Vec::new(),
             commands: HashMap::new(),
@@ -97,6 +101,13 @@ impl TextLog {
                         let (seg, off) = seen.to.unwrap_or(([0; 16], 0));
                         if seen.kind == COMMAND_SCREEN {
                             log.command_screens.extend(seen.from.zip(seen.to));
+                        } else if seen.kind == ALTERNATE_SCREEN
+                            && let Some(at) = seen.to
+                        {
+                            log.unmatched_alternate_screens
+                                .entry(at)
+                                .or_default()
+                                .push(log.chunks.len());
                         } else {
                             log.last_chunk = Some((seg, off, c.ordinal));
                         }
@@ -124,7 +135,7 @@ impl TextLog {
     /// again, cut elsewhere: a chunk cut in a frame before the last logged
     /// one's cut frame holds only logged lines and is skipped; one cut in
     /// that frame or later is logged, so the seam's lines may be there
-    /// twice, never missing. Command screens can also be added to older
+    /// twice, never missing. Screen snapshots can also be added to older
     /// recordings that already logged their ordinary chunks.
     pub fn chunks(&mut self, chunks: &[(Seen, String)], backfill_only: bool) -> io::Result<()> {
         let keys = keys(chunks);
@@ -133,8 +144,23 @@ impl TextLog {
                 .from
                 .zip(seen.to)
                 .filter(|_| seen.kind == COMMAND_SCREEN);
+            let alternate_screen = seen.to.filter(|_| seen.kind == ALTERNATE_SCREEN);
             let skip = if let Some(screen) = command_screen {
                 self.command_screens.contains(&screen)
+            } else if let Some(at) = alternate_screen {
+                // One raw frame can close the same screen more than once.
+                self.unmatched_alternate_screens
+                    .get_mut(&at)
+                    .is_some_and(|indices| {
+                        if let Some(matched) =
+                            indices.iter().position(|&i| self.chunks[i].1 == *text)
+                        {
+                            indices.swap_remove(matched);
+                            true
+                        } else {
+                            false
+                        }
+                    })
             } else {
                 backfill_only || self.last_chunk.is_some_and(|k| (key.0, key.1) < (k.0, k.1))
             };
@@ -164,7 +190,7 @@ impl TextLog {
             }))?;
             if let Some(screen) = command_screen {
                 self.command_screens.insert(screen);
-            } else {
+            } else if alternate_screen.is_none() {
                 self.last_chunk = Some(key);
             }
             self.chunks.push((seen.clone(), text.clone()));
@@ -399,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_archive_backfills_a_command_screen_once_before_eviction() {
+    fn an_existing_archive_backfills_screen_snapshots_once_before_eviction() {
         let dir = tempfile::tempdir().expect("archive");
         let segment = Id::from_u128(1).to_bytes();
         let old = (seen(90, segment), "existing screen text".into());
@@ -418,14 +444,29 @@ mod tests {
             },
             "build failure".into(),
         );
-        let replay = [screen.clone(), old.clone()];
+        let alternate = (
+            Seen {
+                kind: ALTERNATE_SCREEN.into(),
+                ..seen(45, segment)
+            },
+            "editor contents".into(),
+        );
+        let replay = [
+            screen.clone(),
+            alternate.clone(),
+            alternate.clone(),
+            old.clone(),
+        ];
         for _ in 0..2 {
             let mut log = TextLog::open(dir.path(), "t");
             log.chunks(&replay, true).expect("backfill");
             log.sync().expect("sync");
         }
         let expired = TextLog::open(dir.path(), "t");
-        assert_eq!(expired.text(Vec::new(), 0), [old, screen]);
+        assert_eq!(
+            expired.text(Vec::new(), 0),
+            [old, screen, alternate.clone(), alternate]
+        );
         assert_eq!(expired.last_chunk.map(|(_, offset, _)| offset), Some(90));
     }
 

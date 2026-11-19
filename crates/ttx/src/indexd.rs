@@ -525,6 +525,52 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_alternate_screen_survives_expiry_and_rebuild() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data
+            .path()
+            .join("owned/1000")
+            .join(Id::from_u128(9).to_string());
+        fs::create_dir_all(&dir).expect("recording directory");
+        let (old_id, kept_id) = (Id::from_u128(1), Id::from_u128(2));
+        let old = dir.join(format!("{old_id}.seg"));
+        ttx_log::Writer::create(&old, old_id)
+            .expect("first segment")
+            .sync()
+            .expect("sync");
+        let kept = dir.join(format!("{kept_id}.seg"));
+        let mut raw = ttx_log::Writer::create(&kept, kept_id).expect("kept segment");
+        for (at, bytes) in [
+            (2, b"\x1b[?1049h\x1b[Hupgradededitor\x1b[?104".as_slice()),
+            (3, b"9l".as_slice()),
+        ] {
+            raw.append(&output(at, bytes)).expect("append");
+        }
+        raw.sync().expect("sync");
+        fs::write(dir.join(PRIVATE_CLOSED), b"").expect("close recording");
+        // The earlier renderer completed the archive without a snapshot.
+        let archive = text_dir(data.path(), &dir).expect("text directory");
+        fs::create_dir_all(&archive).expect("archive");
+        fs::write(
+            archive.join(RENDERED),
+            kept.file_name().unwrap().as_encoded_bytes(),
+        )
+        .expect("old watermark");
+
+        let db = data.path().join("upgraded.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("upgrade");
+        assert_eq!(hits(&idx, "upgradededitor"), 1);
+
+        fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("expire");
+        fs::remove_file(old).expect("evict");
+        let db = data.path().join("rebuilt.sqlite");
+        let mut idx = ingest::open(&db).expect("fresh index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("rebuild");
+        assert_eq!(hits(&idx, "upgradededitor"), 1);
+    }
+
+    #[test]
     fn rebuilding_a_closed_managed_recording_with_partial_expiry_keeps_exact_hits() {
         let data = tempfile::tempdir().expect("tempdir");
         let dir = data

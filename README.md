@@ -8,10 +8,12 @@ results are derived from that evidence with their provenance attached. History
 is searchable across every terminal, and any recording plays back through
 asciinema.
 
-The interactive E5 comparison and the DW-1 boundary-correction review remain open.
-The design is in `DISCOVERY.md` (living model, decisions),
-`DELIVERABLES.md` (approved requirements), and `IMPLEMENTATION.md` (phases,
-build order, technology choices).
+The single-host beta candidate supports daily capture, search, live viewing,
+and asciinema replay. The remaining acceptance reviews are the interactive
+E5 comparison and the DW-1 boundary-correction workflow.
+See [deployment](#dogfood) to install it, [DISCOVERY.md](DISCOVERY.md) for
+verification results, and [IMPLEMENTATION.md](IMPLEMENTATION.md) for the
+roadmap.
 
 ```sh
 just check          # workspace formatting, lint, tests, and eBPF formatting

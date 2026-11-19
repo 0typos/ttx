@@ -2008,7 +2008,7 @@ impl Chunks {
         }
         let kind = match self.kind {
             Kind::Committed => "committed",
-            Kind::AlternateScreen => "alternate-screen",
+            Kind::AlternateScreen => crate::textlog::ALTERNATE_SCREEN,
             Kind::Screen => "screen",
         };
         self.out.push((

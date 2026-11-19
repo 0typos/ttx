@@ -31,6 +31,7 @@ pub struct Ghostty {
     /// The start of a line whose last harvested row soft-wrapped into the
     /// screen: it is joined to the next text instead of standing alone.
     carry: String,
+    alt_tail: Vec<u8>,
 }
 
 // SAFETY: the handle is owned and used from one thread at a time.
@@ -57,6 +58,7 @@ impl Ghostty {
             term,
             cols,
             carry: String::new(),
+            alt_tail: Vec::new(),
         };
         // Scrollback is harvested and cleared after every slice, so no
         // limit can evict a row before it is read.
@@ -244,13 +246,30 @@ fn alt_leave(bytes: &[u8]) -> Option<usize> {
 }
 
 impl Render for Ghostty {
-    // shortcut: an alternate-screen leave split across two feed calls is
-    // missed (that screen yields no text); carry a tail across calls if
-    // feeds ever arrive in pieces smaller than a driver write.
-    fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<Text>) -> Result<(), Error> {
+    fn feed(&mut self, bytes: &[u8], out: &mut Vec<Text>) -> Result<(), Error> {
+        let joined;
+        let mut bytes = if self.alt_tail.is_empty() {
+            bytes
+        } else {
+            joined = [self.alt_tail.as_slice(), bytes].concat();
+            self.alt_tail.clear();
+            &joined
+        };
+        // Hold an incomplete leave until we can snapshot before writing it.
+        let tail_start = bytes.len().saturating_sub(ALT_LEAVE[0].len() - 1);
+        if let Some(at) = bytes[tail_start..].iter().rposition(|&b| b == b'\x1b') {
+            let (head, tail) = bytes.split_at(tail_start + at);
+            if ALT_LEAVE
+                .iter()
+                .any(|seq| tail.len() < seq.len() && seq.starts_with(tail))
+            {
+                self.alt_tail.extend_from_slice(tail);
+                bytes = head;
+            }
+        }
         while !bytes.is_empty() {
             let mut n = bytes.len().min(SLICE);
-            match alt_leave(&bytes[..bytes.len().min(SLICE + 8)]) {
+            match alt_leave(&bytes[..bytes.len().min(SLICE + ALT_LEAVE[0].len())]) {
                 Some(0) => {
                     if self.on_alternate()? {
                         let text = self.format(None, true)?;
@@ -303,6 +322,10 @@ impl Render for Ghostty {
     }
 
     fn finish(&mut self, out: &mut Vec<Text>) -> Result<(), Error> {
+        if !self.alt_tail.is_empty() {
+            let tail = std::mem::take(&mut self.alt_tail);
+            self.write(&tail);
+        }
         if self.on_alternate()? {
             let text = self.format(None, true)?;
             push(out, Kind::AlternateScreen, &text);
@@ -422,6 +445,21 @@ mod tests {
             5,
             b"before\r\n\x1b[?1049h\x1b[2J\x1b[Hin the editor\x1b[?1049lafter\r\n",
         );
+        assert_eq!(all(&out, Kind::AlternateScreen), "in the editor");
+        assert_eq!(all(&out, Kind::Screen), "before\nafter");
+    }
+
+    #[test]
+    fn an_alternate_screen_close_can_span_any_feed_boundary() {
+        let mut g = Ghostty::new(40, 5).expect("new");
+        let mut out = Vec::new();
+        g.feed(b"before\r\n\x1b[?1049h\x1b[2J\x1b[Hin the editor", &mut out)
+            .expect("enter");
+        for byte in b"\x1b[?1049l" {
+            g.feed(std::slice::from_ref(byte), &mut out).expect("leave");
+        }
+        g.feed(b"after\r\n", &mut out).expect("feed primary");
+        g.finish(&mut out).expect("finish");
         assert_eq!(all(&out, Kind::AlternateScreen), "in the editor");
         assert_eq!(all(&out, Kind::Screen), "before\nafter");
     }
