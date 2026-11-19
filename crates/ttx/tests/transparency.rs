@@ -2,13 +2,18 @@
 //! same size, once directly and once under `ttx shell`, with the same
 //! keystrokes at the same pace. The proxy is transparent when both runs end
 //! with the same exit status and the same final screen (rendered through
-//! the same emulator as search text). The human half of E5 (does it feel
-//! the same in kitty) is not covered here.
+//! the same emulator as search text). The recording must match the proxy's
+//! live output bytes and the terminal's resize sequence.
 
 use std::ffi::CString;
+use std::fs;
+use std::iter;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ttx_frame::v1::frame::Body;
+use ttx_log::Reader;
 use ttx_render::{Ghostty, Kind, Render};
 
 const COLS: u16 = 80;
@@ -23,6 +28,8 @@ use Step::{Resize, Type, Wait};
 
 struct Run {
     status: i32,
+    /// The bytes read from the terminal master.
+    bytes: Vec<u8>,
     /// The primary screen at the end.
     screen: String,
     /// Each alternate screen as the program left it.
@@ -87,6 +94,7 @@ fn run(argv: &[&str], steps: &[Step], env: &[(&str, &str)]) -> Run {
     let fd = master.as_raw_fd();
     let mut term = Ghostty::new(COLS, ROWS).expect("emulator");
     let mut out = Vec::new();
+    let mut shown = Vec::new();
     let mut drain = |ms: u64, term: &mut Ghostty| {
         let end = Instant::now() + Duration::from_millis(ms);
         loop {
@@ -107,7 +115,9 @@ fn run(argv: &[&str], steps: &[Step], env: &[(&str, &str)]) -> Run {
             if n <= 0 {
                 return;
             }
-            term.feed(&buf[..n as usize], &mut out).expect("feed");
+            let bytes = &buf[..n as usize];
+            shown.extend_from_slice(bytes);
+            term.feed(bytes, &mut out).expect("feed");
         }
     };
     drain(800, &mut term);
@@ -127,7 +137,8 @@ fn run(argv: &[&str], steps: &[Step], env: &[(&str, &str)]) -> Run {
                     ws_ypixel: 0,
                 };
                 // SAFETY: valid winsize.
-                unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &w) };
+                let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &w) };
+                assert_eq!(rc, 0, "resize PTY");
                 term.resize(*cols, *rows).expect("resize");
                 drain(400, &mut term);
             }
@@ -147,6 +158,7 @@ fn run(argv: &[&str], steps: &[Step], env: &[(&str, &str)]) -> Run {
             panic!("{argv:?} did not finish");
         }
     }
+    drain(50, &mut term);
     term.finish(&mut out).expect("finish");
     let text = |kind| {
         out.iter()
@@ -157,6 +169,7 @@ fn run(argv: &[&str], steps: &[Step], env: &[(&str, &str)]) -> Run {
     };
     Run {
         status,
+        bytes: shown,
         screen: text(Kind::Screen),
         alt: text(Kind::AlternateScreen),
     }
@@ -177,10 +190,11 @@ fn same_primary(argv: &[&str], steps: &[Step], expect: &str) {
 fn compare(argv: &[&str], steps: &[Step], expect: &str, alt: bool) {
     let home = tempfile::tempdir().expect("home");
     let spool = home.path().join("spool");
-    let spool = spool.to_str().expect("utf-8 path");
+    let socket = home.path().join("unused.sock");
     let env = [
         ("TERM", "xterm-256color"),
-        ("TTX_SPOOL", spool),
+        ("TTX_SPOOL", spool.to_str().expect("utf-8 path")),
+        ("TTX_SOCKET", socket.to_str().expect("utf-8 path")),
         ("PS1", "$ "),
         ("HOME", home.path().to_str().expect("utf-8 path")),
         ("TMUX_TMPDIR", home.path().to_str().expect("utf-8 path")),
@@ -210,6 +224,47 @@ fn compare(argv: &[&str], steps: &[Step], expect: &str, alt: bool) {
         direct.screen, proxied.screen,
         "final screen differs for {argv:?}"
     );
+    proxied.assert_recorded(&spool, steps, argv);
+}
+
+impl Run {
+    /// Compare the spool with the bytes and sizes seen at the PTY master.
+    fn assert_recorded(&self, spool: &Path, steps: &[Step], argv: &[&str]) {
+        let mut terminals = fs::read_dir(spool).expect("spool directory");
+        let terminal = terminals.next().expect("one terminal").expect("entry");
+        assert!(terminals.next().is_none(), "{argv:?}: extra recording");
+        let mut segments: Vec<_> = fs::read_dir(terminal.path())
+            .expect("terminal directory")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "seg"))
+            .collect();
+        segments.sort();
+        let mut bytes = Vec::new();
+        let mut sizes = Vec::new();
+        for payload in segments.iter().flat_map(|p| Reader::open(p).expect("open")) {
+            let frame = ttx_frame::decode(&payload.expect("frame")).expect("decode");
+            match frame.body {
+                Some(Body::Output(output)) => bytes.extend(output.data),
+                Some(Body::State(state)) => sizes.push((state.cols, state.rows)),
+                _ => {}
+            }
+        }
+        assert!(
+            bytes == self.bytes,
+            "{argv:?}: {} recorded bytes differ from {} bytes shown",
+            bytes.len(),
+            self.bytes.len()
+        );
+        // A line-mode change may record the same size again.
+        sizes.dedup();
+        let expected: Vec<_> = iter::once((u32::from(COLS), u32::from(ROWS)))
+            .chain(steps.iter().filter_map(|step| match step {
+                Resize(cols, rows) => Some((u32::from(*cols), u32::from(*rows))),
+                _ => None,
+            }))
+            .collect();
+        assert_eq!(sizes, expected, "{argv:?}: recorded resize sequence");
+    }
 }
 
 fn bash() -> Vec<&'static str> {
@@ -262,6 +317,8 @@ fn a_resize_reaches_the_program() {
         &[
             Resize(100, 30),
             Type(b"stty size; tput cols\r"),
+            Resize(91, 27),
+            Type(b"stty size\r"),
             Type(b"exit\r"),
         ],
         "30 100",
