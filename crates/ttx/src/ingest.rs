@@ -1129,7 +1129,9 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// Read the bounded scope payload and open the index without writes.
-fn history_request(args: &[String]) -> anyhow::Result<(Index, ttx_api::v1::SearchChildRequest)> {
+pub(crate) fn history_request(
+    args: &[String],
+) -> anyhow::Result<(Index, ttx_api::v1::SearchChildRequest)> {
     use std::io::Read;
     use ttx_frame::Message;
     let [db] = args else {

@@ -7,7 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aes-gcm = "0.10"
 blake3 = "1"
+base64 = "0.22"
 thiserror.workspace = true
 ttx-model = { path = "../ttx-model" }
 ttx-id = { path = "../ttx-id" }

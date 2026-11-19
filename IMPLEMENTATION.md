@@ -36,9 +36,12 @@ Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are
 - Live integration. The index keeps a bounded journal of command changes
   using command and recording IDs. It records corrections and removals
   alongside new commands, and invalidates older cursors after deletion,
-  an unjournaled write, or pruning past the cursor. Expose this through
-  subscriptions and add live output from discovered shells under the
-  history API's access controls.
+  an unjournaled write, or pruning past the cursor. `WatchCommands` and
+  `ttx watch-commands` expose scoped invalidations and authenticated opaque
+  cursors. AES-GCM encrypts the global sequence with an OS-generated key in
+  the private index and authenticates the journal epoch and caller scope.
+  The daemon rechecks authorization before each delivery. Live output
+  from discovered shells remains open.
 - Acceptance. Exercise the install, upgrade, recording, search, and recovery
   workflows on retained data. The native terminal fidelity and command
   correction sign-offs remain open. No fixed trial duration applies.

@@ -17,7 +17,7 @@ use ttx_id::Id;
 use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
 
 mod journal;
-pub use journal::{CommandChange, CommandChanges, CommandCursor};
+pub use journal::{CommandChange, CommandChanges, CommandCursor, ScopedCommandChanges};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -253,6 +253,7 @@ impl Index {
                  DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
                  DROP TABLE IF EXISTS command_output_bounds;
                  DROP TABLE IF EXISTS command_events; DROP TABLE IF EXISTS command_journal;
+                 DROP TABLE IF EXISTS command_cursor_key;
                  DROP TABLE IF EXISTS submissions; DROP TABLE IF EXISTS ingested;",
             )?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

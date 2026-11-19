@@ -2,6 +2,9 @@
 //! A cursor belongs to one journal epoch. Old writers, deletion and pruning
 //! can invalidate a cursor, in which case the reader must resynchronize.
 
+use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
+use aes_gcm::{Aes128Gcm, Nonce};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use ttx_id::Id;
 
@@ -30,6 +33,7 @@ const SCHEMA: &str = "
         command BLOB NOT NULL,
         removed INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS command_cursor_key (one INTEGER PRIMARY KEY CHECK (one = 1), secret BLOB NOT NULL);
     INSERT OR IGNORE INTO command_journal VALUES (1, randomblob(16), 0, 0);
     CREATE TRIGGER IF NOT EXISTS journal_dirty_insert AFTER INSERT ON commands
     BEGIN
@@ -79,10 +83,80 @@ pub struct CommandChanges {
     pub changes: Vec<CommandChange>,
 }
 
+/// A scoped page with opaque continuation tokens that hide other recordings' sequences.
+pub struct ScopedCommandChanges {
+    pub cursor: String,
+    pub changes: Vec<(String, CommandChange)>,
+}
+
+/// Seal a sequence and authenticate its index epoch and authorized scope.
+fn seal(secret: [u8; 16], cursor: CommandCursor, scope: &[u8]) -> Result<String, Error> {
+    let cipher = Aes128Gcm::new(&secret.into());
+    let aad = [cursor.epoch.to_bytes().as_slice(), scope].concat();
+    let mut nonce = [0; 12];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| Error::CommandJournalUnavailable)?;
+    let encrypted = cipher
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &cursor.sequence.to_be_bytes(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::CommandJournalUnavailable)?;
+    Ok(URL_SAFE_NO_PAD.encode([nonce.as_slice(), &encrypted].concat()))
+}
+
+/// A token is only valid in the epoch and access scope that issued it.
+fn unseal(secret: [u8; 16], epoch: Id, scope: &[u8], token: &str) -> Result<CommandCursor, Error> {
+    let mut bytes = [0; 36];
+    if token.len() != 48 || URL_SAFE_NO_PAD.decode_slice(token, &mut bytes) != Ok(bytes.len()) {
+        return Err(Error::CommandCursorExpired);
+    }
+    let (nonce, encrypted) = bytes.split_at(12);
+    let nonce: [u8; 12] = nonce.try_into().map_err(|_| Error::CommandCursorExpired)?;
+    let cipher = Aes128Gcm::new(&secret.into());
+    let aad = [epoch.to_bytes().as_slice(), scope].concat();
+    let sequence = cipher
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: encrypted,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::CommandCursorExpired)?;
+    Ok(CommandCursor {
+        epoch,
+        sequence: u64::from_be_bytes(
+            sequence
+                .try_into()
+                .map_err(|_| Error::CommandCursorExpired)?,
+        ),
+    })
+}
+
 /// Add the journal to a compatible index without touching its search rows.
 pub(super) fn open(conn: &Connection) -> Result<(), Error> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
+    let has_key: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM command_cursor_key)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_key {
+        let mut secret = [0; 16];
+        OsRng
+            .try_fill_bytes(&mut secret)
+            .map_err(|_| Error::CommandJournalUnavailable)?;
+        tx.execute(
+            "INSERT INTO command_cursor_key VALUES (1, ?1)",
+            [secret.as_slice()],
+        )?;
+    }
     reset_if_dirty(&tx)?;
     tx.commit()?;
     conn.execute_batch(&format!(
@@ -157,9 +231,15 @@ fn reset_if_dirty(tx: &Transaction<'_>) -> Result<(), Error> {
 
 /// Start a new generation after an unjournaled change or a deletion.
 fn reset(tx: &Transaction<'_>) -> Result<(), Error> {
+    let epoch: [u8; 16] =
+        tx.query_row("SELECT epoch FROM command_journal", [], |row| row.get(0))?;
+    let next = blake3::hash(&epoch);
+    tx.execute(
+        "UPDATE command_journal SET epoch = ?1, floor = 0, dirty = 0",
+        [&next.as_bytes()[..16]],
+    )?;
     tx.execute_batch(
         "DELETE FROM command_events;
-         UPDATE command_journal SET epoch = randomblob(16), floor = 0, dirty = 0;
          DELETE FROM sqlite_sequence WHERE name = 'command_events';",
     )?;
     Ok(())
@@ -172,6 +252,64 @@ impl Index {
     pub fn command_changes(
         &mut self,
         after: Option<CommandCursor>,
+        recording_keys: Option<&[String]>,
+        limit: usize,
+    ) -> Result<CommandChanges, Error> {
+        self.read_command_changes(|_, _| Ok(after), recording_keys, limit)
+    }
+
+    /// Resolve a public cursor in its access scope and seal cursors for each visible event.
+    pub fn scoped_command_changes(
+        &mut self,
+        after: Option<&str>,
+        scope: &[u8],
+        recording_keys: Option<&[String]>,
+        limit: usize,
+    ) -> Result<ScopedCommandChanges, Error> {
+        let mut secret = None;
+        let page = self.read_command_changes(
+            |tx, epoch| {
+                let available: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'command_cursor_key' AND type = 'table')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !available {
+                    return Err(Error::CommandJournalUnavailable);
+                }
+                let key = tx.query_row("SELECT secret FROM command_cursor_key", [], |row| row.get(0))?;
+                secret = Some(key);
+                after.map(|token| unseal(key, epoch, scope, token)).transpose()
+            },
+            recording_keys,
+            limit,
+        )?;
+        let secret = secret.ok_or(Error::CommandJournalUnavailable)?;
+        let changes = page
+            .changes
+            .into_iter()
+            .map(|change| {
+                let cursor = seal(
+                    secret,
+                    CommandCursor {
+                        sequence: change.sequence,
+                        ..page.cursor
+                    },
+                    scope,
+                )?;
+                Ok((cursor, change))
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(ScopedCommandChanges {
+            cursor: seal(secret, page.cursor, scope)?,
+            changes,
+        })
+    }
+
+    /// Read a page in the same snapshot that validates the cursor epoch.
+    fn read_command_changes(
+        &mut self,
+        resume: impl FnOnce(&Transaction<'_>, Id) -> Result<Option<CommandCursor>, Error>,
         recording_keys: Option<&[String]>,
         limit: usize,
     ) -> Result<CommandChanges, Error> {
@@ -212,7 +350,7 @@ impl Index {
             epoch,
             sequence: head,
         };
-        let Some(after) = after else {
+        let Some(after) = resume(&tx, epoch)? else {
             return Ok(CommandChanges {
                 cursor,
                 changes: Vec::new(),
@@ -289,6 +427,42 @@ mod tests {
                 },
             )
             .expect("replace");
+    }
+
+    #[test]
+    fn scoped_cursor_rejects_tampering_other_scopes_and_old_epochs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("i.sqlite");
+        let mut index = Index::open(&path).expect("open");
+        let scope = b"test owner:a";
+        let keys = ["a".to_owned()];
+        let head = index
+            .scoped_command_changes(None, scope, Some(&keys), 1)
+            .expect("head");
+        replace(&mut index, "a", vec![command(1, 10, "new command")]);
+        drop(index);
+        let mut index = Index::open(&path).expect("restart");
+        let page = index
+            .scoped_command_changes(Some(&head.cursor), scope, Some(&keys), 1)
+            .expect("resume");
+        assert_eq!(page.changes.len(), 1);
+        let mut tampered = head.cursor.clone().into_bytes();
+        tampered[0] = if tampered[0] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).expect("ASCII");
+        for (token, authority) in [
+            (&tampered, scope.as_slice()),
+            (&head.cursor, b"another scope"),
+        ] {
+            assert!(matches!(
+                index.scoped_command_changes(Some(token), authority, Some(&keys), 1),
+                Err(Error::CommandCursorExpired)
+            ));
+        }
+        index.forget("a").expect("forget");
+        assert!(matches!(
+            index.scoped_command_changes(Some(&head.cursor), scope, Some(&keys), 1),
+            Err(Error::CommandCursorExpired)
+        ));
     }
 
     #[test]

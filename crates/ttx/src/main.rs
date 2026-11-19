@@ -57,6 +57,7 @@ mod shell;
 mod spool;
 mod submit;
 mod textlog;
+mod watch;
 
 use std::io::Write;
 use std::path::Path;
@@ -137,6 +138,9 @@ fn main() -> anyhow::Result<()> {
     if args.first().is_some_and(|a| a == "__search") {
         return ingest::search_child(&args[1..]);
     }
+    if args.first().is_some_and(|a| a == "__watch-commands") {
+        return watch::child(&args[1..]);
+    }
     if args.first().is_some_and(|a| a == "__commands") {
         return ingest::commands_child(&args[1..]);
     }
@@ -171,6 +175,7 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(client::Change::Untrack, rest),
         [cmd, rest @ ..] if cmd == "track" => client::set_tracking(client::Change::Track, rest),
         [cmd, rest @ ..] if cmd == "delete" => client::delete(rest),
+        [cmd, rest @ ..] if cmd == "watch-commands" => watch::run(rest),
         [cmd, rest @ ..] if cmd == "notify" => notify::run(rest),
         [cmd, rest @ ..] if cmd == "attach" => attach::attach(rest),
         [cmd, rest @ ..] if cmd == "pause" => client::set_tracking(client::Change::Pause, rest),
@@ -189,7 +194,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query> | ttx browse | ttx commands [--db PATH | --store [--recording KEY] [--match TEXT | --id ID] [--json]] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx notify | ttx attach <terminal id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query> | ttx browse | ttx commands [--db PATH | --store [--recording KEY] [--match TEXT | --id ID] [--json]] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx watch-commands [--recording KEY] [--after CURSOR] | ttx notify | ttx attach <terminal id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

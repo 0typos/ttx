@@ -52,6 +52,8 @@ service Ttxd {
   rpc SearchGrantedStore(SearchGrantedStoreRequest) returns (SearchStoreReply);
   // List derived commands with the same authority as a store search.
   rpc ListStoreCommands(ListStoreCommandsRequest) returns (ListStoreCommandsReply);
+  // Stream committed command changes under the same authority as history.
+  rpc WatchCommands(WatchCommandsRequest) returns (stream CommandNotice);
   // Observe new output of the owned recording named by a live l grant.
   rpc WatchLive(WatchLiveRequest) returns (stream LiveOutput);
   // Export retained history with the same authority as a store search.
@@ -235,6 +237,28 @@ message SearchChildRequest {
   bool all = 4;
   optional bytes command_id = 5;
   optional CommandFilters filters = 6;
+  optional string command_cursor = 7;
+  bytes cursor_scope = 8;
+}
+
+message WatchCommandsRequest {
+  optional string recording = 1;
+  optional string after = 2;
+  optional string token = 3;
+}
+
+message CommandNotice {
+  string cursor = 1;
+  // Empty recording and command denote a checkpoint, with no command payload.
+  string recording = 2;
+  bytes command_id = 3;
+  bool removed = 4;
+}
+
+message CommandChangesChildReply {
+  string cursor = 1;
+  repeated CommandNotice changes = 2;
+  bool resync = 3;
 }
 
 message WatchHealthRequest {

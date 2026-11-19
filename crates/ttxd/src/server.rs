@@ -1,7 +1,7 @@
 //! The control API server: tonic over a Unix socket on its own thread with
 //! its own tokio runtime, so the drain loop stays a plain blocking loop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -26,14 +26,15 @@ use ttx_api::proxy::{COMMIT_RECORDING_ID, RECORDING_ID};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
-    CommitPrivateSegmentReply, CommitPrivateSegmentRequest, DeleteRecordingReply,
-    DeleteRecordingRequest, ExportCommandRequest, ExportStoreChunk, ExportStoreRequest,
-    FinishPrivateRecordingReply, FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest,
-    ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest,
-    ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest,
-    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
-    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
-    SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings,
+    CommandChangesChildReply, CommandNotice, CommitPrivateSegmentReply,
+    CommitPrivateSegmentRequest, DeleteRecordingReply, DeleteRecordingRequest,
+    ExportCommandRequest, ExportStoreChunk, ExportStoreRequest, FinishPrivateRecordingReply,
+    FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
+    ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest, ListTerminalsReply,
+    ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
+    QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
+    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
+    SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings, WatchCommandsRequest,
     WatchHealthRequest, WatchLiveRequest,
 };
 
@@ -109,6 +110,7 @@ const HISTORY_OUTPUT: usize = 4 << 20;
 
 /// Concurrent history children and live subscribers have independent budgets.
 static HISTORY_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+static COMMAND_WATCHES: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 static LIVE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 static PRIVATE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 const HISTORY_PER_UID: usize = 2;
@@ -437,6 +439,160 @@ fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
 /// Whether a recording can still be read through the store.
 fn recording_available(data: &Path, dir: &Path) -> bool {
     no_links(data, dir) && dir.is_dir() && !is_tombstoned(dir)
+}
+
+/// A command watcher keeps the authenticated peer and its requested scope.
+struct CommandWatchAccess {
+    uid: u32,
+    pid: u32,
+    start: u64,
+    live: SharedLive,
+    grants: Arc<Mutex<crate::grants::Grants>>,
+    binary: PathBuf,
+    data: PathBuf,
+    request: WatchCommandsRequest,
+}
+
+impl CommandWatchAccess {
+    /// Keep the original process and repeat the ordinary history authorization.
+    fn scope(&self) -> Result<HistoryScope, Status> {
+        if crate::live::start_ticks(self.pid) != Some(self.start) {
+            return Err(Status::permission_denied("the command watcher has ended"));
+        }
+        match &self.request.token {
+            Some(token) => Ok(HistoryScope::OwnedRecording {
+                uid: self.uid,
+                id: grant_recording(&self.grants, token, self.uid, &self.binary)?,
+            }),
+            None => owner_history_scope(
+                &self.live,
+                self.uid,
+                self.pid,
+                "command changes are watched",
+            ),
+        }
+    }
+
+    /// Read one bounded page. The cursor contains no public journal sequence.
+    fn page(&self, after: Option<String>) -> Result<CommandChangesChildReply, Status> {
+        let scope = self.scope()?;
+        let requested = self.request.recording.as_deref().unwrap_or("");
+        let cursor_scope = match scope {
+            HistoryScope::OwnedRecording { id, .. } => {
+                format!("ttx command watch v1:grant:{}:{id}:{requested}", self.uid)
+            }
+            _ => format!("ttx command watch v1:owner:{}:{requested}", self.uid),
+        };
+        let mut keys = scope.keys(&self.data);
+        restrict_recording(&self.data, &mut keys, self.request.recording.clone())?;
+        let all = keys.is_none();
+        let request = ttx_api::v1::SearchChildRequest {
+            keys: keys.unwrap_or_default(),
+            all,
+            limit: 50,
+            command_cursor: after,
+            cursor_scope: cursor_scope.into_bytes(),
+            ..Default::default()
+        };
+        let page: CommandChangesChildReply =
+            history_child(&self.binary, &self.data, "__watch-commands", request)?;
+        if page.resync {
+            return Err(Status::failed_precondition(
+                "command cursor expired; resync and start without a cursor",
+            ));
+        }
+        if page.cursor.len() != 48 || page.changes.len() > 50 {
+            return Err(Status::internal("invalid command journal page"));
+        }
+        Ok(page)
+    }
+
+    /// Recheck the requested recording immediately before yielding a command reference.
+    fn permit(&self, notice: &CommandNotice) -> Result<(), Status> {
+        let scope = self.scope()?;
+        if notice.command_id.is_empty() && notice.recording.is_empty() {
+            return Ok(());
+        }
+        if notice.command_id.len() != 16 || notice.cursor.len() != 48 {
+            return Err(Status::internal("invalid command journal notice"));
+        }
+        let key = RecordingKey::parse(&notice.recording)
+            .ok_or_else(|| Status::internal("invalid journal recording"))?;
+        let requested = self
+            .request
+            .recording
+            .as_ref()
+            .is_none_or(|wanted| *wanted == notice.recording);
+        let allowed = match scope {
+            HistoryScope::All => true,
+            HistoryScope::Owner(uid) => key.owned_by(uid, &self.data),
+            HistoryScope::OwnedRecording { uid, id } => key == RecordingKey::Owned(uid, id),
+        };
+        if !requested || !allowed || !recording_available(&self.data, &key.dir(&self.data)) {
+            return Err(Status::failed_precondition(
+                "the command watch scope changed; resync and start without a cursor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Each stream owns only one page. The consumer drives delivery and backpressure.
+struct CommandWatch {
+    access: Arc<CommandWatchAccess>,
+    _slot: UserSlot,
+    cursor: Option<String>,
+    pending: VecDeque<CommandNotice>,
+    initial: bool,
+    idle: bool,
+}
+
+impl CommandWatch {
+    /// Fetch only when needed and revalidate each notice at the point of delivery.
+    async fn next(mut self) -> Result<Option<(CommandNotice, Self)>, Status> {
+        loop {
+            if let Some(notice) = self.pending.pop_front() {
+                let access = Arc::clone(&self.access);
+                let notice = tokio::task::spawn_blocking(move || {
+                    access.permit(&notice)?;
+                    Ok::<_, Status>(notice)
+                })
+                .await
+                .map_err(|_| Status::internal("command watch authorization failed"))??;
+                return Ok(Some((notice, self)));
+            }
+            if self.idle {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let access = Arc::clone(&self.access);
+            let after = self.cursor.clone();
+            let Some(slot) = UserSlot::take(
+                &HISTORY_RUNNING,
+                access.uid,
+                HISTORY_PER_UID,
+                HISTORY_CHILDREN,
+            ) else {
+                self.idle = true;
+                continue;
+            };
+            let page = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                access.page(after)
+            })
+            .await
+            .map_err(|_| Status::internal("command journal query failed"))??;
+            self.idle = page.changes.is_empty();
+            self.pending.extend(page.changes);
+            if self.initial {
+                self.initial = false;
+                self.pending.push_front(CommandNotice {
+                    cursor: self.cursor.clone().unwrap_or_else(|| page.cursor.clone()),
+                    ..Default::default()
+                });
+            }
+            self.cursor = Some(page.cursor);
+        }
+    }
 }
 
 /// Query the sandbox with bounded pipes and keep its spawning thread alive.
@@ -1521,6 +1677,58 @@ impl Ttxd for Service {
             Ok(reply)
         })
         .await
+    }
+
+    type WatchCommandsStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<CommandNotice, Status>> + Send>>;
+
+    async fn watch_commands(
+        &self,
+        request: Request<WatchCommandsRequest>,
+    ) -> Result<Response<Self::WatchCommandsStream>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let request = request.into_inner();
+        if request
+            .recording
+            .as_ref()
+            .is_some_and(|key| RecordingKey::parse(key).is_none())
+        {
+            return Err(Status::invalid_argument("invalid recording key"));
+        }
+        if request
+            .after
+            .as_ref()
+            .is_some_and(|cursor| cursor.len() != 48)
+        {
+            return Err(Status::invalid_argument("invalid command cursor"));
+        }
+        let (binary, data) = self.history_store()?;
+        let start = crate::live::start_ticks(pid)
+            .ok_or_else(|| Status::permission_denied("the command watcher has ended"))?;
+        let slot = UserSlot::take(&COMMAND_WATCHES, uid, LIVE_PER_UID, LIVE_STREAMS)
+            .ok_or_else(|| Status::resource_exhausted("too many command watches open"))?;
+        let cursor = request.after.clone();
+        let watch = CommandWatch {
+            access: Arc::new(CommandWatchAccess {
+                uid,
+                pid,
+                start,
+                live: Arc::clone(&self.live),
+                grants: Arc::clone(&self.grants),
+                binary,
+                data,
+                request,
+            }),
+            _slot: slot,
+            cursor,
+            pending: VecDeque::new(),
+            initial: true,
+            idle: false,
+        };
+        Ok(Response::new(Box::pin(futures_util::stream::try_unfold(
+            watch,
+            CommandWatch::next,
+        ))))
     }
 
     type WatchLiveStream = std::pin::Pin<

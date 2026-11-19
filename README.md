@@ -145,6 +145,24 @@ ttx export --store "$key" --command "$command_id" > command.cast &&
 Command export needs retained raw output and recorded start and end bounds.
 Update both binaries and let the history index refresh after upgrading.
 
+Watch indexed command changes from a managed shell:
+
+```sh
+ttx watch-commands --recording "$key"
+ttx watch-commands --recording "$key" --after "$cursor"
+```
+
+The stream emits newline-delimited JSON. The first line is a checkpoint,
+followed by `changed` and `removed` records carrying a recording key, command
+ID, and cursor. Use `ttx commands --store --id ID --json` to fetch the current
+details of a changed command. Save each cursor after processing its line,
+and resume in the same scope. With no cursor the stream starts at the
+current head. If the cursor expires or your recording access changes,
+get a fresh checkpoint first, refresh your view from command history,
+then consume notices buffered since that checkpoint or resume from it.
+The stream follows index refreshes. Read grants limit it to the granted
+recording.
+
 Metadata filters combine with each other and with recording and input
 selectors. `--exit`, `--directory`, and `--principal` take exact values.
 `--since` (inclusive) and `--before` (exclusive) compare command start times
