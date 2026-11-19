@@ -717,9 +717,14 @@ impl Session {
             None => (0, 0),
         };
         for seg in &segments[first..] {
-            // The writer can publish its next file before flushing the header.
-            if Some(seg) == segments.last() && fs::metadata(seg).is_ok_and(|m| m.len() == 0) {
-                break;
+            if fs::metadata(seg).is_ok_and(|m| m.len() == 0) {
+                // A live header may be buffered. An older empty file was abandoned.
+                if Some(seg) == segments.last() {
+                    break;
+                }
+                self.torn = true;
+                offset = 0;
+                continue;
             }
             if self.torn {
                 self.scanner.reset();

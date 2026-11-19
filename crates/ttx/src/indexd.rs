@@ -451,6 +451,8 @@ mod tests {
         let dir = data.path().join("terminals").join(Id::now().to_string());
         fs::create_dir_all(&dir).expect("recording");
         let old = segment(&dir, 1_000, "oldword");
+        let abandoned = Id::from_u128(1_500);
+        fs::File::create(dir.join(format!("{abandoned}.seg"))).expect("abandoned header");
         segment(&dir, 2_000, "newword");
         let db = data.path().join("index.sqlite");
         let mut idx = ingest::open(&db).expect("index");

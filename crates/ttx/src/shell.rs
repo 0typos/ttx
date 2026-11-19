@@ -354,6 +354,9 @@ impl Relay {
                 // A notice waits for the prompt to be clear and quiet.
                 let left = Self::NOTICE_QUIET.saturating_sub(self.last_output.elapsed());
                 i32::try_from(left.as_millis()).unwrap_or(300).max(50)
+            } else if self.notices.is_some() {
+                // The spool can fail on its sync thread even at an idle prompt.
+                1000
             } else {
                 -1
             };

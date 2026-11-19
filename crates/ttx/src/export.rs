@@ -89,7 +89,14 @@ fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
                     c.size(out, at, s.cols, s.rows)?
                 }
                 Some(Body::Output(o)) => c.output(out, at, &o.data)?,
-                Some(Body::Gap(g)) => c.gap(out, at, &format!("gap: {} events lost", g.dropped))?,
+                Some(Body::Gap(g)) => {
+                    let mut label = format!("gap: {} events lost", g.dropped);
+                    if !g.reason.is_empty() {
+                        label.push_str(" — ");
+                        label.push_str(&g.reason);
+                    }
+                    c.gap(out, at, &label)?;
+                }
                 Some(Body::Marker(m)) => c.marker(out, at, &m.kind)?,
                 _ => {}
             }

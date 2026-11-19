@@ -4,6 +4,7 @@
 //! a gap frame once writing works again (DELIVERABLES, recovery matrix:
 //! disk full).
 
+use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
@@ -93,7 +94,12 @@ fn write(
     refused: &AtomicU64,
     failing: &std::sync::atomic::AtomicBool,
 ) {
-    let mut last: Option<v1::Time> = None;
+    let mut last = None;
+    let mut at = None;
+    let mut pending_at = None;
+    // A write may be in the buffer, including a gap for previously lost frames.
+    // After a failure, conservatively report everything not yet confirmed.
+    let mut pending = 0u64;
     let mut failed = 0u64;
     let mut synced = Instant::now();
     loop {
@@ -102,61 +108,67 @@ fn write(
         let received = rx.recv_timeout(wait);
         // Written means on disk: only a sync that succeeds with nothing
         // owed says the recording works again (appends are buffered).
-        if synced.elapsed() >= SYNC_EVERY {
-            let ok = segment.sync().is_ok();
-            failing.store(!ok || failed > 0, Ordering::Relaxed);
+        let closing = matches!(received, Err(RecvTimeoutError::Disconnected));
+        if closing || synced.elapsed() >= SYNC_EVERY {
+            if segment.sync().is_ok() {
+                if pending != 0 {
+                    failing.store(failed != 0, Ordering::Relaxed);
+                }
+                pending = 0;
+                last = pending_at.take().or(last);
+            } else {
+                failed += take(&mut pending);
+                pending_at = None;
+                failing.store(true, Ordering::Relaxed);
+            }
             synced = Instant::now();
         }
-        let frame = match received {
-            Ok(frame) => frame,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
+        if matches!(received, Err(RecvTimeoutError::Timeout)) {
+            continue;
+        }
+        let frame = received.ok();
+        at = frame.as_ref().and_then(|f| f.time).or(at);
         let backlog = refused.swap(0, Ordering::Relaxed);
-        let owed = [(backlog, "spool backlog"), (failed, "storage unavailable")];
-        failed = 0;
+        let owed = [
+            (backlog, "spool backlog"),
+            (take(&mut failed), "storage unavailable (possible loss)"),
+        ];
         for (dropped, reason) in owed {
             if dropped == 0 {
                 continue;
             }
             let gap = v1::Frame {
-                time: frame.time,
+                time: at,
                 body: Some(Body::Gap(v1::Gap {
                     dropped,
                     last,
                     reason: reason.into(),
                 })),
             };
-            // A gap that cannot be written is owed again with the next one.
-            if append(&mut segment, &gap).is_err() {
-                failed += dropped;
+            if append(&mut segment, &gap).is_ok() {
+                pending += dropped;
+            } else {
+                failed += take(&mut pending) + dropped;
+                pending_at = None;
             }
         }
-        if append(&mut segment, &frame).is_ok() {
-            last = frame.time.or(last);
-        } else {
-            failed += 1;
+        if let Some(frame) = frame {
+            if append(&mut segment, &frame).is_ok() {
+                pending += 1;
+                pending_at = frame.time.or(pending_at);
+            } else {
+                failed += take(&mut pending) + 1;
+                pending_at = None;
+            }
         }
         if failed > 0 {
             failing.store(true, Ordering::Relaxed);
         }
+        if closing {
+            let _ = segment.sync();
+            break;
+        }
     }
-    // What the queue refused after the last frame is reported too.
-    let backlog = refused.swap(0, Ordering::Relaxed) + failed;
-    if backlog > 0 {
-        let _ = append(
-            &mut segment,
-            &v1::Frame {
-                time: last,
-                body: Some(Body::Gap(v1::Gap {
-                    dropped: backlog,
-                    last,
-                    reason: "lost at close".into(),
-                })),
-            },
-        );
-    }
-    let _ = segment.sync();
 }
 
 fn append(segment: &mut Rotating, frame: &v1::Frame) -> std::io::Result<()> {
