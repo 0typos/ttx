@@ -12,11 +12,7 @@ use ttx_proxy::queue::socket_path;
 /// `ttx submit`.
 pub fn submit(args: &[String]) -> anyhow::Result<()> {
     let usage = "usage: ttx submit [--wait SECS] [--raw] <terminal id> <text...>";
-    let (raw, args) = match args {
-        [f, rest @ ..] if f == "--raw" => (true, rest),
-        _ => (false, args),
-    };
-    let (mut req, rest) = flags(args)?;
+    let (mut req, rest, raw) = flags(args)?;
     let [terminal, words @ ..] = rest else {
         anyhow::bail!(usage);
     };
@@ -42,11 +38,11 @@ pub fn submit(args: &[String]) -> anyhow::Result<()> {
 /// leave with its exit code.
 pub fn run(args: &[String]) -> anyhow::Result<i32> {
     let usage = "usage: ttx run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>";
-    let (mut req, rest) = flags(args)?;
+    let (mut req, rest, raw) = flags(args)?;
     let [terminal, sep, argv @ ..] = rest else {
         anyhow::bail!(usage);
     };
-    anyhow::ensure!(sep == "--" && !argv.is_empty(), usage);
+    anyhow::ensure!(!raw && sep == "--" && !argv.is_empty(), usage);
     req.argv = argv.to_vec();
     req.cwd = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
@@ -65,7 +61,7 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
     })
 }
 
-fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String])> {
+fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String], bool)> {
     let mut req = Submit {
         // The bearer grant, from the environment only (an argument would be
         // world-readable and recorded); the principal is the grant's.
@@ -74,6 +70,7 @@ fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String])> {
         ..Submit::default()
     };
     let mut rest = args;
+    let mut raw = false;
     loop {
         match rest {
             [flag, v, more @ ..] if flag == "--env" => {
@@ -86,7 +83,11 @@ fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String])> {
                 req.wait_ms = (secs * 1000.0) as u32;
                 rest = more;
             }
-            _ => return Ok((req, rest)),
+            [flag, more @ ..] if flag == "--raw" => {
+                raw = true;
+                rest = more;
+            }
+            _ => return Ok((req, rest, raw)),
         }
     }
 }
@@ -149,6 +150,21 @@ fn unescape(s: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_and_wait_options_work_in_either_order() {
+        for order in [["--raw", "--wait", "1.5"], ["--wait", "1.5", "--raw"]] {
+            let args: Vec<_> = order
+                .into_iter()
+                .chain(["terminal", "keys"])
+                .map(str::to_owned)
+                .collect();
+            let (req, rest, raw) = flags(&args).expect("valid flags");
+            assert!(raw);
+            assert_eq!(req.wait_ms, 1500);
+            assert_eq!(rest, &args[3..]);
+        }
+    }
 
     #[test]
     fn raw_escapes_read_as_keys_send_them() {
