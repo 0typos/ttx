@@ -22,6 +22,17 @@ pub(crate) fn with_daemon<T>(
     daemon_call(None, f)
 }
 
+/// The optional history grant. A malformed value must not broaden the request.
+pub(crate) fn history_token() -> anyhow::Result<Option<String>> {
+    std::env::var_os("TTX_GRANT")
+        .map(|token| {
+            token
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("TTX_GRANT is not valid UTF-8"))
+        })
+        .transpose()
+}
+
 /// Ask a live daemon to keep the spool open after this proxy exits.
 pub(crate) fn hand_off_spool(spool: &File) {
     let _ = daemon_call(Some(Duration::from_millis(250)), async |mut client| {

@@ -12,7 +12,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use ttx_api::v1::ExportStoreRequest;
 use ttx_frame::v1::{Time, frame::Body};
+use ttx_id::Id;
 use ttx_log::{ReadError, Reader};
 
 /// Writes closer together than this share an event.
@@ -21,17 +23,82 @@ const COALESCE_NS: u64 = 1_000_000;
 const COALESCE_BYTES: usize = 64 * 1024;
 
 pub fn export(args: &[String]) -> anyhow::Result<()> {
-    let [dir] = args else {
-        anyhow::bail!("usage: ttx export <terminal dir> > recording.cast");
+    let usage =
+        "usage: ttx export <terminal dir> | --store <recording> [--segment ID [--from OFFSET]]";
+    match args {
+        [flag, key] if flag == "--store" => export_store(key, None, None),
+        [flag, key, which, segment] if flag == "--store" && which == "--segment" => {
+            export_store(key, Some(segment), None)
+        }
+        [flag, key, which, segment, from, offset]
+            if flag == "--store" && which == "--segment" && from == "--from" =>
+        {
+            export_store(
+                key,
+                Some(segment),
+                Some(offset.parse().context("--from takes a byte offset")?),
+            )
+        }
+        [dir] if dir != "--store" => export_local(dir, None, None, false),
+        _ => anyhow::bail!(usage),
+    }
+}
+
+/// The sandboxed export child receives the selected directory and optional segment.
+pub fn export_child(args: &[String]) -> anyhow::Result<()> {
+    match args {
+        [dir] => export_local(dir, None, None, true),
+        [dir, segment] => export_local(dir, Some(segment), None, true),
+        [dir, segment, offset] => export_local(dir, Some(segment), Some(offset.parse()?), true),
+        _ => anyhow::bail!("usage: ttx __export <directory> [segment ID [offset]]"),
+    }
+}
+
+/// Write the daemon's asciicast stream to stdout.
+fn export_store(recording: &str, segment: Option<&str>, offset: Option<u64>) -> anyhow::Result<()> {
+    let request = ExportStoreRequest {
+        recording: recording.to_owned(),
+        segment: segment.map(str::to_owned),
+        token: crate::client::history_token()?,
+        offset,
     };
+    crate::client::with_daemon(async move |mut client| {
+        let mut stream = client.export_store(request).await?.into_inner();
+        let out = std::io::stdout();
+        let mut out = out.lock();
+        while let Some(chunk) = stream.message().await? {
+            out.write_all(&chunk.data)?;
+        }
+        out.flush()?;
+        Ok(())
+    })
+}
+
+/// Convert the specified recording or segment without involving the daemon.
+fn export_local(
+    dir: &str,
+    segment: Option<&str>,
+    offset: Option<u64>,
+    store: bool,
+) -> anyhow::Result<()> {
+    let segment = segment.map(|id| id.parse::<Id>()).transpose()?;
     let out = std::io::stdout();
     let mut out = std::io::BufWriter::new(out.lock());
-    cast(Path::new(dir), &mut out)?;
+    cast(Path::new(dir), segment, offset, store, &mut out)?;
     out.flush()?;
     Ok(())
 }
 
-fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
+/// Capture the segment list before writing the cast.
+fn segments(dir: &Path, segment: Option<Id>) -> anyhow::Result<Vec<PathBuf>> {
+    if let Some(segment) = segment {
+        let path = dir.join(format!("{segment}.seg"));
+        anyhow::ensure!(
+            !ttx_log::tombstone::expired_marker(&path).exists(),
+            "raw segment expired"
+        );
+        return Ok(vec![path]);
+    }
     let entries: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
         .map(|e| e.map(|e| e.path()))
@@ -46,43 +113,91 @@ fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
             dir.display()
         );
     }
-    let mut segments: Vec<PathBuf> = entries
+    let mut paths: Vec<PathBuf> = entries
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .collect();
-    segments.sort();
+    paths.sort();
     anyhow::ensure!(
-        !segments.is_empty(),
+        !paths.is_empty(),
         "{}: no recording segments",
         dir.display()
     );
-    let mut c = Cast::default();
-    for (i, seg) in segments.iter().enumerate() {
+    Ok(paths)
+}
+
+fn cast(
+    dir: &Path,
+    segment: Option<Id>,
+    start: Option<u64>,
+    store: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    let snapshot: Vec<_> = segments(dir, segment)?
+        .into_iter()
+        .map(|path| {
+            let meta = if store {
+                fs::symlink_metadata(&path)
+            } else {
+                fs::metadata(&path)
+            }
+            .with_context(|| format!("snapshot {}", path.display()))?;
+            anyhow::ensure!(
+                meta.is_file(),
+                "{} is not a regular segment",
+                path.display()
+            );
+            Ok((path, meta.len()))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let mut c = Cast {
+        partial: segment.is_some(),
+        ..Cast::default()
+    };
+    let mut found_start = start.is_none();
+    for (i, (seg, len)) in snapshot.iter().enumerate() {
         // A just-opened successor may still have its header in the writer's buffer.
-        if i == segments.len() - 1 && fs::metadata(seg)?.len() == 0 {
+        if i == snapshot.len() - 1 && *len == 0 {
             continue;
         }
-        let reader = match Reader::open(seg) {
+        let mut reader = match Reader::open_bounded(seg, *len) {
             Ok(reader) => reader,
-            Err(ReadError::BadMagic | ReadError::Truncated { .. }) => {
+            Err(ReadError::BadMagic | ReadError::Truncated { .. }) if found_start => {
                 c.gap(out, c.last_frame, "gap: unreadable segment header")?;
                 continue;
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", seg.display())),
         };
-        for payload in reader {
+        loop {
+            let offset = reader.offset();
+            let Some(payload) = reader.next() else { break };
             let payload = match payload {
                 Ok(payload) => payload,
-                Err(ReadError::Truncated { .. } | ReadError::Corrupt { .. }) => {
+                Err(ReadError::Truncated { .. } | ReadError::Corrupt { .. }) if found_start => {
                     c.gap(out, c.last_frame, "gap: unreadable segment tail")?;
                     break;
                 }
                 Err(e) => return Err(e).with_context(|| format!("read {}", seg.display())),
             };
             let Ok(f) = ttx_frame::decode(&payload) else {
-                c.gap(out, c.last_frame, "gap: unreadable frame")?;
+                if found_start {
+                    c.gap(out, c.last_frame, "gap: unreadable frame")?;
+                }
                 continue;
             };
+            if let Some(start) = start.filter(|_| !found_start) {
+                if offset < start {
+                    if let Some(Body::State(state)) = f.body
+                        && state.cols > 0
+                        && state.rows > 0
+                    {
+                        c.size = (state.cols, state.rows);
+                    }
+                    continue;
+                }
+                anyhow::ensure!(offset == start, "offset is not a frame boundary");
+                found_start = true;
+            }
             let at = c.frame_time(f.time);
             match f.body {
                 Some(Body::State(s)) if s.cols > 0 && s.rows > 0 => {
@@ -109,6 +224,7 @@ fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
             }
         }
     }
+    anyhow::ensure!(found_start, "offset is not a retained frame");
     c.flush(out, true)?;
     if !c.started {
         c.header(out, 0)?;
@@ -119,6 +235,7 @@ fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
 #[derive(Default)]
 struct Cast {
     started: bool,
+    partial: bool,
     start_ns: u64,
     last_event: u64,
     last_frame: u64,
@@ -163,6 +280,9 @@ impl Cast {
         writeln!(out, "}}")?;
         self.started = true;
         self.start_ns = at;
+        if self.partial {
+            self.event(out, at, "m", "partial recording: selected segment")?;
+        }
         Ok(())
     }
 
@@ -303,6 +423,67 @@ fn json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retained_hit_replays_from_its_frame_with_the_known_size() {
+        use ttx_frame::v1 as frame;
+
+        let dir = tempfile::tempdir().expect("recording");
+        let expired = Id::from_u128(1);
+        fs::write(dir.path().join(format!("{expired}.expired")), "expired").expect("marker");
+        let segment = Id::from_u128(2);
+        let path = dir.path().join(format!("{segment}.seg"));
+        let mut writer = ttx_log::Writer::create(&path, Id::now()).expect("segment");
+        let append = |w: &mut ttx_log::Writer, body| {
+            w.append(&ttx_frame::encode(&frame::Frame {
+                time: None,
+                body: Some(body),
+            }))
+            .expect("frame");
+        };
+        append(
+            &mut writer,
+            Body::State(frame::State {
+                cols: 42,
+                rows: 12,
+                ..Default::default()
+            }),
+        );
+        append(
+            &mut writer,
+            Body::Output(frame::Output {
+                data: b"earlier".to_vec(),
+                ..Default::default()
+            }),
+        );
+        let offset = writer.position();
+        append(
+            &mut writer,
+            Body::Output(frame::Output {
+                data: b"hit".to_vec(),
+                ..Default::default()
+            }),
+        );
+        writer.flush().expect("flush");
+
+        let mut out = Vec::new();
+        cast(dir.path(), Some(segment), Some(offset), true, &mut out).expect("replay the hit");
+        let out = String::from_utf8(out).expect("cast");
+        assert!(out.contains("\"width\": 42, \"height\": 12"));
+        assert!(out.contains("\"m\", \"partial recording: selected segment\""));
+        assert!(out.contains("\"o\", \"hit\""));
+        assert!(!out.contains("earlier"));
+        assert!(
+            cast(
+                dir.path(),
+                Some(segment),
+                Some(offset + 1),
+                true,
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn a_character_split_across_writes_waits_for_its_rest() {

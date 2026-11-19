@@ -2,25 +2,32 @@
 //! its own tokio runtime, so the drain loop stays a plain blocking loop.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixListener;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::process::Child;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
-    DeleteRecordingReply, DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
-    ListGrantsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest,
-    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
-    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
-    SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest,
+    DeleteRecordingReply, DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest,
+    HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListTerminalsReply,
+    ListTerminalsRequest, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
+    QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
+    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
+    SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest,
 };
 
 use ttx_frame::v1 as frame;
+use ttx_id::Id;
+use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
 
 use crate::live::Live;
 use crate::sockets::Sockets;
@@ -74,32 +81,32 @@ pub struct Tracking {
 pub const SEARCH_INPUT: usize = 8 << 20;
 const SEARCH_OUTPUT: usize = 4 << 20;
 
-/// Searches running per uid: each is a process.
+/// History children running per uid: each is a process.
 static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, usize>>> =
     std::sync::LazyLock::new(Default::default);
-const SEARCHES_PER_UID: usize = 2;
+const HISTORY_PER_UID: usize = 2;
 /// And in all: each runs a process and a blocking thread.
-const SEARCHES: usize = 6;
+const HISTORY_CHILDREN: usize = 6;
 
-/// A search's place under the per-uid cap.
-struct SearchSlot(u32);
+/// A history child's place under the per-uid cap.
+struct HistorySlot(u32);
 
-impl SearchSlot {
-    fn take(uid: u32) -> Option<SearchSlot> {
+impl HistorySlot {
+    fn take(uid: u32) -> Option<HistorySlot> {
         let mut s = RUNNING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let total: usize = s.values().sum();
         let n = s.entry(uid).or_default();
-        if *n >= SEARCHES_PER_UID || total >= SEARCHES {
+        if *n >= HISTORY_PER_UID || total >= HISTORY_CHILDREN {
             return None;
         }
         *n += 1;
-        Some(SearchSlot(uid))
+        Some(HistorySlot(uid))
     }
 }
 
-impl Drop for SearchSlot {
+impl Drop for HistorySlot {
     fn drop(&mut self) {
         let mut s = RUNNING
             .lock()
@@ -274,27 +281,15 @@ fn search_child(
 /// Drop deleted recordings from search and resolve replay for remaining hits.
 fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bool {
     use std::fs;
-    use ttx_id::Id;
-    use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
 
     hit.replay_path.clear();
     hit.raw_expired = false;
     hit.replay_requires_root = false;
-    let canonical_id = |s: &str| s.parse::<Id>().ok().filter(|id| id.to_string() == s);
-    let fields: Vec<_> = hit.recording.splitn(4, '/').collect();
-    let dir = match fields.as_slice() {
-        [id] if canonical_id(id).is_some() => data.join("terminals").join(id),
-        ["owned", uid, id] if canonical_id(id).is_some() => {
-            let Ok(owner) = uid.parse::<u32>() else {
-                return false;
-            };
-            if owner.to_string() != *uid {
-                return false;
-            }
-            crate::owned::store_dir(data, owner).join(id)
-        }
-        _ => return false,
+    hit.replay_via_store = false;
+    let Some(recording) = RecordingKey::parse(&hit.recording) else {
+        return false;
     };
+    let dir = recording.dir(data);
     if !no_links(data, &dir) || is_tombstoned(&dir) {
         return false;
     }
@@ -314,8 +309,161 @@ fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bo
     {
         hit.replay_path = path.into();
         hit.replay_requires_root = requires_root;
+        hit.replay_via_store = true;
     }
     true
+}
+
+/// A canonical store key, parsed before constructing any filesystem path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordingKey {
+    Observed(Id),
+    Owned(u32, Id),
+}
+
+impl RecordingKey {
+    /// Accept the same keys emitted by store search.
+    fn parse(key: &str) -> Option<Self> {
+        let fields: Vec<_> = key.splitn(4, '/').collect();
+        match fields.as_slice() {
+            [id] => Some(Self::Observed(canonical_id(id)?)),
+            ["owned", uid, id] => {
+                let owner = uid.parse::<u32>().ok().filter(|n| n.to_string() == *uid)?;
+                Some(Self::Owned(owner, canonical_id(id)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a previously parsed key under the root-owned store.
+    fn dir(self, data: &Path) -> PathBuf {
+        match self {
+            Self::Observed(id) => data.join("terminals").join(id.to_string()),
+            Self::Owned(uid, id) => crate::owned::store_dir(data, uid).join(id.to_string()),
+        }
+    }
+
+    /// Check the caller's ownership using the same evidence as store search.
+    fn owned_by(self, uid: u32, data: &Path) -> bool {
+        match self {
+            Self::Owned(owner, _) => uid == owner,
+            Self::Observed(id) => owners_cached(data)
+                .get(&id.to_string())
+                .is_some_and(|records| {
+                    !records.is_empty() && records.iter().all(|o| crate::delete::sole(o, uid))
+                }),
+        }
+    }
+}
+
+/// Parse the unique spelling used in the store's directory and segment names.
+fn canonical_id(s: &str) -> Option<Id> {
+    s.parse::<Id>().ok().filter(|id| id.to_string() == s)
+}
+
+/// Start the sandboxed exporter for an already-authorized key.
+fn start_export(
+    binary: &Path,
+    data: &Path,
+    key: RecordingKey,
+    selection: Option<(Id, Option<u64>)>,
+) -> Result<Child, Status> {
+    let dir = key.dir(data);
+    if !no_links(data, &dir) || !dir.is_dir() || is_tombstoned(&dir) {
+        return Err(Status::not_found("recording is unavailable"));
+    }
+    if let Some((segment, offset)) = selection {
+        let path = dir.join(format!("{segment}.seg"));
+        if expired_marker(&path).exists() {
+            return Err(Status::failed_precondition("raw segment expired"));
+        }
+        let meta = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .ok_or_else(|| Status::not_found("segment is unavailable"))?;
+        if offset.is_some_and(|offset| offset >= meta.len()) {
+            return Err(Status::invalid_argument(
+                "offset is outside the retained segment",
+            ));
+        }
+    }
+    let mut command = crate::indexer::sandboxed(binary, data, false)
+        .map_err(|e| Status::internal(e.to_string()))?;
+    command.arg("__export").arg(dir);
+    if let Some((segment, offset)) = selection {
+        command.arg(segment.to_string());
+        if let Some(offset) = offset {
+            command.arg(offset.to_string());
+        }
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| Status::unavailable(format!("start export: {e}")))
+}
+
+/// Send a bounded cast stream and reap its child on completion or disconnect.
+async fn stream_export(
+    mut child: Child,
+    tx: mpsc::Sender<Result<ExportStoreChunk, Status>>,
+    error: mpsc::OwnedPermit<Result<ExportStoreChunk, Status>>,
+    check: impl Fn() -> Result<(), Status>,
+) {
+    let transfer = async {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Status::internal("export has no output pipe"))?;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let read = export_progress(stdout.read(&mut buffer))
+                .await?
+                .map_err(|e| Status::unavailable(format!("read export: {e}")))?;
+            if read == 0 {
+                break;
+            }
+            let permit = export_progress(tx.reserve())
+                .await?
+                .map_err(|_| Status::cancelled("export closed"))?;
+            check()?;
+            permit.send(Ok(ExportStoreChunk {
+                data: buffer[..read].to_vec(),
+            }));
+        }
+        let status = export_progress(child.wait())
+            .await?
+            .map_err(|e| Status::unavailable(format!("wait for export: {e}")))?;
+        if !status.success() {
+            return Err(Status::failed_precondition(
+                "export could not read the complete selection",
+            ));
+        }
+        Ok(())
+    };
+    let result = tokio::select! {
+        _ = tx.closed() => None,
+        result = transfer => Some(result),
+    };
+    match result {
+        Some(Ok(())) => return,
+        Some(Err(status)) => {
+            error.send(Err(status));
+        }
+        None => drop(error),
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+/// Stop a stalled read or send without imposing a cap on a progressing export.
+async fn export_progress<T>(operation: impl Future<Output = T>) -> Result<T, Status> {
+    tokio::time::timeout(Duration::from_secs(60), operation)
+        .await
+        .map_err(|_| Status::deadline_exceeded("export stopped making progress"))
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -384,12 +532,8 @@ impl Service {
         uid: u32,
         search: impl FnOnce(&Path, &Path) -> Result<SearchStoreReply, Status> + Send + 'static,
     ) -> Result<Response<SearchStoreReply>, Status> {
-        let (binary, data) = self
-            .tracking
-            .as_ref()
-            .and_then(|t| t.search.clone())
-            .ok_or_else(|| Status::unavailable("this daemon has no indexer to search with"))?;
-        let slot = SearchSlot::take(uid)
+        let (binary, data) = self.history_store()?;
+        let slot = HistorySlot::take(uid)
             .ok_or_else(|| Status::resource_exhausted("too many searches running"))?;
         let reply = tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -398,6 +542,14 @@ impl Service {
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
         Ok(Response::new(reply))
+    }
+
+    /// Binary and data root shared by the sandboxed history commands.
+    fn history_store(&self) -> Result<(PathBuf, PathBuf), Status> {
+        self.tracking
+            .as_ref()
+            .and_then(|t| t.search.clone())
+            .ok_or_else(|| Status::unavailable("this daemon has no indexer for history"))
     }
 }
 
@@ -808,19 +960,84 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let grants = Arc::clone(&self.grants);
         self.run_search(uid, move |binary, data| {
-            let proxy = read_grant(&grants, &req.token, uid)?;
-            require_configured_proxy(proxy, binary)?;
-            let id = crate::proxyctl::recording_id(proxy.pid).ok_or_else(|| {
-                Status::failed_precondition("the proxy did not identify a recording")
-            })?;
-            require_read_proxy(proxy, uid)?;
-            require_configured_proxy(proxy, binary)?;
+            let id = grant_recording(&grants, &req.token, uid, binary)?;
             let scope = SearchScope::OwnedRecording { uid, id };
             let reply = search_child(binary, data, scope, req.query, req.limit)?;
             read_grant(&grants, &req.token, uid)?;
             Ok(reply)
         })
         .await
+    }
+
+    type ExportStoreStream = ReceiverStream<Result<ExportStoreChunk, Status>>;
+
+    async fn export_store(
+        &self,
+        request: Request<ExportStoreRequest>,
+    ) -> Result<Response<Self::ExportStoreStream>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let req = request.into_inner();
+        let key = RecordingKey::parse(&req.recording)
+            .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
+        let segment = req
+            .segment
+            .as_deref()
+            .map(|s| canonical_id(s).ok_or_else(|| Status::invalid_argument("invalid segment id")))
+            .transpose()?;
+        if req.offset.is_some() && segment.is_none() {
+            return Err(Status::invalid_argument("an offset needs a segment id"));
+        }
+        let selection = segment.map(|id| (id, req.offset));
+        let (binary, data) = self.history_store()?;
+        let slot = HistorySlot::take(uid)
+            .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
+        let live = Arc::clone(&self.live);
+        let grants = Arc::clone(&self.grants);
+        let (tx, rx) = mpsc::channel(5);
+        // Keep room for the terminal error even when a reader stalls.
+        let error = tx
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| Status::internal("cannot reserve an export error slot"))?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let authorize = || {
+                if let Some(token) = &req.token {
+                    let id = grant_recording(&grants, token, uid, &binary)?;
+                    if key != RecordingKey::Owned(uid, id) {
+                        return Err(Status::permission_denied(
+                            "the grant is for another recording",
+                        ));
+                    }
+                } else if uid != 0 {
+                    typed_by_hand(&live, pid, "history is exported")?;
+                    if !key.owned_by(uid, &data) {
+                        return Err(Status::permission_denied("the recording is not yours"));
+                    }
+                }
+                start_export(&binary, &data, key, selection)
+            };
+            let child = match authorize() {
+                Ok(child) => child,
+                Err(status) => {
+                    let _ = started.send(Err(status));
+                    return;
+                }
+            };
+            let _ = started.send(Ok(()));
+            // The sandbox's parent-death signal follows the spawning thread.
+            tokio::runtime::Handle::current().block_on(stream_export(child, tx, error, || {
+                if let Some(token) = &req.token {
+                    read_grant(&grants, token, uid)?;
+                }
+                Ok(())
+            }));
+        });
+        ready
+            .await
+            .map_err(|_| Status::internal("export task failed to start"))??;
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn acquire_lock(
@@ -1124,6 +1341,22 @@ fn read_grant(
     Ok(proxy)
 }
 
+/// Bind a live read grant to the recording named by the configured proxy.
+fn grant_recording(
+    grants: &Mutex<crate::grants::Grants>,
+    token: &str,
+    uid: u32,
+    binary: &Path,
+) -> Result<Id, Status> {
+    let proxy = read_grant(grants, token, uid)?;
+    require_configured_proxy(proxy, binary)?;
+    let id = crate::proxyctl::recording_id(proxy.pid)
+        .ok_or_else(|| Status::failed_precondition("the proxy did not identify a recording"))?;
+    require_read_proxy(proxy, uid)?;
+    require_configured_proxy(proxy, binary)?;
+    Ok(id)
+}
+
 /// Refuse reads after the scoped proxy exits, changes UID or its PID is reused.
 fn require_read_proxy(proxy: crate::grants::Proxy, uid: u32) -> Result<(), Status> {
     if crate::live::start_ticks(proxy.pid) != Some(proxy.start)
@@ -1295,6 +1528,32 @@ mod tests {
     use super::*;
     use crate::grants::{Grants, Proxy};
     use ttx_frame::v1;
+
+    #[tokio::test]
+    async fn a_failed_export_reports_an_error_after_its_buffered_stdout() {
+        let child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "printf prefix; exit 7"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("export child");
+        let (tx, mut rx) = mpsc::channel(2);
+        let error = tx.clone().try_reserve_owned().expect("terminal error slot");
+        stream_export(child, tx, error, || Ok(())).await;
+        assert_eq!(
+            rx.recv().await.expect("prefix").expect("bytes").data,
+            b"prefix"
+        );
+        assert_eq!(
+            rx.recv()
+                .await
+                .expect("terminal status")
+                .expect_err("child failed")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(rx.recv().await.is_none());
+    }
 
     #[test]
     fn reading_history_requires_the_right_bit_uid_and_proxy_lifetime() {

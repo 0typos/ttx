@@ -436,13 +436,7 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
 fn search_store(words: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!words.is_empty(), "usage: ttx search --store <query>");
     let query = fts_query(words);
-    let token = std::env::var_os("TTX_GRANT")
-        .map(|token| {
-            token
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("TTX_GRANT is not valid UTF-8"))
-        })
-        .transpose()?;
+    let token = crate::client::history_token()?;
     let reply = crate::client::with_daemon(async move |mut c| {
         let r = if let Some(token) = token {
             c.search_granted_store(ttx_api::v1::SearchGrantedStoreRequest {
@@ -475,6 +469,16 @@ fn search_store(words: &[String]) -> anyhow::Result<()> {
         write_attribution(&mut out, Some(&h.cwd), Some(&h.attribution))?;
         if h.raw_expired {
             writeln!(out, "    replay: raw expired")?;
+        } else if h.replay_via_store
+            && let Some(offset) = h.offset
+            && let Ok(segment) = <[u8; 16]>::try_from(h.segment.as_slice())
+        {
+            let segment = Id::from_bytes(segment);
+            writeln!(
+                out,
+                "    replay: ttx export --store {} --segment {segment} --from {offset} > recording.cast",
+                crate::client::clean(&h.recording)
+            )?;
         } else if !h.replay_path.is_empty()
             && let Some(offset) = h.offset
         {

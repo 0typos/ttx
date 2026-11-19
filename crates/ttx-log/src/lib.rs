@@ -99,17 +99,24 @@ pub struct Reader {
     stream: Id,
     file: BufReader<File>,
     offset: u64,
+    end: u64,
     done: bool,
 }
 
 impl Reader {
     pub fn open(path: &Path) -> Result<Reader, ReadError> {
+        Self::open_bounded(path, u64::MAX)
+    }
+
+    /// Read only bytes below an earlier snapshot's end offset.
+    pub fn open_bounded(path: &Path, end: u64) -> Result<Reader, ReadError> {
         let mut file = BufReader::new(File::open(path)?);
-        let stream = read_header(&mut file)?;
+        let stream = read_header(&mut (&mut file).take(end))?;
         Ok(Reader {
             stream,
             file,
             offset: HEADER_LEN,
+            end,
             done: false,
         })
     }
@@ -127,6 +134,7 @@ impl Reader {
             stream,
             file,
             offset,
+            end: u64::MAX,
             done: false,
         })
     }
@@ -146,8 +154,9 @@ impl Reader {
             return None;
         }
         let frame_start = self.offset;
+        let mut snapshot = (&mut self.file).take(self.end.saturating_sub(frame_start));
         let mut prefix = [0u8; FRAME_PREFIX_LEN];
-        match read_fully(&mut self.file, &mut prefix) {
+        match read_fully(&mut snapshot, &mut prefix) {
             Ok(0) => {
                 self.done = true;
                 return None;
@@ -162,7 +171,7 @@ impl Reader {
         ]));
         let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
         let mut payload = Vec::new();
-        if let Err(error) = (&mut self.file).take(len).read_to_end(&mut payload) {
+        if let Err(error) = snapshot.take(len).read_to_end(&mut payload) {
             return self.stop(ReadError::Io(error));
         }
         if payload.len() as u64 != len {
@@ -195,7 +204,7 @@ impl Iterator for Reader {
 
 /// Validates a segment header and leaves `file` positioned at the first
 /// frame, returning the stream id.
-fn read_header(file: &mut BufReader<File>) -> Result<Id, ReadError> {
+fn read_header(file: &mut impl Read) -> Result<Id, ReadError> {
     let mut magic = [0u8; 6];
     file.read_exact(&mut magic).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -458,4 +467,19 @@ mod tests {
         let err = Writer::create(&path, Id::from_parts(0, 0)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
+}
+#[test]
+fn a_snapshot_reader_stops_at_the_captured_length() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("snapshot.seg");
+    let mut writer = Writer::create(&path, Id::now()).expect("segment");
+    writer.append(b"before").expect("first frame");
+    let end = writer.position();
+    writer.append(b"after").expect("later frame");
+    writer.flush().expect("flush");
+    let frames = Reader::open_bounded(&path, end)
+        .expect("snapshot")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("frames");
+    assert_eq!(frames, [b"before"]);
 }

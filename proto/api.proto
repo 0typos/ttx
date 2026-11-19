@@ -50,6 +50,8 @@ service Ttxd {
   rpc SearchStore(SearchStoreRequest) returns (SearchStoreReply);
   // Search only the owned recording named by a live read grant.
   rpc SearchGrantedStore(SearchGrantedStoreRequest) returns (SearchStoreReply);
+  // Export retained history with the same authority as a store search.
+  rpc ExportStore(ExportStoreRequest) returns (stream ExportStoreChunk);
   // Queue a spool directory for mirroring after its proxy flushes.
   // Success means the daemon opened and queued it; copying runs separately.
   rpc QueueOwnedSpool(QueueOwnedSpoolRequest) returns (QueueOwnedSpoolReply);
@@ -73,6 +75,22 @@ message SearchGrantedStoreRequest {
   string token = 3;
 }
 
+message ExportStoreRequest {
+  // The search key: an observed id, or owned/<uid>/<id>.
+  string recording = 1;
+  // One retained segment. If absent, export the complete recording.
+  optional string segment = 2;
+  // If present, authorize only this live read grant.
+  optional string token = 3;
+  // Start at this frame boundary within the selected segment.
+  optional uint64 offset = 4;
+}
+
+message ExportStoreChunk {
+  // Contiguous bytes of an asciicast v2 stream.
+  bytes data = 1;
+}
+
 message StoreHit {
   // The recording: an observed terminal id, or owned/<uid>/<id>.
   string recording = 1;
@@ -88,6 +106,8 @@ message StoreHit {
   string replay_path = 10;
   bool raw_expired = 11;
   bool replay_requires_root = 12;
+  // The daemon supports replaying this coordinate as an asciicast.
+  bool replay_via_store = 13;
 }
 
 message SearchStoreReply {

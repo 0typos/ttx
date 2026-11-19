@@ -52,7 +52,11 @@ that shell so the daemon can record its owner. From the checkout, use
 `target/release/ttx shell`. Inside that shell, type
 `target/release/ttx search --store 'a phrase from the build error'`.
 The store index refreshes once a minute. With `TTX_GRANT` set, search uses the
-grant's `r` permission and covers its owned recording.
+grant's `r` permission and covers its owned recording. Search results
+with retained output include a command that writes a cast from the matching
+frame. Use `ttx export --store <recording key> > recording.cast` to export
+the whole recording with the same permissions. Play either with
+`asciinema play recording.cast`.
 
 Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
 also reports when preemption bars that grant from taking another lock.
