@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::Context;
+use ttx_api::proxy::PRIVATE_INTERVAL;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 
@@ -523,19 +524,7 @@ impl Relay {
             control::PAUSE | control::RESUME => {
                 let pause = op == control::PAUSE;
                 if pause != self.paused {
-                    self.spool.record(frame(Body::Marker(v1::Marker {
-                        // The daemon's argument says a pause (`ttx pause`) from an
-                        // untrack.
-                        kind: match (pause, arg == 1) {
-                            (true, true) => "paused",
-                            (true, false) => "untracked",
-                            (false, true) => "resumed",
-                            (false, false) => "tracked",
-                        }
-                        .into(),
-                        reason: "the daemon changed tracking".into(),
-                        ..v1::Marker::default()
-                    })));
+                    self.spool.record(tracking_marker(pause, arg));
                     self.paused = pause;
                     if !pause {
                         let master = self.master();
@@ -880,6 +869,22 @@ pub(crate) fn frame(body: Body) -> v1::Frame {
         time: Some(now()),
         body: Some(body),
     }
+}
+
+/// Label a tracking change received from the daemon.
+pub(crate) fn tracking_marker(paused: bool, arg: u32) -> v1::Frame {
+    let kind = match (paused, arg) {
+        (true, 1) => "paused",
+        (true, _) => "untracked",
+        (false, 1) => "resumed",
+        (false, _) => "tracked",
+    };
+    frame(Body::Marker(v1::Marker {
+        kind: kind.into(),
+        reason: "the daemon changed tracking".into(),
+        private: paused && arg == PRIVATE_INTERVAL,
+        ..v1::Marker::default()
+    }))
 }
 
 /// Record why a request from a same-UID queue client was refused.

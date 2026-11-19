@@ -29,8 +29,11 @@ pub mod proxy {
     /// after the last return typed there? (An agent the human started, and
     /// its children, are not.)
     pub const ATTEST_STRICT: u8 = b's';
-    /// The terminal was untracked: stop recording (answer 1 once stopped).
+    /// Stop recording (answer 1 once stopped). The argument is 0 for
+    /// untrack, 1 for pause, or [`PRIVATE_INTERVAL`] for a private subshell.
     pub const PAUSE: u8 = b'p';
+    /// Argument to [`PAUSE`] when recording stops for a private subshell.
+    pub const PRIVATE_INTERVAL: u32 = 2;
     /// The terminal was tracked again: resume recording.
     pub const RESUME: u8 = b'r';
     /// A recorded terminal's 16-byte id. An unrecorded terminal closes

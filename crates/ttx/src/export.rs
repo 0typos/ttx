@@ -19,6 +19,8 @@ use ttx_id::Id;
 use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED};
 use ttx_log::{ReadError, Reader};
 
+use crate::{marker_label, stops_capture};
+
 /// Writes closer together than this share an event.
 const COALESCE_NS: u64 = 1_000_000;
 /// Bound the pending event even when capture timestamps stop advancing.
@@ -243,7 +245,8 @@ fn cast(
                     }
                     c.gap(out, at, &label)?;
                 }
-                Some(Body::Marker(m)) => c.marker(out, at, &m.kind)?,
+                Some(Body::Marker(m)) if stops_capture(&m) => c.gap(out, at, marker_label(&m))?,
+                Some(Body::Marker(m)) => c.marker(out, at, marker_label(&m))?,
                 _ => {}
             }
         }
@@ -454,6 +457,56 @@ fn json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_intervals_have_their_own_label_and_break_utf8_continuity() {
+        use ttx_api::proxy::PRIVATE_INTERVAL;
+        use ttx_frame::v1::Output;
+
+        use crate::shell::{frame, tracking_marker};
+
+        let dir = tempfile::tempdir().expect("recording");
+        let id = Id::from_u128(1);
+        let mut writer =
+            ttx_log::Writer::create(&dir.path().join(format!("{id}.seg")), id).expect("segment");
+        let output = |data: &[u8]| {
+            frame(Body::Output(Output {
+                data: data.to_vec(),
+                ..Default::default()
+            }))
+        };
+        for frame in [
+            tracking_marker(true, 0),
+            tracking_marker(true, 1),
+            output(&[0xe2]),
+            tracking_marker(true, PRIVATE_INTERVAL),
+            tracking_marker(false, 0),
+            output(&[0x82, 0xac]),
+        ] {
+            writer.append(&ttx_frame::encode(&frame)).expect("frame");
+        }
+        writer.sync().expect("tracking frames saved");
+
+        let mut out = Vec::new();
+        cast(dir.path(), None, None, true, &mut out).expect("replay");
+        let cast = String::from_utf8(out).expect("cast");
+        let events: Vec<_> = cast
+            .lines()
+            .skip(1)
+            .map(|line| line.split_once(", ").expect("event").1)
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "\"m\", \"untracked\"]",
+                "\"m\", \"paused\"]",
+                "\"o\", \"�\"]",
+                "\"m\", \"private\"]",
+                "\"m\", \"tracked\"]",
+                "\"o\", \"��\"]",
+            ]
+        );
+    }
 
     #[test]
     fn only_whole_replay_marks_an_unconfirmed_tail() {

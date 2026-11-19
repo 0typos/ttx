@@ -262,6 +262,20 @@ fn clean_opt(s: Option<&str>) -> String {
     s.map_or_else(|| "-".into(), client::clean)
 }
 
+/// A tracking marker after which earlier output cannot be continued.
+fn stops_capture(marker: &v1::Marker) -> bool {
+    matches!(marker.kind.as_str(), "untracked" | "paused")
+}
+
+/// Show private gaps distinctly while leaving their stored kind intact.
+fn marker_label(marker: &v1::Marker) -> &str {
+    if marker.kind == "untracked" && marker.private {
+        "private"
+    } else {
+        &marker.kind
+    }
+}
+
 fn describe(frame: &v1::Frame) -> String {
     match &frame.body {
         Some(Body::Output(o)) => format!("{} {}", writer(o.writer.as_ref()), preview(&o.data)),
@@ -326,7 +340,7 @@ fn describe(frame: &v1::Frame) -> String {
         Some(Body::Ctty(c)) => format!("{} {}", process(c.process.as_ref()), tty(c.tty.as_ref())),
         Some(Body::Marker(m)) => format!(
             "{} {} by uid {} {}",
-            m.kind,
+            marker_label(m),
             tty(m.tty.as_ref()),
             m.uid,
             m.reason

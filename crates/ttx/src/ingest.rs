@@ -24,6 +24,8 @@ use ttx_log::Reader;
 use ttx_model::{Assert, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
 
+use crate::stops_capture;
+
 /// Lines per chunk: small enough that a hit points somewhere useful, large
 /// enough that a screenful of identical output hashes the same.
 const CHUNK_LINES: usize = 32;
@@ -996,7 +998,7 @@ impl Session {
                 scanner.reset();
                 deriver.gap(at);
             }
-            Some(Body::Marker(m)) if m.kind == "untracked" || m.kind == "paused" => {
+            Some(Body::Marker(m)) if stops_capture(&m) => {
                 scanner.reset();
                 deriver.gap(at);
             }

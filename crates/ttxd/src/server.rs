@@ -1698,6 +1698,7 @@ impl Service {
                 tty: None,
                 uid,
                 reason: what.to_owned(),
+                private: false,
             });
         }
     }

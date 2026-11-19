@@ -25,8 +25,8 @@ use ttx_id::Id;
 
 use crate::shell::{
     RawMode, ResumeOutput, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd,
-    protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize,
-    write, write_all,
+    protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr,
+    tracking_marker, winsize, write, write_all,
 };
 use crate::spool::start_writer;
 use ttx_proxy::Spool;
@@ -216,19 +216,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                 control::PAUSE | control::RESUME => {
                     let pause = op == control::PAUSE;
                     if pause != paused {
-                        spool.record(frame(Body::Marker(v1::Marker {
-                            // The daemon's argument says a pause (`ttx pause`) from an
-                            // untrack.
-                            kind: match (pause, arg == 1) {
-                                (true, true) => "paused",
-                                (true, false) => "untracked",
-                                (false, true) => "resumed",
-                                (false, false) => "tracked",
-                            }
-                            .into(),
-                            reason: "the daemon changed tracking".into(),
-                            ..v1::Marker::default()
-                        })));
+                        spool.record(tracking_marker(pause, arg));
                         paused = pause;
                         if !pause {
                             resume_output.begin(master.as_raw_fd());

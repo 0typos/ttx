@@ -268,6 +268,8 @@ message Marker {
   TtyRef tty = 2;
   uint32 uid = 3;
   string reason = 4;
+  // True when an untracked marker opens a private interval.
+  bool private = 5;
 }
 
 // A human correction to derived records (DISCOVERY decision 16, DW-1): it

@@ -107,6 +107,7 @@ impl Health {
                 tty: None,
                 uid: 0,
                 reason: format!("{kind}: {text}"),
+                private: false,
             };
             match &r.0 {
                 Some(tx) => {

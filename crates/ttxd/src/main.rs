@@ -420,6 +420,7 @@ fn main() -> anyhow::Result<()> {
                         tty: Some(ttx_frame::v1::TtyRef { tty_ptr: p, index }),
                         uid: 0,
                         reason: "the terminal it relayed ended".into(),
+                        private: false,
                     };
                     stored(&mut store, |s| s.marker(&m, &mut totals)).context("write marker")?;
                     if let Some(set) = untracked.as_mut()
@@ -1007,8 +1008,13 @@ fn set_tracking(
     // Untrack: owned spools stop first, all of them or none.
     let mut paused = Vec::new();
     if !req.tracked {
+        let reason = if req.private {
+            ttx_api::proxy::PRIVATE_INTERVAL
+        } else {
+            u32::from(req.pause)
+        };
         for &(pid, i) in &owned {
-            if proxyctl::ask(pid, ttx_api::proxy::PAUSE, u32::from(req.pause)) != Some(true) {
+            if proxyctl::ask(pid, ttx_api::proxy::PAUSE, reason) != Some(true) {
                 resume(&paused);
                 return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
             }
@@ -1103,8 +1109,9 @@ fn change(
     let Some(set) = untracked.as_mut() else {
         return Ok(Err("no untracked map".into()));
     };
+    let private = req.private && !req.tracked;
     let marker = |ptr: u64, index: i32| ttx_frame::v1::Marker {
-        kind: match (req.tracked, req.pause) {
+        kind: match (req.tracked, req.pause && !private) {
             (true, false) => "tracked",
             (false, false) => "untracked",
             (true, true) => "resumed",
@@ -1117,6 +1124,7 @@ fn change(
         }),
         uid: req.uid,
         reason: req.reason.clone(),
+        private,
     };
     if req.tracked {
         for &(ptr, index) in targets {
