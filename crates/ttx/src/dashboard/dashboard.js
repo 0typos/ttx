@@ -45,7 +45,8 @@ let historyPage = null;
 let searchRequest = 0;
 let player = null;
 let playback = null;
-let replayOpener = null;
+let restore = null;
+const openKey = "ttx-open";
 const raw = byId("raw-input");
 const text = byId("text-input");
 const save = byId("save");
@@ -56,6 +57,53 @@ function size(value) {
   let unit = 0;
   while (unit < 4 && n >= 1024 ** (unit + 1)) unit++;
   return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: unit ? 1 : 0 }).format(n / 1024 ** unit)} ${["B", "KiB", "MiB", "GiB", "TiB"][unit]}`;
+}
+
+function span(ms) {
+  if (ms < 1000) return `${ms} ms`;
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${(ms / 1000).toFixed(1)} s`;
+  return s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+}
+
+function clock(ms) {
+  const date = new Date(ms);
+  return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString()
+    : date.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+}
+
+function state(item) {
+  return item.ended === false ? "open" : item.exit === null ? "unknown" : item.exit === 0 ? "ok" : "fail";
+}
+
+function button(text, onclick) {
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = "secondary";
+  el.textContent = text;
+  el.onclick = onclick;
+  return el;
+}
+
+async function copy(el, value) {
+  el.dataset.label ??= el.textContent;
+  try {
+    await navigator.clipboard.writeText(value);
+    el.textContent = "Copied";
+  } catch {
+    el.textContent = "Copy failed";
+  }
+  label("announce", `${el.dataset.label}: ${el.textContent}`);
+  setTimeout(() => {
+    el.textContent = el.dataset.label;
+    label("announce", "");
+  }, 1200);
+}
+
+// Switch views without the hashchange handler moving focus to the page heading.
+function go(view) {
+  if (location.hash !== `#${view}`) history.pushState(null, "", `#${view}`);
+  showView();
 }
 
 function syntax(value) {
@@ -125,6 +173,8 @@ function render(report) {
   if (report.notices) {
     entries("notices", report.notices, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
     label("health-empty", report.health_error ?? (report.notices.length ? "" : "No capture notices in this daemon run."));
+    byId("notice-count").firstElementChild.textContent = report.notices.length;
+    byId("notice-count").hidden = !report.notices.length;
   }
 }
 
@@ -159,7 +209,6 @@ function renderTerminals(sessions) {
   ]));
   label("session-count", liveTerminals.size);
   label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
-  byId("browse-retained").hidden = liveTerminals.size > 0;
   const list = byId("sessions");
   const snapshot = JSON.stringify([...liveTerminals.values()]);
   if (list.dataset.snapshot !== snapshot) {
@@ -207,14 +256,6 @@ function markSession() {
   }
 }
 
-function showSessionList(retained) {
-  byId("active-list").hidden = retained;
-  byId("retained-list").hidden = !retained;
-  for (const button of document.querySelectorAll("[data-session-list]")) {
-    button.setAttribute("aria-pressed", String((button.dataset.sessionList === "retained") === retained));
-  }
-}
-
 function activeRecording(key) {
   return liveTerminals.get(key) ?? [...liveTerminals.values()].find(item => item.managed === key);
 }
@@ -232,7 +273,7 @@ function renderRecordings() {
   list.dataset.snapshot = signature;
   const focused = list.contains(document.activeElement) && document.activeElement.dataset.recording;
   list.replaceChildren(...rows.map(item => sessionRow(item.recording,
-    item.created_ms ? timestamp(item.created_ms) : item.recording,
+    item.created_ms ? clock(item.created_ms) : item.recording,
     item.created_ms ? item.recording : "", item.recording.startsWith("owned/") ? "Retained" : "Ended")));
   if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.recording === focused)?.focus({ preventScroll: true });
   markSession();
@@ -254,15 +295,6 @@ async function refreshRecordings(force = false) {
     recordingLimit = null;
     label("recording-status", error.message);
   }
-}
-
-function inspectButton(text, inspect) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "inspect";
-  button.textContent = text;
-  button.addEventListener("click", inspect);
-  return button;
 }
 
 function timestamp(ms) {
@@ -290,16 +322,16 @@ function commandEntries(id, commands, keepExpanded = false) {
       row = document.createElement("li");
       row.className = "command-entry";
       row.dataset.invocation = key;
-      const title = document.createElement("span");
-      title.className = "command-name";
-      const metadata = document.createElement("span");
-      metadata.className = "meta command-meta";
-      if (item.id && item.recording) {
+      const foldable = item.id && item.recording;
+      const head = document.createElement(foldable ? "summary" : "div");
+      head.className = "command-head";
+      for (const name of ["command-name", "meta command-when", "meta command-meta"]) {
+        head.append(Object.assign(document.createElement("span"), { className: name }));
+      }
+      if (foldable) {
         const fold = document.createElement("details");
         fold.className = "command-fold";
-        const summary = document.createElement("summary");
-        summary.append(title, metadata);
-        fold.append(summary);
+        fold.append(head);
         fold.ontoggle = () => {
           if (!fold.isConnected) return;
           if (fold.open) openCommand(item, fold);
@@ -311,13 +343,17 @@ function commandEntries(id, commands, keepExpanded = false) {
         };
         row.append(fold);
       } else {
-        row.append(title, metadata);
+        row.append(head);
       }
     }
     row.removeAttribute("data-rotated");
+    row.dataset.state = state(item);
     row.querySelector(".command-name").textContent = item.command ?? "Command text unavailable";
+    const when = row.querySelector(".command-when");
+    when.textContent = [item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms)].filter(Boolean).join(" · ");
+    when.title = commandTime(item);
     row.querySelector(".command-meta").textContent = [
-      timestamp(item.started_ms), item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
+      { open: "Still open", unknown: "Exit unknown" }[row.dataset.state] ?? `Exit ${item.exit}`,
       item.directory, id === "terminal-commands" ? null : item.recording,
     ].filter(Boolean).join(" · ");
     previous.delete(key);
@@ -336,25 +372,58 @@ function commandEntries(id, commands, keepExpanded = false) {
   if (hadFocus && document.activeElement !== focused) {
     (list.contains(focused) ? focused : list.querySelector("summary"))?.focus({ preventScroll: true });
   }
+  if (id === "terminal-commands") renderPulse(commands);
 }
 
-function entries(id, records, describe, action = () => null) {
-  const list = typeof id === "string" ? byId(id) : id;
-  list.replaceChildren(...records.map((record) => {
+// One bar per loaded command, oldest first: height is log duration, colour is the exit state.
+function renderPulse(commands) {
+  const counts = { all: commands.length, fail: 0, open: 0 };
+  byId("pulse").replaceChildren(...commands.toReversed().map(item => {
+    const tick = button("", () => reveal(invocation(item)));
+    tick.className = "";
+    tick.tabIndex = -1;
+    tick.dataset.state = state(item);
+    if (tick.dataset.state in counts) counts[tick.dataset.state]++;
+    const ms = item.ended_ms == null ? 0 : item.ended_ms - item.started_ms;
+    tick.style.setProperty("--h", Math.min(1, .18 + Math.log10(1 + ms / 100) / 5));
+    tick.title = `${item.command ?? ""}\n${commandTime(item)}`;
+    return tick;
+  }));
+  for (const el of document.querySelectorAll(".filters button")) el.lastElementChild.textContent = counts[el.dataset.filter];
+  if (!counts[byId("terminal-commands").dataset.filter]) setFilter("all");
+}
+
+function setFilter(name) {
+  byId("terminal-commands").dataset.filter = name;
+  for (const el of document.querySelectorAll(".filters button")) el.setAttribute("aria-pressed", String(el.dataset.filter === name));
+}
+
+function reveal(key) {
+  const fold = [...byId("terminal-commands").children].find(row => row.dataset.invocation === key)?.querySelector("details");
+  if (!fold) return;
+  setFilter("all");
+  fold.open = true;
+  fold.firstElementChild.focus({ preventScroll: true });
+  fold.scrollIntoView({ block: "center" });
+}
+
+function openSession(recording, show = true) {
+  if (show) go("session-list");
+  const live = activeRecording(recording);
+  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : "Retained session", Boolean(live), null, show);
+}
+
+function entries(id, records, describe) {
+  byId(id).replaceChildren(...records.map((record) => {
     const item = document.createElement("li");
-    const [name, meta] = describe(record);
-    const inspect = action(record);
-    const primary = inspect ? inspectButton(name, inspect) : document.createElement("span");
-    primary.textContent = name;
-    const detail = document.createElement("span");
-    detail.className = "meta";
-    detail.textContent = meta;
-    item.append(primary, detail);
+    for (const [index, value] of describe(record).entries()) {
+      item.append(Object.assign(document.createElement("span"), { className: index ? "meta" : "", textContent: value }));
+    }
     return item;
   }));
 }
 
-async function openTerminal(id, title, live, opener) {
+async function openTerminal(id, title, live, opener, focus = true) {
   const request = ++terminalRequest;
   const terminal = { id, recording: id, opener };
   activeTerminal = terminal;
@@ -364,13 +433,16 @@ async function openTerminal(id, title, live, opener) {
   label("terminal-detail-title", title);
   label("terminal-recording", "");
   markSession();
-  const heading = byId("terminal-detail-title");
-  heading.focus({ preventScroll: true });
-  heading.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
+  if (focus) {
+    const heading = byId("terminal-detail-title");
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
+  }
   label("terminal-history-status", "Loading indexed commands…");
   byId("terminal-replay").hidden = true;
   byId("older-terminal").hidden = true;
   commandEntries("terminal-commands", []);
+  setFilter("all");
   updateFollowing();
   if (live) {
     try {
@@ -388,6 +460,7 @@ async function openTerminal(id, title, live, opener) {
 
 function loadTerminalPage(terminal) {
   label("terminal-recording", terminal.recording);
+  try { sessionStorage.setItem(openKey, terminal.recording); } catch {}
   byId("terminal-replay").hidden = false;
   terminalPage = commandPage("terminal-commands", "terminal-history-status", "older-terminal", { recording: terminal.recording }, true);
   return terminalPage.load();
@@ -494,20 +567,28 @@ async function searchHistory(query) {
   byId("clear-search").hidden = !query;
   loadHistory(query);
   if (!query) return;
-  entries("output-matches", [], () => []);
+  byId("output-matches").replaceChildren();
   label("search-status", "Searching indexed output…");
   try {
     const data = await api(`/api/search?${new URLSearchParams({ query })}`);
     if (request !== searchRequest) return;
-    entries("output-matches", data.hits, (item) => [
-      "Replay session from start",
-      [timestamp(item.time_ms), item.kind, item.command, item.directory, item.recording].filter(Boolean).join(" · "),
-    ], (item) => () => openReplay(item.recording));
-    for (const [index, item] of data.hits.entries()) {
+    const terms = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    byId("output-matches").replaceChildren(...data.hits.map(item => {
+      const row = document.createElement("li");
       const match = document.createElement("pre");
-      match.textContent = item.match;
-      byId("output-matches").children[index].prepend(match);
-    }
+      // The index brackets each match. Brackets that hold no query term were in the output itself.
+      match.append(...item.match.split(/(\[[^\[\]]+\])/).map(part => {
+        const word = part.slice(1, -1).toLowerCase();
+        return part.startsWith("[") && part.endsWith("]") && terms.some(term => word.includes(term) || term.includes(word))
+          ? Object.assign(document.createElement("mark"), { textContent: part.slice(1, -1) }) : part;
+      }));
+      const meta = Object.assign(document.createElement("span"), { className: "meta" });
+      meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory, item.recording].filter(Boolean).join(" · ");
+      const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
+      tools.append(button("Open session", () => openSession(item.recording)), button("Replay session", () => openReplay(item.recording)));
+      row.append(match, meta, tools);
+      return row;
+    }));
     label("search-status", data.hits.length ? `${data.hits.length} ${data.hits.length === 1 ? "match" : "matches"} shown` : "No indexed output matches.");
   } catch (error) {
     if (request === searchRequest) label("search-status", error.message);
@@ -523,6 +604,14 @@ function openCommand(item, fold) {
     element.querySelector(".command-time").textContent = commandTime(item);
     element.querySelector(".play-command").onclick = () => openReplay(panel.item.recording, panel.item);
     element.querySelector(".play-session").onclick = () => openReplay(panel.item.recording);
+    element.querySelector("[data-copy=command]").hidden = item.command == null;
+    const open = element.querySelector(".open-session");
+    open.hidden = Boolean(fold.closest("#terminal-commands"));
+    open.onclick = () => openSession(panel.item.recording);
+    for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
+      command: panel.item.command ?? "", output: panel.item.output ?? "",
+      export: `ttx export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
+    }[el.dataset.copy]);
     fold.append(element);
   }
   if (!panel.loaded || !panel.item.ended) return refreshCommand(panel);
@@ -547,17 +636,15 @@ async function refreshCommand(panel) {
     const output = element.querySelector(".command-output");
     output.textContent = detail.output ?? "";
     output.hidden = !detail.output;
-    const exportHelp = element.querySelector(".command-export");
-    exportHelp.hidden = !detail.ended;
-    exportHelp.querySelector("code").textContent = `ttx export --store ${detail.recording} --command ${detail.id} > command.cast`;
+    element.querySelector("[data-copy=output]").hidden = !detail.output;
+    element.querySelector("[data-copy=export]").hidden = !detail.ended;
   } catch (error) {
     if (outputPanels.get(panel.fold) !== panel) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     if (error.status === 404) {
       element.querySelector(".command-output").replaceChildren();
       element.querySelector(".command-output").hidden = true;
-      element.querySelector(".play-command").hidden = true;
-      element.querySelector(".command-export").hidden = true;
+      for (const el of element.querySelectorAll(".play-command, [data-copy=output], [data-copy=export]")) el.hidden = true;
     }
     status.textContent = error.message;
   } finally {
@@ -592,9 +679,6 @@ function showView(focus = false) {
     if (link.hash === `#${view}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  const inspector = byId(view === "history" ? "search-inspector" : "session-inspector");
-  if (byId("replay").parentElement !== inspector) inspector.append(byId("replay"));
-  if (view === "storage") closeReplay(false);
   if (focus) {
     refreshOutputs(false);
     byId(view).querySelector("h1").focus({ preventScroll: true });
@@ -646,7 +730,9 @@ function lock(message = "") {
   clearTimeout(reconnect);
   socket?.close();
   socket = null;
-  closeReplay(false);
+  closeReplay();
+  restore = null;
+  try { sessionStorage.removeItem(openKey); } catch {}
   activeTerminal = null;
   terminalPage = historyPage = null;
   terminalRequest++;
@@ -663,6 +749,7 @@ function lock(message = "") {
   renderRecordings();
   byId("terminal-detail").hidden = true;
   outputPanels.clear();
+  byId("output-matches").replaceChildren();
   for (const id of ["terminal-commands", "history-commands", "commands"]) commandEntries(id, []);
   byId("dashboard").hidden = true;
   byId("dashboard-nav").hidden = true;
@@ -697,8 +784,8 @@ function connect() {
       byId("unlock").hidden = true;
       byId("dashboard").hidden = false;
       byId("dashboard-nav").hidden = false;
-      showSessionList(false);
       showView(focusAfterSignIn);
+      try { restore = sessionStorage.getItem(openKey); } catch {}
       focusAfterSignIn = false;
       byId("refresh").hidden = false;
       byId("sign-out").hidden = false;
@@ -710,6 +797,11 @@ function connect() {
     // Preserve a retention write and any open replay across stream updates.
     if (busy) delete report.storage;
     render(report);
+    // Only history reports resolve a live terminal's managed recording.
+    if (restore && report.commands) {
+      openSession(restore, false);
+      restore = null;
+    }
     if (report.commands) refreshDetails();
   });
   connection.addEventListener("close", ({ code }) => {
@@ -728,17 +820,14 @@ function replayPath(recording) {
 }
 
 async function openReplay(recording, command = null) {
-  closeReplay(false);
-  replayOpener = document.activeElement;
+  stopReplay();
   const abort = new AbortController();
   playback = abort;
   const query = command ? `?${new URLSearchParams({ command: command.id })}` : "";
   label("replay-title", command ? "Command replay" : "Session replay");
-  label("replay-time", command ? commandTime(command) : recording);
+  label("replay-time", command ? [command.command, commandTime(command)].filter(Boolean).join(" · ") : recording);
   label("replay-status", "Loading retained recording…");
-  byId("replay").hidden = false;
-  byId("replay").scrollIntoView({ block: "start" });
-  byId("replay-title").focus({ preventScroll: true });
+  if (!byId("replay").open) byId("replay").showModal();
   try {
     const response = await fetch(replayPath(recording) + query, {
       headers: { "X-Ttx-Access": key }, signal: abort.signal, cache: "no-store",
@@ -756,15 +845,18 @@ async function openReplay(recording, command = null) {
   }
 }
 
-function closeReplay(restoreFocus = true) {
+function stopReplay() {
   playback?.abort();
   playback = null;
   player?.dispose();
   player = null;
   byId("player").replaceChildren();
-  byId("replay").hidden = true;
-  if (restoreFocus && replayOpener?.isConnected && !replayOpener.closest("[hidden]")) replayOpener.focus();
-  replayOpener = null;
+}
+
+// The modal dialog restores focus to the control that opened it.
+function closeReplay() {
+  stopReplay();
+  if (byId("replay").open) byId("replay").close();
 }
 
 byId("sign-in").addEventListener("click", async () => {
@@ -835,20 +927,34 @@ byId("close-terminal").addEventListener("click", () => {
   terminalRequest++;
   byId("terminal-detail").hidden = true;
   commandEntries("terminal-commands", []);
+  try { sessionStorage.removeItem(openKey); } catch {}
   byId("session-placeholder").hidden = false;
   markSession();
-  const buttons = [opener, ...document.querySelectorAll(".session-row")];
-  const visible = buttons.find(button => button?.isConnected && button.dataset.recording === id && !button.closest("[hidden]"));
-  (visible ?? document.querySelector("[data-session-list][aria-pressed=true]")).focus();
+  const rows = [opener, ...document.querySelectorAll(".session-row")];
+  (rows.find(row => row?.isConnected && row.dataset.recording === id) ?? byId("recording-query")).focus();
 });
-window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
-for (const button of document.querySelectorAll("[data-session-list]")) {
-  button.onclick = () => showSessionList(button.dataset.sessionList === "retained");
-}
-byId("browse-retained").onclick = () => {
-  showSessionList(true);
-  byId("recording-query").focus();
-};
+window.addEventListener("hashchange", () => {
+  closeReplay();
+  if (!byId("dashboard").hidden) showView(true);
+});
+for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
+document.addEventListener("keydown", (event) => {
+  // Single-key shortcuts act only from the page or a command list, never from a control.
+  if (event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden
+    || !(event.target === document.body || event.target.closest?.(".tape"))) return;
+  if (event.key === "/") {
+    event.preventDefault();
+    go("history");
+    byId("search-query").focus();
+  }
+  const step = { j: 1, k: -1 }[event.key];
+  if (!step) return;
+  const rows = [...document.querySelectorAll(".tape summary")].filter(row => row.offsetParent);
+  const at = rows.indexOf(document.activeElement);
+  const next = rows[at < 0 ? 0 : at + step];
+  next?.focus({ preventScroll: true });
+  next?.scrollIntoView({ block: "nearest" });
+});
 byId("recording-search").addEventListener("submit", event => {
   event.preventDefault();
   recordingQuery = byId("recording-query").value.trim();
@@ -866,7 +972,8 @@ byId("clear-search").addEventListener("click", () => {
   byId("search-query").focus();
 });
 byId("terminal-replay").addEventListener("click", () => openReplay(activeTerminal.recording));
-byId("close-replay").addEventListener("click", () => closeReplay());
+byId("close-replay").addEventListener("click", closeReplay);
+byId("replay").addEventListener("close", stopReplay);
 window.addEventListener("pagehide", () => {
   clearTimeout(reconnect);
   const connection = socket;

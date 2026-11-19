@@ -145,19 +145,26 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-**Sessions** shows active terminals and retained recordings. Select a
-session to open its commands in the adjacent workspace. An open active
-session follows foreground activity over the WebSocket and refreshes
-history when the index commits new entries, normally once a minute.
-Expand commands to inspect output inline. Multiple commands can stay open. Use
-**Search** for cross-session queries and **Storage** for retention
-settings and capture notices. The latest eight system commands are at
-the bottom of **Sessions**.
+**Sessions** lists live terminals and recorded sessions on the left and
+opens with the latest eight system commands. Select a session to read its
+commands as a tape: each line carries its exit state, duration, and start
+time, and expands to show output inline. Multiple commands can stay open.
+The timeline above the tape draws one bar per loaded command, taller for
+longer runs and coloured by exit state. Click a bar to jump to its
+command, or filter the tape to failed or still-open commands. An open
+live session follows foreground activity over the WebSocket and refreshes
+history when the index commits new entries, normally once a minute. A
+reload reopens the session you were reading.
 
-Each command shows its recorded start and, when known, end time. Use
-**Replay command** or **Replay session** to play the retained cast in the
-browser. For recordings over 64 MiB, stream the cast using
-`ttx export --store RECORDING`.
+Press `j` and `k` to move between commands, `Enter` to fold one, and `/`
+to search. **Search** matches commands and output across sessions and can
+open the session behind any match. **Storage** holds retention settings
+and capture notices. Its tab shows a count while notices exist.
+
+Use **Replay command** or **Replay session** to play the retained cast in
+the browser. Each expanded command can copy its text, its output, or the
+`ttx export` command for its cast. For recordings over 64 MiB, stream the
+cast using `ttx export --store RECORDING`.
 
 Changes made through the dashboard apply at the next sweep and persist
 across daemon restarts. Once saved, they override the startup
