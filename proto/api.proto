@@ -123,6 +123,17 @@ message ListStoreCommandsRequest {
   // Select one command and return its indexed command-screen output, if available.
   optional bytes command_id = 5;
   bool recordings_only = 6;
+  optional CommandFilters filters = 7;
+}
+
+// Exact metadata matches and half-open bounds on the command's start.
+message CommandFilters {
+  optional int32 exit = 1;
+  optional string directory = 2;
+  optional string principal = 3;
+  optional uint64 since_unix_ns = 4;
+  optional uint64 before_unix_ns = 5;
+  optional uint64 min_duration_ns = 6;
 }
 
 message WatchLiveRequest {
@@ -139,6 +150,8 @@ message ListStoreCommandsReply {
   repeated StoreCommand commands = 1;
   // Present for a recordings_only query, even if it returned zero rows.
   optional StoreRecordings recordings = 2;
+  // Set only when metadata filters were applied before the row limit.
+  bool filters_applied = 3;
 }
 
 message StoreRecordings {
@@ -210,6 +223,7 @@ message SearchChildRequest {
   // Root's search: no filter.
   bool all = 4;
   optional bytes command_id = 5;
+  optional CommandFilters filters = 6;
 }
 
 message WatchHealthRequest {

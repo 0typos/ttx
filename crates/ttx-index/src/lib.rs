@@ -161,6 +161,17 @@ pub struct CommandRow {
     pub principal: Option<String>,
 }
 
+/// Metadata predicates applied together before limiting authorized commands.
+#[derive(Default)]
+pub struct CommandFilters<'a> {
+    pub exit: Option<i32>,
+    pub directory: Option<&'a str>,
+    pub principal: Option<&'a str>,
+    pub since: Option<i64>,
+    pub before: Option<i64>,
+    pub min_duration: Option<i64>,
+}
+
 /// A stored submission, as `ttx submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionRow {
@@ -367,7 +378,7 @@ impl Index {
 
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
-        self.commands_where(false, limit, "", None)
+        self.commands_where(false, limit, "", None, &CommandFilters::default())
     }
 
     /// Newest commands in the allowed recordings, filtered before the limit.
@@ -383,8 +394,20 @@ impl Index {
         text: &str,
         id: Option<&[u8]>,
     ) -> Result<Vec<CommandRow>, Error> {
+        self.filter_commands_in(keys, limit, text, id, &CommandFilters::default())
+    }
+
+    /// Apply command metadata predicates within the authorized recordings.
+    pub fn filter_commands_in(
+        &self,
+        keys: &[String],
+        limit: usize,
+        text: &str,
+        id: Option<&[u8]>,
+        metadata: &CommandFilters<'_>,
+    ) -> Result<Vec<CommandRow>, Error> {
         self.allow_keys(keys)?;
-        self.commands_where(true, limit, text, id)
+        self.commands_where(true, limit, text, id, metadata)
     }
 
     /// Read the command rows after applying any recording filter.
@@ -394,6 +417,7 @@ impl Index {
         limit: usize,
         text: &str,
         id: Option<&[u8]>,
+        metadata: &CommandFilters<'_>,
     ) -> Result<Vec<CommandRow>, Error> {
         let filter = if only_allowed {
             "AND terminal IN (SELECT key FROM temp.allowed)"
@@ -404,12 +428,29 @@ impl Index {
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal
              FROM commands
              WHERE (?2 = '' OR instr(lower(text), lower(?2)) > 0)
-               AND (?3 IS NULL OR id = ?3) {filter}
+               AND (?3 IS NULL OR id = ?3)
+               AND (?4 IS NULL OR exit = ?4)
+               AND (?5 IS NULL OR cwd = ?5)
+               AND (?6 IS NULL OR principal = ?6)
+               AND (?7 IS NULL OR start_ns >= ?7)
+               AND (?8 IS NULL OR start_ns < ?8)
+               AND (?9 IS NULL OR (end_ns >= start_ns AND end_ns - start_ns >= ?9))
+               {filter}
              ORDER BY start_ns DESC, id DESC LIMIT ?1"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![i64::try_from(limit).unwrap_or(i64::MAX), text, id],
+            params![
+                i64::try_from(limit).unwrap_or(i64::MAX),
+                text,
+                id,
+                metadata.exit,
+                metadata.directory,
+                metadata.principal,
+                metadata.since,
+                metadata.before,
+                metadata.min_duration
+            ],
             |r| {
                 Ok(CommandRow {
                     id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
@@ -785,6 +826,78 @@ mod tests {
         assert_eq!(own[0].terminal, "mine");
         assert_eq!(own[0].exit, Some(0));
         assert!(idx.commands_in(&[], 1).expect("empty scope").is_empty());
+    }
+
+    #[test]
+    fn command_metadata_filters_apply_before_limit_within_scope() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        let command = |start, exit, cwd: &str, principal: &str, end| Command {
+            id: Id::from_u128(u128::from(start)),
+            start: Coord {
+                segment: Id::from_u128(1),
+                offset: start,
+                byte: 0,
+            },
+            start_ns: start,
+            end_ns: end,
+            text: Some("make".into()),
+            exit,
+            cwd: Some(cwd.into()),
+            method: Method::Osc133,
+            submission: None,
+            principal: Some(principal.into()),
+        };
+        let wanted = command(10, Some(0), "/src", "worker", Some(20));
+        let wanted_id = wanted.id.to_bytes();
+        idx.replace(
+            "mine",
+            "s",
+            &Derived {
+                commands: vec![
+                    wanted,
+                    command(9, Some(0), "/src", "worker", Some(20)),
+                    command(11, Some(1), "/src", "worker", Some(21)),
+                    command(12, Some(0), "/other", "worker", Some(22)),
+                    command(13, Some(0), "/src", "other", Some(23)),
+                    command(14, Some(0), "/src", "worker", None),
+                    command(15, Some(0), "/src", "worker", Some(24)),
+                    command(16, Some(0), "/src", "worker", Some(26)),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("my history");
+        let mut peer = command(15, Some(0), "/src", "worker", Some(25));
+        peer.id = Id::from_u128(100);
+        idx.replace(
+            "peer",
+            "s",
+            &Derived {
+                commands: vec![peer],
+                ..Default::default()
+            },
+        )
+        .expect("peer history");
+        let filters = CommandFilters {
+            exit: Some(0),
+            directory: Some("/src"),
+            principal: Some("worker"),
+            since: Some(10),
+            before: Some(16),
+            min_duration: Some(10),
+        };
+        let rows = idx
+            .filter_commands_in(&["mine".into()], 1, "make", None, &filters)
+            .expect("scoped filter");
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [wanted_id]);
+        let all_matches = idx
+            .filter_commands_in(&["mine".into()], 20, "", None, &filters)
+            .expect("all scoped matches");
+        assert_eq!(all_matches.len(), 1);
     }
 
     #[test]

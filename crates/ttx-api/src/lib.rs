@@ -5,6 +5,36 @@ pub mod v1 {
     tonic::include_proto!("ttx.api.v1");
 }
 
+impl v1::CommandFilters {
+    /// Reject filters that exceed the worker's string or SQLite integer bounds.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [&self.directory, &self.principal]
+            .into_iter()
+            .flatten()
+            .any(|s| s.is_empty() || s.len() > 4096 || s.contains('\0'))
+        {
+            return Err("directory and principal must contain 1 to 4096 bytes without NUL");
+        }
+        if [
+            self.since_unix_ns,
+            self.before_unix_ns,
+            self.min_duration_ns,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| i64::try_from(n).is_err())
+        {
+            return Err("time and duration bounds exceed the index range");
+        }
+        if let (Some(since), Some(before)) = (self.since_unix_ns, self.before_unix_ns)
+            && since >= before
+        {
+            return Err("since must be earlier than before");
+        }
+        Ok(())
+    }
+}
+
 /// Where ttxd listens by default. Root-owned, world-connectable for now;
 /// scoping arrives with grants.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/ttx/ttxd.sock";

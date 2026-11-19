@@ -308,6 +308,14 @@ fn commands_child(
     if req.command_id.as_ref().is_some_and(|id| id.len() != 16) {
         return Err(Status::invalid_argument("a command id is 16 bytes"));
     }
+    if let Some(filters) = &req.filters {
+        if req.recordings_only {
+            return Err(Status::invalid_argument(
+                "metadata filters require commands",
+            ));
+        }
+        filters.validate().map_err(Status::invalid_argument)?;
+    }
     let mut keys = scope.keys(data);
     restrict_recording(data, &mut keys, req.recording.clone())?;
     let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
@@ -332,16 +340,25 @@ fn commands_child(
         });
     }
     if keys.is_empty() {
-        return Ok(ListStoreCommandsReply::default());
+        return Ok(ListStoreCommandsReply {
+            filters_applied: req.filters.is_some(),
+            ..Default::default()
+        });
     }
     let request = ttx_api::v1::SearchChildRequest {
         keys: keys.clone(),
         limit,
         query: req.query.clone(),
         command_id: req.command_id.clone(),
+        filters: req.filters.clone(),
         ..Default::default()
     };
     let mut reply: ListStoreCommandsReply = history_child(binary, data, "__commands", request)?;
+    if req.filters.is_some() && !reply.filters_applied {
+        return Err(Status::failed_precondition(
+            "update ttx to apply command metadata filters",
+        ));
+    }
     let keys: std::collections::HashSet<_> = keys.into_iter().collect();
     reply.commands.retain(|row| {
         row.id.len() == 16
@@ -358,6 +375,7 @@ fn commands_child(
     Ok(ListStoreCommandsReply {
         commands: reply.commands,
         recordings: None,
+        filters_applied: req.filters.is_some(),
     })
 }
 

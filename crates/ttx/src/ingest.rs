@@ -351,11 +351,14 @@ pub fn commands(args: &[String]) -> anyhow::Result<()> {
 /// Parse selectors for the existing authorized command-history request.
 fn command_selectors(mut args: &[String]) -> anyhow::Result<(ListStoreCommandsRequest, bool)> {
     const USAGE: &str =
-        "usage: ttx commands --store [--recording KEY] [--match TEXT | --id ID] [--json]";
+        "usage: ttx commands --store [--recording KEY] [--match TEXT | --id ID] [--json]
+         filters: --exit CODE --directory PATH --principal NAME --since UNIX_SECONDS
+                  --before UNIX_SECONDS --min-duration-ms MILLISECONDS";
     let mut req = ListStoreCommandsRequest {
         limit: 50,
         ..Default::default()
     };
+    let mut filters = ttx_api::v1::CommandFilters::default();
     let mut json = false;
     while !args.is_empty() {
         match args {
@@ -390,10 +393,47 @@ fn command_selectors(mut args: &[String]) -> anyhow::Result<(ListStoreCommandsRe
                 req.limit = 1;
                 args = rest;
             }
+            [flag, value, rest @ ..] => {
+                match flag.as_str() {
+                    "--exit" if filters.exit.is_none() => {
+                        filters.exit = Some(value.parse().context("invalid exit code")?);
+                    }
+                    "--directory" if filters.directory.is_none() => {
+                        filters.directory = Some(value.clone());
+                    }
+                    "--principal" if filters.principal.is_none() => {
+                        filters.principal = Some(value.clone());
+                    }
+                    "--since" if filters.since_unix_ns.is_none() => {
+                        filters.since_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
+                    }
+                    "--before" if filters.before_unix_ns.is_none() => {
+                        filters.before_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
+                    }
+                    "--min-duration-ms" if filters.min_duration_ns.is_none() => {
+                        filters.min_duration_ns = Some(scaled_nanos(value, 1_000_000, flag)?);
+                    }
+                    _ => anyhow::bail!(USAGE),
+                }
+                args = rest;
+            }
             _ => anyhow::bail!(USAGE),
         }
     }
+    if filters != ttx_api::v1::CommandFilters::default() {
+        filters.validate().map_err(anyhow::Error::msg)?;
+        req.filters = Some(filters);
+    }
     Ok((req, json))
+}
+
+/// Convert a nonnegative CLI time or duration without overflow.
+fn scaled_nanos(value: &str, unit: u64, flag: &str) -> anyhow::Result<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .with_context(|| format!("invalid value for {flag}"))
 }
 
 /// List the newest matching commands or inspect one invocation.
@@ -498,6 +538,10 @@ pub(crate) fn list_store(
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?
             .into_inner();
+        anyhow::ensure!(
+            req.filters.is_none() || reply.filters_applied,
+            "update ttxd to use command metadata filters"
+        );
         // Defense in depth for identity selectors, including with older daemons.
         reply.commands.retain(|row| {
             req.recording
@@ -990,11 +1034,24 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     let (idx, req) = history_request(args)?;
     let limit = req.limit.clamp(1, 200) as usize;
     let id = req.command_id.as_deref();
-    let rows = idx.find_commands_in(
+    let mut filters = ttx_index::CommandFilters::default();
+    if let Some(f) = &req.filters {
+        f.validate().map_err(anyhow::Error::msg)?;
+        filters = ttx_index::CommandFilters {
+            exit: f.exit,
+            directory: f.directory.as_deref(),
+            principal: f.principal.as_deref(),
+            since: f.since_unix_ns.map(i64::try_from).transpose()?,
+            before: f.before_unix_ns.map(i64::try_from).transpose()?,
+            min_duration: f.min_duration_ns.map(i64::try_from).transpose()?,
+        };
+    }
+    let rows = idx.filter_commands_in(
         &req.keys,
         if id.is_some() { 1 } else { limit },
         &req.query,
         id,
+        &filters,
     )?;
     let reply = ttx_api::v1::ListStoreCommandsReply {
         commands: rows
@@ -1020,6 +1077,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             })
             .collect::<Result<_, ttx_index::Error>>()?,
         recordings: None,
+        filters_applied: req.filters.is_some(),
     };
     std::io::stdout().write_all(&reply.encode_to_vec())?;
     Ok(())
