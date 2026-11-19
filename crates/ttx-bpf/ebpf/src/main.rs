@@ -97,6 +97,11 @@ fn signal_pid_nr(signal: *const u8, which: usize) -> u32 {
 #[unsafe(no_mangle)]
 static TTY_DRIVER_TYPE_PTY: u16 = 4;
 
+#[unsafe(no_mangle)]
+static OFF_DENTRY_INODE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_INODE_UID: u32 = 0;
+
 /// A pty side and the slave object that names its terminal.
 struct Pty {
     /// 0 when `tty` is not a pty.
@@ -166,6 +171,10 @@ static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
 /// process on it opens and leads (sudo's pty, `script`) is private too.
 #[map]
 static UNTRACKED: HashMap<u64, u8> = HashMap::with_max_entries(4096, 0);
+
+/// Slave tty pointer to [creation monotonic nanoseconds, inode UID].
+#[map]
+static PTY_OWNERS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(32768, 0);
 
 const PRIVATE: u8 = 2;
 
@@ -468,12 +477,30 @@ pub fn on_release(ctx: FEntryContext) -> u32 {
     // Here, not in the daemon: a release the daemon misses (a meta-ring
     // loss, a restart) must not leave a reused address untracked.
     let _ = UNTRACKED.remove(&slave);
+    let _ = PTY_OWNERS.remove(&slave);
     if let Some((entry, slot)) = meta_init!(META, KIND_RELEASE) {
         unsafe {
             (&raw mut (*slot).tty_index).write(idx);
             (&raw mut (*slot).tty_ptr).write(slave);
         }
         entry.submit(0);
+    }
+    0
+}
+
+/// devpts_pty_new receives the slave as its third argument and returns its dentry.
+#[fexit(function = "devpts_pty_new")]
+pub fn on_pty_owner(ctx: FExitContext) -> u32 {
+    let slave: u64 = ctx.arg(2);
+    let dentry: *const u8 = ctx.arg(3);
+    if slave == 0 || dentry.is_null() || dentry as usize >= usize::MAX - 4095 {
+        return 0;
+    }
+    let inode = kread(dentry, off(&OFF_DENTRY_INODE), 0u64) as usize as *const u8;
+    let uid = kread(inode, off(&OFF_INODE_UID), u32::MAX);
+    if uid != u32::MAX {
+        let time = unsafe { bpf_ktime_get_ns() };
+        let _ = PTY_OWNERS.insert(&slave, &[time, u64::from(uid)], 0);
     }
     0
 }

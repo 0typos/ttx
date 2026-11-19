@@ -70,6 +70,10 @@ pub const OFFSETS: [(&str, &str, &str); 16] = [
     ("OFF_PID_NUMBERS", "pid", "numbers"),
     ("OFF_UPID_NR", "upid", "nr"),
 ];
+const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
+    ("OFF_DENTRY_INODE", "dentry", "d_inode"),
+    ("OFF_INODE_UID", "inode", "i_uid"),
+];
 
 const TRACEPOINTS: [(&str, &str, &str); 2] = [
     ("on_exec", "sched", "sched_process_exec"),
@@ -91,6 +95,8 @@ const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
 /// Pinned too, but not part of a complete set: a set pinned by a build
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
+const OWNERS_MAP: &str = "PTY_OWNERS";
+const OWNER_HOOK: (&str, &str) = ("on_pty_owner", "devpts_pty_new");
 
 /// Every program name, for link pins.
 fn programs() -> impl Iterator<Item = &'static str> {
@@ -122,6 +128,21 @@ pub struct Capture {
     meta: RingBuf<MapData>,
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
+    owners: Option<PtyOwners>,
+}
+
+/// Creation UID evidence for live slave tty objects.
+pub struct PtyOwners(HashMap<MapData, u64, [u64; 2]>);
+
+impl PtyOwners {
+    /// A row can predate a new owner at the same pointer after a missed release.
+    pub fn observed(&self, tty_ptr: u64, first_seen_ns: u64) -> Option<u32> {
+        let [created, uid] = self.0.get(&tty_ptr, 0).ok()?;
+        if created >= first_seen_ns {
+            return None;
+        }
+        u32::try_from(uid).ok()
+    }
 }
 
 /// The untracked set: slave tty objects whose bytes the kernel drops.
@@ -173,11 +194,17 @@ impl Capture {
         for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
             loader.override_global(global, off, true);
         }
+        let owner_offsets = OWNER_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
+        for ((global, _, _), off) in OWNER_OFFSETS.iter().zip(&owner_offsets) {
+            if let Ok(off) = off {
+                loader.override_global(global, off, true);
+            }
+        }
         let pty_type = resolver.tty_driver_pty_type();
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
-            for name in MAPS.into_iter().chain([UNTRACKED_MAP]) {
+            for name in MAPS.into_iter().chain([UNTRACKED_MAP, OWNERS_MAP]) {
                 loader.map_pin_path(name, dir.join(name));
             }
         }
@@ -211,25 +238,19 @@ impl Capture {
                 pin_link(link, &link_pin(dir, prog))?;
             }
         }
-        for (prog, func) in FEXITS {
-            let f: &mut FExit = program(&mut ebpf, prog)?;
-            f.load(func, &kbtf)
-                .map_err(|e| LoadError::Program(prog, e))?;
-            let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
-            if let Some(dir) = pins {
-                let link: FdLink = f
-                    .take_link(id)
-                    .map_err(|e| LoadError::Program(prog, e))?
-                    .into();
-                pin_link(link, &link_pin(dir, prog))?;
-            }
+        for hook in FEXITS {
+            attach_fexit(&mut ebpf, &kbtf, pins, hook)?;
         }
+        let owner_available = owner_offsets.into_iter().all(|off| off.is_ok())
+            && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
         let bytes = ring(&mut ebpf, "BYTES")?;
         let meta = ring(&mut ebpf, "META")?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
             .map_err(|e| LoadError::Map("UNTRACKED", e))?;
+        let owners = HashMap::try_from(take_map(&mut ebpf, OWNERS_MAP)?)
+            .map_err(|e| LoadError::Map(OWNERS_MAP, e))?;
 
         Ok(Capture {
             _ebpf: Some(ebpf),
@@ -237,6 +258,7 @@ impl Capture {
             meta,
             stats,
             untracked: Some(Untracked(untracked)),
+            owners: owner_available.then_some(PtyOwners(owners)),
         })
     }
 
@@ -253,6 +275,12 @@ impl Capture {
             meta,
             stats,
             untracked: Capture::pinned_untracked(pins),
+            owners: link_pin(pins, OWNER_HOOK.0)
+                .exists()
+                .then(|| pinned_map(pins, OWNERS_MAP).ok())
+                .flatten()
+                .and_then(|m| HashMap::try_from(m).ok())
+                .map(PtyOwners),
         })
     }
 
@@ -263,9 +291,14 @@ impl Capture {
         HashMap::try_from(map).ok().map(Untracked)
     }
 
-    /// Whether `pins` holds a complete set (every map and link present).
+    /// Whether the core pins are complete enough to drain, including legacy builds.
     pub fn pins_complete(pins: &Path) -> bool {
         MAPS.iter().all(|m| pins.join(m).exists()) && programs().all(|p| link_pin(pins, p).exists())
+    }
+
+    /// This build pins the map even on kernels without the optional owner hook.
+    pub fn owner_map_pinned(pins: &Path) -> bool {
+        pins.join(OWNERS_MAP).exists()
     }
 
     /// Removes every pin under `pins`, detaching the programs once no
@@ -274,10 +307,11 @@ impl Capture {
     pub fn unload(pins: &Path) -> Result<(), LoadError> {
         let mut paths: Vec<PathBuf> = MAPS
             .iter()
-            .chain([&UNTRACKED_MAP])
+            .chain([&UNTRACKED_MAP, &OWNERS_MAP])
             .map(|m| pins.join(m))
             .collect();
         paths.extend(programs().map(|p| link_pin(pins, p)));
+        paths.push(link_pin(pins, OWNER_HOOK.0));
         for path in paths {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -291,6 +325,11 @@ impl Capture {
     /// The untracked set, once: the daemon hands it to whoever changes it.
     pub fn take_untracked(&mut self) -> Option<Untracked> {
         self.untracked.take()
+    }
+
+    /// Hand the creation UID map to the terminal listing service.
+    pub fn take_owners(&mut self) -> Option<PtyOwners> {
+        self.owners.take()
     }
 
     pub fn put_untracked(&mut self, set: Untracked) {
@@ -346,6 +385,26 @@ where
     prog.try_into().map_err(|e| LoadError::Program(name, e))
 }
 
+/// Load, attach, and optionally pin one exit trampoline.
+fn attach_fexit(
+    ebpf: &mut Ebpf,
+    btf: &AyaBtf,
+    pins: Option<&Path>,
+    (prog, func): (&'static str, &str),
+) -> Result<(), LoadError> {
+    let f: &mut FExit = program(ebpf, prog)?;
+    f.load(func, btf).map_err(|e| LoadError::Program(prog, e))?;
+    let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
+    if let Some(dir) = pins {
+        let link: FdLink = f
+            .take_link(id)
+            .map_err(|e| LoadError::Program(prog, e))?
+            .into();
+        pin_link(link, &link_pin(dir, prog))?;
+    }
+    Ok(())
+}
+
 fn take_map(ebpf: &mut Ebpf, name: &'static str) -> Result<aya::maps::Map, LoadError> {
     ebpf.take_map(name).ok_or(LoadError::MissingMap(name))
 }
@@ -364,7 +423,7 @@ fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
     let data = MapData::from_pin(pins.join(name)).map_err(|e| LoadError::Map(name, e))?;
     Ok(match name {
         "STATS" => Map::PerCpuArray(data),
-        "UNTRACKED" => Map::HashMap(data),
+        UNTRACKED_MAP | OWNERS_MAP => Map::HashMap(data),
         _ => Map::RingBuf(data),
     })
 }

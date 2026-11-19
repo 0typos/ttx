@@ -50,6 +50,8 @@ pub struct TrackRequest {
 /// listings.
 pub struct Tracking {
     pub untracked: Arc<Mutex<std::collections::HashSet<u64>>>,
+    /// Read-only creation evidence for terminal listings.
+    pub owners: Option<ttx_bpf::loader::PtyOwners>,
     pub requests: std::sync::mpsc::Sender<TrackRequest>,
     /// Grant issues and revocations, for the host segment.
     pub audit: std::sync::mpsc::Sender<frame::Marker>,
@@ -368,19 +370,31 @@ impl Service {
 impl Ttxd for Service {
     async fn list_terminals(
         &self,
-        _request: Request<ListTerminalsRequest>,
+        request: Request<ListTerminalsRequest>,
     ) -> Result<Response<ListTerminalsReply>, Status> {
         // Read /proc and the socket dump before taking the lock the drain
         // loop needs.
         let sockets = self.sockets().await?;
         let untracked = self.untracked_set();
-        let mut terminals = self
-            .live
-            .lock()
-            .map_err(|_| Status::internal("live model poisoned"))?
-            .list(&sockets);
-        for t in &mut terminals {
+        let (uid, _) = caller(&request)?;
+        let owners = self.tracking.as_ref().and_then(|t| t.owners.as_ref());
+        let (mut terminals, seen) = {
+            let live = self
+                .live
+                .lock()
+                .map_err(|_| Status::internal("live model poisoned"))?;
+            let terminals = live.list(&sockets);
+            let seen: Vec<_> = terminals
+                .iter()
+                .map(|t| live.first_seen(t.tty_ptr))
+                .collect();
+            (terminals, seen)
+        };
+        for (t, first_seen) in terminals.iter_mut().zip(seen) {
             t.untracked = untracked.contains(&t.tty_ptr);
+            t.owner_uid = owners
+                .and_then(|map| map.observed(t.tty_ptr, first_seen))
+                .filter(|owner| uid == 0 || uid == *owner);
         }
         Ok(Response::new(ListTerminalsReply { terminals }))
     }

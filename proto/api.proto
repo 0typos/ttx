@@ -262,6 +262,8 @@ message Terminal {
   string relay_foreground = 11;
   // Bytes are not being captured (`ttx untrack`).
   bool untracked = 12;
+  // Slave inode UID at creation, visible to root and that UID only.
+  optional uint32 owner_uid = 13;
 }
 
 // ttxd's own: its grants and locks kept across a restart (on one boot:

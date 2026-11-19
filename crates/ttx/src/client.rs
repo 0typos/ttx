@@ -177,8 +177,8 @@ pub fn list() -> anyhow::Result<()> {
     let mut out = out.lock();
     writeln!(
         out,
-        "{:<6} {:<22} {:<8} {:<10} {:<8} PROCS",
-        "TTY", "SESSION", "FG", "LAST OUT", "RELAY"
+        "{:<6} {:<22} {:<8} {:<10} {:<8} {:<5} OWNER",
+        "TTY", "SESSION", "FG", "LAST OUT", "RELAY", "PROCS"
     )?;
     for t in &terminals {
         let session = t.session_leader.as_ref().map_or_else(
@@ -197,13 +197,15 @@ pub fn list() -> anyhow::Result<()> {
         };
         writeln!(
             out,
-            "pts{:<3} {:<22} {:<8} {:<10} {:<8} {}",
+            "pts{:<3} {:<22} {:<8} {:<10} {:<8} {:<5} {}",
             t.index,
             session,
             fg,
             ago(t.last_output_unix_ns),
             relay,
-            t.processes.len()
+            t.processes.len(),
+            t.owner_uid
+                .map_or_else(|| "?".into(), |uid| format!("uid{uid}"))
         )?;
     }
     Ok(())

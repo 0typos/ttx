@@ -54,6 +54,8 @@ pub struct Terminal {
     pub index: i32,
     pub foreground_pgrp: u32,
     pub last_output_unix_ns: u64,
+    /// Earliest kernel observation for this live row.
+    first_seen_ns: u64,
     /// Pids seen writing the master side.
     pub master_writers: Vec<u32>,
 }
@@ -140,7 +142,7 @@ impl Live {
                     },
                 );
                 if ev.tty_ptr != 0 {
-                    self.terminal(ev.tty_ptr, ev.tty_index);
+                    self.terminal(ev.tty_ptr, ev.tty_index, ev.ts_ns);
                 }
             }
             ttx_bpf_event::KIND_EXIT => {
@@ -152,7 +154,7 @@ impl Live {
             }
             ttx_bpf_event::KIND_HANDOFF => {
                 if ev.tty_ptr != 0 && ev.ret == 0 {
-                    let t = self.terminal(ev.tty_ptr, ev.tty_index);
+                    let t = self.terminal(ev.tty_ptr, ev.tty_index, ev.ts_ns);
                     t.foreground_pgrp = u32::try_from(ev.target_pgrp).unwrap_or(0);
                 }
             }
@@ -165,7 +167,7 @@ impl Live {
     }
 
     pub fn bytes(&mut self, h: &ByteHeader, unix_ns: u64, id: Option<Id>) {
-        let t = self.terminal(h.tty_ptr, h.tty_index);
+        let t = self.terminal(h.tty_ptr, h.tty_index, h.ts_ns);
         if t.id.is_none() {
             t.id = id;
         }
@@ -178,10 +180,18 @@ impl Live {
         }
     }
 
-    fn terminal(&mut self, tty_ptr: u64, index: i32) -> &mut Terminal {
+    fn terminal(&mut self, tty_ptr: u64, index: i32, seen_ns: u64) -> &mut Terminal {
         let t = self.terminals.entry(tty_ptr).or_default();
         t.index = index;
+        if t.first_seen_ns == 0 || (seen_ns != 0 && seen_ns < t.first_seen_ns) {
+            t.first_seen_ns = seen_ns;
+        }
         t
+    }
+
+    /// First kernel sighting of a terminal, or zero for census-only rows.
+    pub fn first_seen(&self, tty_ptr: u64) -> u64 {
+        self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
     }
 
     /// The listing, one entry per terminal, sorted by pts index.
@@ -227,6 +237,7 @@ impl Live {
                     master_writers: t.master_writers.clone(),
                     relay_foreground: self.relay_foreground(ptr, t),
                     untracked: false,
+                    owner_uid: None,
                 },
             );
         }

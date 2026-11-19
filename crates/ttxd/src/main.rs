@@ -137,11 +137,16 @@ fn main() -> anyhow::Result<()> {
     let mut timed: Vec<(u64, i32, Instant, u32)> = Vec::new();
     // Inherited recordings count as open from the first request.
     store.publish_open();
+    let owners = cap.take_owners();
+    if owners.is_none() {
+        health.emit("pty-owner", 1, "the kernel PTY owner hook is unavailable");
+    }
     server::spawn(
         &ttx_api::socket_path(),
         Arc::clone(&live),
         Some(server::Tracking {
             untracked: Arc::clone(&mirror),
+            owners,
             requests: request_tx,
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
@@ -1173,7 +1178,7 @@ fn capture(
         .ok()
         .and_then(|s| s.trim().parse().ok());
     match (Capture::pins_complete(dir), recorded) {
-        (true, Some(recorded)) if recorded == id => {
+        (true, Some(recorded)) if recorded == id && Capture::owner_map_pinned(dir) => {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
