@@ -29,9 +29,10 @@ let busy = false;
 let refreshing = false;
 let mutation = 0;
 let activeTerminal = null;
-let activeCommand = null;
+const outputPanels = new Map();
+let refreshingOutputs = false;
+let forceOutputRefresh = false;
 let terminalRequest = 0;
-let commandRequest = 0;
 let terminalPage = null;
 let historyPage = null;
 let searchRequest = 0;
@@ -223,7 +224,6 @@ function openTerminal(id, title) {
   byId("terminal-replay").hidden = true;
   byId("older-terminal").hidden = true;
   commandEntries("terminal-commands", []);
-  closeCommand();
   return refreshTerminal();
 }
 
@@ -324,48 +324,89 @@ async function searchHistory(query) {
 }
 
 function openCommand(item) {
-  activeCommand = item;
-  byId("command-detail").hidden = false;
-  byId("command-detail-title").focus();
-  label("selected-command", item.command ?? "Command text unavailable");
-  label("command-time", commandTime(item));
-  byId("play-command").hidden = true;
-  label("command-detail-status", "Loading indexed output…");
-  byId("command-output").hidden = true;
-  byId("command-replay").hidden = true;
-  return refreshCommand();
+  const id = JSON.stringify([item.recording, item.id]);
+  const opened = outputPanels.get(id);
+  if (opened) {
+    opened.element.querySelector(".command-input").focus();
+    return;
+  }
+  const element = byId("output-template").content.firstElementChild.cloneNode(true);
+  const panel = { id, element, item, opener: document.activeElement, loaded: false, loading: false };
+  outputPanels.set(id, panel);
+  element.querySelector(".command-input").textContent = item.command ?? "Command text unavailable";
+  element.querySelector(".command-time").textContent = commandTime(item);
+  element.querySelector(".command-recording").textContent = `Session ${item.recording}`;
+  element.querySelector(".command-status").textContent = "Loading indexed output…";
+  element.querySelector(".close-output").onclick = () => closeCommand(panel);
+  element.querySelector(".play-command").onclick = () => openReplay(panel.item.recording, panel.item);
+  element.querySelector(".play-session").onclick = () => openReplay(panel.item.recording);
+  byId("output-panels").append(element);
+  byId("command-details").hidden = false;
+  element.querySelector(".command-input").focus();
+  return refreshCommand(panel);
 }
 
-function closeCommand() {
-  activeCommand = null;
-  commandRequest++;
-  byId("command-detail").hidden = true;
+function closeCommand(panel) {
+  outputPanels.delete(panel.id);
+  panel.element.remove();
+  byId("command-details").hidden = outputPanels.size === 0;
+  const next = byId("output-panels").querySelector(".command-input");
+  const fallback = byId(activeTerminal ? "terminal-detail-title" : "refresh");
+  (panel.opener?.isConnected && !panel.opener.closest("[hidden]") ? panel.opener : next ?? fallback).focus();
 }
 
-async function refreshCommand() {
-  if (!activeCommand) return;
-  const request = ++commandRequest;
-  const key = activeCommand.recording.split("/").map(encodeURIComponent).join("/");
+async function refreshCommand(panel) {
+  if (panel.loading || outputPanels.get(panel.id) !== panel) return;
+  panel.loading = true;
+  const { element, item } = panel;
+  const recording = item.recording.split("/").map(encodeURIComponent).join("/");
+  const status = element.querySelector(".command-status");
   try {
-    const detail = await api(`/api/commands/${encodeURIComponent(activeCommand.id)}/${key}`);
-    if (request !== commandRequest) return;
-    activeCommand = detail;
-    label("selected-command", detail.command ?? "Command text unavailable");
-    label("command-time", commandTime(detail));
-    byId("play-command").hidden = !detail.ended;
-    label("command-detail-status", detail.output
+    const detail = await api(`/api/commands/${encodeURIComponent(item.id)}/${recording}`);
+    if (outputPanels.get(panel.id) !== panel) return;
+    panel.item = detail;
+    panel.loaded = true;
+    element.querySelector(".command-input").textContent = detail.command ?? "Command text unavailable";
+    element.querySelector(".command-time").textContent = commandTime(detail);
+    element.querySelector(".play-command").hidden = !detail.ended;
+    status.textContent = detail.output
       ? `Indexed output preview · ${detail.method}`
-      : "No output preview is indexed for this invocation.");
-    label("command-output", detail.output ?? "");
-    byId("command-output").hidden = !detail.output;
-    byId("command-replay").hidden = !detail.ended;
-    label("command-replay-command", `ttx export --store ${detail.recording} --command ${detail.id} > command.cast`);
+      : "No output preview is indexed for this invocation.";
+    const output = element.querySelector(".command-output");
+    output.textContent = detail.output ?? "";
+    output.hidden = !detail.output;
+    const exportHelp = element.querySelector(".command-export");
+    exportHelp.hidden = !detail.ended;
+    exportHelp.querySelector("code").textContent = `ttx export --store ${detail.recording} --command ${detail.id} > command.cast`;
   } catch (error) {
-    if (request !== commandRequest) return;
-    byId("play-command").hidden = true;
-    label("command-detail-status", error.message);
-    byId("command-output").hidden = true;
-    byId("command-replay").hidden = true;
+    if (outputPanels.get(panel.id) !== panel) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    if (error.status === 404) {
+      element.querySelector(".command-output").replaceChildren();
+      element.querySelector(".command-output").hidden = true;
+      element.querySelector(".play-command").hidden = true;
+      element.querySelector(".command-export").hidden = true;
+    }
+    status.textContent = error.message;
+  } finally {
+    panel.loading = false;
+  }
+}
+
+async function refreshOutputs(force) {
+  forceOutputRefresh ||= force;
+  if (refreshingOutputs) return;
+  refreshingOutputs = true;
+  try {
+    do {
+      const refreshAll = forceOutputRefresh;
+      forceOutputRefresh = false;
+      for (const panel of [...outputPanels.values()]) {
+        if (refreshAll || !panel.loaded || !panel.item.ended) await refreshCommand(panel);
+      }
+    } while (forceOutputRefresh);
+  } finally {
+    refreshingOutputs = false;
   }
 }
 
@@ -387,7 +428,7 @@ async function refresh() {
     const report = await api("/api/status");
     if (version !== mutation || !key) return;
     render(report);
-    await refreshDetails();
+    await refreshDetails(true);
   } catch (error) {
     if (version !== mutation) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
@@ -397,8 +438,8 @@ async function refresh() {
   }
 }
 
-function refreshDetails() {
-  return Promise.allSettled([refreshTerminal(), refreshCommand(), historyPage?.refresh()]);
+function refreshDetails(force = false) {
+  return Promise.allSettled([refreshTerminal(), refreshOutputs(force), historyPage?.refresh()]);
 }
 
 function lock(message = "") {
@@ -417,7 +458,9 @@ function lock(message = "") {
   terminalRequest++;
   searchRequest++;
   byId("terminal-detail").hidden = true;
-  closeCommand();
+  outputPanels.clear();
+  byId("output-panels").replaceChildren();
+  byId("command-details").hidden = true;
   byId("dashboard").hidden = true;
   byId("history-link").hidden = true;
   byId("refresh").hidden = true;
@@ -580,13 +623,8 @@ byId("close-terminal").addEventListener("click", () => {
   activeTerminal = terminalPage = null;
   terminalRequest++;
   byId("terminal-detail").hidden = true;
-  closeCommand();
   const button = byId("sessions").querySelector(`button[data-recording="${id}"]`);
   (button ?? byId("refresh")).focus();
-});
-byId("close-command").addEventListener("click", () => {
-  closeCommand();
-  byId(activeTerminal ? "terminal-detail-title" : "refresh").focus();
 });
 byId("search").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -598,8 +636,6 @@ byId("clear-search").addEventListener("click", () => {
   byId("search-query").focus();
 });
 byId("terminal-replay").addEventListener("click", () => openReplay(activeTerminal.recording));
-byId("play-command").addEventListener("click", () => openReplay(activeCommand.recording, activeCommand));
-byId("play-command-session").addEventListener("click", () => openReplay(activeCommand.recording));
 byId("close-replay").addEventListener("click", () => closeReplay());
 window.addEventListener("pagehide", () => {
   clearTimeout(reconnect);

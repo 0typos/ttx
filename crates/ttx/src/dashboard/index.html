@@ -97,17 +97,26 @@
       <ul id="terminal-commands"></ul>
       <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
     </section>
-    <section id="command-detail" aria-labelledby="command-detail-title" hidden>
-      <div class="section-heading"><h2 id="command-detail-title" tabindex="-1">Command output</h2><button id="close-command" class="secondary" type="button">Close output</button></div>
-      <p><code id="selected-command"></code></p>
-      <p id="command-time" class="meta"></p>
-      <p id="command-detail-status" role="status"></p>
-      <div class="toolbar">
-        <button id="play-command" class="secondary" type="button" hidden>Replay command</button>
-        <button id="play-command-session" class="secondary" type="button">Replay session from start</button>
-      </div>
-      <pre id="command-output" hidden></pre>
-      <p id="command-replay" hidden>Export this command’s retained terminal replay with <code id="command-replay-command"></code>.</p>
+    <section id="command-details" aria-labelledby="command-details-title" hidden>
+      <h2 id="command-details-title">Open command outputs</h2>
+      <div id="output-panels"></div>
+      <template id="output-template">
+        <article class="output-panel">
+          <div class="section-heading">
+            <h3 class="command-input" tabindex="-1"></h3>
+            <button class="secondary close-output" type="button">Close output</button>
+          </div>
+          <p class="command-time meta"></p>
+          <p class="command-recording meta"></p>
+          <p class="command-status" role="status"></p>
+          <pre class="command-output" hidden></pre>
+          <div class="toolbar">
+            <button class="secondary play-command" type="button" hidden>Replay command</button>
+            <button class="secondary play-session" type="button">Replay session from start</button>
+          </div>
+          <p class="command-export" hidden>Export with <code></code>.</p>
+        </article>
+      </template>
     </section>
     <section id="replay" aria-labelledby="replay-title" hidden>
       <div class="section-heading"><h2 id="replay-title" tabindex="-1">Terminal replay</h2><button id="close-replay" class="secondary" type="button">Close replay</button></div>
