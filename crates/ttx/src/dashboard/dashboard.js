@@ -45,6 +45,7 @@ let historyPage = null;
 let searchRequest = 0;
 let replay = null;
 const idle = 3;
+const outputLimit = 4 << 20;
 let restore = null;
 const openKey = "ttx-open";
 const raw = byId("raw-input");
@@ -621,12 +622,12 @@ function openCommand(item, fold) {
     open.hidden = Boolean(fold.closest("#terminal-commands"));
     open.onclick = () => openSession(panel.item.recording);
     for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
-      command: panel.item.command ?? "", output: panel.item.output ?? "",
+      command: panel.item.command ?? "", output: panel.full ?? panel.item.output ?? "",
       export: `ttx export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
     }[el.dataset.copy]);
     fold.append(element);
   }
-  if (!panel.loaded || !panel.item.ended) return refreshCommand(panel);
+  if (!panel.loaded || !panel.item.ended || panel.full === undefined) return refreshCommand(panel);
 }
 
 async function refreshCommand(panel) {
@@ -641,26 +642,95 @@ async function refreshCommand(panel) {
     panel.item = detail;
     panel.loaded = true;
     element.querySelector(".command-time").textContent = commandTime(detail);
-    status.textContent = detail.output
-      ? `Indexed output preview · ${detail.method}`
-      : "No output preview is indexed for this invocation.";
-    const output = element.querySelector(".command-output");
-    output.textContent = detail.output ?? "";
-    output.hidden = !detail.output;
-    element.querySelector("[data-copy=output]").hidden = !detail.output;
     element.querySelector("[data-copy=export]").hidden = !detail.ended;
+    // The index keeps only a short screen preview. It stands in until the recorded output arrives.
+    if (typeof panel.full !== "string") {
+      status.textContent = detail.output
+        ? `Indexed output preview · ${detail.method}`
+        : "No output preview is indexed for this invocation.";
+      showOutput(panel, detail.output);
+      if (detail.ended && panel.full === undefined) loadFullOutput(panel);
+    }
   } catch (error) {
     if (outputPanels.get(panel.fold) !== panel) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     if (error.status === 404) {
-      element.querySelector(".command-output").replaceChildren();
-      element.querySelector(".command-output").hidden = true;
-      for (const el of element.querySelectorAll("[data-copy=output], [data-copy=export]")) el.hidden = true;
+      showOutput(panel, null);
+      element.querySelector("[data-copy=export]").hidden = true;
     }
     status.textContent = error.message;
   } finally {
     panel.loading = false;
   }
+}
+
+function showOutput({ element }, value) {
+  const output = element.querySelector(".command-output");
+  output.textContent = value ?? "";
+  output.hidden = !value;
+  element.querySelector("[data-copy=output]").hidden = !value;
+}
+
+// Read the command's own cast and show everything it printed, not the index's preview.
+async function loadFullOutput(panel, attempt = 0) {
+  const { element, item, fold } = panel;
+  const status = element.querySelector(".command-status");
+  const current = () => outputPanels.get(fold) === panel;
+  panel.full = null;
+  try {
+    const response = await fetch(`${replayPath(item.recording)}?${new URLSearchParams({ command: item.id })}`, {
+      headers: { "X-Ttx-Access": key }, cache: "no-store",
+    });
+    if (response.status === 429 && attempt < 5) {
+      // The server streams two casts at a time.
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      if (current() && fold.open) return loadFullOutput(panel, attempt + 1);
+      panel.full = undefined;
+      return;
+    }
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let raw = "";
+    let rest = "";
+    for (let chunk; raw.length <= outputLimit && !(chunk = await reader.read()).done;) {
+      const lines = (rest + chunk.value).split("\n");
+      rest = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event[1] === "o") raw += event[2];
+      }
+    }
+    const cut = raw.length > outputLimit;
+    if (cut) await reader.cancel();
+    if (!current()) return;
+    if (raw.includes("\x1b[?1049h")) {
+      status.textContent = "Full-screen program · showing its indexed screen. Use the replay for the rest.";
+      return;
+    }
+    panel.full = plainText(raw.slice(0, outputLimit));
+    showOutput(panel, panel.full);
+    status.textContent = !panel.full ? "This command printed nothing."
+      : cut ? `Output · first ${size(outputLimit)} shown. Use the replay or ttx export for the rest.` : "Full output";
+  } catch (error) {
+    if (current()) status.textContent += ` · Full output unavailable: ${error.message}`;
+  }
+}
+
+// Terminal bytes as the text they left behind: styling dropped, carriage returns and erases applied.
+function plainText(raw) {
+  return raw.replace(/\x1b\[[02]?K/g, "\0")
+    .replace(/\x1b(?:\[[0-?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Za-z]|[@-Z\\^_=>])/g, "")
+    .split("\n").map(line => {
+      const cells = [];
+      let column = 0;
+      for (const char of line) {
+        if (char === "\r") column = 0;
+        else if (char === "\b") column = Math.max(0, column - 1);
+        else if (char === "\0") cells.length = Math.min(cells.length, column);
+        else if (char >= " " || char === "\t") cells[column++] = char;
+      }
+      return Array.from(cells, cell => cell ?? " ").join("");
+    }).join("\n").replace(/\s+$/, "");
 }
 
 async function refreshOutputs(force) {

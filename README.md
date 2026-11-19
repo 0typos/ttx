@@ -148,7 +148,10 @@ Open it in a browser session you trust.
 **Sessions** lists live terminals and recorded sessions on the left and
 opens with the latest eight system commands. Select a session to read its
 commands as a tape: each line carries its exit state, duration, and start
-time, and expands to show output inline. Multiple commands can stay open.
+time, and expands to show everything the command printed, as text with
+terminal control sequences removed, up to 4 MiB. A short indexed preview
+stands in while that loads, and for full-screen programs and commands
+still running. Multiple commands can stay open.
 The timeline above the tape draws one bar per loaded command, taller for
 longer runs and coloured by exit state. Click a bar to jump to its
 command, or filter the tape to failed or still-open commands. An open
