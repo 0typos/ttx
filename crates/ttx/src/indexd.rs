@@ -299,6 +299,8 @@ fn index_one(
     };
     if let Some(seg) = done {
         let name = seg.file_name().unwrap_or_default().to_string_lossy();
+        // With no derived records the text log has not created its directory.
+        fs::create_dir_all(text)?;
         write_atomic(&text.join(RENDERED), name.as_bytes())?;
     }
     let is_expired = |seg: &[u8; 16]| {
@@ -398,6 +400,29 @@ mod tests {
 
     fn hits(idx: &Index, word: &str) -> usize {
         idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn raw_segments_without_text_get_a_rendered_watermark() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        for n in [1, 2] {
+            let id = Id::from_u128(n);
+            let seg = dir.join(format!("{id}.seg"));
+            ttx_log::Writer::create(&seg, id)
+                .expect("empty segment")
+                .sync()
+                .expect("sync");
+        }
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let text = text_dir(data.path(), &dir).expect("text directory");
+        assert_eq!(
+            fs::read_to_string(text.join(RENDERED)).expect("watermark"),
+            format!("{}.seg", Id::from_u128(1))
+        );
     }
 
     #[test]

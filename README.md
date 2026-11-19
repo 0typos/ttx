@@ -8,7 +8,8 @@ results are derived from that evidence with their provenance attached. History
 is searchable across every terminal, and any recording plays back through
 asciinema.
 
-Status: phase 2 is underway. MVP-0 root verification and the two-week dogfood exit are pending. The design is in `DISCOVERY.md` (living model, decisions),
+The interactive E5 comparison and two weeks of daily use remain open.
+The design is in `DISCOVERY.md` (living model, decisions),
 `DELIVERABLES.md` (approved requirements), and `IMPLEMENTATION.md` (phases,
 build order, technology choices).
 
@@ -26,10 +27,31 @@ asciinema play recording.cast
 agg recording.cast recording.gif
 ```
 
-The build needs a nightly toolchain with `rust-src` for the eBPF object, and
-libghostty-vt for rendered text: a Ghostty checkout built with
+The build needs the pinned nightly toolchain with `rust-src`, `bpf-linker`
+with its matching LLVM runtime, and libghostty-vt for rendered text. Build
+a Ghostty checkout with
 `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`, its `zig-out` named by
 `GHOSTTY_OUT` (default `~/work/sandbox/ghostty/zig-out`).
+
+## Dogfood
+
+Build both binaries together so the daemon finds its sibling indexer. Start
+the daemon in a dedicated terminal. It observes host PTYs and stores recordings
+under `/var/lib/ttx` by default.
+
+```sh
+cargo build --release -p ttxd -p ttx
+mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
+mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs tracefs /sys/kernel/tracing
+sudo "$PWD/target/release/ttxd"
+```
+
+Run a build in a regular Kitty shell with shell integration enabled, then close
+that shell so the daemon can record its owner. From the checkout, use
+`target/release/ttx list` to see your terminals and start
+`target/release/ttx shell`. Inside that shell, type
+`target/release/ttx search --store 'a phrase from the build error'`.
+The store index refreshes once a minute.
 
 `ttxd` creates its store with mode `0700`. An existing `--data-dir` must be
 owned by root and accessible only to root before `ttxd` starts.

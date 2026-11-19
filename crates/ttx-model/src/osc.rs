@@ -136,11 +136,15 @@ fn parse(body: &[u8]) -> Option<Mark> {
             _ => None,
         };
     }
-    // OSC 7: file://host/path, percent-encoded.
-    let url = body.strip_prefix("7;")?;
-    let after = url.strip_prefix("file://")?;
+    let (scheme, after) = body.strip_prefix("7;")?.split_once("://")?;
     let path = &after[after.find('/')?..];
-    percent_decode(path).map(Mark::Cwd)
+    let cwd = match scheme {
+        "file" => percent_decode(path)?,
+        // Kitty's shell integration sends the path literally.
+        "kitty-shell-cwd" => path.to_owned(),
+        _ => return None,
+    };
+    Some(Mark::Cwd(cwd))
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -210,6 +214,14 @@ mod tests {
         let got = scan(&[b"\x1b]7;file://host/home/me/my%20dir\x07\x1b]0;title\x07\x1b[31m"]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].2, Mark::Cwd("/home/me/my dir".into()));
+    }
+
+    #[test]
+    fn kitty_osc_7_preserves_the_literal_directory() {
+        let seq = "\x1b]7;kitty-shell-cwd://host/home/me/my dir/café%20\x1b\\";
+        let got = scan(&[seq.as_bytes()]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].2, Mark::Cwd("/home/me/my dir/café%20".into()));
     }
 
     #[test]
