@@ -5,6 +5,7 @@ mod login;
 
 use std::future::IntoFuture;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use ttx_api::v1::{
     GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetRetentionRequest,
-    StoreCommand, WatchHealthRequest, ttxd_client::TtxdClient,
+    StoreCommand, WatchCommandsRequest, WatchHealthRequest, ttxd_client::TtxdClient,
 };
 use ttx_id::Id;
 
@@ -31,6 +32,7 @@ struct Dashboard {
     launcher: String,
     logins: Arc<Mutex<login::Logins>>,
     requests: tokio::sync::Semaphore,
+    command_epoch: AtomicU64,
     sockets: Arc<tokio::sync::Semaphore>,
     replays: Arc<tokio::sync::Semaphore>,
 }
@@ -102,10 +104,12 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             port,
             launcher,
             logins,
+            command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(4),
             sockets: Arc::new(tokio::sync::Semaphore::new(4)),
             replays: Arc::new(tokio::sync::Semaphore::new(2)),
         });
+        tokio::spawn(watch_command_index(Arc::clone(&state)));
         tokio::select! {
             result = axum::serve(listener, router(state)).into_future() => result?,
             _ = shutdown_signal() => {},
@@ -145,6 +149,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/status", get(status))
         .route("/api/events", get(events))
         .route("/api/history", get(history::commands))
+        .route("/api/recordings", get(history::recordings))
         .route("/api/search", get(history::search))
         .route("/api/replay/{*recording}", get(history::replay))
         .route("/api/terminals/{id}", get(terminal))
@@ -301,6 +306,7 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
     let mut ticks = tokio::time::interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut history_at = Instant::now();
+    let mut epoch = state.command_epoch.load(Ordering::Relaxed);
     let mut last = None;
     loop {
         tokio::select! {
@@ -321,7 +327,9 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             .await;
             break;
         };
-        let include_history = Instant::now() >= history_at;
+        let current = state.command_epoch.load(Ordering::Relaxed);
+        let include_history = epoch != current || Instant::now() >= history_at;
+        epoch = current;
         if include_history {
             history_at = Instant::now() + Duration::from_secs(10);
         }
@@ -346,6 +354,31 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
     }
 }
 
+/// Share one daemon journal subscription across the dashboard's browser connections.
+async fn watch_command_index(state: Arc<Dashboard>) {
+    loop {
+        if let Ok(Some(mut watch)) = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut daemon = crate::client::connect().await.ok()?;
+            Some(
+                daemon
+                    .watch_commands(WatchCommandsRequest::default())
+                    .await
+                    .ok()?
+                    .into_inner(),
+            )
+        })
+        .await
+        {
+            while let Ok(Some(notice)) = watch.message().await {
+                if !notice.command_id.is_empty() {
+                    state.command_epoch.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
 /// Bound writes so a stalled browser cannot hold a stream indefinitely.
 async fn send_event(socket: &mut WebSocket, message: Message) -> bool {
     matches!(
@@ -367,13 +400,16 @@ async fn snapshot(include_history: bool) -> Reply {
         let mut health_client = daemon.clone();
         let (store, sessions, history, health) = tokio::join!(
             daemon.get_storage(GetStorageRequest {}),
-            sessions_client.list_terminals(ListTerminalsRequest::default()),
+            sessions_client.list_terminals(ListTerminalsRequest {
+                resolve_managed: include_history,
+                ..Default::default()
+            }),
             async {
                 if include_history {
                     Some(
                         history_client
                             .list_store_commands(ListStoreCommandsRequest {
-                                limit: 12,
+                                limit: 8,
                                 ..Default::default()
                             })
                             .await,
@@ -385,11 +421,19 @@ async fn snapshot(include_history: bool) -> Reply {
             recent_health(&mut health_client),
         );
         let storage = crate::client::storage_json(store?.into_inner());
-        let sessions: Vec<_> = sessions?.into_inner().terminals.into_iter().map(|t| json!({
-            "tty": t.index, "foreground": crate::client::foreground(&t).map(|p| &p.comm),
-            "recording": id_string(&t.id), "session": t.session_leader.as_ref().map(|p| &p.comm),
-            "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
-        })).collect();
+        let sessions: Vec<_> = sessions?
+            .into_inner()
+            .terminals
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "tty": t.index, "foreground": crate::client::foreground(&t).map(|p| &p.comm),
+                    "recording": id_string(&t.id), "managed": t.managed_recording,
+                    "session": t.session_leader.as_ref().map(|p| &p.comm),
+                    "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
+                })
+            })
+            .collect();
         let (notices, health_error) = match health {
             Ok(notices) => (notices, None),
             Err(error) => (Vec::new(), Some(error.message().to_owned())),
@@ -439,6 +483,7 @@ fn command_json(command: &StoreCommand) -> Value {
         "id": id_string(&command.id), "recording": command.recording,
         "command": command.text, "directory": command.cwd, "exit": command.exit,
         "started_ms": command.start_ns / 1_000_000,
+        "started_ns": command.start_ns.to_string(),
         "ended_ms": command.end_ns.map(|ns| ns / 1_000_000),
         "ended": command.end_ns.is_some(), "method": command.method, "output": command.output,
     })
@@ -452,6 +497,7 @@ async fn terminal(Path(id): Path<String>) -> Reply {
         let reply = daemon
             .list_terminals(ListTerminalsRequest {
                 recording_id: Some(recording_id.clone()),
+                ..Default::default()
             })
             .await?;
         let terminal = reply
@@ -584,6 +630,7 @@ mod tests {
             port: 3000,
             launcher: "sudo ttx approve".into(),
             logins: Arc::new(Mutex::new(logins)),
+            command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(1),
             sockets: Arc::new(tokio::sync::Semaphore::new(1)),
             replays: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -591,6 +638,13 @@ mod tests {
         let pending_path = format!("/api/login/{pending}");
         for (host, uri, token, origin, expected) in [
             ("other.test", "/api/status", "", None, StatusCode::FORBIDDEN),
+            (
+                "127.0.0.1:3000",
+                "/api/recordings",
+                "",
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
             (
                 "127.0.0.1:3000",
                 "/api/status",
@@ -670,6 +724,7 @@ mod tests {
             port: addr.port(),
             launcher: "sudo ttx approve".into(),
             logins: Arc::new(Mutex::new(logins)),
+            command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(1),
             sockets: Arc::new(tokio::sync::Semaphore::new(2)),
             replays: Arc::new(tokio::sync::Semaphore::new(1)),

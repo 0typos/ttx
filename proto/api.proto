@@ -449,6 +449,8 @@ message ListTerminalsRequest {
   // Root-only exact selection by observed recording ID. Resolves the
   // canonical managed recording when the live terminal has a verified proxy.
   optional bytes recording_id = 1;
+  // Root-only: resolve verified managed recording keys for the entire list.
+  bool resolve_managed = 2;
 }
 
 message ListTerminalsReply {

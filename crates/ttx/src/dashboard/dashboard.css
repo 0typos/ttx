@@ -43,16 +43,16 @@ code, td, .meta { overflow-wrap: anywhere; }
 .copy-field button { flex: none; }
 #approval-command { font: 1rem ui-monospace, monospace; }
 #search-output { margin-top: 1.3rem; }
+#recordings { max-height: 24rem; overflow-y: auto; }
 #output-matches li { white-space: pre-wrap; overflow-wrap: anywhere; }
 #player { max-width: 72rem; }
-.storage-grid, .settings, .activity, .fields { display: grid; gap: 1rem; }
+.storage-grid, .settings, .fields { display: grid; gap: 1rem; }
 .storage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-block: 1.4rem; }
 article, form, aside { background: var(--surface); border: 1px solid var(--stroke); border-radius: .8rem; padding: clamp(1rem, 2.4vw, 1.5rem); min-width: 0; }
 article strong { display: block; margin-block: .7rem .15rem; font-size: clamp(1.2rem, 3vw, 2rem); overflow-wrap: anywhere; }
 meter { width: 100%; height: .7rem; display: block; accent-color: var(--cyan); }
 article p { font-size: .875rem; }
 .settings { grid-template-columns: 1.5fr 1fr; }
-.activity { grid-template-columns: 1fr 1fr; }
 .fields { grid-template-columns: 1fr 1fr; margin-top: 1rem; }
 fieldset { margin: 0; padding: 0; border: none; min-inline-size: 0; }
 label { font-size: .9rem; }
@@ -77,7 +77,7 @@ details { margin-top: 1rem; padding: .8rem 1rem; border-block-start: 1px solid v
 summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem 1rem; }
 .options dd { margin: 0; overflow-wrap: anywhere; color: var(--muted); }
-#dashboard > section + section, .activity { margin-top: 2.4rem; }
+#dashboard > section + section { margin-top: 2.4rem; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; margin-top: .7rem; text-align: left; }
 td, th { padding: .7rem .45rem; border-bottom: 1px solid var(--stroke); }
@@ -86,7 +86,7 @@ ul { margin: .55rem 0 0; padding: 0; list-style: none; }
 li { padding: .65rem 0; border-bottom: 1px solid var(--stroke); }
 li > span { display: block; }
 @media (max-width: 46rem) {
-  .settings, .activity { grid-template-columns: 1fr; }
+  .settings { grid-template-columns: 1fr; }
 }
 @media (max-width: 33rem) {
   #approval .copy-field { flex-direction: column; align-items: start; }

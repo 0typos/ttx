@@ -20,6 +20,37 @@ use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
 use crate::client::connect;
 
 const PAGE: u32 = 40;
+const RECORDINGS: u32 = 200;
+
+/// Find retained recording keys, including sessions that have already ended.
+pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
+    dashboard_call(async {
+        let mut daemon = connect().await?;
+        let reply = daemon
+            .list_store_commands(ListStoreCommandsRequest {
+                recordings_only: true,
+                query: filter.query.unwrap_or_default(),
+                limit: RECORDINGS,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let keys = reply
+            .recordings
+            .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?
+            .keys;
+        let recordings = keys
+            .into_iter()
+            .filter_map(|key| {
+                let tail = key.rsplit('/').next()?;
+                let id = tail.parse::<ttx_id::Id>().ok()?;
+                Some(json!({"recording": key, "created_ms": id.unix_millis()}))
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"recordings": recordings, "limit": RECORDINGS}))
+    })
+    .await
+}
 
 /// Select a single page of indexed commands, optionally within one recording.
 #[derive(Deserialize)]

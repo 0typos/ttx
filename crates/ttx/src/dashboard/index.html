@@ -38,6 +38,55 @@
     <p id="unlock-error" class="error" role="alert"></p>
   </section>
   <div id="dashboard" hidden>
+    <section id="session-list" aria-labelledby="session-title">
+      <div class="section-heading"><h2 id="session-title">Sessions</h2><span id="session-count" class="meta"></span></div>
+      <h3>Active terminals</h3>
+      <p id="session-empty"></p>
+      <div class="scroll"><table id="sessions" hidden><thead><tr><th>Terminal</th><th>Shell</th><th>Foreground process</th><th>Owner UID</th><th>Capture</th></tr></thead><tbody></tbody></table></div>
+      <h3>Retained sessions</h3>
+      <form id="recording-search" class="copy-field" role="search" aria-label="Find retained sessions">
+        <input id="recording-query" type="text" aria-label="Recording ID" placeholder="Filter by recording ID" maxlength="100">
+        <button type="submit">Find session</button>
+      </form>
+      <p id="recording-status" role="status"></p>
+      <ul id="recordings"></ul>
+    </section>
+    <section id="terminal-detail" aria-labelledby="terminal-detail-title" hidden>
+      <div class="section-heading"><h2 id="terminal-detail-title" tabindex="-1"></h2><button id="close-terminal" class="secondary" type="button">Close session</button></div>
+      <p id="terminal-foreground" aria-live="polite"></p>
+      <p id="terminal-follow" class="meta"></p>
+      <p id="terminal-history-status" role="status"></p>
+      <button id="terminal-replay" class="secondary" type="button" hidden>Replay session from start</button>
+      <ul id="terminal-commands"></ul>
+      <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
+    </section>
+    <section id="command-details" aria-labelledby="command-details-title" hidden>
+      <h2 id="command-details-title">Open command outputs</h2>
+      <div id="output-panels"></div>
+      <template id="output-template">
+        <article class="output-panel">
+          <div class="section-heading">
+            <h3 class="command-input" tabindex="-1"></h3>
+            <button class="secondary close-output" type="button">Close output</button>
+          </div>
+          <p class="command-time meta"></p>
+          <p class="command-recording meta"></p>
+          <p class="command-status" role="status"></p>
+          <pre class="command-output" hidden></pre>
+          <div class="toolbar">
+            <button class="secondary play-command" type="button" hidden>Replay command</button>
+            <button class="secondary play-session" type="button">Replay session from start</button>
+          </div>
+          <p class="command-export" hidden>Export with <code></code>.</p>
+        </article>
+      </template>
+    </section>
+    <section id="replay" aria-labelledby="replay-title" hidden>
+      <div class="section-heading"><h2 id="replay-title" tabindex="-1">Terminal replay</h2><button id="close-replay" class="secondary" type="button">Close replay</button></div>
+      <p id="replay-time" class="meta"></p>
+      <p id="replay-status" role="status"></p>
+      <div id="player"></div>
+    </section>
     <section aria-labelledby="storage-title">
       <div class="section-heading">
         <div><h1 id="storage-title">Storage and retention</h1><p id="store-path"></p></div>
@@ -84,48 +133,8 @@
         <p>Change these startup options when you restart the daemon.</p>
       </details>
     </section>
-    <section aria-labelledby="session-title">
-      <div class="section-heading"><h2 id="session-title">Active terminals</h2><span id="session-count" class="meta"></span></div>
-      <p id="session-empty"></p>
-      <div class="scroll"><table id="sessions" hidden><thead><tr><th>Terminal</th><th>Shell</th><th>Foreground process</th><th>Owner UID</th><th>Capture</th></tr></thead><tbody></tbody></table></div>
-    </section>
-    <section id="terminal-detail" aria-labelledby="terminal-detail-title" hidden>
-      <div class="section-heading"><h2 id="terminal-detail-title" tabindex="-1"></h2><button id="close-terminal" class="secondary" type="button">Close terminal history</button></div>
-      <p id="terminal-foreground"></p>
-      <p id="terminal-history-status" role="status"></p>
-      <button id="terminal-replay" class="secondary" type="button" hidden>Replay session from start</button>
-      <ul id="terminal-commands"></ul>
-      <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
-    </section>
-    <section id="command-details" aria-labelledby="command-details-title" hidden>
-      <h2 id="command-details-title">Open command outputs</h2>
-      <div id="output-panels"></div>
-      <template id="output-template">
-        <article class="output-panel">
-          <div class="section-heading">
-            <h3 class="command-input" tabindex="-1"></h3>
-            <button class="secondary close-output" type="button">Close output</button>
-          </div>
-          <p class="command-time meta"></p>
-          <p class="command-recording meta"></p>
-          <p class="command-status" role="status"></p>
-          <pre class="command-output" hidden></pre>
-          <div class="toolbar">
-            <button class="secondary play-command" type="button" hidden>Replay command</button>
-            <button class="secondary play-session" type="button">Replay session from start</button>
-          </div>
-          <p class="command-export" hidden>Export with <code></code>.</p>
-        </article>
-      </template>
-    </section>
-    <section id="replay" aria-labelledby="replay-title" hidden>
-      <div class="section-heading"><h2 id="replay-title" tabindex="-1">Terminal replay</h2><button id="close-replay" class="secondary" type="button">Close replay</button></div>
-      <p id="replay-time" class="meta"></p>
-      <p id="replay-status" role="status"></p>
-      <div id="player"></div>
-    </section>
     <section aria-labelledby="history-title" id="history">
-      <h2 id="history-title">Command history</h2>
+      <h2 id="history-title">Search command history</h2>
       <form id="search" class="copy-field" role="search">
         <input id="search-query" type="text" aria-label="Search commands and output" placeholder="Search commands and output" maxlength="1000">
         <button type="submit">Search</button>
@@ -140,10 +149,8 @@
         <ul id="output-matches"></ul>
       </section>
     </section>
-    <div class="activity">
-      <section aria-labelledby="command-title"><h2 id="command-title">Recent commands</h2><p id="command-empty"></p><ul id="commands"></ul></section>
-      <section aria-labelledby="health-title"><h2 id="health-title">Capture notices</h2><p id="health-empty"></p><ul id="notices"></ul></section>
-    </div>
+    <section aria-labelledby="health-title"><h2 id="health-title">Capture notices</h2><p id="health-empty"></p><ul id="notices"></ul></section>
+    <section aria-labelledby="command-title"><h2 id="command-title">Latest system commands</h2><p id="command-empty"></p><ul id="commands"></ul></section>
   </div>
 </main>
 </body>

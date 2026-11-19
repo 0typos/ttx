@@ -145,11 +145,13 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-Active terminals and storage update over a local WebSocket. Select a
-terminal to browse its indexed commands. Select several commands to open
-their outputs side by side, and close each output independently. Use
-**Command history** to browse older retained invocations across sessions
-and search command text and output. Indexed results can lag live activity. Each command shows its
+Sessions list inspectable active terminals and retained recordings. Open
+either to review its commands. An open active session follows foreground
+activity over the WebSocket and refreshes command history when the index
+commits new entries. The index normally runs once a minute. Select several
+commands to compare their outputs side by side. Use **Search command
+history** for cross-session queries. The latest eight system commands are
+at the bottom of the dashboard. Each command shows its
 recorded start and, when known, end time. Use **Replay command** to play its
 retained output, or **Replay session from start** to play the full retained
 cast in the browser. For recordings over 64 MiB, stream the cast using
