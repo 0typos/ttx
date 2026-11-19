@@ -16,7 +16,7 @@ use ttx_api::v1::{
     DeleteRecordingReply, DeleteRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
     ListGrantsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply, PreemptLockRequest,
     ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SetTrackingReply,
-    SetTrackingRequest, WatchHealthRequest,
+    SetTrackingRequest, StoreHit, WatchHealthRequest,
 };
 
 use ttx_frame::v1 as frame;
@@ -251,7 +251,56 @@ fn search_child(
         let keys: std::collections::HashSet<String> = keys.into_iter().collect();
         reply.hits.retain(|h| keys.contains(&h.recording));
     }
+    for hit in &mut reply.hits {
+        resolve_replay(data, hit, !all);
+    }
     Ok(reply)
+}
+
+/// Resolve replay state from the raw store, after search authorization.
+fn resolve_replay(data: &Path, hit: &mut StoreHit, requires_root: bool) {
+    use std::fs;
+    use ttx_id::Id;
+    use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
+
+    hit.replay_path.clear();
+    hit.raw_expired = false;
+    hit.replay_requires_root = false;
+    let Some(offset) = hit.offset else { return };
+    let Ok(segment) = <[u8; 16]>::try_from(hit.segment.as_slice()) else {
+        return;
+    };
+    let canonical_id = |s: &str| s.parse::<Id>().ok().filter(|id| id.to_string() == s);
+    let fields: Vec<_> = hit.recording.splitn(4, '/').collect();
+    let dir = match fields.as_slice() {
+        [id] if canonical_id(id).is_some() => data.join("terminals").join(id),
+        ["owned", uid, id] if canonical_id(id).is_some() => {
+            let Ok(owner) = uid.parse::<u32>() else {
+                return;
+            };
+            if owner.to_string() != *uid {
+                return;
+            }
+            crate::owned::store_dir(data, owner).join(id)
+        }
+        _ => return,
+    };
+    if !no_links(data, &dir) || is_tombstoned(&dir) {
+        return;
+    }
+    let segment = dir.join(format!("{}.seg", Id::from_bytes(segment)));
+    let marker = expired_marker(&segment);
+    if fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file()) {
+        hit.raw_expired = true;
+    } else if fs::symlink_metadata(&segment)
+        .is_ok_and(|m| m.file_type().is_file() && offset < m.len())
+        && let Ok(path) = fs::canonicalize(segment)
+        && let Some(path) = path.to_str()
+        && !path.chars().any(char::is_control)
+    {
+        hit.replay_path = path.into();
+        hit.replay_requires_root = requires_root;
+    }
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -1021,6 +1070,34 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_is_resolved_only_for_the_recordings_own_raw_segment() {
+        use ttx_id::Id;
+
+        let data = tempfile::tempdir().expect("store");
+        let recording = Id::from_u128(1).to_string();
+        let id = Id::from_u128(2);
+        let dir = data.path().join("terminals").join(&recording);
+        std::fs::create_dir_all(&dir).expect("recording");
+        let segment = dir.join(format!("{id}.seg"));
+        std::fs::write(&segment, [0; 100]).expect("raw segment");
+        let mut hit = StoreHit {
+            recording,
+            segment: id.to_bytes().to_vec(),
+            offset: Some(24),
+            ..Default::default()
+        };
+        super::resolve_replay(data.path(), &mut hit, true);
+        assert_eq!(hit.replay_path, segment.to_str().expect("UTF-8"));
+        assert!(hit.replay_requires_root);
+
+        std::fs::write(ttx_log::tombstone::expired_marker(&segment), "expired").expect("marker");
+        super::resolve_replay(data.path(), &mut hit, false);
+        assert!(hit.raw_expired && hit.replay_path.is_empty());
+        hit.recording = "../../outside".into();
+        super::resolve_replay(data.path(), &mut hit, false);
+        assert!(!hit.raw_expired && hit.replay_path.is_empty());
+    }
     use super::*;
     use ttx_frame::v1;
 

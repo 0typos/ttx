@@ -95,6 +95,7 @@ pub fn search(args: &[String]) -> anyhow::Result<()> {
         if let Some(cmd) = &h.command {
             writeln!(out, "    under: {}", crate::client::clean(cmd))?;
         }
+        write_attribution(&mut out, h.cwd.as_deref(), h.attribution.as_deref())?;
         if let Some((segment, offset)) = h.seen.from {
             writeln!(
                 out,
@@ -456,6 +457,31 @@ fn search_store(words: &[String]) -> anyhow::Result<()> {
         if !h.command.is_empty() {
             writeln!(out, "    under: {}", crate::client::clean(&h.command))?;
         }
+        write_attribution(&mut out, Some(&h.cwd), Some(&h.attribution))?;
+        if h.raw_expired {
+            writeln!(out, "    replay: raw expired")?;
+        } else if !h.replay_path.is_empty()
+            && let Some(offset) = h.offset
+        {
+            let path = crate::client::clean(&h.replay_path).replace('\'', "'\\''");
+            let sudo = if h.replay_requires_root { "sudo " } else { "" };
+            writeln!(out, "    replay: {sudo}ttx cat --from {offset} '{path}'")?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep command provenance distinct from the kind of indexed screen text.
+fn write_attribution(
+    out: &mut impl Write,
+    cwd: Option<&str>,
+    method: Option<&str>,
+) -> std::io::Result<()> {
+    if let Some(cwd) = cwd.filter(|s| !s.is_empty()) {
+        writeln!(out, "    directory: {}", crate::client::clean(cwd))?;
+    }
+    if let Some(method) = method.filter(|s| !s.is_empty()) {
+        writeln!(out, "    attribution: {}", crate::client::clean(method))?;
     }
     Ok(())
 }
@@ -500,12 +526,22 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
     let reply = ttx_api::v1::SearchStoreReply {
         hits: hits
             .into_iter()
-            .map(|h| ttx_api::v1::StoreHit {
-                recording: h.seen.terminal,
-                kind: h.seen.kind,
-                last_unix_ns: h.seen.last_unix_ns,
-                snippet: cut(h.snippet),
-                command: cut(h.command.unwrap_or_default()),
+            .map(|h| {
+                let (segment, offset) = h.seen.from.map_or((Vec::new(), None), |(id, offset)| {
+                    (id.to_vec(), Some(offset))
+                });
+                ttx_api::v1::StoreHit {
+                    recording: h.seen.terminal,
+                    kind: h.seen.kind,
+                    last_unix_ns: h.seen.last_unix_ns,
+                    snippet: cut(h.snippet),
+                    command: cut(h.command.unwrap_or_default()),
+                    cwd: cut(h.cwd.unwrap_or_default()),
+                    attribution: cut(h.attribution.unwrap_or_default()),
+                    segment,
+                    offset,
+                    ..Default::default()
+                }
             })
             .collect(),
     };

@@ -104,6 +104,9 @@ pub struct Hit {
     /// when the next command starts is credited to that one; a snapshot
     /// (alternate screen, last screen) spans commands and names none.
     pub command: Option<String>,
+    /// Directory and derivation method of the same command, when known.
+    pub cwd: Option<String>,
+    pub attribution: Option<String>,
     /// The matching chunk with the match marked `[...]`.
     pub snippet: String,
     pub hash: [u8; 32],
@@ -459,14 +462,16 @@ impl Index {
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
                     r.from_segment, r.from_offset,
-                    (SELECT cm.text FROM commands cm
+                    cmd.text, cmd.cwd, cmd.method
+             FROM text_fts
+             JOIN text_chunks c ON c.id = text_fts.rowid
+             JOIN chunk_refs r ON r.chunk = c.id
+             LEFT JOIN commands cmd ON cmd.id = (
+                    SELECT cm.id FROM commands cm
                      WHERE r.kind = 'committed'
                        AND cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
                        AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
                      ORDER BY cm.start_ns DESC LIMIT 1)
-             FROM text_fts
-             JOIN text_chunks c ON c.id = text_fts.rowid
-             JOIN chunk_refs r ON r.chunk = c.id
              WHERE text_fts MATCH ?1 {filter}
              ORDER BY r.last_unix_ns DESC
              LIMIT ?2"
@@ -494,6 +499,8 @@ impl Index {
                     snippet: r.get(4)?,
                     hash: hash.try_into().unwrap_or([0; 32]),
                     command: r.get(8)?,
+                    cwd: r.get(9)?,
+                    attribution: r.get(10)?,
                 })
             },
         )?;
@@ -597,6 +604,8 @@ mod tests {
         let mut hits = idx.search("error", 10).expect("search");
         hits.sort_by_key(|h| h.seen.first_unix_ns);
         assert_eq!(hits[0].command.as_deref(), Some("cargo build"));
+        assert_eq!(hits[0].cwd.as_deref(), Some("/src"));
+        assert_eq!(hits[0].attribution.as_deref(), Some("osc133"));
         assert_eq!(hits[1].command, None, "printed after it ended");
         let cmds = idx.commands(10).expect("commands");
         assert_eq!(cmds.len(), 1);
