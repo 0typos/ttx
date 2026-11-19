@@ -8,9 +8,9 @@ results are derived from that evidence with their provenance attached. History
 is searchable across every terminal, and any recording plays back through
 asciinema.
 
-The single-host beta candidate supports daily capture, search, live viewing,
-and asciinema replay. The remaining acceptance reviews are the interactive
-E5 comparison and the DW-1 boundary-correction workflow.
+The single-host beta supports daily capture, search, live viewing, and
+asciinema replay. The automated E5 fidelity comparison and DW-1
+boundary-correction checks passed. The walkthroughs below are optional.
 See [deployment](#dogfood) to install it, [DISCOVERY.md](DISCOVERY.md) for
 verification results, and [IMPLEMENTATION.md](IMPLEMENTATION.md) for the
 roadmap.
