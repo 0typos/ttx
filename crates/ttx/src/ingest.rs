@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -250,8 +250,11 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
             target.kind() != v1::assertion::Kind::Retract,
             "{id} is a retraction; assert again instead of retracting it"
         );
+        let key = assertion_key(&target).context("invalid assertion target")?;
         anyhow::ensure!(
-            !all.iter().any(|a| a.supersedes == target.id),
+            !superseded_assertions(&all)
+                .get(&key)
+                .is_some_and(|ids| ids.contains(&target.id)),
             "{id} is already superseded"
         );
         let retract = v1::Assertion {
@@ -286,13 +289,17 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
         }
         _ => anyhow::bail!(usage),
     };
-    let terminal = &at.terminal;
-    let terminal: Id = terminal
-        .parse()
-        .map_err(|e| anyhow::anyhow!("terminal {terminal}: {e:?}"))?;
+    let terminal = assertion_terminal(&at.terminal)
+        .with_context(|| format!("invalid terminal key {}", at.terminal))?;
+    let recording = at.terminal.starts_with("owned/").then_some(at.terminal);
     let assertion = v1::Assertion {
         kind: kind.into(),
-        terminal: terminal.to_bytes().to_vec(),
+        terminal: if recording.is_some() {
+            Vec::new()
+        } else {
+            terminal.to_bytes().to_vec()
+        },
+        recording,
         segment: at.segment.to_vec(),
         offset: at.offset,
         byte: at.byte,
@@ -305,11 +312,68 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
     append_assertion(&assertions_dir(&db), assertion, verb, id)
 }
 
+/// Resolve an assertion to its exact index key.
+fn assertion_key(a: &v1::Assertion) -> Option<String> {
+    if let Some(key) = &a.recording {
+        return (a.terminal.is_empty()
+            && key.starts_with("owned/")
+            && assertion_terminal(key).is_some())
+        .then(|| key.clone());
+    }
+    let terminal = <[u8; 16]>::try_from(a.terminal.as_slice()).ok()?;
+    Some(Id::from_bytes(terminal).to_string())
+}
+
+/// Older writers drop the managed key when retracting by assertion ID.
+fn assertion_scope(a: &v1::Assertion, all: &[v1::Assertion]) -> Option<String> {
+    if a.kind() != v1::assertion::Kind::Retract
+        || a.recording.is_some()
+        || !a.terminal.is_empty()
+        || a.supersedes.len() != 16
+    {
+        return assertion_key(a);
+    }
+    let mut targets = all.iter().filter(|target| {
+        target.id == a.supersedes && target.kind() != v1::assertion::Kind::Retract
+    });
+    let key = assertion_key(targets.next()?)?;
+    targets.next().is_none().then_some(key)
+}
+
+/// A withdrawal only affects its recording.
+fn superseded_assertions(all: &[v1::Assertion]) -> HashMap<String, HashSet<Vec<u8>>> {
+    let mut superseded: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
+    for (key, id) in all
+        .iter()
+        .filter(|a| !a.supersedes.is_empty())
+        .filter_map(|a| assertion_scope(a, all).map(|key| (key, a.supersedes.clone())))
+    {
+        superseded.entry(key).or_default().insert(id);
+    }
+    superseded
+}
+
+/// Assertion coordinates use the terminal ID, including in the managed index.
+fn assertion_terminal(recording: &str) -> Option<Id> {
+    let Some(owned) = recording.strip_prefix("owned/") else {
+        return recording.parse().ok();
+    };
+    let (uid, terminal) = owned.split_once('/')?;
+    let owner = uid.parse::<u32>().ok()?;
+    let id: Id = terminal.parse().ok()?;
+    (owner.to_string() == uid && id.to_string() == terminal).then_some(id)
+}
+
 /// Give `a` an id and append it to the log.
 fn append_assertion(dir: &Path, mut a: v1::Assertion, verb: &str, about: Id) -> anyhow::Result<()> {
     let made = Id::now();
     a.id = made.to_bytes().to_vec();
     let mut log = ttx_log::Rotating::open(dir)?;
+    let apply = if a.recording.is_some() {
+        "the daemon applies it on its next index pass"
+    } else {
+        "run `ttx index` to apply"
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
@@ -322,7 +386,7 @@ fn append_assertion(dir: &Path, mut a: v1::Assertion, verb: &str, about: Id) -> 
     };
     log.append(Some(now / 1_000_000), &ttx_frame::encode(&frame))?;
     log.sync()?;
-    eprintln!("ttx: assertion {made}: {verb} {about}; run `ttx index` to apply");
+    eprintln!("ttx: assertion {made}: {verb} {about}. {apply}");
     Ok(())
 }
 
@@ -369,8 +433,7 @@ pub(crate) fn read_assertions(dir: &Path) -> Assertions {
     let mut made: HashMap<String, String> = HashMap::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for a in &all {
-        if let Ok(t) = <[u8; 16]>::try_from(a.terminal.as_slice()) {
-            let t = Id::from_bytes(t).to_string();
+        if let Some(t) = assertion_scope(a, &all) {
             let n = counts.entry(t.clone()).or_default();
             *n += 1;
             let last = <[u8; 16]>::try_from(a.id.as_slice())
@@ -378,22 +441,18 @@ pub(crate) fn read_assertions(dir: &Path) -> Assertions {
             made.insert(t, format!("{n} to {last}"));
         }
     }
-    let superseded: std::collections::HashSet<Vec<u8>> = all
-        .iter()
-        .filter(|a| !a.supersedes.is_empty())
-        .map(|a| a.supersedes.clone())
-        .collect();
+    let superseded = superseded_assertions(&all);
     let mut out: HashMap<String, Vec<Assert>> = HashMap::new();
     for a in all {
-        if !a.id.is_empty() && superseded.contains(&a.id) {
-            continue;
-        }
-        let (Ok(t), Ok(seg)) = (
-            <[u8; 16]>::try_from(a.terminal.as_slice()),
+        let (Some(key), Ok(seg)) = (
+            assertion_key(&a),
             <[u8; 16]>::try_from(a.segment.as_slice()),
         ) else {
             continue;
         };
+        if superseded.get(&key).is_some_and(|ids| ids.contains(&a.id)) {
+            continue;
+        }
         let at = Coord {
             segment: Id::from_bytes(seg),
             offset: a.offset,
@@ -405,9 +464,7 @@ pub(crate) fn read_assertions(dir: &Path) -> Assertions {
             v1::assertion::Kind::Merge => Assert::Merge(at),
             v1::assertion::Kind::Retract | v1::assertion::Kind::Unknown => continue,
         };
-        out.entry(Id::from_bytes(t).to_string())
-            .or_default()
-            .push(assert);
+        out.entry(key).or_default().push(assert);
     }
     Assertions {
         in_force: out,
@@ -429,18 +486,18 @@ pub fn assertions(args: &[String]) -> anyhow::Result<()> {
     let (db, rest) = db_arg(args)?;
     anyhow::ensure!(rest.is_empty(), "usage: ttx assertions [--db PATH]");
     let all = assertion_frames(&assertions_dir(&db));
-    let superseded: std::collections::HashSet<Vec<u8>> = all
-        .iter()
-        .filter(|a| !a.supersedes.is_empty())
-        .map(|a| a.supersedes.clone())
-        .collect();
+    let superseded = superseded_assertions(&all);
     let out = std::io::stdout();
     let mut out = out.lock();
     let id = |b: &[u8]| {
         <[u8; 16]>::try_from(b).map_or_else(|_| "-".to_owned(), |b| Id::from_bytes(b).to_string())
     };
     for a in &all {
-        let state = if superseded.contains(&a.id) {
+        let target = assertion_scope(a, &all).unwrap_or_else(|| "-".into());
+        let state = if superseded
+            .get(&target)
+            .is_some_and(|ids| ids.contains(&a.id))
+        {
             "superseded"
         } else {
             "in force"
@@ -451,7 +508,7 @@ pub fn assertions(args: &[String]) -> anyhow::Result<()> {
             id(&a.id),
             format!("{:?}", a.kind()).to_lowercase(),
             state,
-            id(&a.terminal),
+            target,
             a.uid,
             if a.principal.is_empty() {
                 String::new()
@@ -1555,6 +1612,65 @@ impl Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assertions_use_the_terminal_id_from_a_managed_recording_key() {
+        let id = Id::from_u128(1);
+        assert_eq!(assertion_terminal(&id.to_string()), Some(id));
+        assert_eq!(assertion_terminal(&format!("owned/2001/{id}")), Some(id));
+        assert!(assertion_terminal(&format!("owned/02001/{id}")).is_none());
+        assert!(assertion_terminal(&format!("owned/2001/extra/{id}")).is_none());
+    }
+
+    #[test]
+    fn assertion_logs_keep_legacy_and_duplicate_managed_terminal_ids_separate() {
+        let log = tempfile::tempdir().expect("assertion log");
+        let id = Id::from_u128(1);
+        let (a, b) = (format!("owned/2001/{id}"), format!("owned/2002/{id}"));
+        let legacy = v1::Assertion {
+            kind: v1::assertion::Kind::Reject.into(),
+            terminal: id.to_bytes().to_vec(),
+            segment: Id::from_u128(2).to_bytes().to_vec(),
+            offset: 42,
+            ..Default::default()
+        };
+        append_assertion(log.path(), legacy.clone(), "reject", id).expect("bare assertion");
+        for key in [&a, &b] {
+            append_assertion(
+                log.path(),
+                v1::Assertion {
+                    terminal: Vec::new(),
+                    recording: Some(key.clone()),
+                    ..legacy.clone()
+                },
+                "reject",
+                id,
+            )
+            .expect("managed assertion");
+        }
+        let original = read_assertions(log.path());
+        assert_eq!(original.in_force.len(), 3);
+        let recorded = assertion_frames(log.path());
+        let first = recorded
+            .iter()
+            .find(|a_record| a_record.recording.as_ref() == Some(&a))
+            .expect("first managed assertion");
+        let retraction = v1::Assertion {
+            kind: v1::assertion::Kind::Retract.into(),
+            supersedes: first.id.clone(),
+            recording: None,
+            ..first.clone()
+        };
+        append_assertion(log.path(), retraction, "retract", id).expect("withdraw one correction");
+        let restored = read_assertions(log.path());
+        assert!(!restored.in_force.contains_key(&a));
+        assert_ne!(restored.made.get(&a), original.made.get(&a));
+        assert_eq!(restored.in_force.get(&b), original.in_force.get(&b));
+        assert_eq!(
+            restored.in_force.get(&id.to_string()),
+            original.in_force.get(&id.to_string())
+        );
+    }
 
     fn output(at: u64, data: &[u8]) -> Vec<u8> {
         ttx_frame::encode(&v1::Frame {

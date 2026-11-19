@@ -305,4 +305,7 @@ message Assertion {
   // An agent's, by the grant it holds (the daemon vouched for it): its
   // principal. Empty: the user's own.
   string principal = 10;
+  // The canonical owned/<uid>/<id> key for a managed recording. Such
+  // assertions leave terminal empty so earlier readers skip them.
+  optional string recording = 11;
 }

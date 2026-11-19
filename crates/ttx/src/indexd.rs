@@ -178,7 +178,7 @@ fn one(
     } else {
         &[][..]
     };
-    let asserts = assertions.in_force.get(&id).map_or(&[][..], Vec::as_slice);
+    let asserts = assertions.in_force.get(&key).map_or(&[][..], Vec::as_slice);
     let closure = if closed {
         ", private recording closed"
     } else {
@@ -189,7 +189,7 @@ fn one(
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
-        assertions.made.get(&id).map_or("0", String::as_str),
+        assertions.made.get(&key).map_or("0", String::as_str),
         segments
             .iter()
             .map(|p| format!(

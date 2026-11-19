@@ -62,6 +62,17 @@ frame. Use `ttx export --store <recording key> > recording.cast` to export
 the whole recording with the same permissions. Play either with
 `asciinema play recording.cast`.
 
+To reject a wrong boundary in the managed command history, take its command ID
+from `ttx commands --store`. Run the correction as root against the store
+index. The daemon applies it on its next index pass.
+
+```sh
+sudo "$PWD/target/release/ttx" assert --db /var/lib/ttx/index/index.sqlite reject COMMAND_ID
+```
+
+To undo it, use `retract ASSERTION_ID` with the same `--db` path and the
+assertion ID printed by `reject`.
+
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal bytes as they arrive. Use export for an asciicast.
 
