@@ -59,6 +59,28 @@ service Ttxd {
   // Queue a spool directory for mirroring after its proxy flushes.
   // Success means the daemon opened and queued it; copying runs separately.
   rpc QueueOwnedSpool(QueueOwnedSpoolRequest) returns (QueueOwnedSpoolReply);
+  // Persist a bounded range of an owned proxy's anonymous segment.
+  rpc CommitPrivateSegment(CommitPrivateSegmentRequest) returns (CommitPrivateSegmentReply);
+}
+
+message CommitPrivateSegmentRequest {
+  bytes recording = 1;
+  bytes segment = 2;
+  // Open, unlinked regular files in the authenticated peer. Keep both open
+  // through the reply. The byte counts describe append-only prefixes synced
+  // by the peer. Finish each sealed segment before sending its successor.
+  optional uint32 segment_fd = 3;
+  optional uint32 index_fd = 4;
+  uint64 segment_bytes = 5;
+  uint64 index_bytes = 6;
+}
+
+message CommitPrivateSegmentReply {
+  // Durable prefixes, each at most the requested length.
+  uint64 segment_bytes = 1;
+  uint64 index_bytes = 2;
+  // Retention has already retired this segment.
+  bool expired = 3;
 }
 
 message QueueOwnedSpoolRequest {

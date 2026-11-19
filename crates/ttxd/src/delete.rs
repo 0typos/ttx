@@ -31,6 +31,11 @@ impl Deleter {
         }
     }
 
+    /// Root of the store protected by the owned mirror lock.
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data
+    }
+
     /// Delete owned recording `id` of `owner` (whoever's it is, for root),
     /// as `by`: the ids removed, none when it already was. `id` is canonical
     /// (parsed), so it names one directory and no path.
@@ -92,11 +97,17 @@ impl Deleter {
             // deletion of it. Any process of the owner's at that pid this
             // boot counts (a reused pid only delays the deletion); the boot
             // is the spool's claim, which only its owner could get wrong.
-            let proxy = proxy_of(&dir);
-            if let Some((boot, pid, _)) = &proxy
+            let private =
+                crate::owned::private_owner(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let managed = private.is_some();
+            let proxy = private
+                .map(|owner| (owner.boot, owner.proxy.pid, owner.proxy.start))
+                .or_else(|| proxy_of(&dir));
+            if let Some((boot, pid, start)) = &proxy
                 && fs::read_to_string("/proc/sys/kernel/random/boot_id")
                     .is_ok_and(|b| b.trim() == boot)
                 && crate::live::uid_of(*pid) == Some(uid)
+                && (!managed || crate::live::start_ticks(*pid) == Some(*start))
             {
                 return Err(format!(
                     "its `ttx shell` (pid {pid}) is still running: exit it first"

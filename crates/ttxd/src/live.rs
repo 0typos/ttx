@@ -618,7 +618,12 @@ pub fn in_foreground(pid: u32) -> bool {
 /// When `pid` started, in clock ticks since boot: with the pid, which
 /// process it is (a reused pid starts later).
 pub fn start_ticks(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    read_start_ticks(Path::new(&format!("/proc/{pid}/stat")))
+}
+
+/// Read the process lifetime from a proc status path.
+pub(crate) fn read_start_ticks(path: &Path) -> Option<u64> {
+    let stat = fs::read_to_string(path).ok()?;
     let rest = stat.get(stat.rfind(')')? + 2..)?;
     rest.split_whitespace().nth(19)?.parse().ok()
 }

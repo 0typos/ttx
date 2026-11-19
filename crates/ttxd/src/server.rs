@@ -2,30 +2,36 @@
 //! its own tokio runtime, so the drain loop stays a plain blocking loop.
 
 use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
-    DeleteRecordingReply, DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest,
-    HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply,
-    ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply,
-    PreemptLockRequest, QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply,
-    ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest,
-    SearchStoreReply, SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
-    WatchHealthRequest, WatchLiveRequest,
+    CommitPrivateSegmentReply, CommitPrivateSegmentRequest, DeleteRecordingReply,
+    DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest, HealthNotice, IssueGrantRequest,
+    ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest,
+    ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest,
+    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
+    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
+    SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest,
+    WatchLiveRequest,
 };
 
 use ttx_frame::{Message, v1 as frame};
@@ -80,6 +86,17 @@ pub struct Tracking {
     pub search: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
+impl Tracking {
+    /// Resolve the configured executable for proxy authentication.
+    fn proxy_binary(&self) -> Result<PathBuf, Status> {
+        self.search
+            .as_ref()
+            .map(|(binary, _)| binary.clone())
+            .or_else(crate::indexer::default_binary)
+            .ok_or_else(|| Status::unavailable("this daemon has no configured ttx proxy binary"))
+    }
+}
+
 /// What a search child reads at most, and writes at most.
 const HISTORY_INPUT: usize = 8 << 20;
 const HISTORY_OUTPUT: usize = 4 << 20;
@@ -87,6 +104,7 @@ const HISTORY_OUTPUT: usize = 4 << 20;
 /// Concurrent history children and live subscribers have independent budgets.
 static HISTORY_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 static LIVE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+static PRIVATE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
 const HISTORY_PER_UID: usize = 2;
 const HISTORY_CHILDREN: usize = 6;
 const LIVE_PER_UID: usize = 2;
@@ -721,6 +739,95 @@ impl Service {
 
 #[tonic::async_trait]
 impl Ttxd for Service {
+    async fn commit_private_segment(
+        &self,
+        request: Request<CommitPrivateSegmentRequest>,
+    ) -> Result<Response<CommitPrivateSegmentReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer_pid = request
+            .extensions()
+            .get::<Peer>()
+            .and_then(|peer| peer.pid.as_ref().cloned())
+            .ok_or_else(|| Status::failed_precondition("private spooling needs SO_PEERPIDFD"))?;
+        let req = request.into_inner();
+        let id = |bytes: Vec<u8>| {
+            <[u8; 16]>::try_from(bytes)
+                .map(Id::from_bytes)
+                .map_err(|_| Status::invalid_argument("a private spool id is 16 bytes"))
+        };
+        let recording = id(req.recording)?;
+        let segment = id(req.segment)?;
+        let segment_fd = req
+            .segment_fd
+            .ok_or_else(|| Status::invalid_argument("missing segment descriptor"))?;
+        let index_fd = req
+            .index_fd
+            .ok_or_else(|| Status::invalid_argument("missing index descriptor"))?;
+        if req.segment_bytes == 0 && req.index_bytes > 0 {
+            return Err(Status::invalid_argument("an index needs segment bytes"));
+        }
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let binary = tracking.proxy_binary()?;
+        let deleter = Arc::clone(&tracking.deleter);
+        let slot = UserSlot::take(&PRIVATE_RUNNING, uid, 1, 4)
+            .ok_or_else(|| Status::resource_exhausted("too many private spool commits"))?;
+        let reply = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let start = crate::live::start_ticks(pid)
+                .ok_or_else(|| Status::permission_denied("the proxy has ended"))?;
+            let proxy = crate::grants::Proxy { pid, start };
+            require_configured_proxy(proxy, &binary)?;
+            let procfs =
+                std::fs::File::open(format!("/proc/{pid}")).map_err(private_spool_status)?;
+            require_live_peer(&peer_pid)?;
+            let source = crate::owned::PrivateSegment::open(
+                &procfs,
+                uid,
+                proxy,
+                segment,
+                (segment_fd, req.segment_bytes),
+                (index_fd, req.index_bytes),
+            )
+            .map_err(private_spool_status)?;
+            require_configured_proxy(proxy, &binary)?;
+            require_live_peer(&peer_pid)?;
+            let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map_err(private_spool_status)?
+                .trim()
+                .to_owned();
+            let owner = crate::owned::PrivateOwner { boot, proxy };
+            let data = deleter.data_dir();
+            let lock_mirror = || {
+                deleter
+                    .mirror
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            let bound = {
+                let _mirror = lock_mirror();
+                crate::owned::private_bound(data, uid, recording, &owner)
+                    .map_err(private_spool_status)?
+            };
+            if !bound {
+                if proxy_recording(proxy, uid, &binary)? != recording {
+                    return Err(Status::permission_denied(
+                        "the proxy owns another recording",
+                    ));
+                }
+                require_live_peer(&peer_pid)?;
+            }
+            let _mirror = lock_mirror();
+            crate::owned::commit_private(data, uid, &owner, recording, source)
+                .map_err(private_spool_status)
+        })
+        .await
+        .map_err(|_| Status::internal("private spool commit task failed"))??;
+        Ok(Response::new(reply))
+    }
+
     async fn queue_owned_spool(
         &self,
         request: Request<QueueOwnedSpoolRequest>,
@@ -795,16 +902,8 @@ impl Ttxd for Service {
             .tracking
             .as_ref()
             .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
-        let cred = request
-            .extensions()
-            .get::<tonic::transport::server::UdsConnectInfo>()
-            .and_then(|i| i.peer_cred)
-            .ok_or_else(|| Status::permission_denied("no peer credentials"))?;
+        let (uid, pid) = caller(&request)?;
         let req = request.into_inner();
-        let pid = cred
-            .pid()
-            .and_then(|p| u32::try_from(p).ok())
-            .ok_or_else(|| Status::permission_denied("no peer pid"))?;
         // Authorization happens in the drain loop, after it has seen the
         // caller's own exec, and with the live model it changes.
         let (done, result) = tokio::sync::oneshot::channel();
@@ -812,7 +911,7 @@ impl Ttxd for Service {
             .requests
             .send(TrackRequest {
                 pid,
-                uid: cred.uid(),
+                uid,
                 index: req.index,
                 expected_terminal: None,
                 tracked: req.tracked,
@@ -1170,12 +1269,7 @@ impl Ttxd for Service {
             .tracking
             .as_ref()
             .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
-        let binary = tracking
-            .search
-            .as_ref()
-            .map(|(binary, _)| binary.clone())
-            .or_else(crate::indexer::default_binary)
-            .ok_or_else(|| Status::unavailable("this daemon has no configured ttx proxy binary"))?;
+        let binary = tracking.proxy_binary()?;
         let slot = UserSlot::take(&LIVE_RUNNING, uid, LIVE_PER_UID, LIVE_STREAMS)
             .ok_or_else(|| Status::resource_exhausted("too many live observers"))?;
         let grants = Arc::clone(&self.grants);
@@ -1528,7 +1622,9 @@ pub fn spawn(
                         tracking,
                         grants,
                     }))
-                    .serve_with_incoming(UnixListenerStream::new(listener))
+                    .serve_with_incoming(
+                        UnixListenerStream::new(listener).map(|s| s.map(ApiSocket)),
+                    )
                     .await;
                 if let Err(e) = result {
                     eprintln!("ttxd: api server stopped: {e}");
@@ -1553,18 +1649,108 @@ impl Service {
     }
 }
 
+/// Connection credentials and the original peer's kernel process handle.
+#[derive(Clone)]
+struct Peer {
+    cred: Option<tokio::net::unix::UCred>,
+    pid: Option<Arc<OwnedFd>>,
+}
+
+struct ApiSocket(UnixStream);
+
+impl Connected for ApiSocket {
+    type ConnectInfo = Peer;
+
+    fn connect_info(&self) -> Peer {
+        let mut fd = -1;
+        let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the option writes a new pidfd into a writable c_int on success.
+        let result = unsafe {
+            libc::getsockopt(
+                self.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                (&raw mut fd).cast(),
+                &raw mut size,
+            )
+        };
+        Peer {
+            cred: self.0.peer_cred().ok(),
+            // SAFETY: a successful SO_PEERPIDFD returns ownership to the caller.
+            pid: (result == 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })),
+        }
+    }
+}
+
+impl AsyncRead for ApiSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ApiSocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// The pidfd is readable once the original socket peer has exited.
+fn require_live_peer(pid: &OwnedFd) -> Result<(), Status> {
+    let mut poll = libc::pollfd {
+        fd: pid.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll points to one initialized descriptor and does not wait.
+    if unsafe { libc::poll(&raw mut poll, 1, 0) } != 0 {
+        return Err(Status::permission_denied("the socket peer has ended"));
+    }
+    Ok(())
+}
+
 /// The caller's uid and pid, from its socket credentials.
 fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
     let cred = request
         .extensions()
-        .get::<tonic::transport::server::UdsConnectInfo>()
-        .and_then(|i| i.peer_cred)
+        .get::<Peer>()
+        .and_then(|peer| peer.cred)
         .ok_or_else(|| Status::permission_denied("no peer credentials"))?;
     let pid = cred
         .pid()
         .and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| Status::permission_denied("no peer pid"))?;
     Ok((cred.uid(), pid))
+}
+
+/// Translate private spool I/O outcomes without exposing peer paths.
+fn private_spool_status(error: std::io::Error) -> Status {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::PermissionDenied => Status::permission_denied("private spool access refused"),
+        ErrorKind::InvalidInput | ErrorKind::NotFound => {
+            Status::invalid_argument(error.to_string())
+        }
+        ErrorKind::QuotaExceeded | ErrorKind::StorageFull => {
+            Status::resource_exhausted(error.to_string())
+        }
+        _ => Status::unavailable(error.to_string()),
+    }
 }
 
 /// History with no grant is available to root and an attested keyboard owner.

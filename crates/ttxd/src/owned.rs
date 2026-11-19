@@ -12,12 +12,16 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use ttx_api::v1::CommitPrivateSegmentReply;
 use ttx_id::Id;
+use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
+
+use crate::grants::Proxy;
 
 /// The spool directory of the proxy `pid`, opened: `TTX_SPOOL`, else
 /// `$XDG_STATE_HOME/ttx/owned`, else `$HOME/.local/state/ttx/owned`, from
@@ -146,7 +150,11 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
             continue;
         };
         // Deleted: nothing comes back.
-        if ttx_log::tombstone::is_tombstoned(&dst.join(&terminal)) {
+        let recording = dst.join(&terminal);
+        if is_tombstoned(&recording)
+            || recording.join(PRIVATE_OWNER).exists()
+            || recording.join(PRIVATE_OWNER_TEMP).exists()
+        {
             continue;
         }
         let Ok(dir) = open_at(spool, Path::new(&entry.file_name()), libc::O_DIRECTORY) else {
@@ -282,6 +290,11 @@ fn same_tail(src: &mut File, to: &Path, have: u64) -> io::Result<bool> {
 /// What `dir` costs on disk (blocks plus a charge per file) and how many
 /// files it holds.
 fn du(dir: &Path) -> (u64, u64) {
+    spool_usage(dir, |m| m.blocks().saturating_mul(512))
+}
+
+/// Inventory a UID's files using the requested per-file byte measure.
+fn spool_usage(dir: &Path, size: impl Fn(&fs::Metadata) -> u64) -> (u64, u64) {
     let Ok(terminals) = fs::read_dir(dir) else {
         return (0, 0);
     };
@@ -292,7 +305,10 @@ fn du(dir: &Path) -> (u64, u64) {
         .flatten()
         .filter_map(|f| f.metadata().ok())
         .fold((0, 0), |(bytes, files), m| {
-            (bytes + m.blocks() * 512 + PER_FILE, files + 1)
+            (
+                bytes.saturating_add(size(&m)).saturating_add(PER_FILE),
+                files + 1,
+            )
         })
 }
 
@@ -305,6 +321,291 @@ const CAP: u64 = 8 << 30;
 const LOGGED_PER_UID: usize = 32;
 const PENDING_SPOOLS: usize = 128;
 const PENDING_PER_UID: usize = 16;
+
+const PRIVATE_OWNER: &str = ".private-owner";
+const PRIVATE_OWNER_TEMP: &str = ".private-owner.next";
+
+/// The daemon's durable binding of a private recording to its producer.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PrivateOwner {
+    pub boot: String,
+    pub proxy: Proxy,
+}
+
+/// Read the binding without interpreting any user-controlled segment contents.
+pub(crate) fn private_owner(dir: &Path) -> io::Result<Option<PrivateOwner>> {
+    let text = match fs::read_to_string(dir.join(PRIVATE_OWNER)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let fields: Vec<_> = text.split_whitespace().collect();
+    let [boot, pid, start] = fields.as_slice() else {
+        return Err(invalid("invalid private spool owner"));
+    };
+    let pid = pid
+        .parse::<u32>()
+        .ok()
+        .filter(|&pid| pid != 0)
+        .ok_or_else(|| invalid("invalid private spool PID"))?;
+    let start = start
+        .parse()
+        .map_err(|_| invalid("invalid private spool process start"))?;
+    Ok(Some(PrivateOwner {
+        boot: (*boot).to_owned(),
+        proxy: Proxy { pid, start },
+    }))
+}
+
+/// Check a durable binding while the caller holds the owned mirror lock.
+pub(crate) fn private_bound(
+    data: &Path,
+    uid: u32,
+    recording: Id,
+    owner: &PrivateOwner,
+) -> io::Result<bool> {
+    let dir = store_dir(data, uid).join(recording.to_string());
+    if !no_links(data, &dir) || is_tombstoned(&dir) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    match private_owner(&dir)? {
+        Some(ref existing) if existing != owner => {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        }
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// A bounded prefix of one pinned anonymous file.
+struct PrivateRange {
+    file: File,
+    len: u64,
+}
+
+/// The data and seek index of one producer-synced private segment.
+pub(crate) struct PrivateSegment {
+    id: Id,
+    data: PrivateRange,
+    index: PrivateRange,
+}
+
+impl PrivateSegment {
+    /// Read the authenticated proxy's two descriptors without following peer paths.
+    pub(crate) fn open(
+        procfs: &File,
+        uid: u32,
+        proxy: Proxy,
+        id: Id,
+        data: (u32, u64),
+        index: (u32, u64),
+    ) -> io::Result<Self> {
+        let process = fd_path(procfs);
+        let authenticate = || {
+            if crate::live::read_uid(&process.join("status")) != Some(uid)
+                || crate::live::read_start_ticks(&process.join("stat")) != Some(proxy.start)
+            {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok(())
+        };
+        authenticate()?;
+        let data = private_range(&process, uid, data)?;
+        let index = private_range(&process, uid, index)?;
+        authenticate()?;
+        let a = data.file.metadata()?;
+        let b = index.file.metadata()?;
+        if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+            return Err(invalid(
+                "the private segment and index must be separate files",
+            ));
+        }
+        Ok(Self { id, data, index })
+    }
+}
+
+/// Pin the exact file, then verify its type before reopening it for reads.
+fn private_range(process: &Path, uid: u32, (fd, len): (u32, u64)) -> io::Result<PrivateRange> {
+    let pinned = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(process.join("fd").join(fd.to_string()))?;
+    let validate = |file: &File| -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 0 || meta.uid() != uid {
+            return Err(invalid(
+                "a private spool descriptor must be an unlinked regular file of the peer's UID",
+            ));
+        }
+        if len > meta.len() {
+            return Err(invalid("the private spool prefix exceeds the source"));
+        }
+        Ok(())
+    };
+    validate(&pinned)?;
+    let file = File::open(fd_path(&pinned))?;
+    validate(&file)?;
+    Ok(PrivateRange { file, len })
+}
+
+/// Commit at most one copy budget while the caller holds the owned mirror lock.
+pub(crate) fn commit_private(
+    data: &Path,
+    uid: u32,
+    owner: &PrivateOwner,
+    recording: Id,
+    segment: PrivateSegment,
+) -> io::Result<CommitPrivateSegmentReply> {
+    let user_dir = store_dir(data, uid);
+    let dir = user_dir.join(recording.to_string());
+    if !no_links(data, &dir) || is_tombstoned(&dir) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let existing_owner = private_owner(&dir)?;
+    match &existing_owner {
+        Some(existing) if existing != owner => {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        None if dir.exists() && !can_claim_empty(&dir)? => {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        _ => {}
+    }
+    let seg_path = dir.join(format!("{}.seg", segment.id));
+    let idx_path = dir.join(format!("{}.idx", segment.id));
+    if expired_marker(&seg_path).exists() {
+        return Ok(CommitPrivateSegmentReply {
+            expired: true,
+            ..Default::default()
+        });
+    }
+    let seg_have = target_len(&seg_path)?;
+    let idx_have = target_len(&idx_path)?;
+    let seg_growth = segment.data.len.saturating_sub(seg_have.unwrap_or(0));
+    let idx_growth = segment.index.len.saturating_sub(idx_have.unwrap_or(0));
+    let new_files = u64::from(existing_owner.is_none())
+        + u64::from(seg_have.is_none() && seg_growth > 0)
+        + u64::from(idx_have.is_none() && idx_growth > 0);
+    let (held, files) = spool_usage(&user_dir, |m| m.len().max(m.blocks().saturating_mul(512)));
+    let overhead = new_files * (PER_FILE + 4096) + 8192;
+    let budget = BUDGET.min(CAP.saturating_sub(held).saturating_sub(overhead));
+    if files.saturating_add(new_files) > MAX_FILES
+        || (budget == 0 && (new_files > 0 || seg_growth > 0 || idx_growth > 0))
+    {
+        return Err(io::Error::from(io::ErrorKind::QuotaExceeded));
+    }
+    if existing_owner.is_none() {
+        bind_private(&dir, owner)?;
+    }
+
+    let data_len = segment.data.len;
+    let index_len = if seg_growth <= budget {
+        segment.index.len
+    } else {
+        segment.index.len.min(idx_have.unwrap_or(0))
+    };
+    let (segment_bytes, copied) =
+        commit_range(segment.data, &seg_path, seg_have, data_len, budget)?;
+    let (index_bytes, _) = commit_range(
+        segment.index,
+        &idx_path,
+        idx_have,
+        index_len,
+        budget - copied,
+    )?;
+    for ancestor in [&dir, &user_dir, &data.join("owned"), data] {
+        File::open(ancestor)?.sync_all()?;
+    }
+    Ok(CommitPrivateSegmentReply {
+        segment_bytes,
+        index_bytes,
+        expired: false,
+    })
+}
+
+/// A crashed first bind may leave only its temporary marker.
+fn can_claim_empty(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != PRIVATE_OWNER_TEMP || !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Write the binding before copying any segment or index bytes.
+fn bind_private(dir: &Path, owner: &PrivateOwner) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let pending = dir.join(PRIVATE_OWNER_TEMP);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pending)?;
+    writeln!(
+        file,
+        "{} {} {}",
+        owner.boot, owner.proxy.pid, owner.proxy.start
+    )?;
+    file.sync_all()?;
+    fs::rename(pending, dir.join(PRIVATE_OWNER))?;
+    File::open(dir)?.sync_all()
+}
+
+/// Check a destination by name before appending to it.
+fn target_len(path: &Path) -> io::Result<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+        Ok(_) => Err(invalid("private spool destination is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sync even a retry whose bytes were already copied by an earlier request.
+fn commit_range(
+    mut src: PrivateRange,
+    path: &Path,
+    have: Option<u64>,
+    limit: u64,
+    budget: u64,
+) -> io::Result<(u64, u64)> {
+    let current = have.unwrap_or(0);
+    let checked = current.min(limit);
+    if checked > 0 && !same_tail(&mut src.file, path, checked)? {
+        return Err(invalid("private spool prefix changed"));
+    }
+    let wanted = limit.saturating_sub(current).min(budget);
+    if have.is_none() && wanted == 0 {
+        return Ok((0, 0));
+    }
+    let mut dst = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if wanted > 0 {
+        src.file.seek(SeekFrom::Start(current))?;
+        let copied = io::copy(&mut src.file.take(wanted), &mut dst)?;
+        if copied != wanted {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "private spool source shrank",
+            ));
+        }
+    }
+    dst.sync_data()?;
+    Ok(((current + wanted).min(limit), wanted))
+}
+
+/// Report a malformed spool or descriptor without echoing peer-supplied data.
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
 
 /// A spool directory's device, inode, and owner.
 type SpoolKey = (u64, u64, u32);
@@ -475,6 +776,95 @@ mod tests {
     /// Open a fixture spool before exercising the descriptor-based mirror.
     fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
         super::mirror(&File::open(src)?, dst, uid, budget, cap)
+    }
+
+    #[test]
+    fn private_commits_acknowledge_only_durable_requested_prefixes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let anon = || {
+            OpenOptions::new()
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_TMPFILE)
+                .open(tmp.path())
+                .expect("anonymous file")
+        };
+        let (mut data, mut index) = (anon(), anon());
+        let (recording, segment) = (Id::now(), Id::now());
+        let pid = std::process::id();
+        let owner = PrivateOwner {
+            boot: "test-boot".into(),
+            proxy: Proxy {
+                pid,
+                start: crate::live::start_ticks(pid).expect("process start"),
+            },
+        };
+        data.set_len(BUDGET).expect("make a sparse segment");
+        data.seek(SeekFrom::End(0)).expect("seek");
+        data.write_all(b"tail").expect("segment tail");
+        index.write_all(b"index").expect("index");
+        let data_fd = data.as_raw_fd() as u32;
+        let index_fd = index.as_raw_fd() as u32;
+        let procfs = File::open(format!("/proc/{pid}")).expect("process directory");
+        let open = |data_len, index_len| {
+            PrivateSegment::open(
+                &procfs,
+                me(),
+                owner.proxy,
+                segment,
+                (data_fd, data_len),
+                (index_fd, index_len),
+            )
+        };
+        let named = File::create(tmp.path().join("named")).expect("named file");
+        for bad_fd in [data_fd, named.as_raw_fd() as u32] {
+            assert!(
+                PrivateSegment::open(
+                    &procfs,
+                    me(),
+                    owner.proxy,
+                    segment,
+                    (data_fd, 1),
+                    (bad_fd, 0)
+                )
+                .is_err()
+            );
+        }
+        assert!(open(BUDGET + 5, 5).is_err());
+
+        let commit = |source| commit_private(tmp.path(), me(), &owner, recording, source);
+        let dir = store_dir(tmp.path(), me()).join(recording.to_string());
+        let idx_path = dir.join(format!("{segment}.idx"));
+        let first = commit(open(BUDGET + 4, 5).expect("source")).expect("partial commit");
+        assert_eq!((first.segment_bytes, first.index_bytes), (BUDGET, 0));
+        assert!(!idx_path.exists());
+
+        let short = open(BUDGET + 4, 5).expect("source before shrink");
+        data.set_len(BUDGET + 2).expect("shrink source");
+        assert_eq!(
+            commit(short).expect_err("early EOF").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(!idx_path.exists());
+        data.seek(SeekFrom::Start(BUDGET))
+            .expect("seek back to tail");
+        data.write_all(b"tail").expect("restore segment tail");
+
+        let full = commit(open(BUDGET + 4, 5).expect("source")).expect("remaining commit");
+        assert_eq!((full.segment_bytes, full.index_bytes), (BUDGET + 4, 5));
+        let stale = commit(open(BUDGET, 0).expect("source")).expect("old watermark");
+        assert_eq!((stale.segment_bytes, stale.index_bytes), (BUDGET, 0));
+        assert_eq!(fs::read(&idx_path).expect("stored index"), b"index");
+
+        let seg_path = dir.join(format!("{segment}.seg"));
+        fs::remove_file(&seg_path).expect("remove retired segment");
+        fs::write(expired_marker(&seg_path), b"retention").expect("retire segment");
+        assert!(
+            commit(open(BUDGET + 4, 5).expect("source"))
+                .expect("retirement")
+                .expired
+        );
+        assert!(!seg_path.exists());
     }
 
     #[test]
