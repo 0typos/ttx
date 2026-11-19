@@ -171,6 +171,11 @@ fn main() -> anyhow::Result<()> {
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
             pending_spools: Arc::clone(&pending_spools),
+            private_watches: Arc::new(owned::PrivateWatches::new(
+                Arc::clone(&deleter),
+                Arc::clone(&health),
+                boot_id.clone(),
+            )),
             open: store.open_ids(),
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),

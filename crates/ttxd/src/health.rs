@@ -172,6 +172,15 @@ impl Health {
         self.flush_at(Instant::now());
     }
 
+    /// Notify users without exposing the recording or its owner.
+    pub(crate) fn proxy_interrupted(&self) {
+        self.emit(
+            "proxy-interrupted",
+            1,
+            "An owned recording ended before its proxy confirmed completion. Its uncommitted tail may be missing.",
+        );
+    }
+
     fn flush_at(&self, now: Instant) {
         let mut logged = Vec::new();
         {

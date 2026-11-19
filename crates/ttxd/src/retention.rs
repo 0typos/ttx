@@ -296,11 +296,7 @@ fn evict(
             match owned::close_ended_private(&dir, boot.trim()) {
                 Ok(true) => {
                     if let Some(health) = health {
-                        health.emit(
-                            "proxy-interrupted",
-                            1,
-                            "An owned recording ended before its proxy confirmed completion. Its uncommitted tail may be missing.",
-                        );
+                        health.proxy_interrupted();
                     }
                 }
                 Ok(false) => {}

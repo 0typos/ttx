@@ -13,17 +13,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use tokio::io::{Interest, unix::AsyncFd};
+use tokio::sync::Semaphore;
 use ttx_api::v1::CommitPrivateSegmentReply;
 use ttx_id::Id;
 use ttx_log::tombstone::{
     PRIVATE_CLOSED, PRIVATE_INTERRUPTED, expired_marker, is_tombstoned, no_links,
 };
 
+use crate::delete::Deleter;
 use crate::grants::Proxy;
+use crate::health::Health;
 use crate::live;
 
 /// The spool directory of the proxy `pid`, opened: `TTX_SPOOL`, else
@@ -335,6 +340,225 @@ pub(crate) struct PrivateOwner {
     pub proxy: Proxy,
 }
 
+/// Bounded process handles for managed recordings that can still be written.
+pub(crate) struct PrivateWatches {
+    active: Mutex<HashSet<(u32, Id)>>,
+    finalize: Semaphore,
+    deleter: Arc<Deleter>,
+    health: Arc<Health>,
+    boot: String,
+}
+
+impl PrivateWatches {
+    /// Watch producers of recordings in this daemon's store.
+    pub(crate) fn new(deleter: Arc<Deleter>, health: Arc<Health>, boot: String) -> Self {
+        Self {
+            active: Mutex::default(),
+            finalize: Semaphore::new(1),
+            deleter,
+            health,
+            boot,
+        }
+    }
+
+    /// Restore active and interrupted bindings once when the API starts.
+    pub(crate) fn restore(self: &Arc<Self>) {
+        let watches = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let data = watches.deleter.data_dir();
+            let root = data.join("owned");
+            if !no_links(data, &root) {
+                return;
+            }
+            for user in directories(&root) {
+                let Some(uid) = user
+                    .file_name()
+                    .and_then(|n| n.to_str()?.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if user != store_dir(data, uid) {
+                    continue;
+                }
+                for dir in directories(&user) {
+                    let Some(id) = dir.file_name().and_then(|n| n.to_str()?.parse::<Id>().ok())
+                    else {
+                        continue;
+                    };
+                    if dir != user.join(id.to_string())
+                        || dir.join(PRIVATE_CLOSED).exists()
+                        || is_tombstoned(&dir)
+                    {
+                        continue;
+                    }
+                    let Ok(Some(owner)) = private_owner(&dir) else {
+                        continue;
+                    };
+                    if owner.boot == watches.boot
+                        && let Some(fd) = open_producer(&owner.proxy)
+                    {
+                        if producer_exited(&fd).is_ok_and(|ended| ended) {
+                            watches.interrupt(uid, id, &owner);
+                        } else {
+                            watches.watch(uid, id, owner, &fd);
+                        }
+                        continue;
+                    }
+                    if private_lifetime_ended(&owner, &watches.boot).is_ok_and(|ended| ended) {
+                        watches.interrupt(uid, id, &owner);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Watch the exact kernel process handle once per bound recording.
+    pub(crate) fn watch(self: &Arc<Self>, uid: u32, id: Id, owner: PrivateOwner, pidfd: &OwnedFd) {
+        const MAX: usize = 512;
+        const PER_UID: usize = 64;
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (uid, id);
+        if active.contains(&key)
+            || active.len() >= MAX
+            || active.iter().filter(|(who, _)| *who == uid).count() >= PER_UID
+        {
+            return;
+        }
+        let Ok(pidfd) = pidfd.try_clone() else { return };
+        active.insert(key);
+        drop(active);
+        let slot = WatchSlot {
+            watches: Arc::clone(self),
+            key,
+        };
+        tokio::spawn(async move {
+            if wait_for_exit(pidfd).await.is_err() {
+                return;
+            }
+            let Ok(_permit) = slot.watches.finalize.acquire().await else {
+                return;
+            };
+            let watches = Arc::clone(&slot.watches);
+            let _ = tokio::task::spawn_blocking(move || watches.interrupt(uid, id, &owner)).await;
+        });
+    }
+
+    /// Fence late commits before reporting an exact producer's interruption.
+    fn interrupt(&self, uid: u32, id: Id, owner: &PrivateOwner) {
+        let data = self.deleter.data_dir();
+        let dir = store_dir(data, uid).join(id.to_string());
+        let result = {
+            let _mirror = self
+                .deleter
+                .mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !no_links(data, &dir) || is_tombstoned(&dir) || dir.join(PRIVATE_CLOSED).exists() {
+                return;
+            }
+            private_owner(&dir).and_then(|bound| {
+                if bound.as_ref() != Some(owner) {
+                    return Ok(false);
+                }
+                seal_private(&dir, PRIVATE_INTERRUPTED).map(|()| true)
+            })
+        };
+        match result {
+            Ok(true) => self.health.proxy_interrupted(),
+            Ok(false) => {}
+            Err(error) => eprintln!("ttxd: cannot close {}: {error}", dir.display()),
+        }
+    }
+}
+
+/// Release a watch slot on exit, failure, or cancellation.
+struct WatchSlot {
+    watches: Arc<PrivateWatches>,
+    key: (u32, Id),
+}
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        self.watches
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+/// Open a process handle only when the stored start time still matches.
+fn open_producer(proxy: &Proxy) -> Option<OwnedFd> {
+    if live::start_ticks(proxy.pid) != Some(proxy.start) {
+        return None;
+    }
+    // SAFETY: pidfd_open takes only a process id and flags.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, proxy.pid, 0u32) };
+    let fd = i32::try_from(fd).ok().filter(|&fd| fd >= 0)?;
+    // SAFETY: pidfd_open returned a fresh descriptor on success.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    (live::start_ticks(proxy.pid) == Some(proxy.start)).then_some(fd)
+}
+
+/// A ready pidfd can also report errors. Only exit events prove death.
+pub(crate) fn producer_exited(pidfd: &OwnedFd) -> io::Result<bool> {
+    let mut event = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: event is one initialized poll descriptor and the call cannot wait.
+        if unsafe { libc::poll(&raw mut event, 1, 0) } >= 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    if event.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(io::Error::other("private producer pidfd is unavailable"));
+    }
+    Ok(event.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+}
+
+/// Wait for the process to exit, including an exit followed by delayed reaping.
+async fn wait_for_exit(pidfd: OwnedFd) -> io::Result<()> {
+    AsyncFd::with_interest(pidfd, Interest::READABLE)?
+        .async_io(Interest::READABLE, |pidfd| {
+            if producer_exited(pidfd)? {
+                return Ok(());
+            }
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        })
+        .await
+}
+
+/// Check an exact lifetime during a sweep, even if a persistent watch was unavailable.
+fn private_lifetime_ended(owner: &PrivateOwner, boot: &str) -> io::Result<bool> {
+    if owner.boot != boot {
+        return Ok(true);
+    }
+    if let Some(fd) = open_producer(&owner.proxy) {
+        return producer_exited(&fd);
+    }
+    live::lifetime_ended(owner.proxy.pid, owner.proxy.start)
+}
+
+/// List real directories without following links.
+fn directories(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+}
+
 /// Read the binding without interpreting any user-controlled segment contents.
 pub(crate) fn private_owner(dir: &Path) -> io::Result<Option<PrivateOwner>> {
     let text = match fs::read_to_string(dir.join(PRIVATE_OWNER)) {
@@ -369,7 +593,7 @@ pub(crate) fn close_ended_private(dir: &Path, boot: &str) -> io::Result<bool> {
     let Some(owner) = private_owner(dir)? else {
         return Ok(false);
     };
-    if owner.boot == boot && !live::lifetime_ended(owner.proxy.pid, owner.proxy.start)? {
+    if !private_lifetime_ended(&owner, boot)? {
         return Ok(false);
     }
     seal_private(dir, PRIVATE_INTERRUPTED)?;
@@ -864,6 +1088,70 @@ mod tests {
         assert!(finish_private(tmp.path(), me(), crashed_id, &owner).is_err());
         assert_eq!(
             fs::read(crashed.join(PRIVATE_CLOSED)).expect("sealed"),
+            PRIVATE_INTERRUPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pidfd_seals_a_recording_before_the_producer_is_reaped() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().expect("store");
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("live producer");
+        let pid = child.id();
+        let owner = PrivateOwner {
+            boot: "test-boot".into(),
+            proxy: Proxy {
+                pid,
+                start: live::start_ticks(pid).expect("start time"),
+            },
+        };
+        let health = Arc::new(Health::new("test".into()));
+        let watches = Arc::new(PrivateWatches::new(
+            Arc::new(Deleter::new(tmp.path().to_owned())),
+            Arc::clone(&health),
+            owner.boot.clone(),
+        ));
+        let id = Id::from_u128(1);
+        let dir = store_dir(tmp.path(), me()).join(id.to_string());
+        bind_private(&dir, &owner).expect("bound");
+        let fd = open_producer(&owner.proxy).expect("pidfd");
+        watches.watch(me(), id, owner, &fd);
+        drop(child.stdin.take());
+
+        let noticed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = health.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if health
+                    .after(0)
+                    .0
+                    .iter()
+                    .any(|n| n.kind == "proxy-interrupted")
+                {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await;
+        let owner = private_owner(&dir).expect("read binding").expect("bound");
+        let ended_on_sweep = private_lifetime_ended(&owner, "test-boot");
+        assert!(
+            child
+                .wait()
+                .expect("reap after waiting for notice")
+                .success()
+        );
+        noticed.expect("notice before reap");
+        assert!(ended_on_sweep.expect("sweep can see the unreaped producer's exit"));
+        assert_eq!(
+            fs::read(dir.join(PRIVATE_CLOSED)).expect("interruption"),
             PRIVATE_INTERRUPTED
         );
     }

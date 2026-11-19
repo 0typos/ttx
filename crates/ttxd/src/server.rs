@@ -79,6 +79,8 @@ pub struct Tracking {
     pub deleter: Arc<crate::delete::Deleter>,
     /// Closed owned spools waiting for the mirror worker.
     pub pending_spools: Arc<crate::owned::PendingSpools>,
+    /// Process watches for managed recordings.
+    pub private_watches: Arc<crate::owned::PrivateWatches>,
     /// The recordings the store may still write: never deleted.
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Capture-health notices.
@@ -768,6 +770,7 @@ impl Ttxd for Service {
             .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
         let binary = tracking.proxy_binary()?;
         let deleter = Arc::clone(&tracking.deleter);
+        let watches = Arc::clone(&tracking.private_watches);
         let slot = UserSlot::take(&PRIVATE_RUNNING, uid, 1, 4)
             .ok_or_else(|| Status::resource_exhausted("too many private spool commits"))?;
         let reply = tokio::task::spawn_blocking(move || {
@@ -809,9 +812,15 @@ impl Ttxd for Service {
                 }
                 require_live_peer(&peer_pid)?;
             }
-            let _mirror = lock_mirror();
-            crate::owned::commit_private(data, uid, &owner, recording, source)
-                .map_err(private_spool_status)
+            let mirror = lock_mirror();
+            let result = crate::owned::commit_private(data, uid, &owner, recording, source);
+            let bound = result.is_ok()
+                || crate::owned::private_bound(data, uid, recording, &owner).unwrap_or(false);
+            drop(mirror);
+            if bound {
+                watches.watch(uid, recording, owner, &peer_pid);
+            }
+            result.map_err(private_spool_status)
         })
         .await
         .map_err(|_| Status::internal("private spool commit task failed"))??;
@@ -1657,6 +1666,9 @@ pub fn spawn(
                         return;
                     }
                 };
+                if let Some(t) = &tracking {
+                    t.private_watches.restore();
+                }
                 let result = tonic::transport::Server::builder()
                     .add_service(TtxdServer::new(Service {
                         live,
@@ -1754,13 +1766,7 @@ impl AsyncWrite for ApiSocket {
 
 /// The pidfd is readable once the original socket peer has exited.
 fn require_live_peer(pid: &OwnedFd) -> Result<(), Status> {
-    let mut poll = libc::pollfd {
-        fd: pid.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: poll points to one initialized descriptor and does not wait.
-    if unsafe { libc::poll(&raw mut poll, 1, 0) } != 0 {
+    if !crate::owned::producer_exited(pid).is_ok_and(|ended| !ended) {
         return Err(Status::permission_denied("the socket peer has ended"));
     }
     Ok(())
