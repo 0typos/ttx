@@ -7,7 +7,7 @@ Status: approved by the user 2026-09-09 with three changes (0typos repository, a
 | Phase | Goal | Exit |
 |---|---|---|
 | 0. Spikes | Answer E1 through E9 with disposable code | Results recorded in DISCOVERY.md; no decision contradicted, or the contradicted decision reopened |
-| 1. MVP-0 | Decision 21: observed capture, proxy with input-source tags and arbiter, rendered text with crude search, marker and Enter boundaries, minimal derived commands with assertion-based correction, `untrack` | Two weeks of daily use by the user; DW-1 reviewed; acceptance criteria 1, 2 (untrack), 5, 6 (daemon crash), 9 |
+| 1. MVP-0 | Decision 21: observed capture, proxy with input-source tags and arbiter, rendered text with crude search, marker and Enter boundaries, minimal derived commands with assertion-based correction, `untrack` | DW-1 correction and rebuild reviewed, acceptance criteria 1, 2 (untrack), 5, 6 (daemon crash), 9 |
 | 2. Full MVP | Everything in DELIVERABLES.md section 14 | All nine acceptance criteria |
 | 3. Fleet foundations | Shipper from the local logs, signed grants, cross-host ids exercised | Deferred; not planned in detail here |
 

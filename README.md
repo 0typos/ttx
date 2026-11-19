@@ -8,7 +8,7 @@ results are derived from that evidence with their provenance attached. History
 is searchable across every terminal, and any recording plays back through
 asciinema.
 
-The interactive E5 comparison and two weeks of daily use remain open.
+The interactive E5 comparison and the DW-1 boundary-correction review remain open.
 The design is in `DISCOVERY.md` (living model, decisions),
 `DELIVERABLES.md` (approved requirements), and `IMPLEMENTATION.md` (phases,
 build order, technology choices).
@@ -79,6 +79,8 @@ setup and working directory. Run `fish` in one and `ttx shell fish` in the
 other. Repeat the same editing, resize, job-control and application actions in
 both, including Vim, less, htop, sudo, SSH, tmux and Zellij. Record any visible
 or interactive difference alongside the E5 results in `DISCOVERY.md`.
+With the daemon stopped, set `TTX_SPOOL` to a user-owned directory in the
+proxied tab to save its recording locally.
 
 Run a build in a regular Kitty shell with shell integration enabled, then close
 that shell so the daemon can record its owner. From the checkout, use
@@ -104,10 +106,12 @@ sudo "$PWD/target/release/ttx" assert --db /var/lib/ttx/index/index.sqlite rejec
 To undo it, use `retract ASSERTION_ID` with the same `--db` path and the
 assertion ID printed by `reject`.
 
-After a week of daily use, search for an earlier build error from an
-unproxied Kitty shell. Check the command, terminal, time, directory,
-attribution, and replay in the result. At two weeks, record whether boundary
-correction felt natural and whether a rebuild preserved the correction (DW-1).
+Search for an earlier build error from an unproxied Kitty shell. Check the
+command, terminal, time, directory, attribution, and replay in the result.
+For a local DW-1 check, run `ttx index --db INDEX SPOOL` and get a command ID
+from `ttx commands --db INDEX`. Use the same `reject` and `retract` commands
+with `--db INDEX` as your user. Rebuild into a fresh database beside `INDEX`
+to pick up the same assertion log, then review how the correction felt.
 
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal bytes as they arrive. Use export for an asciicast.
