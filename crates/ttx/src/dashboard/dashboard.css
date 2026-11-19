@@ -5,14 +5,15 @@
   --ink: #edf6ff;
   --muted: #aebdce;
   --stroke: #394a5c;
-  --cyan: #7de8e7;
-  --amber: #ffcb79;
-  --pink: #f7a7c3;
+  --cyan: #63e9f0;
+  --yellow: #ffe168;
+  --magenta: #ff83db;
   font: 1rem/1.5 system-ui, sans-serif;
   color: var(--ink);
   background: var(--base);
 }
 * { box-sizing: border-box; }
+::selection { color: var(--base); background: var(--cyan); }
 body { margin: 0; }
 [hidden] { display: none !important; }
 .shell { max-width: 76rem; margin: auto; padding-inline: clamp(1rem, 4vw, 3rem); }
@@ -32,8 +33,9 @@ p { margin-block: .45rem; }
 code, strong, #store-path { font-family: ui-monospace, monospace; }
 code, td, .meta { overflow-wrap: anywhere; }
 #connection, #history-link { color: var(--cyan); }
-.error, .error-tone { color: var(--pink) !important; }
-.over-target { color: var(--amber); }
+.error, .error-tone { color: var(--magenta) !important; }
+.over-target, .command-time, #replay-time { color: var(--yellow); }
+#command-details-title, #replay-title { color: var(--magenta); }
 #unlock { max-width: 64rem; }
 #unlock label { margin-block: 1.2rem .45rem; display: block; }
 .copy-field { display: flex; align-items: stretch; gap: .5rem; max-width: 52rem; margin-block: .5rem; }
@@ -58,6 +60,10 @@ input[type=text] { display: block; width: 100%; min-width: 0; margin-top: .35rem
 input, button { font: inherit; accent-color: var(--cyan); }
 button { border: 1px solid transparent; border-radius: .4rem; padding: .58rem .8rem; background: var(--cyan); color: #0e2228; cursor: pointer; font-weight: 650; }
 button.secondary, #refresh { background: transparent; border-color: var(--stroke); color: var(--ink); }
+button.play-command, button.play-session, #terminal-replay {
+  color: var(--magenta);
+  border-color: color-mix(in srgb, var(--magenta) 45%, var(--stroke));
+}
 button.inspect { background: none; border: 0; padding: .15rem 0; text-align: left; color: var(--cyan); text-decoration: underline; overflow-wrap: anywhere; }
 #output-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 1rem; margin-top: 1rem; }
 .output-panel { min-width: 0; padding: 1rem; border: 1px solid var(--stroke); border-radius: .4rem; }
@@ -66,7 +72,7 @@ button.inspect { background: none; border: 0; padding: .15rem 0; text-align: lef
 button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
 form .toolbar { margin-top: .8rem; }
-.confirm { display: flex; align-items: start; gap: .45rem; color: var(--amber); }
+.confirm { display: flex; align-items: start; gap: .45rem; color: var(--yellow); }
 details { margin-top: 1rem; padding: .8rem 1rem; border-block-start: 1px solid var(--stroke); }
 summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .35rem 1rem; }
