@@ -513,9 +513,24 @@ mod tests {
         let mut proxy = Command::new("/bin/cat")
             .env("TTX_SPOOL", &src)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("proxy process");
+        // Wait for userspace before reading the child's procfs entries.
+        proxy
+            .stdin
+            .as_mut()
+            .expect("proxy stdin")
+            .write_all(b"x")
+            .expect("send probe");
+        let mut probe = [0];
+        proxy
+            .stdout
+            .as_mut()
+            .expect("proxy stdout")
+            .read_exact(&mut probe)
+            .expect("read probe");
+        assert_eq!(probe, *b"x");
         once(tmp.path(), &[proxy.id()], 0, &mut Default::default());
         drop(proxy.stdin.take());
         assert!(proxy.wait().expect("wait for proxy").success());
