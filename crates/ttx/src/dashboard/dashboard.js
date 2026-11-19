@@ -277,37 +277,81 @@ function invocation(item) {
   return JSON.stringify([item.recording, item.id]);
 }
 
-function commandEntries(id, commands) {
-  entries(id, commands, (item) => [
-    item.command ?? "Command text unavailable",
-    [timestamp(item.started_ms), item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
-      item.directory, id === "terminal-commands" ? null : item.recording].filter(Boolean).join(" · "),
-  ], (item) => item.id && item.recording ? () => openCommand(item) : null);
+function commandEntries(id, commands, keepExpanded = false) {
+  const list = byId(id);
+  const previous = new Map([...list.children].map(row => [row.dataset.invocation, row]));
+  const focused = document.activeElement;
+  const hadFocus = list.contains(focused);
+  let position = list.firstElementChild;
+  for (const item of commands) {
+    const key = invocation(item);
+    let row = previous.get(key);
+    if (!row) {
+      row = document.createElement("li");
+      row.className = "command-entry";
+      row.dataset.invocation = key;
+      const title = document.createElement("span");
+      title.className = "command-name";
+      const metadata = document.createElement("span");
+      metadata.className = "meta command-meta";
+      if (item.id && item.recording) {
+        const fold = document.createElement("details");
+        fold.className = "command-fold";
+        const summary = document.createElement("summary");
+        summary.append(title, metadata);
+        fold.append(summary);
+        fold.ontoggle = () => {
+          if (!fold.isConnected) return;
+          if (fold.open) openCommand(item, fold);
+          else if (row.hasAttribute("data-rotated")) {
+            outputPanels.delete(fold);
+            row.remove();
+            list.querySelector("summary")?.focus();
+          }
+        };
+        row.append(fold);
+      } else {
+        row.append(title, metadata);
+      }
+    }
+    row.removeAttribute("data-rotated");
+    row.querySelector(".command-name").textContent = item.command ?? "Command text unavailable";
+    row.querySelector(".command-meta").textContent = [
+      timestamp(item.started_ms), item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
+      item.directory, id === "terminal-commands" ? null : item.recording,
+    ].filter(Boolean).join(" · ");
+    previous.delete(key);
+    if (row !== position) list.insertBefore(row, position);
+    position = row.nextElementSibling;
+  }
+  for (const row of previous.values()) {
+    const fold = row.querySelector(".command-fold");
+    if (keepExpanded && fold?.open) {
+      row.setAttribute("data-rotated", "");
+    } else {
+      outputPanels.delete(fold);
+      row.remove();
+    }
+  }
+  if (hadFocus && document.activeElement !== focused) {
+    (list.contains(focused) ? focused : list.querySelector("summary"))?.focus({ preventScroll: true });
+  }
 }
 
 function entries(id, records, describe, action = () => null) {
   const list = typeof id === "string" ? byId(id) : id;
-  const focused = list.contains(document.activeElement) && document.activeElement.dataset.invocation;
-  let focusTarget;
   list.replaceChildren(...records.map((record) => {
     const item = document.createElement("li");
     const [name, meta] = describe(record);
     const inspect = action(record);
     const primary = inspect ? inspectButton(name, inspect) : document.createElement("span");
     primary.textContent = name;
-    if (inspect && record.id) {
-      item.classList.add("command-entry");
-      item.toggleAttribute("data-open", outputPanels.has(invocation(record)));
-      primary.dataset.invocation = invocation(record);
-      if (primary.dataset.invocation === focused) focusTarget = primary;
-    }
     const detail = document.createElement("span");
     detail.className = "meta";
     detail.textContent = meta;
     item.append(primary, detail);
     return item;
   }));
-  focusTarget?.focus({ preventScroll: true });
 }
 
 async function openTerminal(id, title, live, opener) {
@@ -412,7 +456,7 @@ function commandPage(list, status, older, filter, follow = false) {
         rows = data.commands;
       }
       const snapshot = JSON.stringify(rows);
-      if (snapshot !== previous) commandEntries(list, rows);
+      if (snapshot !== previous) commandEntries(list, rows, true);
       previous = snapshot;
       if (append || !loadedOlder) next = data.next;
       loadedOlder ||= append;
@@ -470,59 +514,31 @@ async function searchHistory(query) {
   }
 }
 
-function updateOutputCount() {
-  const count = outputPanels.size;
-  byId("command-details").hidden = count === 0;
-  label("output-count", `${count} open`);
-  for (const button of document.querySelectorAll("[data-invocation]")) {
-    button.parentElement.toggleAttribute("data-open", outputPanels.has(button.dataset.invocation));
+function openCommand(item, fold) {
+  let panel = outputPanels.get(fold);
+  if (!panel) {
+    const element = byId("output-template").content.firstElementChild.cloneNode(true);
+    panel = { fold, element, item, loaded: false, loading: false };
+    outputPanels.set(fold, panel);
+    element.querySelector(".command-time").textContent = commandTime(item);
+    element.querySelector(".play-command").onclick = () => openReplay(panel.item.recording, panel.item);
+    element.querySelector(".play-session").onclick = () => openReplay(panel.item.recording);
+    fold.append(element);
   }
-}
-
-function openCommand(item) {
-  const id = invocation(item);
-  const opened = outputPanels.get(id);
-  if (opened) {
-    opened.element.querySelector(".command-input").focus();
-    return;
-  }
-  const element = byId("output-template").content.firstElementChild.cloneNode(true);
-  const panel = { id, element, item, opener: document.activeElement, loaded: false, loading: false };
-  outputPanels.set(id, panel);
-  element.querySelector(".command-input").textContent = item.command ?? "Command text unavailable";
-  element.querySelector(".command-time").textContent = commandTime(item);
-  element.querySelector(".command-recording").textContent = `Session ${item.recording}`;
-  element.querySelector(".command-status").textContent = "Loading indexed output…";
-  element.querySelector(".close-output").onclick = () => closeCommand(panel);
-  element.querySelector(".play-command").onclick = () => openReplay(panel.item.recording, panel.item);
-  element.querySelector(".play-session").onclick = () => openReplay(panel.item.recording);
-  byId("output-panels").append(element);
-  updateOutputCount();
-  element.querySelector(".command-input").focus();
-  return refreshCommand(panel);
-}
-
-function closeCommand(panel) {
-  outputPanels.delete(panel.id);
-  panel.element.remove();
-  updateOutputCount();
-  const next = byId("output-panels").querySelector(".command-input");
-  const fallback = byId("history").hidden ? byId(activeTerminal ? "terminal-detail-title" : "session-title") : byId("search-query");
-  (panel.opener?.isConnected && !panel.opener.closest("[hidden]") ? panel.opener : next ?? fallback).focus();
+  if (!panel.loaded || !panel.item.ended) return refreshCommand(panel);
 }
 
 async function refreshCommand(panel) {
-  if (panel.loading || outputPanels.get(panel.id) !== panel) return;
+  if (panel.loading || outputPanels.get(panel.fold) !== panel) return;
   panel.loading = true;
   const { element, item } = panel;
   const recording = item.recording.split("/").map(encodeURIComponent).join("/");
   const status = element.querySelector(".command-status");
   try {
     const detail = await api(`/api/commands/${encodeURIComponent(item.id)}/${recording}`);
-    if (outputPanels.get(panel.id) !== panel) return;
+    if (outputPanels.get(panel.fold) !== panel) return;
     panel.item = detail;
     panel.loaded = true;
-    element.querySelector(".command-input").textContent = detail.command ?? "Command text unavailable";
     element.querySelector(".command-time").textContent = commandTime(detail);
     element.querySelector(".play-command").hidden = !detail.ended;
     status.textContent = detail.output
@@ -535,7 +551,7 @@ async function refreshCommand(panel) {
     exportHelp.hidden = !detail.ended;
     exportHelp.querySelector("code").textContent = `ttx export --store ${detail.recording} --command ${detail.id} > command.cast`;
   } catch (error) {
-    if (outputPanels.get(panel.id) !== panel) return;
+    if (outputPanels.get(panel.fold) !== panel) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     if (error.status === 404) {
       element.querySelector(".command-output").replaceChildren();
@@ -558,7 +574,9 @@ async function refreshOutputs(force) {
       const refreshAll = forceOutputRefresh;
       forceOutputRefresh = false;
       for (const panel of [...outputPanels.values()]) {
-        if (refreshAll || !panel.loaded || !panel.item.ended) await refreshCommand(panel);
+        if (panel.fold.open && (refreshAll || (!panel.fold.closest("[hidden]") && (!panel.loaded || !panel.item.ended)))) {
+          await refreshCommand(panel);
+        }
       }
     } while (forceOutputRefresh);
   } finally {
@@ -575,11 +593,10 @@ function showView(focus = false) {
     else link.removeAttribute("aria-current");
   }
   const inspector = byId(view === "history" ? "search-inspector" : "session-inspector");
-  if (byId("command-details").parentElement !== inspector) {
-    inspector.append(byId("command-details"), byId("replay"));
-  }
+  if (byId("replay").parentElement !== inspector) inspector.append(byId("replay"));
   if (view === "storage") closeReplay(false);
   if (focus) {
+    refreshOutputs(false);
     byId(view).querySelector("h1").focus({ preventScroll: true });
     window.scrollTo(0, 0);
   }
@@ -646,8 +663,7 @@ function lock(message = "") {
   renderRecordings();
   byId("terminal-detail").hidden = true;
   outputPanels.clear();
-  byId("output-panels").replaceChildren();
-  byId("command-details").hidden = true;
+  for (const id of ["terminal-commands", "history-commands", "commands"]) commandEntries(id, []);
   byId("dashboard").hidden = true;
   byId("dashboard-nav").hidden = true;
   byId("session-placeholder").hidden = false;
@@ -818,6 +834,7 @@ byId("close-terminal").addEventListener("click", () => {
   activeTerminal = terminalPage = null;
   terminalRequest++;
   byId("terminal-detail").hidden = true;
+  commandEntries("terminal-commands", []);
   byId("session-placeholder").hidden = false;
   markSession();
   const buttons = [opener, ...document.querySelectorAll(".session-row")];

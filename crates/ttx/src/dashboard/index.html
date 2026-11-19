@@ -94,27 +94,18 @@
             </div>
           </section>
           <div id="session-inspector">
-            <section class="inspector-section" id="command-details" aria-labelledby="command-details-title" hidden>
-              <div class="section-heading"><h2 id="command-details-title">Command output</h2><span id="output-count" class="meta"></span></div>
-              <div id="output-panels"></div>
-              <template id="output-template">
-                <article class="output-panel">
-                  <div class="section-heading">
-                    <h3 class="command-input" tabindex="-1"></h3>
-                    <button class="secondary close-output" type="button">Close output</button>
-                  </div>
-                  <p class="command-time meta"></p>
-                  <p class="command-recording meta"></p>
-                  <p class="command-status" role="status"></p>
-                  <pre class="command-output" hidden></pre>
-                  <div class="toolbar">
-                    <button class="secondary play-command" type="button" hidden>Replay command</button>
-                    <button class="secondary play-session" type="button">Replay session from start</button>
-                  </div>
-                  <details class="command-export" hidden><summary>Export from the CLI</summary><code></code></details>
-                </article>
-              </template>
-            </section>
+            <template id="output-template">
+              <div class="command-body">
+                <p class="command-time meta"></p>
+                <p class="command-status" role="status">Loading indexed output…</p>
+                <pre class="command-output" hidden></pre>
+                <div class="toolbar">
+                  <button class="secondary play-command" type="button" hidden>Replay command</button>
+                  <button class="secondary play-session" type="button">Replay session from start</button>
+                </div>
+                <details class="command-export" hidden><summary>Export from the CLI</summary><code></code></details>
+              </div>
+            </template>
             <section class="inspector-section replay-panel" id="replay" aria-labelledby="replay-title" hidden>
               <div class="section-heading"><h2 id="replay-title" tabindex="-1">Terminal replay</h2><button id="close-replay" class="secondary" type="button">Close replay</button></div>
               <p id="replay-time" class="meta"></p>

@@ -149,7 +149,7 @@ Open it in a browser session you trust.
 session to open its commands in the adjacent workspace. An open active
 session follows foreground activity over the WebSocket and refreshes
 history when the index commits new entries, normally once a minute.
-Select several commands to compare their outputs side by side. Use
+Expand commands to inspect output inline. Multiple commands can stay open. Use
 **Search** for cross-session queries and **Storage** for retention
 settings and capture notices. The latest eight system commands are at
 the bottom of **Sessions**.
