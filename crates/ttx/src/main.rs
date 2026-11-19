@@ -143,6 +143,9 @@ fn main() -> anyhow::Result<()> {
     if args.first().is_some_and(|a| a == "__export") {
         return export::export_child(&args[1..]);
     }
+    if args.first().is_some_and(|a| a == "__export-command") {
+        return export::command_child(&args[1..]);
+    }
     if args.first().is_some_and(|a| a == "run") {
         let code = submit::run(&args[1..])?;
         std::process::exit(code);

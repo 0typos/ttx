@@ -14,11 +14,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use ttx_api::v1::ExportStoreRequest;
+use ttx_api::v1::{ExportCommandRequest, ExportStoreChunk, ExportStoreRequest};
 use ttx_frame::v1::{Time, frame::Body};
 use ttx_id::Id;
 use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED, is_tombstoned};
-use ttx_log::{ReadError, Reader, parse_segment_selection, retained_segments};
+use ttx_log::{ReadError, Reader, parse_segment_selection, retained_segments, segment_id};
+use ttx_model::OutputBounds;
 
 use crate::{marker_label, stops_capture};
 
@@ -28,12 +29,19 @@ const COALESCE_NS: u64 = 1_000_000;
 const COALESCE_BYTES: usize = 64 * 1024;
 
 pub fn export(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx export [--store] <recording> [--segment FIRST[..LAST] [--from OFFSET]]";
+    let usage = "usage: ttx export [--store] <recording> [--segment FIRST[..LAST] [--from OFFSET]]
+       ttx export --store <recording> --command ID";
     let (key, selection, store) = match args {
         [flag, key, rest @ ..] if flag == "--store" => (key, rest, true),
         [dir, rest @ ..] if dir != "--store" => (dir, rest, false),
         _ => anyhow::bail!(usage),
     };
+    if store
+        && let [flag, id] = selection
+        && flag == "--command"
+    {
+        return export_command(key, id.parse().context("invalid command ID")?);
+    }
     let (segment, offset) = match selection {
         [] => (None, None),
         [which, segment] if which == "--segment" => (Some(segment.as_str()), None),
@@ -69,15 +77,50 @@ fn export_store(recording: &str, segment: Option<&str>, offset: Option<u64>) -> 
         offset,
     };
     crate::client::with_daemon(async move |mut client| {
-        let mut stream = client.export_store(request).await?.into_inner();
-        let out = std::io::stdout();
-        let mut out = out.lock();
-        while let Some(chunk) = stream.message().await? {
-            out.write_all(&chunk.data)?;
-        }
-        out.flush()?;
-        Ok(())
+        copy_cast(client.export_store(request).await?.into_inner()).await
     })
+}
+
+/// Request the separately negotiated bounded export method.
+fn export_command(recording: &str, id: Id) -> anyhow::Result<()> {
+    let request = ExportCommandRequest {
+        recording: recording.to_owned(),
+        command_id: id.to_bytes().into(),
+        token: crate::client::optional_grant()?,
+    };
+    crate::client::with_daemon(async move |mut client| {
+        copy_cast(client.export_command(request).await?.into_inner()).await
+    })
+}
+
+/// Copy a daemon export as an asciicast without rewriting its events.
+async fn copy_cast(mut stream: tonic::Streaming<ExportStoreChunk>) -> anyhow::Result<()> {
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    while let Some(chunk) = stream.message().await? {
+        out.write_all(&chunk.data)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Resolve a command's coordinates inside the authorized recording in the sandbox.
+pub fn command_child(args: &[String]) -> anyhow::Result<()> {
+    let [db, recording, dir, id] = args else {
+        anyhow::bail!(
+            "the command export worker needs an index, recording, directory and command ID"
+        );
+    };
+    let index = ttx_index::Index::open_read(Path::new(db)).context("open history index")?;
+    let bounds = index
+        .command_output_bounds(recording, id.parse()?)?
+        .context("command output bounds are unavailable")?;
+    drop(index);
+    let out = std::io::stdout();
+    let mut out = io::BufWriter::new(out.lock());
+    cast_command(Path::new(dir), bounds, &mut out)?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Convert the specified recording or segment without involving the daemon.
@@ -149,16 +192,13 @@ fn recording_interrupted(dir: &Path) -> io::Result<bool> {
     Ok(marker == PRIVATE_INTERRUPTED)
 }
 
-fn cast(
+/// Take stable read limits without following a final symlink in a store export.
+fn snapshot(
     dir: &Path,
-    selection: Option<RangeInclusive<Id>>,
-    start: Option<u64>,
+    selection: Option<&RangeInclusive<Id>>,
     store: bool,
-    out: &mut impl Write,
-) -> anyhow::Result<()> {
-    // Once closed, the daemon can no longer add raw segments to this snapshot.
-    let interrupted = selection.is_none() && recording_interrupted(dir)?;
-    let snapshot: Vec<_> = segments(dir, selection.as_ref())?
+) -> anyhow::Result<Vec<(PathBuf, u64)>> {
+    let files = segments(dir, selection)?
         .into_iter()
         .map(|path| {
             let meta = if store {
@@ -176,6 +216,100 @@ fn cast(
         })
         .collect::<anyhow::Result<_>>()?;
     anyhow::ensure!(!is_tombstoned(dir), "recording is deleted");
+    Ok(files)
+}
+
+/// Emit a strict clip. Offsets are frame boundaries and bytes are half-open
+/// positions inside the decoded output payloads at those boundaries.
+fn cast_command(dir: &Path, bounds: OutputBounds, out: &mut impl Write) -> anyhow::Result<()> {
+    let from = (bounds.from.segment, bounds.from.offset);
+    let to = (bounds.to.segment, bounds.to.offset);
+    let selection = bounds.from.segment..=bounds.to.segment;
+    let files = snapshot(dir, Some(&selection), true)?;
+    let mut cast = Cast {
+        partial: Some("partial recording: selected command output"),
+        ..Cast::default()
+    };
+    let mut started = false;
+    for (path, len) in files {
+        let mut reader = Reader::open_bounded(&path, len)?;
+        let segment = reader.stream();
+        anyhow::ensure!(
+            segment_id(&path) == Some(segment),
+            "segment header disagrees with filename"
+        );
+        loop {
+            let here = (segment, reader.offset());
+            let Some(payload) = reader.next() else { break };
+            let frame = ttx_frame::decode(&payload?)?;
+            if here < from {
+                if let Some(Body::State(state)) = frame.body
+                    && state.cols > 0
+                    && state.rows > 0
+                {
+                    cast.size = (state.cols, state.rows);
+                }
+                continue;
+            }
+            anyhow::ensure!(
+                started || here == from,
+                "command start is not a retained frame"
+            );
+            started = true;
+            anyhow::ensure!(here <= to, "command end is not a retained frame");
+            let end = here == to;
+            let first_byte = if here == from {
+                bounds.from.byte as usize
+            } else {
+                0
+            };
+            let last_byte = end.then_some(bounds.to.byte as usize);
+            let time = cast.frame_time(frame.time);
+            match frame.body {
+                Some(Body::Output(output)) => {
+                    let bytes = output
+                        .data
+                        .get(first_byte..last_byte.unwrap_or(output.data.len()))
+                        .context("command byte bound is outside its output frame")?;
+                    if !bytes.is_empty() {
+                        cast.output(out, time, bytes)?;
+                    }
+                }
+                _ if first_byte != 0 || last_byte.is_some_and(|byte| byte != 0) => {
+                    anyhow::bail!("command byte bounds need an output frame");
+                }
+                _ if end => {}
+                Some(Body::State(state)) if state.cols > 0 && state.rows > 0 => {
+                    cast.size(out, time, state.cols, state.rows)?;
+                }
+                Some(Body::Gap(_)) => anyhow::bail!("command output crosses a recording gap"),
+                Some(Body::Marker(marker)) if stops_capture(&marker) => {
+                    anyhow::bail!("command output crosses an interruption");
+                }
+                _ => {}
+            }
+            if end {
+                return cast.finish(out);
+            }
+        }
+        anyhow::ensure!(
+            reader.offset() == len,
+            "command segment shortened after snapshot"
+        );
+    }
+    anyhow::bail!("command output bounds are not retained")
+}
+
+fn cast(
+    dir: &Path,
+    selection: Option<RangeInclusive<Id>>,
+    start: Option<u64>,
+    store: bool,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    // Once closed, the daemon can no longer add raw segments to this snapshot.
+    let interrupted = selection.is_none() && recording_interrupted(dir)?;
+    let snapshot = snapshot(dir, selection.as_ref(), store)?;
     let mut c = Cast {
         partial: selection.as_ref().map(|range| {
             if range.start() == range.end() {
@@ -266,11 +400,7 @@ fn cast(
             "gap: recording interrupted — proxy exited before confirming completion",
         )?;
     }
-    c.flush(out, true)?;
-    if !c.started {
-        c.header(out, 0)?;
-    }
-    Ok(())
+    c.finish(out)
 }
 
 #[derive(Default)]
@@ -289,6 +419,14 @@ struct Cast {
 }
 
 impl Cast {
+    /// Flush the last event and leave a valid header even for empty output.
+    fn finish(&mut self, out: &mut impl Write) -> anyhow::Result<()> {
+        self.flush(out, true)?;
+        if !self.started {
+            self.header(out, 0)?;
+        }
+        Ok(())
+    }
     /// Use one clock for elapsed time. Older frames may only have wall time.
     fn frame_time(&mut self, time: Option<Time>) -> u64 {
         if let Some(t) = time.filter(|t| t.mono_ns != 0 || t.unix_ns != 0) {
@@ -464,6 +602,98 @@ fn json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ttx_model::Coord;
+
+    #[test]
+    fn command_clip_excludes_neighbors_and_allows_an_empty_interval() {
+        use ttx_frame::v1::Output;
+
+        let dir = tempfile::tempdir().expect("recording");
+        let segment = Id::from_u128(1);
+        let mut writer =
+            ttx_log::Writer::create(&dir.path().join(format!("{segment}.seg")), segment)
+                .expect("segment");
+        let offset = writer.position();
+        writer
+            .append(&ttx_frame::encode(&crate::shell::frame(Body::Output(
+                Output {
+                    data: b"prior|command result|next".to_vec(),
+                    ..Default::default()
+                },
+            ))))
+            .expect("output");
+        writer.flush().expect("flush");
+        let from = Coord {
+            segment,
+            offset,
+            byte: 6,
+        };
+        let to = Coord { byte: 20, ..from };
+        for (end, expected) in [(to, "command result"), (from, "")] {
+            let bounds = OutputBounds::new(from, end, segment, segment).expect("bounds");
+            let mut bytes = Vec::new();
+            cast_command(dir.path(), bounds, &mut bytes).expect("clip");
+            let text = String::from_utf8(bytes).expect("cast");
+            let played: String = text
+                .lines()
+                .skip(1)
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
+                .filter(|event| event[1] == "o")
+                .map(|event| event[2].as_str().expect("text").to_owned())
+                .collect();
+            assert_eq!(played, expected);
+        }
+    }
+
+    #[test]
+    fn command_clip_preserves_rotated_output_and_rejects_interior_expiry() {
+        use ttx_frame::v1::Output;
+        let dir = tempfile::tempdir().expect("recording");
+        let [first, middle, last] = [1, 2, 3].map(Id::from_u128);
+        let path = |id| dir.path().join(format!("{id}.seg"));
+        let write = |id, data: &[u8]| {
+            let mut writer = ttx_log::Writer::create(&path(id), id).expect("segment");
+            let offset = writer.position();
+            writer
+                .append(&ttx_frame::encode(&crate::shell::frame(Body::Output(
+                    Output {
+                        data: data.to_vec(),
+                        ..Default::default()
+                    },
+                ))))
+                .expect("output");
+            writer.flush().expect("flush");
+            offset
+        };
+        let from = Coord {
+            segment: first,
+            offset: write(first, b"[one"),
+            byte: 1,
+        };
+        write(middle, b"two");
+        let to = Coord {
+            segment: last,
+            offset: write(last, b"three]"),
+            byte: 5,
+        };
+        let bounds = OutputBounds::new(from, to, first, last).expect("bounds");
+        let mut bytes = Vec::new();
+        cast_command(dir.path(), bounds, &mut bytes).expect("clip");
+        let played: String = String::from_utf8(bytes)
+            .expect("cast")
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
+            .filter(|event| event[1] == "o")
+            .map(|event| event[2].as_str().expect("text").to_owned())
+            .collect();
+        assert_eq!(played, "onetwothree");
+        fs::remove_file(path(middle)).expect("evict");
+        fs::write(dir.path().join(format!("{middle}.expired")), "retention").expect("marker");
+        let mut bytes = Vec::new();
+        assert!(cast_command(dir.path(), bounds, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
 
     #[test]
     fn private_intervals_have_their_own_label_and_break_utf8_continuity() {

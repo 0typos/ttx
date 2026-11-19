@@ -27,14 +27,14 @@ use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
     CommitPrivateSegmentReply, CommitPrivateSegmentRequest, DeleteRecordingReply,
-    DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest, FinishPrivateRecordingReply,
-    FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
-    ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest, ListTerminalsReply,
-    ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
-    QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
-    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings, WatchHealthRequest,
-    WatchLiveRequest,
+    DeleteRecordingRequest, ExportCommandRequest, ExportStoreChunk, ExportStoreRequest,
+    FinishPrivateRecordingReply, FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest,
+    ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest,
+    ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest,
+    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
+    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
+    SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings,
+    WatchHealthRequest, WatchLiveRequest,
 };
 
 use ttx_frame::{Message, v1 as frame};
@@ -615,18 +615,24 @@ fn canonical_uid(s: &str) -> Option<u32> {
     s.parse::<u32>().ok().filter(|uid| uid.to_string() == s)
 }
 
+/// The requested cast payload. Command export uses its own worker entry point.
+enum ExportSelection {
+    Recording(Option<(RangeInclusive<Id>, Option<u64>)>),
+    Command(Id),
+}
+
 /// Start the sandboxed exporter for an already-authorized key.
 fn start_export(
     binary: &Path,
     data: &Path,
     key: RecordingKey,
-    selection: Option<(RangeInclusive<Id>, Option<u64>)>,
+    selection: ExportSelection,
 ) -> Result<Child, Status> {
     let dir = key.dir(data);
     if !recording_available(data, &dir) {
         return Err(Status::not_found("recording is unavailable"));
     }
-    if let Some((range, offset)) = &selection {
+    if let ExportSelection::Recording(Some((range, offset))) = &selection {
         let files = retained_segments(&dir, range)
             .map_err(|_| Status::not_found("segment is unavailable"))?
             .ok_or_else(|| Status::failed_precondition("raw segment expired"))?;
@@ -642,16 +648,32 @@ fn start_export(
     }
     let mut command = crate::indexer::sandboxed(binary, data, false)
         .map_err(|e| Status::internal(e.to_string()))?;
-    command.arg("__export").arg(dir);
-    if let Some((range, offset)) = selection {
-        let (first, last) = (range.start(), range.end());
-        command.arg(if first == last {
-            first.to_string()
-        } else {
-            format!("{first}..{last}")
-        });
-        if let Some(offset) = offset {
-            command.arg(offset.to_string());
+    match selection {
+        ExportSelection::Recording(selection) => {
+            command.arg("__export").arg(dir);
+            if let Some((range, offset)) = selection {
+                let (first, last) = (range.start(), range.end());
+                command.arg(if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}..{last}")
+                });
+                if let Some(offset) = offset {
+                    command.arg(offset.to_string());
+                }
+            }
+        }
+        ExportSelection::Command(id) => {
+            let recording = match key {
+                RecordingKey::Observed(id) => id.to_string(),
+                RecordingKey::Owned(uid, id) => format!("owned/{uid}/{id}"),
+            };
+            command
+                .arg("__export-command")
+                .arg(data.join("index").join("index.sqlite"))
+                .arg(recording)
+                .arg(dir)
+                .arg(id.to_string());
         }
     }
     command
@@ -850,6 +872,85 @@ impl Service {
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
         Ok(Response::new(reply))
+    }
+
+    /// Stream either export mode under the same recording access and lifetime checks.
+    async fn export_recording(
+        &self,
+        uid: u32,
+        pid: u32,
+        key: RecordingKey,
+        token: Option<String>,
+        selection: ExportSelection,
+    ) -> Result<Response<ReceiverStream<Result<ExportStoreChunk, Status>>>, Status> {
+        let (binary, data) = self.history_store()?;
+        let slot = UserSlot::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
+            .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
+        let live = Arc::clone(&self.live);
+        let grants = Arc::clone(&self.grants);
+        let (tx, rx) = mpsc::channel(5);
+        // Keep room for the terminal error even when a reader stalls.
+        let error = tx
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| Status::internal("cannot reserve an export error slot"))?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let authorize = || {
+                let mut lease = None;
+                if let Some(token) = &token {
+                    let proxy = read_grant(&grants, token, uid)?;
+                    require_configured_proxy(proxy, &binary)?;
+                    let (id, socket) =
+                        crate::proxyctl::history_lease(proxy.pid).ok_or_else(|| {
+                            Status::unavailable("the proxy did not grant a history lease")
+                        })?;
+                    require_read_proxy(proxy, uid)?;
+                    require_configured_proxy(proxy, &binary)?;
+                    if key != RecordingKey::Owned(uid, id) {
+                        return Err(Status::permission_denied(
+                            "the grant is for another recording",
+                        ));
+                    }
+                    lease = Some(socket);
+                } else if uid != 0 {
+                    typed_by_hand(&live, pid, "history is exported")?;
+                    if !key.owned_by(uid, &data) {
+                        return Err(Status::permission_denied("the recording is not yours"));
+                    }
+                }
+                let child = start_export(&binary, &data, key, selection)?;
+                Ok((child, lease))
+            };
+            let (child, lease) = match authorize() {
+                Ok(active) => active,
+                Err(status) => {
+                    let _ = started.send(Err(status));
+                    return;
+                }
+            };
+            let _ = started.send(Ok(()));
+            // The sandbox's parent-death signal follows the spawning thread.
+            tokio::runtime::Handle::current().block_on(stream_export(child, tx, error, || {
+                if let Some(token) = &token {
+                    read_grant(&grants, token, uid)?;
+                }
+                if let Some(mut socket) = lease.as_ref()
+                    && !matches!(
+                        socket.read(&mut [0]),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                    )
+                {
+                    return Err(Status::permission_denied("the grant's recording has ended"));
+                }
+                Ok(())
+            }));
+        });
+        ready
+            .await
+            .map_err(|_| Status::internal("export task failed to start"))??;
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     /// Binary and data root shared by the sandboxed history commands.
@@ -1505,74 +1606,31 @@ impl Ttxd for Service {
             return Err(Status::invalid_argument("an offset needs a segment id"));
         }
         let selection = segment.map(|id| (id, req.offset));
-        let (binary, data) = self.history_store()?;
-        let slot = UserSlot::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
-            .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
-        let live = Arc::clone(&self.live);
-        let grants = Arc::clone(&self.grants);
-        let (tx, rx) = mpsc::channel(5);
-        // Keep room for the terminal error even when a reader stalls.
-        let error = tx
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| Status::internal("cannot reserve an export error slot"))?;
-        let (started, ready) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let authorize = || {
-                let mut lease = None;
-                if let Some(token) = &req.token {
-                    let proxy = read_grant(&grants, token, uid)?;
-                    require_configured_proxy(proxy, &binary)?;
-                    let (id, socket) =
-                        crate::proxyctl::history_lease(proxy.pid).ok_or_else(|| {
-                            Status::unavailable("the proxy did not grant a history lease")
-                        })?;
-                    require_read_proxy(proxy, uid)?;
-                    require_configured_proxy(proxy, &binary)?;
-                    if key != RecordingKey::Owned(uid, id) {
-                        return Err(Status::permission_denied(
-                            "the grant is for another recording",
-                        ));
-                    }
-                    lease = Some(socket);
-                } else if uid != 0 {
-                    typed_by_hand(&live, pid, "history is exported")?;
-                    if !key.owned_by(uid, &data) {
-                        return Err(Status::permission_denied("the recording is not yours"));
-                    }
-                }
-                let child = start_export(&binary, &data, key, selection)?;
-                Ok((child, lease))
-            };
-            let (child, lease) = match authorize() {
-                Ok(active) => active,
-                Err(status) => {
-                    let _ = started.send(Err(status));
-                    return;
-                }
-            };
-            let _ = started.send(Ok(()));
-            // The sandbox's parent-death signal follows the spawning thread.
-            tokio::runtime::Handle::current().block_on(stream_export(child, tx, error, || {
-                if let Some(token) = &req.token {
-                    read_grant(&grants, token, uid)?;
-                }
-                if let Some(mut socket) = lease.as_ref()
-                    && !matches!(
-                        socket.read(&mut [0]),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
-                    )
-                {
-                    return Err(Status::permission_denied("the grant's recording has ended"));
-                }
-                Ok(())
-            }));
-        });
-        ready
+        self.export_recording(
+            uid,
+            pid,
+            key,
+            req.token,
+            ExportSelection::Recording(selection),
+        )
+        .await
+    }
+
+    type ExportCommandStream = ReceiverStream<Result<ExportStoreChunk, Status>>;
+
+    async fn export_command(
+        &self,
+        request: Request<ExportCommandRequest>,
+    ) -> Result<Response<Self::ExportCommandStream>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let req = request.into_inner();
+        let key = RecordingKey::parse(&req.recording)
+            .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
+        let id = <[u8; 16]>::try_from(req.command_id.as_slice())
+            .map(Id::from_bytes)
+            .map_err(|_| Status::invalid_argument("a command id is 16 bytes"))?;
+        self.export_recording(uid, pid, key, req.token, ExportSelection::Command(id))
             .await
-            .map_err(|_| Status::internal("export task failed to start"))??;
-        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn acquire_lock(

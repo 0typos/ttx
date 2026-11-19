@@ -56,6 +56,8 @@ service Ttxd {
   rpc WatchLive(WatchLiveRequest) returns (stream LiveOutput);
   // Export retained history with the same authority as a store search.
   rpc ExportStore(ExportStoreRequest) returns (stream ExportStoreChunk);
+  // Export only a command's recorded output interval.
+  rpc ExportCommand(ExportCommandRequest) returns (stream ExportStoreChunk);
   // Queue a spool directory for mirroring after its proxy flushes.
   // Success means the daemon opened and queued it; copying runs separately.
   rpc QueueOwnedSpool(QueueOwnedSpoolRequest) returns (QueueOwnedSpoolReply);
@@ -188,6 +190,12 @@ message ExportStoreRequest {
 message ExportStoreChunk {
   // Contiguous bytes of an asciicast v2 stream.
   bytes data = 1;
+}
+
+message ExportCommandRequest {
+  string recording = 1;
+  bytes command_id = 2;
+  optional string token = 3;
 }
 
 message StoreHit {

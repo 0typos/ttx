@@ -134,6 +134,17 @@ preview does not imply the command produced no output. Use the search hit's
 replay command or export the recording to inspect its retained terminal bytes.
 Use an updated daemon for these selectors.
 
+To play one command's recorded output, take its recording key and command ID
+from the command list or detail view.
+
+```sh
+ttx export --store "$key" --command "$command_id" > command.cast &&
+  asciinema play command.cast
+```
+
+Command export needs retained raw output and recorded start and end bounds.
+Update both binaries and let the history index refresh after upgrading.
+
 Metadata filters combine with each other and with recording and input
 selectors. `--exit`, `--directory`, and `--principal` take exact values.
 `--since` (inclusive) and `--before` (exclusive) compare command start times
