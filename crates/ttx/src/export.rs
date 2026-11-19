@@ -99,6 +99,9 @@ fn cast(dir: &Path, out: &mut impl Write) -> anyhow::Result<()> {
                         label.push_str(" — ");
                         label.push_str(&g.reason);
                     }
+                    if let Some(bytes) = g.lost_output_bytes {
+                        label.push_str(&format!(" — at least {bytes} output bytes lost host-wide"));
+                    }
                     c.gap(out, at, &label)?;
                 }
                 Some(Body::Marker(m)) => c.marker(out, at, &m.kind)?,

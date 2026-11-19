@@ -131,6 +131,7 @@ fn observed_export_matches_reference_playback_and_marks_loss() {
         4,
         Body::Gap(v1::Gap {
             dropped: 3,
+            lost_output_bytes: Some(42),
             ..Default::default()
         }),
     );
@@ -153,7 +154,7 @@ fn observed_export_matches_reference_playback_and_marks_loss() {
         "[0.000000, \"o\", \"hello \"]\n",
         "[1.000000, \"r\", \"24x7\"]\n",
         "[2.000000, \"o\", \"é\\r\\n\"]\n",
-        "[3.000000, \"m\", \"gap: 3 events lost\"]\n",
+        "[3.000000, \"m\", \"gap: 3 events lost — at least 42 output bytes lost host-wide\"]\n",
         "[3.000000, \"m\", \"gap: unreadable segment tail\"]\n",
         "[4.000000, \"o\", \"after\\r\\n\"]\n",
     );

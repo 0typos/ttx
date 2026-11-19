@@ -605,6 +605,9 @@ fn write_byte(
     }
     let unix_ns = store.time(h.ts_ns).unix_ns;
     let mut id = None;
+    if store.in_outage() && h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE {
+        store.lost_output(data.len());
+    }
     stored(store, |s| s.bytes(h, data, totals).map(|i| id = i)).context("write byte frame")?;
     // The live model follows even when storage fails: relays and owners
     // are found from it.

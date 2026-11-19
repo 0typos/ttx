@@ -182,6 +182,9 @@ message Gap {
   // Time of the last frame recorded before the loss, if any.
   Time last = 2;
   string reason = 3;
+  // Host-wide lower bound on discarded terminal output during a storage
+  // outage. Absent where no byte count was measured.
+  optional uint64 lost_output_bytes = 4;
 }
 
 message Process {

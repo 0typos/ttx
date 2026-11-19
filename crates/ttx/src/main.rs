@@ -272,12 +272,18 @@ fn describe(frame: &v1::Frame) -> String {
                 format!(", {}", source(i.source))
             }
         ),
-        Some(Body::Gap(g)) => format!(
-            "dropped {} since {} ({})",
-            g.dropped,
-            g.last.as_ref().map_or(0, |t| t.unix_ns),
-            g.reason
-        ),
+        Some(Body::Gap(g)) => {
+            let mut text = format!(
+                "dropped {} since {} ({})",
+                g.dropped,
+                g.last.as_ref().map_or(0, |t| t.unix_ns),
+                g.reason
+            );
+            if let Some(bytes) = g.lost_output_bytes {
+                text.push_str(&format!(" — at least {bytes} output bytes lost host-wide"));
+            }
+            text
+        }
         Some(Body::Exec(e)) => format!("{} {}", process(e.process.as_ref()), tty(e.ctty.as_ref())),
         Some(Body::Exit(e)) => format!(
             "{} code {:#x} {}",

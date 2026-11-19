@@ -158,7 +158,7 @@ pub struct Store {
     open_ids: std::sync::Arc<std::sync::Mutex<HashSet<Id>>>,
     /// Storage failing: since when, and how many records were dropped.
     /// Nothing is written meanwhile; the host's gap, synced, ends it.
-    outage: Option<(v1::Time, u64)>,
+    outage: Option<(v1::Time, u64, u64)>,
     /// Recordings still owed the storage outage gap.
     interrupted: HashSet<Id>,
     pending_crash: bool,
@@ -281,7 +281,7 @@ impl Store {
             self.known.clear();
             self.owners.clear();
             self.ownerless.clear();
-            self.outage = Some((self.clock.current(), 0));
+            self.outage = Some((self.clock.current(), 0, 0));
         }
     }
 
@@ -301,8 +301,15 @@ impl Store {
 
     /// A record dropped while storage fails.
     pub fn lost_to_storage(&mut self) {
-        if let Some((_, n)) = &mut self.outage {
+        if let Some((_, n, _)) = &mut self.outage {
             *n += 1;
+        }
+    }
+
+    /// Count output skipped before any attempt to write it, excluding input.
+    pub fn lost_output(&mut self, len: usize) {
+        if let Some((_, _, bytes)) = &mut self.outage {
+            *bytes = bytes.saturating_add(len as u64);
         }
     }
 
@@ -310,7 +317,7 @@ impl Store {
     /// when it began; the count a lower bound) written and synced to disk.
     /// The records dropped, once it has ended.
     pub fn try_recover(&mut self, w: &mut Written) -> io::Result<Option<u64>> {
-        let Some((since, lost)) = self.outage else {
+        let Some((since, lost, bytes)) = self.outage else {
             return Ok(None);
         };
         self.host.sync()?;
@@ -318,18 +325,24 @@ impl Store {
             self.persist_crash_boundary()?;
         }
         let now = self.clock.current();
-        let terminal_gap = recovery_gap(
+        let mut terminal_gap = recovery_gap(
             now,
             Some(since),
             lost,
             "storage unavailable (host-wide record count)",
         );
+        if let Some(Body::Gap(g)) = &mut terminal_gap.body {
+            g.lost_output_bytes = Some(bytes);
+        }
         while let Some(&id) = self.interrupted.iter().next() {
             self.record_boundary(id, &terminal_gap)?;
             self.interrupted.remove(&id);
         }
-        self.host
-            .append(&recovery_gap(now, Some(since), lost, STORAGE_GAP))?;
+        let mut host_gap = terminal_gap;
+        if let Some(Body::Gap(g)) = &mut host_gap.body {
+            g.reason = STORAGE_GAP.into();
+        }
+        self.host.append(&host_gap)?;
         self.host.sync()?;
         w.frames += 1;
         self.outage = None;
@@ -902,6 +915,7 @@ fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &st
             dropped,
             last,
             reason: reason.into(),
+            lost_output_bytes: None,
         })),
     }
 }
@@ -1579,6 +1593,7 @@ mod tests {
         store.enter_outage();
         store.lost_to_storage();
         store.lost_to_storage();
+        store.lost_output(17);
         assert!(store.in_outage());
         assert!(store.try_recover(&mut w).is_err(), "still full");
         assert!(store.in_outage());
@@ -1601,8 +1616,9 @@ mod tests {
             .filter(|f| matches!(&f.body, Some(Body::Gap(g)) if g.reason == STORAGE_GAP))
             .collect();
         assert_eq!(gaps.len(), 1);
+        assert!(matches!(&gaps[0].body, Some(Body::Gap(g)) if g.lost_output_bytes == Some(17)));
         let old_dir = root.path().join("terminals").join(first.to_string());
-        assert!(all_frames(&old_dir).iter().any(|f| matches!(&f.body, Some(Body::Gap(g)) if g.dropped == 2 && g.reason.starts_with(STORAGE_GAP))));
+        assert!(all_frames(&old_dir).iter().any(|f| matches!(&f.body, Some(Body::Gap(g)) if g.dropped == 2 && g.lost_output_bytes == Some(17) && g.reason.starts_with(STORAGE_GAP))));
         let dir = root.path().join("terminals").join(second.to_string());
         assert!(matches!(all_frames(&dir)[0].body, Some(Body::State(_))));
 

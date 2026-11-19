@@ -143,6 +143,7 @@ fn write(
                     dropped,
                     last,
                     reason: reason.into(),
+                    lost_output_bytes: None,
                 })),
             };
             if append(&mut segment, &gap).is_ok() {
