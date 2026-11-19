@@ -28,7 +28,7 @@ const EVERY: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(600);
 /// A terminal left out as a copy of an owned recording is decided once (the
 /// evidence for it is in its first segment).
-use ttx_log::tombstone::{COPY_OF_OWNED as COPY, RENDERED};
+use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED};
 
 struct Open {
     session: Session,
@@ -150,7 +150,12 @@ fn one(
     // The host segments speak of observed terminals only: a spool may name
     // an observed terminal's id, and must not take on its facts.
     let observed = !dir.starts_with(data.join("owned"));
-    let entries: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
+    // Once this is visible the daemon cannot append another segment.
+    let closed = !observed && dir.join(PRIVATE_CLOSED).is_file();
+    let ended = closed || (observed && host.released.contains(&id));
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<_>>()?;
     let mut segments: Vec<PathBuf> = entries
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
@@ -175,8 +180,13 @@ fn one(
         &[][..]
     };
     let asserts = assertions.in_force.get(&id).map_or(&[][..], Vec::as_slice);
+    let closure = if closed {
+        ", private recording closed"
+    } else {
+        ""
+    };
     let source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired}, text expired {text_expired}, {}",
+        "rules {}, facts {} to {}, assertions {}, expired {expired}, text expired {text_expired}, {}{closure}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -209,7 +219,6 @@ fn one(
         idx.replace(&key, &source, &Derived::default())?;
         return Ok(());
     }
-    let ended = observed && host.released.contains(&id);
     index_one(
         &key,
         &id,
@@ -220,6 +229,7 @@ fn one(
         asserts,
         &source,
         ended,
+        closed,
         text_expired,
         idx,
         open,
@@ -237,6 +247,7 @@ fn index_one(
     asserts: &[ttx_model::Assert],
     source: &str,
     ended: bool,
+    closed: bool,
     text_expired: usize,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
@@ -264,7 +275,19 @@ fn index_one(
         let o = open.remove(dir).context("open terminal")?;
         let d = o.session.finish(facts)?;
         ended_log = o.log;
-        ended_log.chunks(&d.chunks)?;
+        // The completed log already holds the full screen and seam between
+        // segments. Replaying a retained suffix cuts the same lines again.
+        let final_text_logged = closed
+            && text_expired == 0
+            && fs::read_to_string(text.join(RENDERED)).is_ok_and(|watermark| {
+                segments
+                    .last()
+                    .and_then(|p| p.file_name())
+                    .is_none_or(|name| name <= std::ffi::OsStr::new(watermark.trim()))
+            });
+        if !final_text_logged {
+            ended_log.chunks(&d.chunks)?;
+        }
         finals = d.chunks.len();
         (d, &mut ended_log)
     } else {
@@ -468,6 +491,78 @@ mod tests {
         );
         assert_eq!(hits(&idx, "midword"), before_mid);
         assert!(hits(&idx, "newword") > 0, "derived again from raw");
+    }
+
+    #[test]
+    fn closing_an_unchanged_managed_recording_preserves_its_final_screen() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data
+            .path()
+            .join("owned/1000")
+            .join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&dir).expect("recording directory");
+        let raw = segment(&dir, 1_000, "finalmanagedword");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("live pass");
+        let watermark = text_dir(data.path(), &dir)
+            .expect("text directory")
+            .join(RENDERED);
+        assert!(!watermark.exists());
+
+        fs::write(dir.join(PRIVATE_CLOSED), b"").expect("close without changing raw");
+        pass(data.path(), &db, &mut idx, &mut open).expect("closed pass");
+        assert_eq!(
+            fs::read_to_string(watermark).expect("final watermark"),
+            raw.file_name().expect("segment name").to_string_lossy()
+        );
+        let before = idx.search("finalmanagedword", 100).expect("final hits");
+        assert!(!before.is_empty());
+        fs::write(ttx_log::tombstone::expired_marker(&raw), "retention").expect("expire");
+        fs::remove_file(raw).expect("evict");
+
+        let rebuilt_db = data.path().join("rebuilt.sqlite");
+        let mut rebuilt = ingest::open(&rebuilt_db).expect("empty index");
+        pass(data.path(), &rebuilt_db, &mut rebuilt, &mut HashMap::new()).expect("rebuild");
+        assert_eq!(
+            rebuilt
+                .search("finalmanagedword", 100)
+                .expect("rebuilt hits"),
+            before
+        );
+    }
+
+    #[test]
+    fn rebuilding_a_closed_managed_recording_with_partial_expiry_keeps_exact_hits() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data
+            .path()
+            .join("owned/1000")
+            .join(Id::from_u128(2).to_string());
+        fs::create_dir_all(&dir).expect("recording directory");
+        let old = segment(&dir, 1_000, "expiredmanagedword");
+        segment(&dir, 2_000, "retainedmanagedword");
+        fs::write(dir.join(PRIVATE_CLOSED), b"").expect("closed");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("closed pass");
+        let words = ["expiredmanagedword", "retainedmanagedword"];
+        let before = words.map(|word| idx.search(word, 100).expect("original hits"));
+        assert!(before.iter().all(|hits| !hits.is_empty()));
+
+        fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("expire");
+        fs::remove_file(old).expect("evict");
+        let rebuilt_db = data.path().join("rebuilt.sqlite");
+        let mut rebuilt = ingest::open(&rebuilt_db).expect("empty index");
+        pass(data.path(), &rebuilt_db, &mut rebuilt, &mut HashMap::new()).expect("rebuild");
+        for (word, hits) in words.into_iter().zip(before) {
+            assert_eq!(
+                rebuilt.search(word, 100).expect("rebuilt hits"),
+                hits,
+                "{word}"
+            );
+        }
     }
 
     #[test]

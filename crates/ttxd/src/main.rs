@@ -24,6 +24,7 @@ mod sockets;
 mod store;
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::fs::{self, DirBuilder};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -1489,13 +1490,23 @@ fn capture(
     Ok((cap, false))
 }
 
-/// An exclusive lock, held for the daemon's life, on the pin directory
-/// `pins`, kept as a file in `lock_dir` (bpffs holds only BPF objects).
-/// Refuses when another daemon holds it.
 /// Where pin-directory locks live, whatever socket path is in use.
 const PIN_LOCK_DIR: &str = "/run/ttx";
 
-fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<std::fs::File> {
+/// Exclusive ownership of one pin directory until daemon shutdown.
+#[derive(Debug)]
+struct PinsLock(File);
+
+impl Drop for PinsLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still share the open file description.
+        // SAFETY: flock takes a live descriptor owned by this guard.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Take a lock outside bpffs, which holds only BPF objects.
+fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<PinsLock> {
     std::fs::create_dir_all(lock_dir).with_context(|| format!("create {}", lock_dir.display()))?;
     // `/sys/fs/bpf/ttx` and `/sys/fs/bpf/ttx/` are one directory.
     let pins: PathBuf = pins.components().collect();
@@ -1518,7 +1529,7 @@ fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<std::fs::File> {
             path.display()
         );
     }
-    Ok(file)
+    Ok(PinsLock(file))
 }
 
 fn lock(live: &SharedLive) -> anyhow::Result<std::sync::MutexGuard<'_, Live>> {
@@ -1555,7 +1566,9 @@ mod tests {
         lock_pins(tmp.path(), Path::new("/sys/fs/bpf/other")).expect("other");
         // The same directory spelled with a trailing slash is the same lock.
         assert!(lock_pins(tmp.path(), Path::new("/sys/fs/bpf/ttx/")).is_err());
+        let inherited = first.0.try_clone().expect("child's descriptor");
         drop(first);
         lock_pins(tmp.path(), pins).expect("free again");
+        drop(inherited);
     }
 }

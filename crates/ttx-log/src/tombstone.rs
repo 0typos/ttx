@@ -14,6 +14,9 @@ pub const TOMBSTONE: &str = "TOMBSTONE";
 pub const RENDERED: &str = "rendered";
 pub const COPY_OF_OWNED: &str = "copy-of-owned";
 
+/// The daemon has closed this managed spool to further writes.
+pub const PRIVATE_CLOSED: &str = ".private-closed";
+
 /// Where retention records that a segment's raw bytes expired: beside it,
 /// `<segment id>.expired`, saying when and why.
 pub fn expired_marker(segment: &Path) -> std::path::PathBuf {

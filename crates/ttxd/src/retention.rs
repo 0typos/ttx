@@ -1,8 +1,8 @@
 //! Retention (decisions 13 and 30): raw segments over the size cap go,
 //! oldest first across every terminal, by the daemon's own copy's mtime (a
 //! spool names its segments as it likes). Protect the newest segment of
-//! writable observed recordings and owned mirrors. Take only segments whose
-//! text the indexer has logged (at or below its `rendered` watermark), unless the
+//! writable observed recordings, open managed recordings, and legacy
+//! mirrors. Take only segments whose text the indexer has logged, unless the
 //! store is past the hard limit, when the oldest go anyway, marked
 //! unrendered. Each leaves `<segment id>.expired`, synced before the
 //! segment and its index are removed; host segments are never taken.
@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime};
 
 use ttx_id::Id;
 use ttx_log::tombstone;
+
+use crate::owned;
 
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -92,11 +94,11 @@ pub fn spawn(
     Ok(())
 }
 
-/// Whether the newest segment could still grow. Owned mirrors may get
-/// more bytes on a later pass; the daemon can prove closure for its own logs.
+/// Whether the newest segment could still grow. A managed recording closes
+/// under the mirror lock and a legacy mirror may still be resumed.
 fn protect_newest(dir: &Path, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bool {
     if dir.parent() != Some(terminals) {
-        return true;
+        return !dir.join(tombstone::PRIVATE_CLOSED).is_file();
     }
     dir.file_name()
         .and_then(|n| n.to_str())
@@ -283,7 +285,16 @@ fn evict(
 ) -> std::io::Result<(Vec<(PathBuf, bool)>, u64)> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
+    let terminals = data.join("terminals");
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
     for dir in recordings(data) {
+        if dir.parent() != Some(terminals.as_path())
+            && let Some(boot) = &boot
+            && tombstone::no_links(data, &dir)
+            && let Err(error) = owned::close_ended_private(&dir, boot.trim())
+        {
+            eprintln!("ttxd: cannot close {}: {error}", dir.display());
+        }
         let mut segs: Vec<(PathBuf, fs::Metadata)> = fs::read_dir(&dir)?
             .flatten()
             .map(|e| e.path())
@@ -291,9 +302,7 @@ fn evict(
             .filter_map(|p| fs::metadata(&p).ok().map(|m| (p, m)))
             .collect();
         segs.sort_by(|a, b| a.0.cmp(&b.0));
-        // The indexer's notes on it, by its directory under the store. A
-        // copy of an owned recording has none: that it is a copy rests on
-        // a spool's say-so, so its raw goes only at the hard limit.
+        // Observed copies of an owned recording have no watermark.
         let text = dir
             .strip_prefix(data)
             .map(|rel| data.join("text").join(rel))
@@ -329,7 +338,6 @@ fn evict(
     candidates.sort_by_key(|c| c.mtime);
     // Past this, text not yet logged goes too, rather than the disk.
     let hard = cap.saturating_add(cap / 4);
-    let terminals = data.join("terminals");
     let mut out = Vec::new();
     for pass_unrendered in [false, true] {
         for c in &candidates {
@@ -523,6 +531,43 @@ mod tests {
         );
         assert!(active.join("only.seg").exists());
         assert!(owned.join("only.seg").exists());
+    }
+
+    #[test]
+    fn managed_only_segment_expires_after_closure_and_rendering() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let closed = root.join("owned/1000").join(Id::from_u128(4).to_string());
+        let active = root.join("owned/1000").join(Id::from_u128(5).to_string());
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+        let pid = std::process::id();
+        let start = crate::live::start_ticks(pid).expect("test process start");
+        for (dir, producer_start) in [(&closed, start + 1), (&active, start)] {
+            fs::create_dir_all(dir).expect("recording directory");
+            fs::write(dir.join("only.seg"), [0; 100]).expect("owned segment");
+            fs::write(
+                dir.join(".private-owner"),
+                format!("{} {pid} {producer_start}\n", boot.trim()),
+            )
+            .expect("binding");
+        }
+        let open = Mutex::default();
+        assert!(evict(root, 170, 7, &open).expect("scan").0.is_empty());
+        assert!(closed.join(tombstone::PRIVATE_CLOSED).is_file());
+        assert!(!active.join(tombstone::PRIVATE_CLOSED).exists());
+
+        for dir in [&closed, &active] {
+            let text = root
+                .join("text")
+                .join(dir.strip_prefix(root).expect("owned path"));
+            fs::create_dir_all(&text).expect("text directory");
+            fs::write(text.join(tombstone::RENDERED), "only.seg").expect("watermark");
+        }
+        let (gone, held) = evict(root, 170, 8, &open).expect("evict");
+        assert_eq!(gone, [(closed.join("only.seg"), true)]);
+        assert_eq!(held, 100);
+        assert!(closed.join("only.expired").is_file());
+        assert!(active.join("only.seg").is_file());
     }
 
     #[test]

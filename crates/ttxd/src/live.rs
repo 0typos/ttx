@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -623,7 +624,25 @@ pub fn start_ticks(pid: u32) -> Option<u64> {
 
 /// Read the process lifetime from a proc status path.
 pub(crate) fn read_start_ticks(path: &Path) -> Option<u64> {
-    let stat = fs::read_to_string(path).ok()?;
+    start_ticks_in(&fs::read_to_string(path).ok()?)
+}
+
+/// Prove that a same-boot process lifetime has ended. An unreadable or
+/// malformed entry leaves the lifetime unknown.
+pub(crate) fn lifetime_ended(pid: u32, start: u64) -> io::Result<bool> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => start_ticks_in(&stat)
+            .map(|actual| actual != start)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing process start time")
+            }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Extract the start time following the parenthesized process name.
+fn start_ticks_in(stat: &str) -> Option<u64> {
     let rest = stat.get(stat.rfind(')')? + 2..)?;
     rest.split_whitespace().nth(19)?.parse().ok()
 }

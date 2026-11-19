@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex};
 
 use ttx_api::v1::CommitPrivateSegmentReply;
 use ttx_id::Id;
-use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
+use ttx_log::tombstone::{PRIVATE_CLOSED, expired_marker, is_tombstoned, no_links};
 
 use crate::grants::Proxy;
+use crate::live;
 
 /// The spool directory of the proxy `pid`, opened: `TTX_SPOOL`, else
 /// `$XDG_STATE_HOME/ttx/owned`, else `$HOME/.local/state/ttx/owned`, from
@@ -357,6 +358,22 @@ pub(crate) fn private_owner(dir: &Path) -> io::Result<Option<PrivateOwner>> {
     }))
 }
 
+/// Publish closure under the mirror lock once the bound producer is gone.
+pub(crate) fn close_ended_private(dir: &Path, boot: &str) -> io::Result<()> {
+    let closed = dir.join(PRIVATE_CLOSED);
+    if closed.is_file() {
+        return Ok(());
+    }
+    let Some(owner) = private_owner(dir)? else {
+        return Ok(());
+    };
+    if owner.boot == boot && !live::lifetime_ended(owner.proxy.pid, owner.proxy.start)? {
+        return Ok(());
+    }
+    File::create_new(closed)?.sync_all()?;
+    File::open(dir)?.sync_all()
+}
+
 /// Check a durable binding while the caller holds the owned mirror lock.
 pub(crate) fn private_bound(
     data: &Path,
@@ -365,7 +382,7 @@ pub(crate) fn private_bound(
     owner: &PrivateOwner,
 ) -> io::Result<bool> {
     let dir = store_dir(data, uid).join(recording.to_string());
-    if !no_links(data, &dir) || is_tombstoned(&dir) {
+    if !no_links(data, &dir) || is_tombstoned(&dir) || dir.join(PRIVATE_CLOSED).exists() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     match private_owner(&dir)? {
@@ -458,7 +475,7 @@ pub(crate) fn commit_private(
 ) -> io::Result<CommitPrivateSegmentReply> {
     let user_dir = store_dir(data, uid);
     let dir = user_dir.join(recording.to_string());
-    if !no_links(data, &dir) || is_tombstoned(&dir) {
+    if !no_links(data, &dir) || is_tombstoned(&dir) || dir.join(PRIVATE_CLOSED).exists() {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     let existing_owner = private_owner(&dir)?;
@@ -865,6 +882,12 @@ mod tests {
                 .expired
         );
         assert!(!seg_path.exists());
+        fs::write(dir.join(PRIVATE_CLOSED), b"").expect("close the recording");
+        let late = open(BUDGET + 4, 5).expect("previously authenticated source");
+        assert_eq!(
+            commit(late).expect_err("closed spool stays closed").kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
