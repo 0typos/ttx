@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use ttx_api::v1 as api;
@@ -39,6 +40,8 @@ pub struct Process {
     pub pgid: u32,
     pub sid: u32,
     pub comm: String,
+    /// Real UID observed alongside this startup census entry.
+    census_uid: Option<u32>,
     /// Controlling tty as a kernel object when an event told us, else 0.
     pub tty_ptr: u64,
     /// Controlling pts index, or -1.
@@ -107,10 +110,19 @@ impl Live {
             else {
                 continue;
             };
-            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            // Both reads refer to this process directory even if the PID is reused.
+            let Ok(dir) = fs::File::open(entry.path()) else {
                 continue;
             };
-            if let Some(p) = parse_stat(pid, &stat) {
+            let proc_entry = format!("/proc/self/fd/{}", dir.as_raw_fd());
+            let proc_entry = Path::new(&proc_entry);
+            let Ok(stat) = fs::read_to_string(proc_entry.join("stat")) else {
+                continue;
+            };
+            if let Some(mut p) = parse_stat(pid, &stat) {
+                if p.tty_index >= 0 {
+                    p.census_uid = read_uid(&proc_entry.join("status"));
+                }
                 self.processes.insert(pid, p);
             }
         }
@@ -136,6 +148,7 @@ impl Live {
                         pgid: ev.pgid,
                         sid: ev.sid,
                         comm: comm(&ev.comm),
+                        census_uid: None,
                         tty_ptr: ev.tty_ptr,
                         tty_index: ev.tty_index,
                         tpgid: 0,
@@ -194,8 +207,71 @@ impl Live {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)
     }
 
-    /// The listing, one entry per terminal, sorted by pts index.
-    pub fn list(&self, sockets: &Sockets) -> Vec<api::Terminal> {
+    /// The listing, sorted by pts index, including unresolved startup sessions.
+    pub fn list(&self, sockets: &Sockets, uid: u32) -> Vec<api::Terminal> {
+        let mut sessions = HashMap::new();
+        let mut confirmed = HashMap::new();
+        for p in self
+            .processes
+            .values()
+            .filter(|p| p.tty_index >= 0 && p.sid != 0)
+        {
+            sessions
+                .entry(p.tty_index)
+                .and_modify(|sid| {
+                    if *sid != p.sid {
+                        *sid = 0;
+                    }
+                })
+                .or_insert(p.sid);
+            if self
+                .terminals
+                .get(&p.tty_ptr)
+                .is_some_and(|t| t.index == p.tty_index)
+            {
+                confirmed
+                    .entry((p.tty_index, p.sid))
+                    .and_modify(|ptr| {
+                        if *ptr != p.tty_ptr {
+                            *ptr = 0;
+                        }
+                    })
+                    .or_insert(p.tty_ptr);
+            }
+        }
+
+        let mut rows: BTreeMap<_, Vec<&Process>> = self
+            .terminals
+            .iter()
+            .map(|(&ptr, t)| ((t.index, ptr, 0), Vec::new()))
+            .collect();
+        for p in self.processes.values() {
+            let key = if p.tty_ptr != 0 {
+                let Some(t) = self.terminals.get(&p.tty_ptr) else {
+                    continue;
+                };
+                (t.index, p.tty_ptr, 0)
+            } else {
+                if p.tty_index < 0 || p.sid == 0 || (uid != 0 && p.census_uid != Some(uid)) {
+                    continue;
+                }
+                // A lone index match is a display fallback until an event names the object.
+                let ptr = confirmed
+                    .get(&(p.tty_index, p.sid))
+                    .copied()
+                    .or_else(|| {
+                        if sessions.get(&p.tty_index) == Some(&p.sid) {
+                            self.unique(p.tty_index)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                (p.tty_index, ptr, if ptr == 0 { p.sid } else { 0 })
+            };
+            rows.entry(key).or_default().push(p);
+        }
+
         // Rule 2's inputs, once per listing: which terminals each pid
         // writes the master of, and the socket peers of each foreground.
         let mut writers: HashMap<u32, Vec<u64>> = HashMap::new();
@@ -204,44 +280,50 @@ impl Live {
                 writers.entry(pid).or_default().push(ptr);
             }
         }
-        let fg_peers: Vec<(u64, i32, Vec<u32>)> = self
-            .terminals
+        let fg_peers: Vec<_> = rows
             .iter()
-            .map(|(&ptr, t)| {
-                let peers = self
-                    .foreground(ptr, t)
-                    .flat_map(|f| sockets.peers_of(f.pid))
+            .filter_map(|(&(index, ptr, _), procs)| {
+                let t = self.terminals.get(&ptr)?;
+                let pgid = foreground_pgrp(Some(t), procs);
+                let peers = procs
+                    .iter()
+                    .filter(|p| pgid != 0 && p.pgid == pgid)
+                    .flat_map(|p| sockets.peers_of(p.pid))
                     .collect();
-                (ptr, t.index, peers)
+                Some((ptr, index, peers))
             })
             .collect();
-        let mut out: BTreeMap<(i32, u64), api::Terminal> = BTreeMap::new();
-        for (&ptr, t) in &self.terminals {
-            let procs: Vec<&Process> = self.on(ptr, t).collect();
-            let leader = procs.iter().find(|p| p.pid == p.sid).copied();
-            let (relayed_by_index, relay_rule) = self.relay(ptr, t, &writers, &fg_peers);
-            let mut processes: Vec<api::Process> = procs.iter().map(|p| to_api(p)).collect();
-            processes.sort_by_key(|p| p.pid);
-            out.insert(
-                (t.index, ptr),
-                api::Terminal {
-                    id: t.id.map(|i| i.to_bytes().to_vec()).unwrap_or_default(),
-                    index: t.index,
+        rows.into_iter()
+            .map(|((index, ptr, _), mut procs)| {
+                procs.sort_by_key(|p| p.pid);
+                let t = self.terminals.get(&ptr);
+                let pgid = foreground_pgrp(t, &procs);
+                let mut row = api::Terminal {
+                    index,
                     tty_ptr: ptr,
-                    session_leader: leader.map(to_api),
-                    foreground_pgrp: self.foreground_pgrp(ptr, t),
-                    last_output_unix_ns: t.last_output_unix_ns,
-                    processes,
-                    relayed_by_index,
-                    relay_rule,
-                    master_writers: t.master_writers.clone(),
-                    relay_foreground: self.relay_foreground(ptr, t),
-                    untracked: false,
-                    owner_uid: None,
-                },
-            );
-        }
-        out.into_values().collect()
+                    session_leader: procs.iter().find(|p| p.pid == p.sid).map(|p| to_api(p)),
+                    foreground_pgrp: pgid,
+                    processes: procs.iter().map(|p| to_api(p)).collect(),
+                    relayed_by_index: -1,
+                    ..Default::default()
+                };
+                if let Some(t) = t {
+                    (row.relayed_by_index, row.relay_rule) =
+                        self.relay(ptr, t, &writers, &fg_peers);
+                    row.id = t.id.map(|i| i.to_bytes().to_vec()).unwrap_or_default();
+                    row.last_output_unix_ns = t.last_output_unix_ns;
+                    row.master_writers.clone_from(&t.master_writers);
+                    row.relay_foreground = procs
+                        .iter()
+                        .find(|p| {
+                            pgid != 0 && p.pgid == pgid && self.relay_commands.contains(&p.comm)
+                        })
+                        .map(|p| p.comm.clone())
+                        .unwrap_or_default();
+                }
+                row
+            })
+            .collect()
     }
 
     /// Processes whose controlling terminal this is.
@@ -257,22 +339,6 @@ impl Live {
         } else {
             p.tty_index >= 0 && p.tty_index == t.index && !self.index_is_ambiguous(t.index)
         }
-    }
-
-    /// From the last handoff, else from the census.
-    fn foreground_pgrp(&self, ptr: u64, t: &Terminal) -> u32 {
-        if t.foreground_pgrp != 0 {
-            return t.foreground_pgrp;
-        }
-        self.on(ptr, t)
-            .map(|p| p.tpgid)
-            .find(|&g| g != 0)
-            .unwrap_or(0)
-    }
-
-    fn foreground<'a>(&'a self, ptr: u64, t: &'a Terminal) -> impl Iterator<Item = &'a Process> {
-        let pgrp = self.foreground_pgrp(ptr, t);
-        self.on(ptr, t).filter(move |p| pgrp != 0 && p.pgid == pgrp)
     }
 
     fn relay(
@@ -343,14 +409,6 @@ impl Live {
             }
         }
         None
-    }
-
-    /// Rule 3: the foreground command's name when it is on the list.
-    fn relay_foreground(&self, ptr: u64, t: &Terminal) -> String {
-        self.foreground(ptr, t)
-            .find(|p| self.relay_commands.contains(&p.comm))
-            .map(|p| p.comm.clone())
-            .unwrap_or_default()
     }
 
     /// The controlling terminal of `pid` as a kernel object and pts index,
@@ -523,6 +581,14 @@ impl Live {
     }
 }
 
+/// From the last handoff, else from the census.
+fn foreground_pgrp(t: Option<&Terminal>, procs: &[&Process]) -> u32 {
+    t.map(|t| t.foreground_pgrp)
+        .filter(|&pgid| pgid != 0)
+        .or_else(|| procs.iter().map(|p| p.tpgid).find(|&pgid| pgid != 0))
+        .unwrap_or(0)
+}
+
 fn to_api(p: &Process) -> api::Process {
     api::Process {
         pid: p.pid,
@@ -552,7 +618,12 @@ pub fn start_ticks(pid: u32) -> Option<u64> {
 
 /// The real uid of `pid`.
 pub fn uid_of(pid: u32) -> Option<u32> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    read_uid(Path::new(&format!("/proc/{pid}/status")))
+}
+
+/// Read real UID evidence from a proc status file.
+fn read_uid(path: &Path) -> Option<u32> {
+    let status = fs::read_to_string(path).ok()?;
     status
         .lines()
         .find_map(|l| l.strip_prefix("Uid:"))?
@@ -595,6 +666,7 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
         pgid,
         sid,
         comm,
+        census_uid: None,
         tty_ptr: 0,
         tty_index,
         tpgid,
@@ -668,11 +740,29 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir(dir.path().join("42")).expect("mkdir");
         fs::write(dir.path().join("42/stat"), "42 (fish) S 1 42 42 34827 0").expect("write");
+        fs::write(
+            dir.path().join("42/status"),
+            "Uid:\t1001\t1001\t1001\t1001\n",
+        )
+        .expect("status");
         fs::create_dir(dir.path().join("self")).expect("mkdir");
         let mut live = Live::default();
         live.census(dir.path());
         assert_eq!(live.processes.len(), 1);
         assert_eq!(live.processes[&42].tty_index, 11);
+        let rows = live.list(&Sockets::default(), 1001);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_leader.as_ref().map(|p| p.pid), Some(42));
+        assert_eq!(rows[0].owner_uid, None);
+        assert!(live.list(&Sockets::default(), 1002).is_empty());
+        assert_eq!(live.list(&Sockets::default(), 0), rows);
+
+        live.bytes(&bytes(0xa, 11, PTY_TYPE_SLAVE, 42), 1, None);
+        let rows = live.list(&Sockets::default(), 1001);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tty_ptr, 0xa);
+        assert_eq!(rows[0].session_leader.as_ref().map(|p| p.pid), Some(42));
+        assert!(live.list(&Sockets::default(), 1002)[0].processes.is_empty());
     }
 
     #[test]
@@ -689,7 +779,7 @@ mod tests {
             Some(Id::from_u128(9)),
         );
 
-        let list = live.list(&Sockets::default());
+        let list = live.list(&Sockets::default(), 0);
         assert_eq!(list.len(), 1);
         let t = &list[0];
         assert_eq!(t.index, 3);
@@ -700,37 +790,38 @@ mod tests {
         assert_eq!(t.id, Id::from_u128(9).to_bytes().to_vec());
 
         live.meta(&meta(KIND_EXIT, 101, 100, 101, 100, 0xa, 3));
-        assert_eq!(live.list(&Sockets::default())[0].processes.len(), 1);
+        assert_eq!(live.list(&Sockets::default(), 0)[0].processes.len(), 1);
         live.meta(&meta(KIND_RELEASE, 100, 1, 100, 100, 0xa, 3));
-        assert!(live.list(&Sockets::default()).is_empty());
+        assert!(live.list(&Sockets::default(), 0).is_empty());
     }
 
     #[test]
-    fn a_census_process_matches_its_terminal_by_index_unless_ambiguous() {
+    fn census_sessions_with_a_shared_index_need_a_confirmed_peer() {
         let mut live = Live::default();
-        live.processes.insert(
-            5,
-            Process {
-                pid: 5,
-                ppid: 1,
-                pgid: 5,
-                sid: 5,
-                comm: "fish".into(),
-                tty_ptr: 0,
-                tty_index: 3,
-                tpgid: 0,
-            },
-        );
+        for pid in [5, 8] {
+            let stat = format!("{pid} (fish) S 1 {pid} {pid} 34819 {pid}");
+            live.processes
+                .insert(pid, parse_stat(pid, &stat).expect("stat"));
+        }
         live.bytes(&bytes(0xa, 3, PTY_TYPE_SLAVE, 5), 1, None);
-        assert_eq!(live.list(&Sockets::default())[0].processes.len(), 1);
-        // A second terminal with the same index (another devpts) makes the
-        // index ambiguous, so the /proc process is attributed to neither.
-        live.bytes(&bytes(0xb, 3, PTY_TYPE_SLAVE, 6), 1, None);
-        assert!(
-            live.list(&Sockets::default())
-                .iter()
-                .all(|t| t.processes.is_empty())
+        let rows = live.list(&Sockets::default(), 0);
+        assert_eq!(
+            rows.iter().map(|t| t.tty_ptr).collect::<Vec<_>>(),
+            [0, 0, 0xa]
         );
+        assert!(rows[2].processes.is_empty());
+
+        live.bytes(&bytes(0xb, 3, PTY_TYPE_SLAVE, 8), 1, None);
+        live.meta(&meta(KIND_EXEC, 6, 5, 6, 5, 0xa, 3));
+        let rows = live.list(&Sockets::default(), 0);
+        assert_eq!(
+            rows.iter().map(|t| t.tty_ptr).collect::<Vec<_>>(),
+            [0, 0xa, 0xb]
+        );
+        assert_eq!(rows[0].session_leader.as_ref().map(|p| p.pid), Some(8));
+        assert_eq!(rows[1].session_leader.as_ref().map(|p| p.pid), Some(5));
+        assert_eq!(rows[1].processes.len(), 2);
+        assert!(rows[2].processes.is_empty());
     }
 
     #[test]
@@ -742,7 +833,7 @@ mod tests {
         live.meta(&meta(KIND_EXEC, 300, 100, 300, 100, 0xa, 11));
         live.bytes(&bytes(0xa, 11, PTY_TYPE_MASTER, 200), 1, None);
         live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 300), 1, None);
-        let list = live.list(&Sockets::default());
+        let list = live.list(&Sockets::default(), 0);
         let outer = list.iter().find(|t| t.index == 11).expect("pts11");
         let inner = list.iter().find(|t| t.index == 16).expect("pts16");
         assert_eq!(outer.relayed_by_index, -1);
@@ -787,7 +878,7 @@ mod tests {
     #[test]
     fn a_foreground_client_talking_to_the_master_holder_relays_by_socket() {
         let (live, s) = tmux();
-        let list = live.list(&s);
+        let list = live.list(&s, 0);
         assert_eq!(relayed_by(&list, 16), (11, "socket".into()));
         assert_eq!(relayed_by(&list, 11).0, -1);
         assert_eq!(relayed_by(&list, 12).0, -1);
@@ -797,7 +888,7 @@ mod tests {
     fn a_client_in_the_background_relays_nothing() {
         let (mut live, s) = tmux();
         handoff(&mut live, 100, 0xa, 11, 100);
-        assert_eq!(relayed_by(&live.list(&s), 16).0, -1);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16).0, -1);
     }
 
     #[test]
@@ -808,7 +899,7 @@ mod tests {
         s.add(310, 3);
         s.add(400, 4);
         s.peer.insert(3, 4);
-        assert_eq!(relayed_by(&live.list(&s), 16).0, -1);
+        assert_eq!(relayed_by(&live.list(&s, 0), 16).0, -1);
     }
 
     #[test]
@@ -818,7 +909,7 @@ mod tests {
         s.add(300, 5);
         s.add(200, 6);
         s.peer.insert(5, 6);
-        let list = live.list(&s);
+        let list = live.list(&s, 0);
         assert_eq!(relayed_by(&list, 12).0, -1);
         assert_eq!(relayed_by(&list, 16), (11, "socket".into()));
     }
@@ -832,7 +923,7 @@ mod tests {
         s.add(300, 7);
         s.add(500, 8);
         s.peer.insert(7, 8);
-        assert_eq!(relayed_by(&live.list(&s), 12).0, -1);
+        assert_eq!(relayed_by(&live.list(&s, 0), 12).0, -1);
     }
 
     #[test]
@@ -841,14 +932,14 @@ mod tests {
         s.add(300, 9);
         s.add(110, 10);
         s.peer.insert(9, 10);
-        assert_eq!(relayed_by(&live.list(&s), 12).0, -1);
+        assert_eq!(relayed_by(&live.list(&s, 0), 12).0, -1);
     }
 
     #[test]
     fn an_exited_writer_no_longer_holds_the_master() {
         let (mut live, s) = tmux();
         live.meta(&meta(KIND_EXIT, 400, 1, 400, 400, 0, -1));
-        let list = live.list(&s);
+        let list = live.list(&s, 0);
         let inner = list.iter().find(|t| t.index == 16).expect("pts16");
         assert!(inner.master_writers.is_empty());
         assert_eq!(inner.relayed_by_index, -1);
@@ -861,11 +952,11 @@ mod tests {
         ssh.comm = *b"ssh\0\0\0\0\0\0\0\0\0\0\0\0\0";
         live.meta(&ssh);
         live.bytes(&bytes(0xa, 11, PTY_TYPE_SLAVE, 300), 1, None);
-        assert_eq!(live.list(&Sockets::default())[0].relay_foreground, "");
+        assert_eq!(live.list(&Sockets::default(), 0)[0].relay_foreground, "");
         let mut h = meta(KIND_HANDOFF, 100, 1, 100, 100, 0xa, 11);
         h.target_pgrp = 300;
         live.meta(&h);
-        assert_eq!(live.list(&Sockets::default())[0].relay_foreground, "ssh");
+        assert_eq!(live.list(&Sockets::default(), 0)[0].relay_foreground, "ssh");
     }
 
     #[test]
@@ -886,9 +977,9 @@ mod tests {
         let mut live = Live::default();
         live.census(dir.path());
         live.bytes(&bytes(0xa, 3, PTY_TYPE_SLAVE, 9), 1, None);
-        assert_eq!(live.list(&Sockets::default())[0].foreground_pgrp, 9);
+        assert_eq!(live.list(&Sockets::default(), 0)[0].foreground_pgrp, 9);
         handoff(&mut live, 5, 0xa, 3, 5);
-        assert_eq!(live.list(&Sockets::default())[0].foreground_pgrp, 5);
+        assert_eq!(live.list(&Sockets::default(), 0)[0].foreground_pgrp, 5);
     }
 
     #[test]

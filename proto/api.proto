@@ -240,6 +240,7 @@ message Terminal {
   // has produced no bytes yet.
   bytes id = 1;
   int32 index = 2;
+  // Zero for a startup census row without a verified kernel object.
   uint64 tty_ptr = 3;
   // Session leader on this terminal, if known.
   Process session_leader = 4;

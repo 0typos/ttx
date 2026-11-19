@@ -383,7 +383,7 @@ impl Ttxd for Service {
                 .live
                 .lock()
                 .map_err(|_| Status::internal("live model poisoned"))?;
-            let terminals = live.list(&sockets);
+            let terminals = live.list(&sockets, uid);
             let seen: Vec<_> = terminals
                 .iter()
                 .map(|t| live.first_seen(t.tty_ptr))
