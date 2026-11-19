@@ -31,11 +31,18 @@ p { margin-block: .45rem; }
 .meta, #connection, th { font-size: .875rem; }
 code, strong, #store-path { font-family: ui-monospace, monospace; }
 code, td, .meta { overflow-wrap: anywhere; }
-#connection { color: var(--cyan); }
+#connection, #history-link { color: var(--cyan); }
 .error, .error-tone { color: var(--pink) !important; }
 .over-target { color: var(--amber); }
-#unlock { max-width: 34rem; }
+#unlock { max-width: 64rem; }
 #unlock label { margin-block: 1.2rem .45rem; display: block; }
+.copy-field { display: flex; align-items: stretch; gap: .5rem; max-width: 52rem; margin-block: .5rem; }
+.copy-field input[type=text] { flex: 1 1 0; width: auto; margin: 0; }
+.copy-field button { flex: none; }
+#approval-command { font: 1rem ui-monospace, monospace; }
+#search-output { margin-top: 1.3rem; }
+#output-matches li { white-space: pre-wrap; overflow-wrap: anywhere; }
+#player { max-width: 72rem; }
 .storage-grid, .settings, .activity, .fields { display: grid; gap: 1rem; }
 .storage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-block: 1.4rem; }
 article, form, aside { background: var(--surface); border: 1px solid var(--stroke); border-radius: .8rem; padding: clamp(1rem, 2.4vw, 1.5rem); min-width: 0; }
@@ -73,6 +80,8 @@ li > span { display: block; }
   .settings, .activity { grid-template-columns: 1fr; }
 }
 @media (max-width: 33rem) {
+  #approval .copy-field { flex-direction: column; align-items: start; }
+  #approval .copy-field input { flex: auto; width: 100%; }
   .storage-grid, .fields { grid-template-columns: 1fr; }
   .options { grid-template-columns: 1fr; }
 }

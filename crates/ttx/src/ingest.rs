@@ -1091,12 +1091,20 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     let limit = req.limit.clamp(1, 200) as usize;
     let id = req.command_id.as_deref();
     let filters = index_filters(req.filters.as_ref())?;
-    let rows = idx.filter_commands_in(
+    let position = req
+        .page_before
+        .as_ref()
+        .map(|page| -> anyhow::Result<_> {
+            Ok((i64::try_from(page.start_ns)?, page.id.as_slice()))
+        })
+        .transpose()?;
+    let rows = idx.page_commands_in(
         &req.keys,
         if id.is_some() { 1 } else { limit },
         &req.query,
         id,
         &filters,
+        position,
     )?;
     let reply = ttx_api::v1::ListStoreCommandsReply {
         commands: rows
@@ -1123,6 +1131,8 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             .collect::<Result<_, ttx_index::Error>>()?,
         recordings: None,
         filters_applied: req.filters.is_some(),
+        page_applied: req.page_before.is_some(),
+        next_page_before: None,
     };
     std::io::stdout().write_all(&reply.encode_to_vec())?;
     Ok(())

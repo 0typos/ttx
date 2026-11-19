@@ -329,6 +329,14 @@ fn commands_child(
     if req.command_id.as_ref().is_some_and(|id| id.len() != 16) {
         return Err(Status::invalid_argument("a command id is 16 bytes"));
     }
+    if let Some(position) = &req.page_before
+        && (req.recordings_only
+            || req.command_id.is_some()
+            || position.id.len() != 16
+            || i64::try_from(position.start_ns).is_err())
+    {
+        return Err(Status::invalid_argument("invalid command listing cursor"));
+    }
     if let Some(filters) = &req.filters {
         if req.recordings_only {
             return Err(Status::invalid_argument(
@@ -363,6 +371,7 @@ fn commands_child(
     if keys.is_empty() {
         return Ok(ListStoreCommandsReply {
             filters_applied: req.filters.is_some(),
+            page_applied: req.page_before.is_some(),
             ..Default::default()
         });
     }
@@ -372,6 +381,7 @@ fn commands_child(
         query: req.query.clone(),
         command_id: req.command_id.clone(),
         filters: req.filters.clone(),
+        page_before: req.page_before.clone(),
         ..Default::default()
     };
     let mut reply: ListStoreCommandsReply = history_child(binary, data, "__commands", request)?;
@@ -380,13 +390,34 @@ fn commands_child(
             "update ttx to apply command metadata filters",
         ));
     }
+    if req.page_before.is_some() && !reply.page_applied {
+        return Err(Status::failed_precondition(
+            "update ttx to page command listings",
+        ));
+    }
     let keys: std::collections::HashSet<_> = keys.into_iter().collect();
     reply.commands.retain(|row| {
         row.id.len() == 16
+            && i64::try_from(row.start_ns).is_ok()
             && req.command_id.as_ref().is_none_or(|id| *id == row.id)
             && keys.contains(&row.recording)
-            && RecordingKey::parse(&row.recording)
-                .is_some_and(|key| recording_available(data, &key.dir(data)))
+            && req
+                .page_before
+                .as_ref()
+                .is_none_or(|page| (row.start_ns, &row.id) < (page.start_ns, &page.id))
+    });
+    // Advance over a recording that expired after the worker took its scoped snapshot.
+    let next_page_before = reply
+        .commands
+        .last()
+        .filter(|_| req.command_id.is_none() && reply.commands.len() == limit as usize)
+        .map(|row| ttx_api::v1::CommandPageBefore {
+            start_ns: row.start_ns,
+            id: row.id.clone(),
+        });
+    reply.commands.retain(|row| {
+        RecordingKey::parse(&row.recording)
+            .is_some_and(|key| recording_available(data, &key.dir(data)))
     });
     if req.command_id.is_none() {
         for row in &mut reply.commands {
@@ -397,6 +428,8 @@ fn commands_child(
         commands: reply.commands,
         recordings: None,
         filters_applied: req.filters.is_some(),
+        page_applied: req.page_before.is_some(),
+        next_page_before,
     })
 }
 

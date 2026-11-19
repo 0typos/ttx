@@ -479,7 +479,7 @@ impl Index {
 
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
-        self.commands_where(false, limit, "", None, &CommandFilters::default())
+        self.commands_where(false, limit, "", None, &CommandFilters::default(), None)
     }
 
     /// Newest commands in the allowed recordings, filtered before the limit.
@@ -507,8 +507,21 @@ impl Index {
         id: Option<&[u8]>,
         metadata: &CommandFilters<'_>,
     ) -> Result<Vec<CommandRow>, Error> {
+        self.page_commands_in(keys, limit, text, id, metadata, None)
+    }
+
+    /// Page authorized commands strictly before a position in the descending listing.
+    pub fn page_commands_in(
+        &self,
+        keys: &[String],
+        limit: usize,
+        text: &str,
+        id: Option<&[u8]>,
+        metadata: &CommandFilters<'_>,
+        page_before: Option<(i64, &[u8])>,
+    ) -> Result<Vec<CommandRow>, Error> {
         self.allow_keys(keys)?;
-        self.commands_where(true, limit, text, id, metadata)
+        self.commands_where(true, limit, text, id, metadata, page_before)
     }
 
     /// Read the command rows after applying any recording filter.
@@ -519,6 +532,7 @@ impl Index {
         text: &str,
         id: Option<&[u8]>,
         metadata: &CommandFilters<'_>,
+        page_before: Option<(i64, &[u8])>,
     ) -> Result<Vec<CommandRow>, Error> {
         let filter = if only_allowed {
             "AND terminal IN (SELECT key FROM temp.allowed)"
@@ -530,6 +544,7 @@ impl Index {
              FROM commands cmd
              WHERE (:text = '' OR instr(lower(text), lower(:text)) > 0)
                AND (:id IS NULL OR id = :id)
+               AND (:page_ns IS NULL OR (start_ns, id) < (:page_ns, :page_id))
                {COMMAND_FILTERS}
                {filter}
              ORDER BY start_ns DESC, id DESC LIMIT :limit"
@@ -542,6 +557,8 @@ impl Index {
                 ":directory": metadata.directory, ":principal": metadata.principal,
                 ":since": metadata.since, ":before": metadata.before,
                 ":min_duration": metadata.min_duration,
+                ":page_ns": page_before.map(|p| p.0),
+                ":page_id": page_before.map(|p| p.1),
             },
             |r| {
                 Ok(CommandRow {
@@ -970,6 +987,56 @@ mod tests {
         assert_eq!(own[0].terminal, "mine");
         assert_eq!(own[0].exit, Some(0));
         assert!(idx.commands_in(&[], 1).expect("empty scope").is_empty());
+    }
+
+    #[test]
+    fn command_pages_keep_every_id_at_a_shared_timestamp() {
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        for (terminal, ids) in [("mine", &[1, 2, 3][..]), ("other", &[4][..])] {
+            let commands = ids
+                .iter()
+                .map(|id| Command {
+                    id: Id::from_u128(*id),
+                    start: Coord {
+                        segment: Id::now(),
+                        offset: 24,
+                        byte: 0,
+                    },
+                    start_ns: 100,
+                    end_ns: None,
+                    output: None,
+                    text: Some("echo test".into()),
+                    exit: None,
+                    cwd: None,
+                    method: Method::Osc133,
+                    submission: None,
+                    principal: None,
+                })
+                .collect();
+            idx.replace(
+                terminal,
+                "segment",
+                &Derived {
+                    commands,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let keys = ["mine".to_string()];
+        let filters = CommandFilters::default();
+        let first = idx
+            .page_commands_in(&keys, 2, "echo", None, &filters, None)
+            .unwrap();
+        let before = (100, first[1].id.as_slice());
+        let older = idx
+            .page_commands_in(&keys, 2, "echo", None, &filters, Some(before))
+            .unwrap();
+        let ids: Vec<_> = first.iter().chain(&older).map(|row| row.id).collect();
+        assert_eq!(ids, [3, 2, 1].map(|id| Id::from_u128(id).to_bytes()));
     }
 
     #[test]

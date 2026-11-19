@@ -131,13 +131,13 @@ running, start an operator session:
 sudo ttx dashboard
 ```
 
-Open the printed loopback URL and click **Start sign-in**. Run the approval
-command displayed in the browser. It grants read-only monitoring by
-default. Add `--manage-retention` when approving to allow changes to
-retention. The code expires after two minutes and is tied to the tab that
-requested it. Approved sessions last up to eight hours. Reloading the page
-or opening a new tab requires a new approval. Use **Sign out** to end the
-tab's session, or Ctrl-C in the launcher to end all its sessions.
+Open the printed loopback URL and click **Start sign-in**. Copy and run
+`sudo ttx approve CODE` from the dashboard. It grants read-only monitoring
+by default. Add `--manage-retention` to allow retention changes.
+The code expires after two minutes. The browser stores the approved session
+for page reloads for up to eight hours. Browser tab duplication or restore
+can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
+the launcher ends all its sessions.
 
 The dashboard shows active terminals, recent indexed commands and capture
 notices, effective retention targets, and storage measurements. Open
@@ -145,12 +145,14 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-Under **Active terminals**, the foreground process is the daemon's current
-view of what is at the keyboard. Select a terminal to see its own indexed
-commands and select an invocation to see its output preview. Index updates
-can lag live activity. A command without an indexed preview may have
-retained output. Finished invocations show the command for asciicast export,
-which requires retained output and usable command bounds.
+Active terminals and storage update over a local WebSocket. Select a
+terminal for its indexed commands, or use **Command history** to browse
+older retained invocations across sessions and search command text and
+output. Indexed results can lag live activity. Each command shows its
+recorded start and, when known, end time. Use **Replay command** to play its
+retained output, or **Replay session from start** to play the full retained
+cast in the browser. For recordings over 64 MiB, stream the cast using
+`ttx export --store RECORDING`.
 
 Changes made through the dashboard apply at the next sweep and persist
 across daemon restarts. Once saved, they override the startup

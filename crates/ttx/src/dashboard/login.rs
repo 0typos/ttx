@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -110,10 +110,18 @@ impl SocketDir {
         let socket = UnixListener::bind(owned.0.join("approve.sock"))?;
         Ok((owned, socket))
     }
+
+    /// Shorten checkout approval without trusting the working directory of sudo.
+    pub fn launcher(&self, executable: &Path) -> io::Result<PathBuf> {
+        let path = self.0.join("ttx");
+        symlink(executable, &path)?;
+        Ok(path)
+    }
 }
 
 impl Drop for SocketDir {
     fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("ttx"));
         let _ = fs::remove_file(self.0.join("approve.sock"));
         let _ = fs::remove_dir(&self.0);
     }

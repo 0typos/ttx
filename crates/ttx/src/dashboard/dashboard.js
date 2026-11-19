@@ -15,7 +15,12 @@ const api = async (path, init = {}) => {
   return response.json();
 };
 
+const sessionKey = "ttx-access";
 let key = "";
+try { key = sessionStorage.getItem(sessionKey) ?? ""; } catch {}
+let socket = null;
+let reconnect = null;
+let socketDelay = 1000;
 let manageRetention = false;
 let latest = null;
 let baseline = null;
@@ -27,6 +32,12 @@ let activeTerminal = null;
 let activeCommand = null;
 let terminalRequest = 0;
 let commandRequest = 0;
+let terminalPage = null;
+let historyPage = null;
+let searchRequest = 0;
+let player = null;
+let playback = null;
+let replayOpener = null;
 const raw = byId("raw-input");
 const text = byId("text-input");
 const save = byId("save");
@@ -97,7 +108,20 @@ function controls() {
 }
 
 function render(report) {
-  latest = report.storage;
+  if (report.storage) renderStorage(report.storage);
+  if (report.sessions) renderTerminals(report.sessions);
+  if (report.commands) {
+    commandEntries("commands", report.commands);
+    label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
+  }
+  if (report.notices) {
+    entries("notices", report.notices, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
+    label("health-empty", report.health_error ?? (report.notices.length ? "" : "No capture notices in this daemon run."));
+  }
+}
+
+function renderStorage(storage) {
+  latest = storage;
   label("store-path", latest.data_dir);
   const stamp = latest.sampled_unix_ns;
   label("sample-time", stamp ? `Sampled ${new Date(Number(BigInt(stamp) / 1000000n)).toLocaleTimeString()}` : "First retention sweep pending");
@@ -118,13 +142,16 @@ function render(report) {
   byId("limit-fields").disabled = !manageRetention;
   byId("retention-scope").hidden = manageRetention;
 
-  label("session-count", `${report.sessions.length} active`);
-  byId("sessions").hidden = report.sessions.length === 0;
-  label("session-empty", report.sessions.length ? "" : "No active terminals reported.");
+}
+
+function renderTerminals(sessions) {
+  label("session-count", `${sessions.length} active`);
+  byId("sessions").hidden = sessions.length === 0;
+  label("session-empty", sessions.length ? "" : "No active terminals reported.");
   const body = byId("sessions").tBodies[0];
   const focusedRecording = document.activeElement?.dataset.recording;
   body.replaceChildren();
-  for (const item of report.sessions) {
+  for (const item of sessions) {
     const row = body.insertRow();
     const terminal = row.insertCell();
     const title = `pts${item.tty}`;
@@ -142,10 +169,6 @@ function render(report) {
     }
   }
 
-  commandEntries("commands", report.commands);
-  label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
-  entries("notices", report.notices, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
-  label("health-empty", report.health_error ?? (report.notices.length ? "" : "No capture notices in this daemon run."));
 }
 
 function inspectButton(text, inspect) {
@@ -157,16 +180,24 @@ function inspectButton(text, inspect) {
   return button;
 }
 
+function timestamp(ms) {
+  return ms == null ? "" : new Date(ms).toLocaleString();
+}
+
+function commandTime(command) {
+  return [timestamp(command.started_ms), command.ended_ms == null ? "" : `Ended ${timestamp(command.ended_ms)}`].filter(Boolean).join(" · ");
+}
+
 function commandEntries(id, commands) {
   entries(id, commands, (item) => [
     item.command ?? "Command text unavailable",
-    [item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
+    [timestamp(item.started_ms), item.ended === false ? "Open in index" : item.exit === null ? "Exit unknown" : `Exit ${item.exit}`,
       item.directory, item.recording].filter(Boolean).join(" · "),
   ], (item) => item.id && item.recording ? () => openCommand(item) : null);
 }
 
 function entries(id, records, describe, action = () => null) {
-  const list = byId(id);
+  const list = typeof id === "string" ? byId(id) : id;
   list.replaceChildren(...records.map((record) => {
     const item = document.createElement("li");
     const [name, meta] = describe(record);
@@ -183,11 +214,14 @@ function entries(id, records, describe, action = () => null) {
 
 function openTerminal(id, title) {
   activeTerminal = { id, title };
+  terminalPage = null;
   byId("terminal-detail").hidden = false;
   label("terminal-detail-title", `${title} · Command history`);
   byId("terminal-detail-title").focus();
   label("terminal-history-status", "Loading indexed commands…");
   label("terminal-foreground", "");
+  byId("terminal-replay").hidden = true;
+  byId("older-terminal").hidden = true;
   commandEntries("terminal-commands", []);
   closeCommand();
   return refreshTerminal();
@@ -200,15 +234,92 @@ async function refreshTerminal() {
     const data = await api(`/api/terminals/${encodeURIComponent(activeTerminal.id)}`);
     if (request !== terminalRequest) return;
     label("terminal-foreground", data.foreground ? `Foreground process · ${data.foreground}` : "Foreground process unknown");
-    label("terminal-history-status", data.history_error ?? (data.commands.length
-      ? `Recording ${data.recording} · Updated by the indexer`
-      : "No commands indexed for this recording yet."));
-    commandEntries("terminal-commands", data.commands);
+    byId("terminal-replay").hidden = false;
+    if (!terminalPage || activeTerminal.recording !== data.recording) {
+      activeTerminal.recording = data.recording;
+      terminalPage = commandPage("terminal-commands", "terminal-history-status", "older-terminal", { recording: data.recording });
+      await terminalPage.load();
+    } else {
+      await terminalPage.refresh();
+    }
   } catch (error) {
     if (request !== terminalRequest) return;
-    label("terminal-history-status", error.message);
-    label("terminal-foreground", "");
-    commandEntries("terminal-commands", []);
+    label("terminal-foreground", error.message);
+  }
+}
+
+function commandPage(list, status, older, filter) {
+  let next = null;
+  let loadedOlder = false;
+  let loading = false;
+  let previous = null;
+  const button = byId(older);
+  const current = () => page === terminalPage || page === historyPage;
+  const load = async (append = false) => {
+    if (loading || (append && !next)) return;
+    loading = true;
+    button.disabled = true;
+    try {
+      const params = new URLSearchParams(filter);
+      if (append) params.set("before", next);
+      const data = await api(`/api/history?${params}`);
+      if (!current()) return;
+      if (append) {
+        const batch = document.createElement("ul");
+        commandEntries(batch, data.commands);
+        byId(list).append(...batch.children);
+        loadedOlder = true;
+      } else {
+        const snapshot = JSON.stringify(data.commands);
+        if (snapshot !== previous) commandEntries(list, data.commands);
+        previous = snapshot;
+      }
+      next = data.next;
+      button.hidden = !next;
+      label(status, byId(list).children.length ? "" : next ? "No retained commands on this page." : "No indexed commands found.");
+    } catch (error) {
+      if (current()) label(status, error.message);
+    } finally {
+      loading = false;
+      if (current()) button.disabled = false;
+    }
+  };
+  const page = { load, refresh: () => loadedOlder ? undefined : load() };
+  button.onclick = () => load(true);
+  return page;
+}
+
+function loadHistory(query = "") {
+  commandEntries("history-commands", []);
+  byId("older-history").hidden = true;
+  label("history-status", "Loading indexed commands…");
+  historyPage = commandPage("history-commands", "history-status", "older-history", { query });
+  return historyPage.load();
+}
+
+async function searchHistory(query) {
+  const request = ++searchRequest;
+  byId("search-output").hidden = !query;
+  byId("clear-search").hidden = !query;
+  loadHistory(query);
+  if (!query) return;
+  entries("output-matches", [], () => []);
+  label("search-status", "Searching indexed output…");
+  try {
+    const data = await api(`/api/search?${new URLSearchParams({ query })}`);
+    if (request !== searchRequest) return;
+    entries("output-matches", data.hits, (item) => [
+      "Replay session from start",
+      [timestamp(item.time_ms), item.kind, item.command, item.directory, item.recording].filter(Boolean).join(" · "),
+    ], (item) => () => openReplay(item.recording));
+    for (const [index, item] of data.hits.entries()) {
+      const match = document.createElement("pre");
+      match.textContent = item.match;
+      byId("output-matches").children[index].prepend(match);
+    }
+    label("search-status", data.hits.length ? `${data.hits.length} matches shown` : "No indexed output matches.");
+  } catch (error) {
+    if (request === searchRequest) label("search-status", error.message);
   }
 }
 
@@ -217,6 +328,8 @@ function openCommand(item) {
   byId("command-detail").hidden = false;
   byId("command-detail-title").focus();
   label("selected-command", item.command ?? "Command text unavailable");
+  label("command-time", commandTime(item));
+  byId("play-command").hidden = true;
   label("command-detail-status", "Loading indexed output…");
   byId("command-output").hidden = true;
   byId("command-replay").hidden = true;
@@ -236,7 +349,10 @@ async function refreshCommand() {
   try {
     const detail = await api(`/api/commands/${encodeURIComponent(activeCommand.id)}/${key}`);
     if (request !== commandRequest) return;
+    activeCommand = detail;
     label("selected-command", detail.command ?? "Command text unavailable");
+    label("command-time", commandTime(detail));
+    byId("play-command").hidden = !detail.ended;
     label("command-detail-status", detail.output
       ? `Indexed output preview · ${detail.method}`
       : "No output preview is indexed for this invocation.");
@@ -246,9 +362,20 @@ async function refreshCommand() {
     label("command-replay-command", `ttx export --store ${detail.recording} --command ${detail.id} > command.cast`);
   } catch (error) {
     if (request !== commandRequest) return;
+    byId("play-command").hidden = true;
     label("command-detail-status", error.message);
     byId("command-output").hidden = true;
     byId("command-replay").hidden = true;
+  }
+}
+
+function showConnection(error) {
+  label("connection", error ? "Daemon unavailable" : manageRetention ? "Live · Manage retention" : "Live · Monitor");
+  byId("connection").classList.toggle("error-tone", Boolean(error));
+  byId("report-error").hidden = !error;
+  if (error) {
+    label("report-error", error);
+    byId("limit-fields").disabled = true;
   }
 }
 
@@ -258,43 +385,143 @@ async function refresh() {
   const version = mutation;
   try {
     const report = await api("/api/status");
-    if (version !== mutation) return;
+    if (version !== mutation || !key) return;
     render(report);
-    label("connection", manageRetention ? "Connected · Manage retention" : "Connected · Monitor");
-    byId("connection").classList.remove("error-tone");
-    byId("report-error").hidden = true;
-    await Promise.allSettled([refreshTerminal(), refreshCommand()]);
+    await refreshDetails();
   } catch (error) {
     if (version !== mutation) return;
-    if (error.status === 401) {
-      key = "";
-      manageRetention = false;
-      byId("dashboard").hidden = true;
-      byId("refresh").hidden = true;
-      byId("sign-out").hidden = true;
-      byId("approval").hidden = true;
-      byId("unlock").hidden = false;
-      label("connection", "Locked");
-      label("unlock-error", "The session expired. Sign in again.");
-      return;
-    }
-    label("connection", "Daemon unavailable");
-    byId("connection").classList.add("error-tone");
-    label("report-error", error.message);
-    byId("report-error").hidden = false;
-    byId("limit-fields").disabled = true;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    showConnection(error.message);
   } finally {
     refreshing = false;
   }
 }
 
+function refreshDetails() {
+  return Promise.allSettled([refreshTerminal(), refreshCommand(), historyPage?.refresh()]);
+}
+
+function lock(message = "") {
+  key = "";
+  manageRetention = false;
+  latest = baseline = null;
+  dirty = false;
+  byId("sign-in").disabled = false;
+  try { sessionStorage.removeItem(sessionKey); } catch {}
+  clearTimeout(reconnect);
+  socket?.close();
+  socket = null;
+  closeReplay(false);
+  activeTerminal = null;
+  terminalPage = historyPage = null;
+  terminalRequest++;
+  searchRequest++;
+  byId("terminal-detail").hidden = true;
+  closeCommand();
+  byId("dashboard").hidden = true;
+  byId("history-link").hidden = true;
+  byId("refresh").hidden = true;
+  byId("sign-out").hidden = true;
+  byId("approval").hidden = true;
+  byId("unlock").hidden = false;
+  byId("connection").classList.remove("error-tone");
+  label("connection", "Locked");
+  label("unlock-error", message);
+}
+
+function connect() {
+  if (!key) return;
+  byId("sign-in").disabled = true;
+  label("connection", "Connecting…");
+  socket?.close();
+  const connection = new WebSocket(`ws://${location.host}/api/events`);
+  socket = connection;
+  connection.addEventListener("open", () => {
+    if (socket === connection && key) connection.send(key);
+  });
+  connection.addEventListener("message", ({ data }) => {
+    if (socket !== connection || !key) return;
+    const { manage, report, error } = JSON.parse(data);
+    socketDelay = 1000;
+    manageRetention = manage;
+    if (byId("dashboard").hidden) {
+      byId("unlock").hidden = true;
+      byId("dashboard").hidden = false;
+      byId("history-link").hidden = false;
+      byId("refresh").hidden = false;
+      byId("sign-out").hidden = false;
+      byId("search-query").value = "";
+      searchHistory("");
+    }
+    showConnection(error);
+    if (!report) return;
+    // Preserve a retention write and any open replay across stream updates.
+    if (busy) delete report.storage;
+    render(report);
+    if (report.commands) refreshDetails();
+  });
+  connection.addEventListener("close", ({ code }) => {
+    if (socket !== connection || !key) return;
+    if (code === 1008) return lock("The session expired. Sign in again.");
+    label("connection", "Reconnecting…");
+    byId("limit-fields").disabled = true;
+    reconnect = setTimeout(connect, socketDelay);
+    socketDelay = Math.min(socketDelay * 2, 15000);
+  });
+}
+
+function replayPath(recording) {
+  return `/api/replay/${recording.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+async function openReplay(recording, command = null) {
+  closeReplay(false);
+  replayOpener = document.activeElement;
+  const abort = new AbortController();
+  playback = abort;
+  const query = command ? `?${new URLSearchParams({ command: command.id })}` : "";
+  label("replay-title", command ? "Command replay" : "Session replay");
+  label("replay-time", command ? commandTime(command) : recording);
+  label("replay-status", "Loading retained recording…");
+  byId("replay").hidden = false;
+  byId("replay").scrollIntoView({ block: "start" });
+  byId("replay-title").focus({ preventScroll: true });
+  try {
+    const response = await fetch(replayPath(recording) + query, {
+      headers: { "X-Ttx-Access": key }, signal: abort.signal, cache: "no-store",
+    });
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+    if (playback !== abort) return;
+    player = AsciinemaPlayer.create({ data: response }, byId("player"), {
+      controls: true, fit: "width", idleTimeLimit: 3,
+    });
+    await player.play();
+    if (playback === abort) label("replay-status", "");
+  } catch (error) {
+    if (playback !== abort) return;
+    label("replay-status", `${error.message} · Large recordings can be streamed with ttx export.`);
+  }
+}
+
+function closeReplay(restoreFocus = true) {
+  playback?.abort();
+  playback = null;
+  player?.dispose();
+  player = null;
+  byId("player").replaceChildren();
+  byId("replay").hidden = true;
+  if (restoreFocus && replayOpener?.isConnected) replayOpener.focus();
+  replayOpener = null;
+}
+
 byId("sign-in").addEventListener("click", async () => {
+  if (key) return;
   const start = byId("sign-in");
   start.disabled = true;
   label("unlock-error", "");
   try {
     const challenge = await api("/api/login", { method: "POST" });
-    label("approval-command", challenge.approval);
+    byId("approval-command").value = challenge.approval;
     label("approval-status", "Waiting for approval…");
     byId("approval").hidden = false;
     while (true) {
@@ -303,12 +530,8 @@ byId("sign-in").addEventListener("click", async () => {
       });
       if (result.approved) {
         key = challenge.secret;
-        manageRetention = result.manage;
-        byId("unlock").hidden = true;
-        byId("dashboard").hidden = false;
-        byId("refresh").hidden = false;
-        byId("sign-out").hidden = false;
-        await refresh();
+        try { sessionStorage.setItem(sessionKey, key); } catch {}
+        connect();
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -317,25 +540,27 @@ byId("sign-in").addEventListener("click", async () => {
     label("unlock-error", error.message);
     byId("approval").hidden = true;
   } finally {
-    start.disabled = false;
+    start.disabled = Boolean(key);
   }
 });
 
 byId("copy-approval").addEventListener("click", async () => {
+  const input = byId("approval-command");
   try {
-    await navigator.clipboard.writeText(byId("approval-command").textContent);
+    await navigator.clipboard.writeText(input.value);
     label("approval-status", "Copied. Run the command in a local terminal.");
   } catch {
-    label("approval-status", "Select and copy the command above.");
+    input.select();
+    label("approval-status", "Copy the selected command.");
   }
 });
 
 byId("sign-out").addEventListener("click", async () => {
   try {
     await api("/api/logout", { method: "POST" });
-    window.location.reload();
+    lock();
   } catch (error) {
-    if (error.status === 401) return window.location.reload();
+    if (error.status === 401) return lock();
     label("report-error", error.message);
     byId("report-error").hidden = false;
   }
@@ -352,7 +577,7 @@ byId("reset").addEventListener("click", fill);
 byId("refresh").addEventListener("click", refresh);
 byId("close-terminal").addEventListener("click", () => {
   const id = activeTerminal?.id;
-  activeTerminal = null;
+  activeTerminal = terminalPage = null;
   terminalRequest++;
   byId("terminal-detail").hidden = true;
   closeCommand();
@@ -363,7 +588,27 @@ byId("close-command").addEventListener("click", () => {
   closeCommand();
   byId(activeTerminal ? "terminal-detail-title" : "refresh").focus();
 });
-setInterval(refresh, 15000);
+byId("search").addEventListener("submit", (event) => {
+  event.preventDefault();
+  searchHistory(byId("search-query").value.trim());
+});
+byId("clear-search").addEventListener("click", () => {
+  byId("search-query").value = "";
+  searchHistory("");
+  byId("search-query").focus();
+});
+byId("terminal-replay").addEventListener("click", () => openReplay(activeTerminal.recording));
+byId("play-command").addEventListener("click", () => openReplay(activeCommand.recording, activeCommand));
+byId("play-command-session").addEventListener("click", () => openReplay(activeCommand.recording));
+byId("close-replay").addEventListener("click", () => closeReplay());
+window.addEventListener("pagehide", () => {
+  clearTimeout(reconnect);
+  const connection = socket;
+  socket = null;
+  connection?.close();
+});
+window.addEventListener("pageshow", (event) => { if (event.persisted) connect(); });
+if (key) connect();
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!manageRetention || save.disabled || busy) return;
@@ -385,6 +630,7 @@ byId("retention").addEventListener("submit", async (event) => {
         confirm_lower_caps: lowers && byId("confirm").checked,
       }),
     });
+    renderStorage(latest);
     fill();
     result.textContent = "Targets saved. They apply on the next retention sweep.";
   } catch (error) {

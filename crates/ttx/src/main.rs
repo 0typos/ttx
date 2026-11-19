@@ -162,6 +162,7 @@ fn main() -> anyhow::Result<()> {
         [cmd] if cmd == "browse" => browse::run(),
         [cmd] if cmd == "storage" => client::storage(),
         [cmd, rest @ ..] if cmd == "dashboard" => dashboard::run(rest),
+        [cmd, rest @ ..] if cmd == "approve" => dashboard::approve(rest),
         [cmd, flag] if cmd == "browse" && flag == "--help" => {
             println!("usage: ttx browse\nBrowse authorized session history in the terminal.");
             Ok(())
@@ -197,7 +198,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query> | ttx browse | ttx commands [--db PATH | --store [--recording KEY] [--match TEXT | --id ID] [--json]] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx watch-commands [--recording KEY] [--after CURSOR] | ttx notify | ttx attach [--observed] <recording id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx dashboard [approve CODE [--manage-retention]] | ttx storage | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query> | ttx browse | ttx commands [--db PATH | --store [--recording KEY] [--match TEXT | --id ID] [--json]] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx watch-commands [--recording KEY] [--after CURSOR] | ttx notify | ttx attach [--observed] <recording id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx dashboard | ttx approve CODE [--manage-retention] | ttx storage | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

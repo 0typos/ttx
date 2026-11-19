@@ -160,6 +160,13 @@ message ListStoreCommandsRequest {
   optional bytes command_id = 5;
   bool recordings_only = 6;
   optional CommandFilters filters = 7;
+  optional CommandPageBefore page_before = 8;
+}
+
+// Exclusive position in the descending command listing.
+message CommandPageBefore {
+  uint64 start_ns = 1;
+  bytes id = 2;
 }
 
 // Exact metadata matches and half-open bounds on the command's start.
@@ -192,6 +199,8 @@ message ListStoreCommandsReply {
   optional StoreRecordings recordings = 2;
   // Set only when metadata filters were applied before the row limit.
   bool filters_applied = 3;
+  bool page_applied = 4;
+  optional CommandPageBefore next_page_before = 5;
 }
 
 message StoreRecordings {
@@ -273,6 +282,7 @@ message SearchChildRequest {
   optional CommandFilters filters = 6;
   optional string command_cursor = 7;
   bytes cursor_scope = 8;
+  optional CommandPageBefore page_before = 9;
 }
 
 message WatchCommandsRequest {

@@ -1,13 +1,15 @@
 //! Loopback operator dashboard. The daemon retains authority over Unix credentials.
 
+mod history;
 mod login;
 
+use std::future::IntoFuture;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
+use axum::extract::{DefaultBodyLimit, Path, Request, State, WebSocketUpgrade};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -29,56 +31,68 @@ struct Dashboard {
     launcher: String,
     logins: Arc<Mutex<login::Logins>>,
     requests: tokio::sync::Semaphore,
+    sockets: Arc<tokio::sync::Semaphore>,
+    replays: Arc<tokio::sync::Semaphore>,
 }
 
-/// Start the loopback dashboard or approve a browser session from the local CLI.
-pub fn run(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str =
-        "usage: sudo ttx dashboard | sudo ttx dashboard approve CODE [--manage-retention]";
+/// Approve a browser session through its root-only local socket.
+pub fn approve(args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention]";
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
     }
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
+    let (code, scope) = match args {
+        [code] => (code, login::Scope::Monitor),
+        [code, option] if option == "--manage-retention" => (code, login::Scope::Manage),
+        _ => anyhow::bail!(USAGE),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(login::confirm(code, scope))?;
+    println!(
+        "Approved dashboard login {code} for {}.",
+        if scope == login::Scope::Manage {
+            "monitoring and retention changes"
+        } else {
+            "read-only monitoring"
+        }
+    );
+    Ok(())
+}
+
+/// Start the loopback dashboard, preserving the original approval subcommand.
+pub fn run(args: &[String]) -> anyhow::Result<()> {
+    match args {
+        [verb, rest @ ..] if verb == "approve" => return approve(rest),
+        [help] if help == "--help" => {
+            println!("usage: sudo ttx dashboard | sudo ttx approve CODE [--manage-retention]");
+            return Ok(());
+        }
+        [] => {}
+        _ => anyhow::bail!("usage: sudo ttx dashboard"),
+    }
+    // SAFETY: geteuid has no preconditions.
+    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "usage: sudo ttx dashboard");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let approval = match args {
-        [] => None,
-        [verb, code] if verb == "approve" => Some((code, login::Scope::Monitor)),
-        [verb, code, option] if verb == "approve" && option == "--manage-retention" => {
-            Some((code, login::Scope::Manage))
-        }
-        _ => anyhow::bail!(USAGE),
-    };
-    if let Some((code, scope)) = approval {
-        runtime.block_on(login::confirm(code, scope))?;
-        println!(
-            "Approved dashboard login {code} for {}.",
-            if scope == login::Scope::Manage {
-                "monitoring and retention changes"
-            } else {
-                "read-only monitoring"
-            }
-        );
-        return Ok(());
-    }
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let host = address.to_string();
         let origin = format!("http://{host}");
         let port = address.port();
+        let (directory, approvals) = login::SocketDir::bind(port)?;
         let executable = std::env::current_exe()?;
-        let executable = executable
-            .to_str()
-            .context("dashboard executable path is not UTF-8")?;
-        let launcher = format!(
-            "sudo '{}' dashboard approve",
-            executable.replace('\'', "'\\''")
-        );
-        let (_directory, approvals) = login::SocketDir::bind(port)?;
+        let launcher = match executable.to_str() {
+            Some("/usr/bin/ttx" | "/usr/local/bin/ttx") => executable,
+            _ => directory.launcher(&executable)?,
+        };
+        let launcher = format!("sudo {} approve", launcher.display());
         let logins = Arc::new(Mutex::new(login::Logins::default()));
         tokio::spawn(login::serve(approvals, port, Arc::clone(&logins)));
         eprintln!("Open {origin}");
@@ -89,22 +103,28 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             launcher,
             logins,
             requests: tokio::sync::Semaphore::new(4),
+            sockets: Arc::new(tokio::sync::Semaphore::new(4)),
+            replays: Arc::new(tokio::sync::Semaphore::new(2)),
         });
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(async {
-                use tokio::signal::unix::{SignalKind, signal};
-                if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {},
-                        _ = terminate.recv() => {},
-                    }
-                } else {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            })
-            .await?;
+        tokio::select! {
+            result = axum::serve(listener, router(state)).into_future() => result?,
+            _ = shutdown_signal() => {},
+        }
         Ok(())
     })
+}
+
+/// End the launcher and all open streams on either operator shutdown signal.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn router(state: Arc<Dashboard>) -> Router {
@@ -116,7 +136,17 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/dashboard.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("dashboard/dashboard.js"))
         }))
+        .route("/player.js", get(|| async {
+            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("dashboard/player/asciinema-player.min.js"))
+        }))
+        .route("/player.css", get(|| async {
+            ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("dashboard/player/asciinema-player.css"))
+        }))
         .route("/api/status", get(status))
+        .route("/api/events", get(events))
+        .route("/api/history", get(history::commands))
+        .route("/api/search", get(history::search))
+        .route("/api/replay/{*recording}", get(history::replay))
         .route("/api/terminals/{id}", get(terminal))
         .route("/api/commands/{id}/{*recording}", get(command))
         .route("/api/login", post(begin_login))
@@ -125,13 +155,13 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/retention", post(retention))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), authorize))
-        .layer(middleware::map_response(|mut response: Response| async move {
+        .layer(middleware::map_response_with_state(Arc::clone(&state), |State(state): State<Arc<Dashboard>>, mut response: Response| async move {
             let headers = response.headers_mut();
             headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
             headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
             headers.insert(header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
+                format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' ws://{}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.host).parse().unwrap());
             response
         }))
         .with_state(state)
@@ -149,7 +179,8 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     if !request.uri().path().starts_with("/api/") {
         return next.run(request).await;
     }
-    if request.method() != Method::GET
+    let path = request.uri().path();
+    if (request.method() != Method::GET || path == "/api/events")
         && headers
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok())
@@ -157,18 +188,16 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if path == "/api/events" {
+        return next.run(request).await;
+    }
     let Ok(_request) = state.requests.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let path = request.uri().path();
     if path == "/api/login" || path.starts_with("/api/login/") {
         return next.run(request).await;
     }
-    let scope = state
-        .logins
-        .lock()
-        .ok()
-        .and_then(|logins| logins.authorized(access(headers), Instant::now()));
+    let scope = state.scope(access(headers));
     match scope {
         None => StatusCode::UNAUTHORIZED.into_response(),
         Some(login::Scope::Monitor) if path == "/api/retention" => {
@@ -242,8 +271,96 @@ async fn end_login(State(state): State<Arc<Dashboard>>, headers: axum::http::Hea
     Ok(Json(json!({})))
 }
 
+impl Dashboard {
+    /// Recheck the capability against the launcher’s current login records.
+    fn scope(&self, secret: &[u8]) -> Option<login::Scope> {
+        self.logins.lock().ok()?.authorized(secret, Instant::now())
+    }
+}
+
+/// Accept a bounded connection after middleware verifies its Host and Origin.
+async fn events(State(state): State<Arc<Dashboard>>, upgrade: WebSocketUpgrade) -> Response {
+    let Ok(slot) = Arc::clone(&state.sockets).try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    upgrade
+        .max_message_size(128)
+        .max_frame_size(128)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            stream_events(state, socket).await;
+        })
+}
+
+/// Push changes in capture and storage snapshots, with indexed queries at a lower cadence.
+async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
+    let secret = match tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {
+        Ok(Some(Ok(Message::Text(secret)))) => secret,
+        _ => return,
+    };
+    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut history_at = Instant::now();
+    let mut last = None;
+    loop {
+        tokio::select! {
+            frame = socket.recv() => match frame {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                _ => break,
+            },
+            _ = ticks.tick() => {}
+        }
+        let Some(scope) = state.scope(secret.as_bytes()) else {
+            let _ = send_event(
+                &mut socket,
+                Message::Close(Some(CloseFrame {
+                    code: close_code::POLICY,
+                    reason: "Dashboard session expired".into(),
+                })),
+            )
+            .await;
+            break;
+        };
+        let include_history = Instant::now() >= history_at;
+        if include_history {
+            history_at = Instant::now() + Duration::from_secs(10);
+        }
+        let report = snapshot(include_history)
+            .await
+            .map(
+                |Json(report)| json!({ "manage": scope == login::Scope::Manage, "report": report }),
+            )
+            .unwrap_or_else(
+                |(_, error)| json!({ "manage": scope == login::Scope::Manage, "error": error }),
+            );
+        if state.scope(secret.as_bytes()) != Some(scope) {
+            continue;
+        }
+        // Send history samples even if unchanged so open command details can refresh.
+        if include_history || last.as_ref() != Some(&report) {
+            if !send_event(&mut socket, Message::Text(report.to_string().into())).await {
+                break;
+            }
+            last = Some(report);
+        }
+    }
+}
+
+/// Bound writes so a stalled browser cannot hold a stream indefinitely.
+async fn send_event(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), socket.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn status() -> Reply {
-    let report = tokio::time::timeout(Duration::from_secs(5), async {
+    snapshot(true).await
+}
+
+/// Sample live daemon data and optionally the latest batch from the index.
+async fn snapshot(include_history: bool) -> Reply {
+    dashboard_call(async {
         let mut daemon = crate::client::connect().await?;
         let mut sessions_client = daemon.clone();
         let mut history_client = daemon.clone();
@@ -251,10 +368,20 @@ async fn status() -> Reply {
         let (store, sessions, history, health) = tokio::join!(
             daemon.get_storage(GetStorageRequest {}),
             sessions_client.list_terminals(ListTerminalsRequest::default()),
-            history_client.list_store_commands(ListStoreCommandsRequest {
-                limit: 12,
-                ..Default::default()
-            }),
+            async {
+                if include_history {
+                    Some(
+                        history_client
+                            .list_store_commands(ListStoreCommandsRequest {
+                                limit: 12,
+                                ..Default::default()
+                            })
+                            .await,
+                    )
+                } else {
+                    None
+                }
+            },
             recent_health(&mut health_client),
         );
         let storage = crate::client::storage_json(store?.into_inner());
@@ -263,33 +390,31 @@ async fn status() -> Reply {
             "recording": id_string(&t.id), "session": t.session_leader.as_ref().map(|p| &p.comm),
             "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
         })).collect();
-        let (commands, history_error) = match history {
-            Ok(history) => (
-                history
-                    .into_inner()
-                    .commands
-                    .iter()
-                    .map(command_json)
-                    .collect::<Vec<_>>(),
-                None,
-            ),
-            Err(error) => (Vec::new(), Some(error.message().to_owned())),
-        };
         let (notices, health_error) = match health {
             Ok(notices) => (notices, None),
             Err(error) => (Vec::new(), Some(error.message().to_owned())),
         };
-        Ok::<_, anyhow::Error>(
-            json!({ "storage": storage, "sessions": sessions, "commands": commands,
-            "history_error": history_error, "notices": notices, "health_error": health_error }),
-        )
+        let mut report = json!({ "storage": storage, "sessions": sessions,
+            "notices": notices, "health_error": health_error });
+        if let Some(history) = history {
+            let (commands, history_error) = match history {
+                Ok(history) => (
+                    history
+                        .into_inner()
+                        .commands
+                        .iter()
+                        .map(command_json)
+                        .collect::<Vec<_>>(),
+                    None,
+                ),
+                Err(error) => (Vec::new(), Some(error.message().to_owned())),
+            };
+            report["commands"] = json!(commands);
+            report["history_error"] = json!(history_error);
+        }
+        Ok(report)
     })
-    .await;
-    match report {
-        Ok(Ok(report)) => Ok(Json(report)),
-        Ok(Err(error)) => Err((StatusCode::BAD_GATEWAY, error.to_string())),
-        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into())),
-    }
+    .await
 }
 
 fn id_string(bytes: &[u8]) -> Option<String> {
@@ -314,11 +439,12 @@ fn command_json(command: &StoreCommand) -> Value {
         "id": id_string(&command.id), "recording": command.recording,
         "command": command.text, "directory": command.cwd, "exit": command.exit,
         "started_ms": command.start_ns / 1_000_000,
+        "ended_ms": command.end_ns.map(|ns| ns / 1_000_000),
         "ended": command.end_ns.is_some(), "method": command.method, "output": command.output,
     })
 }
 
-/// Inspect an exact live generation then query only its canonical recording.
+/// Inspect an exact live generation and return its canonical recording.
 async fn terminal(Path(id): Path<String>) -> Reply {
     let recording_id = parse_id(&id)?;
     dashboard_call(async {
@@ -335,30 +461,9 @@ async fn terminal(Path(id): Path<String>) -> Reply {
             .find(|t| t.id == recording_id)
             .ok_or_else(|| tonic::Status::not_found("This terminal is no longer active."))?;
         let key = terminal.managed_recording.as_deref().unwrap_or(&id);
-        let history = daemon
-            .list_store_commands(ListStoreCommandsRequest {
-                recording: Some(key.to_string()),
-                limit: 40,
-                ..Default::default()
-            })
-            .await;
-        let (commands, history_error) = match history {
-            Ok(reply) => (
-                reply
-                    .into_inner()
-                    .commands
-                    .iter()
-                    .filter(|row| row.recording == key)
-                    .map(command_json)
-                    .collect(),
-                None,
-            ),
-            Err(error) => (Vec::new(), Some(error.message().to_string())),
-        };
         Ok(json!({
-            "tty": terminal.index, "recording": key, "commands": commands,
+            "tty": terminal.index, "recording": key,
             "foreground": crate::client::foreground(&terminal).map(|p| &p.comm),
-            "history_error": history_error,
         }))
     })
     .await
@@ -477,9 +582,11 @@ mod tests {
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
             port: 3000,
-            launcher: "sudo ttx dashboard approve".into(),
+            launcher: "sudo ttx approve".into(),
             logins: Arc::new(Mutex::new(logins)),
             requests: tokio::sync::Semaphore::new(1),
+            sockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            replays: Arc::new(tokio::sync::Semaphore::new(1)),
         }));
         let pending_path = format!("/api/login/{pending}");
         for (host, uri, token, origin, expected) in [
@@ -541,5 +648,79 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn event_stream_requires_origin_and_live_approval() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
+
+        let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let now = Instant::now();
+        let mut logins = login::Logins::default();
+        let (_, pending) = logins.begin(addr.port(), now).unwrap();
+        let (code, approved) = logins.begin(addr.port(), now).unwrap();
+        assert!(logins.approve(&code, login::Scope::Monitor, now));
+        let state = Arc::new(Dashboard {
+            host: addr.to_string(),
+            origin: format!("http://{addr}"),
+            port: addr.port(),
+            launcher: "sudo ttx approve".into(),
+            logins: Arc::new(Mutex::new(logins)),
+            requests: tokio::sync::Semaphore::new(1),
+            sockets: Arc::new(tokio::sync::Semaphore::new(2)),
+            replays: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        let app = router(Arc::clone(&state));
+        let server = tokio::spawn(async { axum::serve(tcp, app).await });
+        let endpoint = format!("ws://{addr}/api/events");
+        for origin in [None, Some("http://example.test")] {
+            let mut request = endpoint.as_str().into_client_request().unwrap();
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            let result = tokio_tungstenite::connect_async(request).await;
+            assert!(
+                matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                if response.status() == StatusCode::FORBIDDEN)
+            );
+        }
+        let mut request = endpoint.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, state.origin.parse().unwrap());
+        let (mut blocked, _) = tokio_tungstenite::connect_async(request.clone())
+            .await
+            .unwrap();
+        blocked
+            .send(ClientMessage::Text(pending.into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(blocked.next().await.unwrap().unwrap(), ClientMessage::Close(Some(frame))
+            if frame.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy)
+        );
+
+        let (mut viewer, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        viewer
+            .send(ClientMessage::Text(approved.clone().into()))
+            .await
+            .unwrap();
+        let first = viewer.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&first).unwrap()["manage"],
+            false
+        );
+        state.logins.lock().unwrap().end(approved.as_bytes());
+        assert!(
+            matches!(viewer.next().await.unwrap().unwrap(), ClientMessage::Close(Some(frame))
+            if frame.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy)
+        );
+        server.abort();
     }
 }

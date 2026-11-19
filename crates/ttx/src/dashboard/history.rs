@@ -1,0 +1,218 @@
+//! Dashboard history and replay through the daemon's scoped store APIs.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream;
+use serde::Deserialize;
+use serde_json::json;
+use ttx_api::v1::{
+    CommandPageBefore, ExportCommandRequest, ExportStoreRequest, ListStoreCommandsRequest,
+    SearchStoreRequest,
+};
+
+use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
+use crate::client::connect;
+
+const PAGE: u32 = 40;
+
+/// Select a single page of indexed commands, optionally within one recording.
+#[derive(Deserialize)]
+pub(super) struct History {
+    recording: Option<String>,
+    query: Option<String>,
+    before: Option<String>,
+}
+
+/// List commands using the daemon's exclusive position instead of a fixed cap.
+pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
+    let page_before = filter.before.as_deref().map(position).transpose()?;
+    dashboard_call(async {
+        let mut daemon = connect().await?;
+        let reply = daemon
+            .list_store_commands(ListStoreCommandsRequest {
+                recording: filter.recording.clone(),
+                query: filter.query.unwrap_or_default(),
+                page_before: page_before.clone(),
+                limit: PAGE,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        anyhow::ensure!(
+            page_before.is_none() || reply.page_applied,
+            "update ttxd to load older commands"
+        );
+        let mut rows = reply.commands;
+        rows.retain(|row| {
+            filter
+                .recording
+                .as_ref()
+                .is_none_or(|key| *key == row.recording)
+        });
+        let next = reply
+            .next_page_before
+            .or_else(|| {
+                // Older daemons can list the first page and report the upgrade on the next.
+                rows.last()
+                    .filter(|_| rows.len() == PAGE as usize)
+                    .map(|row| CommandPageBefore {
+                        start_ns: row.start_ns,
+                        id: row.id.clone(),
+                    })
+            })
+            .and_then(|row| Some(format!("{}-{}", row.start_ns, super::id_string(&row.id)?)));
+        Ok(json!({ "commands": rows.iter().map(command_json).collect::<Vec<_>>(), "next": next }))
+    })
+    .await
+}
+
+/// Decode a position as a nanosecond timestamp and exact command identifier.
+fn position(text: &str) -> Result<CommandPageBefore, (StatusCode, String)> {
+    let (time, id) = text.split_once('-').ok_or_else(bad_position)?;
+    let start_ns = time
+        .parse::<u64>()
+        .ok()
+        .filter(|n| i64::try_from(*n).is_ok())
+        .ok_or_else(bad_position)?;
+    Ok(CommandPageBefore {
+        start_ns,
+        id: parse_id(id)?,
+    })
+}
+
+/// Return a client error for an invalid page position.
+fn bad_position() -> (StatusCode, String) {
+    (
+        StatusCode::BAD_REQUEST,
+        "invalid command listing cursor".into(),
+    )
+}
+
+/// The output search uses the existing store search language.
+#[derive(Deserialize)]
+pub(super) struct Search {
+    query: String,
+}
+
+/// Search across indexed output, keeping the matched excerpt separate.
+pub(super) async fn search(Query(filter): Query<Search>) -> Reply {
+    dashboard_call(async {
+        let mut daemon = connect().await?;
+        let hits = daemon.search_store(SearchStoreRequest {
+            query: crate::ingest::fts_query(&[filter.query]),
+            limit: PAGE,
+            ..Default::default()
+        }).await?.into_inner().hits.into_iter().map(|hit| json!({
+            "recording": hit.recording, "kind": hit.kind, "time_ms": hit.last_unix_ns / 1_000_000,
+            "match": hit.snippet, "command": hit.command, "directory": hit.cwd,
+        })).collect::<Vec<_>>();
+        Ok(json!({ "hits": hits }))
+    })
+    .await
+}
+
+/// Limit the cast to one command when invoked from command details.
+#[derive(Deserialize)]
+pub(super) struct Replay {
+    command: Option<String>,
+}
+
+/// Stream a retained asciicast without giving the browser filesystem access.
+pub(super) async fn replay(
+    State(state): State<Arc<Dashboard>>,
+    Path(recording): Path<String>,
+    Query(replay): Query<Replay>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(slot) = Arc::clone(&state.replays).try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let secret = access(&headers).to_vec();
+    let command = match replay.command.as_deref().map(parse_id).transpose() {
+        Ok(id) => id,
+        Err(error) => return error.into_response(),
+    };
+    let opened = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut daemon = connect().await?;
+        let response = if let Some(command_id) = command {
+            daemon
+                .export_command(ExportCommandRequest {
+                    recording,
+                    command_id,
+                    token: None,
+                })
+                .await?
+        } else {
+            daemon
+                .export_store(ExportStoreRequest {
+                    recording,
+                    ..Default::default()
+                })
+                .await?
+        };
+        let mut cast = response.into_inner();
+        let first = cast
+            .message()
+            .await?
+            .ok_or_else(|| tonic::Status::not_found("No retained replay data"))?;
+        Ok::<_, anyhow::Error>((cast, first))
+    })
+    .await;
+    let (cast, first) = match opened {
+        Ok(Ok(cast)) => cast,
+        Ok(Err(error)) => {
+            if let Some(status) = error.downcast_ref::<tonic::Status>() {
+                let code = match status.code() {
+                    tonic::Code::NotFound => StatusCode::NOT_FOUND,
+                    tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                return (code, status.message().to_owned()).into_response();
+            }
+            return (StatusCode::BAD_GATEWAY, error.to_string()).into_response();
+        }
+        Err(_) => return (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond").into_response(),
+    };
+
+    if state.scope(&secret).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // The browser player loads the cast into memory. The CLI can stream larger sessions.
+    let body = stream::try_unfold(
+        (cast, Some(first), 0usize, slot),
+        move |(mut cast, first, total, slot)| {
+            let state = Arc::clone(&state);
+            let secret = secret.clone();
+            async move {
+                let chunk = if first.is_some() {
+                    first
+                } else {
+                    tokio::time::timeout(Duration::from_secs(15), cast.message())
+                        .await
+                        .map_err(io::Error::other)?
+                        .map_err(io::Error::other)?
+                };
+                if state.scope(&secret).is_none() {
+                    return Err(io::Error::other("dashboard session expired"));
+                }
+                let Some(chunk) = chunk else { return Ok(None) };
+                let total = total + chunk.data.len();
+                if total > 64 * 1024 * 1024 {
+                    return Err(io::Error::other("browser replay exceeds 64 MiB"));
+                }
+                Ok(Some((Bytes::from(chunk.data), (cast, None, total, slot))))
+            }
+        },
+    );
+    (
+        [(header::CONTENT_TYPE, "application/x-asciicast")],
+        Body::from_stream(body),
+    )
+        .into_response()
+}

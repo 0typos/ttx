@@ -4,7 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>ttx · Capture dashboard</title>
+  <link rel="stylesheet" href="/player.css">
   <link rel="stylesheet" href="/dashboard.css">
+  <script src="/player.js" defer></script>
   <script src="/dashboard.js" defer></script>
 </head>
 <body>
@@ -13,6 +15,7 @@
     <a class="brand" href="/">ttx <span>Capture dashboard</span></a>
     <div class="toolbar">
       <span id="connection" role="status">Locked</span>
+      <a id="history-link" href="#history" hidden>Search history</a>
       <button id="refresh" type="button" hidden>Refresh</button>
       <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
     </div>
@@ -24,8 +27,11 @@
     <p>Approve this browser from a local terminal. Your sudo password stays in the terminal.</p>
     <button id="sign-in" type="button">Start sign-in</button>
     <div id="approval" hidden>
-      <p>Run <code id="approval-command"></code>.</p>
-      <button id="copy-approval" class="secondary" type="button">Copy approval command</button>
+      <label for="approval-command">Approval command</label>
+      <div class="copy-field">
+        <input id="approval-command" type="text" readonly spellcheck="false">
+        <button id="copy-approval" class="secondary" type="button">Copy command</button>
+      </div>
       <p>For retention changes, add <code>--manage-retention</code> when approving.</p>
       <p id="approval-status" role="status">Waiting for approval…</p>
     </div>
@@ -87,14 +93,43 @@
       <div class="section-heading"><h2 id="terminal-detail-title" tabindex="-1"></h2><button id="close-terminal" class="secondary" type="button">Close terminal history</button></div>
       <p id="terminal-foreground"></p>
       <p id="terminal-history-status" role="status"></p>
+      <button id="terminal-replay" class="secondary" type="button" hidden>Replay session from start</button>
       <ul id="terminal-commands"></ul>
+      <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
     </section>
     <section id="command-detail" aria-labelledby="command-detail-title" hidden>
       <div class="section-heading"><h2 id="command-detail-title" tabindex="-1">Command output</h2><button id="close-command" class="secondary" type="button">Close output</button></div>
       <p><code id="selected-command"></code></p>
+      <p id="command-time" class="meta"></p>
       <p id="command-detail-status" role="status"></p>
+      <div class="toolbar">
+        <button id="play-command" class="secondary" type="button" hidden>Replay command</button>
+        <button id="play-command-session" class="secondary" type="button">Replay session from start</button>
+      </div>
       <pre id="command-output" hidden></pre>
       <p id="command-replay" hidden>Export this command’s retained terminal replay with <code id="command-replay-command"></code>.</p>
+    </section>
+    <section id="replay" aria-labelledby="replay-title" hidden>
+      <div class="section-heading"><h2 id="replay-title" tabindex="-1">Terminal replay</h2><button id="close-replay" class="secondary" type="button">Close replay</button></div>
+      <p id="replay-time" class="meta"></p>
+      <p id="replay-status" role="status"></p>
+      <div id="player"></div>
+    </section>
+    <section aria-labelledby="history-title" id="history">
+      <h2 id="history-title">Command history</h2>
+      <form id="search" class="copy-field" role="search">
+        <input id="search-query" type="text" aria-label="Search commands and output" placeholder="Search commands and output" maxlength="1000">
+        <button type="submit">Search</button>
+        <button id="clear-search" class="secondary" type="button" hidden>Clear</button>
+      </form>
+      <p id="history-status" role="status"></p>
+      <ul id="history-commands"></ul>
+      <button id="older-history" class="secondary" type="button" hidden>Load older commands</button>
+      <section id="search-output" aria-labelledby="output-matches-title" hidden>
+        <h3 id="output-matches-title">Output matches</h3>
+        <p id="search-status" role="status"></p>
+        <ul id="output-matches"></ul>
+      </section>
     </section>
     <div class="activity">
       <section aria-labelledby="command-title"><h2 id="command-title">Recent commands</h2><p id="command-empty"></p><ul id="commands"></ul></section>
