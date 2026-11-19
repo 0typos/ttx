@@ -86,12 +86,20 @@ Run a build in a regular Kitty shell with shell integration enabled, then close
 that shell so the daemon can record its owner. From the checkout, use
 `target/release/ttx list` to see your terminals and start
 `target/release/ttx shell`. Inside that shell, type
-`target/release/ttx search --store 'a phrase from the build error'`.
+`target/release/ttx search --store --pretty 'a phrase from the build error'`.
 The store index refreshes once a minute. Use `target/release/ttx commands --store`
 for recent derived commands. With `TTX_GRANT` set, both use the grant's
-`r` permission and cover its owned recording. Search results
-with retained output include a command that writes a cast from the matching
-frame. Use `ttx export --store <recording key> > recording.cast` to export
+`r` permission and cover its owned recording.
+
+Search emits a JSON array by default for both `--store` and local indexes.
+Each result groups the annotated snippet under `match`, recording and command
+details under `metadata`, and replay information under `replay`. The hit timestamp
+is the last timestamp in the matched chunk, as a decimal string of Unix nanoseconds. Replay is `null` when unavailable and
+has status `expired` when raw bytes have expired. Use `--pretty` for labeled
+sections with color on terminals. Set `NO_COLOR` to disable color. A local
+replay command containing `<dir>` uses that placeholder for the spool directory.
+
+Use `ttx export --store <recording key> > recording.cast` to export
 the whole recording with the same permissions. Play either with
 `asciinema play recording.cast`.
 

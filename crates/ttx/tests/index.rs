@@ -4,6 +4,8 @@
 
 use std::process::Command;
 
+use serde_json::Value;
+
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
@@ -89,17 +91,45 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     );
     assert!(line.contains("     2  osc133"), "exit code: {line}");
 
-    let hits = ttx(&["search", "--db", db, "widget-frobnicator"]);
-    assert!(hits.contains("[widget-frobnicator]"), "{hits}");
-    assert!(hits.contains("under: make check"), "{hits}");
+    let hits: Vec<Value> =
+        serde_json::from_str(&ttx(&["search", "--db", db, "widget-frobnicator"])).expect("JSON");
+    let hit = hits
+        .iter()
+        .find(|hit| hit["metadata"]["command"] == "make check")
+        .expect("command-attributed hit");
+    assert_eq!(hit["metadata"]["recording"], terminal);
+    assert_eq!(hit["metadata"]["directory"], "/srv/app");
+    assert_eq!(hit["metadata"]["attribution"], "osc133");
+    assert!(
+        hit["match"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[widget-frobnicator]")
+    );
+    assert_eq!(hit["replay"]["status"], "available");
+    assert_eq!(hit["replay"]["segment"], segment.to_string());
+    let offset = hit["replay"]["offset"]
+        .as_u64()
+        .expect("offset")
+        .to_string();
+    assert_eq!(ttx(&["search", "--db", db, "no-such-match"]), "[]\n");
+    let invalid = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .current_dir(root.path())
+        .args(["search", "--db", "--pretty", "widget-frobnicator"])
+        .output()
+        .expect("run ttx");
+    assert!(!invalid.status.success());
+    assert!(!root.path().join("--pretty").exists());
+
+    let pretty = ttx(&["search", "--db", db, "--pretty", "widget-frobnicator"]);
+    assert!(pretty.contains("Matched output ("));
+    assert!(pretty.contains("\nMetadata\n"));
+    assert!(pretty.contains("\nReplay\n"));
+    assert!(pretty.contains("Command      make check"));
+    assert!(!pretty.contains('\x1b'));
     // The hit says where to replay from, and that replay shows it.
-    let replay = hits
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("replay: ttx cat --from "))
-        .expect("a replay line");
-    let offset = replay.split_whitespace().next().expect("offset");
     let seg = dir.join(format!("{segment}.seg"));
-    let shown = ttx(&["cat", "--from", offset, seg.to_str().expect("utf-8")]);
+    let shown = ttx(&["cat", "--from", &offset, seg.to_str().expect("utf-8")]);
     assert!(shown.contains("widget-frobnicator"), "{shown}");
 
     // A rejected boundary stays rejected through a re-derivation.
@@ -314,11 +344,8 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
         dirs[0].to_str().expect("utf-8"),
         dirs[1].to_str().expect("utf-8"),
     ]);
-    let hits = ttx(&["search", "--db", db, "seen-twice"]);
-    let hit_lines = hits.lines().filter(|l| !l.starts_with(' ')).count();
-    assert_eq!(hit_lines, 1, "{hits}");
-    assert!(
-        hits.contains(&owned.to_string()),
-        "the spool's copy: {hits}"
-    );
+    let hits: Vec<Value> =
+        serde_json::from_str(&ttx(&["search", "--db", db, "seen-twice"])).expect("JSON");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["metadata"]["recording"], owned.to_string());
 }

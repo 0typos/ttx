@@ -1301,6 +1301,7 @@ dependencies = [
  "anyhow",
  "hyper-util",
  "libc",
+ "serde_json",
  "tempfile",
  "tokio",
  "tonic",

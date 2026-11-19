@@ -4,27 +4,29 @@
 //!
 //!   ttx index [--db PATH] <dir>...   each dir holds terminal directories:
 //!                                    /var/lib/ttx/terminals, ~/.local/state/ttx/owned
-//!   ttx search [--db PATH] <word>... chunks holding every word; `word*`
+//!   ttx search [--db PATH | --store] [--pretty] <word>... chunks holding every word; `word*`
 //!                                    matches a prefix
 //!   ttx commands [--db PATH | --store]         the latest derived commands
 //!
 //! The index lives at `$XDG_STATE_HOME/ttx/index.sqlite` unless `--db`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use ttx_api::v1::StoreHit;
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_index::{COMMAND_SCREEN, CommandRow, Derived, Index, Seen};
+use ttx_index::{COMMAND_SCREEN, CommandRow, Derived, Hit, Index, Seen};
 use ttx_log::{Reader, parse_segment_selection, segment_id};
 use ttx_model::{Assert, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
 
-use crate::stops_capture;
+use crate::{client::clean, stops_capture};
 
 /// Lines per chunk: small enough that a hit points somewhere useful, large
 /// enough that a screenful of identical output hashes the same.
@@ -73,51 +75,243 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn search(args: &[String]) -> anyhow::Result<()> {
-    if let [flag, words @ ..] = args
-        && flag == "--store"
-    {
-        return search_store(words);
+/// Search either index and print the shared result format.
+pub fn search(mut args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: ttx search [--db PATH | --store] [--pretty] <query>";
+    let (mut pretty, mut store, mut db) = (false, false, None);
+    loop {
+        match args {
+            [flag, rest @ ..] if flag == "--pretty" => {
+                pretty = true;
+                args = rest;
+            }
+            [flag, rest @ ..] if flag == "--store" => {
+                store = true;
+                args = rest;
+            }
+            [flag, path, rest @ ..]
+                if flag == "--db"
+                    && !matches!(path.as_str(), "--" | "--db" | "--store" | "--pretty") =>
+            {
+                db = Some(PathBuf::from(path));
+                args = rest;
+            }
+            [flag, ..] if flag == "--db" => anyhow::bail!(USAGE),
+            [flag, rest @ ..] if flag == "--" => {
+                args = rest;
+                break;
+            }
+            _ => break,
+        }
     }
-    let (db, words) = db_arg(args)?;
-    anyhow::ensure!(!words.is_empty(), "usage: ttx search [--db PATH] <query>");
-    let idx = open(&db)?;
-    let hits = idx.search(&fts_query(&words), 50).context("search")?;
+    anyhow::ensure!(!args.is_empty() && !(store && db.is_some()), USAGE);
+    let hits = if store {
+        search_store(args)?
+            .into_iter()
+            .map(SearchResult::from)
+            .collect()
+    } else {
+        let db = match db {
+            Some(path) => path,
+            None => default_db()?,
+        };
+        open(&db)?
+            .search(&fts_query(args), 50)
+            .context("search")?
+            .into_iter()
+            .map(SearchResult::from)
+            .collect::<Vec<_>>()
+    };
     let out = std::io::stdout();
+    let color = out.is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref());
     let mut out = out.lock();
-    for h in hits {
-        writeln!(
-            out,
-            "{}  {}  {:<16} {}",
-            crate::time(h.seen.last_unix_ns),
-            crate::client::clean(&h.seen.terminal),
-            h.seen.kind,
-            crate::client::clean(&h.snippet.replace('\n', " ⏎ "))
-        )?;
-        if let Some(cmd) = &h.command {
-            writeln!(out, "    under: {}", crate::client::clean(cmd))?;
+    if pretty {
+        if hits.is_empty() {
+            writeln!(out, "No matches.")?;
         }
-        write_attribution(&mut out, h.cwd.as_deref(), h.attribution.as_deref())?;
-        if let Some((segment, offset)) = h.seen.from
-            && let Some(last) = h.replay_end
-        {
-            writeln!(
-                out,
-                "    replay: ttx export '<dir>/{}' --segment {}..{} --from {offset} > recording.cast",
-                crate::client::clean(&h.seen.terminal),
-                Id::from_bytes(segment),
-                Id::from_bytes(last),
-            )?;
-        } else if let Some((segment, offset)) = h.seen.from {
-            writeln!(
-                out,
-                "    replay: ttx cat --from {offset} <dir>/{}/{}.seg",
-                crate::client::clean(&h.seen.terminal),
-                Id::from_bytes(segment)
-            )?;
+        for (n, hit) in hits.iter().enumerate() {
+            if n != 0 {
+                writeln!(out)?;
+            }
+            hit.write_pretty(&mut out, color)?;
         }
+    } else {
+        let json: Vec<_> = hits.iter().map(SearchResult::json).collect();
+        serde_json::to_writer(&mut out, &json).map_err(std::io::Error::from)?;
+        writeln!(out)?;
     }
     Ok(())
+}
+
+/// One search hit, independent of whether it came from SQLite or the daemon.
+struct SearchResult {
+    snippet: String,
+    kind: String,
+    recording: String,
+    unix_ns: u64,
+    command: Option<String>,
+    directory: Option<String>,
+    attribution: Option<String>,
+    replay: Option<SearchReplay>,
+}
+
+/// An available replay or an explicit expiry marker.
+enum SearchReplay {
+    Available {
+        command: String,
+        offset: u64,
+        segment: Option<String>,
+    },
+    Expired,
+}
+
+impl From<Hit> for SearchResult {
+    fn from(h: Hit) -> Self {
+        let replay = h.seen.from.map(|(start, offset)| {
+            let start = Id::from_bytes(start);
+            let dir = format!("<dir>/{}", h.seen.terminal);
+            let (command, segment) = if let Some(end) = h.replay_end {
+                let range = format!("{start}..{}", Id::from_bytes(end));
+                let dir = shell_quote(&dir);
+                let command =
+                    format!("ttx export {dir} --segment {range} --from {offset} > recording.cast");
+                (command, range)
+            } else {
+                let path = shell_quote(&format!("{dir}/{start}.seg"));
+                (format!("ttx cat --from {offset} {path}"), start.to_string())
+            };
+            SearchReplay::Available {
+                command,
+                offset,
+                segment: Some(segment),
+            }
+        });
+        Self {
+            snippet: h.snippet,
+            kind: h.seen.kind,
+            recording: h.seen.terminal,
+            unix_ns: h.seen.last_unix_ns,
+            command: h.command,
+            directory: h.cwd,
+            attribution: h.attribution,
+            replay,
+        }
+    }
+}
+
+impl From<StoreHit> for SearchResult {
+    fn from(h: StoreHit) -> Self {
+        let selection = h
+            .segment_range
+            .filter(|text| parse_segment_selection(text).is_some())
+            .or_else(|| {
+                <[u8; 16]>::try_from(h.segment.as_slice())
+                    .ok()
+                    .map(|id| Id::from_bytes(id).to_string())
+            });
+        let replay = if h.raw_expired {
+            Some(SearchReplay::Expired)
+        } else {
+            h.offset.and_then(|offset| {
+                let command = if h.replay_via_store && let Some(segment) = &selection {
+                    let recording = shell_quote(&h.recording);
+                    format!("ttx export --store {recording} --segment {segment} --from {offset} > recording.cast")
+                } else if !h.replay_path.is_empty() {
+                    let path = shell_quote(&h.replay_path);
+                    let sudo = if h.replay_requires_root { "sudo " } else { "" };
+                    format!("{sudo}ttx cat --from {offset} {path}")
+                } else {
+                    return None;
+                };
+                Some(SearchReplay::Available { command, offset, segment: selection })
+            })
+        };
+        Self {
+            snippet: h.snippet,
+            kind: h.kind,
+            recording: h.recording,
+            unix_ns: h.last_unix_ns,
+            command: (!h.command.is_empty()).then_some(h.command),
+            directory: (!h.cwd.is_empty()).then_some(h.cwd),
+            attribution: (!h.attribution.is_empty()).then_some(h.attribution),
+            replay,
+        }
+    }
+}
+
+impl SearchResult {
+    /// Serialize a hit with matched text separate from its context and replay.
+    fn json(&self) -> Value {
+        let replay = match &self.replay {
+            Some(SearchReplay::Available {
+                command,
+                offset,
+                segment,
+            }) => json!({
+                "status": "available", "command": command, "offset": offset, "segment": segment,
+            }),
+            Some(SearchReplay::Expired) => json!({ "status": "expired" }),
+            None => Value::Null,
+        };
+        json!({
+            "match": { "text": self.snippet, "kind": self.kind },
+            "metadata": {
+                "recording": self.recording,
+                "timestamp_unix_ns": self.unix_ns.to_string(),
+                "command": self.command,
+                "directory": self.directory,
+                "attribution": self.attribution,
+            },
+            "replay": replay,
+        })
+    }
+
+    /// Write labeled groups with styling only on the labels.
+    fn write_pretty(&self, out: &mut impl Write, color: bool) -> std::io::Result<()> {
+        let heading = |label: &str, style| {
+            if color {
+                format!("\x1b[1;{style}m{label}\x1b[0m")
+            } else {
+                label.to_owned()
+            }
+        };
+        writeln!(
+            out,
+            "{} ({})",
+            heading("Matched output", 36),
+            clean(&self.kind)
+        )?;
+        for line in self.snippet.split('\n') {
+            writeln!(out, "  {}", clean(line))?;
+        }
+        writeln!(out, "{}", heading("Metadata", 33))?;
+        writeln!(out, "  Recording: {}", clean(&self.recording))?;
+        writeln!(out, "  Time:      {}", crate::time(self.unix_ns))?;
+        for (label, value) in [
+            ("Command", &self.command),
+            ("Directory", &self.directory),
+            ("Attribution", &self.attribution),
+        ] {
+            if let Some(value) = value {
+                writeln!(out, "  {label:<12} {}", clean(value))?;
+            }
+        }
+        if let Some(replay) = &self.replay {
+            let line = match replay {
+                SearchReplay::Available { command, .. } => clean(command),
+                SearchReplay::Expired => "Raw output has expired.".into(),
+            };
+            writeln!(out, "{}\n  {line}", heading("Replay", 35))?;
+        }
+        Ok(())
+    }
+}
+
+/// Quote recording names and paths embedded in replay commands.
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 /// `ttx commands`: the newest derived commands, oldest of them first.
@@ -545,8 +739,7 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
 /// `ttx search --store <query>`: the daemon's index of the store, over
 /// the caller's own recordings (root's: all), searched in a sandboxed
 /// child of the daemon.
-fn search_store(words: &[String]) -> anyhow::Result<()> {
-    anyhow::ensure!(!words.is_empty(), "usage: ttx search --store <query>");
+fn search_store(words: &[String]) -> anyhow::Result<Vec<StoreHit>> {
     let query = fts_query(words);
     let token = crate::client::optional_grant()?;
     let reply = crate::client::with_daemon(async move |mut c| {
@@ -564,64 +757,7 @@ fn search_store(words: &[String]) -> anyhow::Result<()> {
         .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(r.into_inner())
     })?;
-    let out = std::io::stdout();
-    let mut out = out.lock();
-    for h in reply.hits {
-        writeln!(
-            out,
-            "{}  {}  {:<16} {}",
-            crate::time(h.last_unix_ns),
-            crate::client::clean(&h.recording),
-            h.kind,
-            crate::client::clean(&h.snippet.replace('\n', " ⏎ "))
-        )?;
-        if !h.command.is_empty() {
-            writeln!(out, "    under: {}", crate::client::clean(&h.command))?;
-        }
-        write_attribution(&mut out, Some(&h.cwd), Some(&h.attribution))?;
-        let selection = h
-            .segment_range
-            .filter(|text| parse_segment_selection(text).is_some())
-            .or_else(|| {
-                <[u8; 16]>::try_from(h.segment.as_slice())
-                    .ok()
-                    .map(|id| Id::from_bytes(id).to_string())
-            });
-        if h.raw_expired {
-            writeln!(out, "    replay: raw expired")?;
-        } else if h.replay_via_store
-            && let Some(offset) = h.offset
-            && let Some(selection) = selection
-        {
-            writeln!(
-                out,
-                "    replay: ttx export --store {} --segment {selection} --from {offset} > recording.cast",
-                crate::client::clean(&h.recording)
-            )?;
-        } else if !h.replay_path.is_empty()
-            && let Some(offset) = h.offset
-        {
-            let path = crate::client::clean(&h.replay_path).replace('\'', "'\\''");
-            let sudo = if h.replay_requires_root { "sudo " } else { "" };
-            writeln!(out, "    replay: {sudo}ttx cat --from {offset} '{path}'")?;
-        }
-    }
-    Ok(())
-}
-
-/// Keep command provenance distinct from the kind of indexed screen text.
-fn write_attribution(
-    out: &mut impl Write,
-    cwd: Option<&str>,
-    method: Option<&str>,
-) -> std::io::Result<()> {
-    if let Some(cwd) = cwd.filter(|s| !s.is_empty()) {
-        writeln!(out, "    directory: {}", crate::client::clean(cwd))?;
-    }
-    if let Some(method) = method.filter(|s| !s.is_empty()) {
-        writeln!(out, "    attribution: {}", crate::client::clean(method))?;
-    }
-    Ok(())
+    Ok(reply.hits)
 }
 
 /// At most 2 KiB of a history field, at a character boundary: 200 rows fit
@@ -1612,6 +1748,31 @@ impl Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_search_replay_keeps_ranges_and_expiry() {
+        let first = Id::from_u128(1);
+        let last = Id::from_u128(2);
+        let range = format!("{first}..{last}");
+        let hit = StoreHit {
+            recording: first.to_string(),
+            offset: Some(42),
+            replay_via_store: true,
+            segment_range: Some(range.clone()),
+            ..StoreHit::default()
+        };
+        let replay = &SearchResult::from(hit.clone()).json()["replay"];
+        assert_eq!(replay["segment"], range);
+        assert_eq!(replay["offset"], 42);
+        assert!(replay["command"].as_str().unwrap().contains("--from 42"));
+
+        let expired = SearchResult::from(StoreHit {
+            raw_expired: true,
+            ..hit
+        })
+        .json();
+        assert_eq!(expired["replay"], json!({ "status": "expired" }));
+    }
 
     #[test]
     fn assertions_use_the_terminal_id_from_a_managed_recording_key() {

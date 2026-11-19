@@ -17,6 +17,7 @@ ttx-proxy = { path = "../ttx-proxy" }
 ttx-render = { path = "../ttx-render" }
 anyhow = "1"
 libc = "0.2"
+serde_json = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 tonic = "0.14"
