@@ -108,6 +108,7 @@ fn watch(tx: &mpsc::Sender<String>, wake: &OwnedFd, since: u64) {
                 .watch_health(WatchHealthRequest {
                     run: run.clone(),
                     after_seq: after,
+                    grant_token: String::new(),
                 })
                 .await
                 .map_err(|s| anyhow::anyhow!("{}", s.message()))?

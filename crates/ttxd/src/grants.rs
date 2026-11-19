@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 
+use tokio::sync::watch;
 use ttx_id::Id;
 
 /// Bits a grant may hold now: `r`, `w` (raw input, enforced by the
@@ -76,6 +77,7 @@ const MAX_LOCK_SECS: u32 = 3600;
 pub struct Grants {
     by_hash: HashMap<[u8; 32], Grant>,
     locks: HashMap<Proxy, Lock>,
+    preemption_watchers: HashMap<Id, watch::Sender<bool>>,
     /// Where they are kept across a restart, and for which boot; what was
     /// last written there.
     file: Option<(std::path::PathBuf, String)>,
@@ -509,8 +511,33 @@ impl Grants {
         barred.push(lock.holder);
         for g in self.by_hash.values_mut().filter(|g| barred.contains(&g.id)) {
             g.no_lock = true;
+            if let Some(watcher) = self.preemption_watchers.remove(&g.id)
+                && !g.revoked
+                && now_unix_ns < g.expires_unix_ns
+            {
+                watcher.send_replace(true);
+            }
         }
         Some((proxy, lock))
+    }
+
+    /// Subscribe to preemption of a live grant held by this caller.
+    pub(crate) fn watch_preemption(
+        &mut self,
+        token: &str,
+        uid: u32,
+        now_unix_ns: u64,
+    ) -> Option<watch::Receiver<bool>> {
+        let grant = self.usable(token, uid, now_unix_ns).ok()?;
+        let (id, barred) = (grant.id, grant.no_lock);
+        self.preemption_watchers
+            .retain(|_, watcher| watcher.receiver_count() > 0);
+        Some(
+            self.preemption_watchers
+                .entry(id)
+                .or_insert_with(|| watch::channel(barred).0)
+                .subscribe(),
+        )
     }
 
     /// Preempt by trust: the holder of `token` drops a lock on its
@@ -953,6 +980,37 @@ mod tests {
         assert!(g.usable(&token, 1001, NOW).is_err(), "another uid");
         g.revoke(grant.id, 1000).expect("revoke");
         assert!(g.usable(&token, 1000, NOW).is_err(), "revoked");
+    }
+
+    #[tokio::test]
+    async fn a_registered_holder_can_read_the_notice_after_its_grant_expires() {
+        let mut g = Grants::default();
+        let (grant, token) = issue(&mut g, "holder", "x").expect("grant");
+        let (_, peer) = issue(&mut g, "peer", "x").expect("peer");
+        let expires = grant.expires_unix_ns;
+        assert!(g.watch_preemption(&token, 1001, NOW).is_none());
+        let mut watcher = g.watch_preemption(&token, 1000, NOW).expect("watch");
+        let other = g.watch_preemption(&peer, 1000, NOW).expect("peer watch");
+        assert!(!*watcher.borrow());
+        g.lock(&token, 1000, 60, expires - 2).expect("lock");
+        g.preempt(grant.proxy, expires - 1).expect("preempt");
+        assert!(g.watch_preemption(&token, 1000, expires).is_none());
+        assert!(watcher.wait_for(|&barred| barred).await.is_ok());
+        assert!(!*other.borrow());
+    }
+
+    #[test]
+    fn a_revoked_descendant_does_not_receive_a_later_preemption() {
+        let mut g = Grants::default();
+        let (grant, token) = issue(&mut g, "holder", "x").expect("grant");
+        let (child, narrower) = g
+            .attenuate(&token, 1000, "child", "x", 10, NOW)
+            .expect("child");
+        let watcher = g.watch_preemption(&narrower, 1000, NOW).expect("watch");
+        g.revoke(child.id, 1000).expect("revoke child");
+        g.lock(&token, 1000, 60, NOW).expect("lock");
+        g.preempt(grant.proxy, NOW).expect("preempt");
+        assert!(!*watcher.borrow());
     }
 
     #[test]

@@ -89,6 +89,8 @@ message SearchChildRequest {
 message WatchHealthRequest {
   string run = 1;
   uint64 after_seq = 2;
+  // Also follow preemption of this grant, if it is live and the caller holds it.
+  string grant_token = 3;
 }
 
 message HealthNotice {
@@ -96,7 +98,8 @@ message HealthNotice {
   uint64 seq = 2;
   uint64 unix_ns = 3;
   // byte-drop, meta-drop, unclean-start, indexer, retention, or lost (the
-  // ring no longer held some notices past the cursor).
+  // ring no longer held some notices past the cursor). A private
+  // lock-preempted notice carries no public run or sequence.
   string kind = 4;
   string text = 5;
 }

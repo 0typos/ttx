@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use ttx_api::v1::{WatchHealthRequest, WhoHoldsRequest};
+use ttx_api::v1::WatchHealthRequest;
 
 use crate::client::with_daemon;
 
@@ -19,7 +19,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let (mut run, mut after) = (String::new(), 0u64);
     let mut told_down = false;
     let mut pause = Duration::from_secs(1);
-    let mut grant = std::env::var("TTX_GRANT").ok().filter(|s| !s.is_empty());
+    let mut grant = std::env::var("TTX_GRANT").unwrap_or_default();
     loop {
         let started = now_ns();
         // Until a stream has said which run this is, old notices are
@@ -30,6 +30,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 .watch_health(WatchHealthRequest {
                     run: run.clone(),
                     after_seq: after,
+                    grant_token: grant.clone(),
                 })
                 .await
                 .map_err(|s| anyhow::anyhow!("{}", s.message()))?
@@ -39,38 +40,18 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 told_down = false;
             }
             pause = Duration::from_secs(1);
-            let watched = grant.clone();
-            let preempted = async move {
-                let Some(token) = watched else { return false };
-                let mut check = tokio::time::interval(Duration::from_secs(1));
-                check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    check.tick().await;
-                    let request = WhoHoldsRequest {
-                        token: token.clone(),
-                    };
-                    match c.who_holds(request).await {
-                        Ok(reply) if reply.get_ref().lock_preempted => return true,
-                        Err(e) if e.code() == tonic::Code::PermissionDenied => return false,
-                        _ => {}
+            while let Some(n) = stream
+                .message()
+                .await
+                .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            {
+                if n.kind == "lock-preempted" {
+                    if !grant.is_empty() {
+                        show("ttx: lock", &n.text);
+                        grant.clear();
                     }
+                    continue;
                 }
-            };
-            tokio::pin!(preempted);
-            loop {
-                let next = tokio::select! {
-                    next = stream.message() => next,
-                    barred = &mut preempted, if grant.is_some() => {
-                        if barred {
-                            show("ttx: lock", "Your grant can no longer lock after preemption");
-                        }
-                        grant = None;
-                        continue;
-                    }
-                };
-                let Some(n) = next.map_err(|s| anyhow::anyhow!("{}", s.message()))? else {
-                    break;
-                };
                 if n.run != run {
                     run.clone_from(&n.run);
                 }

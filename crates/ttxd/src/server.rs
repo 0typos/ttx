@@ -632,6 +632,14 @@ impl Ttxd for Service {
             .open_stream(uid)
             .ok_or_else(|| Status::resource_exhausted("too many health streams open"))?;
         let req = request.into_inner();
+        let watcher = if req.grant_token.is_empty() {
+            None
+        } else {
+            self.grants
+                .lock()
+                .ok()
+                .and_then(|mut g| g.watch_preemption(&req.grant_token, uid, now_unix_ns()))
+        };
         // Another run's cursor means nothing here: all of this run's.
         let mut cursor = if req.run == health.run {
             req.after_seq
@@ -641,6 +649,14 @@ impl Ttxd for Service {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
             let _place = place;
+            let mut watching = watcher.is_some();
+            let preempted = async move {
+                let Some(mut watcher) = watcher else {
+                    return false;
+                };
+                watcher.wait_for(|&barred| barred).await.is_ok()
+            };
+            tokio::pin!(preempted);
             let notice = |n: crate::health::Notice, run: &str| HealthNotice {
                 run: run.to_owned(),
                 seq: n.seq,
@@ -674,6 +690,20 @@ impl Ttxd for Service {
                 tokio::select! {
                     () = &mut changed => {}
                     () = tx.closed() => return,
+                    barred = &mut preempted, if watching => {
+                        watching = false;
+                        if barred {
+                            let notice = HealthNotice {
+                                unix_ns: crate::health::unix_ns(),
+                                kind: "lock-preempted".into(),
+                                text: "Your grant can no longer lock after preemption".into(),
+                                ..HealthNotice::default()
+                            };
+                            if tx.send(Ok(notice)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                 }
             }
         });
