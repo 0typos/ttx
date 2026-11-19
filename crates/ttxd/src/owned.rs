@@ -21,10 +21,8 @@ use ttx_id::Id;
 /// `$XDG_STATE_HOME/ttx/owned`, else `$HOME/.local/state/ttx/owned`, from
 /// its environment, resolved with `openat2(RESOLVE_IN_ROOT)` against the
 /// proxy's own root, so `..` and absolute symlinks cannot climb out of a
-/// container into the host. The returned path names the open descriptor
-/// (`/proc/self/fd/N`) and is valid while it lives.
-pub fn spool_of(pid: u32) -> Option<(std::os::fd::OwnedFd, PathBuf)> {
-    use std::os::fd::AsRawFd;
+/// container into the host.
+fn spool_of(pid: u32) -> Option<File> {
     let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
     let var = |name: &str| {
         environ.split(|&b| b == 0).find_map(|kv| {
@@ -39,15 +37,13 @@ pub fn spool_of(pid: u32) -> Option<(std::os::fd::OwnedFd, PathBuf)> {
         return None;
     }
     let root = fs::File::open(format!("/proc/{pid}/root")).ok()?;
-    let fd = open_in_root(&root, &dir)?;
-    let named = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-    Some((fd, named))
+    open_in_root(&root, &dir)
 }
 
 /// Open the directory `path` as seen from `root`: `..` stops at `root` and
 /// absolute symlinks resolve against it (`openat2(RESOLVE_IN_ROOT)`).
-fn open_in_root(root: &fs::File, path: &Path) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+fn open_in_root(root: &File, path: &Path) -> Option<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // struct open_how (linux/openat2.h); libc's is non-exhaustive.
@@ -75,7 +71,7 @@ fn open_in_root(root: &fs::File, path: &Path) -> Option<std::os::fd::OwnedFd> {
     };
     let fd = i32::try_from(fd).ok().filter(|&fd| fd >= 0)?;
     // SAFETY: a fresh descriptor openat2 returned.
-    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    Some(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Most refusals named per pass; the rest are counted.
@@ -107,10 +103,10 @@ impl Mirrored {
     }
 }
 
-/// Bring `dst` up to date with the terminal directories in `src` that
+/// Bring `dst` up to date with the terminal directories in `spool` that
 /// belong to `uid`, copying at most `budget` bytes this pass (the rest
 /// follows on later passes) and nothing once `dst` holds `cap` bytes.
-pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
+fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
     let mut done = Mirrored::default();
     if uid == 0 {
         done.refuse("root's spools are not taken in".into());
@@ -131,10 +127,7 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
     // Walked by descriptor below the spool: every directory and file is
     // opened relative to its parent with O_NOFOLLOW, so nothing swapped in
     // by name after a check can lead elsewhere.
-    let Ok(spool) = open_at(None, src, libc::O_DIRECTORY) else {
-        return Ok(done);
-    };
-    let Ok(entries) = fs::read_dir(fd_path(&spool)) else {
+    let Ok(entries) = fs::read_dir(fd_path(spool)) else {
         return Ok(done);
     };
     // A spool full of junk costs no budget but still costs a walk.
@@ -152,11 +145,7 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
         if ttx_log::tombstone::is_tombstoned(&dst.join(&terminal)) {
             continue;
         }
-        let Ok(dir) = open_at(
-            Some(&spool),
-            Path::new(&entry.file_name()),
-            libc::O_DIRECTORY,
-        ) else {
+        let Ok(dir) = open_at(spool, Path::new(&entry.file_name()), libc::O_DIRECTORY) else {
             done.refuse(format!("{terminal}: not a directory"));
             continue;
         };
@@ -188,7 +177,7 @@ pub fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Re
                 done.refuse(format!("uid {uid} is at its file cap"));
                 return Ok(done);
             }
-            let opened = open_at(Some(&dir), Path::new(fname), libc::O_NONBLOCK);
+            let opened = open_at(&dir, Path::new(fname), libc::O_NONBLOCK);
             match opened.and_then(|f| append_growth(f, &to, uid, budget.min(room))) {
                 Ok(n) => {
                     done.bytes += n;
@@ -237,17 +226,16 @@ fn append_growth(mut src: File, to: &Path, uid: u32, budget: u64) -> io::Result<
     Ok(copied)
 }
 
-/// Open `name` read-only, relative to `parent` when given, never following
+/// Open `name` read-only, relative to `parent`, never following
 /// a symlink in its last component; `extra` adds flags (O_DIRECTORY).
-fn open_at(parent: Option<&File>, name: &Path, extra: i32) -> io::Result<File> {
+fn open_at(parent: &File, name: &Path, extra: i32) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(name.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let dirfd = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
-    // SAFETY: openat with a valid dir fd (or AT_FDCWD) and a C string.
+    // SAFETY: openat with a valid dir fd and a C string.
     let fd = unsafe {
         libc::openat(
-            dirfd,
+            parent.as_raw_fd(),
             c.as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | extra,
         )
@@ -336,8 +324,8 @@ pub fn spawn(
 }
 
 /// A spool to mirror: its directory's (device, inode), the owner's uid,
-/// and the open directory with the path naming it.
-type Spool = ((u64, u64), u32, (std::os::fd::OwnedFd, PathBuf));
+/// and the open directory.
+type Spool = ((u64, u64), u32, File);
 
 /// One pass over every live proxy's spool.
 fn once(
@@ -351,9 +339,9 @@ fn once(
         .iter()
         .filter_map(|&pid| {
             let uid = crate::live::uid_of(pid)?;
-            let (fd, dir) = spool_of(pid)?;
-            let m = fs::metadata(&dir).ok()?;
-            Some(((m.dev(), m.ino()), uid, (fd, dir)))
+            let spool = spool_of(pid)?;
+            let m = spool.metadata().ok()?;
+            Some(((m.dev(), m.ino()), uid, spool))
         })
         .collect();
     spools.sort_by_key(|(key, uid, _)| (*key, *uid));
@@ -365,7 +353,7 @@ fn once(
         spools.rotate_left(pass % n);
     }
     let mut budget = BUDGET;
-    for (_, uid, (_fd, spool)) in spools {
+    for (_, uid, spool) in spools {
         match mirror(&spool, &store_dir(data, uid), uid, budget, CAP) {
             Ok(m) => {
                 budget = budget.saturating_sub(m.bytes);
@@ -402,6 +390,11 @@ mod tests {
     fn me() -> u32 {
         // SAFETY: getuid cannot fail.
         unsafe { libc::getuid() }
+    }
+
+    /// Open a fixture spool before exercising the descriptor-based mirror.
+    fn mirror(src: &Path, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
+        super::mirror(&File::open(src)?, dst, uid, budget, cap)
     }
 
     #[test]
@@ -509,16 +502,25 @@ mod tests {
     }
 
     #[test]
-    fn a_proxys_spool_is_found_inside_its_root() {
-        // SAFETY: setenv before any thread reads the environment is not
-        // guaranteed in a test binary; read our own value instead.
-        let Some((fd, dir)) = spool_of(std::process::id()) else {
-            // No spool directory in this environment: nothing to open.
-            return;
-        };
-        assert!(dir.starts_with("/proc/self/fd/"));
-        assert!(fs::metadata(&dir).expect("open dir").is_dir());
-        drop(fd);
+    fn a_live_proxys_spool_is_mirrored_from_its_root() {
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("spool");
+        let id = Id::now().to_string();
+        fs::create_dir_all(src.join(&id)).expect("recording");
+        fs::write(src.join(&id).join("a.seg"), b"recorded").expect("segment");
+        let mut proxy = Command::new("/bin/cat")
+            .env("TTX_SPOOL", &src)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("proxy process");
+        once(tmp.path(), &[proxy.id()], 0, &mut Default::default());
+        drop(proxy.stdin.take());
+        assert!(proxy.wait().expect("wait for proxy").success());
+        let mirrored = store_dir(tmp.path(), me()).join(&id).join("a.seg");
+        assert_eq!(fs::read(mirrored).expect("mirrored segment"), b"recorded");
     }
 
     #[test]
@@ -590,9 +592,8 @@ mod tests {
         fs::create_dir_all(root.join("etc")).expect("mkdir");
         std::os::unix::fs::symlink("/etc", root.join("home/u/link")).expect("link");
         let r = fs::File::open(&root).expect("open root");
-        let names = |fd: std::os::fd::OwnedFd| {
-            use std::os::fd::AsRawFd;
-            fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        let names = |dir: File| {
+            fs::read_dir(fd_path(&dir))
                 .expect("read")
                 .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
                 .collect::<Vec<_>>()

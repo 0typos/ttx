@@ -255,14 +255,14 @@ fn search_child(
         let keys: std::collections::HashSet<String> = keys.into_iter().collect();
         reply.hits.retain(|h| keys.contains(&h.recording));
     }
-    for hit in &mut reply.hits {
-        resolve_replay(data, hit, !all);
-    }
+    reply
+        .hits
+        .retain_mut(|hit| resolve_store_hit(data, hit, !all));
     Ok(reply)
 }
 
-/// Resolve replay state from the raw store, after search authorization.
-fn resolve_replay(data: &Path, hit: &mut StoreHit, requires_root: bool) {
+/// Drop deleted recordings from search and resolve replay for remaining hits.
+fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bool {
     use std::fs;
     use ttx_id::Id;
     use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
@@ -270,28 +270,28 @@ fn resolve_replay(data: &Path, hit: &mut StoreHit, requires_root: bool) {
     hit.replay_path.clear();
     hit.raw_expired = false;
     hit.replay_requires_root = false;
-    let Some(offset) = hit.offset else { return };
-    let Ok(segment) = <[u8; 16]>::try_from(hit.segment.as_slice()) else {
-        return;
-    };
     let canonical_id = |s: &str| s.parse::<Id>().ok().filter(|id| id.to_string() == s);
     let fields: Vec<_> = hit.recording.splitn(4, '/').collect();
     let dir = match fields.as_slice() {
         [id] if canonical_id(id).is_some() => data.join("terminals").join(id),
         ["owned", uid, id] if canonical_id(id).is_some() => {
             let Ok(owner) = uid.parse::<u32>() else {
-                return;
+                return false;
             };
             if owner.to_string() != *uid {
-                return;
+                return false;
             }
             crate::owned::store_dir(data, owner).join(id)
         }
-        _ => return,
+        _ => return false,
     };
     if !no_links(data, &dir) || is_tombstoned(&dir) {
-        return;
+        return false;
     }
+    let (Some(offset), Ok(segment)) = (hit.offset, <[u8; 16]>::try_from(hit.segment.as_slice()))
+    else {
+        return true;
+    };
     let segment = dir.join(format!("{}.seg", Id::from_bytes(segment)));
     let marker = expired_marker(&segment);
     if fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file()) {
@@ -305,6 +305,7 @@ fn resolve_replay(data: &Path, hit: &mut StoreHit, requires_root: bool) {
         hit.replay_path = path.into();
         hit.replay_requires_root = requires_root;
     }
+    true
 }
 
 /// Reuse a socket snapshot this young: every listing costs root a walk of
@@ -1104,15 +1105,20 @@ mod tests {
             offset: Some(24),
             ..Default::default()
         };
-        super::resolve_replay(data.path(), &mut hit, true);
+        assert!(super::resolve_store_hit(data.path(), &mut hit, true));
         assert_eq!(hit.replay_path, segment.to_str().expect("UTF-8"));
         assert!(hit.replay_requires_root);
 
         std::fs::write(ttx_log::tombstone::expired_marker(&segment), "expired").expect("marker");
-        super::resolve_replay(data.path(), &mut hit, false);
+        assert!(super::resolve_store_hit(data.path(), &mut hit, false));
         assert!(hit.raw_expired && hit.replay_path.is_empty());
+        // A provisional screen may have no replay coordinate at all.
+        hit.offset = None;
+        assert!(super::resolve_store_hit(data.path(), &mut hit, false));
+        ttx_log::tombstone::bury(&dir, "deleted").expect("tombstone");
+        assert!(!super::resolve_store_hit(data.path(), &mut hit, false));
         hit.recording = "../../outside".into();
-        super::resolve_replay(data.path(), &mut hit, false);
+        assert!(!super::resolve_store_hit(data.path(), &mut hit, false));
         assert!(!hit.raw_expired && hit.replay_path.is_empty());
     }
     use super::*;
