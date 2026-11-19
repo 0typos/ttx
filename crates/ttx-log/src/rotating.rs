@@ -44,7 +44,11 @@ impl Rotating {
             .flatten()
             .filter_map(|e| {
                 let name = e.ok()?.file_name();
-                name.to_str()?.strip_suffix(".seg")?.parse::<Id>().ok()
+                let name = name.to_str()?;
+                name.strip_suffix(".seg")
+                    .or_else(|| name.strip_suffix(".expired"))?
+                    .parse::<Id>()
+                    .ok()
             })
             .max();
         let mut r = Rotating {
@@ -78,13 +82,26 @@ impl Rotating {
     /// means the payload is in a readable segment, though maybe not yet on
     /// disk; an error means it is not.
     pub fn append(&mut self, key: Option<u64>, payload: &[u8]) -> io::Result<()> {
+        self.append_with(key, payload, |_, _| Ok(()))
+    }
+
+    /// Run `before` with the frame's position before writing the frame.
+    pub fn append_with(
+        &mut self,
+        key: Option<u64>,
+        payload: &[u8],
+        before: impl FnOnce(Id, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.open.is_none() {
             self.start()?;
         }
+        let segment = self.last_id.expect("open segment has an id");
+        let offset = self.open.as_ref().expect("segment was opened").0.position();
+        before(segment, offset)?;
         let result = self.write(key, payload);
-        if result.is_err() {
+        if let Err(error) = result {
             self.open = None;
-            return result;
+            return Err(error);
         }
         let full = self
             .open
@@ -126,6 +143,18 @@ impl Rotating {
             return Ok(());
         };
         let result = writer.sync().and_then(|()| index.sync());
+        if result.is_err() {
+            self.open = None;
+        }
+        result
+    }
+
+    /// Make the segment readable without syncing it or its seek index.
+    pub fn flush(&mut self) -> io::Result<()> {
+        let Some((writer, _)) = self.open.as_mut() else {
+            return Ok(());
+        };
+        let result = writer.flush();
         if result.is_err() {
             self.open = None;
         }

@@ -2,7 +2,7 @@
 #![no_main]
 
 //! ttx observed-capture programs, merged from the phase-0 spikes:
-//!   - fentry `pty_write`            TTY bytes, both directions (E2)
+//!   - fentry/fexit `pty_write`     TTY input and accepted output (E2)
 //!   - fentry/fexit `ksys_write`,
 //!     `do_writev`                   descriptor stash for the byte writer (E2)
 //!   - fexit `tty_jobctrl_ioctl`     foreground handoff, TIOCSPGRP (E8)

@@ -85,8 +85,13 @@ impl Writer {
 
     /// Flushes buffered frames and asks the OS to persist them.
     pub fn sync(&mut self) -> io::Result<()> {
-        self.file.flush()?;
+        self.flush()?;
         self.file.get_ref().sync_data()
+    }
+
+    /// Publish buffered frames to the kernel without a disk sync.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -148,10 +153,8 @@ impl Reader {
                 return None;
             }
             Ok(_) => {}
-            Err(Partial) => {
-                return self.stop(ReadError::Truncated {
-                    offset: frame_start,
-                });
+            Err(error) => {
+                return self.stop(truncated(error, frame_start));
             }
         }
         let len = u64::from(u32::from_le_bytes([
@@ -159,12 +162,10 @@ impl Reader {
         ]));
         let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
         let mut payload = Vec::new();
-        if (&mut self.file)
-            .take(len)
-            .read_to_end(&mut payload)
-            .is_err()
-            || payload.len() as u64 != len
-        {
+        if let Err(error) = (&mut self.file).take(len).read_to_end(&mut payload) {
+            return self.stop(ReadError::Io(error));
+        }
+        if payload.len() as u64 != len {
             return self.stop(ReadError::Truncated {
                 offset: frame_start,
             });
@@ -196,38 +197,48 @@ impl Iterator for Reader {
 /// frame, returning the stream id.
 fn read_header(file: &mut BufReader<File>) -> Result<Id, ReadError> {
     let mut magic = [0u8; 6];
-    file.read_exact(&mut magic)
-        .map_err(|_| ReadError::BadMagic)?;
+    file.read_exact(&mut magic).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            ReadError::BadMagic
+        } else {
+            ReadError::Io(error)
+        }
+    })?;
     if &magic != MAGIC {
         return Err(ReadError::BadMagic);
     }
     let mut version = [0u8; 2];
     file.read_exact(&mut version)
-        .map_err(|_| ReadError::Truncated { offset: 6 })?;
+        .map_err(|error| truncated(error, 6))?;
     let version = u16::from_le_bytes(version);
     if version != VERSION {
         return Err(ReadError::UnsupportedVersion(version));
     }
     let mut stream = [0u8; 16];
     file.read_exact(&mut stream)
-        .map_err(|_| ReadError::Truncated { offset: 8 })?;
+        .map_err(|error| truncated(error, 8))?;
     Ok(Id::from_bytes(stream))
 }
 
-struct Partial;
+fn truncated(error: io::Error, offset: u64) -> ReadError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        ReadError::Truncated { offset }
+    } else {
+        ReadError::Io(error)
+    }
+}
 
 /// Reads exactly `buf.len()` bytes. Returns `Ok(0)` at a clean end of file
-/// before any byte, `Ok(n)` when the buffer is full, and `Err(Partial)` when
-/// the file ended part way through, which is how truncation shows up.
-fn read_fully<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, Partial> {
+/// before any byte, `Ok(n)` when full, and UnexpectedEof at a torn prefix.
+fn read_fully<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
             Ok(0) if filled == 0 => return Ok(0),
-            Ok(0) => return Err(Partial),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(Partial),
+            Err(error) => return Err(error),
         }
     }
     Ok(filled)

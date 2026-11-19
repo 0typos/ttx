@@ -32,6 +32,8 @@ use ttx_bpf_event::{ByteHeader, ECHO, ICANON, MetaEvent, PTY_TYPE_MASTER, PTY_TY
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Rotating;
+
+use crate::receipts::{self, Receipts};
 /// Close a terminal's segment after this long without a frame, to keep
 /// descriptors bounded; a later sighting of the same tty object reopens the
 /// same terminal in a new segment.
@@ -161,7 +163,10 @@ pub struct Store {
     outage: Option<(v1::Time, u64, u64)>,
     /// Recordings still owed the storage outage gap.
     interrupted: HashSet<Id>,
-    pending_crash: bool,
+    receipts: Option<Receipts>,
+    byte_map_id: u32,
+    pending_crash: Option<v1::Frame>,
+    storage_boundary_written: bool,
     /// Terminals the kernel made private since the mirror last heard.
     inherited: Vec<u64>,
     /// Terminals first seen since the drain loop last asked.
@@ -261,7 +266,10 @@ impl Store {
             open_ids: Default::default(),
             outage: None,
             interrupted: HashSet::new(),
-            pending_crash: false,
+            receipts: None,
+            byte_map_id: 0,
+            pending_crash: None,
+            storage_boundary_written: false,
             inherited: Vec::new(),
             fresh: Vec::new(),
             known,
@@ -282,6 +290,7 @@ impl Store {
             self.owners.clear();
             self.ownerless.clear();
             self.outage = Some((self.clock.current(), 0, 0));
+            self.storage_boundary_written = false;
         }
     }
 
@@ -320,10 +329,18 @@ impl Store {
         let Some((since, lost, bytes)) = self.outage else {
             return Ok(None);
         };
-        self.host.sync()?;
-        if self.pending_crash {
-            self.persist_crash_boundary()?;
+        if self.storage_boundary_written {
+            return self.finish_outage(lost);
         }
+        self.host.sync()?;
+        self.persist_pending_crash()?;
+        let buffered = self
+            .receipts
+            .as_ref()
+            .map(|r| r.pending_loss(&self.root))
+            .transpose()?
+            .unwrap_or_default();
+        self.interrupted.extend(buffered.terminals);
         let now = self.clock.current();
         let mut terminal_gap = recovery_gap(
             now,
@@ -332,7 +349,10 @@ impl Store {
             "storage unavailable (host-wide record count)",
         );
         if let Some(Body::Gap(g)) = &mut terminal_gap.body {
-            g.lost_output_bytes = Some(bytes);
+            g.lost_output_bytes = Some(bytes.saturating_add(buffered.bytes));
+            if let Some(window) = buffered.window {
+                g.crash_window = window.to_bytes().to_vec();
+            }
         }
         while let Some(&id) = self.interrupted.iter().next() {
             self.record_boundary(id, &terminal_gap)?;
@@ -344,33 +364,95 @@ impl Store {
         }
         self.host.append(&host_gap)?;
         self.host.sync()?;
+        self.storage_boundary_written = true;
         w.frames += 1;
+        self.finish_outage(lost)
+    }
+
+    fn finish_outage(&mut self, lost: u64) -> io::Result<Option<u64>> {
+        if let Some(receipts) = self.receipts.as_mut() {
+            receipts.checkpoint()?;
+        }
         self.outage = None;
         Ok(Some(lost))
     }
 
     /// Close pre-crash recordings explicitly without reusing their tty bindings.
-    pub fn end_unclean(&mut self) -> io::Result<()> {
+    pub fn end_unclean(&mut self, loss: receipts::Loss) -> io::Result<Option<u64>> {
         let host = self.root.join("host").join(&self.boot_id);
-        let recoverable = replay(&host, &self.boot_id, false).unwrap_or_default();
+        let window = loss.window.map(Id::to_bytes);
+        let report = replay(
+            &host,
+            &self.boot_id,
+            false,
+            window.as_ref(),
+            loss.kernel.map(|k| k.0),
+        )
+        .unwrap_or_default();
         self.interrupted
-            .extend(recoverable.into_values().map(|k| k.id));
+            .extend(report.bindings.into_values().map(|k| k.id));
         self.forget_all()?;
-        self.pending_crash = true;
-        self.persist_crash_boundary()
+        if report.committed {
+            self.interrupted.clear();
+            return Ok(loss
+                .kernel
+                .map(|_| report.kernel_output.max(loss.kernel_base)));
+        }
+        self.interrupted.extend(loss.terminals);
+        let reason = if loss.window.is_some() {
+            COUNTED_CRASH
+        } else {
+            UNCLEAN_GAP
+        };
+        let mut frame = recovery_gap(self.clock.current(), None, 0, reason);
+        if let Some(Body::Gap(g)) = &mut frame.body
+            && let Some(window) = window
+        {
+            g.crash_window = window.to_vec();
+            g.lost_output_bytes = Some(loss.bytes);
+            if let Some((map_id, output_end)) = loss.kernel {
+                g.kernel_byte_map = map_id;
+                g.kernel_output_total = output_end;
+                g.lost_output_bytes = Some(loss.bytes.saturating_add(
+                    output_end.saturating_sub(report.kernel_output.max(loss.kernel_base)),
+                ));
+            }
+        }
+        self.pending_crash = Some(frame);
+        self.persist_pending_crash()?;
+        Ok(loss.kernel.map(|k| k.1))
     }
 
-    /// Make the crash boundary durable before accepting another binding.
-    fn persist_crash_boundary(&mut self) -> io::Result<()> {
-        let frame = recovery_gap(self.clock.current(), None, 0, UNCLEAN_GAP);
+    fn persist_pending_crash(&mut self) -> io::Result<()> {
+        let Some(frame) = &self.pending_crash else {
+            return Ok(());
+        };
+        let window = match &frame.body {
+            Some(Body::Gap(g)) => <&[u8; 16]>::try_from(g.crash_window.as_slice()).ok(),
+            _ => None,
+        };
         while let Some(&id) = self.interrupted.iter().next() {
-            self.record_boundary(id, &frame)?;
+            let dir = self.root.join("terminals").join(id.to_string());
+            if !window.is_some_and(|key| newest_has_crash_boundary(&dir, key)) {
+                self.record_boundary(id, frame)?;
+            }
             self.interrupted.remove(&id);
         }
-        self.host.append(&frame)?;
+        self.host.append(frame)?;
         self.host.sync()?;
-        self.pending_crash = false;
+        self.pending_crash = None;
         Ok(())
+    }
+
+    pub fn set_receipts(&mut self, receipts: Receipts, map_id: u32) {
+        self.receipts = Some(receipts);
+        self.byte_map_id = map_id;
+    }
+
+    pub fn output_has_receipt(&self) -> bool {
+        self.receipts
+            .as_ref()
+            .is_some_and(Receipts::current_is_recorded)
     }
 
     /// Append a discontinuity in its own segment without reopening the capture.
@@ -424,7 +506,11 @@ impl Store {
             return Ok(None);
         }
         let time = self.clock.time(h.ts_ns);
-        let terminal = self.terminal(h, &time, w)?;
+        self.ensure_terminal(h, &time, w)?;
+        let terminal = self
+            .terminals
+            .get_mut(&h.tty_ptr)
+            .expect("terminal was opened");
         let writer = Some(v1::Writer {
             pid: h.pid,
             tgid: h.tgid,
@@ -465,10 +551,23 @@ impl Store {
         if repeat {
             return Ok(Some(id));
         }
-        terminal.segment.append(&v1::Frame {
+        let frame = v1::Frame {
             time: Some(time),
             body: Some(body),
-        })?;
+        };
+        if h.subtype == PTY_TYPE_SLAVE
+            && let Some(receipts) = self.receipts.as_mut()
+        {
+            injected()?;
+            terminal.segment.inner.append_with(
+                Some(time.unix_ns / 1_000_000),
+                &ttx_frame::encode(&frame),
+                |segment, offset| receipts.record(id, segment, offset, data.len()),
+            )?;
+            terminal.segment.last = Some(time);
+        } else {
+            terminal.segment.append(&frame)?;
+        }
         w.frames += 1;
         Ok(Some(id))
     }
@@ -639,6 +738,7 @@ impl Store {
         &mut self,
         dropped: u64,
         lost_output_bytes: Option<u64>,
+        output_end: u64,
         w: &mut Written,
     ) -> io::Result<()> {
         if dropped == 0 && lost_output_bytes.is_none() {
@@ -656,10 +756,25 @@ impl Store {
         for terminal in self.terminals.values_mut() {
             let last = terminal.segment.last;
             terminal.segment.append(&gap(last))?;
+            if lost_output_bytes.is_some() {
+                // Do not publish the host watermark before this gap survives SIGKILL.
+                terminal.segment.inner.flush()?;
+            }
+            w.frames += 1;
+        }
+        for known in self.known.values() {
+            self.record_boundary(known.id, &gap(None))?;
             w.frames += 1;
         }
         let last = self.host.last;
-        self.host.append(&gap(last))?;
+        let mut host_gap = gap(last);
+        if let Some(Body::Gap(g)) = &mut host_gap.body
+            && lost_output_bytes.is_some()
+        {
+            g.kernel_byte_map = self.byte_map_id;
+            g.kernel_output_total = output_end;
+        }
+        self.host.append(&host_gap)?;
         w.frames += 1;
         self.pending_gap = Some(gap(None));
         Ok(())
@@ -737,15 +852,18 @@ impl Store {
                 );
             }
         }
+        if let Some(receipts) = self.receipts.as_mut() {
+            receipts.checkpoint()?;
+        }
         Ok(())
     }
 
-    fn terminal(
+    fn ensure_terminal(
         &mut self,
         h: &ByteHeader,
         time: &v1::Time,
         w: &mut Written,
-    ) -> io::Result<&mut Terminal> {
+    ) -> io::Result<()> {
         let reused = self
             .terminals
             .get(&h.tty_ptr)
@@ -756,17 +874,16 @@ impl Store {
         }
         match self.terminals.entry(h.tty_ptr) {
             Entry::Occupied(entry) => {
-                let terminal = entry.into_mut();
-                terminal.last_seen = Instant::now();
-                Ok(terminal)
+                entry.into_mut().last_seen = Instant::now();
+                Ok(())
             }
             Entry::Vacant(entry) => {
-                let id = match self.known.get(&h.tty_ptr) {
+                let (id, resumed) = match self.known.get(&h.tty_ptr) {
                     Some(known) if known.index == h.tty_index => {
                         w.terminals_resumed += 1;
-                        known.id
+                        (known.id, true)
                     }
-                    _ => Id::now(),
+                    _ => (Id::now(), false),
                 };
                 // Retention must see the id as writable before the directory appears.
                 self.open_ids
@@ -790,20 +907,21 @@ impl Store {
                 })?;
                 w.frames += 1;
                 w.terminals_seen += 1;
-                if let Some(gap) = &self.pending_gap {
+                if !resumed && let Some(gap) = &self.pending_gap {
                     segment.append(gap)?;
                     w.frames += 1;
                 }
                 self.known.remove(&h.tty_ptr);
                 self.fresh.push(h.tty_ptr);
-                Ok(entry.insert(Terminal {
+                entry.insert(Terminal {
                     id,
                     index: h.tty_index,
                     segment,
                     last_seen: Instant::now(),
                     state: None,
                     withholding: false,
-                }))
+                });
+                Ok(())
             }
         }
     }
@@ -813,18 +931,49 @@ impl Store {
 /// a terminal id. A lost terminal frame costs a fresh id, but a lost release
 /// would resume a wrong one, so anything unreadable voids the whole replay.
 fn bindings(host: &Path, boot_id: &str) -> HashMap<u64, Known> {
-    replay(host, boot_id, true).unwrap_or_default()
+    replay(host, boot_id, true, None, None)
+        .unwrap_or_default()
+        .bindings
 }
 
 /// Host gap reasons after which no binding holds: a release may be missing.
 const META_GAP: &str = "process events lost";
 const STORAGE_GAP: &str = "storage unavailable";
 const UNCLEAN_GAP: &str = "unclean daemon stop (loss count unknown)";
+const COUNTED_CRASH: &str = "unclean daemon stop (measured output loss)";
 
-fn replay(host: &Path, boot_id: &str, require_complete: bool) -> Option<HashMap<u64, Known>> {
-    let mut known = HashMap::new();
+#[derive(Default)]
+struct Replay {
+    bindings: HashMap<u64, Known>,
+    committed: bool,
+    kernel_output: u64,
+}
+
+fn newest_has_crash_boundary(dir: &Path, window: &[u8; 16]) -> bool {
+    let path = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
+        .max();
+    path.and_then(|path| ttx_log::Reader::open(&path).ok()).is_some_and(|mut frames| {
+        frames.any(|bytes| bytes.ok().and_then(|bytes| ttx_frame::decode(&bytes).ok())
+            .is_some_and(|frame| matches!(frame.body, Some(Body::Gap(g)) if g.crash_window == window)))
+    })
+}
+
+fn replay(
+    host: &Path,
+    boot_id: &str,
+    require_complete: bool,
+    window: Option<&[u8; 16]>,
+    map_id: Option<u32>,
+) -> Option<Replay> {
+    let mut replay = Replay::default();
     let Ok(entries) = fs::read_dir(host) else {
-        return Some(known);
+        return Some(replay);
     };
     let mut segments = Vec::new();
     for entry in entries {
@@ -850,6 +999,11 @@ fn replay(host: &Path, boot_id: &str, require_complete: bool) -> Option<HashMap<
                 break;
             };
             let at = frame.time?.mono_ns;
+            if let Some(Body::Gap(gap)) = &frame.body
+                && map_id == Some(gap.kernel_byte_map)
+            {
+                replay.kernel_output = replay.kernel_output.max(gap.kernel_output_total);
+            }
             match frame.body {
                 Some(Body::Terminal(t)) if t.boot_id == boot_id => {
                     let tty = t.tty?;
@@ -863,7 +1017,10 @@ fn replay(host: &Path, boot_id: &str, require_complete: bool) -> Option<HashMap<
                     events.push((at, release.tty?.tty_ptr, None));
                 }
                 // A pinned event read after this marker can predate the marker.
-                Some(Body::Gap(g)) if g.reason == UNCLEAN_GAP || g.reason == STORAGE_GAP => {
+                Some(Body::Gap(g))
+                    if matches!(g.reason.as_str(), UNCLEAN_GAP | COUNTED_CRASH | STORAGE_GAP) =>
+                {
+                    replay.committed |= window.is_some_and(|window| g.crash_window == window);
                     events.clear();
                     complete = true;
                 }
@@ -881,15 +1038,15 @@ fn replay(host: &Path, boot_id: &str, require_complete: bool) -> Option<HashMap<
     for (_, ptr, bound) in events {
         match bound {
             Some(bound) => {
-                known.insert(ptr, bound);
+                replay.bindings.insert(ptr, bound);
             }
-            None if ptr == 0 => known.clear(),
+            None if ptr == 0 => replay.bindings.clear(),
             None => {
-                known.remove(&ptr);
+                replay.bindings.remove(&ptr);
             }
         }
     }
-    Some(known)
+    Some(replay)
 }
 
 /// What is kept of a master-side write: never the bytes. In canonical mode
@@ -920,7 +1077,7 @@ fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &st
             dropped,
             last,
             reason: reason.into(),
-            lost_output_bytes: None,
+            ..Default::default()
         })),
     }
 }
@@ -1144,7 +1301,7 @@ mod tests {
         store
             .bytes(&header(2, 2, PTY_TYPE_SLAVE, 20, 1), b"b", &mut w)
             .expect("t2");
-        store.byte_drops(42, Some(137), &mut w).expect("gap");
+        store.byte_drops(42, Some(137), 137, &mut w).expect("gap");
         store.sync().expect("sync");
         for dir in terminal_dirs(root.path()) {
             let got = frames(&dir);
@@ -1163,11 +1320,11 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
         let mut w = Written::default();
-        store.byte_drops(5, None, &mut w).expect("gap");
+        store.byte_drops(5, None, 0, &mut w).expect("gap");
         store
             .bytes(&header(1, 1, PTY_TYPE_SLAVE, 10, 1), b"a", &mut w)
             .expect("t1");
-        store.byte_drops(0, None, &mut w).expect("clear");
+        store.byte_drops(0, None, 0, &mut w).expect("clear");
         store
             .bytes(&header(2, 2, PTY_TYPE_SLAVE, 20, 1), b"b", &mut w)
             .expect("t2");
@@ -1559,7 +1716,9 @@ mod tests {
             .expect("torn tail");
         let mut store = Store::open(root.path(), boot.into(), Clock::now()).expect("reopen");
         assert_eq!(store.bindings(), 0, "strict replay rejects the torn tail");
-        store.end_unclean().expect("end old recording");
+        store
+            .end_unclean(receipts::Loss::default())
+            .expect("end old recording");
         // A pinned event from while the daemon was down predates recovery.
         let queued = header(0xabc, 3, PTY_TYPE_SLAVE, 2, 1);
         let new = store
@@ -1577,6 +1736,61 @@ mod tests {
         drop(store);
         let resumed = Store::open(root.path(), boot.into(), Clock::now()).expect("reopen again");
         assert_eq!(resumed.known.get(&0xabc).map(|k| k.id), Some(new));
+    }
+
+    #[test]
+    fn crash_count_retries_when_the_disk_is_full_and_excludes_already_reported_kernel_loss() {
+        let root = tempfile::tempdir().expect("store");
+        let open = || Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let mut store = open();
+        let header = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        let terminal = store
+            .bytes(&header, b"a", &mut w)
+            .expect("record")
+            .expect("terminal");
+        store.byte_map_id = 7;
+        store
+            .byte_drops(1, Some(130), 130, &mut w)
+            .expect("prior kernel gap");
+        store.sync().expect("sync");
+        drop(store);
+
+        let window = Id::from_u128(2);
+        let loss = || receipts::Loss {
+            window: Some(window),
+            bytes: 21,
+            kernel: Some((7, 165)),
+            kernel_base: 110,
+            ..Default::default()
+        };
+        let mut store = open();
+        FAIL.with(|flag| flag.set(true));
+        let attempt = store.end_unclean(loss());
+        FAIL.with(|flag| flag.set(false));
+        assert!(storage_trouble(&attempt.expect_err("disk full")));
+        store.enter_outage();
+        store.try_recover(&mut w).expect("retry crash boundary");
+        drop(store);
+
+        let mut store = open();
+        assert_eq!(
+            store
+                .end_unclean(loss())
+                .expect("retry after a second crash"),
+            Some(165)
+        );
+        let dir = root.path().join("terminals").join(terminal.to_string());
+        let counts: Vec<_> = all_frames(&dir)
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Gap(gap)) if gap.crash_window == window.to_bytes() => {
+                    gap.lost_output_bytes
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [56]);
     }
 
     #[test]

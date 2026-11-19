@@ -17,6 +17,7 @@ mod indexer;
 mod live;
 mod owned;
 mod proxyctl;
+mod receipts;
 mod retention;
 mod server;
 mod sockets;
@@ -102,8 +103,17 @@ fn main() -> anyhow::Result<()> {
         }
         _ => {}
     }
+    let receipt_file = data_dir.join(format!("output-receipts-{boot_id}"));
+    let mut recovered_kernel = None;
     if clean.is_none() && had_store {
-        stored(&mut store, Store::end_unclean).context("close recordings after an unclean stop")?;
+        let loss = recover_receipts(opts.pin_dir.as_deref(), &receipt_file, &data_dir)?;
+        let map_id = loss.kernel.map(|k| k.0);
+        let mut counted = loss.kernel.map(|k| k.1);
+        stored(&mut store, |s| {
+            s.end_unclean(loss).map(|last| counted = last)
+        })
+        .context("close recordings after an unclean stop")?;
+        recovered_kernel = map_id.zip(counted);
         health.emit(
             "unclean-start",
             1,
@@ -112,7 +122,13 @@ fn main() -> anyhow::Result<()> {
     }
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
-    let (mut cap, took_over) = capture(opts.pin_dir.as_deref(), &data_dir, &mut store, &live)?;
+    let (mut cap, took_over) = capture(
+        opts.pin_dir.as_deref(),
+        &data_dir,
+        &mut store,
+        &live,
+        &receipt_file,
+    )?;
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
     let mut untracked = cap.take_untracked();
@@ -216,9 +232,18 @@ fn main() -> anyhow::Result<()> {
     if took_over && clean.is_none() {
         // Without a checkpoint, a pinned total may include loss already
         // recorded by the previous daemon.
-        output_drops = cap
-            .stat(STAT_LOST_OUTPUT_BYTES)
-            .context("read output drop counter")?;
+        output_drops = match recovered_kernel {
+            Some((map, output)) if map == cap.byte_map_id() => output,
+            _ => cap
+                .stat(STAT_LOST_OUTPUT_BYTES)
+                .context("read output drop counter")?,
+        };
+    }
+    let mut receipts_ready = false;
+    if opts.pin_dir.is_some() {
+        stored(&mut store, |s| {
+            start_receipts(&mut cap, &receipt_file, s, output_drops).map(|()| receipts_ready = true)
+        })?;
     }
     let mut last_sync = Instant::now();
     // What the notices have told of so far.
@@ -416,6 +441,12 @@ fn main() -> anyhow::Result<()> {
             if store.in_outage() {
                 match recover_store(&mut store, &mut totals, &deleter) {
                     Ok(Some(lost)) => {
+                        if opts.pin_dir.is_some() && !receipts_ready {
+                            stored(&mut store, |s| {
+                                start_receipts(&mut cap, &receipt_file, s, output_drops)
+                                    .map(|()| receipts_ready = true)
+                            })?;
+                        }
                         health.emit(
                             "storage-recovered",
                             1,
@@ -554,22 +585,8 @@ fn drain(
     } else {
         monotonic_ns()
     };
-    for (h, data) in std::mem::take(&mut live.held_bytes) {
-        if h.ts_ns > frontier {
-            live.held_bytes.push((h, data));
-        } else {
-            write_byte(
-                &h,
-                &data,
-                store,
-                &mut live,
-                totals,
-                cap.counters(),
-                meta_drops,
-            )?;
-        }
-    }
     let mut budget = DRAIN_BUDGET;
+    let mut deferred = false;
     let (ring, counters) = cap.bytes_and_counters();
     while budget > 0
         && let Some(item) = ring.next()
@@ -590,21 +607,26 @@ fn drain(
             continue;
         };
         if h.ts_ns > frontier {
-            live.held_bytes.push((h, data.to_vec()));
-            continue;
+            // Dropping the item would acknowledge it without a log position.
+            std::mem::forget(item);
+            deferred = true;
+            break;
         }
-        write_byte(&h, data, store, &mut live, totals, counters, meta_drops)?;
+        if let Err(error) = write_byte(&h, data, store, &mut live, totals, counters, meta_drops) {
+            std::mem::forget(item);
+            return Err(error);
+        }
     }
     let bytes_exhausted = budget == 0;
     // The byte ring is empty up to the frontier: the events held are
     // before every byte still to come.
-    if !bytes_exhausted {
+    if !bytes_exhausted && !deferred {
         while let Some(ev) = live.held.pop_front() {
             apply_meta(&ev, store, &mut live, totals)?;
         }
     }
     store.publish_open();
-    Ok(meta_exhausted || bytes_exhausted || !live.held.is_empty() || !live.held_bytes.is_empty())
+    Ok(meta_exhausted || bytes_exhausted || deferred || !live.held.is_empty())
 }
 
 /// One driver write, after every process event stamped at or before it.
@@ -629,10 +651,15 @@ fn write_byte(
     }
     let unix_ns = store.time(h.ts_ns).unix_ns;
     let mut id = None;
-    if store.in_outage() && h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE {
+    let already_in_outage = store.in_outage();
+    let output = h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE;
+    if already_in_outage && output {
         store.lost_output(data.len());
     }
     stored(store, |s| s.bytes(h, data, totals).map(|i| id = i)).context("write byte frame")?;
+    if !already_in_outage && store.in_outage() && output && !store.output_has_receipt() {
+        store.lost_output(data.len());
+    }
     // The live model follows even when storage fails: relays and owners
     // are found from it.
     let pty =
@@ -1037,12 +1064,14 @@ fn account_drops(
     let measured = (lost_output > 0).then_some(lost_output);
     if n == 0 && measured.is_none() {
         // Writes nothing: clears the pending gap of a batch with no loss.
-        store.byte_drops(0, None, totals)?;
-    } else {
-        stored(store, |s| s.byte_drops(n, measured, totals))?;
+        store.byte_drops(0, None, 0, totals)?;
+    } else if !store.in_outage() {
+        stored(store, |s| s.byte_drops(n, measured, output, totals))?;
     }
     *byte_drops = bytes;
-    *output_drops = output;
+    if !store.in_outage() {
+        *output_drops = output;
+    }
     account_meta_drops(cap.counters(), store, totals, meta_drops)
 }
 
@@ -1184,6 +1213,55 @@ const PINNED_OBJECT_ID: &str = "pinned-object-id";
 /// holding the drop counts accounted for so far.
 const CLEAN_STOP: &str = "clean-stop";
 
+/// Reconcile the last daemon's receipts before anything drains or unloads
+/// its byte ring.
+fn recover_receipts(
+    pins: Option<&Path>,
+    path: &Path,
+    data_dir: &Path,
+) -> anyhow::Result<receipts::Loss> {
+    let Some(pins) = pins.filter(|p| path.exists() && Capture::pins_complete(p)) else {
+        return Ok(receipts::Loss::default());
+    };
+    let mut cap = Capture::open(pins).context("open pinned ring for receipt recovery")?;
+    let cursor =
+        receipts::Cursor::map(cap.bytes().as_raw_fd()).context("map old byte ring cursor")?;
+    let map_id = cap.byte_map_id();
+    let mut loss = receipts::recover(path, data_dir, map_id, cursor.read())
+        .context("reconcile observed output receipts")?;
+    if loss.window.is_some() {
+        loss.kernel = cap
+            .output_loss()
+            .context("read pinned output loss")?
+            .map(|total| (map_id, total));
+    }
+    if let Some(replayed) = loss.duplicate {
+        let item = cap
+            .bytes()
+            .next()
+            .context("read already recorded byte ring item")?;
+        if cursor.read() != replayed {
+            std::mem::forget(item);
+            anyhow::bail!("byte ring cursor changed during receipt recovery");
+        }
+        drop(item);
+    }
+    Ok(loss)
+}
+
+fn start_receipts(
+    cap: &mut Capture,
+    path: &Path,
+    store: &mut Store,
+    baseline: u64,
+) -> std::io::Result<()> {
+    let map_id = cap.byte_map_id();
+    let cursor = receipts::Cursor::map(cap.bytes().as_raw_fd())?;
+    let journal = receipts::Receipts::start(path, map_id, cursor, baseline)?;
+    store.set_receipts(journal, map_id);
+    Ok(())
+}
+
 /// Take over a complete pinned set from the same build, or replace whatever
 /// is there. A set from another build (or of unknown origin) is drained
 /// into the store first so its ring contents are not lost, then unloaded.
@@ -1194,6 +1272,7 @@ fn capture(
     data_dir: &Path,
     store: &mut Store,
     live: &SharedLive,
+    receipt_file: &Path,
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
     let Some(dir) = pin_dir else {
@@ -1215,16 +1294,39 @@ fn capture(
             eprintln!("ttxd: pinned programs are from another build; draining and replacing");
             let mut old = Capture::open(dir).context("open old pinned maps")?;
             let mut totals = Written::default();
+            if store.in_outage() {
+                store
+                    .try_recover(&mut totals)
+                    .context("commit the old capture's recovery gap")?;
+            }
+            let baseline = old
+                .output_loss()
+                .context("read old output loss")?
+                .unwrap_or(0);
+            start_receipts(&mut old, receipt_file, store, baseline)
+                .context("track the old byte ring")?;
             let mut bad_version = 0;
             let mut meta_drops = old.stat(STAT_META_DROP).context("read meta drop counter")?;
-            while drain(
-                &mut old,
-                store,
-                live,
-                &mut totals,
-                &mut bad_version,
-                &mut meta_drops,
-            )? {}
+            loop {
+                let more = drain(
+                    &mut old,
+                    store,
+                    live,
+                    &mut totals,
+                    &mut bad_version,
+                    &mut meta_drops,
+                )?;
+                if store.in_outage() {
+                    store
+                        .try_recover(&mut totals)
+                        .context("finish recording old rings")?;
+                } else if !more {
+                    break;
+                }
+            }
+            store
+                .sync()
+                .context("flush old rings before replacing them")?;
             eprintln!(
                 "ttxd: drained {} frames from the old rings ({} bad version)",
                 totals.frames, bad_version

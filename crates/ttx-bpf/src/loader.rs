@@ -40,6 +40,8 @@ pub enum LoadError {
     Program(&'static str, #[source] aya::programs::ProgramError),
     #[error("map {0} missing from the object")]
     MissingMap(&'static str),
+    #[error("map {0} has an unexpected type")]
+    WrongMapType(&'static str),
     #[error("map {0}")]
     Map(&'static str, #[source] aya::maps::MapError),
     #[error("pinning {0}")]
@@ -126,6 +128,7 @@ pub struct Capture {
     /// owner.
     _ebpf: Option<Ebpf>,
     bytes: RingBuf<MapData>,
+    byte_map_id: u32,
     meta: RingBuf<MapData>,
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
@@ -245,7 +248,7 @@ impl Capture {
         attach_fexit(&mut ebpf, &kbtf, pins, OUTPUT_HOOK)?;
         let owner_available = owner_offsets.into_iter().all(|off| off.is_ok())
             && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
-        let bytes = ring(&mut ebpf, "BYTES")?;
+        let (bytes, byte_map_id) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
         let meta = ring(&mut ebpf, "META")?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
@@ -257,6 +260,7 @@ impl Capture {
         Ok(Capture {
             _ebpf: Some(ebpf),
             bytes,
+            byte_map_id,
             meta,
             stats,
             untracked: Some(Untracked(untracked)),
@@ -267,13 +271,14 @@ impl Capture {
     /// Takes over the maps of a set pinned by [`attach`](Self::attach). The
     /// programs stay attached through their pinned links; nothing is loaded.
     pub fn open(pins: &Path) -> Result<Capture, LoadError> {
-        let bytes = pinned_ring(pins, "BYTES")?;
+        let (bytes, byte_map_id) = byte_ring(pinned_map(pins, "BYTES")?)?;
         let meta = pinned_ring(pins, "META")?;
         let stats = PerCpuArray::try_from(pinned_map(pins, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         Ok(Capture {
             _ebpf: None,
             bytes,
+            byte_map_id,
             meta,
             stats,
             untracked: Capture::pinned_untracked(pins),
@@ -369,6 +374,19 @@ impl Capture {
         &mut self.bytes
     }
 
+    /// Kernel identity of this byte ring within the current boot.
+    pub fn byte_map_id(&self) -> u32 {
+        self.byte_map_id
+    }
+
+    /// Kernel output loss total, if this pinned build counted it.
+    pub fn output_loss(&self) -> Result<Option<u64>, aya::maps::MapError> {
+        let index = ttx_bpf_event::STAT_LOST_OUTPUT_BYTES;
+        (index < self.stats.len())
+            .then(|| self.stat(index))
+            .transpose()
+    }
+
     /// The meta-event ring (exec, exit, handoff).
     pub fn meta(&mut self) -> &mut RingBuf<MapData> {
         &mut self.meta
@@ -439,6 +457,15 @@ fn take_map(ebpf: &mut Ebpf, name: &'static str) -> Result<aya::maps::Map, LoadE
 
 fn ring(ebpf: &mut Ebpf, name: &'static str) -> Result<RingBuf<MapData>, LoadError> {
     RingBuf::try_from(take_map(ebpf, name)?).map_err(|e| LoadError::Map(name, e))
+}
+
+fn byte_ring(map: Map) -> Result<(RingBuf<MapData>, u32), LoadError> {
+    let Map::RingBuf(data) = map else {
+        return Err(LoadError::WrongMapType("BYTES"));
+    };
+    let id = data.info().map_err(|e| LoadError::Map("BYTES", e))?.id();
+    let ring = RingBuf::try_from(Map::RingBuf(data)).map_err(|e| LoadError::Map("BYTES", e))?;
+    Ok((ring, id))
 }
 
 fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {

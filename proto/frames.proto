@@ -185,6 +185,11 @@ message Gap {
   // Host-wide lower bound on discarded terminal output. Absent where no
   // byte count was measured.
   optional uint64 lost_output_bytes = 4;
+  // Receipt window this crash boundary completed, for restart retries.
+  bytes crash_window = 5;
+  // Host gaps record the cumulative loss reported for this byte ring.
+  uint32 kernel_byte_map = 6;
+  uint64 kernel_output_total = 7;
 }
 
 message Process {

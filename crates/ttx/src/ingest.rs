@@ -1151,12 +1151,14 @@ pub(crate) fn host_facts(host: &Path) -> Host {
                             .or_default()
                             .push((at, Fact::Gap));
                     }
-                    if matches!(
-                        g.reason.as_str(),
-                        "process events lost"
-                            | "storage unavailable"
-                            | "unclean daemon stop (loss count unknown)"
-                    ) {
+                    if !g.crash_window.is_empty()
+                        || matches!(
+                            g.reason.as_str(),
+                            "process events lost"
+                                | "storage unavailable"
+                                | "unclean daemon stop (loss count unknown)"
+                        )
+                    {
                         released.extend(bound.drain().map(|(_, id)| id));
                         orphans.clear();
                     }

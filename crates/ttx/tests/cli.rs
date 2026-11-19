@@ -53,7 +53,7 @@ fn write_segment(path: &Path) {
                 dropped: 9,
                 last: None,
                 reason: "ring overrun".into(),
-                lost_output_bytes: None,
+                ..Default::default()
             }),
         ),
         frame(
