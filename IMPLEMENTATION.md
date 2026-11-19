@@ -33,8 +33,12 @@ Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are
   literals and patterns can use `..Default::default()` and `..`.
   Requests with metadata filters require acknowledgment from both the daemon
   and its history worker. Existing unfiltered requests work across versions.
-- Live integration. Add structured subscriptions and live output from
-  discovered shells with the same access controls as the history API.
+- Live integration. The index keeps a bounded journal of command changes
+  using command and recording IDs. It records corrections and removals
+  alongside new commands, and invalidates older cursors after deletion,
+  an unjournaled write, or pruning past the cursor. Expose this through
+  subscriptions and add live output from discovered shells under the
+  history API's access controls.
 - Acceptance. Exercise the install, upgrade, recording, search, and recovery
   workflows on retained data. The native terminal fidelity and command
   correction sign-offs remain open. No fixed trial duration applies.

@@ -12,9 +12,12 @@ use std::path::Path;
 
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, named_params, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params, params};
 use ttx_id::Id;
 use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
+
+mod journal;
+pub use journal::{CommandChange, CommandChanges, CommandCursor};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -24,6 +27,10 @@ pub enum Error {
         "another process has the index open: its log still holds deleted text; close it and run `ttx delete` again"
     )]
     Busy,
+    #[error("the index needs a current writer to enable command subscriptions")]
+    CommandJournalUnavailable,
+    #[error("command history changed or the cursor expired; resync before subscribing")]
+    CommandCursorExpired,
 }
 
 const SCHEMA_VERSION: i64 = 4;
@@ -235,6 +242,8 @@ impl Index {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         // Deleted text is overwritten, not left in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
+        // Journal comparisons hold command metadata only in memory.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         // The index is derived: an older layout is dropped and rebuilt by
         // the next `ttx index`, never migrated.
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -243,11 +252,13 @@ impl Index {
                 "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
                  DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
                  DROP TABLE IF EXISTS command_output_bounds;
+                 DROP TABLE IF EXISTS command_events; DROP TABLE IF EXISTS command_journal;
                  DROP TABLE IF EXISTS submissions; DROP TABLE IF EXISTS ingested;",
             )?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         conn.execute_batch(SCHEMA)?;
+        journal::open(&conn)?;
         Ok(Index { conn })
     }
 
@@ -267,13 +278,16 @@ impl Index {
     /// Replace everything recorded for `terminal` atomically. Chunks no
     /// reference points to any more stay until [`Index::vacuum`].
     pub fn replace(&mut self, terminal: &str, source: &str, d: &Derived) -> Result<(), Error> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        journal::before_replace(&tx, terminal, source == DELETED)?;
         tx.execute("DELETE FROM chunk_refs WHERE terminal = ?1", [terminal])?;
         tx.execute("DELETE FROM commands WHERE terminal = ?1", [terminal])?;
         tx.execute("DELETE FROM submissions WHERE terminal = ?1", [terminal])?;
         for c in &d.commands {
             tx.execute(
-                "INSERT OR REPLACE INTO commands(id, terminal, start_segment, start_offset,
+                "INSERT INTO commands(id, terminal, start_segment, start_offset,
                     start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
                     rule_version, principal)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -374,6 +388,7 @@ impl Index {
              ON CONFLICT(terminal) DO UPDATE SET source = excluded.source",
             [terminal, source],
         )?;
+        journal::after_replace(&tx, terminal, source == DELETED)?;
         Ok(tx.commit()?)
     }
 
