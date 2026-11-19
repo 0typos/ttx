@@ -192,7 +192,14 @@ with `--db INDEX` as your user. Rebuild into a fresh database beside `INDEX`
 to pick up the same assertion log, then review how the correction felt.
 
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
-Attach shows new terminal bytes as they arrive. Use export for an asciicast.
+Attach shows new terminal output as it arrives. Use export for an asciicast.
+
+For a shell opened in an ordinary terminal, run `sudo ttx tree` to find its
+recording ID. From a separate terminal, run `sudo ttx attach --observed
+RECORDING_ID`. The viewer shows new output from that recording and accepts
+no input. Terminal echo can appear in the output. Pausing capture or detecting
+kernel drops ends the stream with an error. After resuming, use `ttx tree`
+again before attaching. An observed recording can be followed live by root.
 
 By default `ttx shell`, `ttx exec`, and `ttx shell --agent` keep local spool
 files anonymous until the daemon saves them. If the daemon is down when a

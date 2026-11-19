@@ -19,6 +19,9 @@ mod indexer;
 #[path = "../live.rs"]
 mod live;
 #[allow(dead_code)]
+#[path = "../observed.rs"]
+mod observed;
+#[allow(dead_code)]
 #[path = "../owned.rs"]
 mod owned;
 #[allow(dead_code)]

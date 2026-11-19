@@ -8,19 +8,29 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use ttx_api::v1::WatchLiveRequest;
+use ttx_api::v1::{LiveOutput, WatchLiveRequest, WatchObservedLiveRequest};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Reader;
 
 pub fn attach(args: &[String]) -> anyhow::Result<()> {
-    let [id] = args else {
-        anyhow::bail!("usage: ttx attach <terminal id>   (a terminal of yours under ttx shell)");
+    let (id, observed) = match args {
+        [id] => (id, false),
+        [flag, id] if flag == "--observed" => (id, true),
+        _ => anyhow::bail!("usage: ttx attach [--observed] <recording id>"),
     };
     let id = id
         .parse::<Id>()
         .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
-    if let Some(token) = crate::client::optional_grant()? {
+    let grant = crate::client::optional_grant()?;
+    if observed {
+        anyhow::ensure!(
+            grant.is_none(),
+            "TTX_GRANT only applies to managed recordings"
+        );
+        return attach_observed(id);
+    }
+    if let Some(token) = grant {
         return attach_granted(id, token);
     }
     let id = id.to_string();
@@ -81,21 +91,36 @@ fn attach_granted(id: Id, token: String) -> anyhow::Result<()> {
             })
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-        let mut stream = response.into_inner();
-        eprintln!("ttx: attached to {id}, from now on (observe only; Ctrl-C leaves)");
-        let out = std::io::stdout();
-        let mut out = out.lock();
-        while let Some(chunk) = stream
-            .message()
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e.message()))?
-        {
-            out.write_all(&chunk.data)?;
-            out.flush()?;
-        }
-        eprintln!("\r\nttx: {id} has ended");
-        Ok(())
+        print_stream(id, response.into_inner()).await
     })
+}
+
+fn attach_observed(id: Id) -> anyhow::Result<()> {
+    crate::client::with_daemon(async move |mut daemon| {
+        let response = daemon
+            .watch_observed_live(WatchObservedLiveRequest {
+                recording: id.to_bytes().to_vec(),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        print_stream(id, response.into_inner()).await
+    })
+}
+
+async fn print_stream(id: Id, mut stream: tonic::Streaming<LiveOutput>) -> anyhow::Result<()> {
+    eprintln!("ttx: attached to {id}, from now on (observe only; Ctrl-C leaves)");
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    while let Some(chunk) = stream
+        .message()
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))?
+    {
+        out.write_all(&chunk.data)?;
+        out.flush()?;
+    }
+    eprintln!("\r\nttx: {id} has ended");
+    Ok(())
 }
 
 fn segments(dir: &Path) -> Vec<PathBuf> {

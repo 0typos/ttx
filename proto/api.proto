@@ -56,6 +56,8 @@ service Ttxd {
   rpc WatchCommands(WatchCommandsRequest) returns (stream CommandNotice);
   // Observe new output of the owned recording named by a live l grant.
   rpc WatchLive(WatchLiveRequest) returns (stream LiveOutput);
+  // Root only. Follow new output of a currently tracked observed recording.
+  rpc WatchObservedLive(WatchObservedLiveRequest) returns (stream LiveOutput);
   // Export retained history with the same authority as a store search.
   rpc ExportStore(ExportStoreRequest) returns (stream ExportStoreChunk);
   // Export only a command's recorded output interval.
@@ -145,6 +147,10 @@ message CommandFilters {
 message WatchLiveRequest {
   bytes recording = 1;
   string token = 2;
+}
+
+message WatchObservedLiveRequest {
+  bytes recording = 1;
 }
 
 message LiveOutput {

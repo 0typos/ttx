@@ -15,6 +15,7 @@ mod grants;
 mod health;
 mod indexer;
 mod live;
+mod observed;
 mod owned;
 mod proxyctl;
 mod receipts;
@@ -147,6 +148,8 @@ fn main() -> anyhow::Result<()> {
         store.set_private(p, true);
     }
     let (request_tx, requests) = std::sync::mpsc::channel();
+    let (observe_tx, observations) =
+        std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
     health.record_to(audit_tx.clone());
     // Each untracked target's relay partners, to bring back with it.
@@ -168,6 +171,7 @@ fn main() -> anyhow::Result<()> {
             untracked: Arc::clone(&mirror),
             owners,
             requests: request_tx,
+            observe: observe_tx,
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
             pending_spools: Arc::clone(&pending_spools),
@@ -464,6 +468,18 @@ fn main() -> anyhow::Result<()> {
             );
         }
         (told_bytes, told_meta) = (byte_drops, meta_drops);
+        for req in observations.try_iter().take(server::LIVE_STREAMS) {
+            if req.done.is_closed() {
+                continue;
+            }
+            let caller_tty = lock(&live)?.ctty_of(req.pid).map(|(ptr, _)| ptr);
+            let _ = req.done.send(store.subscribe_observed(
+                req.id,
+                caller_tty,
+                untracked.as_ref(),
+                (byte_drops, output_drops),
+            ));
+        }
         health.flush();
         if last_sync.elapsed() >= SYNC_EVERY {
             if store.in_outage() {
@@ -504,6 +520,7 @@ fn main() -> anyhow::Result<()> {
             storage_told = Some(Instant::now());
         }
     }
+    store.cut_all_observed("the capture daemon stopped");
     // The rings are not pinned yet, so empty them completely before exit.
     while drain(
         &mut cap,
@@ -632,7 +649,12 @@ fn drain(
         return Ok(true);
     }
     live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
-    let mut budget = DRAIN_BUDGET;
+    let observing = store.observed_drop_cursor().is_some();
+    let mut budget = if observing {
+        observed::DRAIN_BUDGET
+    } else {
+        DRAIN_BUDGET
+    };
     let mut deferred = false;
     let ring = cap.bytes();
     while budget > 0
@@ -685,6 +707,22 @@ fn drain(
         }
     }
     store.publish_open();
+    if let Some((byte_drops, output_drops)) = store.observed_drop_cursor() {
+        // A lost write in this batch must not be followed by delivered output.
+        let lost = cap
+            .stat(STAT_BYTE_DROP)
+            .context("read live byte drop counter")?
+            > byte_drops
+            || cap
+                .stat(STAT_LOST_OUTPUT_BYTES)
+                .context("read live output loss counter")?
+                > output_drops;
+        if lost {
+            store.cut_all_observed("kernel capture lost bytes");
+        } else {
+            store.publish_observed();
+        }
+    }
     Ok(bytes_pending || !live.held.is_empty())
 }
 
@@ -1173,6 +1211,7 @@ fn change(
                 }
                 return Ok(Err(format!("untracked set full or failing: {e}")));
             }
+            store.cut_observed(ptr);
             done.push(ptr);
         }
         // Exactly what this target's release clears.

@@ -77,6 +77,7 @@ pub struct Tracking {
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
     pub requests: std::sync::mpsc::Sender<TrackRequest>,
+    pub observe: std::sync::mpsc::SyncSender<crate::observed::Request>,
     /// Grant issues and revocations, for the host segment.
     pub audit: std::sync::mpsc::Sender<frame::Marker>,
     /// Owned recordings deleted by their owners.
@@ -116,7 +117,7 @@ static PRIVATE_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Def
 const HISTORY_PER_UID: usize = 2;
 const HISTORY_CHILDREN: usize = 6;
 const LIVE_PER_UID: usize = 2;
-const LIVE_STREAMS: usize = 16;
+pub const LIVE_STREAMS: usize = 16;
 
 /// One UID's place under a resource budget.
 struct UserSlot {
@@ -1788,6 +1789,53 @@ impl Ttxd for Service {
             move |item| {
                 let _slot = &slot;
                 item
+            },
+        ))))
+    }
+
+    type WatchObservedLiveStream = Self::WatchLiveStream;
+
+    async fn watch_observed_live(
+        &self,
+        request: Request<ttx_api::v1::WatchObservedLiveRequest>,
+    ) -> Result<Response<Self::WatchObservedLiveStream>, Status> {
+        let (uid, pid) = caller(&request)?;
+        if uid != 0 {
+            return Err(Status::permission_denied(
+                "observed live output requires root",
+            ));
+        }
+        let id = <[u8; 16]>::try_from(request.into_inner().recording.as_slice())
+            .map(Id::from_bytes)
+            .map_err(|_| Status::invalid_argument("the recording id is 16 bytes"))?;
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let slot = UserSlot::take(&LIVE_RUNNING, uid, LIVE_PER_UID, LIVE_STREAMS)
+            .ok_or_else(|| Status::resource_exhausted("too many live observers"))?;
+        let (done, result) = tokio::sync::oneshot::channel();
+        tracking
+            .observe
+            .try_send(crate::observed::Request { id, pid, done })
+            .map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    Status::resource_exhausted("too many pending live requests")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    Status::unavailable("the capture loop has stopped")
+                }
+            })?;
+        let subscription = result
+            .await
+            .map_err(|_| Status::unavailable("the capture loop has stopped"))??;
+        Ok(Response::new(Box::pin(futures_util::stream::try_unfold(
+            (subscription, slot),
+            |(mut subscription, slot)| async move {
+                Ok(subscription
+                    .next()
+                    .await?
+                    .map(|item| (item, (subscription, slot))))
             },
         ))))
     }

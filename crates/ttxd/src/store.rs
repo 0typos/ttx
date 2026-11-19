@@ -28,6 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tonic::Status;
 use ttx_bpf_event::{ByteHeader, ECHO, ICANON, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -138,6 +139,8 @@ pub struct Store {
     clock: Clock,
     host: Segment,
     terminals: HashMap<u64, Terminal>,
+    observed: HashMap<Id, crate::observed::Fanout>,
+    observed_drops: (u64, u64),
     /// Live tty objects with no open segment: bound before this daemon
     /// started, or closed for idleness.
     known: HashMap<u64, Known>,
@@ -270,6 +273,8 @@ impl Store {
             // Resumed recordings saw execs this run did not.
             ownerless: known.keys().copied().collect(),
             open_ids: Default::default(),
+            observed: HashMap::new(),
+            observed_drops: (0, 0),
             outage: None,
             interrupted: HashSet::new(),
             receipts: None,
@@ -293,6 +298,7 @@ impl Store {
     /// go unwritten), and nothing is written until it has room again.
     pub fn enter_outage(&mut self) {
         if self.outage.is_none() {
+            self.cut_all_observed("the store stopped recording");
             self.interrupted.extend(self.known.values().map(|k| k.id));
             for (_, mut t) in self.terminals.drain() {
                 self.interrupted.insert(t.id);
@@ -523,6 +529,7 @@ impl Store {
     /// unseen, so any address could now belong to another tty object. The
     /// next sighting of each gets a fresh id.
     pub fn forget_all(&mut self) -> io::Result<()> {
+        self.cut_all_observed("terminal identity was lost");
         self.known.clear();
         for (_, mut terminal) in self.terminals.drain() {
             terminal.segment.sync()?;
@@ -611,6 +618,11 @@ impl Store {
             terminal.segment.append(&frame)?;
         }
         w.frames += 1;
+        if h.subtype == PTY_TYPE_SLAVE
+            && let Some(viewers) = self.observed.get_mut(&id)
+        {
+            viewers.stage(h.ts_ns, data);
+        }
         Ok(Some(id))
     }
 
@@ -627,6 +639,7 @@ impl Store {
     /// Mark a terminal private, or no longer.
     pub fn set_private(&mut self, tty_ptr: u64, private: bool) {
         if private {
+            self.cut_observed(tty_ptr);
             self.private.insert(tty_ptr);
             self.ownerless.insert(tty_ptr);
         } else {
@@ -728,6 +741,9 @@ impl Store {
                 }
                 let known = self.known.remove(&ev.tty_ptr).map(|k| k.id);
                 let id = self.terminals.remove(&ev.tty_ptr).map(|t| t.id).or(known);
+                if let Some(viewers) = id.and_then(|id| self.observed.get_mut(&id)) {
+                    viewers.release();
+                }
                 let unknown = self.ownerless.remove(&ev.tty_ptr);
                 if let (Some(id), Some(o), false) = (id, self.owners.remove(&ev.tty_ptr), unknown)
                     && o.complete()
@@ -798,6 +814,7 @@ impl Store {
             self.pending_gap = None;
             return Ok(());
         }
+        self.cut_all_observed("kernel capture lost bytes");
         let now = self.clock.current();
         let gap = |last| {
             let mut frame = recovery_gap(now, last, dropped, "kernel capture loss");
@@ -876,6 +893,70 @@ impl Store {
         std::sync::Arc::clone(&self.open_ids)
     }
 
+    pub fn subscribe_observed(
+        &mut self,
+        id: Id,
+        caller_tty: Option<u64>,
+        untracked: Option<&ttx_bpf::Untracked>,
+        drops: (u64, u64),
+    ) -> Result<crate::observed::Subscription, Status> {
+        if self.in_outage() {
+            return Err(Status::unavailable("the store is not recording"));
+        }
+        let ptr = self
+            .terminals
+            .iter()
+            .find_map(|(&ptr, terminal)| (terminal.id == id).then_some(ptr))
+            .or_else(|| {
+                self.known
+                    .iter()
+                    .find_map(|(&ptr, known)| (known.id == id).then_some(ptr))
+            })
+            .ok_or_else(|| Status::not_found("no active observed recording with that id"))?;
+        if self.private.contains(&ptr) || untracked.is_some_and(|set| set.contains(ptr)) {
+            return Err(Status::failed_precondition(
+                "capture is paused for this terminal",
+            ));
+        }
+        if caller_tty == Some(ptr) {
+            return Err(Status::failed_precondition("attach from another terminal"));
+        }
+        self.observed.retain(|_, fanout| fanout.has_viewers());
+        self.observed_drops = drops;
+        Ok(self
+            .observed
+            .entry(id)
+            .or_default()
+            .subscribe(crate::monotonic_ns()))
+    }
+
+    pub fn cut_observed(&mut self, tty_ptr: u64) {
+        let id = self
+            .terminals
+            .get(&tty_ptr)
+            .map(|t| t.id)
+            .or_else(|| self.known.get(&tty_ptr).map(|k| k.id));
+        if let Some(viewers) = id.and_then(|id| self.observed.remove(&id)) {
+            viewers.stop(Status::failed_precondition(
+                "capture is paused for this terminal",
+            ));
+        }
+    }
+
+    pub fn cut_all_observed(&mut self, reason: &'static str) {
+        for (_, viewers) in self.observed.drain() {
+            viewers.stop(Status::data_loss(reason));
+        }
+    }
+
+    pub fn observed_drop_cursor(&self) -> Option<(u64, u64)> {
+        (!self.observed.is_empty()).then_some(self.observed_drops)
+    }
+
+    pub fn publish_observed(&mut self) {
+        self.observed.retain(|_, fanout| fanout.publish());
+    }
+
     /// Bring the shared set of writable recordings up to date.
     pub fn publish_open(&mut self) {
         let ids: HashSet<Id> = self
@@ -892,6 +973,7 @@ impl Store {
 
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
+        self.observed.retain(|_, fanout| fanout.has_viewers());
         // A recording deleted while open is not written to again: its tty's
         // next bytes start another.
         let dir = |id: Id| self.root.join("terminals").join(id.to_string());
@@ -902,11 +984,22 @@ impl Store {
             .map(|(p, _)| *p)
             .collect();
         for p in gone {
-            self.terminals.remove(&p);
+            if let Some(t) = self.terminals.remove(&p)
+                && let Some(viewers) = self.observed.remove(&t.id)
+            {
+                viewers.stop(Status::not_found("the recording was deleted"));
+            }
             self.ownerless.insert(p);
         }
-        self.known
-            .retain(|_, k| !ttx_log::tombstone::is_tombstoned(&dir(k.id)));
+        self.known.retain(|_, k| {
+            if !ttx_log::tombstone::is_tombstoned(&dir(k.id)) {
+                return true;
+            }
+            if let Some(viewers) = self.observed.remove(&k.id) {
+                viewers.stop(Status::not_found("the recording was deleted"));
+            }
+            false
+        });
         let now = Instant::now();
         let mut idle = Vec::new();
         for (ptr, terminal) in &mut self.terminals {
@@ -976,6 +1069,9 @@ impl Store {
             .is_some_and(|t| t.index != h.tty_index);
         if reused && let Some(old) = self.terminals.get_mut(&h.tty_ptr) {
             old.segment.sync()?;
+            if let Some(viewers) = self.observed.remove(&old.id) {
+                viewers.stop(Status::data_loss("the terminal was replaced"));
+            }
             self.terminals.remove(&h.tty_ptr);
         }
         match self.terminals.entry(h.tty_ptr) {
@@ -989,7 +1085,13 @@ impl Store {
                         w.terminals_resumed += 1;
                         (known.id, true)
                     }
-                    _ => (Id::now(), false),
+                    Some(known) => {
+                        if let Some(viewers) = self.observed.remove(&known.id) {
+                            viewers.stop(Status::data_loss("the terminal was replaced"));
+                        }
+                        (Id::now(), false)
+                    }
+                    None => (Id::now(), false),
                 };
                 // Retention must see the id as writable before the directory appears.
                 self.open_ids
@@ -1252,6 +1354,37 @@ mod tests {
             uid: 0,
             gid: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn observed_stream_follows_only_its_recordings_output() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).unwrap();
+        let mut written = Written::default();
+        let id = store
+            .bytes(&header(10, 1, PTY_TYPE_SLAVE, 1, 1), b"a", &mut written)
+            .unwrap()
+            .unwrap();
+        let mut viewer = store.subscribe_observed(id, None, None, (0, 0)).unwrap();
+        let at = crate::monotonic_ns();
+        for (ptr, index, subtype, byte) in [
+            (10, 1, PTY_TYPE_MASTER, b"b"),
+            (20, 2, PTY_TYPE_SLAVE, b"c"),
+            (10, 1, PTY_TYPE_SLAVE, b"d"),
+        ] {
+            store
+                .bytes(&header(ptr, index, subtype, at, 1), byte, &mut written)
+                .unwrap();
+        }
+        store.publish_observed();
+        assert_eq!(viewer.next().await.unwrap().unwrap().data, b"d");
+        store
+            .bytes(&header(10, 3, PTY_TYPE_SLAVE, at, 1), b"e", &mut written)
+            .unwrap();
+        assert_eq!(
+            viewer.next().await.unwrap_err().code(),
+            tonic::Code::DataLoss
+        );
     }
 
     /// A directory's frames without the state frames, which every terminal
