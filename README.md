@@ -66,6 +66,31 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ttxd.service
 ```
 
+### Upgrade an existing installation
+
+Build the replacement binaries in the checkout. While the installed daemon
+and binaries are still in place, exit active managed shells and agent
+terminals and let them finish saving. The daemon authenticates managed
+proxies against the installed `ttx` executable, so replacing it while an
+older proxy is running can prevent that proxy from finishing its recording.
+Ordinary shells can stay open.
+
+```sh
+cargo build --release -p ttxd -p ttx
+sudo systemctl stop ttxd.service
+sudo install -m 0755 target/release/ttx target/release/ttxd /usr/local/bin/
+sudo install -m 0644 crates/ttxd/systemd/ttxd.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start ttxd.service
+ttx list
+```
+
+Start new managed shells with the installed `ttx`. The indexer refreshes
+existing history in place. Allow one index pass before checking new search
+features.
+
+### Try a foreground daemon
+
 To try the daemon in a dedicated terminal first, use the release binaries
 directly:
 
@@ -76,13 +101,23 @@ mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs tracefs /sys/kernel/t
 sudo "$PWD/target/release/ttxd"
 ```
 
-For the interactive E5 comparison, open two Kitty tabs with the same shell
-setup and working directory. Run `fish` in one and `ttx shell fish` in the
-other. Repeat the same editing, resize, job-control and application actions in
-both, including Vim, less, htop, sudo, SSH, tmux and Zellij. Record any visible
-or interactive difference alongside the E5 results in `DISCOVERY.md`.
-With the daemon stopped, set `TTX_SPOOL` to a user-owned directory in the
-proxied tab to save its recording locally.
+### Review interactive fidelity
+
+Open two Kitty tabs with the same Fish configuration and working directory.
+Run `fish` in one and `TTX_SPOOL=$(mktemp -d) ttx shell fish` in the other.
+Inside the proxied shell, print `$TTX_SPOOL` and save the path for the
+boundary-correction review below. Type the same input in both tabs.
+
+- Edit and submit a command with Unicode text, then resize and compare `stty size`.
+- Try Ctrl-Z, `fg`, and Ctrl-C on a foreground job.
+- Enter and leave Vim, less, htop, tmux, and Zellij. Check both the application
+  screen and the prompt after exit.
+- Compare the sudo password prompt and an SSH session to a test host.
+
+Record any difference in editing, screen output, exit status, or job control
+alongside the E5 results in `DISCOVERY.md`.
+
+### Find a recorded build
 
 Run a build in a regular Kitty shell with shell integration enabled, then close
 that shell so the daemon can record its owner. From the checkout, use
@@ -186,12 +221,41 @@ sudo "$PWD/target/release/ttx" assert --db /var/lib/ttx/index/index.sqlite rejec
 To undo it, use `retract ASSERTION_ID` with the same `--db` path and the
 assertion ID printed by `reject`.
 
-Search for an earlier build error from an unproxied Kitty shell. Check the
-command, terminal, time, directory, attribution, and replay in the result.
-For a local DW-1 check, run `ttx index --db INDEX SPOOL` and get a command ID
-from `ttx commands --db INDEX`. Use the same `reject` and `retract` commands
-with `--db INDEX` as your user. Rebuild into a fresh database beside `INDEX`
-to pick up the same assertion log, then review how the correction felt.
+### Review boundary correction
+
+Exit the proxied shell so it finishes writing. Set `spool` to the path
+saved during the interactive comparison. Use a temporary directory for the
+index and its assertion log. Run these commands as your user.
+
+```sh
+spool=/path/to/saved/spool
+review=$(mktemp -d)
+ttx index --db "$review/original.sqlite" "$spool"
+ttx commands --db "$review/original.sqlite"
+```
+
+Pick a command boundary to reject and replace `COMMAND_ID` below. The first
+command prints the assertion ID. The fresh index should omit the rejected
+boundary.
+
+```sh
+ttx assert --db "$review/original.sqlite" reject COMMAND_ID 'beta review'
+ttx index --db "$review/rejected.sqlite" "$spool"
+ttx commands --db "$review/rejected.sqlite"
+```
+
+Use that assertion ID to undo the correction, then check that the original
+command ID returns in a fresh index.
+
+```sh
+ttx assert --db "$review/original.sqlite" retract ASSERTION_ID
+ttx index --db "$review/restored.sqlite" "$spool"
+ttx commands --db "$review/restored.sqlite"
+```
+
+Record whether finding, correcting, and undoing the boundary felt natural.
+
+### Follow live output
 
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal output as it arrives. Use export for an asciicast.
