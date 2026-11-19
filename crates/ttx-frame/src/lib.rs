@@ -6,6 +6,9 @@ use thiserror::Error;
 
 pub use prost::Message;
 
+/// Count of terminal output discarded because tty identity became uncertain.
+pub const OUTPUT_DISCARD_REASON: &str = "output discarded after process events were lost";
+
 pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/ttx.frame.v1.rs"));
 }

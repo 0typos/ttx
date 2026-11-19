@@ -183,6 +183,10 @@ static PTY_OWNERS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(32768, 0);
 
 const PRIVATE: u8 = 2;
 
+fn private_tty(tty_ptr: u64) -> bool {
+    unsafe { UNTRACKED.get(&tty_ptr) }.is_some_and(|value| *value == PRIVATE)
+}
+
 fn stat(index: u32) {
     add_stat(index, 1);
 }
@@ -443,35 +447,49 @@ fn capture_write(m: Meta, buf: *const u8, total: u64) {
 /// affected tty.
 macro_rules! meta_init {
     ($map:expr, $kind:expr) => {{
-        match $map.reserve::<MetaEvent>(0) {
-            Some(mut entry) => {
-                let slot: *mut MetaEvent = entry.as_mut_ptr();
-                let pid_tgid = bpf_get_current_pid_tgid();
-                let info = current_task_info();
-                unsafe {
-                    (&raw mut (*slot).version).write(EVENT_VERSION);
-                    (&raw mut (*slot).kind).write($kind);
-                    (&raw mut (*slot).ts_ns).write(bpf_ktime_get_ns());
-                    (&raw mut (*slot).pid).write(pid_tgid as u32);
-                    (&raw mut (*slot).tgid).write((pid_tgid >> 32) as u32);
-                    (&raw mut (*slot).ppid).write(info.ppid);
-                    (&raw mut (*slot).pgid).write(info.pgid);
-                    (&raw mut (*slot).sid).write(info.sid);
-                    (&raw mut (*slot).tty_index).write(info.tty_index);
-                    (&raw mut (*slot).target_pgrp).write(-1);
-                    (&raw mut (*slot).exit_code).write(info.exit_code);
-                    (&raw mut (*slot).ret).write(0);
-                    (&raw mut (*slot).tty_ptr).write(info.tty_ptr);
-                    generated::bpf_get_current_comm((&raw mut (*slot).comm).cast(), 16);
-                    let uid_gid = bpf_get_current_uid_gid();
-                    (&raw mut (*slot).uid).write(uid_gid as u32);
-                    (&raw mut (*slot).gid).write((uid_gid >> 32) as u32);
+        let ts_ns = unsafe { bpf_ktime_get_ns() };
+        let info = current_task_info();
+        // Keep PID invalidation for private exits, with no command name.
+        let private = matches!($kind, KIND_EXEC | KIND_EXIT) && private_tty(info.tty_ptr);
+        if $kind == KIND_EXEC && private {
+            None
+        } else {
+            match $map.reserve::<MetaEvent>(0) {
+                Some(mut entry) => {
+                    let slot: *mut MetaEvent = entry.as_mut_ptr();
+                    let pid_tgid = bpf_get_current_pid_tgid();
+                    unsafe {
+                        (&raw mut (*slot).version).write(EVENT_VERSION);
+                        (&raw mut (*slot).kind).write($kind);
+                        (&raw mut (*slot).ts_ns).write(ts_ns);
+                        (&raw mut (*slot).pid).write(pid_tgid as u32);
+                        (&raw mut (*slot).tgid).write((pid_tgid >> 32) as u32);
+                        (&raw mut (*slot).ppid).write(info.ppid);
+                        (&raw mut (*slot).pgid).write(info.pgid);
+                        (&raw mut (*slot).sid).write(info.sid);
+                        (&raw mut (*slot).tty_index).write(info.tty_index);
+                        (&raw mut (*slot).target_pgrp).write(-1);
+                        (&raw mut (*slot).exit_code).write(info.exit_code);
+                        (&raw mut (*slot).ret).write(i64::from(private));
+                        (&raw mut (*slot).tty_ptr).write(info.tty_ptr);
+                        if private {
+                            let comm = (&raw mut (*slot).comm).cast::<u64>();
+                            // Keep LLVM from lowering the pair to memset on BPF.
+                            comm.write_volatile(0);
+                            comm.add(1).write_volatile(0);
+                        } else {
+                            generated::bpf_get_current_comm((&raw mut (*slot).comm).cast(), 16);
+                        }
+                        let uid_gid = bpf_get_current_uid_gid();
+                        (&raw mut (*slot).uid).write(uid_gid as u32);
+                        (&raw mut (*slot).gid).write((uid_gid >> 32) as u32);
+                    }
+                    Some((entry, slot))
                 }
-                Some((entry, slot))
-            }
-            None => {
-                stat(STAT_META_DROP);
-                None
+                None => {
+                    stat(STAT_META_DROP);
+                    None
+                }
             }
         }
     }};
@@ -509,6 +527,9 @@ pub fn on_jobctrl(ctx: FExitContext) -> u32 {
     }
     stat(STAT_HANDOFF);
     let real_tty: *const u8 = ctx.arg(1);
+    if private_tty(pty(real_tty).slave as u64) {
+        return 0;
+    }
     let arg: u64 = ctx.arg(4);
     let ret: i64 = ctx.arg(5);
     let tty_index: i32 = kread(real_tty, off(&OFF_TTY_INDEX), -1);
@@ -589,15 +610,16 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
     let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
     // Told to the daemon in the event (`ret` 1), ordered with it: the
     // kernel's decision, not one the daemon remakes from its own model.
-    let inherited = parent_tty != 0
-        && unsafe { UNTRACKED.get(&parent_tty) }.is_some_and(|v| *v == PRIVATE)
-        && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_ok();
+    let is_private = private_tty(slave as u64)
+        || (parent_tty != 0
+            && private_tty(parent_tty)
+            && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_ok());
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     if let Some((entry, slot)) = meta_init!(META, KIND_CTTY) {
         unsafe {
             (&raw mut (*slot).tty_index).write(tty_index);
             (&raw mut (*slot).tty_ptr).write(slave as u64);
-            (&raw mut (*slot).ret).write(i64::from(inherited));
+            (&raw mut (*slot).ret).write(i64::from(is_private));
         }
         entry.submit(0);
     }

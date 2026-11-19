@@ -34,7 +34,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ttx_bpf::Capture;
-use ttx_bpf::loader::Counters;
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, MetaEvent, STAT_BYTE_DROP, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
     decode,
@@ -153,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
     // Timed pauses: the terminal (kernel object, pts), when it resumes,
     // and who paused it.
-    let mut timed: Vec<(u64, i32, Instant, u32)> = Vec::new();
+    let mut timed: Vec<(u64, i32, Instant, u32, u64)> = Vec::new();
     // Inherited recordings count as open from the first request.
     store.publish_open();
     let owners = cap.take_owners();
@@ -254,7 +253,6 @@ fn main() -> anyhow::Result<()> {
         &mut store,
         &mut totals,
         &mut byte_drops,
-        &mut meta_drops,
         &mut output_drops,
     )?;
     eprintln!("ttxd: {} terminals to resume", store.bindings());
@@ -293,41 +291,53 @@ fn main() -> anyhow::Result<()> {
             // the terminal paused, by kernel object, to resume when its time
             // is up (if it is still that terminal, and still its owner's).
             let target = match &reply {
-                Ok(changed) => changed
-                    .first()
-                    .and_then(|&i| lock(&live).ok().and_then(|l| l.unique(i)).map(|p| (p, i))),
+                Ok(changed) => changed.first().and_then(|&index| {
+                    let live = lock(&live).ok()?;
+                    let ptr = live.unique(index)?;
+                    Some((ptr, index, live.first_seen(ptr)))
+                }),
                 Err(_) => None,
             };
-            if let Some((ptr, _)) = target {
+            if let Some((ptr, _, _)) = target {
                 timed.retain(|t| t.0 != ptr);
             }
             if req.pause
                 && !req.tracked
                 && req.for_secs > 0
-                && let Some((ptr, index)) = target
+                && let Some((ptr, index, first_seen)) = target
             {
                 timed.push((
                     ptr,
                     index,
                     Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
                     req.uid,
+                    first_seen,
                 ));
             }
             let _ = req.done.send(reply);
         }
+        if meta_drops != told_meta {
+            timed.clear();
+            groups.clear();
+        }
         // Timed pauses whose time is up resume, as root would ask.
         let now = Instant::now();
-        let due: Vec<(u64, i32, u32)> = timed
+        let timed_evidence = meta_drops;
+        let due: Vec<_> = timed
             .iter()
             .filter(|t| t.2 <= now)
-            .map(|t| (t.0, t.1, t.3))
+            .map(|t| (t.0, t.1, t.3, t.4))
             .collect();
         timed.retain(|t| t.2 > now);
-        for (ptr, index, uid) in due {
+        for (ptr, index, uid, first_seen) in due {
+            if meta_drops != timed_evidence {
+                break;
+            }
             // Still that terminal, still led as the one who paused it.
             let same = {
                 let l = lock(&live)?;
                 l.unique(index) == Some(ptr)
+                    && l.first_seen(ptr) == first_seen
                     && (uid == 0 || l.session_leader(ptr).and_then(live::uid_of) == Some(uid))
             };
             if !same {
@@ -338,6 +348,7 @@ fn main() -> anyhow::Result<()> {
                 pid: 0,
                 uid: 0,
                 index,
+                expected_terminal: Some((ptr, first_seen, uid)),
                 tracked: true,
                 reason: "the timed pause ended".into(),
                 private: false,
@@ -367,7 +378,15 @@ fn main() -> anyhow::Result<()> {
             &mut totals,
             &mut bad_version,
             &mut meta_drops,
+            untracked.as_ref(),
         )?;
+        if meta_drops != told_meta {
+            timed.clear();
+            groups.clear();
+            if let Some(set) = &untracked {
+                *lock_mirror(&mirror)? = set.all().into_iter().collect();
+            }
+        }
         for p in store.take_inherited() {
             lock_mirror(&mirror)?.insert(p);
         }
@@ -414,7 +433,6 @@ fn main() -> anyhow::Result<()> {
             &mut store,
             &mut totals,
             &mut byte_drops,
-            &mut meta_drops,
             &mut output_drops,
         )?;
         if byte_drops > told_bytes {
@@ -484,13 +502,13 @@ fn main() -> anyhow::Result<()> {
         &mut totals,
         &mut bad_version,
         &mut meta_drops,
+        untracked.as_ref(),
     )? {}
     account_drops(
         &cap,
         &mut store,
         &mut totals,
         &mut byte_drops,
-        &mut meta_drops,
         &mut output_drops,
     )?;
     stored(&mut store, Store::sync).context("final sync")?;
@@ -548,14 +566,33 @@ fn drain(
     totals: &mut Written,
     bad_version: &mut u64,
     meta_drops: &mut u64,
+    untracked: Option<&ttx_bpf::Untracked>,
 ) -> anyhow::Result<bool> {
     let mut live = lock(live)?;
+    // A release that preceded a byte no newer than this cutoff has already
+    // reserved a metadata record or incremented the loss counter.
+    let frontier = monotonic_ns();
+    let meta = cap.stat(STAT_META_DROP).context("read meta drop counter")?;
+    if meta > *meta_drops {
+        let through = monotonic_ns();
+        live.lose_metadata(through);
+        stored(store, |s| s.meta_gap(meta - *meta_drops, through, totals))?;
+        if let Some(set) = untracked {
+            store.reconcile_dark(set.all());
+        }
+        *meta_drops = meta;
+    }
+    if store.meta_positions.is_none() {
+        store.meta_positions = Some(receipts::RingPositions::map(cap.meta().as_raw_fd())?);
+    }
+    let meta_positions = store.meta_positions.take().expect("metadata cursors");
+    let target = meta_positions.producer.read();
     let mut budget = DRAIN_BUDGET;
-    let mut last_meta = 0u64;
     // Process events are held, then applied in time order with the bytes:
     // a release applied before its terminal's last bytes would leave them
     // to a new recording, which a reused tty would then carry on.
     while budget > 0
+        && meta_positions.consumer.read() < target
         && let Some(item) = cap.meta().next()
     {
         budget -= 1;
@@ -572,22 +609,22 @@ fn drain(
             totals.skipped += 1;
             continue;
         };
-        last_meta = last_meta.max(ev.ts_ns);
-        live.held.push_back(ev);
+        if ev.ts_ns > live.uncertain_through {
+            live.held.push_back(ev);
+        }
     }
-    let meta_exhausted = budget == 0;
-    // How far the process events are known: up to now if the meta ring was
-    // emptied (the kernel stamps both rings from this clock), else up to
-    // the last one read. A byte past that may follow an event not read yet
-    // (a release, then the tty's reuse), so it waits for the next pass.
-    let frontier = if meta_exhausted {
-        last_meta
-    } else {
-        monotonic_ns()
-    };
+    // Aya can return None at a busy reservation. Require the consumer
+    // to reach the fixed producer snapshot, regardless of newer arrivals.
+    let metadata_ready = meta_positions.consumer.read() >= target;
+    store.meta_positions = Some(meta_positions);
+    if !metadata_ready {
+        store.publish_open();
+        return Ok(true);
+    }
+    live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
     let mut budget = DRAIN_BUDGET;
     let mut deferred = false;
-    let (ring, counters) = cap.bytes_and_counters();
+    let ring = cap.bytes();
     while budget > 0
         && let Some(item) = ring.next()
     {
@@ -606,27 +643,77 @@ fn drain(
             totals.skipped += 1;
             continue;
         };
-        if h.ts_ns > frontier {
+        let uncertain = h.ts_ns <= live.uncertain_through;
+        if !uncertain && h.ts_ns >= frontier {
             // Dropping the item would acknowledge it without a log position.
             std::mem::forget(item);
             deferred = true;
             break;
         }
-        if let Err(error) = write_byte(&h, data, store, &mut live, totals, counters, meta_drops) {
+        let result = if uncertain {
+            if h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE {
+                store_discard(store, h.tty_ptr, data.len(), totals)
+            } else {
+                Ok(())
+            }
+        } else {
+            write_byte(&h, data, store, &mut live, totals)
+        };
+        if let Err(error) = result {
             std::mem::forget(item);
             return Err(error);
         }
     }
-    let bytes_exhausted = budget == 0;
+    let bytes_pending = deferred || ring_pending(ring.as_raw_fd())?;
     // The byte ring is empty up to the frontier: the events held are
     // before every byte still to come.
-    if !bytes_exhausted && !deferred {
-        while let Some(ev) = live.held.pop_front() {
-            apply_meta(&ev, store, &mut live, totals)?;
+    if !bytes_pending {
+        while live.held.front().is_some_and(|ev| ev.ts_ns < frontier) {
+            if let Some(ev) = live.held.pop_front() {
+                apply_meta(&ev, store, &mut live, totals)?;
+            }
         }
     }
     store.publish_open();
-    Ok(meta_exhausted || bytes_exhausted || deferred || !live.held.is_empty())
+    Ok(bytes_pending || !live.held.is_empty())
+}
+
+fn ring_pending(fd: std::os::fd::RawFd) -> anyhow::Result<bool> {
+    let mut fds = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd and a nonblocking timeout.
+    let result = unsafe { libc::poll(&raw mut fds, 1, 0) };
+    if result >= 0 {
+        anyhow::ensure!(
+            fds.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0,
+            "capture ring poll failed"
+        );
+        Ok(result != 0)
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            Ok(true)
+        } else {
+            Err(error).context("sample capture ring readiness")
+        }
+    }
+}
+
+fn store_discard(
+    store: &mut Store,
+    tty_ptr: u64,
+    len: usize,
+    totals: &mut Written,
+) -> anyhow::Result<()> {
+    stored(store, |s| s.discard_uncertain_output(tty_ptr, len))?;
+    if store.in_outage() {
+        store.lost_output(len);
+    }
+    totals.skipped += 1;
+    Ok(())
 }
 
 /// One driver write, after every process event stamped at or before it.
@@ -636,18 +723,11 @@ fn write_byte(
     store: &mut Store,
     live: &mut Live,
     totals: &mut Written,
-    counters: Counters<'_>,
-    meta_drops: &mut u64,
 ) -> anyhow::Result<()> {
     while live.held.front().is_some_and(|ev| ev.ts_ns <= h.ts_ns) {
         if let Some(ev) = live.held.pop_front() {
             apply_meta(&ev, store, live, totals)?;
         }
-    }
-    // A resume is only sound if no release was lost up to now, and the
-    // per-pass sample cannot see a loss later than its own reading.
-    if store.would_resume(h) {
-        account_meta_drops(counters, store, totals, meta_drops)?;
     }
     let unix_ns = store.time(h.ts_ns).unix_ns;
     let mut id = None;
@@ -752,12 +832,30 @@ fn set_tracking(
         ));
     }
     // What the caller's exec put on the rings is in the model first.
-    while drain(cap, store, live, totals, bad_version, meta_drops)? {}
+    let before = *meta_drops;
+    while drain(
+        cap,
+        store,
+        live,
+        totals,
+        bad_version,
+        meta_drops,
+        untracked.as_ref(),
+    )? {}
+    if *meta_drops != before {
+        groups.clear();
+        if let Some(set) = untracked.as_ref() {
+            *lock_mirror(mirror)? = set.all().into_iter().collect();
+        }
+        return Ok(Err(
+            "terminal identity changed while draining capture; retry the request".into(),
+        ));
+    }
     // Rule 2's sockets, read before the lock: a walk of every process.
     let sockets = (req.private && !req.tracked).then(sockets::Sockets::snapshot);
     // Decided under the live lock; the proxies are asked after it is
     // released, so a slow one cannot hold the model the drain loop needs.
-    let (targets, owned, attest, index) = {
+    let (targets, owned, attest, seen, index) = {
         let live = lock(live)?;
         let (ptr, index) = if req.uid == 0 && req.index >= 0 {
             match live.unique(req.index) {
@@ -777,6 +875,16 @@ fn set_tracking(
         };
         if !live.has(ptr) {
             return Ok(Err("the terminal has ended".into()));
+        }
+        if req
+            .expected_terminal
+            .is_some_and(|(expected, first_seen, owner)| {
+                (expected, first_seen) != (ptr, live.first_seen(ptr))
+                    || (owner != 0
+                        && live.session_leader(ptr).and_then(live::uid_of) != Some(owner))
+            })
+        {
+            return Ok(Err("the paused terminal has ended".into()));
         }
         let mut targets = vec![(ptr, index)];
         // `ttx private`: each terminal outward that shows a dark one, by
@@ -872,7 +980,11 @@ fn set_tracking(
                 attest.push((proxy, op, by, i));
             }
         }
-        (targets, owned, attest, index)
+        let seen: Vec<_> = targets
+            .iter()
+            .map(|&(ptr, _)| live.first_seen(ptr))
+            .collect();
+        (targets, owned, attest, seen, index)
     };
     if req.uid != 0 {
         for &(proxy_pid, op, who, i) in &attest {
@@ -894,6 +1006,33 @@ fn set_tracking(
             paused.push(pid);
         }
     }
+    if !attest.is_empty() || !paused.is_empty() {
+        while drain(
+            cap,
+            store,
+            live,
+            totals,
+            bad_version,
+            meta_drops,
+            untracked.as_ref(),
+        )? {}
+        let current = lock(live)?;
+        let same = targets
+            .iter()
+            .zip(seen)
+            .all(|(&(ptr, _), then)| current.has(ptr) && current.first_seen(ptr) == then);
+        if *meta_drops != before || !same {
+            if *meta_drops != before {
+                groups.clear();
+                if let Some(set) = untracked.as_ref() {
+                    *lock_mirror(mirror)? = set.all().into_iter().collect();
+                }
+            }
+            return Ok(Err(
+                "terminal identity changed during tracking authorization".into(),
+            ));
+        }
+    }
     let result = change(
         req,
         untracked,
@@ -908,7 +1047,7 @@ fn set_tracking(
         &targets,
     );
     // An untrack that did not happen leaves no spool dark.
-    if !matches!(result, Ok(Ok(()))) {
+    if !matches!(result, Ok(Ok(()))) && *meta_drops == before {
         resume(&paused);
     }
     if let Err(why) = result? {
@@ -972,7 +1111,7 @@ fn change(
     };
     if req.tracked {
         for &(ptr, index) in targets {
-            if lock_mirror(mirror)?.contains(&ptr) {
+            if set.contains(ptr) {
                 stored(store, |s| s.marker(&marker(ptr, index), totals))?;
                 set.remove(ptr).context("remove from the untracked set")?;
                 lock_mirror(mirror)?.remove(&ptr);
@@ -993,7 +1132,7 @@ fn change(
         };
         // A timed pause ends with a resume: one of a terminal already dark
         // (untracked, private) would end that too.
-        if req.pause && req.for_secs > 0 && lock_mirror(mirror)?.contains(&targets[0].0) {
+        if req.pause && req.for_secs > 0 && set.contains(targets[0].0) {
             return Ok(Err(
                 "this terminal is already dark: a timed pause would end that when it ends".into(),
             ));
@@ -1001,7 +1140,7 @@ fn change(
         let mut done = Vec::new();
         for (n, &(ptr, _)) in targets.iter().enumerate() {
             // Dark already (untracked, or private and heritable): left as it is.
-            if lock_mirror(mirror)?.contains(&ptr) {
+            if set.contains(ptr) {
                 continue;
             }
             // Only the private terminal itself is heritable: the terminals
@@ -1026,7 +1165,15 @@ fn change(
                 store.set_private(p, true);
             }
         }
-        while drain(cap, store, live, totals, bad_version, meta_drops)? {}
+        let before = *meta_drops;
+        while drain(cap, store, live, totals, bad_version, meta_drops, Some(set))? {}
+        if *meta_drops != before {
+            groups.clear();
+            *lock_mirror(mirror)? = set.all().into_iter().collect();
+            return Ok(Err(
+                "terminal identity changed while draining capture".into()
+            ));
+        }
         for &(ptr, index) in targets {
             stored(store, |s| s.marker(&marker(ptr, index), totals))?;
             lock_mirror(mirror)?.insert(ptr);
@@ -1052,7 +1199,6 @@ fn account_drops(
     store: &mut Store,
     totals: &mut Written,
     byte_drops: &mut u64,
-    meta_drops: &mut u64,
     output_drops: &mut u64,
 ) -> anyhow::Result<()> {
     let bytes = cap.stat(STAT_BYTE_DROP).context("read byte drop counter")?;
@@ -1071,21 +1217,6 @@ fn account_drops(
     *byte_drops = bytes;
     if !store.in_outage() {
         *output_drops = output;
-    }
-    account_meta_drops(cap.counters(), store, totals, meta_drops)
-}
-
-fn account_meta_drops(
-    cap: Counters<'_>,
-    store: &mut Store,
-    totals: &mut Written,
-    meta_drops: &mut u64,
-) -> anyhow::Result<()> {
-    let meta = cap.stat(STAT_META_DROP).context("read meta drop counter")?;
-    if meta > *meta_drops {
-        let n = meta - *meta_drops;
-        stored(store, |s| s.meta_gap(n, totals))?;
-        *meta_drops = meta;
     }
     Ok(())
 }
@@ -1306,7 +1437,12 @@ fn capture(
             start_receipts(&mut old, receipt_file, store, baseline)
                 .context("track the old byte ring")?;
             let mut bad_version = 0;
-            let mut meta_drops = old.stat(STAT_META_DROP).context("read meta drop counter")?;
+            let mut meta_drops = 0;
+            let legacy_untracked = Capture::pinned_untracked(dir);
+            if let Some(set) = &legacy_untracked {
+                store.reconcile_dark(set.all());
+            }
+            store.set_legacy_metadata(true);
             loop {
                 let more = drain(
                     &mut old,
@@ -1315,6 +1451,7 @@ fn capture(
                     &mut totals,
                     &mut bad_version,
                     &mut meta_drops,
+                    legacy_untracked.as_ref(),
                 )?;
                 if store.in_outage() {
                     store
@@ -1324,9 +1461,15 @@ fn capture(
                     break;
                 }
             }
+            store.set_legacy_metadata(false);
+            store.meta_positions = None;
             store
                 .sync()
                 .context("flush old rings before replacing them")?;
+            let mut live = lock(live)?;
+            live.lose_metadata(monotonic_ns());
+            live.held.clear();
+            live.census(Path::new("/proc"));
             eprintln!(
                 "ttxd: drained {} frames from the old rings ({} bad version)",
                 totals.frames, bad_version

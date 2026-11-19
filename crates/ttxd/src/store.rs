@@ -164,9 +164,15 @@ pub struct Store {
     /// Recordings still owed the storage outage gap.
     interrupted: HashSet<Id>,
     receipts: Option<Receipts>,
+    pub meta_positions: Option<receipts::RingPositions>,
     byte_map_id: u32,
     pending_crash: Option<v1::Frame>,
     storage_boundary_written: bool,
+    uncertain_bindings: HashMap<u64, Id>,
+    discarded_output: u64,
+    discard_terminals: HashSet<Id>,
+    committed_discard: Option<Id>,
+    legacy_metadata: bool,
     /// Terminals the kernel made private since the mirror last heard.
     inherited: Vec<u64>,
     /// Terminals first seen since the drain loop last asked.
@@ -267,9 +273,15 @@ impl Store {
             outage: None,
             interrupted: HashSet::new(),
             receipts: None,
+            meta_positions: None,
             byte_map_id: 0,
             pending_crash: None,
             storage_boundary_written: false,
+            uncertain_bindings: HashMap::new(),
+            discarded_output: 0,
+            discard_terminals: HashSet::new(),
+            committed_discard: None,
+            legacy_metadata: false,
             inherited: Vec::new(),
             fresh: Vec::new(),
             known,
@@ -334,13 +346,24 @@ impl Store {
         }
         self.host.sync()?;
         self.persist_pending_crash()?;
-        let buffered = self
-            .receipts
-            .as_ref()
-            .map(|r| r.pending_loss(&self.root))
-            .transpose()?
-            .unwrap_or_default();
+        let buffered = if let Some(r) = &self.receipts {
+            let id = r.window();
+            let window = id.to_bytes();
+            let host = self.root.join("host").join(&self.boot_id);
+            let reported = self.committed_discard == Some(id)
+                || replay(&host, &self.boot_id, false, Some(&window), None)
+                    .is_some_and(|scan| scan.discard_committed);
+            if reported {
+                receipts::Loss::default()
+            } else {
+                r.pending_loss(&self.root)?
+            }
+        } else {
+            receipts::Loss::default()
+        };
         self.interrupted.extend(buffered.terminals);
+        self.interrupted
+            .extend(self.discard_terminals.iter().copied());
         let now = self.clock.current();
         let mut terminal_gap = recovery_gap(
             now,
@@ -349,13 +372,28 @@ impl Store {
             "storage unavailable (host-wide record count)",
         );
         if let Some(Body::Gap(g)) = &mut terminal_gap.body {
-            g.lost_output_bytes = Some(bytes.saturating_add(buffered.bytes));
+            let without_receipts = if self.receipts.is_none() {
+                self.discarded_output
+            } else {
+                0
+            };
+            g.lost_output_bytes = Some(
+                bytes
+                    .saturating_add(buffered.bytes)
+                    .saturating_add(without_receipts),
+            );
             if let Some(window) = buffered.window {
                 g.crash_window = window.to_bytes().to_vec();
             }
         }
         while let Some(&id) = self.interrupted.iter().next() {
-            self.record_boundary(id, &terminal_gap)?;
+            let dir = self.root.join("terminals").join(id.to_string());
+            if !buffered
+                .window
+                .is_some_and(|window| newest_has_crash_boundary(&dir, &window.to_bytes()))
+            {
+                self.record_boundary(id, &terminal_gap)?;
+            }
             self.interrupted.remove(&id);
         }
         let mut host_gap = terminal_gap;
@@ -365,6 +403,8 @@ impl Store {
         self.host.append(&host_gap)?;
         self.host.sync()?;
         self.storage_boundary_written = true;
+        self.discarded_output = 0;
+        self.discard_terminals.clear();
         w.frames += 1;
         self.finish_outage(lost)
     }
@@ -378,7 +418,7 @@ impl Store {
     }
 
     /// Close pre-crash recordings explicitly without reusing their tty bindings.
-    pub fn end_unclean(&mut self, loss: receipts::Loss) -> io::Result<Option<u64>> {
+    pub fn end_unclean(&mut self, mut loss: receipts::Loss) -> io::Result<Option<u64>> {
         let host = self.root.join("host").join(&self.boot_id);
         let window = loss.window.map(Id::to_bytes);
         let report = replay(
@@ -397,6 +437,10 @@ impl Store {
             return Ok(loss
                 .kernel
                 .map(|_| report.kernel_output.max(loss.kernel_base)));
+        }
+        if report.discard_committed {
+            loss.bytes = 0;
+            loss.terminals.clear();
         }
         self.interrupted.extend(loss.terminals);
         let reason = if loss.window.is_some() {
@@ -449,6 +493,10 @@ impl Store {
         self.byte_map_id = map_id;
     }
 
+    pub fn set_legacy_metadata(&mut self, legacy: bool) {
+        self.legacy_metadata = legacy;
+    }
+
     pub fn output_has_receipt(&self) -> bool {
         self.receipts
             .as_ref()
@@ -469,12 +517,6 @@ impl Store {
     /// How many tty objects have an id to resume.
     pub fn bindings(&self) -> usize {
         self.known.len()
-    }
-
-    /// Whether this write would continue a terminal that has no open
-    /// segment. The daemon checks the meta ring's loss counter first.
-    pub fn would_resume(&self, h: &ByteHeader) -> bool {
-        !self.terminals.contains_key(&h.tty_ptr) && self.known.contains_key(&h.tty_ptr)
     }
 
     /// End every terminal, open or resumable: a release may have gone
@@ -592,6 +634,14 @@ impl Store {
         }
     }
 
+    /// A lost release makes address-based privacy hints stale. Keep every
+    /// terminal the kernel still considers dark private until tracking resumes.
+    pub fn reconcile_dark(&mut self, dark: Vec<u64>) {
+        self.private = dark.into_iter().collect();
+        self.ownerless.extend(self.private.iter().copied());
+        self.inherited.clear();
+    }
+
     /// The `ttx` proxy that owns a terminal about to be released, as the
     /// live model knows it.
     pub fn note_proxy(&mut self, tty_ptr: u64, proxy: u32) {
@@ -617,7 +667,10 @@ impl Store {
         if ev.kind == ttx_bpf_event::KIND_RELEASE {
             // A reused address is another terminal.
             self.private.remove(&ev.tty_ptr);
-        } else if self.private.contains(&ev.tty_ptr) {
+        } else if self.legacy_metadata
+            || (ev.kind == ttx_bpf_event::KIND_EXIT && ev.ret == 1)
+            || self.private.contains(&ev.tty_ptr)
+        {
             w.skipped += 1;
             return Ok(());
         }
@@ -782,16 +835,37 @@ impl Store {
 
     /// The meta ring lost events. One of them may have been a release, so
     /// every terminal ends here.
-    pub fn meta_gap(&mut self, dropped: u64, w: &mut Written) -> io::Result<()> {
+    pub fn meta_gap(&mut self, dropped: u64, through: u64, w: &mut Written) -> io::Result<()> {
+        self.uncertain_bindings.clear();
+        self.uncertain_bindings
+            .extend(self.terminals.iter().map(|(&ptr, t)| (ptr, t.id)));
+        self.uncertain_bindings
+            .extend(self.known.iter().map(|(&ptr, t)| (ptr, t.id)));
         self.forget_all()?;
         // A lost exec could have changed hands: whose they were is unknown.
         self.owners.clear();
         self.ownerless.clear();
-        let now = self.clock.current();
         let last = self.host.last;
-        let frame = recovery_gap(now, last, dropped, META_GAP);
+        let frame = recovery_gap(self.clock.time(through), last, dropped, META_GAP);
         self.host.append(&frame)?;
         w.frames += 1;
+        Ok(())
+    }
+
+    /// Record a known loss before acknowledging a ring item whose lifetime
+    /// cannot be associated safely. Its receipt never carries input or text.
+    pub fn discard_uncertain_output(&mut self, tty_ptr: u64, len: usize) -> io::Result<()> {
+        let terminal = self.uncertain_bindings.get(&tty_ptr).copied();
+        if let Some(receipts) = self.receipts.as_mut() {
+            receipts.record(
+                terminal.unwrap_or(Id::from_u128(0)),
+                Id::from_u128(0),
+                0,
+                len,
+            )?;
+        }
+        self.discarded_output = self.discarded_output.saturating_add(len as u64);
+        self.discard_terminals.extend(terminal);
         Ok(())
     }
 
@@ -852,9 +926,41 @@ impl Store {
                 );
             }
         }
+        self.persist_discards()?;
         if let Some(receipts) = self.receipts.as_mut() {
             receipts.checkpoint()?;
         }
+        Ok(())
+    }
+
+    fn persist_discards(&mut self) -> io::Result<()> {
+        if self.discarded_output == 0 {
+            return Ok(());
+        }
+        let mut frame = recovery_gap(
+            self.clock.current(),
+            None,
+            0,
+            ttx_frame::OUTPUT_DISCARD_REASON,
+        );
+        let window = self.receipts.as_ref().map(|r| r.window().to_bytes());
+        if let Some(Body::Gap(gap)) = &mut frame.body {
+            gap.lost_output_bytes = Some(self.discarded_output);
+            if let Some(window) = window {
+                gap.crash_window = window.to_vec();
+            }
+        }
+        for &id in &self.discard_terminals {
+            let dir = self.root.join("terminals").join(id.to_string());
+            if !window.is_some_and(|key| newest_has_crash_boundary(&dir, &key)) {
+                self.record_boundary(id, &frame)?;
+            }
+        }
+        self.host.append(&frame)?;
+        self.host.sync()?;
+        self.committed_discard = self.receipts.as_ref().map(Receipts::window);
+        self.discarded_output = 0;
+        self.discard_terminals.clear();
         Ok(())
     }
 
@@ -946,6 +1052,7 @@ const COUNTED_CRASH: &str = "unclean daemon stop (measured output loss)";
 struct Replay {
     bindings: HashMap<u64, Known>,
     committed: bool,
+    discard_committed: bool,
     kernel_output: u64,
 }
 
@@ -1026,6 +1133,10 @@ fn replay(
                 }
                 Some(Body::Gap(g)) if g.reason == META_GAP => {
                     events.push((at, 0, None));
+                }
+                Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => {
+                    replay.discard_committed |=
+                        window.is_some_and(|window| g.crash_window == window);
                 }
                 _ => {}
             }
@@ -1438,12 +1549,37 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
         let mut w = Written::default();
-        let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
-        store.bytes(&h, b"a", &mut w).expect("first");
-        store.meta_gap(1, &mut w).expect("gap");
-        assert!(!store.would_resume(&h));
-        store.bytes(&h, b"b", &mut w).expect("second");
+        let ptr = 0xabc;
+        let first = header(ptr, 3, PTY_TYPE_SLAVE, 1, 1);
+        let old = store
+            .bytes(&first, b"a", &mut w)
+            .expect("first")
+            .expect("id");
+        store.meta_gap(1, 4, &mut w).expect("gap");
+        store
+            .discard_uncertain_output(ptr, 8)
+            .expect("old tty backlog");
+        store
+            .discard_uncertain_output(ptr, 13)
+            .expect("reused pointer backlog");
+        let after = header(ptr, 3, PTY_TYPE_SLAVE, 5, 1);
+        let new = store
+            .bytes(&after, b"b", &mut w)
+            .expect("second")
+            .expect("id");
+        assert_ne!(old, new);
         assert_eq!((w.terminals_seen, w.terminals_resumed), (2, 0));
+        store.sync().expect("persist discard count");
+        let dir = root.path().join("terminals").join(old.to_string());
+        assert!(
+            all_frames(&dir)
+                .iter()
+                .any(|f| matches!(&f.body, Some(Body::Gap(g))
+            if g.reason == ttx_frame::OUTPUT_DISCARD_REASON && g.lost_output_bytes == Some(21)))
+        );
+        drop(store);
+        let store = Store::open(root.path(), "boot".into(), Clock::now()).expect("reopen");
+        assert_eq!(store.known.get(&ptr).map(|known| known.id), Some(new));
     }
 
     #[test]
@@ -1654,7 +1790,7 @@ mod tests {
                 &mut w,
             )
             .expect("leader exec");
-        store.meta_gap(5, &mut w).expect("gap");
+        store.meta_gap(5, 2, &mut w).expect("gap");
         store.meta(&release(0xabc, 3), &mut w).expect("release");
         store.sync().expect("sync");
         assert!(owners(root.path()).is_empty());

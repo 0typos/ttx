@@ -1144,6 +1144,9 @@ pub(crate) fn host_facts(host: &Path) -> Host {
                     ),
                     None => continue,
                 },
+                // The counted discard summary follows its own earlier
+                // boundary and must not affect new commands.
+                Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => continue,
                 // Lost process events concern every bound terminal.
                 Some(Body::Gap(g)) => {
                     for terminal in bound.values() {

@@ -34,6 +34,8 @@ pub struct TrackRequest {
     pub uid: u32,
     /// The pts index asked for, or -1 for the caller's own terminal.
     pub index: i32,
+    /// Timed resumes must still refer to the same observed tty lifetime.
+    pub expected_terminal: Option<(u64, u64, u32)>,
     pub tracked: bool,
     pub reason: String,
     /// `ttx private`: the terminals it was started from go dark too.
@@ -426,6 +428,7 @@ impl Ttxd for Service {
                 pid,
                 uid: cred.uid(),
                 index: req.index,
+                expected_terminal: None,
                 tracked: req.tracked,
                 reason: req.reason,
                 private: req.private,
