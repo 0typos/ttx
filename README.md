@@ -113,6 +113,25 @@ output where a command-screen snapshot was attributed to that invocation.
 Use the replay instructions to inspect the retained terminal output.
 Rebuild `ttx` and `ttxd` together for the browser.
 
+### Inspect a recording from the CLI
+
+Use the recording key from search metadata or from the session view.
+The daemon applies the filter before limiting the result count.
+
+```sh
+ttx search --store --recording "$key" --pretty 'config unavailable'
+ttx commands --store --recording "$key"
+ttx commands --store --match 'make probe' --json
+ttx commands --store --id "$command_id" --json
+```
+
+Command listings keep the existing table format unless you pass `--json`.
+`--match` filters on a literal command input substring. `--id` selects one
+invocation and includes its indexed output preview when available. A missing
+preview does not imply the command produced no output. Use the search hit's
+replay command or export the recording to inspect its retained terminal bytes.
+Use an updated daemon for these selectors.
+
 To reject a wrong boundary in the managed command history, take its command ID
 from `ttx commands --store`. Run the correction as root against the store
 index. The daemon applies it on its next index pass.

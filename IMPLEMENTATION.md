@@ -13,6 +13,20 @@ Status: approved by the user 2026-09-09 with three changes (0typos repository, a
 
 Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are needed by the spikes that keep their output, so they are built first and kept.
 
+### Daily-use beta
+
+- History inspection. `ttx browse` and the CLI cover cross-session input and
+  output search, recording scope, and lookup by command ID with an indexed
+  output preview. Add metadata filters and replay bounded to one command.
+- Live integration. Add structured subscriptions and live output from
+  discovered shells with the same access controls as the history API.
+- Acceptance. Exercise the install, upgrade, recording, search, and recovery
+  workflows on retained data. The native terminal fidelity and command
+  correction sign-offs remain open. No fixed trial duration applies.
+
+The fleet phase and deferred features remain tracked below and in
+`DISCOVERY.md`.
+
 ## 2. Build order inside phase 1
 
 Each step is usable on its own and is the smallest thing that lets the next step be tested against real data.

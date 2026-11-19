@@ -77,8 +77,9 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
 
 /// Search either index and print the shared result format.
 pub fn search(mut args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: ttx search [--db PATH | --store] [--pretty] <query>";
-    let (mut pretty, mut store, mut db) = (false, false, None);
+    const USAGE: &str =
+        "usage: ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query>";
+    let (mut pretty, mut store, mut db, mut recording) = (false, false, None, None);
     loop {
         match args {
             [flag, rest @ ..] if flag == "--pretty" => {
@@ -91,12 +92,22 @@ pub fn search(mut args: &[String]) -> anyhow::Result<()> {
             }
             [flag, path, rest @ ..]
                 if flag == "--db"
-                    && !matches!(path.as_str(), "--" | "--db" | "--store" | "--pretty") =>
+                    && !matches!(
+                        path.as_str(),
+                        "--" | "--db" | "--store" | "--pretty" | "--recording"
+                    ) =>
             {
                 db = Some(PathBuf::from(path));
                 args = rest;
             }
             [flag, ..] if flag == "--db" => anyhow::bail!(USAGE),
+            [flag, key, rest @ ..]
+                if flag == "--recording" && recording.is_none() && !key.starts_with('-') =>
+            {
+                recording = Some(key.clone());
+                args = rest;
+            }
+            [flag, ..] if flag == "--recording" => anyhow::bail!(USAGE),
             [flag, rest @ ..] if flag == "--" => {
                 args = rest;
                 break;
@@ -104,9 +115,15 @@ pub fn search(mut args: &[String]) -> anyhow::Result<()> {
             _ => break,
         }
     }
-    anyhow::ensure!(!args.is_empty() && !(store && db.is_some()), USAGE);
+    anyhow::ensure!(
+        !args.is_empty() && !(store && db.is_some()) && (store || recording.is_none()),
+        USAGE
+    );
     let hits = if store {
-        search_store(args, None)?
+        if recording.is_some() {
+            require_store_selectors(recording.clone())?;
+        }
+        search_store(args, recording)?
             .into_iter()
             .map(SearchResult::from)
             .collect()
@@ -321,20 +338,101 @@ fn shell_quote(arg: &str) -> String {
 
 /// `ttx commands`: the newest derived commands, oldest of them first.
 pub fn commands(args: &[String]) -> anyhow::Result<()> {
-    if args == ["--store"] {
-        return commands_store();
+    if let [flag, rest @ ..] = args
+        && flag == "--store"
+    {
+        return commands_store(rest);
     }
     let (db, rest) = db_arg(args)?;
     anyhow::ensure!(rest.is_empty(), "usage: ttx commands [--db PATH | --store]");
     print_commands(&open(&db)?.commands(50)?, false)
 }
 
-/// List the newest commands from the daemon's authorized recording scope.
-fn commands_store() -> anyhow::Result<()> {
-    let reply = list_store(ListStoreCommandsRequest {
+/// Parse selectors for the existing authorized command-history request.
+fn command_selectors(mut args: &[String]) -> anyhow::Result<(ListStoreCommandsRequest, bool)> {
+    const USAGE: &str =
+        "usage: ttx commands --store [--recording KEY] [--match TEXT | --id ID] [--json]";
+    let mut req = ListStoreCommandsRequest {
         limit: 50,
         ..Default::default()
-    })?;
+    };
+    let mut json = false;
+    while !args.is_empty() {
+        match args {
+            [flag, rest @ ..] if flag == "--json" && !json => {
+                json = true;
+                args = rest;
+            }
+            [flag, key, rest @ ..]
+                if flag == "--recording" && req.recording.is_none() && !key.starts_with('-') =>
+            {
+                req.recording = Some(key.clone());
+                args = rest;
+            }
+            [flag, text, rest @ ..]
+                if flag == "--match"
+                    && req.query.is_empty()
+                    && req.command_id.is_none()
+                    && !text.trim().is_empty() =>
+            {
+                req.query = text.clone();
+                args = rest;
+            }
+            [flag, id, rest @ ..]
+                if flag == "--id" && req.query.is_empty() && req.command_id.is_none() =>
+            {
+                req.command_id = Some(
+                    id.parse::<Id>()
+                        .context("invalid command ID")?
+                        .to_bytes()
+                        .to_vec(),
+                );
+                req.limit = 1;
+                args = rest;
+            }
+            _ => anyhow::bail!(USAGE),
+        }
+    }
+    Ok((req, json))
+}
+
+/// List the newest matching commands or inspect one invocation.
+fn commands_store(args: &[String]) -> anyhow::Result<()> {
+    let (request, json) = command_selectors(args)?;
+    let detail = request.command_id.is_some();
+    if detail || request.recording.is_some() || !request.query.is_empty() {
+        require_store_selectors(request.recording.clone())?;
+    }
+    let mut reply = list_store(request)?;
+    if json {
+        let records = reply
+            .commands
+            .iter()
+            .rev()
+            .map(|c| {
+                let id = <[u8; 16]>::try_from(c.id.as_slice()).context("invalid command id")?;
+                Ok(json!({
+                    "id": Id::from_bytes(id).to_string(),
+                    "recording": c.recording,
+                    "input": c.text,
+                    "output_preview": c.output,
+                    "metadata": {
+                        "start_unix_ns": c.start_ns.to_string(),
+                        "end_unix_ns": c.end_ns.map(|ns| ns.to_string()),
+                        "exit": c.exit,
+                        "directory": c.cwd,
+                        "attribution": c.method,
+                        "principal": c.principal,
+                    },
+                }))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer(&mut out, &records).map_err(std::io::Error::from)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let output = detail.then(|| reply.commands.first_mut().and_then(|c| c.output.take()));
     let rows = reply
         .commands
         .into_iter()
@@ -355,7 +453,38 @@ fn commands_store() -> anyhow::Result<()> {
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    print_commands(&rows, true)
+    print_commands(&rows, true)?;
+    if let Some(output) = output
+        && !rows.is_empty()
+    {
+        let mut out = std::io::stdout().lock();
+        match output {
+            Some(text) => {
+                writeln!(out, "\nCommand output preview")?;
+                for line in text.lines() {
+                    writeln!(out, "  {}", clean(line))?;
+                }
+            }
+            None => writeln!(out, "\nNo indexed output preview is available.")?,
+        }
+    }
+    Ok(())
+}
+
+/// Old daemons can silently ignore selectors. The recording-list reply
+/// proves support for the fields introduced alongside it.
+fn require_store_selectors(recording: Option<String>) -> anyhow::Result<()> {
+    let reply = list_store(ListStoreCommandsRequest {
+        limit: 1,
+        recording,
+        recordings_only: true,
+        ..Default::default()
+    })?;
+    anyhow::ensure!(
+        reply.recordings.is_some(),
+        "update ttxd to use history selectors"
+    );
+    Ok(())
 }
 
 /// Send a history listing request with the same grant handling as search.
@@ -364,11 +493,19 @@ pub(crate) fn list_store(
 ) -> anyhow::Result<ListStoreCommandsReply> {
     req.token = crate::client::optional_grant()?;
     crate::client::with_daemon(async move |mut client| {
-        Ok(client
-            .list_store_commands(req)
+        let mut reply = client
+            .list_store_commands(req.clone())
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?
-            .into_inner())
+            .into_inner();
+        // Defense in depth for identity selectors, including with older daemons.
+        reply.commands.retain(|row| {
+            req.recording
+                .as_ref()
+                .is_none_or(|key| *key == row.recording)
+                && req.command_id.as_ref().is_none_or(|id| *id == row.id)
+        });
+        Ok(reply)
     })
 }
 
@@ -766,19 +903,23 @@ pub(crate) fn search_store(
                 query,
                 limit: 50,
                 token,
-                recording,
+                recording: recording.clone(),
             })
             .await
         } else {
             c.search_store(ttx_api::v1::SearchStoreRequest {
                 query,
                 limit: 50,
-                recording,
+                recording: recording.clone(),
             })
             .await
         }
         .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
-        Ok(r.into_inner())
+        let mut reply = r.into_inner();
+        if let Some(key) = recording {
+            reply.hits.retain(|hit| hit.recording == key);
+        }
+        Ok(reply)
     })?;
     Ok(reply.hits)
 }
