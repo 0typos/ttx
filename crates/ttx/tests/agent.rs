@@ -352,6 +352,8 @@ fn without_a_valid_grant_nothing_runs_and_the_refusal_is_recorded() {
     let mut agent = agent;
     agent.wait().expect("wait");
     let mut refused = 0;
+    // SAFETY: getuid cannot fail. The proxy and its clients run as this uid.
+    let uid = unsafe { libc::getuid() };
     for e in std::fs::read_dir(spool.join(&id)).expect("spool") {
         let p = e.expect("entry").path();
         if p.extension().is_some_and(|x| x == "seg") {
@@ -362,6 +364,7 @@ fn without_a_valid_grant_nothing_runs_and_the_refusal_is_recorded() {
                 }) = ttx_frame::decode(&f)
                     && m.kind == "refused"
                 {
+                    assert_eq!(m.uid, uid, "the marker names the requesting uid");
                     assert!(!m.reason.contains(&daemon.token), "the token stays secret");
                     refused += 1;
                 }

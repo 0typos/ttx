@@ -583,11 +583,7 @@ impl Relay {
         // Refusals go on the record (DISCOVERY 92: "refused with a recorded
         // reason").
         for why in q.take_refusals() {
-            self.spool.record(frame(Body::Marker(v1::Marker {
-                kind: "refused".into(),
-                reason: why,
-                ..v1::Marker::default()
-            })));
+            self.spool.record(refusal_frame(why));
         }
         let Some(inj) = inj else {
             return;
@@ -781,6 +777,17 @@ pub(crate) fn frame(body: Body) -> v1::Frame {
         time: Some(now()),
         body: Some(body),
     }
+}
+
+/// Record why a request from a same-UID queue client was refused.
+pub(crate) fn refusal_frame(reason: String) -> v1::Frame {
+    frame(Body::Marker(v1::Marker {
+        kind: "refused".into(),
+        // SAFETY: getuid cannot fail. The queue admits only same-UID peers.
+        uid: unsafe { libc::getuid() },
+        reason,
+        ..v1::Marker::default()
+    }))
 }
 
 fn now() -> v1::Time {

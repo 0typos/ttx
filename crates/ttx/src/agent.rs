@@ -25,8 +25,8 @@ use ttx_id::Id;
 use ttx_log::Rotating;
 
 use crate::shell::{
-    RawMode, Wake, env, exit_code, frame, openpty, pollfd, pts_index, read, reap, set_nonblocking,
-    spool_dir, tcgetattr, winsize, write, write_all,
+    RawMode, Wake, env, exit_code, frame, openpty, pollfd, pts_index, read, reap, refusal_frame,
+    set_nonblocking, spool_dir, tcgetattr, winsize, write, write_all,
 };
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
@@ -301,11 +301,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
 
         let next = queue.take_exec(running.is_none());
         for why in queue.take_refusals() {
-            spool.record(frame(Body::Marker(v1::Marker {
-                kind: "refused".into(),
-                reason: why,
-                ..v1::Marker::default()
-            })));
+            spool.record(refusal_frame(why));
         }
         if let Some((req, mut client)) = next {
             match start(&req, slave.as_raw_fd(), master.as_raw_fd(), &env) {
