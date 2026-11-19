@@ -74,6 +74,12 @@ mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs tracefs /sys/kernel/t
 sudo "$PWD/target/release/ttxd"
 ```
 
+For the interactive E5 comparison, open two Kitty tabs with the same shell
+setup and working directory. Run `fish` in one and `ttx shell fish` in the
+other. Repeat the same editing, resize, job-control and application actions in
+both, including Vim, less, htop, sudo, SSH, tmux and Zellij. Record any visible
+or interactive difference alongside the E5 results in `DISCOVERY.md`.
+
 Run a build in a regular Kitty shell with shell integration enabled, then close
 that shell so the daemon can record its owner. From the checkout, use
 `target/release/ttx list` to see your terminals and start
