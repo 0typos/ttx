@@ -9,7 +9,8 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::path::Path;
 
 use ttx_id::Id;
 
@@ -20,8 +21,13 @@ const SEGMENT_BYTES: u64 = 64 << 20;
 /// Record a seek checkpoint at least this often, by bytes written.
 const CHECKPOINT_STRIDE: u64 = 1 << 20;
 
+/// Creates the two fresh writers for each segment ID.
+type SegmentOpener = Box<
+    dyn FnMut(Id) -> io::Result<(Writer, IndexWriter)> + Send + Sync + UnwindSafe + RefUnwindSafe,
+>;
+
 pub struct Rotating {
-    dir: PathBuf,
+    opener: SegmentOpener,
     /// `None` after a failed write or rotation: the next append starts a
     /// new segment.
     open: Option<(Writer, IndexWriter)>,
@@ -51,8 +57,28 @@ impl Rotating {
                     .ok()
             })
             .max();
+        let dir = dir.to_path_buf();
+        Self::open_with(last_id, move |id| {
+            fs::create_dir_all(&dir)?;
+            let writer = Writer::create(&dir.join(format!("{id}.seg")), id)?;
+            let index = IndexWriter::create(&dir.join(format!("{id}.idx")))?;
+            Ok((writer, index))
+        })
+    }
+
+    /// Start a log whose segment writers are obtained through `opener`.
+    /// Pass the latest existing ID if the opener resumes an existing log.
+    pub fn open_with(
+        last_id: Option<Id>,
+        opener: impl FnMut(Id) -> io::Result<(Writer, IndexWriter)>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
+    ) -> io::Result<Rotating> {
         let mut r = Rotating {
-            dir: dir.to_path_buf(),
+            opener: Box::new(opener),
             open: None,
             last_id,
             last_checkpoint: 0,
@@ -63,16 +89,19 @@ impl Rotating {
     }
 
     fn start(&mut self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
         let now = Id::now();
         let id = match self.last_id {
-            Some(last) if now <= last => Id::from_u128(last.as_u128() + 1),
+            Some(last) if now <= last => {
+                let next = last
+                    .as_u128()
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("segment ids exhausted"))?;
+                Id::from_u128(next)
+            }
             _ => now,
         };
         self.last_id = Some(id);
-        let writer = Writer::create(&self.dir.join(format!("{id}.seg")), id)?;
-        let index = IndexWriter::create(&self.dir.join(format!("{id}.idx")))?;
-        self.open = Some((writer, index));
+        self.open = Some((self.opener)(id)?);
         self.last_checkpoint = 0;
         Ok(())
     }
@@ -174,6 +203,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rotating_keeps_its_thread_and_unwind_traits() {
+        fn require_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe + Unpin>() {}
+        require_traits::<Rotating>();
+    }
+
+    #[test]
     fn checkpoint_keys_never_regress() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut seg = Rotating::open(dir.path()).expect("open");
@@ -203,5 +238,87 @@ mod tests {
         std::fs::write(dir.path().join(format!("{future}.seg")), b"").expect("write");
         let seg = Rotating::open(dir.path()).expect("open");
         assert!(seg.last_id.expect("id") > future);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn anonymous_segments_stay_seekable_after_a_failed_rotation() {
+        use std::fs::{File, OpenOptions};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir_in("/dev/shm").expect("spool tmpfs");
+        let root = dir.path().to_owned();
+        let leases = Arc::new(Mutex::new(Vec::new()));
+        let keep = Arc::clone(&leases);
+        let mut opens = 0;
+        let mut log = Rotating::open_with(None, move |id| {
+            opens += 1;
+            if opens == 2 {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            let anonymous = || -> io::Result<File> {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_TMPFILE)
+                    .open(&root)?;
+                assert_eq!(file.metadata()?.nlink(), 0);
+                Ok(file)
+            };
+            let segment = anonymous()?;
+            let index = anonymous()?;
+            keep.lock()
+                .expect("leases")
+                .push((id, segment.try_clone()?, index.try_clone()?));
+            Ok((
+                Writer::from_file(segment, id)?,
+                IndexWriter::from_file(index)?,
+            ))
+        })
+        .expect("anonymous log");
+        log.append(Some(4), b"before checkpoint").expect("prefix");
+        log.last_checkpoint = 0;
+        log.append(Some(5), b"first").expect("first");
+        assert_eq!(
+            log.rotate().expect_err("unavailable descriptor").kind(),
+            io::ErrorKind::StorageFull
+        );
+        log.append(Some(7), b"after the failure").expect("retry");
+        log.sync().expect("durable");
+        assert!(
+            fs::read_dir(dir.path())
+                .expect("directory")
+                .next()
+                .is_none()
+        );
+
+        let leases = leases.lock().expect("leases");
+        assert_eq!(leases.len(), 2);
+        assert!(leases[0].0 < leases[1].0);
+        for ((id, segment, index), (key, expected)) in leases
+            .iter()
+            .zip([(5, &b"first"[..]), (7, &b"after the failure"[..])])
+        {
+            let index =
+                crate::Index::open(Path::new(&format!("/proc/self/fd/{}", index.as_raw_fd())))
+                    .expect("anonymous seek index");
+            let offset = index.seek_offset(key);
+            if key == 5 {
+                assert!(offset > crate::HEADER_LEN);
+            }
+            let mut reader = crate::Reader::open_at(
+                Path::new(&format!("/proc/self/fd/{}", segment.as_raw_fd())),
+                offset,
+            )
+            .expect("read anonymous segment");
+            assert_eq!(reader.stream(), *id);
+            assert_eq!(
+                reader.next().expect("frame").expect("valid frame"),
+                expected
+            );
+            assert!(reader.next().is_none());
+        }
     }
 }

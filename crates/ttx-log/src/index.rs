@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
-use crate::{HEADER_LEN, ReadError};
+use crate::{HEADER_LEN, ReadError, fresh_file};
 
 const IDX_MAGIC: &[u8; 6] = b"TTXIDX";
 const IDX_VERSION: u16 = 1;
@@ -33,11 +33,27 @@ pub struct IndexWriter {
 impl IndexWriter {
     /// Creates a new index sidecar. Fails if it already exists.
     pub fn create(path: &Path) -> io::Result<IndexWriter> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut file = BufWriter::new(file);
-        file.write_all(IDX_MAGIC)?;
-        file.write_all(&IDX_VERSION.to_le_bytes())?;
+        let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+        file.write_all(&Self::header())?;
         Ok(IndexWriter { file })
+    }
+
+    /// Write the seek-index header to a fresh, writable regular file.
+    /// The writer requires exclusive use of the file's write cursor.
+    pub fn from_file(file: File) -> io::Result<IndexWriter> {
+        let mut file = fresh_file(file)?;
+        file.write_all(&Self::header())?;
+        Ok(IndexWriter {
+            file: BufWriter::new(file),
+        })
+    }
+
+    /// The header bytes shared by named and descriptor-backed indexes.
+    fn header() -> [u8; IDX_HEADER_LEN] {
+        let mut header = [0; IDX_HEADER_LEN];
+        header[..6].copy_from_slice(IDX_MAGIC);
+        header[6..].copy_from_slice(&IDX_VERSION.to_le_bytes());
+        header
     }
 
     /// Records that the frame with monotonic time `key` begins at byte

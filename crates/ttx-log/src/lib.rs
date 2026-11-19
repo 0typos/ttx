@@ -55,15 +55,32 @@ impl Writer {
     /// Creates a new segment for `stream`. Fails if the file already exists,
     /// because segments are never rewritten.
     pub fn create(path: &Path, stream: Id) -> io::Result<Writer> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut file = BufWriter::new(file);
-        file.write_all(MAGIC)?;
-        file.write_all(&VERSION.to_le_bytes())?;
-        file.write_all(&stream.to_bytes())?;
+        let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+        file.write_all(&Self::header(stream))?;
         Ok(Writer {
             file,
             position: HEADER_LEN,
         })
+    }
+
+    /// Write a segment header to a fresh, writable regular file.
+    /// The writer requires exclusive use of the file's write cursor.
+    pub fn from_file(file: File, stream: Id) -> io::Result<Writer> {
+        let mut file = fresh_file(file)?;
+        file.write_all(&Self::header(stream))?;
+        Ok(Writer {
+            file: BufWriter::new(file),
+            position: HEADER_LEN,
+        })
+    }
+
+    /// The header bytes shared by named and descriptor-backed segments.
+    fn header(stream: Id) -> [u8; HEADER_LEN as usize] {
+        let mut header = [0; HEADER_LEN as usize];
+        header[..6].copy_from_slice(MAGIC);
+        header[6..8].copy_from_slice(&VERSION.to_le_bytes());
+        header[8..].copy_from_slice(&stream.to_bytes());
+        header
     }
 
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -93,6 +110,19 @@ impl Writer {
     pub fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
+}
+
+/// Start a writer at the beginning of a fresh regular file.
+fn fresh_file(mut file: File) -> io::Result<File> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the log writer needs a fresh regular file",
+        ));
+    }
+    file.rewind()?;
+    Ok(file)
 }
 
 pub struct Reader {
@@ -255,6 +285,15 @@ fn read_fully<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn descriptor_writers_reject_read_only_files_at_open() {
+        let file = tempfile::NamedTempFile::new().expect("empty file");
+        let read_only = || File::open(file.path()).expect("read-only");
+        assert!(Writer::from_file(read_only(), Id::now()).is_err());
+        assert!(IndexWriter::from_file(read_only()).is_err());
+        assert_eq!(file.as_file().metadata().expect("size").len(), 0);
+    }
+
     use super::*;
     use std::fs;
 
