@@ -74,24 +74,31 @@
                 <p id="terminal-foreground" aria-live="polite"></p>
                 <p id="terminal-recording" class="meta"></p>
               </div>
-              <div class="toolbar">
-                <button id="terminal-replay" class="secondary" type="button" hidden>Replay session</button>
-                <button id="close-terminal" class="secondary" type="button">Close session</button>
-              </div>
+              <button id="close-terminal" class="secondary" type="button">Close session</button>
               <p id="terminal-follow" class="meta"></p>
             </div>
-            <div id="pulse" class="pulse" aria-hidden="true"></div>
-            <div class="tape-bar">
-              <div class="filters" role="group" aria-label="Filter loaded commands">
-                <button type="button" data-filter="all" aria-pressed="true">All <span></span></button>
-                <button type="button" data-filter="fail" aria-pressed="false">Failed <span></span></button>
-                <button type="button" data-filter="open" aria-pressed="false">Still open <span></span></button>
+            <div class="session-body">
+              <section id="replay" aria-labelledby="replay-title">
+                <div class="section-heading"><h3 id="replay-title">Replay</h3><button id="terminal-replay" class="secondary" type="button">Play from start</button></div>
+                <p id="replay-status" class="meta" role="status"></p>
+                <div id="player"></div>
+                <p class="meta">Open a command to move the replay to just before it ran, with its prompt and what came before. Marks on the bar are the commands loaded when the replay opened.</p>
+              </section>
+              <div>
+                <div id="pulse" class="pulse" aria-hidden="true"></div>
+                <div class="tape-bar">
+                  <div class="filters" role="group" aria-label="Filter loaded commands">
+                    <button type="button" data-filter="all" aria-pressed="true">All <span></span></button>
+                    <button type="button" data-filter="fail" aria-pressed="false">Failed <span></span></button>
+                    <button type="button" data-filter="open" aria-pressed="false">Still open <span></span></button>
+                  </div>
+                  <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search</p>
+                </div>
+                <p id="terminal-history-status" class="meta" role="status"></p>
+                <ul id="terminal-commands" class="tape" data-filter="all"></ul>
+                <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
               </div>
-              <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search</p>
             </div>
-            <p id="terminal-history-status" class="meta" role="status"></p>
-            <ul id="terminal-commands" class="tape" data-filter="all"></ul>
-            <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
           </section>
         </div>
       </div>
@@ -169,8 +176,7 @@
         <p class="command-status" role="status">Loading indexed output…</p>
         <pre class="command-output" hidden></pre>
         <div class="toolbar">
-          <button class="secondary play-command" type="button" hidden>Replay command</button>
-          <button class="secondary play-session" type="button">Replay session</button>
+          <button class="secondary play-command" type="button">Replay from here</button>
           <button class="secondary open-session" type="button">Open session</button>
           <button class="secondary" type="button" data-copy="command">Copy command</button>
           <button class="secondary" type="button" data-copy="output" hidden>Copy output</button>
@@ -178,12 +184,6 @@
         </div>
       </div>
     </template>
-    <dialog id="replay" aria-labelledby="replay-title">
-      <div class="section-heading"><h2 id="replay-title" tabindex="-1">Terminal replay</h2><button id="close-replay" class="secondary" type="button">Close replay</button></div>
-      <p id="replay-time" class="meta"></p>
-      <p id="replay-status" role="status"></p>
-      <div id="player"></div>
-    </dialog>
     <p id="announce" class="visually-hidden" role="status"></p>
   </div>
 </main>

@@ -43,8 +43,8 @@ let recordingRefreshAt = 0;
 let terminalPage = null;
 let historyPage = null;
 let searchRequest = 0;
-let player = null;
-let playback = null;
+let replay = null;
+const idle = 3;
 let restore = null;
 const openKey = "ttx-open";
 const raw = byId("raw-input");
@@ -334,7 +334,10 @@ function commandEntries(id, commands, keepExpanded = false) {
         fold.append(head);
         fold.ontoggle = () => {
           if (!fold.isConnected) return;
-          if (fold.open) openCommand(item, fold);
+          if (fold.open) {
+            openCommand(item, fold);
+            if (id === "terminal-commands") showInReplay(item.recording, item.started_ms, false, key);
+          }
           else if (row.hasAttribute("data-rotated")) {
             outputPanels.delete(fold);
             row.remove();
@@ -407,10 +410,10 @@ function reveal(key) {
   fold.scrollIntoView({ block: "center" });
 }
 
-function openSession(recording, show = true) {
+function openSession(recording, show = true, at = null) {
   if (show) go("session-list");
   const live = activeRecording(recording);
-  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : "Retained session", Boolean(live), null, show);
+  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : "Retained session", Boolean(live), null, show, at);
 }
 
 function entries(id, records, describe) {
@@ -423,9 +426,9 @@ function entries(id, records, describe) {
   }));
 }
 
-async function openTerminal(id, title, live, opener, focus = true) {
+async function openTerminal(id, title, live, opener, focus = true, at = null) {
   const request = ++terminalRequest;
-  const terminal = { id, recording: id, opener };
+  const terminal = { id, recording: id, opener, at };
   activeTerminal = terminal;
   terminalPage = null;
   byId("terminal-detail").hidden = false;
@@ -439,7 +442,7 @@ async function openTerminal(id, title, live, opener, focus = true) {
     heading.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
   }
   label("terminal-history-status", "Loading indexed commands…");
-  byId("terminal-replay").hidden = true;
+  stopReplay();
   byId("older-terminal").hidden = true;
   commandEntries("terminal-commands", []);
   setFilter("all");
@@ -461,9 +464,14 @@ async function openTerminal(id, title, live, opener, focus = true) {
 function loadTerminalPage(terminal) {
   label("terminal-recording", terminal.recording);
   try { sessionStorage.setItem(openKey, terminal.recording); } catch {}
-  byId("terminal-replay").hidden = false;
-  terminalPage = commandPage("terminal-commands", "terminal-history-status", "older-terminal", { recording: terminal.recording }, true);
-  return terminalPage.load();
+  const page = terminalPage = commandPage("terminal-commands", "terminal-history-status", "older-terminal", { recording: terminal.recording }, true);
+  return page.load().then(() => {
+    if (page !== terminalPage) return;
+    const { at = null } = terminal;
+    terminal.at = null;
+    // A session opened at a moment plays from it. Otherwise the replay waits at the start.
+    return showInReplay(terminal.recording, at, at !== null);
+  });
 }
 
 function updateFollowing() {
@@ -543,7 +551,7 @@ function commandPage(list, status, older, filter, follow = false) {
       if (current()) button.disabled = false;
     }
   };
-  const page = { load, refresh: () => loadedOlder && !follow ? undefined : load() };
+  const page = { load, rows: () => rows, refresh: () => loadedOlder && !follow ? undefined : load() };
   button.onclick = () => load(true);
   return page;
 }
@@ -585,7 +593,7 @@ async function searchHistory(query) {
       const meta = Object.assign(document.createElement("span"), { className: "meta" });
       meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory, item.recording].filter(Boolean).join(" · ");
       const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
-      tools.append(button("Open session", () => openSession(item.recording)), button("Replay session", () => openReplay(item.recording)));
+      tools.append(button("Open session", () => openSession(item.recording)), button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
       row.append(match, meta, tools);
       return row;
     }));
@@ -602,8 +610,12 @@ function openCommand(item, fold) {
     panel = { fold, element, item, loaded: false, loading: false };
     outputPanels.set(fold, panel);
     element.querySelector(".command-time").textContent = commandTime(item);
-    element.querySelector(".play-command").onclick = () => openReplay(panel.item.recording, panel.item);
-    element.querySelector(".play-session").onclick = () => openReplay(panel.item.recording);
+    element.querySelector(".play-command").onclick = () => {
+      const { recording, started_ms } = panel.item;
+      if (activeTerminal?.recording !== recording || !fold.closest("#terminal-commands")) return openSession(recording, true, started_ms);
+      byId("replay").scrollIntoView({ block: "nearest" });
+      showInReplay(recording, started_ms, true, fold.parentElement.dataset.invocation);
+    };
     element.querySelector("[data-copy=command]").hidden = item.command == null;
     const open = element.querySelector(".open-session");
     open.hidden = Boolean(fold.closest("#terminal-commands"));
@@ -629,7 +641,6 @@ async function refreshCommand(panel) {
     panel.item = detail;
     panel.loaded = true;
     element.querySelector(".command-time").textContent = commandTime(detail);
-    element.querySelector(".play-command").hidden = !detail.ended;
     status.textContent = detail.output
       ? `Indexed output preview · ${detail.method}`
       : "No output preview is indexed for this invocation.";
@@ -644,7 +655,7 @@ async function refreshCommand(panel) {
     if (error.status === 404) {
       element.querySelector(".command-output").replaceChildren();
       element.querySelector(".command-output").hidden = true;
-      for (const el of element.querySelectorAll(".play-command, [data-copy=output], [data-copy=export]")) el.hidden = true;
+      for (const el of element.querySelectorAll("[data-copy=output], [data-copy=export]")) el.hidden = true;
     }
     status.textContent = error.message;
   } finally {
@@ -730,7 +741,7 @@ function lock(message = "") {
   clearTimeout(reconnect);
   socket?.close();
   socket = null;
-  closeReplay();
+  stopReplay();
   restore = null;
   try { sessionStorage.removeItem(openKey); } catch {}
   activeTerminal = null;
@@ -819,44 +830,128 @@ function replayPath(recording) {
   return `/api/replay/${recording.split("/").map(encodeURIComponent).join("/")}`;
 }
 
-async function openReplay(recording, command = null) {
+// Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
+function showInReplay(recording, ms, play = false, row = null) {
+  // A live recording has grown since it was fetched, so playing it fetches it again.
+  if (replay?.recording === recording && (ms === null || ms <= replay.fetched) && !(play && activeRecording(recording))) {
+    if (replay.player) return seekReplay(ms, play, row);
+    if (!replay.failed) {
+      Object.assign(replay, { at: ms ?? replay.at, play: replay.play || play, row: row ?? replay.row });
+      return;
+    }
+    // A failed load is retried only when asked to play, since it may have streamed the size limit.
+    if (!play) return;
+  }
+  return loadReplay(recording, ms, play, row);
+}
+
+async function loadReplay(recording, at, play, row) {
   stopReplay();
-  const abort = new AbortController();
-  playback = abort;
-  const query = command ? `?${new URLSearchParams({ command: command.id })}` : "";
-  label("replay-title", command ? "Command replay" : "Session replay");
-  label("replay-time", command ? [command.command, commandTime(command)].filter(Boolean).join(" · ") : recording);
+  const current = replay = { recording, at, play, row, abort: new AbortController(), fetched: Date.now() };
   label("replay-status", "Loading retained recording…");
-  if (!byId("replay").open) byId("replay").showModal();
   try {
-    const response = await fetch(replayPath(recording) + query, {
-      headers: { "X-Ttx-Access": key }, signal: abort.signal, cache: "no-store",
+    const response = await fetch(replayPath(recording), {
+      headers: { "X-Ttx-Access": key }, signal: current.abort.signal, cache: "no-store",
     });
-    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
-    if (playback !== abort) return;
-    player = AsciinemaPlayer.create({ data: response }, byId("player"), {
-      controls: true, fit: "width", idleTimeLimit: 3,
+    if (!response.ok) {
+      throw new Error(response.status === 429 ? "Another replay is still loading. Use Play from start to retry."
+        : `${await response.text() || `HTTP ${response.status}`} · Large recordings can be streamed with ttx export.`);
+    }
+    // Command times come from the server, so staleness is judged on its clock.
+    current.fetched = Date.parse(response.headers.get("Date")) || current.fetched;
+    const lines = (await response.text()).split(/(?<=\n)/);
+    if (replay !== current) return;
+    current.base = JSON.parse(lines[0]).timestamp;
+    // Repeat the player's idle compression so cast moments map onto its timeline.
+    current.times = [];
+    current.cuts = [];
+    current.starts = [];
+    const marks = current.marks = [];
+    let previous = 0;
+    let trimmed = 0;
+    for (const line of lines.slice(1)) {
+      const time = parseFloat(line.slice(1));
+      if (Number.isNaN(time)) continue;
+      trimmed += Math.max(0, time - previous - idle);
+      previous = time;
+      if (line.includes("]133;C")) current.starts.push(current.times.length);
+      current.times.push(time);
+      current.cuts.push(trimmed);
+      if (/^\[[^,]*,\s*"m"/.test(line)) marks.push([time - trimmed, JSON.parse(line)[2], null]);
+    }
+    // Passing markers drops the cast's own, so they are merged with one per loaded command.
+    for (const item of terminalPage?.rows() ?? []) {
+      const time = item.recording === recording ? castTime(current, item.started_ms) : null;
+      if (time !== null) marks.push([time, item.command ?? "", invocation(item)]);
+    }
+    marks.sort((a, b) => a[0] - b[0]);
+    current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, byId("player"), {
+      controls: true, fit: "width", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
-    await player.play();
-    if (playback === abort) label("replay-status", "");
+    current.player.addEventListener("marker", ({ index }) => { if (marks[index][2]) markPlaying(marks[index][2]); });
+    label("replay-status", "");
+    await seekReplay(current.at ?? 0, current.play, current.row);
   } catch (error) {
-    if (playback !== abort) return;
-    label("replay-status", `${error.message} · Large recordings can be streamed with ttx export.`);
+    if (replay !== current) return;
+    current.player?.dispose();
+    current.player = null;
+    current.failed = true;
+    label("replay-status", error.message);
+  }
+}
+
+// Player seconds for a wall-clock moment, or null when the cast does not cover it.
+function castTime({ base, times, cuts, starts }, ms) {
+  // The header's start is in whole seconds and precedes the first event, so this estimate runs late.
+  const late = ms / 1000 - base + .05;
+  if (!base || !times.length || late < 0 || late > times.at(-1) + 5) return null;
+  // The shell marks each command start (OSC 133 C). The last one in reach of the estimate is exact.
+  let event = -1;
+  for (const index of starts) {
+    if (times[index] > late) break;
+    if (times[index] >= late - 5) event = index;
+  }
+  if (event < 0) {
+    // No mark: aim two seconds early and take the last event before that.
+    let high = times.length;
+    event = 0;
+    while (event < high) {
+      const middle = (event + high) >> 1;
+      if (times[middle] <= late - 2) event = middle + 1;
+      else high = middle;
+    }
+    if (event === times.length) return times[event - 1] - cuts[event - 1];
+  }
+  // Stop just short of the event, so the prompt is drawn and the command's output is not.
+  return Math.max(0, times[event] - cuts[event] - .001);
+}
+
+async function seekReplay(ms, play, row = null) {
+  const { player } = replay;
+  const time = ms === 0 ? 0 : ms === null ? null : castTime(replay, ms);
+  if (ms && time === null) label("replay-status", "The retained recording does not cover this moment.");
+  else label("replay-status", "");
+  if (time !== null) {
+    await player.seek(time);
+    markPlaying(row);
+  }
+  if (play && replay?.player === player) await player.play();
+}
+
+function markPlaying(key) {
+  for (const row of byId("terminal-commands").children) {
+    if (key && row.dataset.invocation === key) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
   }
 }
 
 function stopReplay() {
-  playback?.abort();
-  playback = null;
-  player?.dispose();
-  player = null;
+  replay?.abort.abort();
+  replay?.player?.dispose();
+  replay = null;
   byId("player").replaceChildren();
-}
-
-// The modal dialog restores focus to the control that opened it.
-function closeReplay() {
-  stopReplay();
-  if (byId("replay").open) byId("replay").close();
+  label("replay-status", "");
+  markPlaying(null);
 }
 
 byId("sign-in").addEventListener("click", async () => {
@@ -925,6 +1020,7 @@ byId("close-terminal").addEventListener("click", () => {
   const { id, opener } = activeTerminal;
   activeTerminal = terminalPage = null;
   terminalRequest++;
+  stopReplay();
   byId("terminal-detail").hidden = true;
   commandEntries("terminal-commands", []);
   try { sessionStorage.removeItem(openKey); } catch {}
@@ -933,10 +1029,7 @@ byId("close-terminal").addEventListener("click", () => {
   const rows = [opener, ...document.querySelectorAll(".session-row")];
   (rows.find(row => row?.isConnected && row.dataset.recording === id) ?? byId("recording-query")).focus();
 });
-window.addEventListener("hashchange", () => {
-  closeReplay();
-  if (!byId("dashboard").hidden) showView(true);
-});
+window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
 document.addEventListener("keydown", (event) => {
   // Single-key shortcuts act only from the page or a command list, never from a control.
@@ -971,9 +1064,7 @@ byId("clear-search").addEventListener("click", () => {
   searchHistory("");
   byId("search-query").focus();
 });
-byId("terminal-replay").addEventListener("click", () => openReplay(activeTerminal.recording));
-byId("close-replay").addEventListener("click", closeReplay);
-byId("replay").addEventListener("close", stopReplay);
+byId("terminal-replay").addEventListener("click", () => showInReplay(activeTerminal.recording, 0, true));
 window.addEventListener("pagehide", () => {
   clearTimeout(reconnect);
   const connection = socket;

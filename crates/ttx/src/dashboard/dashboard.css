@@ -46,7 +46,7 @@ kbd { font: .74rem var(--mono); color: var(--ink); border: 1px solid var(--strok
 .connection[data-state=error], .error { color: var(--magenta); }
 #report-error { background: var(--surface); padding: .6rem .9rem; border-inline-start: 3px solid var(--magenta); margin-block-end: 1rem; }
 
-h1, h2, p { margin: 0; }
+h1, h2, h3, p { margin: 0; }
 [tabindex="-1"], .command-head { scroll-margin-top: var(--header-offset); }
 h1 { width: fit-content; font-size: 1.5rem; line-height: 1.2; letter-spacing: -.02em; }
 h2 { font-size: 1.05rem; line-height: 1.25; }
@@ -147,16 +147,19 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 .command-when { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
 .command-meta { grid-column: 1 / -1; }
 .command-body { margin: 0 0 .6rem 1.8rem; padding: .5rem 0 .2rem .9rem; border-inline-start: 2px solid var(--state); }
-.command-time, #replay-time, .confirm, .over-target { color: var(--yellow); }
+.command-time, .confirm, .over-target { color: var(--yellow); }
 .command-status { font-size: .8rem; }
 .command-output { background: var(--surface); padding: .7rem .8rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; margin-block: .5rem; font-size: .85rem; }
 .command-body .toolbar { gap: .4rem; }
-button.play-command, button.play-session, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
+button.play-command, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
-dialog { width: min(76rem, 100vw - 1.5rem); max-height: calc(100vh - 1.5rem); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-block-start: 3px solid var(--magenta); }
-dialog::backdrop { background: color-mix(in srgb, var(--base) 82%, transparent); backdrop-filter: blur(3px); }
-#replay-title { color: var(--magenta); font-family: var(--mono); }
-#player { margin-top: .65rem; min-width: 0; }
+/* The replay stays beside the tape so a command's output and its surroundings read together. */
+.session-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 1.25rem; }
+.session-body > * { grid-row: 1; }
+#replay { grid-column: 2; position: sticky; top: calc(var(--header-offset) + .4rem); padding: .6rem .8rem .5rem; background: var(--surface); border: 1px solid var(--stroke); border-block-start: 2px solid var(--magenta); }
+#replay-title { color: var(--magenta); font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+#player { margin-block: .5rem; min-width: 0; min-height: 6rem; }
+.command-entry[aria-current] .command-name::before { content: "▶ "; color: var(--magenta); }
 
 .search-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.4rem; }
 #search { max-width: 52rem; }
@@ -189,6 +192,11 @@ summary { cursor: pointer; }
   .brand::after, .connection::before, .session-row-state::before { animation: none !important; }
 }
 @media (hover: none) { .keys { display: none; } }
+@media (max-width: 80rem) {
+  .session-body { grid-template-columns: minmax(0, 1fr); }
+  .session-body > * { grid-row: auto; }
+  #replay { grid-column: auto; position: static; }
+}
 @media (max-width: 56rem) {
   .session-workspace { grid-template-columns: minmax(0, 1fr); }
   .session-browser { position: static; max-height: none; }
@@ -204,8 +212,8 @@ summary { cursor: pointer; }
   #approval .copy-field { flex-wrap: wrap; }
   #approval-command { flex-basis: 100%; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
+  #close-terminal { justify-self: start; }
   .session-heading > div:first-child p { display: block; margin-inline-start: 0; }
   .command-head { grid-template-columns: minmax(0, 1fr); }
   .command-when { text-align: start; }
-  dialog { padding: .7rem; }
 }

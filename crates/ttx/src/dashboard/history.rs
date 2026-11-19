@@ -12,8 +12,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::json;
 use ttx_api::v1::{
-    CommandPageBefore, ExportCommandRequest, ExportStoreRequest, ListStoreCommandsRequest,
-    SearchStoreRequest,
+    CommandPageBefore, ExportStoreRequest, ListStoreCommandsRequest, SearchStoreRequest,
 };
 
 use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
@@ -148,46 +147,25 @@ pub(super) async fn search(Query(filter): Query<Search>) -> Reply {
     .await
 }
 
-/// Limit the cast to one command when invoked from command details.
-#[derive(Deserialize)]
-pub(super) struct Replay {
-    command: Option<String>,
-}
-
 /// Stream a retained asciicast without giving the browser filesystem access.
 pub(super) async fn replay(
     State(state): State<Arc<Dashboard>>,
     Path(recording): Path<String>,
-    Query(replay): Query<Replay>,
     headers: HeaderMap,
 ) -> Response {
     let Ok(slot) = Arc::clone(&state.replays).try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let secret = access(&headers).to_vec();
-    let command = match replay.command.as_deref().map(parse_id).transpose() {
-        Ok(id) => id,
-        Err(error) => return error.into_response(),
-    };
     let opened = tokio::time::timeout(Duration::from_secs(5), async {
         let mut daemon = connect().await?;
-        let response = if let Some(command_id) = command {
-            daemon
-                .export_command(ExportCommandRequest {
-                    recording,
-                    command_id,
-                    token: None,
-                })
-                .await?
-        } else {
-            daemon
-                .export_store(ExportStoreRequest {
-                    recording,
-                    ..Default::default()
-                })
-                .await?
-        };
-        let mut cast = response.into_inner();
+        let mut cast = daemon
+            .export_store(ExportStoreRequest {
+                recording,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
         let first = cast
             .message()
             .await?

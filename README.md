@@ -161,10 +161,16 @@ to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** holds retention settings
 and capture notices. Its tab shows a count while notices exist.
 
-Use **Replay command** or **Replay session** to play the retained cast in
-the browser. Each expanded command can copy its text, its output, or the
-`ttx export` command for its cast. For recordings over 64 MiB, stream the
-cast using `ttx export --store RECORDING`.
+An open session keeps its replay beside the tape. Expanding a command
+shows its output beneath it and moves the replay to just before that
+command ran, so the prompt and what came before stay in view. **Replay
+from here** plays from that point, and marks on the replay bar are the
+commands loaded when the replay opened. Where the shell reports command
+starts with OSC 133 the replay lands exactly on them. Otherwise it aims
+about two seconds early, and can miss after the host was suspended. Each expanded command can copy its
+text, its output, or the `ttx export` command for its cast. For
+recordings over 64 MiB, stream the cast using
+`ttx export --store RECORDING`.
 
 Changes made through the dashboard apply at the next sweep and persist
 across daemon restarts. Once saved, they override the startup
