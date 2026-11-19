@@ -70,6 +70,11 @@ impl IndexWriter {
         self.file.flush()?;
         self.file.get_ref().sync_data()
     }
+
+    /// Length of the index currently visible through its descriptor.
+    pub(crate) fn synced_len(&self) -> io::Result<u64> {
+        Ok(self.file.get_ref().metadata()?.len())
+    }
 }
 
 /// A loaded seek index: checkpoints in ascending key order.

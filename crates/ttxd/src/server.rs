@@ -2,7 +2,7 @@
 //! its own tokio runtime, so the drain loop stays a plain blocking loop.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
+use ttx_api::proxy::{COMMIT_RECORDING_ID, RECORDING_ID};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
@@ -812,7 +813,7 @@ impl Ttxd for Service {
                     .map_err(private_spool_status)?
             };
             if !bound {
-                if proxy_recording(proxy, uid, &binary)? != recording {
+                if proxy_recording(proxy, uid, &binary, COMMIT_RECORDING_ID)? != recording {
                     return Err(Status::permission_denied(
                         "the proxy owns another recording",
                     ));
@@ -1221,7 +1222,7 @@ impl Ttxd for Service {
             let id = grant_recording(&grants, &req.token, uid, binary)?;
             let scope = HistoryScope::OwnedRecording { uid, id };
             let reply = search_child(binary, data, scope, req.query, req.limit)?;
-            read_grant(&grants, &req.token, uid)?;
+            grant_recording(&grants, &req.token, uid, binary)?;
             Ok(reply)
         })
         .await
@@ -1245,7 +1246,7 @@ impl Ttxd for Service {
             };
             let reply = commands_child(binary, data, scope, req.limit)?;
             if let Some(token) = &req.token {
-                read_grant(&grants, token, uid)?;
+                grant_recording(&grants, token, uid, binary)?;
             }
             Ok(reply)
         })
@@ -1275,7 +1276,7 @@ impl Ttxd for Service {
         let grants = Arc::clone(&self.grants);
         let (socket, slot, token) = tokio::task::spawn_blocking(move || {
             let proxy = granted_proxy(&grants, &req.token, uid, 'l')?;
-            if proxy_recording(proxy, uid, &binary)? != id {
+            if proxy_recording(proxy, uid, &binary, RECORDING_ID)? != id {
                 return Err(Status::permission_denied(
                     "the grant is for another recording",
                 ));
@@ -1347,23 +1348,33 @@ impl Ttxd for Service {
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let authorize = || {
+                let mut lease = None;
                 if let Some(token) = &req.token {
-                    let id = grant_recording(&grants, token, uid, &binary)?;
+                    let proxy = read_grant(&grants, token, uid)?;
+                    require_configured_proxy(proxy, &binary)?;
+                    let (id, socket) =
+                        crate::proxyctl::history_lease(proxy.pid).ok_or_else(|| {
+                            Status::unavailable("the proxy did not grant a history lease")
+                        })?;
+                    require_read_proxy(proxy, uid)?;
+                    require_configured_proxy(proxy, &binary)?;
                     if key != RecordingKey::Owned(uid, id) {
                         return Err(Status::permission_denied(
                             "the grant is for another recording",
                         ));
                     }
+                    lease = Some(socket);
                 } else if uid != 0 {
                     typed_by_hand(&live, pid, "history is exported")?;
                     if !key.owned_by(uid, &data) {
                         return Err(Status::permission_denied("the recording is not yours"));
                     }
                 }
-                start_export(&binary, &data, key, selection)
+                let child = start_export(&binary, &data, key, selection)?;
+                Ok((child, lease))
             };
-            let child = match authorize() {
-                Ok(child) => child,
+            let (child, lease) = match authorize() {
+                Ok(active) => active,
                 Err(status) => {
                     let _ = started.send(Err(status));
                     return;
@@ -1374,6 +1385,14 @@ impl Ttxd for Service {
             tokio::runtime::Handle::current().block_on(stream_export(child, tx, error, || {
                 if let Some(token) = &req.token {
                     read_grant(&grants, token, uid)?;
+                }
+                if let Some(mut socket) = lease.as_ref()
+                    && !matches!(
+                        socket.read(&mut [0]),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                    )
+                {
+                    return Err(Status::permission_denied("the grant's recording has ended"));
                 }
                 Ok(())
             }));
@@ -1809,15 +1828,20 @@ fn grant_recording(
     uid: u32,
     binary: &Path,
 ) -> Result<Id, Status> {
-    proxy_recording(granted_proxy(grants, token, uid, 'r')?, uid, binary)
+    proxy_recording(read_grant(grants, token, uid)?, uid, binary, RECORDING_ID)
 }
 
 /// Verify the proxy lifetime and binary around its recording lookup.
-fn proxy_recording(proxy: crate::grants::Proxy, uid: u32, binary: &Path) -> Result<Id, Status> {
+fn proxy_recording(
+    proxy: crate::grants::Proxy,
+    uid: u32,
+    binary: &Path,
+    op: u8,
+) -> Result<Id, Status> {
     require_read_proxy(proxy, uid)?;
     require_configured_proxy(proxy, binary)?;
-    let id = crate::proxyctl::recording_id(proxy.pid)
-        .ok_or_else(|| Status::failed_precondition("the proxy did not identify a recording"))?;
+    let id = crate::proxyctl::recording_id(proxy.pid, op)
+        .ok_or_else(|| Status::unavailable("the proxy did not identify a recording"))?;
     require_read_proxy(proxy, uid)?;
     require_configured_proxy(proxy, binary)?;
     Ok(id)

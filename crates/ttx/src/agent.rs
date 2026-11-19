@@ -12,7 +12,7 @@
 //! SIGINT, and SIGQUIT hang up the running command and close the record.
 
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -25,7 +25,8 @@ use ttx_id::Id;
 
 use crate::shell::{
     RawMode, ResumeOutput, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd,
-    pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize, write, write_all,
+    protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr, winsize,
+    write, write_all,
 };
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
@@ -45,8 +46,7 @@ struct Running {
 /// file only this user reads (never the terminal, where it would be
 /// recorded), removed when the terminal ends.
 pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
-    // SAFETY: prctl with integer arguments.
-    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    protect_proxy()?;
     // SAFETY: isatty only queries the descriptor.
     let interactive = unsafe { libc::isatty(0) } == 1;
     let outer = interactive.then(|| tcgetattr(0)).transpose()?;
@@ -66,20 +66,8 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     let index = pts_index(&master)?;
     let id = Id::now();
     let env = env(id)?;
-    let (segment, spool_root) = open_spool(id)?;
+    let (segment, mut delivery) = open_spool(id)?;
     let wake = Wake::install()?;
-    let spool = Spool::start(segment).context("start spool writer")?;
-    spool.record(frame(Body::Terminal(v1::Terminal {
-        id: id.to_bytes().to_vec(),
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        tty: Some(v1::TtyRef { tty_ptr: 0, index }),
-        subtype: 0,
-        proxy_pid: std::process::id(),
-        proxy_start: crate::shell::own_start_ticks(),
-    })));
     let mut queue = Queue::open(
         &queue::socket_path(&id.to_string()),
         std::sync::Arc::new(crate::grant::Daemon),
@@ -96,16 +84,19 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         fn drop(&mut self) {
             if let Some((p, id)) = self.0.take() {
                 let _ = std::fs::remove_file(&p);
-                let _ = crate::client::with_daemon(async move |mut c| {
-                    c.revoke_grant(ttx_api::v1::RevokeGrantRequest { id })
-                        .await
-                        .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
-                    Ok(())
-                });
+                let _ = crate::client::daemon_call(
+                    Some(std::time::Duration::from_millis(250)),
+                    async move |mut c| {
+                        c.revoke_grant(ttx_api::v1::RevokeGrantRequest { id })
+                            .await
+                            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                        Ok(())
+                    },
+                );
             }
         }
     }
-    let _grant = Ended(grant_file);
+    let grant = Ended(grant_file);
     let _raw = outer.as_ref().map(RawMode::enter).transpose()?;
     set_nonblocking(master.as_raw_fd())?;
 
@@ -122,6 +113,19 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         // stop the terminal.
         set_nonblocking(1)?;
     }
+    let spool = Spool::start(segment).context("start spool writer")?;
+    delivery.start().context("start spool delivery")?;
+    spool.record(frame(Body::Terminal(v1::Terminal {
+        id: id.to_bytes().to_vec(),
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        tty: Some(v1::TtyRef { tty_ptr: 0, index }),
+        subtype: 0,
+        proxy_pid: std::process::id(),
+        proxy_start: crate::shell::own_start_ticks(),
+    })));
     let out = |data: &[u8]| {
         if interactive {
             let _ = write_all(1, data);
@@ -129,7 +133,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
             let _ = write(1, data);
         }
     };
-    loop {
+    let poll_error = loop {
         let mut fds = vec![
             pollfd(
                 master.as_raw_fd(),
@@ -169,13 +173,13 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(err).context("poll");
+            break Some(err);
         }
 
         if fds[1].revents != 0 {
             let woke = wake.take();
             if woke.hangup {
-                break;
+                break None;
             }
             if woke.winch
                 && interactive
@@ -270,7 +274,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let room = buf.len() - pending.len();
             match read(0, &mut buf[..room]) {
-                Ok(0) | Err(_) if interactive => break,
+                Ok(0) | Err(_) if interactive => break None,
                 // A piped stdin ending does not end an agent's terminal.
                 Ok(0) | Err(_) => stdin_open = false,
                 // Keys with no command running would wait in the pty for
@@ -364,7 +368,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                 ),
             }
         }
-    }
+    };
     // Hang the command's whole group up, then make it stop if it will not;
     // the master stays open to take what it printed last.
     if let Some(r) = running.take() {
@@ -400,8 +404,17 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     drop(slave);
     drop(master);
     drop(queue);
+    drop(_raw);
     control.finish_output();
-    finish_spool(spool, spool_root);
+    drop(grant);
+    let finished = finish_spool(spool, Some(delivery), Some(&control), &wake);
+    if let Some(error) = poll_error {
+        if let Err(delivery_error) = finished {
+            let _ = writeln!(io::stderr().lock(), "ttx: {delivery_error:#}");
+        }
+        return Err(error).context("poll");
+    }
+    finished?;
     Ok(0)
 }
 

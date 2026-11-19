@@ -36,6 +36,10 @@ pub mod proxy {
     /// A recorded terminal's 16-byte id. An unrecorded terminal closes
     /// the connection without returning an id.
     pub const RECORDING_ID: u8 = b'i';
+    /// The 16-byte recording id for first spool commit, including at shutdown.
+    pub const COMMIT_RECORDING_ID: u8 = b'c';
+    /// The 16-byte recording id, followed by an open socket until the terminal ends.
+    pub const LEASE_HISTORY: u8 = b'h';
     /// Subscribe to output. After byte 1, each frame is a little-endian
     /// length and its data. A zero length marks orderly completion.
     pub const WATCH_OUTPUT: u8 = b'o';

@@ -53,6 +53,7 @@ mod ingest;
 mod notices;
 mod notify;
 mod shell;
+mod spool;
 mod submit;
 mod textlog;
 

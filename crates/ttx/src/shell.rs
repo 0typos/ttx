@@ -17,15 +17,13 @@
 //! the relay (rule 1) on its own. SIGTERM, SIGHUP, SIGINT, and SIGQUIT to
 //! the proxy hang the command up and end the recording cleanly.
 //!
-//! The recording lands in `$TTX_SPOOL/<terminal id>/`, default
-//! `$XDG_STATE_HOME/ttx/owned` (`~/.local/state/ttx/owned`).
+//! The daemon saves recordings from anonymous files. An explicit `TTX_SPOOL`
+//! writes local files in that directory instead.
 
 use std::ffi::{CString, OsString};
-use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -35,6 +33,7 @@ use ttx_id::Id;
 
 use ttx_log::Rotating;
 
+use crate::spool::Delivery;
 use ttx_proxy::Spool;
 use ttx_proxy::control::{self, Control};
 use ttx_proxy::queue::{self, Line, Queue};
@@ -62,8 +61,7 @@ pub fn private(command: &[String]) -> anyhow::Result<i32> {
 }
 
 fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
-    // SAFETY: prctl with integer arguments.
-    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    protect_proxy()?;
 
     // SAFETY: isatty on a descriptor we do not own only queries it.
     let interactive = unsafe { libc::isatty(0) } == 1;
@@ -109,11 +107,16 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
     // Opened before the fork so a spool that cannot be written stops us
     // before the command starts, and the signals are caught before it can
     // exit.
-    let (segment, spool_root) = if private {
-        (None, None)
-    } else {
-        let (segment, spool_root) = open_spool(id)?;
-        (Some(segment), spool_root)
+    let recording = if private { None } else { Some(open_spool(id)?) };
+    let control = match Control::open_with_recording((!private).then(|| id.to_bytes())) {
+        Ok(control) => Some(control),
+        Err(error) if recording.as_ref().is_some_and(|(_, d)| d.needs_control()) => {
+            return Err(error).context("open private recording's control socket");
+        }
+        Err(error) => {
+            eprintln!("ttx: no control socket for the daemon: {error:#}");
+            None
+        }
     };
     let wake = Wake::install()?;
 
@@ -136,9 +139,13 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
     }
     drop(slave);
     let pid = u32::try_from(pid).unwrap_or(0);
-    let spool = match segment {
-        Some(s) => Spool::start(s).context("start spool writer")?,
-        None => Spool::discard(),
+    let (spool, delivery) = match recording {
+        Some((segment, mut delivery)) => {
+            let spool = Spool::start(segment).context("start spool writer")?;
+            delivery.start().context("start spool delivery")?;
+            (spool, Some(delivery))
+        }
+        None => (Spool::discard(), None),
     };
     spool.record(frame(Body::Terminal(v1::Terminal {
         id: id.to_bytes().to_vec(),
@@ -202,13 +209,7 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         spool_failing: false,
         raw_taint: None,
         eofs_owed: 0,
-        control: match Control::open_with_recording((!private).then(|| id.to_bytes())) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("ttx: no control socket for the daemon: {e}");
-                None
-            }
-        },
+        control,
         last_keyboard: false,
         typed_at: None,
         paused: false,
@@ -220,12 +221,15 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
     };
     // However the loop ended, the command is hung up before the wait.
     relay.master = None;
+    relay.queue = None;
     let status = match status {
         Ok(Some(s)) => s,
         Ok(None) => wait(pid),
         Err(e) => {
             wait(pid);
-            finish_spool(relay.spool, spool_root);
+            if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
+                let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
+            }
             return Err(e);
         }
     };
@@ -245,10 +249,9 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
         exit_code: status,
     })));
-    if let Some(control) = &relay.control {
-        control.finish_output();
+    if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
+        let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
     }
-    finish_spool(relay.spool, spool_root);
     Ok(exit_code(status))
 }
 
@@ -832,25 +835,37 @@ pub(crate) fn env(id: Id) -> anyhow::Result<Vec<CString>> {
     Ok(out)
 }
 
-/// Open a recording and keep a descriptor to its spool for the daemon.
-pub(crate) fn open_spool(id: Id) -> anyhow::Result<(Rotating, Option<File>)> {
-    let root = spool_dir()?;
-    let dir = root.join(id.to_string());
-    let segment = Rotating::open(&dir).with_context(|| format!("open spool {}", dir.display()))?;
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-        .open(root)
-        .ok();
-    Ok((segment, root))
+/// Protect the recording's descriptors and control authority from same-UID peers.
+pub(crate) fn protect_proxy() -> io::Result<()> {
+    // SAFETY: prctl with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-/// Flush the local spool and hand its directory to a reachable daemon.
-pub(crate) fn finish_spool(spool: Spool, root: Option<File>) {
-    spool.finish();
-    if let Some(root) = root {
-        crate::client::hand_off_spool(&root);
+/// Open a recording before launching its workload.
+pub(crate) fn open_spool(id: Id) -> anyhow::Result<(Rotating, Delivery)> {
+    let root = spool_dir()?;
+    Delivery::open(id, &root, std::env::var_os("TTX_SPOOL").is_some())
+        .with_context(|| format!("open spool {}", root.display()))
+}
+
+/// Stop accepting observers and close the recording while still serving its identity.
+pub(crate) fn finish_spool(
+    spool: Spool,
+    delivery: Option<Delivery>,
+    control: Option<&Control>,
+    wake: &Wake,
+) -> anyhow::Result<()> {
+    if let Some(control) = control {
+        control.finish_output();
     }
+    if let Some(delivery) = delivery {
+        return delivery.finish(spool, control, wake);
+    }
+    spool.finish();
+    Ok(())
 }
 
 pub(crate) fn spool_dir() -> anyhow::Result<PathBuf> {
@@ -1033,6 +1048,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
     let b: u8 = match sig {
         libc::SIGWINCH => b'w',
         libc::SIGCHLD => b'c',
+        libc::SIGINT => b'i',
         _ => b'h',
     };
     let fd = WAKE_FD.load(Ordering::Relaxed);
@@ -1090,7 +1106,9 @@ impl Wake {
             }
             woke.winch |= buf[..n].contains(&b'w');
             woke.chld |= buf[..n].contains(&b'c');
-            woke.hangup |= buf[..n].contains(&b'h');
+            let interrupted = buf[..n].contains(&b'i');
+            woke.interrupted |= interrupted;
+            woke.hangup |= interrupted || buf[..n].contains(&b'h');
         }
         woke
     }
@@ -1101,6 +1119,7 @@ pub(crate) struct Woke {
     pub(crate) winch: bool,
     pub(crate) chld: bool,
     pub(crate) hangup: bool,
+    pub(crate) interrupted: bool,
 }
 
 /// The command's wait status if it has ended.

@@ -26,8 +26,12 @@ type SegmentOpener = Box<
     dyn FnMut(Id) -> io::Result<(Writer, IndexWriter)> + Send + Sync + UnwindSafe + RefUnwindSafe,
 >;
 
+/// Reports the durable data and index lengths for one segment.
+type SyncObserver = Box<dyn FnMut(Id, u64, u64) + Send + Sync + UnwindSafe + RefUnwindSafe>;
+
 pub struct Rotating {
     opener: SegmentOpener,
+    synced: Option<SyncObserver>,
     /// `None` after a failed write or rotation: the next append starts a
     /// new segment.
     open: Option<(Writer, IndexWriter)>,
@@ -79,6 +83,7 @@ impl Rotating {
     ) -> io::Result<Rotating> {
         let mut r = Rotating {
             opener: Box::new(opener),
+            synced: None,
             open: None,
             last_id,
             last_checkpoint: 0,
@@ -86,6 +91,14 @@ impl Rotating {
         };
         r.start()?;
         Ok(r)
+    }
+
+    /// Report durable data and index lengths after sync, including before rotation.
+    pub fn on_sync(
+        &mut self,
+        synced: impl FnMut(Id, u64, u64) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) {
+        self.synced = Some(Box::new(synced));
     }
 
     fn start(&mut self) -> io::Result<()> {
@@ -171,7 +184,13 @@ impl Rotating {
         let Some((writer, index)) = self.open.as_mut() else {
             return Ok(());
         };
-        let result = writer.sync().and_then(|()| index.sync());
+        let result = writer.sync().and_then(|()| index.sync()).and_then(|()| {
+            if let Some(report) = &mut self.synced {
+                let id = self.last_id.expect("an open segment has an id");
+                report(id, writer.position(), index.synced_len()?);
+            }
+            Ok(())
+        });
         if result.is_err() {
             self.open = None;
         }

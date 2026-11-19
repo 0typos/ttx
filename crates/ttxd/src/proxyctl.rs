@@ -15,8 +15,20 @@ pub fn ask(pid: u32, op: u8, arg: u32) -> Option<bool> {
 }
 
 /// Read the recording id from the authenticated proxy.
-pub fn recording_id(pid: u32) -> Option<ttx_id::Id> {
-    request(pid, ttx_api::proxy::RECORDING_ID, 0).map(ttx_id::Id::from_bytes)
+pub fn recording_id(pid: u32, op: u8) -> Option<ttx_id::Id> {
+    request(pid, op, 0).map(ttx_id::Id::from_bytes)
+}
+
+/// Hold a nonblocking socket which closes as soon as the recorded terminal ends.
+pub fn history_lease(pid: u32) -> Option<(ttx_id::Id, UnixStream)> {
+    let mut socket = open_verified(pid)?;
+    socket
+        .write_all(&[ttx_api::proxy::LEASE_HISTORY, 0, 0, 0, 0])
+        .ok()?;
+    let mut id = [0; 16];
+    socket.read_exact(&mut id).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    Some((ttx_id::Id::from_bytes(id), socket))
 }
 
 /// Subscribe to the proxy's next output on a nonblocking socket.

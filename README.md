@@ -62,6 +62,15 @@ the whole recording with the same permissions. Play either with
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal bytes as they arrive. Use export for an asciicast.
 
+By default `ttx shell`, `ttx exec`, and `ttx shell --agent` keep local spool
+files anonymous until the daemon saves them. If the daemon is down when a
+command ends, the proxy restores the terminal and waits to finish saving.
+During that wait, Ctrl-C discards the uncommitted data. To save ordinary
+files for daemonless use, set `TTX_SPOOL` to a directory. Those files are
+readable by processes running as your UID.
+Run matching versions of `ttx` and `ttxd` for managed spooling. An abrupt
+proxy kill can lose bytes that the daemon has yet to acknowledge.
+
 Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
 also reports when preemption bars that grant from taking another lock.
 

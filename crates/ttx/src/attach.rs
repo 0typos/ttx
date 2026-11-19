@@ -26,7 +26,11 @@ pub fn attach(args: &[String]) -> anyhow::Result<()> {
     let id = id.to_string();
     let dir = crate::shell::spool_dir()?.join(&id);
     let found = segments(&dir);
-    anyhow::ensure!(!found.is_empty(), "no recording {id} in {}", dir.display());
+    anyhow::ensure!(
+        !found.is_empty(),
+        "no local recording {id} in {}; managed live observation requires an l grant",
+        dir.display()
+    );
     let proxy = proxy_of(&found[0]);
     let mut seg = found.last().cloned().context("a segment")?;
     let mut offset = std::fs::metadata(&seg).map_or(0, |m| m.len());

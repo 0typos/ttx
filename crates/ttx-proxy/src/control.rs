@@ -16,6 +16,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -25,6 +26,8 @@ pub struct Control {
     listener: UnixListener,
     recording: Option<[u8; 16]>,
     watchers: Mutex<Vec<UnixStream>>,
+    history: Mutex<Vec<UnixStream>>,
+    finished: AtomicBool,
 }
 
 /// Root's subscriptions to a proxy are bounded independently of the daemon.
@@ -44,6 +47,8 @@ impl Control {
             listener,
             recording,
             watchers: Mutex::default(),
+            history: Mutex::default(),
+            finished: AtomicBool::default(),
         })
     }
 
@@ -67,8 +72,11 @@ impl Control {
             if s.read_exact(&mut req).is_err() {
                 continue;
             }
-            if req[0] == ttx_api::proxy::RECORDING_ID {
-                if let Some(recording) = self.recording {
+            if matches!(
+                req[0],
+                ttx_api::proxy::RECORDING_ID | ttx_api::proxy::COMMIT_RECORDING_ID
+            ) {
+                if let Some(recording) = self.recording_for(req[0]) {
                     let _ = s.write_all(&recording);
                 }
                 continue;
@@ -77,9 +85,39 @@ impl Control {
                 self.watch_output(s);
                 continue;
             }
+            if req[0] == ttx_api::proxy::LEASE_HISTORY {
+                self.lease_history(s);
+                continue;
+            }
             let arg = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
             let yes = answer(req[0], arg);
             let _ = s.write_all(&[u8::from(yes)]);
+        }
+    }
+
+    /// History and observation end with the terminal. The uploader can still commit.
+    fn recording_for(&self, op: u8) -> Option<[u8; 16]> {
+        if op == ttx_api::proxy::COMMIT_RECORDING_ID || !self.finished.load(Ordering::Relaxed) {
+            return self.recording;
+        }
+        None
+    }
+
+    /// Hold a socket so the daemon can observe terminal exit during an export.
+    fn lease_history(&self, mut socket: UnixStream) {
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.retain_mut(
+            |s| matches!(s.read(&mut [0]), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        );
+        if let Some(recording) = self.recording_for(ttx_api::proxy::LEASE_HISTORY)
+            && history.len() < MAX_WATCHERS
+            && socket.set_nonblocking(true).is_ok()
+            && socket.write_all(&recording).is_ok()
+        {
+            history.push(socket);
         }
     }
 
@@ -92,7 +130,9 @@ impl Control {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock
             )
         });
-        let accepted = self.recording.is_some() && watchers.len() < MAX_WATCHERS;
+        let accepted = self.recording.is_some()
+            && !self.finished.load(Ordering::Relaxed)
+            && watchers.len() < MAX_WATCHERS;
         if socket.set_nonblocking(true).is_ok()
             && socket.write_all(&[u8::from(accepted)]).is_ok()
             && accepted
@@ -118,9 +158,15 @@ impl Control {
 
     /// Close watchers after the terminal's final output.
     pub fn finish_output(&self) {
-        for mut s in self.watchers().drain(..) {
+        let mut watchers = self.watchers();
+        self.finished.store(true, Ordering::Relaxed);
+        for mut s in watchers.drain(..) {
             let _ = s.write_all(&0u32.to_le_bytes());
         }
+        self.history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Access the nonblocking sockets without changing Control's thread traits.
@@ -248,6 +294,8 @@ mod tests {
             listener: UnixListener::bind_addr(&addr).expect("listen"),
             recording: Some([1; 16]),
             watchers: Mutex::default(),
+            history: Mutex::default(),
+            finished: AtomicBool::default(),
         }
     }
 
@@ -260,8 +308,24 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .expect("deadline");
         control.watch_output(writer);
+        let (lease, mut holder) = UnixStream::pair().expect("history lease");
+        control.lease_history(lease);
+        let mut id = [0; 16];
+        holder.read_exact(&mut id).expect("recording id");
+        assert_eq!(Some(id), control.recording);
         control.publish_output(b"new");
         control.finish_output();
+        assert_eq!(holder.read(&mut [0]).expect("ended lease"), 0);
+        assert_eq!(control.recording_for(ttx_api::proxy::RECORDING_ID), None);
+        assert_eq!(
+            control.recording_for(ttx_api::proxy::COMMIT_RECORDING_ID),
+            control.recording
+        );
+        let (late, mut denied) = UnixStream::pair().expect("late watcher");
+        control.watch_output(late);
+        let mut refused = Vec::new();
+        denied.read_to_end(&mut refused).expect("watch refused");
+        assert_eq!(refused, [0]);
         let mut wire = Vec::new();
         reader.read_to_end(&mut wire).expect("watch stream");
         assert_eq!(wire, b"\x01\x03\0\0\0new\0\0\0\0");

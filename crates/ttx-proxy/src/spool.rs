@@ -4,6 +4,7 @@
 //! a gap frame once writing works again (DELIVERABLES, recovery matrix:
 //! disk full).
 
+use std::io;
 use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +24,7 @@ pub struct Spool {
     refused: Arc<AtomicU64>,
     /// The last write failed (a full disk): the proxy tells the human.
     failing: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Spool {
@@ -71,20 +72,28 @@ impl Spool {
 
     /// Write out what is queued and stop the writer.
     pub fn finish(mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 
-    fn stop(&mut self) {
+    /// Write out the queue and report if the final data or gap could not be synced.
+    pub fn finish_checked(mut self) -> io::Result<()> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
         self.tx = None;
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            return t
+                .join()
+                .map_err(|_| io::Error::other("spool writer panicked"))?;
         }
+        Ok(())
     }
 }
 
 impl Drop for Spool {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
@@ -93,7 +102,7 @@ fn write(
     rx: &mpsc::Receiver<v1::Frame>,
     refused: &AtomicU64,
     failing: &std::sync::atomic::AtomicBool,
-) {
+) -> io::Result<()> {
     let mut last = None;
     let mut at = None;
     let mut pending_at = None;
@@ -166,8 +175,11 @@ fn write(
             failing.store(true, Ordering::Relaxed);
         }
         if closing {
-            let _ = segment.sync();
-            break;
+            segment.sync()?;
+            if failed > 0 {
+                return Err(io::Error::other("could not write the final spool gap"));
+            }
+            return Ok(());
         }
     }
 }

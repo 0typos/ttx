@@ -12,7 +12,8 @@ use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
-    ListTerminalsRequest, Process, QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
+    CommitPrivateSegmentReply, CommitPrivateSegmentRequest, ListTerminalsRequest, Process,
+    QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
 };
 
 /// Run `f` against the daemon on a fresh connection.
@@ -45,8 +46,18 @@ pub(crate) fn hand_off_spool(spool: &File) {
     });
 }
 
+/// Ask the daemon to persist the producer's synced prefixes.
+pub(crate) fn commit_private_segment(
+    request: CommitPrivateSegmentRequest,
+    deadline: Duration,
+) -> anyhow::Result<CommitPrivateSegmentReply> {
+    daemon_call(Some(deadline), async |mut client| {
+        Ok(client.commit_private_segment(request).await?.into_inner())
+    })
+}
+
 /// Run the whole Unix-socket call, optionally with a deadline.
-fn daemon_call<T>(
+pub(crate) fn daemon_call<T>(
     deadline: Option<Duration>,
     f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
