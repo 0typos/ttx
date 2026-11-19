@@ -27,7 +27,7 @@ pub use osc::{Mark, Scanner};
 use ttx_id::Id;
 
 /// Bump when derivation changes what it produces from the same evidence.
-pub const RULE_VERSION: u32 = 4;
+pub const RULE_VERSION: u32 = 5;
 
 /// Foreground commands whose far side is across a network hop: a return
 /// while one holds the foreground is a remote command (DISCOVERY, Relay

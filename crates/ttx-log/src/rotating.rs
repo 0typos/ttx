@@ -9,12 +9,107 @@
 
 use std::fs;
 use std::io;
+use std::ops::RangeInclusive;
 use std::panic::{RefUnwindSafe, UnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ttx_id::Id;
 
+use crate::tombstone::is_tombstoned;
 use crate::{IndexWriter, Writer};
+
+/// Parse a canonical stored segment ID.
+fn canonical_id(name: &str) -> Option<Id> {
+    name.parse::<Id>().ok().filter(|id| id.to_string() == name)
+}
+
+/// The canonical ID shared by a segment and its sidecars.
+pub fn segment_id(path: &Path) -> Option<Id> {
+    canonical_id(path.file_stem()?.to_str()?)
+}
+
+/// Parse a segment or inclusive `FIRST..LAST` selector.
+pub fn parse_segment_selection(selector: &str) -> Option<RangeInclusive<Id>> {
+    let (first, last) = selector.split_once("..").unwrap_or((selector, selector));
+    let (first, last) = (canonical_id(first)?, canonical_id(last)?);
+    (first <= last).then_some(first..=last)
+}
+
+/// Resolve a selected span in order. `None` means retention took raw in
+/// that span. A missing endpoint or an unexpected file type is an error.
+pub fn retained_segments(
+    dir: &Path,
+    selection: &RangeInclusive<Id>,
+) -> io::Result<Option<Vec<PathBuf>>> {
+    let first = dir.join(format!("{}.seg", selection.start()));
+    let last = dir.join(format!("{}.seg", selection.end()));
+    let in_range = |path: &Path, ext: &str| {
+        path.extension().is_some_and(|e| e == ext)
+            && segment_id(path).is_some_and(|id| selection.contains(&id))
+    };
+    let mut paths = if first == last {
+        vec![first.clone()]
+    } else {
+        fs::read_dir(dir)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .filter(|entry| match entry {
+                Ok(path) => in_range(path, "seg"),
+                Err(_) => true,
+            })
+            .collect::<io::Result<Vec<_>>>()?
+    };
+    // Retention publishes the sidecar before unlinking raw. Check sidecars
+    // after collecting raw so a concurrent expiry cannot silently omit a
+    // segment from the selection.
+    if first == last {
+        if is_expired_file(&first.with_extension("expired"))? {
+            return Ok(None);
+        }
+    } else {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if in_range(&path, "expired") && is_expired_file(&path)? {
+                return Ok(None);
+            }
+        }
+    }
+    paths.sort_unstable();
+    if paths.first() != Some(&first) || paths.last() != Some(&last) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "range endpoint is missing",
+        ));
+    }
+    for path in &paths {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || (first != last && meta.len() == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "segment is unavailable",
+            ));
+        }
+    }
+    if is_tombstoned(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "recording is deleted",
+        ));
+    }
+    Ok(Some(paths))
+}
+
+/// Check a sidecar without following links.
+fn is_expired_file(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid expiry marker",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 /// Rotate a segment once it reaches this many bytes.
 const SEGMENT_BYTES: u64 = 64 << 20;
@@ -220,6 +315,22 @@ impl Rotating {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_selectors_require_canonical_ordered_bounds() {
+        let first = Id::from_u128(1);
+        let last = Id::from_u128(2);
+        assert_eq!(
+            parse_segment_selection(&first.to_string()),
+            Some(first..=first)
+        );
+        assert_eq!(
+            parse_segment_selection(&format!("{first}..{last}")),
+            Some(first..=last)
+        );
+        assert!(parse_segment_selection(&format!("{last}..{first}")).is_none());
+        assert!(parse_segment_selection(&format!("{first}..{last}..{last}")).is_none());
+    }
 
     #[test]
     fn rotating_keeps_its_thread_and_unwind_traits() {

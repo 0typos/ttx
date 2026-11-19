@@ -144,11 +144,12 @@ message StoreCommand {
 message ExportStoreRequest {
   // The search key: an observed id, or owned/<uid>/<id>.
   string recording = 1;
-  // One retained segment. If absent, export the complete recording.
+  // A retained segment or an inclusive FIRST..LAST selection.
+  // If absent, export the complete recording.
   optional string segment = 2;
   // If present, authorize only this live read grant.
   optional string token = 3;
-  // Start at this frame boundary within the selected segment.
+  // Start at this frame boundary within the first selected segment.
   optional uint64 offset = 4;
 }
 
@@ -174,6 +175,9 @@ message StoreHit {
   bool replay_requires_root = 12;
   // The daemon supports replaying this coordinate as an asciicast.
   bool replay_via_store = 13;
+  // A canonical FIRST..LAST selection. The single-segment fields are empty
+  // when replay needs more than one segment.
+  optional string segment_range = 14;
 }
 
 message SearchStoreReply {

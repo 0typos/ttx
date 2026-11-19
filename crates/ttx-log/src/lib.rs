@@ -24,7 +24,7 @@ use ttx_id::Id;
 
 pub use crc32c::crc32c;
 pub use index::{Index, IndexWriter};
-pub use rotating::Rotating;
+pub use rotating::{Rotating, parse_segment_selection, retained_segments, segment_id};
 
 const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;

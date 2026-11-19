@@ -25,7 +25,7 @@ pub enum Error {
     Busy,
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS chunk_refs (
     first_unix_ns INTEGER NOT NULL,
     last_unix_ns INTEGER NOT NULL,
     from_segment BLOB,
-    from_offset INTEGER
+    from_offset INTEGER,
+    range_start BLOB,
+    range_end BLOB
 );
 CREATE INDEX IF NOT EXISTS chunk_refs_chunk ON chunk_refs(chunk);
 CREATE INDEX IF NOT EXISTS chunk_refs_terminal ON chunk_refs(terminal);
@@ -95,9 +97,19 @@ pub struct Seen {
     pub to: Option<([u8; 16], u64)>,
 }
 
+impl Seen {
+    /// The inclusive segment bounds when replay crosses a rotation.
+    pub fn replay_range(&self) -> Option<([u8; 16], [u8; 16])> {
+        let ((start, _), (end, _)) = self.from.zip(self.to)?;
+        (start < end).then_some((start, end))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub seen: Seen,
+    /// The final segment needed for a range replay.
+    pub replay_end: Option<[u8; 16]>,
     /// The command associated with the chunk's rendered interval.
     pub command: Option<String>,
     /// Directory and derivation method of the same command, when known.
@@ -269,18 +281,23 @@ impl Index {
                     id
                 }
             };
+            let range = seen.replay_range();
             tx.execute(
                 "INSERT INTO chunk_refs(chunk, terminal, kind, first_unix_ns, last_unix_ns,
-                    from_segment, from_offset)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    from_segment, from_offset, range_start, range_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id,
                     seen.terminal,
                     seen.kind,
                     sql_u64(seen.first_unix_ns),
                     sql_u64(seen.last_unix_ns),
-                    seen.from.map(|(s, _)| s.to_vec()),
-                    seen.from.map(|(_, o)| sql_u64(o))
+                    seen.from
+                        .filter(|_| range.is_none())
+                        .map(|(s, _)| s.to_vec()),
+                    seen.from.map(|(_, o)| sql_u64(o)),
+                    range.map(|(start, _)| start.to_vec()),
+                    range.map(|(_, end)| end.to_vec()),
                 ],
             )?;
         }
@@ -482,8 +499,8 @@ impl Index {
         let sql = format!(
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
-                    r.from_segment, r.from_offset,
-                    cmd.text, cmd.cwd, cmd.method
+                    coalesce(r.from_segment, r.range_start), r.from_offset,
+                    cmd.text, cmd.cwd, cmd.method, r.range_end
              FROM text_fts
              JOIN text_chunks c ON c.id = text_fts.rowid
              JOIN chunk_refs r ON r.chunk = c.id
@@ -495,7 +512,7 @@ impl Index {
                         OR (r.kind = '{COMMAND_SCREEN}' AND cm.end_ns >= r.last_unix_ns
                             AND (cm.start_ns < r.first_unix_ns
                                  OR (cm.start_ns = r.first_unix_ns
-                                     AND cm.start_segment = r.from_segment
+                                     AND cm.start_segment = coalesce(r.from_segment, r.range_start)
                                      AND cm.start_offset = r.from_offset))))
                      ORDER BY cm.start_ns DESC LIMIT 1)
              WHERE text_fts MATCH ?1 {filter}
@@ -527,6 +544,9 @@ impl Index {
                     command: r.get(8)?,
                     cwd: r.get(9)?,
                     attribution: r.get(10)?,
+                    replay_end: r
+                        .get::<_, Option<Vec<u8>>>(11)?
+                        .and_then(|bytes| bytes.try_into().ok()),
                 })
             },
         )?;

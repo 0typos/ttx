@@ -142,8 +142,13 @@ impl TextLog {
                 self.fed += 1;
                 continue;
             }
-            let (from_segment, from_offset) =
+            let (mut from_segment, from_offset) =
                 seen.from.map_or((Vec::new(), 0), |(s, o)| (s.to_vec(), o));
+            let range_start = if seen.replay_range().is_some() {
+                std::mem::take(&mut from_segment)
+            } else {
+                Vec::new()
+            };
             let (to_segment, to_offset) = seen.to.map_or((Vec::new(), 0), |(s, o)| (s.to_vec(), o));
             self.append(Body::Chunk(v1::Chunk {
                 kind: seen.kind.clone(),
@@ -152,6 +157,7 @@ impl TextLog {
                 last_unix_ns: seen.last_unix_ns,
                 from_segment,
                 from_offset,
+                range_start,
                 to_segment,
                 to_offset,
                 ordinal: key.2,
@@ -218,13 +224,27 @@ impl TextLog {
         out
     }
 
-    /// The submissions and commands from segments whose raw is gone: they
-    /// stand as logged; the rest are derived again from the raw.
-    pub fn frozen(&self, expired: &dyn Fn(&[u8; 16]) -> bool) -> (Vec<Submission>, Vec<Command>) {
+    /// Preserve commands with an expired start or a witnessed output range
+    /// whose raw now has a hole. The rest can still be derived from raw.
+    pub fn frozen(&self, expired: &[Id]) -> (Vec<Submission>, Vec<Command>) {
+        if expired.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let interrupted: HashSet<_> = self
+            .chunks
+            .iter()
+            .filter_map(|(seen, _)| {
+                let ((first, offset), (last, _)) = seen.from.zip(seen.to)?;
+                let span = Id::from_bytes(first)..=Id::from_bytes(last);
+                let at = expired.partition_point(|id| id < span.start());
+                (seen.kind == COMMAND_SCREEN && expired.get(at).is_some_and(|id| span.contains(id)))
+                    .then_some((Id::from_bytes(first), offset))
+            })
+            .collect();
         let mut subs: Vec<Submission> = self
             .submissions
             .values()
-            .filter(|s| expired(&s.at.segment.to_bytes()))
+            .filter(|s| expired.binary_search(&s.at.segment).is_ok())
             .cloned()
             .collect();
         subs.sort_by_key(|s| s.at);
@@ -232,7 +252,10 @@ impl TextLog {
             .commands
             .values()
             .map(|(c, _)| c)
-            .filter(|c| expired(&c.start.segment.to_bytes()))
+            .filter(|c| {
+                expired.binary_search(&c.start.segment).is_ok()
+                    || interrupted.contains(&(c.start.segment, c.start.offset))
+            })
             .cloned()
             .collect();
         cmds.sort_by_key(|c| c.start);
@@ -280,9 +303,13 @@ fn seen_of(terminal: &str, c: &v1::Chunk) -> Seen {
         kind: c.kind.clone(),
         first_unix_ns: c.first_unix_ns,
         last_unix_ns: c.last_unix_ns,
-        from: <[u8; 16]>::try_from(c.from_segment.as_slice())
-            .ok()
-            .map(|s| (s, c.from_offset)),
+        from: <[u8; 16]>::try_from(if c.from_segment.is_empty() {
+            c.range_start.as_slice()
+        } else {
+            c.from_segment.as_slice()
+        })
+        .ok()
+        .map(|s| (s, c.from_offset)),
         to: <[u8; 16]>::try_from(c.to_segment.as_slice())
             .ok()
             .map(|s| (s, c.to_offset)),
@@ -417,8 +444,7 @@ mod tests {
             .expect("again");
         log.sync().expect("sync");
         let log = TextLog::open(dir.path(), "t");
-        let expired = |s: &[u8; 16]| *s == old.to_bytes();
-        let (_, cmds) = log.frozen(&expired);
+        let (_, cmds) = log.frozen(&[old]);
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].text.as_deref(), Some("make all"));
     }

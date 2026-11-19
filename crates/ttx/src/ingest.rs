@@ -20,7 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_index::{COMMAND_SCREEN, CommandRow, Derived, Index, Seen};
-use ttx_log::Reader;
+use ttx_log::{Reader, parse_segment_selection, segment_id};
 use ttx_model::{Assert, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
 
@@ -98,7 +98,17 @@ pub fn search(args: &[String]) -> anyhow::Result<()> {
             writeln!(out, "    under: {}", crate::client::clean(cmd))?;
         }
         write_attribution(&mut out, h.cwd.as_deref(), h.attribution.as_deref())?;
-        if let Some((segment, offset)) = h.seen.from {
+        if let Some((segment, offset)) = h.seen.from
+            && let Some(last) = h.replay_end
+        {
+            writeln!(
+                out,
+                "    replay: ttx export '<dir>/{}' --segment {}..{} --from {offset} > recording.cast",
+                crate::client::clean(&h.seen.terminal),
+                Id::from_bytes(segment),
+                Id::from_bytes(last),
+            )?;
+        } else if let Some((segment, offset)) = h.seen.from {
             writeln!(
                 out,
                 "    replay: ttx cat --from {offset} <dir>/{}/{}.seg",
@@ -512,16 +522,23 @@ fn search_store(words: &[String]) -> anyhow::Result<()> {
             writeln!(out, "    under: {}", crate::client::clean(&h.command))?;
         }
         write_attribution(&mut out, Some(&h.cwd), Some(&h.attribution))?;
+        let selection = h
+            .segment_range
+            .filter(|text| parse_segment_selection(text).is_some())
+            .or_else(|| {
+                <[u8; 16]>::try_from(h.segment.as_slice())
+                    .ok()
+                    .map(|id| Id::from_bytes(id).to_string())
+            });
         if h.raw_expired {
             writeln!(out, "    replay: raw expired")?;
         } else if h.replay_via_store
             && let Some(offset) = h.offset
-            && let Ok(segment) = <[u8; 16]>::try_from(h.segment.as_slice())
+            && let Some(selection) = selection
         {
-            let segment = Id::from_bytes(segment);
             writeln!(
                 out,
-                "    replay: ttx export --store {} --segment {segment} --from {offset} > recording.cast",
+                "    replay: ttx export --store {} --segment {selection} --from {offset} > recording.cast",
                 crate::client::clean(&h.recording)
             )?;
         } else if !h.replay_path.is_empty()
@@ -583,6 +600,9 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
                 let (segment, offset) = h.seen.from.map_or((Vec::new(), None), |(id, offset)| {
                     (id.to_vec(), Some(offset))
                 });
+                let segment_range = h.seen.from.zip(h.replay_end).map(|((start, _), end)| {
+                    format!("{}..{}", Id::from_bytes(start), Id::from_bytes(end))
+                });
                 ttx_api::v1::StoreHit {
                     recording: h.seen.terminal,
                     kind: h.seen.kind,
@@ -591,8 +611,13 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
                     command: cut(h.command.unwrap_or_default()),
                     cwd: cut(h.cwd.unwrap_or_default()),
                     attribution: cut(h.attribution.unwrap_or_default()),
-                    segment,
+                    segment: if segment_range.is_some() {
+                        Vec::new()
+                    } else {
+                        segment
+                    },
                     offset,
+                    segment_range,
                     ..Default::default()
                 }
             })
@@ -718,9 +743,14 @@ fn ingest(
         .get(&terminal)
         .cloned()
         .unwrap_or_else(|| "0".into());
-    let mut segments: Vec<PathBuf> = fs::read_dir(dir)?
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    let expired = expired_raw(dir)?;
+    let mut segments: Vec<PathBuf> = entries
+        .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+        .filter(|p| segment_id(p).is_none_or(|id| expired.binary_search(&id).is_err()))
         .collect();
     segments.sort();
     // The rule version is part of the key: new rules re-derive everything.
@@ -738,6 +768,7 @@ fn ingest(
             p.file_name().unwrap_or_default().to_string_lossy()
         )
     }))
+    .chain(expired.iter().map(|id| format!("{id}.expired")))
     .collect::<Vec<_>>()
     .join(",");
     if idx.ingested(&terminal)?.as_deref() == Some(source.as_str()) {
@@ -754,7 +785,7 @@ fn ingest(
             .with_context(|| format!("index terminal {terminal}"))?;
         return Ok(true);
     }
-    let derived = render(&terminal, &segments, facts, asserts)
+    let derived = render(&terminal, &segments, &expired, facts, asserts)
         .with_context(|| format!("render terminal {}", dir.display()))?;
     idx.replace(&terminal, &source, &derived)
         .with_context(|| format!("index terminal {terminal}"))?;
@@ -768,13 +799,30 @@ fn ingest(
 fn render(
     terminal: &str,
     segments: &[PathBuf],
+    expired: &[Id],
     facts: &[(u64, Fact)],
     asserts: &[Assert],
 ) -> anyhow::Result<Derived> {
     let mut s = Session::new(terminal)?;
-    s.feed(segments, facts)?;
+    s.feed(segments, expired, facts)?;
     let d = s.finish(facts)?;
     Ok(asserted(terminal, d, asserts))
+}
+
+/// Read expiry markers after listing raw. Retention publishes the marker
+/// before unlinking raw, so a removed segment cannot escape both scans.
+pub(crate) fn expired_raw(dir: &Path) -> std::io::Result<Vec<Id>> {
+    let mut expired = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "expired")
+            && let Some(id) = segment_id(&path)
+        {
+            expired.push(id);
+        }
+    }
+    expired.sort_unstable();
+    Ok(expired)
 }
 
 /// Records with the assertions in force applied.
@@ -806,6 +854,7 @@ pub(crate) struct Session {
     facts_fed: usize,
     size: (u16, u16),
     screen_start: Option<ScreenStart>,
+    last_segment: Option<Id>,
     /// The segment being read and the offset of its next frame; segments
     /// sorted before it are done.
     at: Option<(PathBuf, u64)>,
@@ -833,6 +882,7 @@ impl Session {
             facts_fed: 0,
             size: (80, 24),
             screen_start: None,
+            last_segment: None,
             at: None,
         })
     }
@@ -842,6 +892,7 @@ impl Session {
     pub(crate) fn feed(
         &mut self,
         segments: &[PathBuf],
+        expired: &[Id],
         facts: &[(u64, Fact)],
     ) -> anyhow::Result<()> {
         let (first, mut offset) = match &self.at {
@@ -852,6 +903,13 @@ impl Session {
             },
             None => (0, 0),
         };
+        if let (Some(start), Some(last)) = (&self.screen_start, self.last_segment)
+            && expired
+                .iter()
+                .any(|id| (Id::from_bytes(start.from.0)..=last).contains(id))
+        {
+            self.evidence_gap();
+        }
         for seg in &segments[first..] {
             if fs::metadata(seg).is_ok_and(|m| m.len() == 0) {
                 // A live header may be buffered. An older empty file was abandoned.
@@ -862,16 +920,19 @@ impl Session {
                 offset = 0;
                 continue;
             }
-            if self.torn {
-                self.scanner.reset();
-                self.deriver.gap(self.last);
-                self.screen_start = None;
-                self.torn = false;
-            }
             let mut reader =
                 Reader::open_at(seg, offset).with_context(|| format!("open {}", seg.display()))?;
             offset = 0;
             let segment = reader.stream();
+            if self.torn
+                || self.last_segment.is_some_and(|previous| {
+                    expired.iter().any(|id| (previous..segment).contains(id))
+                })
+            {
+                self.evidence_gap();
+                self.torn = false;
+            }
+            self.last_segment = Some(segment);
             loop {
                 let frame_at = reader.offset();
                 self.at = Some((seg.clone(), frame_at));
@@ -895,6 +956,13 @@ impl Session {
         Ok(())
     }
 
+    /// End inference at a gap in the retained evidence.
+    fn evidence_gap(&mut self) {
+        self.scanner.reset();
+        self.deriver.gap(self.last);
+        self.screen_start = None;
+    }
+
     fn frame(
         &mut self,
         segment: Id,
@@ -911,14 +979,6 @@ impl Session {
             &mut self.screen_start,
         );
         let at = frame.time.map_or(self.last, |t| t.unix_ns);
-        // The advertised replay is a single segment. Its opening marker
-        // must be in the same segment as the witnessed screen.
-        if screen_start
-            .as_ref()
-            .is_some_and(|start| start.from.0 != segment.to_bytes())
-        {
-            *screen_start = None;
-        }
         // Process facts up to this frame's time come first.
         while let Some((t, f)) = facts.get(self.facts_fed).filter(|(t, _)| *t <= at) {
             if matches!(f, Fact::Gap) {
@@ -1072,7 +1132,12 @@ impl Session {
     /// The segment where text not yet in a final chunk began: nothing from
     /// it on is fully logged.
     pub(crate) fn pending_segment(&self) -> Option<[u8; 16]> {
-        self.chunks.from.map(|(s, _)| s)
+        self.chunks
+            .from
+            .map(|(s, _)| s)
+            .into_iter()
+            .chain(self.screen_start.as_ref().map(|start| start.from.0))
+            .min()
     }
 
     /// The chunks final so far: they will not change.
@@ -1531,7 +1596,7 @@ mod tests {
         }
         log.sync().expect("sync");
         let mut session = Session::new(&terminal).expect("session");
-        session.feed(&[segment], &[]).expect("replay");
+        session.feed(&[segment], &[], &[]).expect("replay");
         let derived = session.finish(&[]).expect("finish");
 
         let mut index = Index::open(&dir.path().join("index.sqlite")).expect("index");
@@ -1547,9 +1612,10 @@ mod tests {
     }
 
     #[test]
-    fn a_command_crossing_rotation_has_no_single_segment_command_screen() {
+    fn a_command_screen_spans_rotation_but_cannot_cross_an_expired_segment() {
         let dir = tempfile::tempdir().expect("recording");
         let before = dir.path().join("before.seg");
+        let middle = dir.path().join("middle.seg");
         let after = dir.path().join("later.seg");
         for (path, sid, frames) in [
             (
@@ -1557,13 +1623,11 @@ mod tests {
                 2,
                 vec![output(10, b"\x1b]133;C;cmdline_url=make%20broken\x07")],
             ),
+            (&middle, 3, vec![output(11, b"buildfailure\r\n")]),
             (
                 &after,
-                3,
-                vec![
-                    output(11, b"buildfailure\r\n"),
-                    output(12, b"\x1b]133;D;2\x07"),
-                ],
+                4,
+                vec![output(12, b"surviving\r\n\x1b]133;D;2\x07")],
             ),
         ] {
             let mut log = ttx_log::Writer::create(path, Id::from_u128(sid)).expect("segment");
@@ -1572,15 +1636,39 @@ mod tests {
             }
             log.sync().expect("sync");
         }
-        let mut session = Session::new(&Id::from_u128(1).to_string()).expect("session");
-        session.feed(&[before, after], &[]).expect("replay");
-        let d = session.finish(&[]).expect("finish");
-        assert!(
-            d.chunks
-                .iter()
-                .any(|(_, text)| text.contains("buildfailure"))
+        let terminal = Id::from_u128(1).to_string();
+        let d = render(
+            &terminal,
+            &[before.clone(), middle, after.clone()],
+            &[],
+            &[],
+            &[],
+        )
+        .expect("complete recording");
+        let (seen, text) = d
+            .chunks
+            .iter()
+            .find(|(seen, _)| seen.kind == COMMAND_SCREEN)
+            .expect("cross-segment command screen");
+        assert!(text.contains("buildfailure"));
+        assert_eq!(
+            seen.replay_range(),
+            Some((Id::from_u128(2).to_bytes(), Id::from_u128(4).to_bytes()))
         );
-        assert!(d.chunks.iter().all(|(seen, _)| seen.kind != COMMAND_SCREEN));
+        let partial = render(&terminal, &[before, after], &[Id::from_u128(3)], &[], &[])
+            .expect("recording with expiry");
+        assert!(
+            partial
+                .chunks
+                .iter()
+                .any(|(_, text)| text.contains("surviving"))
+        );
+        assert!(
+            partial
+                .chunks
+                .iter()
+                .all(|(seen, _)| seen.kind != COMMAND_SCREEN)
+        );
     }
 
     #[test]
@@ -1658,7 +1746,8 @@ mod tests {
         w.sync().expect("sync");
 
         let mut s = Session::new(&terminal).expect("session");
-        s.feed(std::slice::from_ref(&a), &[]).expect("first feed");
+        s.feed(std::slice::from_ref(&a), &[], &[])
+            .expect("first feed");
         let early = s.snapshot(&[]).expect("snapshot");
         let early_text: String = early.chunks.iter().map(|(_, t)| t.as_str()).collect();
         assert!(
@@ -1668,16 +1757,17 @@ mod tests {
         // The segment grows, then the next one starts.
         w.append(&output(2, &lines(30, 30))).expect("append");
         w.sync().expect("sync");
-        s.feed(std::slice::from_ref(&a), &[]).expect("second feed");
+        s.feed(std::slice::from_ref(&a), &[], &[])
+            .expect("second feed");
         let mut w2 = ttx_log::Writer::create(&b, Id::now()).expect("b");
         w2.append(&output(3, &lines(60, 30))).expect("append");
         w2.sync().expect("sync");
         let both = [a.clone(), b.clone()];
-        s.feed(&both, &[]).expect("third feed");
-        s.feed(&both, &[]).expect("nothing new");
+        s.feed(&both, &[], &[]).expect("third feed");
+        s.feed(&both, &[], &[]).expect("nothing new");
         let passes = s.finish(&[]).expect("finish");
 
-        let once = render(&terminal, &both, &[], &[]).expect("once");
+        let once = render(&terminal, &both, &[], &[], &[]).expect("once");
         assert_eq!(passes.chunks, once.chunks);
         assert_eq!(passes.commands, once.commands);
         let all: String = once.chunks.iter().map(|(_, t)| format!("{t}\n")).collect();

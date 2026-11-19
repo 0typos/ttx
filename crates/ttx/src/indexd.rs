@@ -9,7 +9,7 @@
 //! `<data>/index.sqlite`: records from segments whose raw expired as the
 //! log holds them, the rest as derived now, assertions applied to both.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use ttx_id::Id;
 use ttx_index::{Derived, Index};
+use ttx_log::segment_id;
 
 use crate::ingest::{self, Session};
 use crate::textlog::TextLog;
@@ -156,16 +157,14 @@ fn one(
     let entries: Vec<PathBuf> = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<_>>()?;
+    let expired = ingest::expired_raw(dir)?;
     let mut segments: Vec<PathBuf> = entries
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+        .filter(|p| segment_id(p).is_none_or(|id| expired.binary_search(&id).is_err()))
         .cloned()
         .collect();
     segments.sort();
-    let expired = entries
-        .iter()
-        .filter(|p| p.extension().is_some_and(|x| x == "expired"))
-        .count();
     let text_expired = match fs::read_dir(&text) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -186,7 +185,7 @@ fn one(
         ""
     };
     let source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired}, text expired {text_expired}, {}{closure}",
+        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, {}{closure}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -225,6 +224,7 @@ fn one(
         dir,
         &text,
         &segments,
+        &expired,
         facts,
         asserts,
         &source,
@@ -242,6 +242,7 @@ fn index_one(
     dir: &Path,
     text: &Path,
     segments: &[PathBuf],
+    expired: &[Id],
     facts: &[(u64, ttx_model::Fact)],
     asserts: &[ttx_model::Assert],
     source: &str,
@@ -264,12 +265,16 @@ fn index_one(
     {
         let o = open.get_mut(dir).context("open terminal")?;
         o.seen = Instant::now();
-        o.session.feed(segments, facts)?;
+        o.session.feed(segments, expired, facts)?;
+    }
+    if ttx_log::tombstone::is_tombstoned(dir) {
+        open.remove(dir);
+        return Ok(());
     }
     let mut ended_log;
     let mut pending = None;
     let finals;
-    let (derived, log): (Derived, &mut TextLog) = if ended {
+    let (mut derived, log): (Derived, &mut TextLog) = if ended {
         let o = open.remove(dir).context("open terminal")?;
         let d = o.session.finish(facts)?;
         ended_log = o.log;
@@ -293,6 +298,17 @@ fn index_one(
         finals = o.session.final_chunks().len();
         (d, &mut o.log)
     };
+    // Take the frozen records before a replay interrupted by expiry can
+    // replace a previously complete command with a shortened one.
+    let (mut submissions, mut commands) = log.frozen(expired);
+    let frozen_commands: HashSet<_> = commands.iter().map(|command| command.id).collect();
+    derived
+        .submissions
+        .retain(|sub| expired.binary_search(&sub.at.segment).is_err());
+    derived.commands.retain(|command| {
+        expired.binary_search(&command.start.segment).is_err()
+            && !frozen_commands.contains(&command.id)
+    });
     log.records(&derived.submissions, &derived.commands)?;
     log.sync()?;
     // Rendered and logged: every segment of an ended terminal; of a live
@@ -321,33 +337,13 @@ fn index_one(
         fs::create_dir_all(text)?;
         write_atomic(&text.join(RENDERED), name.as_bytes())?;
     }
-    let is_expired = |seg: &[u8; 16]| {
-        ttx_log::tombstone::expired_marker(&dir.join(format!("{}.seg", Id::from_bytes(*seg))))
-            .exists()
-    };
-    let any_expired = fs::read_dir(dir)?
-        .flatten()
-        .any(|e| e.path().extension().is_some_and(|x| x == "expired"));
-    let chunks = if any_expired {
+    let chunks = if !expired.is_empty() {
         log.text(derived.chunks, finals)
     } else {
         derived.chunks
     };
-    // Frozen from the log for expired segments; the session's own records
-    // of those (it may have rendered them before they went) give way.
-    let (mut submissions, mut commands) = log.frozen(&is_expired);
-    submissions.extend(
-        derived
-            .submissions
-            .into_iter()
-            .filter(|s| !is_expired(&s.at.segment.to_bytes())),
-    );
-    commands.extend(
-        derived
-            .commands
-            .into_iter()
-            .filter(|c| !is_expired(&c.start.segment.to_bytes())),
-    );
+    submissions.extend(derived.submissions);
+    commands.extend(derived.commands);
     let all = ingest::asserted(
         id,
         Derived {
@@ -558,6 +554,56 @@ mod tests {
                 "{word}"
             );
         }
+    }
+
+    #[test]
+    fn interior_expiry_keeps_the_archived_command_and_both_replay_bounds() {
+        let data = tempfile::tempdir().expect("store");
+        let dir = data
+            .path()
+            .join("owned/1000")
+            .join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        for (id, bytes) in [
+            (
+                10u64,
+                b"\x1b]133;C;cmdline_url=make%20broken\x07".as_slice(),
+            ),
+            (20, b"rotatedfailure\r\n"),
+            (30, b"\x1b]133;D;2\x07"),
+        ] {
+            let segment = Id::from_u128(u128::from(id));
+            let mut log = ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment)
+                .expect("segment");
+            log.append(&output(id, bytes)).expect("output");
+            log.sync().expect("sync");
+        }
+        fs::write(dir.join(PRIVATE_CLOSED), b"").expect("closed");
+        let db = data.path().join("first.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("index");
+        let before = idx.search("rotatedfailure", 10).expect("original search");
+        assert!(before.iter().any(|hit| {
+            hit.command.as_deref() == Some("make broken")
+                && hit
+                    .seen
+                    .from
+                    .is_some_and(|(id, _)| Id::from_bytes(id) == Id::from_u128(10))
+                && hit.replay_end == Some(Id::from_u128(30).to_bytes())
+        }));
+
+        let middle = dir.join(format!("{}.seg", Id::from_u128(20)));
+        fs::write(middle.with_extension("expired"), "retention").expect("expiry marker");
+        fs::remove_file(middle).expect("eviction");
+        let db = data.path().join("rebuilt.sqlite");
+        let mut rebuilt = ingest::open(&db).expect("empty index");
+        pass(data.path(), &db, &mut rebuilt, &mut HashMap::new()).expect("rebuild");
+        assert_eq!(
+            rebuilt
+                .search("rotatedfailure", 10)
+                .expect("rebuilt search"),
+            before
+        );
     }
 
     #[test]

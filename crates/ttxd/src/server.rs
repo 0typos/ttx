@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,7 @@ use ttx_api::v1::{
 use ttx_frame::{Message, v1 as frame};
 use ttx_id::Id;
 use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
+use ttx_log::{parse_segment_selection, retained_segments};
 
 use crate::live::Live;
 use crate::sockets::Sockets;
@@ -428,6 +430,23 @@ fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bo
     if !no_links(data, &dir) || is_tombstoned(&dir) {
         return false;
     }
+    if let Some(selector) = hit.segment_range.as_deref() {
+        hit.segment.clear();
+        if let Some(offset) = hit.offset
+            && let Some(selection) = parse_segment_selection(selector)
+        {
+            match retained_segments(&dir, &selection) {
+                Ok(None) => hit.raw_expired = true,
+                Ok(Some(paths)) => {
+                    hit.replay_via_store = paths.first().is_some_and(|path| {
+                        fs::symlink_metadata(path).is_ok_and(|meta| offset < meta.len())
+                    });
+                }
+                Err(_) => {}
+            }
+        }
+        return true;
+    }
     let (Some(offset), Ok(segment)) = (hit.offset, <[u8; 16]>::try_from(hit.segment.as_slice()))
     else {
         return true;
@@ -503,22 +522,21 @@ fn start_export(
     binary: &Path,
     data: &Path,
     key: RecordingKey,
-    selection: Option<(Id, Option<u64>)>,
+    selection: Option<(RangeInclusive<Id>, Option<u64>)>,
 ) -> Result<Child, Status> {
     let dir = key.dir(data);
     if !recording_available(data, &dir) {
         return Err(Status::not_found("recording is unavailable"));
     }
-    if let Some((segment, offset)) = selection {
-        let path = dir.join(format!("{segment}.seg"));
-        if expired_marker(&path).exists() {
-            return Err(Status::failed_precondition("raw segment expired"));
-        }
-        let meta = std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.is_file())
+    if let Some((range, offset)) = &selection {
+        let files = retained_segments(&dir, range)
+            .map_err(|_| Status::not_found("segment is unavailable"))?
+            .ok_or_else(|| Status::failed_precondition("raw segment expired"))?;
+        let first = files
+            .first()
+            .and_then(|path| std::fs::symlink_metadata(path).ok())
             .ok_or_else(|| Status::not_found("segment is unavailable"))?;
-        if offset.is_some_and(|offset| offset >= meta.len()) {
+        if offset.is_some_and(|offset| offset >= first.len()) {
             return Err(Status::invalid_argument(
                 "offset is outside the retained segment",
             ));
@@ -527,8 +545,13 @@ fn start_export(
     let mut command = crate::indexer::sandboxed(binary, data, false)
         .map_err(|e| Status::internal(e.to_string()))?;
     command.arg("__export").arg(dir);
-    if let Some((segment, offset)) = selection {
-        command.arg(segment.to_string());
+    if let Some((range, offset)) = selection {
+        let (first, last) = (range.start(), range.end());
+        command.arg(if first == last {
+            first.to_string()
+        } else {
+            format!("{first}..{last}")
+        });
         if let Some(offset) = offset {
             command.arg(offset.to_string());
         }
@@ -1359,7 +1382,10 @@ impl Ttxd for Service {
         let segment = req
             .segment
             .as_deref()
-            .map(|s| canonical_id(s).ok_or_else(|| Status::invalid_argument("invalid segment id")))
+            .map(|s| {
+                parse_segment_selection(s)
+                    .ok_or_else(|| Status::invalid_argument("invalid segment selection"))
+            })
             .transpose()?;
         if req.offset.is_some() && segment.is_none() {
             return Err(Status::invalid_argument("an offset needs a segment id"));

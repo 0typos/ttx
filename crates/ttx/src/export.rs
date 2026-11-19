@@ -9,6 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +17,8 @@ use anyhow::Context;
 use ttx_api::v1::ExportStoreRequest;
 use ttx_frame::v1::{Time, frame::Body};
 use ttx_id::Id;
-use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED};
-use ttx_log::{ReadError, Reader};
+use ttx_log::tombstone::{PRIVATE_CLOSED, PRIVATE_INTERRUPTED, is_tombstoned};
+use ttx_log::{ReadError, Reader, parse_segment_selection, retained_segments};
 
 use crate::{marker_label, stops_capture};
 
@@ -27,24 +28,25 @@ const COALESCE_NS: u64 = 1_000_000;
 const COALESCE_BYTES: usize = 64 * 1024;
 
 pub fn export(args: &[String]) -> anyhow::Result<()> {
-    let usage =
-        "usage: ttx export <terminal dir> | --store <recording> [--segment ID [--from OFFSET]]";
-    match args {
-        [flag, key] if flag == "--store" => export_store(key, None, None),
-        [flag, key, which, segment] if flag == "--store" && which == "--segment" => {
-            export_store(key, Some(segment), None)
-        }
-        [flag, key, which, segment, from, offset]
-            if flag == "--store" && which == "--segment" && from == "--from" =>
-        {
-            export_store(
-                key,
-                Some(segment),
-                Some(offset.parse().context("--from takes a byte offset")?),
-            )
-        }
-        [dir] if dir != "--store" => export_local(dir, None, None, false),
+    let usage = "usage: ttx export [--store] <recording> [--segment FIRST[..LAST] [--from OFFSET]]";
+    let (key, selection, store) = match args {
+        [flag, key, rest @ ..] if flag == "--store" => (key, rest, true),
+        [dir, rest @ ..] if dir != "--store" => (dir, rest, false),
         _ => anyhow::bail!(usage),
+    };
+    let (segment, offset) = match selection {
+        [] => (None, None),
+        [which, segment] if which == "--segment" => (Some(segment.as_str()), None),
+        [which, segment, from, offset] if which == "--segment" && from == "--from" => (
+            Some(segment.as_str()),
+            Some(offset.parse().context("--from takes a byte offset")?),
+        ),
+        _ => anyhow::bail!(usage),
+    };
+    if store {
+        export_store(key, segment, offset)
+    } else {
+        export_local(key, segment, offset, false)
     }
 }
 
@@ -85,23 +87,20 @@ fn export_local(
     offset: Option<u64>,
     store: bool,
 ) -> anyhow::Result<()> {
-    let segment = segment.map(|id| id.parse::<Id>()).transpose()?;
+    let selection = segment
+        .map(|text| parse_segment_selection(text).context("invalid segment selection"))
+        .transpose()?;
     let out = std::io::stdout();
     let mut out = std::io::BufWriter::new(out.lock());
-    cast(Path::new(dir), segment, offset, store, &mut out)?;
+    cast(Path::new(dir), selection, offset, store, &mut out)?;
     out.flush()?;
     Ok(())
 }
 
 /// Capture the segment list before writing the cast.
-fn segments(dir: &Path, segment: Option<Id>) -> anyhow::Result<Vec<PathBuf>> {
-    if let Some(segment) = segment {
-        let path = dir.join(format!("{segment}.seg"));
-        anyhow::ensure!(
-            !ttx_log::tombstone::expired_marker(&path).exists(),
-            "raw segment expired"
-        );
-        return Ok(vec![path]);
+fn segments(dir: &Path, selection: Option<&RangeInclusive<Id>>) -> anyhow::Result<Vec<PathBuf>> {
+    if let Some(selection) = selection {
+        return retained_segments(dir, selection)?.context("raw segment expired");
     }
     let entries: Vec<PathBuf> = fs::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
@@ -152,14 +151,14 @@ fn recording_interrupted(dir: &Path) -> io::Result<bool> {
 
 fn cast(
     dir: &Path,
-    segment: Option<Id>,
+    selection: Option<RangeInclusive<Id>>,
     start: Option<u64>,
     store: bool,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     // Once closed, the daemon can no longer add raw segments to this snapshot.
-    let interrupted = segment.is_none() && recording_interrupted(dir)?;
-    let snapshot: Vec<_> = segments(dir, segment)?
+    let interrupted = selection.is_none() && recording_interrupted(dir)?;
+    let snapshot: Vec<_> = segments(dir, selection.as_ref())?
         .into_iter()
         .map(|path| {
             let meta = if store {
@@ -176,12 +175,20 @@ fn cast(
             Ok((path, meta.len()))
         })
         .collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(!is_tombstoned(dir), "recording is deleted");
     let mut c = Cast {
-        partial: segment.is_some(),
+        partial: selection.as_ref().map(|range| {
+            if range.start() == range.end() {
+                "partial recording: selected segment"
+            } else {
+                "partial recording: selected segment range"
+            }
+        }),
         ..Cast::default()
     };
     let mut found_start = start.is_none();
     for (i, (seg, len)) in snapshot.iter().enumerate() {
+        anyhow::ensure!(i == 0 || found_start, "offset is not a retained frame");
         // A just-opened successor may still have its header in the writer's buffer.
         if i == snapshot.len() - 1 && *len == 0 {
             continue;
@@ -269,7 +276,7 @@ fn cast(
 #[derive(Default)]
 struct Cast {
     started: bool,
-    partial: bool,
+    partial: Option<&'static str>,
     start_ns: u64,
     last_event: u64,
     last_frame: u64,
@@ -314,8 +321,8 @@ impl Cast {
         writeln!(out, "}}")?;
         self.started = true;
         self.start_ns = at;
-        if self.partial {
-            self.event(out, at, "m", "partial recording: selected segment")?;
+        if let Some(marker) = self.partial {
+            self.event(out, at, "m", marker)?;
         }
         Ok(())
     }
@@ -537,7 +544,7 @@ mod tests {
         assert!(events[1].contains("\"m\", \"gap: recording interrupted"));
 
         let mut out = Vec::new();
-        cast(dir.path(), Some(id), None, true, &mut out).expect("segment replay");
+        cast(dir.path(), Some(id..=id), None, true, &mut out).expect("segment replay");
         let partial = String::from_utf8(out).expect("cast");
         assert!(partial.contains("partial recording: selected segment"));
         assert!(!partial.contains("proxy exited before confirming completion"));
@@ -590,7 +597,14 @@ mod tests {
         writer.flush().expect("flush");
 
         let mut out = Vec::new();
-        cast(dir.path(), Some(segment), Some(offset), true, &mut out).expect("replay the hit");
+        cast(
+            dir.path(),
+            Some(segment..=segment),
+            Some(offset),
+            true,
+            &mut out,
+        )
+        .expect("replay the hit");
         let out = String::from_utf8(out).expect("cast");
         assert!(out.contains("\"width\": 42, \"height\": 12"));
         assert!(out.contains("\"m\", \"partial recording: selected segment\""));
@@ -599,13 +613,96 @@ mod tests {
         assert!(
             cast(
                 dir.path(),
-                Some(segment),
+                Some(segment..=segment),
                 Some(offset + 1),
                 true,
                 &mut Vec::new()
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_segment_range_uses_only_its_first_offset_and_refuses_interior_expiry() {
+        use ttx_frame::v1::Output;
+
+        let dir = tempfile::tempdir().expect("recording");
+        let [outside, first, middle, last] = [1, 2, 3, 4].map(Id::from_u128);
+        fs::write(dir.path().join(format!("{outside}.expired")), "retention").expect("outside");
+        let mut first_offset = 0;
+        let mut later_offset = 0;
+        for (id, prefix, text) in [
+            (first, "skipped", "open"),
+            (
+                middle,
+                "padding long enough to put this frame beyond the first segment",
+                "match",
+            ),
+            (last, "", "close"),
+        ] {
+            let mut writer = ttx_log::Writer::create(&dir.path().join(format!("{id}.seg")), id)
+                .expect("segment");
+            for data in [prefix, text].into_iter().filter(|s| !s.is_empty()) {
+                if data == text {
+                    match id {
+                        id if id == first => first_offset = writer.position(),
+                        id if id == middle => later_offset = writer.position(),
+                        _ => {}
+                    }
+                }
+                writer
+                    .append(&ttx_frame::encode(&crate::shell::frame(Body::Output(
+                        Output {
+                            data: data.as_bytes().to_vec(),
+                            ..Default::default()
+                        },
+                    ))))
+                    .expect("output");
+            }
+            writer.sync().expect("sync");
+        }
+        let mut out = Vec::new();
+        cast(
+            dir.path(),
+            Some(first..=last),
+            Some(first_offset),
+            true,
+            &mut out,
+        )
+        .expect("range");
+        let text = String::from_utf8(out).expect("cast");
+        assert!(
+            text.contains("selected segment range")
+                && text.contains("match")
+                && text.contains("close")
+        );
+        assert!(!text.contains("skipped"));
+        let mut out = Vec::new();
+        assert!(
+            cast(
+                dir.path(),
+                Some(first..=last),
+                Some(later_offset),
+                true,
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(out.is_empty());
+        let expiry = dir.path().join(format!("{middle}.expired"));
+        fs::write(&expiry, "retention").expect("middle expiry");
+        let error =
+            cast(dir.path(), Some(first..=last), None, true, &mut out).expect_err("expired");
+        assert!(error.to_string().contains("expired") && out.is_empty());
+        fs::remove_file(expiry).expect("clear fixture expiry");
+        let tombstone = dir.path().join(ttx_log::tombstone::TOMBSTONE);
+        fs::write(&tombstone, "deleted").expect("interrupted whole-recording deletion");
+        assert!(cast(dir.path(), Some(first..=last), None, true, &mut out).is_err());
+        assert!(out.is_empty());
+        fs::remove_file(tombstone).expect("clear fixture deletion");
+        fs::write(dir.path().join(format!("{last}.seg")), b"").expect("buffered endpoint");
+        assert!(cast(dir.path(), Some(first..=last), None, true, &mut out).is_err());
+        assert!(out.is_empty());
     }
 
     #[test]
