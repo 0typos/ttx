@@ -18,8 +18,9 @@ Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are
 - History inspection. `ttx browse` and the CLI cover cross-session input and
   output search, recording scope, and lookup by command ID with an indexed
   output preview. The command CLI filters by exit status, directory,
-  principal, start time and duration. Add metadata filters to output
-  search and support replay bounded to one command.
+  principal, start time and duration. Output search uses the same filters
+  on attributed command-screen snapshots. Replay bounded to one command
+  remains open.
   Metadata filter fields are additive on the wire. Generated Rust struct
   literals and patterns can use `..Default::default()` and `..`.
   Requests with metadata filters require acknowledgment from both the daemon

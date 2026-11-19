@@ -164,7 +164,7 @@ impl Screen {
             }
             View::Output if query.is_empty() => Rows::Output(Vec::new()),
             View::Output => Rows::Output(
-                search_store(std::slice::from_ref(&query), recording.clone())?
+                search_store(std::slice::from_ref(&query), recording.clone(), None)?
                     .into_iter()
                     .map(SearchResult::from)
                     .collect(),

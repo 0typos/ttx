@@ -265,15 +265,23 @@ fn search_child(
     query: String,
     limit: u32,
     recording: Option<String>,
+    filters: Option<ttx_api::v1::CommandFilters>,
 ) -> Result<SearchStoreReply, Status> {
     if query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
     }
+    if let Some(filters) = &filters {
+        filters.validate().map_err(Status::invalid_argument)?;
+    }
+    let filtered = filters.is_some();
     let mut keys = scope.keys(data);
     let requires_root = keys.is_some();
     restrict_recording(data, &mut keys, recording)?;
     if keys.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(SearchStoreReply::default());
+        return Ok(SearchStoreReply {
+            filters_applied: filtered,
+            ..Default::default()
+        });
     }
     let all = keys.is_none();
     let request = ttx_api::v1::SearchChildRequest {
@@ -281,9 +289,16 @@ fn search_child(
         keys: keys.clone().unwrap_or_default(),
         limit: limit.clamp(1, 200),
         all,
+        filters,
         ..Default::default()
     };
     let mut reply: SearchStoreReply = history_child(binary, data, "__search", request)?;
+    if filtered && !reply.filters_applied {
+        return Err(Status::failed_precondition(
+            "update ttx to apply output search metadata filters",
+        ));
+    }
+    reply.filters_applied = filtered;
     if let Some(keys) = keys {
         let keys: std::collections::HashSet<_> = keys.into_iter().collect();
         reply.hits.retain(|h| keys.contains(&h.recording));
@@ -1344,7 +1359,15 @@ impl Ttxd for Service {
         let live = Arc::clone(&self.live);
         self.run_history(uid, move |binary, data| {
             let scope = owner_history_scope(&live, uid, pid, "the store is searched")?;
-            search_child(binary, data, scope, req.query, req.limit, req.recording)
+            search_child(
+                binary,
+                data,
+                scope,
+                req.query,
+                req.limit,
+                req.recording,
+                req.filters,
+            )
         })
         .await
     }
@@ -1359,7 +1382,15 @@ impl Ttxd for Service {
         self.run_history(uid, move |binary, data| {
             let id = grant_recording(&grants, &req.token, uid, binary)?;
             let scope = HistoryScope::OwnedRecording { uid, id };
-            let reply = search_child(binary, data, scope, req.query, req.limit, req.recording)?;
+            let reply = search_child(
+                binary,
+                data,
+                scope,
+                req.query,
+                req.limit,
+                req.recording,
+                req.filters,
+            )?;
             grant_recording(&grants, &req.token, uid, binary)?;
             Ok(reply)
         })

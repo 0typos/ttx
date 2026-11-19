@@ -12,7 +12,7 @@ use std::path::Path;
 
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, named_params, params};
 use ttx_model::{Command, RULE_VERSION, Submission};
 
 #[derive(Debug, thiserror::Error)]
@@ -162,7 +162,7 @@ pub struct CommandRow {
 }
 
 /// Metadata predicates applied together before limiting authorized commands.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct CommandFilters<'a> {
     pub exit: Option<i32>,
     pub directory: Option<&'a str>,
@@ -171,6 +171,16 @@ pub struct CommandFilters<'a> {
     pub before: Option<i64>,
     pub min_duration: Option<i64>,
 }
+
+/// Shared predicates for command rows and hits attributed to a command.
+const COMMAND_FILTERS: &str = "
+    AND (:exit IS NULL OR cmd.exit = :exit)
+    AND (:directory IS NULL OR cmd.cwd = :directory)
+    AND (:principal IS NULL OR cmd.principal = :principal)
+    AND (:since IS NULL OR cmd.start_ns >= :since)
+    AND (:before IS NULL OR cmd.start_ns < :before)
+    AND (:min_duration IS NULL OR
+         (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))";
 
 /// A stored submission, as `ttx submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,31 +436,22 @@ impl Index {
         };
         let sql = format!(
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal
-             FROM commands
-             WHERE (?2 = '' OR instr(lower(text), lower(?2)) > 0)
-               AND (?3 IS NULL OR id = ?3)
-               AND (?4 IS NULL OR exit = ?4)
-               AND (?5 IS NULL OR cwd = ?5)
-               AND (?6 IS NULL OR principal = ?6)
-               AND (?7 IS NULL OR start_ns >= ?7)
-               AND (?8 IS NULL OR start_ns < ?8)
-               AND (?9 IS NULL OR (end_ns >= start_ns AND end_ns - start_ns >= ?9))
+             FROM commands cmd
+             WHERE (:text = '' OR instr(lower(text), lower(:text)) > 0)
+               AND (:id IS NULL OR id = :id)
+               {COMMAND_FILTERS}
                {filter}
-             ORDER BY start_ns DESC, id DESC LIMIT ?1"
+             ORDER BY start_ns DESC, id DESC LIMIT :limit"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![
-                i64::try_from(limit).unwrap_or(i64::MAX),
-                text,
-                id,
-                metadata.exit,
-                metadata.directory,
-                metadata.principal,
-                metadata.since,
-                metadata.before,
-                metadata.min_duration
-            ],
+            named_params! {
+                ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
+                ":text": text, ":id": id, ":exit": metadata.exit,
+                ":directory": metadata.directory, ":principal": metadata.principal,
+                ":since": metadata.since, ":before": metadata.before,
+                ":min_duration": metadata.min_duration,
+            },
             |r| {
                 Ok(CommandRow {
                     id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
@@ -566,14 +567,27 @@ impl Index {
 
     /// Full-text search (FTS5 query syntax), newest sighting first.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>, Error> {
-        self.search_where(query, false, limit)
+        self.search_filtered(query, None, limit, &CommandFilters::default())
     }
 
     /// Hits in the recordings named by `keys` only, filtered before the
     /// limit, so other recordings' hits cannot crowd them out.
     pub fn search_in(&self, query: &str, keys: &[String], limit: usize) -> Result<Vec<Hit>, Error> {
-        self.allow_keys(keys)?;
-        self.search_where(query, true, limit)
+        self.search_filtered(query, Some(keys), limit, &CommandFilters::default())
+    }
+
+    /// Match terminal text and attributed command metadata inside an optional scope.
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        keys: Option<&[String]>,
+        limit: usize,
+        metadata: &CommandFilters<'_>,
+    ) -> Result<Vec<Hit>, Error> {
+        if let Some(keys) = keys {
+            self.allow_keys(keys)?;
+        }
+        self.search_where(query, keys.is_some(), limit, metadata)
     }
 
     /// Set the recording allowlist for a scoped query.
@@ -597,12 +611,16 @@ impl Index {
         query: &str,
         only_allowed: bool,
         limit: usize,
+        metadata: &CommandFilters<'_>,
     ) -> Result<Vec<Hit>, Error> {
         let filter = if only_allowed {
             "AND r.terminal IN (SELECT key FROM temp.allowed)"
         } else {
             ""
         };
+        // Committed text is timestamped when lines scroll away. Its
+        // inferred command cannot satisfy an exact metadata predicate.
+        let exact = *metadata != CommandFilters::default();
         let sql = format!(
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
@@ -619,13 +637,20 @@ impl Index {
                         AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
                      ORDER BY cm.start_ns DESC LIMIT 1)
                 END
-             WHERE text_fts MATCH ?1 {filter}
+             WHERE text_fts MATCH :query {filter}
+               AND (NOT :exact OR r.kind = '{COMMAND_SCREEN}') {COMMAND_FILTERS}
              ORDER BY r.last_unix_ns DESC
-             LIMIT ?2"
+             LIMIT :limit"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![query, i64::try_from(limit).unwrap_or(i64::MAX)],
+            named_params! {
+                ":query": query, ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
+                ":exact": exact,
+                ":exit": metadata.exit, ":directory": metadata.directory,
+                ":principal": metadata.principal, ":since": metadata.since,
+                ":before": metadata.before, ":min_duration": metadata.min_duration,
+            },
             |r| {
                 let hash: Vec<u8> = r.get(5)?;
                 Ok(Hit {
@@ -745,7 +770,7 @@ mod tests {
         let d = Derived {
             chunks: vec![
                 (seen("a", 150), "error: linker failed".into()),
-                (seen("a", 250), "later error".into()),
+                (seen("a", 250), "later error witness".into()),
                 (
                     Seen {
                         kind: COMMAND_SCREEN.into(),
@@ -773,7 +798,33 @@ mod tests {
         assert_eq!(hits[0].cwd.as_deref(), Some("/src"));
         assert_eq!(hits[0].attribution.as_deref(), Some("osc133"));
         assert_eq!(hits[1].command, None, "printed after it ended");
-        let covered = idx.search("witness", 10).expect("covered interval");
+        let filters = CommandFilters {
+            exit: Some(101),
+            directory: Some("/src"),
+            since: Some(100),
+            before: Some(101),
+            min_duration: Some(100),
+            ..Default::default()
+        };
+        let filtered = idx
+            .search_filtered("witness", Some(&["a".into()]), 1, &filters)
+            .expect("filtered search");
+        assert_eq!(
+            filtered.len(),
+            1,
+            "the newer unattributed hit cannot take the slot"
+        );
+        assert_eq!(filtered[0].command.as_deref(), Some("cargo build"));
+        assert!(
+            idx.search_filtered("linker", Some(&["a".into()]), 1, &filters)
+                .expect("scrollback does not establish exact attribution")
+                .is_empty()
+        );
+        let peer = idx
+            .search_filtered("witness", Some(&["peer".into()]), 1, &filters)
+            .expect("another recording");
+        assert!(peer.is_empty());
+        let covered = idx.search("covered", 10).expect("covered interval");
         assert_eq!(covered[0].command.as_deref(), Some("cargo build"));
         let other = idx.search("different", 10).expect("different start frame");
         assert_eq!(other[0].command, None, "equal times need matching evidence");

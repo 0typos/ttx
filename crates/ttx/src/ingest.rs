@@ -78,8 +78,11 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
 /// Search either index and print the shared result format.
 pub fn search(mut args: &[String]) -> anyhow::Result<()> {
     const USAGE: &str =
-        "usage: ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query>";
+        "usage: ttx search [--db PATH | --store [--recording KEY] [metadata filters]] [--pretty] <query>
+         filters: --exit CODE --directory PATH --principal NAME --since UNIX_SECONDS
+                  --before UNIX_SECONDS --min-duration-ms MILLISECONDS";
     let (mut pretty, mut store, mut db, mut recording) = (false, false, None, None);
+    let mut filters = ttx_api::v1::CommandFilters::default();
     loop {
         match args {
             [flag, rest @ ..] if flag == "--pretty" => {
@@ -112,18 +115,25 @@ pub fn search(mut args: &[String]) -> anyhow::Result<()> {
                 args = rest;
                 break;
             }
+            [flag, value, rest @ ..] if parse_metadata_filter(&mut filters, flag, value)? => {
+                args = rest;
+            }
+            [flag] if parse_metadata_filter(&mut filters, flag, "")? => anyhow::bail!(USAGE),
             _ => break,
         }
     }
+    let filters = active_filters(filters)?;
     anyhow::ensure!(
-        !args.is_empty() && !(store && db.is_some()) && (store || recording.is_none()),
+        !args.is_empty()
+            && !(store && db.is_some())
+            && (store || (recording.is_none() && filters.is_none())),
         USAGE
     );
     let hits = if store {
         if recording.is_some() {
             require_store_selectors(recording.clone())?;
         }
-        search_store(args, recording)?
+        search_store(args, recording, filters)?
             .into_iter()
             .map(SearchResult::from)
             .collect()
@@ -393,38 +403,58 @@ fn command_selectors(mut args: &[String]) -> anyhow::Result<(ListStoreCommandsRe
                 req.limit = 1;
                 args = rest;
             }
-            [flag, value, rest @ ..] => {
-                match flag.as_str() {
-                    "--exit" if filters.exit.is_none() => {
-                        filters.exit = Some(value.parse().context("invalid exit code")?);
-                    }
-                    "--directory" if filters.directory.is_none() => {
-                        filters.directory = Some(value.clone());
-                    }
-                    "--principal" if filters.principal.is_none() => {
-                        filters.principal = Some(value.clone());
-                    }
-                    "--since" if filters.since_unix_ns.is_none() => {
-                        filters.since_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
-                    }
-                    "--before" if filters.before_unix_ns.is_none() => {
-                        filters.before_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
-                    }
-                    "--min-duration-ms" if filters.min_duration_ns.is_none() => {
-                        filters.min_duration_ns = Some(scaled_nanos(value, 1_000_000, flag)?);
-                    }
-                    _ => anyhow::bail!(USAGE),
-                }
+            [flag, value, rest @ ..] if parse_metadata_filter(&mut filters, flag, value)? => {
                 args = rest;
             }
             _ => anyhow::bail!(USAGE),
         }
     }
-    if filters != ttx_api::v1::CommandFilters::default() {
-        filters.validate().map_err(anyhow::Error::msg)?;
-        req.filters = Some(filters);
-    }
+    req.filters = active_filters(filters)?;
     Ok((req, json))
+}
+
+/// Validate filters and omit the request field for unfiltered clients.
+fn active_filters(
+    filters: ttx_api::v1::CommandFilters,
+) -> anyhow::Result<Option<ttx_api::v1::CommandFilters>> {
+    if filters == ttx_api::v1::CommandFilters::default() {
+        return Ok(None);
+    }
+    filters.validate().map_err(anyhow::Error::msg)?;
+    Ok(Some(filters))
+}
+
+/// Consume a shared command metadata option, or leave other arguments alone.
+fn parse_metadata_filter(
+    filters: &mut ttx_api::v1::CommandFilters,
+    flag: &str,
+    value: &str,
+) -> anyhow::Result<bool> {
+    match flag {
+        "--exit" if filters.exit.is_none() => {
+            filters.exit = Some(value.parse().context("invalid exit code")?);
+        }
+        "--directory" if filters.directory.is_none() => {
+            filters.directory = Some(value.to_owned());
+        }
+        "--principal" if filters.principal.is_none() => {
+            filters.principal = Some(value.to_owned());
+        }
+        "--since" if filters.since_unix_ns.is_none() => {
+            filters.since_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
+        }
+        "--before" if filters.before_unix_ns.is_none() => {
+            filters.before_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
+        }
+        "--min-duration-ms" if filters.min_duration_ns.is_none() => {
+            filters.min_duration_ns = Some(scaled_nanos(value, 1_000_000, flag)?);
+        }
+        "--exit" | "--directory" | "--principal" | "--since" | "--before" | "--min-duration-ms" => {
+            anyhow::bail!("duplicate history filter {flag}");
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Convert a nonnegative CLI time or duration without overflow.
@@ -938,6 +968,7 @@ fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
 pub(crate) fn search_store(
     words: &[String],
     recording: Option<String>,
+    filters: Option<ttx_api::v1::CommandFilters>,
 ) -> anyhow::Result<Vec<StoreHit>> {
     let query = fts_query(words);
     let token = crate::client::optional_grant()?;
@@ -948,6 +979,7 @@ pub(crate) fn search_store(
                 limit: 50,
                 token,
                 recording: recording.clone(),
+                filters: filters.clone(),
             })
             .await
         } else {
@@ -955,11 +987,16 @@ pub(crate) fn search_store(
                 query,
                 limit: 50,
                 recording: recording.clone(),
+                filters: filters.clone(),
             })
             .await
         }
         .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         let mut reply = r.into_inner();
+        anyhow::ensure!(
+            filters.is_none() || reply.filters_applied,
+            "update ttxd to use output search metadata filters"
+        );
         if let Some(key) = recording {
             reply.hits.retain(|hit| hit.recording == key);
         }
@@ -988,12 +1025,11 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
     let limit = usize::try_from(req.limit).unwrap_or(50);
-    let hits = if req.all {
-        idx.search(&req.query, limit)
-    } else {
-        idx.search_in(&req.query, &req.keys, limit)
-    }
-    .context("search")?;
+    let filters = index_filters(req.filters.as_ref())?;
+    let keys = (!req.all).then_some(req.keys.as_slice());
+    let hits = idx
+        .search_filtered(&req.query, keys, limit, &filters)
+        .context("search")?;
     let reply = ttx_api::v1::SearchStoreReply {
         hits: hits
             .into_iter()
@@ -1023,19 +1059,18 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
                 }
             })
             .collect(),
+        filters_applied: req.filters.is_some(),
     };
     std::io::Write::write_all(&mut std::io::stdout(), &reply.encode_to_vec())?;
     Ok(())
 }
 
-/// List derived commands in the sandbox with a read-only index handle.
-pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
-    use ttx_frame::Message;
-    let (idx, req) = history_request(args)?;
-    let limit = req.limit.clamp(1, 200) as usize;
-    let id = req.command_id.as_deref();
+/// Validate and borrow metadata filters for the SQLite worker.
+fn index_filters(
+    input: Option<&ttx_api::v1::CommandFilters>,
+) -> anyhow::Result<ttx_index::CommandFilters<'_>> {
     let mut filters = ttx_index::CommandFilters::default();
-    if let Some(f) = &req.filters {
+    if let Some(f) = input {
         f.validate().map_err(anyhow::Error::msg)?;
         filters = ttx_index::CommandFilters {
             exit: f.exit,
@@ -1046,6 +1081,16 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             min_duration: f.min_duration_ns.map(i64::try_from).transpose()?,
         };
     }
+    Ok(filters)
+}
+
+/// List derived commands in the sandbox with a read-only index handle.
+pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
+    use ttx_frame::Message;
+    let (idx, req) = history_request(args)?;
+    let limit = req.limit.clamp(1, 200) as usize;
+    let id = req.command_id.as_deref();
+    let filters = index_filters(req.filters.as_ref())?;
     let rows = idx.filter_commands_in(
         &req.keys,
         if id.is_some() { 1 } else { limit },

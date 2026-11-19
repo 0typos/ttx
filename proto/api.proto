@@ -104,6 +104,7 @@ message SearchStoreRequest {
   string query = 1;
   uint32 limit = 2;
   optional string recording = 3;
+  optional CommandFilters filters = 4;
 }
 
 message SearchGrantedStoreRequest {
@@ -111,6 +112,7 @@ message SearchGrantedStoreRequest {
   uint32 limit = 2;
   string token = 3;
   optional string recording = 4;
+  optional CommandFilters filters = 5;
 }
 
 message ListStoreCommandsRequest {
@@ -212,6 +214,7 @@ message StoreHit {
 
 message SearchStoreReply {
   repeated StoreHit hits = 1;
+  bool filters_applied = 2;
 }
 
 // What ttxd asks its sandboxed history child, on stdin. The worker

@@ -124,6 +124,7 @@ ttx commands --store --recording "$key"
 ttx commands --store --match 'make probe' --json
 ttx commands --store --id "$command_id" --json
 ttx commands --store --exit 2 --directory /src --min-duration-ms 100 --json
+ttx search --store --exit 2 --directory /src 'config unavailable'
 ```
 
 Command listings keep the existing table format unless you pass `--json`.
@@ -137,7 +138,11 @@ Metadata filters combine with each other and with recording and input
 selectors. `--exit`, `--directory`, and `--principal` take exact values.
 `--since` (inclusive) and `--before` (exclusive) compare command start times
 in Unix seconds. `--min-duration-ms` matches completed commands that ran at
-least that many milliseconds. These filters apply to command history.
+least that many milliseconds. Filtered output search matches command-screen
+snapshots with command boundaries. It omits ordinary scrollback chunks,
+whose timestamps alone cannot reliably identify the command that wrote
+them. Unfiltered search still covers both. Put flags before the query and
+use `--` to search for text that starts with a filter flag.
 
 To reject a wrong boundary in the managed command history, take its command ID
 from `ttx commands --store`. Run the correction as root against the store
