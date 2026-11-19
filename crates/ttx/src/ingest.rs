@@ -6,7 +6,7 @@
 //!                                    /var/lib/ttx/terminals, ~/.local/state/ttx/owned
 //!   ttx search [--db PATH] <word>... chunks holding every word; `word*`
 //!                                    matches a prefix
-//!   ttx commands [--db PATH]         the latest derived commands
+//!   ttx commands [--db PATH | --store]         the latest derived commands
 //!
 //! The index lives at `$XDG_STATE_HOME/ttx/index.sqlite` unless `--db`.
 
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_index::{Derived, Index, Seen};
+use ttx_index::{CommandRow, Derived, Index, Seen};
 use ttx_log::Reader;
 use ttx_model::{Assert, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
@@ -110,12 +110,55 @@ pub fn search(args: &[String]) -> anyhow::Result<()> {
 
 /// `ttx commands`: the newest derived commands, oldest of them first.
 pub fn commands(args: &[String]) -> anyhow::Result<()> {
+    if args == ["--store"] {
+        return commands_store();
+    }
     let (db, rest) = db_arg(args)?;
-    anyhow::ensure!(rest.is_empty(), "usage: ttx commands [--db PATH]");
-    let idx = open(&db)?;
+    anyhow::ensure!(rest.is_empty(), "usage: ttx commands [--db PATH | --store]");
+    print_commands(&open(&db)?.commands(50)?, false)
+}
+
+/// List the newest commands from the daemon's authorized recording scope.
+fn commands_store() -> anyhow::Result<()> {
+    let token = crate::client::history_token()?;
+    let reply = crate::client::with_daemon(async move |mut client| {
+        let response = client
+            .list_store_commands(ttx_api::v1::ListStoreCommandsRequest { limit: 50, token })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(response.into_inner())
+    })?;
+    let rows = reply
+        .commands
+        .into_iter()
+        .map(|c| {
+            Ok(CommandRow {
+                id: c
+                    .id
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid command id"))?,
+                terminal: c.recording,
+                start_ns: c.start_ns,
+                end_ns: c.end_ns,
+                text: c.text,
+                exit: c.exit,
+                cwd: c.cwd,
+                method: c.method,
+                principal: c.principal,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    print_commands(&rows, true)
+}
+
+/// Print the selected commands in chronological order.
+fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<()> {
     let out = std::io::stdout();
     let mut out = out.lock();
-    for c in idx.commands(50)?.iter().rev() {
+    for c in rows.iter().rev() {
+        if show_recording {
+            write!(out, "{}  ", crate::client::clean(&c.terminal))?;
+        }
         let took = c.end_ns.map_or_else(
             || "running".to_owned(),
             |e| format!("{:.1}s", e.saturating_sub(c.start_ns) as f64 / 1e9),
@@ -128,7 +171,7 @@ pub fn commands(args: &[String]) -> anyhow::Result<()> {
             crate::time(c.start_ns),
             took,
             exit,
-            c.method,
+            crate::client::clean(&c.method),
             c.principal
                 .as_deref()
                 .map_or_else(String::new, |p| format!("[{}] ", crate::client::clean(p))),
@@ -505,7 +548,7 @@ fn write_attribution(
     Ok(())
 }
 
-/// At most 2 KiB of a hit's text, at a character boundary: 200 hits fit
+/// At most 2 KiB of a history field, at a character boundary: 200 rows fit
 /// the daemon's cap on a reply.
 fn cut(mut s: String) -> String {
     if s.len() > 2048 {
@@ -522,19 +565,8 @@ fn cut(mut s: String) -> String {
 /// `ttx __search <db>`: the daemon's search child, in its sandbox. A
 /// `SearchChildRequest` on stdin; a `SearchStoreReply` on stdout.
 pub fn search_child(args: &[String]) -> anyhow::Result<()> {
-    use std::io::Read;
     use ttx_frame::Message;
-    let [db] = args else {
-        anyhow::bail!("usage: ttx __search <index db>");
-    };
-    let mut input = Vec::new();
-    // As much as the daemon sends at most, and a byte to tell more.
-    std::io::stdin()
-        .take((8 << 20) + 1)
-        .read_to_end(&mut input)?;
-    anyhow::ensure!(input.len() <= 8 << 20, "the request is too large");
-    let req = ttx_api::v1::SearchChildRequest::decode(input.as_slice())?;
-    let idx = Index::open_read(Path::new(db)).context("open the index")?;
+    let (idx, req) = history_request(args)?;
     let limit = usize::try_from(req.limit).unwrap_or(50);
     let hits = if req.all {
         idx.search(&req.query, limit)
@@ -566,6 +598,49 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
     };
     std::io::Write::write_all(&mut std::io::stdout(), &reply.encode_to_vec())?;
     Ok(())
+}
+
+/// List derived commands in the sandbox with a read-only index handle.
+pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
+    use ttx_frame::Message;
+    let (idx, req) = history_request(args)?;
+    let limit = usize::try_from(req.limit.clamp(1, 200)).unwrap_or(50);
+    let reply = ttx_api::v1::ListStoreCommandsReply {
+        commands: idx
+            .commands_in(&req.keys, limit)?
+            .into_iter()
+            .map(|c| ttx_api::v1::StoreCommand {
+                id: c.id.to_vec(),
+                recording: cut(c.terminal),
+                start_ns: c.start_ns,
+                end_ns: c.end_ns,
+                text: c.text.map(cut),
+                exit: c.exit,
+                cwd: c.cwd.map(cut),
+                method: cut(c.method),
+                principal: c.principal.map(cut),
+            })
+            .collect(),
+    };
+    std::io::stdout().write_all(&reply.encode_to_vec())?;
+    Ok(())
+}
+
+/// Read the bounded scope payload and open the index without writes.
+fn history_request(args: &[String]) -> anyhow::Result<(Index, ttx_api::v1::SearchChildRequest)> {
+    use std::io::Read;
+    use ttx_frame::Message;
+    let [db] = args else {
+        anyhow::bail!("the history worker needs an index path");
+    };
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take((8 << 20) + 1)
+        .read_to_end(&mut input)?;
+    anyhow::ensure!(input.len() <= 8 << 20, "the request is too large");
+    let req = ttx_api::v1::SearchChildRequest::decode(input.as_slice())?;
+    let idx = Index::open_read(Path::new(db)).context("open the index")?;
+    Ok((idx, req))
 }
 
 /// Take a deleted terminal out of the default index, if there is one, and

@@ -342,10 +342,27 @@ impl Index {
 
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
-        let mut stmt = self.conn.prepare(
+        self.commands_where(false, limit)
+    }
+
+    /// Newest commands in the allowed recordings, filtered before the limit.
+    pub fn commands_in(&self, keys: &[String], limit: usize) -> Result<Vec<CommandRow>, Error> {
+        self.allow_keys(keys)?;
+        self.commands_where(true, limit)
+    }
+
+    /// Read the command rows after applying any recording filter.
+    fn commands_where(&self, only_allowed: bool, limit: usize) -> Result<Vec<CommandRow>, Error> {
+        let filter = if only_allowed {
+            "WHERE terminal IN (SELECT key FROM temp.allowed)"
+        } else {
+            ""
+        };
+        let sql = format!(
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal
-             FROM commands ORDER BY start_ns DESC LIMIT ?1",
-        )?;
+             FROM commands {filter} ORDER BY start_ns DESC LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
             Ok(CommandRow {
                 id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
@@ -433,6 +450,12 @@ impl Index {
     /// Hits in the recordings named by `keys` only, filtered before the
     /// limit, so other recordings' hits cannot crowd them out.
     pub fn search_in(&self, query: &str, keys: &[String], limit: usize) -> Result<Vec<Hit>, Error> {
+        self.allow_keys(keys)?;
+        self.search_where(query, true, limit)
+    }
+
+    /// Set the recording allowlist for a scoped query.
+    fn allow_keys(&self, keys: &[String]) -> Result<(), Error> {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS allowed(key TEXT PRIMARY KEY); DELETE FROM temp.allowed;",
         )?;
@@ -444,7 +467,7 @@ impl Index {
                 insert.execute([k])?;
             }
         }
-        self.search_where(query, true, limit)
+        Ok(())
     }
 
     fn search_where(
@@ -613,6 +636,49 @@ mod tests {
             (cmds[0].exit, cmds[0].method.as_str()),
             (Some(101), "osc133")
         );
+    }
+
+    #[test]
+    fn another_recordings_newer_command_does_not_take_a_scoped_slot() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        for (key, time) in [("mine", 1), ("peer", 2)] {
+            let row = Command {
+                id: Id::from_u128(u128::from(time)),
+                start: Coord {
+                    segment: Id::now(),
+                    offset: 24,
+                    byte: 0,
+                },
+                start_ns: time,
+                end_ns: Some(time + 1),
+                text: Some(format!("printf {key}")),
+                exit: Some(0),
+                cwd: Some("/src".into()),
+                method: Method::Osc133,
+                submission: None,
+                principal: Some("tester".into()),
+            };
+            idx.replace(
+                key,
+                "segment",
+                &Derived {
+                    commands: vec![row],
+                    ..Default::default()
+                },
+            )
+            .expect("record a command");
+        }
+        assert_eq!(idx.commands(1).expect("all")[0].terminal, "peer");
+        let own = idx
+            .commands_in(&["mine".into()], 1)
+            .expect("scoped commands");
+        assert_eq!(own[0].terminal, "mine");
+        assert_eq!(own[0].exit, Some(0));
+        assert!(idx.commands_in(&[], 1).expect("empty scope").is_empty());
     }
 
     #[test]

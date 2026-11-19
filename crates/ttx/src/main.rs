@@ -11,7 +11,7 @@
 //!                               with its exit code
 //!   ttx index [--db P] <dir>... render terminals' output into the search index
 //!   ttx search [--db P] <query> rendered text across every indexed terminal
-//!   ttx commands [--db P]       the latest derived commands, with ids
+//!   ttx commands [--db P | --store]       the latest derived commands, with ids
 //!   ttx submissions [--db P]    the latest returns, with ids
 //!   ttx assert [--db P] reject|merge <command> | split <submission> [reason]
 //!                               correct a derived command; re-index to apply
@@ -135,6 +135,9 @@ fn main() -> anyhow::Result<()> {
     if args.first().is_some_and(|a| a == "__search") {
         return ingest::search_child(&args[1..]);
     }
+    if args.first().is_some_and(|a| a == "__commands") {
+        return ingest::commands_child(&args[1..]);
+    }
     if args.first().is_some_and(|a| a == "__export") {
         return export::export_child(&args[1..]);
     }
@@ -176,7 +179,7 @@ fn main() -> anyhow::Result<()> {
             paths.iter().try_for_each(|p| cat(Path::new(p)))
         }
         _ => anyhow::bail!(
-            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] <query> | ttx commands [--db PATH] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx notify | ttx attach <terminal id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
+            "usage: ttx shell [--agent | command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store] <query> | ttx commands [--db PATH | --store] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx notify | ttx attach <terminal id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
         ),
     };
     // A reader that stops early (`| head`) is not an error.

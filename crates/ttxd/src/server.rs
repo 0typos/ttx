@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::process::Child;
 use tokio::sync::mpsc;
@@ -18,14 +18,15 @@ use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
     AcquireLockRequest, AttenuateGrantRequest, CheckGrantReply, CheckGrantRequest,
     DeleteRecordingReply, DeleteRecordingRequest, ExportStoreChunk, ExportStoreRequest,
-    HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListTerminalsReply,
-    ListTerminalsRequest, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
-    QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
-    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SetTrackingReply, SetTrackingRequest, StoreHit, WatchHealthRequest,
+    HealthNotice, IssueGrantRequest, ListGrantsReply, ListGrantsRequest, ListStoreCommandsReply,
+    ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LockReply,
+    PreemptLockRequest, QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply,
+    ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest,
+    SearchStoreReply, SearchStoreRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
+    WatchHealthRequest,
 };
 
-use ttx_frame::v1 as frame;
+use ttx_frame::{Message, v1 as frame};
 use ttx_id::Id;
 use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
 
@@ -78,8 +79,8 @@ pub struct Tracking {
 }
 
 /// What a search child reads at most, and writes at most.
-pub const SEARCH_INPUT: usize = 8 << 20;
-const SEARCH_OUTPUT: usize = 4 << 20;
+const HISTORY_INPUT: usize = 8 << 20;
+const HISTORY_OUTPUT: usize = 4 << 20;
 
 /// History children running per uid: each is a process.
 static RUNNING: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, usize>>> =
@@ -158,124 +159,222 @@ fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
 /// The recordings `uid` may search: its owned ones, and the observed ones
 /// every owner record names it alone in; only those still in the store.
 fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<String> {
-    let live = |d: &Path| d.is_dir() && !ttx_log::tombstone::is_tombstoned(d);
     let owned_dir = crate::owned::store_dir(data, uid);
-    let mut keys: Vec<String> = std::fs::read_dir(&owned_dir)
+    let mut keys: Vec<String> = recording_ids(data, &owned_dir)
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<ttx_id::Id>().ok())
-        .filter(|id| live(&owned_dir.join(id.to_string())))
         .map(|id| format!("owned/{uid}/{id}"))
         .collect();
     keys.extend(
         owners
             .iter()
             .filter(|(id, recs)| {
-                recs.iter().all(|o| crate::delete::sole(o, uid))
-                    && live(&data.join("terminals").join(id))
+                canonical_id(id).is_some()
+                    && recs.iter().all(|o| crate::delete::sole(o, uid))
+                    && recording_available(data, &data.join("terminals").join(id))
             })
             .map(|(id, _)| id.clone()),
     );
     keys
 }
 
-/// The set of recordings a search is authorized to return.
-enum SearchScope {
+/// The recordings a history request may read.
+enum HistoryScope {
     All,
     Owner(u32),
-    OwnedRecording { uid: u32, id: ttx_id::Id },
+    OwnedRecording { uid: u32, id: Id },
+}
+
+impl HistoryScope {
+    /// Explicit recording keys for a scoped request.
+    fn keys(self, data: &Path) -> Option<Vec<String>> {
+        match self {
+            Self::All => None,
+            Self::Owner(uid) => Some(allowed_keys(data, uid, &owners_cached(data))),
+            Self::OwnedRecording { uid, id } => Some(vec![format!("owned/{uid}/{id}")]),
+        }
+    }
 }
 
 /// Run one search in the sandboxed child and keep only hits it may show.
-/// The second check catches bugs, not a compromised child: the indexer
-/// reads every recording, and could put any text under an allowed key.
 fn search_child(
     binary: &Path,
     data: &Path,
-    scope: SearchScope,
+    scope: HistoryScope,
     query: String,
     limit: u32,
 ) -> Result<SearchStoreReply, Status> {
-    use std::io::{Read, Write};
-    use ttx_frame::Message;
     if query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
     }
-    let all = matches!(scope, SearchScope::All);
-    let keys = match scope {
-        SearchScope::All => Vec::new(),
-        SearchScope::Owner(uid) => allowed_keys(data, uid, &owners_cached(data)),
-        SearchScope::OwnedRecording { uid, id } => vec![format!("owned/{uid}/{id}")],
-    };
-    if !all && keys.is_empty() {
-        return Ok(ttx_api::v1::SearchStoreReply::default());
+    let keys = scope.keys(data);
+    if keys.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(SearchStoreReply::default());
     }
+    let all = keys.is_none();
     let request = ttx_api::v1::SearchChildRequest {
         query,
-        keys: keys.clone(),
+        keys: keys.clone().unwrap_or_default(),
         limit: limit.clamp(1, 200),
         all,
     };
-    let encoded = request.encode_to_vec();
-    // The child reads at most this: more keys than fit fail loudly.
-    if encoded.len() > SEARCH_INPUT {
-        return Err(Status::resource_exhausted(
-            "too many recordings to search at once",
-        ));
-    }
-    let mut cmd = crate::indexer::sandboxed(binary, data, false)
-        .map_err(|e| Status::internal(e.to_string()))?;
-    cmd.arg("__search")
-        .arg(data.join("index").join("index.sqlite"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Status::unavailable(format!("search: {e}")))?;
-    // Its output is read on a thread; the child is waited on with a
-    // deadline here, killed if it passes (not yet reaped, so the pid is
-    // still its own).
-    let mut stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(s) = stdout.as_mut() {
-            let _ = s.take(SEARCH_OUTPUT as u64).read_to_end(&mut out);
-        }
-        out
-    });
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&encoded);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let out = reader.join().unwrap_or_default();
-    if !status.is_some_and(|s| s.success()) {
-        return Err(Status::unavailable("the search failed or took too long"));
-    }
-    let mut reply = ttx_api::v1::SearchStoreReply::decode(out.as_slice())
-        .map_err(|_| Status::internal("the search's reply did not decode"))?;
-    if !all {
-        let keys: std::collections::HashSet<String> = keys.into_iter().collect();
+    let mut reply: SearchStoreReply = history_child(binary, data, "__search", request)?;
+    if let Some(keys) = keys {
+        let keys: std::collections::HashSet<_> = keys.into_iter().collect();
         reply.hits.retain(|h| keys.contains(&h.recording));
     }
     reply
         .hits
         .retain_mut(|hit| resolve_store_hit(data, hit, !all));
     Ok(reply)
+}
+
+/// Query derived commands for eligible recordings and check that each still exists.
+/// The scope check catches faulty replies. The worker can read the global index.
+fn commands_child(
+    binary: &Path,
+    data: &Path,
+    scope: HistoryScope,
+    limit: u32,
+) -> Result<ListStoreCommandsReply, Status> {
+    let keys = scope
+        .keys(data)
+        .unwrap_or_else(|| live_recording_keys(data));
+    if keys.is_empty() {
+        return Ok(ListStoreCommandsReply::default());
+    }
+    let request = ttx_api::v1::SearchChildRequest {
+        keys: keys.clone(),
+        limit: limit.clamp(1, 200),
+        ..Default::default()
+    };
+    let mut reply: ListStoreCommandsReply = history_child(binary, data, "__commands", request)?;
+    let keys: std::collections::HashSet<_> = keys.into_iter().collect();
+    reply.commands.retain(|row| {
+        row.id.len() == 16
+            && keys.contains(&row.recording)
+            && RecordingKey::parse(&row.recording)
+                .is_some_and(|key| recording_available(data, &key.dir(data)))
+    });
+    Ok(reply)
+}
+
+/// Root's command query includes retained directories regardless of owner.
+fn live_recording_keys(data: &Path) -> Vec<String> {
+    let mut keys: Vec<_> = recording_ids(data, &data.join("terminals"))
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+    let owned = data.join("owned");
+    if !no_links(data, &owned) {
+        return keys;
+    }
+    for entry in std::fs::read_dir(owned).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(uid) = name.to_str().and_then(canonical_uid) else {
+            continue;
+        };
+        keys.extend(
+            recording_ids(data, &entry.path())
+                .into_iter()
+                .map(|id| format!("owned/{uid}/{id}")),
+        );
+    }
+    keys
+}
+
+/// Enumerate real recording directories that have not been deleted.
+fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
+    if !no_links(data, parent) {
+        return Vec::new();
+    }
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir()) && !is_tombstoned(&entry.path())
+        })
+        .filter_map(|entry| canonical_id(entry.file_name().to_str()?))
+        .collect()
+}
+
+/// Whether a recording can still be read through the store.
+fn recording_available(data: &Path, dir: &Path) -> bool {
+    no_links(data, dir) && dir.is_dir() && !is_tombstoned(dir)
+}
+
+/// Query the sandbox with bounded pipes and keep its spawning thread alive.
+fn history_child<T: Message + Default>(
+    binary: &Path,
+    data: &Path,
+    operation: &str,
+    request: ttx_api::v1::SearchChildRequest,
+) -> Result<T, Status> {
+    let encoded = request.encode_to_vec();
+    if encoded.len() > HISTORY_INPUT {
+        return Err(Status::resource_exhausted(
+            "too many recordings to query at once",
+        ));
+    }
+    let mut command = crate::indexer::sandboxed(binary, data, false)
+        .map_err(|e| Status::internal(e.to_string()))?;
+    command
+        .arg(operation)
+        .arg(data.join("index").join("index.sqlite"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| Status::unavailable(format!("start history query: {e}")))?;
+    tokio::runtime::Handle::current().block_on(async {
+        let transfer = async {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| Status::internal("history query has no input pipe"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| Status::internal("history query has no output pipe"))?;
+            let send = async {
+                stdin.write_all(&encoded).await?;
+                drop(stdin);
+                Ok::<_, std::io::Error>(())
+            };
+            let receive = async {
+                let mut bytes = Vec::new();
+                stdout
+                    .take(HISTORY_OUTPUT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                Ok::<_, std::io::Error>(bytes)
+            };
+            let (_, out) = tokio::try_join!(send, receive)
+                .map_err(|e| Status::unavailable(format!("history query: {e}")))?;
+            if out.len() > HISTORY_OUTPUT {
+                return Err(Status::resource_exhausted("history reply is too large"));
+            }
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| Status::unavailable(format!("wait for history query: {e}")))?;
+            if !status.success() {
+                return Err(Status::unavailable("the history query failed"));
+            }
+            T::decode(out.as_slice())
+                .map_err(|_| Status::internal("the history reply did not decode"))
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), transfer)
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("the history query took too long")));
+        if result.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        result
+    })
 }
 
 /// Drop deleted recordings from search and resolve replay for remaining hits.
@@ -327,10 +426,7 @@ impl RecordingKey {
         let fields: Vec<_> = key.splitn(4, '/').collect();
         match fields.as_slice() {
             [id] => Some(Self::Observed(canonical_id(id)?)),
-            ["owned", uid, id] => {
-                let owner = uid.parse::<u32>().ok().filter(|n| n.to_string() == *uid)?;
-                Some(Self::Owned(owner, canonical_id(id)?))
-            }
+            ["owned", uid, id] => Some(Self::Owned(canonical_uid(uid)?, canonical_id(id)?)),
             _ => None,
         }
     }
@@ -361,6 +457,11 @@ fn canonical_id(s: &str) -> Option<Id> {
     s.parse::<Id>().ok().filter(|id| id.to_string() == s)
 }
 
+/// Parse a canonical user directory name.
+fn canonical_uid(s: &str) -> Option<u32> {
+    s.parse::<u32>().ok().filter(|uid| uid.to_string() == s)
+}
+
 /// Start the sandboxed exporter for an already-authorized key.
 fn start_export(
     binary: &Path,
@@ -369,7 +470,7 @@ fn start_export(
     selection: Option<(Id, Option<u64>)>,
 ) -> Result<Child, Status> {
     let dir = key.dir(data);
-    if !no_links(data, &dir) || !dir.is_dir() || is_tombstoned(&dir) {
+    if !recording_available(data, &dir) {
         return Err(Status::not_found("recording is unavailable"));
     }
     if let Some((segment, offset)) = selection {
@@ -526,18 +627,18 @@ impl Service {
         Ok(fresh)
     }
 
-    /// Run an authorized store query within the shared search process budget.
-    async fn run_search(
+    /// Run an authorized store query within the shared history process budget.
+    async fn run_history<T: Send + 'static>(
         &self,
         uid: u32,
-        search: impl FnOnce(&Path, &Path) -> Result<SearchStoreReply, Status> + Send + 'static,
-    ) -> Result<Response<SearchStoreReply>, Status> {
+        query: impl FnOnce(&Path, &Path) -> Result<T, Status> + Send + 'static,
+    ) -> Result<Response<T>, Status> {
         let (binary, data) = self.history_store()?;
         let slot = HistorySlot::take(uid)
-            .ok_or_else(|| Status::resource_exhausted("too many searches running"))?;
+            .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
         let reply = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            search(&binary, &data)
+            query(&binary, &data)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -938,15 +1039,8 @@ impl Ttxd for Service {
         let (uid, pid) = caller(&request)?;
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
-        self.run_search(uid, move |binary, data| {
-            // A uid confers nothing (an agent runs as the human's): the
-            // human types it at a `ttx shell`, or root asks.
-            let scope = if uid == 0 {
-                SearchScope::All
-            } else {
-                typed_by_hand(&live, pid, "the store is searched")?;
-                SearchScope::Owner(uid)
-            };
+        self.run_history(uid, move |binary, data| {
+            let scope = owner_history_scope(&live, uid, pid, "the store is searched")?;
             search_child(binary, data, scope, req.query, req.limit)
         })
         .await
@@ -959,11 +1053,36 @@ impl Ttxd for Service {
         let (uid, _) = caller(&request)?;
         let req = request.into_inner();
         let grants = Arc::clone(&self.grants);
-        self.run_search(uid, move |binary, data| {
+        self.run_history(uid, move |binary, data| {
             let id = grant_recording(&grants, &req.token, uid, binary)?;
-            let scope = SearchScope::OwnedRecording { uid, id };
+            let scope = HistoryScope::OwnedRecording { uid, id };
             let reply = search_child(binary, data, scope, req.query, req.limit)?;
             read_grant(&grants, &req.token, uid)?;
+            Ok(reply)
+        })
+        .await
+    }
+
+    async fn list_store_commands(
+        &self,
+        request: Request<ListStoreCommandsRequest>,
+    ) -> Result<Response<ListStoreCommandsReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let req = request.into_inner();
+        let live = Arc::clone(&self.live);
+        let grants = Arc::clone(&self.grants);
+        self.run_history(uid, move |binary, data| {
+            let scope = match &req.token {
+                Some(token) => HistoryScope::OwnedRecording {
+                    uid,
+                    id: grant_recording(&grants, token, uid, binary)?,
+                },
+                None => owner_history_scope(&live, uid, pid, "store commands are listed")?,
+            };
+            let reply = commands_child(binary, data, scope, req.limit)?;
+            if let Some(token) = &req.token {
+                read_grant(&grants, token, uid)?;
+            }
             Ok(reply)
         })
         .await
@@ -1317,6 +1436,20 @@ fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
     Ok((cred.uid(), pid))
 }
 
+/// History with no grant is available to root and an attested keyboard owner.
+fn owner_history_scope(
+    live: &SharedLive,
+    uid: u32,
+    pid: u32,
+    action: &str,
+) -> Result<HistoryScope, Status> {
+    if uid == 0 {
+        return Ok(HistoryScope::All);
+    }
+    typed_by_hand(live, pid, action)?;
+    Ok(HistoryScope::Owner(uid))
+}
+
 /// Authorize read access with a grant bound to a live owned proxy.
 fn read_grant(
     grants: &Mutex<crate::grants::Grants>,
@@ -1631,5 +1764,8 @@ mod tests {
         let mut want = vec![id(1), format!("owned/1000/{}", id(9))];
         want.sort();
         assert_eq!(keys, want);
+        let mut root = live_recording_keys(data.path());
+        root.sort();
+        assert_eq!(root, [id(1), id(2), id(3), format!("owned/1000/{}", id(9))]);
     }
 }

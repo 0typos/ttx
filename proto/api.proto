@@ -50,6 +50,8 @@ service Ttxd {
   rpc SearchStore(SearchStoreRequest) returns (SearchStoreReply);
   // Search only the owned recording named by a live read grant.
   rpc SearchGrantedStore(SearchGrantedStoreRequest) returns (SearchStoreReply);
+  // List derived commands with the same authority as a store search.
+  rpc ListStoreCommands(ListStoreCommandsRequest) returns (ListStoreCommandsReply);
   // Export retained history with the same authority as a store search.
   rpc ExportStore(ExportStoreRequest) returns (stream ExportStoreChunk);
   // Queue a spool directory for mirroring after its proxy flushes.
@@ -73,6 +75,29 @@ message SearchGrantedStoreRequest {
   string query = 1;
   uint32 limit = 2;
   string token = 3;
+}
+
+message ListStoreCommandsRequest {
+  uint32 limit = 1;
+  // If present, authorize only this live read grant.
+  optional string token = 2;
+}
+
+message ListStoreCommandsReply {
+  // Newest first.
+  repeated StoreCommand commands = 1;
+}
+
+message StoreCommand {
+  bytes id = 1;
+  string recording = 2;
+  uint64 start_ns = 3;
+  optional uint64 end_ns = 4;
+  optional string text = 5;
+  optional int32 exit = 6;
+  optional string cwd = 7;
+  string method = 8;
+  optional string principal = 9;
 }
 
 message ExportStoreRequest {
@@ -114,8 +139,8 @@ message SearchStoreReply {
   repeated StoreHit hits = 1;
 }
 
-// What ttxd asks its sandboxed search child, on stdin; the reply is a
-// SearchStoreReply on stdout.
+// What ttxd asks its sandboxed history child, on stdin. The worker
+// subcommand selects search or command listing. Only search uses query/all.
 message SearchChildRequest {
   string query = 1;
   repeated string keys = 2;
