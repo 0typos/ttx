@@ -153,6 +153,16 @@ time window, or to sessions whose commands or output contain a string. A
 search reads the newest 600 matching commands and 200 output matches, and
 says when there may be more.
 
+Each session in the cabinet has a **+** button that watches it alongside
+the sessions already in view, and **−** takes it back out. Several
+sessions read as one stream in time order, each command tagged with its
+session, and each session gets its own replay tab. Expanding a command
+brings its session's replay to the front. **Play commands** plays the
+listed commands oldest first, switching tabs as it goes: each plays until
+that session's next command or a second past its own end. Where sessions
+are loaded to different depths, the stream stops at the shallowest until
+**Load older commands** brings the rest.
+
 Select a session to read its commands as a tape in the upper two thirds
 of the window, above its replay. Each line carries its exit state,
 duration, and start time, and expands to show everything the command

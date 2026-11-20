@@ -29,19 +29,22 @@ let dirty = false;
 let busy = false;
 let refreshing = false;
 let mutation = 0;
-let activeTerminal = null;
+// The sessions in view. Their commands are read as one stream.
+let watched = [];
+let tapeSnapshot = "";
+let streaming = null;
 const outputPanels = new Map();
 let refreshingOutputs = false;
 let forceOutputRefresh = false;
-let terminalRequest = 0;
 let liveTerminals = new Map();
 let recordingRows = [];
 let recordingFilter = null;
 let recordingRequest = 0;
 let recordingRefreshAt = 0;
-let terminalPage = null;
 let historyPage = null;
 let searchRequest = 0;
+// One replay per watched session, keyed by recording. `replay` is the one in front.
+const replays = new Map();
 let replay = null;
 const idle = 3;
 const outputLimit = 4 << 20;
@@ -219,14 +222,14 @@ function renderTerminals(sessions) {
   const snapshot = JSON.stringify([...liveTerminals.values()]);
   if (list.dataset.snapshot !== snapshot) {
     list.dataset.snapshot = snapshot;
-    const focused = document.activeElement?.dataset.recording;
+    const focused = document.activeElement;
     list.replaceChildren(...[...liveTerminals.values()].map(item => {
       const title = `pts${item.tty}`;
       const meta = [item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
         item.owner == null ? null : `UID ${item.owner}`].filter(Boolean).join(" · ");
       return sessionRow(item.recording, title, meta, item.paused ? "Paused" : "Live", true, item.paused);
     }));
-    if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.recording === focused)?.focus({ preventScroll: true });
+    refocus(list, focused);
   }
   renderRecordings();
   updateFollowing();
@@ -242,6 +245,13 @@ function sessionRow(id, title, meta, state, live = false, paused = false) {
   button.className = "session-row";
   button.dataset.recording = id;
   button.onclick = () => live ? openTerminal(id, title, true) : openSession(id);
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "secondary session-add";
+  add.dataset.recording = id;
+  add.textContent = "+";
+  add.setAttribute("aria-label", `Watch ${title} alongside`);
+  add.onclick = () => live ? openTerminal(id, title, true, false, null, true) : openSession(id, false, null, true);
   heading.className = "session-row-title";
   heading.textContent = title;
   status.className = "meta session-row-state";
@@ -251,14 +261,20 @@ function sessionRow(id, title, meta, state, live = false, paused = false) {
   details.className = "meta";
   details.textContent = meta;
   button.append(heading, details);
-  row.append(button);
+  row.append(button, add);
   return row;
 }
 
 function markSession() {
-  for (const button of document.querySelectorAll(".session-row")) {
-    if (button.dataset.recording === activeTerminal?.id) button.setAttribute("aria-current", "true");
-    else button.removeAttribute("aria-current");
+  for (const row of document.querySelectorAll(".session-row")) {
+    const id = row.dataset.recording;
+    const shown = watched.some(terminal => terminal.id === id || terminal.recording === id);
+    if (shown) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
+    const add = row.nextElementSibling;
+    const name = row.querySelector(".session-row-title").firstChild.textContent;
+    add.textContent = shown ? "−" : "+";
+    add.setAttribute("aria-label", shown ? `Stop watching ${name}` : `Watch ${name} alongside`);
   }
 }
 
@@ -275,7 +291,7 @@ function renderRecordings() {
   const signature = JSON.stringify([rows, found && rows.map(item => Boolean(activeRecording(item.recording)))]);
   if (list.dataset.snapshot === signature) return;
   list.dataset.snapshot = signature;
-  const focused = list.contains(document.activeElement) && document.activeElement.dataset.recording;
+  const focused = list.contains(document.activeElement) && document.activeElement;
   list.replaceChildren(...rows.map(item => found
     ? sessionRow(item.recording, clock(item.last_ms),
       [count(item.commands, "command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
@@ -283,8 +299,15 @@ function renderRecordings() {
     : sessionRow(item.recording,
       item.created_ms ? clock(item.created_ms) : item.recording,
       item.created_ms ? item.recording : "", item.recording.startsWith("owned/") ? "Retained" : "Ended")));
-  if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.recording === focused)?.focus({ preventScroll: true });
+  refocus(list, focused);
   markSession();
+}
+
+// Keep keyboard focus on the same session's same button when its list is rebuilt.
+function refocus(list, was) {
+  if (!was?.dataset?.recording) return;
+  [...list.querySelectorAll("button")].find(el => el.dataset.recording === was.dataset.recording && el.className === was.className)
+    ?.focus({ preventScroll: true });
 }
 
 // List every recorded session, or with a filter only those whose commands or output match it.
@@ -317,10 +340,10 @@ async function refreshRecordings(force = false) {
 }
 
 // The session cabinet slides in from the left, is out of reach while away, and stays how the viewer left it.
-function setDrawer(open) {
+function setDrawer(open, remember = true) {
   const drawer = byId("drawer");
   const inside = drawer.contains(document.activeElement);
-  try { localStorage.setItem("ttx-drawer", Number(open)); } catch {}
+  if (remember) try { localStorage.setItem("ttx-drawer", Number(open)); } catch {}
   drawer.inert = !open;
   drawer.toggleAttribute("data-open", open);
   byId("drawer-toggle").setAttribute("aria-expanded", String(open));
@@ -390,6 +413,9 @@ function commandEntries(id, commands, keepExpanded = false) {
     const when = row.querySelector(".command-when");
     when.textContent = [item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms)].filter(Boolean).join(" · ");
     when.title = commandTime(item);
+    // Among several sessions each command says which one it came from.
+    const session = id === "terminal-commands" && watched.length > 1 && watched.find(terminal => terminal.recording === item.recording);
+    if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session.title }));
     row.querySelector(".command-meta").textContent = [
       { open: "Still open", unknown: "Exit unknown" }[row.dataset.state] ?? `Exit ${item.exit}`,
       item.directory, id === "terminal-commands" ? null : item.recording,
@@ -445,10 +471,15 @@ function reveal(key) {
   fold.scrollIntoView({ block: "center" });
 }
 
-function openSession(recording, show = true, at = null) {
+function openSession(recording, show = true, at = null, add = false) {
   if (show) go("session-list");
+  // A session already in view is shown at that moment, and the others stay.
+  if (!add && at !== null && watched.some(terminal => terminal.recording === recording)) {
+    stopStream();
+    return showInReplay(recording, at, true);
+  }
   const live = activeRecording(recording);
-  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : "Retained session", Boolean(live), show, at);
+  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : `Recorded …${recording.slice(-6)}`, Boolean(live), show, at, add);
 }
 
 function entries(id, records, describe) {
@@ -461,88 +492,165 @@ function entries(id, records, describe) {
   }));
 }
 
-async function openTerminal(id, title, live, focus = true, at = null) {
-  const request = ++terminalRequest;
-  const terminal = { id, recording: id, at };
+// Open a session on its own, or with `add` put it beside those already in view (or take it back out).
+async function openTerminal(id, title, live, focus = true, at = null, add = false) {
   // The cabinet covers a narrow window, so it steps aside there.
-  if (window.matchMedia("(max-width: 56rem)").matches) setDrawer(false);
-  activeTerminal = terminal;
-  terminalPage = null;
+  if (!add && window.matchMedia("(max-width: 56rem)").matches) setDrawer(false, false);
+  const known = watched.find(terminal => terminal.id === id || terminal.recording === id);
+  if (add && known) return closeSession(known);
+  if (!add) closeSessions();
+  const terminal = { id, recording: id, title, at, page: null };
+  watched.push(terminal);
   byId("terminal-detail").hidden = false;
   byId("session-placeholder").hidden = true;
-  label("terminal-detail-title", title);
-  label("terminal-recording", "");
-  markSession();
-  if (focus) {
-    const heading = byId("terminal-detail-title");
-    heading.focus({ preventScroll: true });
-    heading.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
+  if (watched.length === 1) {
+    label("terminal-history-status", "Loading indexed commands…");
+    setFilter("all");
   }
-  label("terminal-history-status", "Loading indexed commands…");
-  stopReplay();
-  byId("older-terminal").hidden = true;
-  commandEntries("terminal-commands", []);
-  setFilter("all");
+  heading();
+  if (focus) {
+    const title = byId("terminal-detail-title");
+    title.focus({ preventScroll: true });
+    title.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
+  }
   updateFollowing();
   if (live) {
     try {
       const data = await api(`/api/terminals/${encodeURIComponent(id)}`);
-      if (request !== terminalRequest) return;
+      if (!watched.includes(terminal)) return;
       terminal.recording = data.recording;
     } catch (error) {
-      if (request !== terminalRequest) return;
+      if (!watched.includes(terminal)) return;
       if (error.status === 401) return lock("The session expired. Sign in again.");
       terminal.recording = liveTerminals.get(id)?.managed ?? id;
     }
   }
+  // A live terminal and its recording are one session.
+  if (watched.some(other => other !== terminal && other.recording === terminal.recording)) return dropTwin(terminal);
   return loadTerminalPage(terminal);
 }
 
+// Name what is in view, and remember it for a reload.
+function heading() {
+  label("terminal-detail-title", watched.length === 1 ? watched[0].title : count(watched.length, "session"));
+  label("terminal-recording", watched.map(terminal => watched.length === 1 ? terminal.recording : terminal.title).join(" · "));
+  try { sessionStorage.setItem(openKey, JSON.stringify(watched.map(terminal => terminal.recording))); } catch {}
+  markSession();
+}
+
+// Forget a second entry for a session already in view, leaving that session's replay alone.
+function dropTwin(terminal) {
+  watched = watched.filter(other => other !== terminal);
+  heading();
+}
+
+function closeSession(terminal) {
+  watched = watched.filter(other => other !== terminal);
+  if (!watched.length) return closeSessions();
+  stopStream();
+  stopReplay(terminal.recording);
+  heading();
+  // Its expanded commands leave with it.
+  tapeSnapshot = "";
+  commandEntries("terminal-commands", tapeRows(), false);
+  renderTape();
+  updateFollowing();
+}
+
+function closeSessions() {
+  stopStream();
+  // Nothing is in front while they all go, so none is fetched to take another's place.
+  replay = null;
+  for (const recording of [...replays.keys()]) stopReplay(recording);
+  focusReplay();
+  watched = [];
+  tapeSnapshot = "";
+  commandEntries("terminal-commands", []);
+  try { sessionStorage.removeItem(openKey); } catch {}
+  byId("terminal-detail").hidden = true;
+  byId("session-placeholder").hidden = false;
+  markSession();
+}
+
 function loadTerminalPage(terminal) {
-  label("terminal-recording", terminal.recording);
-  try { sessionStorage.setItem(openKey, terminal.recording); } catch {}
-  const page = terminalPage = commandPage("terminal-commands", "terminal-history-status", "older-terminal", { recording: terminal.recording }, true);
+  heading();
+  const page = terminal.page = commandPage("terminal-commands", null, "older-terminal", { recording: terminal.recording }, true, renderTape);
+  byId("older-terminal").onclick = () => { for (const { page } of watched) page?.older(); };
   return page.load().then(() => {
-    if (page !== terminalPage) return;
+    if (terminal.page !== page || !watched.includes(terminal)) return;
     const { at = null } = terminal;
     terminal.at = null;
-    // A session opened at a moment plays from it. Otherwise the replay waits at the start.
+    // A session opened at a moment plays from it. Otherwise the first replay waits at the start,
+    // and a session added beside it is fetched when its tab is first wanted.
+    if (at === null && replay && !replay.shell) return void replayShell(terminal.recording);
     return showInReplay(terminal.recording, at, at !== null);
   });
 }
 
+// The watched sessions' commands as one stream, newest first.
+function tapeRows() {
+  // Rows older than a session's loaded edge wait until that session has loaded as far back.
+  const edge = watched.filter(({ page }) => page?.more() && page.rows().length)
+    .reduce((newest, { page }) => {
+      const ns = BigInt(page.rows().at(-1).started_ns);
+      return ns > newest ? ns : newest;
+    }, 0n);
+  return watched.flatMap(({ page }) => page?.rows() ?? []).filter(item => BigInt(item.started_ns) >= edge)
+    .sort((a, b) => {
+      const gap = BigInt(b.started_ns) - BigInt(a.started_ns);
+      return gap > 0n ? 1 : gap < 0n ? -1 : 0;
+    });
+}
+
+function renderTape() {
+  const rows = tapeRows();
+  const snapshot = JSON.stringify([rows, watched.map(terminal => terminal.title)]);
+  if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
+  tapeSnapshot = snapshot;
+  byId("older-terminal").hidden = !watched.some(({ page }) => page?.more());
+  label("terminal-history-status", watched.map(({ page }) => page?.note).find(Boolean)
+    ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? "" : "No indexed commands found."));
+}
+
 function updateFollowing() {
-  if (!activeTerminal) return;
-  const terminal = activeRecording(activeTerminal.id);
+  if (!watched.length) return;
   markSession();
-  const foreground = terminal?.foreground;
-  const process = terminal ? (foreground ? `Foreground process · ${foreground}` : "Waiting for foreground activity") : "";
+  const live = watched.map(terminal => activeRecording(terminal.id)).filter(Boolean);
+  const [terminal] = watched.length === 1 ? live : [];
+  const process = terminal ? (terminal.foreground ? `Foreground process · ${terminal.foreground}` : "Waiting for foreground activity") : "";
   if (byId("terminal-foreground").textContent !== process) label("terminal-foreground", process);
-  byId("terminal-follow").toggleAttribute("data-live", Boolean(terminal));
-  label("terminal-follow", terminal ? "Following this session. Commands appear as the index updates."
-    : "Viewing retained command history.");
+  byId("terminal-follow").toggleAttribute("data-live", live.length > 0);
+  label("terminal-follow", !live.length ? "Viewing retained command history."
+    : watched.length === 1 ? "Following this session. Commands appear as the index updates."
+    : `Following ${count(live.length, "live session")} of ${watched.length}. Commands appear as the index updates.`);
 }
 
-function refreshTerminal() {
-  if (!terminalPage || !activeTerminal) return;
-  const managed = liveTerminals.get(activeTerminal.id)?.managed;
-  if (managed && activeTerminal.recording !== managed) {
-    activeTerminal.recording = managed;
-    label("terminal-history-status", "Loading indexed commands…");
-    commandEntries("terminal-commands", []);
-    return loadTerminalPage(activeTerminal);
+// One session at a time: the server answers only a few history requests at once.
+async function refreshTerminal() {
+  for (const terminal of [...watched]) {
+    if (!watched.includes(terminal)) continue;
+    const managed = liveTerminals.get(terminal.id)?.managed;
+    if (!managed || terminal.recording === managed) {
+      await terminal.page?.refresh();
+    } else if (watched.some(other => other.recording === managed)) {
+      dropTwin(terminal);
+    } else {
+      stopReplay(terminal.recording);
+      terminal.recording = managed;
+      await loadTerminalPage(terminal);
+    }
   }
-  return terminalPage.refresh();
 }
 
-function commandPage(list, status, older, filter, follow = false) {
+// One paged listing. `render` shows its rows; a watched session's page feeds the shared stream instead.
+function commandPage(list, status, older, filter, follow = false, render = (rows, changed) => changed && commandEntries(list, rows, true)) {
   let next = null;
   let loadedOlder = false;
   let loading = false;
   let previous = null;
   let rows = [];
   const button = byId(older);
-  const current = () => page === terminalPage || page === historyPage;
+  const current = () => page === historyPage || watched.some(terminal => terminal.page === page);
   const load = async (append = false) => {
     if (loading || (append && !next)) return;
     loading = true;
@@ -574,21 +682,29 @@ function commandPage(list, status, older, filter, follow = false) {
         rows = data.commands;
       }
       const snapshot = JSON.stringify(rows);
-      if (snapshot !== previous) commandEntries(list, rows, true);
+      const changed = snapshot !== previous;
       previous = snapshot;
       if (append || !loadedOlder) next = data.next;
       loadedOlder ||= append;
       button.hidden = !next;
-      label(status, reset ? "New activity moved the first page. Load older commands to review earlier entries."
-        : rows.length ? "" : next ? "No retained commands on this page." : "No indexed commands found.");
+      page.loaded = true;
+      page.note = reset ? "New activity moved the first page. Load older commands to review earlier entries." : "";
+      if (status) label(status, page.note || (rows.length ? "" : next ? "No retained commands on this page." : "No indexed commands found."));
+      render(rows, changed);
     } catch (error) {
-      if (current()) label(status, error.message);
+      if (!current()) return;
+      page.note = error.message;
+      if (status) label(status, error.message);
+      render(rows, false);
     } finally {
       loading = false;
       if (current()) button.disabled = false;
     }
   };
-  const page = { load, rows: () => rows, refresh: () => loadedOlder && !follow ? undefined : load() };
+  const page = {
+    load, rows: () => rows, more: () => Boolean(next), older: () => load(true),
+    refresh: () => loadedOlder && !follow ? undefined : load(),
+  };
   button.onclick = () => load(true);
   return page;
 }
@@ -649,7 +765,9 @@ function openCommand(item, fold) {
     element.querySelector(".command-time").textContent = commandTime(item);
     element.querySelector(".play-command").onclick = () => {
       const { recording, started_ms } = panel.item;
-      if (activeTerminal?.recording !== recording || !fold.closest("#terminal-commands")) return openSession(recording, true, started_ms);
+      if (!watched.some(terminal => terminal.recording === recording)) return openSession(recording, true, started_ms);
+      go("session-list");
+      stopStream();
       showInReplay(recording, started_ms, true, fold.parentElement.dataset.invocation);
     };
     element.querySelector("[data-copy=command]").hidden = item.command == null;
@@ -910,12 +1028,9 @@ function lock(message = "") {
   clearTimeout(reconnect);
   socket?.close();
   socket = null;
-  stopReplay();
+  closeSessions();
   restore = null;
-  try { sessionStorage.removeItem(openKey); } catch {}
-  activeTerminal = null;
-  terminalPage = historyPage = null;
-  terminalRequest++;
+  historyPage = null;
   searchRequest++;
   recordingRequest++;
   recordingRefreshAt = 0;
@@ -923,12 +1038,11 @@ function lock(message = "") {
   recordingRows = [];
   byId("recording-search").reset();
   byId("recording-custom").hidden = true;
-  setDrawer(false);
+  setDrawer(false, false);
   liveTerminals.clear();
   byId("sessions").replaceChildren();
   delete byId("sessions").dataset.snapshot;
   renderRecordings();
-  byId("terminal-detail").hidden = true;
   outputPanels.clear();
   byId("output-matches").replaceChildren();
   for (const id of ["terminal-commands", "history-commands", "commands"]) commandEntries(id, []);
@@ -983,7 +1097,10 @@ function connect() {
     render(report);
     // Only history reports resolve a live terminal's managed recording.
     if (restore && report.commands) {
-      openSession(restore, false);
+      // An earlier build stored one recording as plain text.
+      let saved = [restore];
+      try { saved = [JSON.parse(restore)].flat(); } catch {}
+      for (const [index, recording] of saved.entries()) openSession(String(recording), false, null, index > 0);
       restore = null;
     }
     if (report.commands) refreshDetails();
@@ -1004,12 +1121,14 @@ function replayPath(recording) {
 }
 
 // Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
-function showInReplay(recording, ms, play = false, row = null) {
+function showInReplay(recording, ms, play = false, row = null, fresh = true) {
+  const state = replays.get(recording);
   // A live recording has grown since it was fetched, so playing it fetches it again.
-  if (replay?.recording === recording && (ms === null || ms <= replay.fetched) && !(play && activeRecording(recording))) {
-    if (replay.player) return seekReplay(ms, play, row);
-    if (!replay.failed) {
-      Object.assign(replay, { at: ms ?? replay.at, play: replay.play || play, row: row ?? replay.row });
+  if (state && !state.shell && (ms === null || ms <= state.fetched) && !(fresh && play && activeRecording(recording))) {
+    focusReplay(recording);
+    if (state.player) return seekReplay(state, ms, play, row);
+    if (!state.failed) {
+      Object.assign(state, { at: ms ?? state.at, play: state.play || play, row: row ?? state.row });
       return;
     }
     // A failed load is retried only when asked to play, since it may have streamed the size limit.
@@ -1018,10 +1137,69 @@ function showInReplay(recording, ms, play = false, row = null) {
   return loadReplay(recording, ms, play, row);
 }
 
-async function loadReplay(recording, at, play, row) {
-  stopReplay();
-  const current = replay = { recording, at, play, row, abort: new AbortController(), fetched: Date.now() };
-  label("replay-status", "Loading retained recording…");
+// Bring one session's replay to the front. The others pause where they are.
+function focusReplay(recording) {
+  for (const [name, state] of replays) {
+    const front = name === recording;
+    if (!front && !state.box.hidden) state.player?.pause();
+    state.box.hidden = !front;
+    state.tab.setAttribute("aria-pressed", String(front));
+  }
+  replay = replays.get(recording) ?? null;
+  label("replay-status", replay?.note ?? "");
+  if (!replay) markPlaying(null);
+}
+
+// A replay's status shows while it is the one in front.
+function replayNote(state, note) {
+  state.note = note;
+  if (replay === state) label("replay-status", note);
+}
+
+// Bring a session's replay to the front, fetching it if it has only its tab so far.
+function wantReplay(recording) {
+  return replays.get(recording)?.shell ? showInReplay(recording, null) : focusReplay(recording);
+}
+
+// A session's tab and player box, made once and kept through reloads of its cast.
+function replayShell(recording) {
+  const known = replays.get(recording);
+  if (known) return known;
+  const box = Object.assign(document.createElement("div"), { className: "player-box", hidden: true });
+  const tab = Object.assign(button(watched.find(terminal => terminal.recording === recording)?.title ?? recording, () => {
+    stopStream();
+    wantReplay(recording);
+  }), { className: "" });
+  tab.setAttribute("aria-pressed", "false");
+  byId("player-frame").append(box);
+  byId("replay-tabs").append(tab);
+  stretch.observe(box);
+  const shell = { recording, box, tab, shell: true, abort: new AbortController() };
+  replays.set(recording, shell);
+  return shell;
+}
+
+// Stop a replay's fetch and player, leaving its tab and box.
+function haltReplay(state) {
+  state.abort.abort();
+  clearInterval(state.watch);
+  state.player?.dispose();
+  if (state.terminal) stretch.unobserve(state.terminal);
+  state.box.replaceChildren();
+}
+
+function loadReplay(recording, at, play, row) {
+  const { box, tab } = replayShell(recording);
+  haltReplay(replays.get(recording));
+  const current = { recording, at, play, row, box, tab, abort: new AbortController(), fetched: Date.now() };
+  replays.set(recording, current);
+  focusReplay(recording);
+  replayNote(current, "Loading retained recording…");
+  return current.ready = fillReplay(current);
+}
+
+async function fillReplay(current) {
+  const { recording, box } = current;
   try {
     const response = await fetch(replayPath(recording), {
       headers: { "X-Ttx-Access": key }, signal: current.abort.signal, cache: "no-store",
@@ -1033,7 +1211,7 @@ async function loadReplay(recording, at, play, row) {
     // Command times come from the server, so staleness is judged on its clock.
     current.fetched = Date.parse(response.headers.get("Date")) || current.fetched;
     const lines = (await response.text()).split(/(?<=\n)/);
-    if (replay !== current) return;
+    if (replays.get(recording) !== current) return;
     current.base = JSON.parse(lines[0]).timestamp;
     // Repeat the player's idle compression so cast moments map onto its timeline.
     current.times = [];
@@ -1053,7 +1231,7 @@ async function loadReplay(recording, at, play, row) {
       if (/^\[[^,]*,\s*"m"/.test(line)) marks.push([time - trimmed, JSON.parse(line)[2], null]);
     }
     // Passing markers drops the cast's own, so they are merged with one per loaded command.
-    for (const item of terminalPage?.rows() ?? []) {
+    for (const item of tapeRows()) {
       const time = item.recording === recording ? castTime(current, item.started_ms) : null;
       if (time !== null) marks.push([time, item.command ?? "", invocation(item)]);
     }
@@ -1064,11 +1242,11 @@ async function loadReplay(recording, at, play, row) {
       if (!claimed.has(time)) marks.push([time, "command", null]);
     }
     marks.sort((a, b) => a[0] - b[0]);
-    current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, byId("player"), {
+    current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, box, {
       controls: true, fit: "both", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
-    const terminal = byId("player").querySelector(".ap-player");
-    if (terminal) stretch.observe(terminal);
+    current.terminal = box.querySelector(".ap-player");
+    if (current.terminal) stretch.observe(current.terminal);
     // Follow the replay wherever it is played or dragged to, and show its command in the list.
     // Rows loaded since the replay opened are placed as they are first seen.
     const placed = new Map();
@@ -1076,7 +1254,7 @@ async function loadReplay(recording, at, play, row) {
       const time = await current.player.getCurrentTime();
       if (replay !== current) return;
       let at = null;
-      for (const item of terminalPage?.rows() ?? []) {
+      for (const item of tapeRows()) {
         const row = invocation(item);
         if (!placed.has(row)) placed.set(row, item.recording === recording ? castTime(current, item.started_ms) : null);
         const start = placed.get(row);
@@ -1085,15 +1263,15 @@ async function loadReplay(recording, at, play, row) {
       }
       if (at) markPlaying(at[1]);
     }, 400);
-    label("replay-status", "");
-    await seekReplay(current.at ?? 0, current.play, current.row);
+    replayNote(current, "");
+    await seekReplay(current, current.at ?? 0, current.play, current.row);
   } catch (error) {
-    if (replay !== current) return;
+    if (replays.get(recording) !== current) return;
     clearInterval(current.watch);
     current.player?.dispose();
     current.player = null;
     current.failed = true;
-    label("replay-status", error.message);
+    replayNote(current, error.message);
   }
 }
 
@@ -1123,17 +1301,60 @@ function castTime({ base, times, cuts, starts }, ms) {
   return Math.max(0, times[event] - cuts[event] - .001);
 }
 
-async function seekReplay(ms, play, row = null) {
-  const { player } = replay;
-  const time = ms === 0 ? 0 : ms === null ? null : castTime(replay, ms);
-  if (ms && time === null) label("replay-status", "The retained recording does not cover this moment.");
-  else label("replay-status", "");
+async function seekReplay(state, ms, play, row = null) {
+  const { player } = state;
+  const time = ms === 0 ? 0 : ms === null ? null : castTime(state, ms);
+  replayNote(state, ms && time === null ? "The retained recording does not cover this moment." : "");
   if (time !== null) {
     await player.seek(time);
-    replay.chosen = row;
-    markPlaying(row);
+    state.chosen = row;
+    if (replay === state) markPlaying(row);
   }
-  if (play && replay?.player === player) await player.play();
+  // Only the replay in front plays.
+  if (play && replay === state && state.player === player) await player.play();
+}
+
+function stopStream() {
+  streaming = null;
+  label("stream-play", "Play commands");
+}
+
+// Play the listed commands in order, oldest first, each in its own session's replay.
+async function playStream() {
+  if (streaming) {
+    stopStream();
+    return replay?.player?.pause();
+  }
+  const token = streaming = {};
+  label("stream-play", "Stop commands");
+  const rows = tapeRows().toReversed();
+  const on = byId("terminal-commands").querySelector("[aria-current]")?.dataset.invocation;
+  for (const item of rows.slice(Math.max(0, rows.findIndex(item => invocation(item) === on)))) {
+    // Anything the viewer does to the replays or the sessions ends the run before it acts again.
+    if (streaming !== token) return;
+    // A session that left the view, or whose replay failed, is passed over.
+    if (!watched.some(terminal => terminal.recording === item.recording) || replays.get(item.recording)?.failed) continue;
+    await showInReplay(item.recording, item.started_ms, true, invocation(item), false);
+    await replays.get(item.recording)?.ready;
+    const state = replays.get(item.recording);
+    if (streaming !== token) return;
+    if (!state?.player) continue;
+    const start = await state.player.getCurrentTime();
+    // Its turn ends at this session's next command, or shortly after its own end.
+    const end = Math.min(state.marks.find(mark => mark[0] > start + .01)?.[0] ?? Infinity,
+      start + (item.ended_ms == null ? 5 : (item.ended_ms - item.started_ms) / 1000 + 1));
+    // A replay the viewer paused, or one that ran out, stops advancing: move on.
+    for (let still = 0, last = start; streaming === token && replay === state && still < 6;) {
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const time = await state.player.getCurrentTime();
+      if (time >= end) break;
+      still = time === last ? still + 1 : 0;
+      last = time;
+    }
+  }
+  if (streaming !== token) return;
+  stopStream();
+  replay?.player?.pause();
 }
 
 function markPlaying(key) {
@@ -1149,11 +1370,11 @@ function markPlaying(key) {
 // The player keeps the terminal's shape, which leaves a short wide pane mostly empty.
 // Stretch it sideways so the terminal always spans the pane.
 const stretch = new ResizeObserver(() => {
-  const box = byId("player");
-  const terminal = box.querySelector(".ap-player");
-  box.style.transform = terminal?.offsetWidth ? `scaleX(${box.clientWidth / terminal.offsetWidth})` : "";
+  for (const box of document.querySelectorAll(".player-box")) {
+    const terminal = box.querySelector(".ap-player");
+    box.style.transform = terminal?.offsetWidth ? `scaleX(${box.clientWidth / terminal.offsetWidth})` : "";
+  }
 });
-stretch.observe(byId("player"));
 
 // The replay's height and zoom are the viewer's own, so they stay in this browser.
 function replayView(change = {}) {
@@ -1170,14 +1391,15 @@ function replayView(change = {}) {
   return view;
 }
 
-function stopReplay() {
-  replay?.abort.abort();
-  clearInterval(replay?.watch);
-  replay?.player?.dispose();
-  replay = null;
-  byId("player").replaceChildren();
-  label("replay-status", "");
-  markPlaying(null);
+function stopReplay(recording) {
+  const state = replays.get(recording);
+  if (!state) return;
+  haltReplay(state);
+  stretch.unobserve(state.box);
+  state.box.remove();
+  state.tab.remove();
+  replays.delete(recording);
+  if (replay === state) wantReplay(replays.keys().next().value);
 }
 
 byId("sign-in").addEventListener("click", async () => {
@@ -1242,16 +1464,8 @@ for (const input of [raw, text]) input.addEventListener("input", () => {
 byId("confirm").addEventListener("change", controls);
 byId("reset").addEventListener("click", fill);
 byId("refresh").addEventListener("click", refresh);
-byId("close-terminal").addEventListener("click", () => {
-  activeTerminal = terminalPage = null;
-  terminalRequest++;
-  stopReplay();
-  byId("terminal-detail").hidden = true;
-  commandEntries("terminal-commands", []);
-  try { sessionStorage.removeItem(openKey); } catch {}
-  byId("session-placeholder").hidden = false;
-  markSession();
-});
+byId("close-terminal").addEventListener("click", closeSessions);
+byId("stream-play").addEventListener("click", playStream);
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
 document.addEventListener("keydown", (event) => {
@@ -1318,7 +1532,10 @@ byId("clear-search").addEventListener("click", () => {
   searchHistory("");
   byId("search-query").focus();
 });
-byId("terminal-replay").addEventListener("click", () => showInReplay(activeTerminal.recording, 0, true));
+byId("terminal-replay").addEventListener("click", () => {
+  stopStream();
+  showInReplay(replay?.recording ?? watched[0].recording, 0, true);
+});
 window.addEventListener("pagehide", () => {
   clearTimeout(reconnect);
   const connection = socket;

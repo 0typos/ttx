@@ -120,6 +120,7 @@
               <section id="replay" aria-labelledby="replay-title">
                 <div class="section-heading">
                   <h3 id="replay-title">Replay</h3>
+                  <div id="replay-tabs" role="group" aria-label="Session replays"></div>
                   <p id="replay-status" class="meta" role="status"></p>
                   <div class="toolbar">
                     <label class="meta">Height <input id="replay-share" type="range" min="15" max="85" value="33"></label>
@@ -127,9 +128,10 @@
                     <button id="zoom-fit" class="secondary" type="button" aria-label="Fit the replay to its pane">Fit</button>
                     <button id="zoom-in" class="secondary" type="button" aria-label="Zoom in">+</button>
                     <button id="terminal-replay" class="secondary" type="button">Play from start</button>
+                    <button id="stream-play" class="secondary" type="button">Play commands</button>
                   </div>
                 </div>
-                <div id="player-frame"><div id="player"></div></div>
+                <div id="player-frame"></div>
               </section>
             </div>
           </section>
