@@ -139,6 +139,17 @@ for page reloads for up to eight hours. Browser tab duplication or restore
 can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
 the launcher ends all its sessions.
 
+To reach it from another device, put a TLS reverse proxy in front and name
+the address it serves: `sudo ttx dashboard --port 18792 --origin
+https://ttx.example.net`. The dashboard still listens only on loopback and
+then answers only requests that name that origin. Point the proxy at
+`127.0.0.1`, not `localhost`, and keep the dashboard running as a service:
+while it is stopped, any local user can take the port and be served under
+that name. Sign-in is unchanged, so reading anything still needs a code
+approved by root on this host. Anyone the proxy admits can, however, use up
+the sign-in and live-update slots and keep others out, so admit only
+networks you trust.
+
 The dashboard shows active terminals, recent indexed commands and capture
 notices, effective retention targets, and storage measurements. Open
 **Daemon startup options** to see the configured capture pins, indexer, and

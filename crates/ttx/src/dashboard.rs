@@ -66,27 +66,62 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Read the fixed port and the public origin a reverse proxy serves the dashboard under.
+fn listen(mut args: &[String]) -> anyhow::Result<(u16, Option<String>)> {
+    const USAGE: &str = "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME]";
+    let (mut port, mut origin) = (0, None);
+    while let [flag, value, rest @ ..] = args {
+        match flag.as_str() {
+            "--port" => port = value.parse().map_err(|_| anyhow::anyhow!(USAGE))?,
+            // Only TLS may carry the session capability beyond this host.
+            "--origin"
+                if value.strip_prefix("https://").is_some_and(|name| {
+                    // Browsers send the name lowercase and without the default port.
+                    !name.is_empty()
+                        && !name.ends_with('.')
+                        && name.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b)
+                        })
+                }) =>
+            {
+                origin = Some(value.clone());
+            }
+            _ => anyhow::bail!(USAGE),
+        }
+        args = rest;
+    }
+    // The proxy needs a port it can be told in advance.
+    anyhow::ensure!(args.is_empty() && (origin.is_none() || port != 0), USAGE);
+    Ok((port, origin))
+}
+
 /// Start the loopback dashboard, preserving the original approval subcommand.
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args {
         [verb, rest @ ..] if verb == "approve" => return approve(rest),
         [help] if help == "--help" => {
-            println!("usage: sudo ttx dashboard | sudo ttx approve CODE [--manage-retention]");
+            println!(
+                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx approve CODE [--manage-retention]"
+            );
             return Ok(());
         }
-        [] => {}
-        _ => anyhow::bail!("usage: sudo ttx dashboard"),
+        _ => {}
     }
+    let (port, public) = listen(args)?;
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "usage: sudo ttx dashboard");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let address = listener.local_addr()?;
-        let host = address.to_string();
-        let origin = format!("http://{host}");
+        // Behind a proxy the browser names the public origin, and only that one is served.
+        let origin = public.unwrap_or_else(|| format!("http://{address}"));
+        let host = origin
+            .split_once("://")
+            .map_or("", |(_, host)| host)
+            .to_owned();
         let port = address.port();
         let (directory, approvals) = login::SocketDir::bind(port)?;
         let executable = std::env::current_exe()?;
@@ -166,8 +201,11 @@ fn router(state: Arc<Dashboard>) -> Router {
             headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
             headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+            if state.origin.starts_with("https://") {
+                headers.insert(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000".parse().unwrap());
+            }
             headers.insert(header::CONTENT_SECURITY_POLICY,
-                format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' ws://{}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.host).parse().unwrap());
+                format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' {}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.origin.replacen("http", "ws", 1)).parse().unwrap());
             response
         }))
         .with_state(state)
@@ -617,6 +655,31 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use tower::ServiceExt;
+
+    #[test]
+    fn a_public_origin_must_be_a_bare_https_name() {
+        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(listen(&[]).unwrap(), (0, None));
+        assert_eq!(
+            listen(&args(&["--origin", "https://a-1.example", "--port", "9"])).unwrap(),
+            (9, Some("https://a-1.example".into()))
+        );
+        for bad in [
+            &["--origin", "http://a.example", "--port", "9"][..],
+            &["--origin", "https://", "--port", "9"],
+            &["--origin", "https://a.example/x", "--port", "9"],
+            &["--origin", "https://a b", "--port", "9"],
+            &["--origin", "https://A.example", "--port", "9"],
+            &["--origin", "https://a.example:443", "--port", "9"],
+            &["--origin", "https://a.example.", "--port", "9"],
+            &["--origin", "https://a.example"],
+            &["--port", "x"],
+            &["--port"],
+            &["extra"],
+        ] {
+            assert!(listen(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
 
     #[tokio::test]
     async fn access_needs_the_capability_exact_host_and_mutation_origin() {

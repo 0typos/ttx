@@ -56,7 +56,8 @@ The fleet phase and deferred features remain tracked below and in
 
 ### Local operator dashboard
 
-`ttx dashboard` uses the existing Unix socket and serves only loopback. A
+`ttx dashboard` uses the existing Unix socket and serves only loopback;
+`--port` and `--origin` let a TLS reverse proxy publish it under one name. A
 root operator approves a browser challenge over a private Unix socket.
 Monitoring and retention management are separate approval scopes. The
 tab displays session and command activity, capture notices,

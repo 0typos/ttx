@@ -1065,7 +1065,7 @@ function connect() {
   label("connection", "Connecting…");
   byId("connection").dataset.state = "pending";
   socket?.close();
-  const connection = new WebSocket(`ws://${location.host}/api/events`);
+  const connection = new WebSocket(`${location.origin.replace("http", "ws")}/api/events`);
   socket = connection;
   connection.addEventListener("open", () => {
     if (socket === connection && key) connection.send(key);

@@ -105,6 +105,8 @@ pub struct SocketDir(PathBuf);
 impl SocketDir {
     pub fn bind(port: u16) -> io::Result<(Self, UnixListener)> {
         let directory = socket_dir(port);
+        // The caller holds the port, so a directory left by a killed launcher has no owner.
+        clear(&directory);
         DirBuilder::new().mode(0o700).create(&directory)?;
         let owned = Self(directory);
         let socket = UnixListener::bind(owned.0.join("approve.sock"))?;
@@ -121,10 +123,15 @@ impl SocketDir {
 
 impl Drop for SocketDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("ttx"));
-        let _ = fs::remove_file(self.0.join("approve.sock"));
-        let _ = fs::remove_dir(&self.0);
+        clear(&self.0);
     }
+}
+
+/// Remove the launcher link, the socket and the directory, leaving anything else in place.
+fn clear(directory: &Path) {
+    let _ = fs::remove_file(directory.join("ttx"));
+    let _ = fs::remove_file(directory.join("approve.sock"));
+    let _ = fs::remove_dir(directory);
 }
 
 fn split_code(code: &str) -> anyhow::Result<(u16, &str)> {
