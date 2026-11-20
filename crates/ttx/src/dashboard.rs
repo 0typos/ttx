@@ -19,7 +19,8 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use ttx_api::v1::{
     GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetRetentionRequest,
-    StoreCommand, WatchCommandsRequest, WatchHealthRequest, ttxd_client::TtxdClient,
+    StoreCommand, WatchCommandsRequest, WatchHealthRequest, WatchObservedLiveRequest,
+    ttxd_client::TtxdClient,
 };
 use ttx_id::Id;
 
@@ -34,6 +35,7 @@ struct Dashboard {
     requests: tokio::sync::Semaphore,
     command_epoch: AtomicU64,
     sockets: Arc<tokio::sync::Semaphore>,
+    lives: Arc<tokio::sync::Semaphore>,
     replays: Arc<tokio::sync::Semaphore>,
 }
 
@@ -142,6 +144,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(4),
             sockets: Arc::new(tokio::sync::Semaphore::new(4)),
+            // The daemon lets root follow two terminals at once.
+            lives: Arc::new(tokio::sync::Semaphore::new(2)),
             replays: Arc::new(tokio::sync::Semaphore::new(2)),
         });
         tokio::spawn(watch_command_index(Arc::clone(&state)));
@@ -183,6 +187,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         }))
         .route("/api/status", get(status))
         .route("/api/events", get(events))
+        .route("/api/live/{id}", get(live))
         .route("/api/history", get(history::commands))
         .route("/api/recordings", get(history::recordings))
         .route("/api/sessions", get(history::sessions))
@@ -224,7 +229,9 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
         return next.run(request).await;
     }
     let path = request.uri().path();
-    if (request.method() != Method::GET || path == "/api/events")
+    // A browser cannot put the capability in a WebSocket's headers: it is the first message.
+    let socket = path == "/api/events" || path.starts_with("/api/live/");
+    if (request.method() != Method::GET || socket)
         && headers
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok())
@@ -232,7 +239,7 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if path == "/api/events" {
+    if socket {
         return next.run(request).await;
     }
     let Ok(_request) = state.requests.try_acquire() else {
@@ -395,6 +402,99 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
                 break;
             }
             last = Some(report);
+        }
+    }
+}
+
+/// Follow a running terminal's output after middleware verifies its Host and Origin.
+async fn live(
+    State(state): State<Arc<Dashboard>>,
+    Path(id): Path<String>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Ok(id) = id.parse::<Id>() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(slot) = Arc::clone(&state.lives).try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    upgrade
+        .max_message_size(128)
+        .max_frame_size(128)
+        .on_upgrade(move |mut socket| async move {
+            let _slot = slot;
+            let reason = stream_live(&state, &mut socket, id).await;
+            // A close reason holds 123 bytes at most.
+            let reason: String = reason.chars().take(100).collect();
+            let _ = send_event(
+                &mut socket,
+                Message::Close(Some(CloseFrame {
+                    code: close_code::NORMAL,
+                    reason: reason.into(),
+                })),
+            )
+            .await;
+        })
+}
+
+/// Pass the daemon's live output to the browser until either side ends. The
+/// daemon drops a watcher that falls behind, so a slow browser holds nothing back.
+async fn stream_live(state: &Dashboard, socket: &mut WebSocket, id: Id) -> String {
+    let secret = match tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {
+        Ok(Some(Ok(Message::Text(secret)))) => secret,
+        _ => return "Sign in to watch live".into(),
+    };
+    let expired = || state.scope(secret.as_bytes()).is_none();
+    if expired() {
+        return "Dashboard session expired".into();
+    }
+    let opened = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut daemon = crate::client::connect().await?;
+        let request = WatchObservedLiveRequest {
+            recording: id.to_bytes().to_vec(),
+        };
+        Ok::<_, anyhow::Error>(daemon.watch_observed_live(request).await?.into_inner())
+    })
+    .await;
+    let mut output = match opened {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return error
+                .downcast_ref::<tonic::Status>()
+                .map_or_else(|| error.to_string(), |status| status.message().to_owned());
+        }
+        Err(_) => return "ttxd did not respond".into(),
+    };
+    // From here on nothing the terminal writes is missed: the browser joins its history to this.
+    if !send_event(socket, Message::Text("following".into())).await {
+        return String::new();
+    }
+    // A quiet terminal still has its viewer's approval and connection checked.
+    let mut ticks = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            frame = socket.recv() => match frame {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => return String::new(),
+            },
+            _ = ticks.tick() => {
+                if expired() {
+                    return "Dashboard session expired".into();
+                }
+                if !send_event(socket, Message::Ping(Vec::new().into())).await {
+                    return String::new();
+                }
+            }
+            chunk = output.message() => match chunk {
+                Ok(Some(_)) if expired() => return "Dashboard session expired".into(),
+                Ok(Some(chunk)) => {
+                    if !send_event(socket, Message::Binary(chunk.data.into())).await {
+                        return String::new();
+                    }
+                }
+                Ok(None) => return "The terminal has ended".into(),
+                Err(status) => return status.message().to_owned(),
+            },
         }
     }
 }
@@ -703,6 +803,7 @@ mod tests {
             command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(1),
             sockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            lives: Arc::new(tokio::sync::Semaphore::new(1)),
             replays: Arc::new(tokio::sync::Semaphore::new(1)),
         }));
         let pending_path = format!("/api/login/{pending}");
@@ -797,12 +898,19 @@ mod tests {
             command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(1),
             sockets: Arc::new(tokio::sync::Semaphore::new(2)),
+            lives: Arc::new(tokio::sync::Semaphore::new(1)),
             replays: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         let app = router(Arc::clone(&state));
         let server = tokio::spawn(async { axum::serve(tcp, app).await });
         let endpoint = format!("ws://{addr}/api/events");
-        for origin in [None, Some("http://example.test")] {
+        let live = format!("ws://{addr}/api/live/{}", Id::now());
+        for (endpoint, origin) in [
+            (&endpoint, None),
+            (&endpoint, Some("http://example.test")),
+            (&live, None),
+            (&live, Some("http://example.test")),
+        ] {
             let mut request = endpoint.as_str().into_client_request().unwrap();
             if let Some(origin) = origin {
                 request
@@ -815,6 +923,20 @@ mod tests {
                 if response.status() == StatusCode::FORBIDDEN)
             );
         }
+        // A login nobody approved is told so before the daemon is asked for anything.
+        let mut request = live.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, state.origin.parse().unwrap());
+        let (mut refused, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        refused
+            .send(ClientMessage::Text(pending.clone().into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused.next().await.unwrap().unwrap(), ClientMessage::Close(Some(frame))
+            if frame.reason == "Dashboard session expired")
+        );
         let mut request = endpoint.into_client_request().unwrap();
         request
             .headers_mut()

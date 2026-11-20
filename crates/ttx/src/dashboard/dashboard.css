@@ -189,6 +189,7 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 #replay-tabs { display: flex; gap: .25rem; min-width: 0; overflow-x: auto; }
 #replay-tabs button { min-height: 1.7rem; padding: .1rem .6rem; font: .78rem var(--mono); color: var(--muted); background: transparent; border-color: var(--stroke); border-radius: 0; white-space: nowrap; }
 #replay-tabs [aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
+#replay-live[aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
 .command-session { margin-inline-end: .5rem; padding: 0 .35rem; color: var(--base); background: var(--muted); font-weight: 650; }
 /* The command the replay is on. */
 .command-entry[aria-current] .command-head { background: color-mix(in srgb, var(--magenta) 22%, var(--base)); outline: 1px solid var(--magenta); outline-offset: -1px; }

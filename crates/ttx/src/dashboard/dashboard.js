@@ -1123,8 +1123,10 @@ function replayPath(recording) {
 // Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
 function showInReplay(recording, ms, play = false, row = null, fresh = true) {
   const state = replays.get(recording);
+  // Reading a command's output does not leave a live view; asking to play does.
+  if (state?.live && !play) return focusReplay(recording);
   // A live recording has grown since it was fetched, so playing it fetches it again.
-  if (state && !state.shell && (ms === null || ms <= state.fetched) && !(fresh && play && activeRecording(recording))) {
+  if (state && !state.shell && !state.following && (ms === null || ms <= state.fetched) && !(fresh && play && activeRecording(recording))) {
     focusReplay(recording);
     if (state.player) return seekReplay(state, ms, play, row);
     if (!state.failed) {
@@ -1147,6 +1149,7 @@ function focusReplay(recording) {
   }
   replay = replays.get(recording) ?? null;
   label("replay-status", replay?.note ?? "");
+  byId("replay-live").setAttribute("aria-pressed", String(Boolean(replay?.live)));
   if (!replay) markPlaying(null);
 }
 
@@ -1182,6 +1185,7 @@ function replayShell(recording) {
 // Stop a replay's fetch and player, leaving its tab and box.
 function haltReplay(state) {
   state.abort.abort();
+  state.socket?.close();
   clearInterval(state.watch);
   state.player?.dispose();
   if (state.terminal) stretch.unobserve(state.terminal);
@@ -1273,6 +1277,115 @@ async function fillReplay(current) {
     current.failed = true;
     replayNote(current, error.message);
   }
+}
+
+// How much of a session's earlier output a live view draws before following it.
+// shortcut: the screen is rebuilt from this tail alone, so state set earlier (colours, an
+// alternate screen) can be missing until the terminal redraws, and the whole cast is fetched
+// to find it, so a session past the replay limit cannot be joined. The join is by matching
+// text, which repeats or drops a little when the same output recurs at the seam. Upgrade
+// when ttxd can export from a position and say where its live stream begins.
+const liveTail = 512 << 10;
+
+// The length of the longest end of `past` that `next` begins with.
+function overlap(past, next) {
+  const text = `${next}￿${past.slice(-next.length)}`;
+  const reach = new Int32Array(text.length);
+  for (let at = 1, same = 0; at < text.length; at++) {
+    while (same && text[at] !== text[same]) same = reach[same - 1];
+    if (text[at] === text[same]) same++;
+    reach[at] = same;
+  }
+  return reach.at(-1) ?? 0;
+}
+
+// Follow a running session as it is written: its recent output, then each byte as it arrives.
+function showLive(recording) {
+  const terminal = activeRecording(recording);
+  const { box, tab } = replayShell(recording);
+  if (!terminal) {
+    focusReplay(recording);
+    return label("replay-status", "This session is not running now. Its replay is still available.");
+  }
+  haltReplay(replays.get(recording));
+  const current = { recording, box, tab, abort: new AbortController(), fetched: Date.now(), following: true, live: true };
+  replays.set(recording, current);
+  stopStream();
+  focusReplay(recording);
+  replayNote(current, "Joining the live session…");
+  const socket = current.socket = new WebSocket(`${location.origin.replace("http", "ws")}/api/live/${terminal.recording}`);
+  socket.binaryType = "arraybuffer";
+  const decoder = new TextDecoder();
+  // Output that arrives before the retained part is drawn waits here.
+  let waiting = "";
+  let feed = null;
+  let following;
+  const subscribed = new Promise(resolve => following = resolve);
+  socket.addEventListener("open", () => socket.send(key));
+  socket.addEventListener("message", event => {
+    // The one text message says the daemon is now passing on everything the terminal writes.
+    if (typeof event.data === "string") return following();
+    const text = decoder.decode(event.data, { stream: true });
+    if (feed) feed(text); else waiting += text;
+  });
+  socket.addEventListener("close", event => {
+    if (replays.get(recording) !== current) return;
+    current.live = false;
+    if (!current.player) current.abort.abort();
+    if (replay === current) byId("replay-live").setAttribute("aria-pressed", "false");
+    if (!current.failed) replayNote(current, `Live view ended. ${event.reason || "The connection closed."}`);
+  });
+  current.ready = (async () => {
+    try {
+      // The daemon writes a recording out every second: wait for what preceded the stream.
+      await subscribed;
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      // The same capture the socket follows: a managed session's own copy lags it by seconds.
+      const response = await fetch(replayPath(terminal.recording), {
+        headers: { "X-Ttx-Access": key }, signal: current.abort.signal, cache: "no-store",
+      });
+      if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+      const lines = (await response.text()).split("\n");
+      if (replays.get(recording) !== current) return;
+      const header = JSON.parse(lines[0]);
+      let [cols, rows] = [header.width, header.height];
+      let past = "";
+      for (const line of lines.slice(1)) {
+        if (!line) continue;
+        const [, kind, data] = JSON.parse(line);
+        if (kind === "o") past += data;
+        else if (kind === "r") [cols, rows] = data.split("x").map(Number);
+      }
+      current.player = AsciinemaPlayer.create(({ dispatch }) => ({
+        init() {
+          // What the socket already delivered may also be at the end of the retained part.
+          const fresh = waiting.slice(overlap(past, waiting));
+          if (past.length > liveTail) {
+            const line = past.indexOf("\n", past.length - liveTail);
+            past = `\u001bc${past.slice(line < 0 ? past.length - liveTail : line + 1)}`;
+          }
+          dispatch("reset", { size: { cols, rows } });
+          dispatch("output", past + fresh);
+          feed = text => dispatch("output", text);
+        },
+        play() {
+          dispatch("play");
+          dispatch("playing");
+          return true;
+        },
+        stop() {},
+        getTiming: () => ({ time: null, rate: 0 }),
+      }), box, { controls: false, fit: "both", autoPlay: true });
+      current.terminal = box.querySelector(".ap-player");
+      if (current.terminal) stretch.observe(current.terminal);
+      if (current.live) replayNote(current, "Live");
+    } catch (error) {
+      if (replays.get(recording) !== current || error.name === "AbortError") return;
+      current.failed = true;
+      socket.close();
+      replayNote(current, error.message);
+    }
+  })();
 }
 
 // Player seconds for a wall-clock moment, or null when the cast does not cover it.
@@ -1528,6 +1641,12 @@ byId("clear-search").addEventListener("click", () => {
   byId("search-query").value = "";
   searchHistory("");
   byId("search-query").focus();
+});
+byId("replay-live").addEventListener("click", () => {
+  const recording = replay?.recording ?? watched[0]?.recording;
+  if (!recording) return;
+  if (replay?.live) loadReplay(recording, null, false, null);
+  else showLive(recording);
 });
 byId("terminal-replay").addEventListener("click", () => {
   stopStream();

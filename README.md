@@ -189,7 +189,12 @@ longer runs and coloured by exit state. Click a bar to jump to its
 command, or filter the tape to failed or still-open commands. An open
 live session follows foreground activity over the WebSocket and refreshes
 history when the index commits new entries, about a second after a
-terminal speaks. A
+terminal speaks. **Live** in the replay pane follows a running session as
+it is written: it draws the recent output, then each byte as the daemon
+sees it. The terminal keeps the size it had when you joined, two
+sessions can be followed at once (fewer while `ttx attach --observed` is
+in use), and a session too large to replay in the browser cannot be
+joined. A
 reload reopens the session you were reading.
 
 Press `j` and `k` to move between commands, `Enter` to fold one, and `/`
