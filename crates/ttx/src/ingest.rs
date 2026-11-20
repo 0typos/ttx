@@ -1411,14 +1411,17 @@ impl Session {
                 Reader::open_at(seg, offset).with_context(|| format!("open {}", seg.display()))?;
             offset = 0;
             let segment = reader.stream();
-            if self.torn
+            // A torn tail is a gap only once another segment follows it. Read
+            // again where it tore, the writer may have finished the frame.
+            let retried = self.at.as_ref().is_some_and(|(at, _)| at == seg);
+            if (self.torn && !retried)
                 || self.last_segment.is_some_and(|previous| {
                     expired.iter().any(|id| (previous..segment).contains(id))
                 })
             {
                 self.evidence_gap();
-                self.torn = false;
             }
+            self.torn = false;
             self.last_segment = Some(segment);
             loop {
                 let frame_at = reader.offset();
@@ -2394,6 +2397,42 @@ mod tests {
             host.facts[&new.to_string()].as_slice(),
             [(5, Fact::Exec { .. })]
         ));
+    }
+
+    #[test]
+    fn a_frame_caught_half_written_is_read_whole_on_the_next_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminal = Id::now().to_string();
+        let t = dir.path().join(&terminal);
+        fs::create_dir_all(&t).expect("mkdir");
+        let a = t.join(format!("{}.seg", Id::now()));
+        let mut w = ttx_log::Writer::create(&a, Id::now()).expect("segment");
+        w.append(&output(
+            1,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07building\r\n",
+        ))
+        .expect("append");
+        w.sync().expect("sync");
+        let first = usize::try_from(fs::metadata(&a).expect("metadata").len()).expect("length");
+        w.append(&output(2, b"done\r\n\x1b]133;D;0\x07"))
+            .expect("append");
+        w.sync().expect("sync");
+        let whole = fs::read(&a).expect("segment bytes");
+
+        // The writer's buffer spilled the start of the second frame ahead of its payload.
+        fs::write(&a, &whole[..first + 8]).expect("torn segment");
+        let mut s = Session::new(&terminal).expect("session");
+        s.feed(std::slice::from_ref(&a), &[], &[])
+            .expect("feed the torn tail");
+        fs::write(&a, &whole).expect("whole segment");
+        s.feed(std::slice::from_ref(&a), &[], &[])
+            .expect("feed the finished frame");
+        let passes = s.finish(&[]).expect("finish");
+
+        let once = render(&terminal, std::slice::from_ref(&a), &[], &[], &[]).expect("once");
+        assert_eq!(passes.commands, once.commands);
+        assert_eq!(once.commands.len(), 1);
+        assert_eq!(once.commands[0].exit, Some(0));
     }
 
     #[test]

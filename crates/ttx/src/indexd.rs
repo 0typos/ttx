@@ -8,6 +8,10 @@
 //! `rendered` watermark retention reads, and loads the root index at
 //! `<data>/index.sqlite`: records from segments whose raw expired as the
 //! log holds them, the rest as derived now, assertions applied to both.
+//!
+//! A pass follows soon after a recording grows, so a command is searchable
+//! within seconds, and otherwise once a minute for what leaves no bytes
+//! behind (assertions, releases, expiry of derived text).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -23,7 +27,14 @@ use ttx_log::segment_id;
 use crate::ingest::{self, Session};
 use crate::textlog::TextLog;
 
+/// The longest wait between passes, when no recording has grown.
 const EVERY: Duration = Duration::from_secs(60);
+/// The shortest wait between passes, however busy the terminals are. A
+/// slow pass waits ten times its own length instead, so a chatty terminal
+/// costs the indexer a tenth of a core at most.
+const SOONEST: Duration = Duration::from_secs(3);
+/// How often a waiting indexer looks for growth.
+const LOOK: Duration = Duration::from_secs(1);
 /// A terminal quiet this long is dropped from memory; if it speaks again
 /// its retained raw is replayed, and the log keeps what it had.
 const IDLE: Duration = Duration::from_secs(600);
@@ -49,11 +60,41 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut idx = ingest::open(&db)?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
     loop {
+        // Measured first, so bytes that land during the pass bring the next one.
+        let seen = written(&data);
+        let started = Instant::now();
         if let Err(e) = pass(&data, &db, &mut idx, &mut open) {
             eprintln!("ttx indexd: {e:#}");
         }
-        std::thread::sleep(EVERY);
+        let waiting = Instant::now();
+        std::thread::sleep(SOONEST.max(started.elapsed() * 10));
+        while waiting.elapsed() < EVERY && written(&data) == seen {
+            std::thread::sleep(LOOK);
+        }
     }
+}
+
+/// Every recording directory in the store: observed terminals, then each uid's owned ones.
+fn recordings(data: &Path) -> Vec<PathBuf> {
+    let mut dirs = subdirs(&data.join("terminals"));
+    for uid in subdirs(&data.join("owned")) {
+        dirs.extend(subdirs(&uid));
+    }
+    dirs
+}
+
+/// The bytes the store's recordings and host facts hold: cheap to read
+/// beside a pass, and different whenever a terminal has spoken, a process
+/// fact has landed, or a segment has gone.
+fn written(data: &Path) -> u64 {
+    let mut dirs = recordings(data);
+    dirs.push(data.join("host"));
+    dirs.iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(|entry| entry.ok()?.metadata().ok())
+        .map(|file| file.len())
+        .sum()
 }
 
 /// One pass over every terminal in the store.
@@ -72,12 +113,8 @@ fn pass(
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>(),
     );
-    let mut dirs = subdirs(&data.join("terminals"));
-    for u in &uids {
-        dirs.extend(subdirs(u));
-    }
     let owed = db.with_extension("scrub-owed");
-    for dir in dirs {
+    for dir in recordings(data) {
         // One terminal must not stop the rest; it is retried next pass.
         match one(data, &dir, &host, &owned, &assertions, &owed, idx, open) {
             Ok(()) => {}
@@ -414,6 +451,36 @@ mod tests {
 
     fn hits(idx: &Index, word: &str) -> usize {
         idx.search(word, 100).expect("search").len()
+    }
+
+    #[test]
+    fn a_growing_recording_changes_what_the_waiting_indexer_sees() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let observed = data.path().join("terminals").join(Id::now().to_string());
+        let owned = data
+            .path()
+            .join("owned")
+            .join("1000")
+            .join(Id::now().to_string());
+        fs::create_dir_all(&observed).expect("observed recording");
+        fs::create_dir_all(&owned).expect("owned recording");
+        let empty = written(data.path());
+        segment(&observed, 1, "first");
+        let one = written(data.path());
+        assert!(one > empty);
+        segment(&owned, 2, "second");
+        let two = written(data.path());
+        assert!(two > one);
+        fs::create_dir_all(data.path().join("host")).expect("host facts");
+        fs::write(data.path().join("host").join("facts.seg"), b"fact").expect("host segment");
+        let three = written(data.path());
+        assert!(three > two);
+
+        // What a pass writes must not bring on the next pass.
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let _ = pass(data.path(), &db, &mut idx, &mut HashMap::new());
+        assert_eq!(written(data.path()), three);
     }
 
     #[test]
