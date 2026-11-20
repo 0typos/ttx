@@ -51,6 +51,9 @@ use store::{Clock, Store, Written};
 /// and drop counters.
 const DRAIN_BUDGET: u32 = 1 << 16;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// How long captured frames may sit in the daemon before readers can see
+/// them. A flush is a write per terminal that spoke, and no disk sync.
+const FLUSH_EVERY: Duration = Duration::from_millis(50);
 const STORAGE_RETELL: Duration = Duration::from_secs(600);
 
 fn main() -> anyhow::Result<()> {
@@ -271,6 +274,9 @@ fn main() -> anyhow::Result<()> {
         })?;
     }
     let mut last_sync = Instant::now();
+    let mut last_flush = Instant::now();
+    // Frames may be waiting in the daemon: look again soon whatever the rings say.
+    let mut spoken = false;
     // What the notices have told of so far.
     let (mut told_bytes, mut told_meta) = (byte_drops, meta_drops);
     let mut storage_told: Option<Instant> = None;
@@ -284,8 +290,14 @@ fn main() -> anyhow::Result<()> {
     eprintln!("ttxd: {} terminals to resume", store.bindings());
 
     while !STOP.load(Ordering::SeqCst) {
+        let wait = if spoken {
+            FLUSH_EVERY.as_millis() as i32
+        } else {
+            200
+        };
         // SAFETY: fds is a valid, initialised array for the call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 200) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
+        spoken |= ready > 0;
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
@@ -494,6 +506,12 @@ fn main() -> anyhow::Result<()> {
             ));
         }
         health.flush();
+        // An outage is ended by the sync below; a flush then would only count false losses.
+        if spoken && last_flush.elapsed() >= FLUSH_EVERY && !store.in_outage() {
+            stored(&mut store, Store::flush).context("flush segments")?;
+            last_flush = Instant::now();
+            spoken = ready > 0;
+        }
         if last_sync.elapsed() >= SYNC_EVERY {
             if store.in_outage() {
                 match recover_store(&mut store, &mut totals, &deleter) {

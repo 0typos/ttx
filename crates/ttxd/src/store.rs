@@ -971,6 +971,16 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
     }
 
+    /// Let readers see what has been captured, without waiting for the disk:
+    /// the indexer follows the files, and durability is `sync`'s business.
+    pub fn flush(&mut self) -> io::Result<()> {
+        // A terminal's frames before the host frames that speak of them.
+        for terminal in self.terminals.values_mut() {
+            terminal.segment.inner.flush()?;
+        }
+        self.host.inner.flush()
+    }
+
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
         self.observed.retain(|_, fanout| fanout.has_viewers());

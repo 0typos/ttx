@@ -263,6 +263,18 @@ impl Index {
         Ok(Index { conn })
     }
 
+    /// A word that differs whenever the command journal has moved: its
+    /// generation and its newest entry.
+    pub fn command_head(&self) -> Result<String, Error> {
+        Ok(self.conn.query_row(
+            "SELECT hex(epoch) || '-' ||
+                    coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'command_events'), 0)
+             FROM command_journal",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The source description recorded when `terminal` was last ingested
     /// (the caller's choice, e.g. its segment list and sizes).
     pub fn ingested(&self, terminal: &str) -> Result<Option<String>, Error> {

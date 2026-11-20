@@ -605,12 +605,19 @@ struct CommandWatch {
 /// What the index's files look like from outside: different once the indexer has written.
 type IndexStamp = [Option<(std::time::SystemTime, u64)>; 2];
 
-/// Read the stamp without opening the index.
-fn index_stamp(data: &Path) -> IndexStamp {
-    ["index.sqlite", "index.sqlite-wal"].map(|name| {
+/// Read the stamp without opening the index. The indexer rewrites
+/// `commands-head` when a pass changed a command; an indexer that keeps no
+/// such file is watched by its database, which output alone changes too.
+/// The flag says the stamp is of commands alone.
+fn index_stamp(data: &Path) -> (IndexStamp, bool) {
+    let stamp = |name: &str| {
         let file = std::fs::metadata(data.join("index").join(name)).ok()?;
         Some((file.modified().ok()?, file.len()))
-    })
+    };
+    match stamp("commands-head") {
+        Some(head) => ([Some(head), None], true),
+        None => (["index.sqlite", "index.sqlite-wal"].map(stamp), false),
+    }
 }
 
 impl CommandWatch {
@@ -630,9 +637,9 @@ impl CommandWatch {
             let mut early = false;
             if self.idle {
                 // Ask again as soon as the indexer has written, and every 2 s regardless.
-                for _ in 0..20 {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    early = !self.patient && index_stamp(&self.access.data) != self.stamp;
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    early = !self.patient && index_stamp(&self.access.data).0 != self.stamp;
                     if early {
                         break;
                     }
@@ -650,7 +657,8 @@ impl CommandWatch {
                 continue;
             };
             // Taken before the page, so a write during it is asked about next.
-            self.stamp = index_stamp(&self.access.data);
+            let commands_only;
+            (self.stamp, commands_only) = index_stamp(&self.access.data);
             let page = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
                 access.page(after)
@@ -658,8 +666,8 @@ impl CommandWatch {
             .await
             .map_err(|_| Status::internal("command journal query failed"))??;
             self.idle = page.changes.is_empty();
-            // Output alone also writes the index: do not spawn a query for each write.
-            self.patient = early && self.idle;
+            // Where output alone also changes the stamp, do not spawn a query for each write.
+            self.patient = early && self.idle && !commands_only;
             self.pending.extend(page.changes);
             if self.initial {
                 self.initial = false;

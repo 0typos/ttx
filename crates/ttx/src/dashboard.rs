@@ -351,11 +351,14 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
         Ok(Some(Ok(Message::Text(secret)))) => secret,
         _ => return,
     };
-    // A new command is sent within a tick; status alone is sampled every other one.
-    let mut ticks = tokio::time::interval(Duration::from_millis(500));
+    // A new command is sent within a tick; status alone is sampled once a second.
+    let mut ticks = tokio::time::interval(Duration::from_millis(100));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut history_at = Instant::now();
-    let mut status = true;
+    let mut status = 0u8;
+    // After sending history, wait five times as long as it took to gather: a
+    // storm of commands is then sent in batches and the daemon is not hammered.
+    let mut history_ready = Instant::now();
     let mut epoch = state.command_epoch.load(Ordering::Relaxed);
     let mut last = None;
     loop {
@@ -378,15 +381,16 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             break;
         };
         let current = state.command_epoch.load(Ordering::Relaxed);
-        status = !status;
-        if epoch == current && status {
+        status = (status + 1) % 10;
+        let changed = epoch != current && Instant::now() >= history_ready;
+        if !changed && status != 1 {
             continue;
         }
-        let include_history = epoch != current || Instant::now() >= history_at;
-        epoch = current;
+        let include_history = changed || Instant::now() >= history_at;
         if include_history {
             history_at = Instant::now() + Duration::from_secs(10);
         }
+        let gathering = Instant::now();
         let report = snapshot(include_history)
             .await
             .map(
@@ -395,6 +399,13 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             .unwrap_or_else(
                 |(_, error)| json!({ "manage": scope == login::Scope::Manage, "error": error }),
             );
+        if include_history {
+            history_ready = Instant::now() + gathering.elapsed() * 5;
+            // A change the daemon could not list yet is asked for again.
+            if report["report"].is_object() && report["report"]["history_error"].is_null() {
+                epoch = current;
+            }
+        }
         if state.scope(secret.as_bytes()) != Some(scope) {
             continue;
         }

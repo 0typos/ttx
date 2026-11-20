@@ -198,8 +198,9 @@ The timeline above the tape draws one bar per loaded command, taller for
 longer runs and coloured by exit state. Click a bar to jump to its
 command, or filter the tape to failed or still-open commands. An open
 live session follows foreground activity over the WebSocket and refreshes
-history when the index commits new entries, about a second after a
-terminal speaks. **Live** in the replay pane follows a running session as
+history when the index commits new entries: within about half a second
+of a command starting in an observed terminal, and a second or two for a
+`ttx shell`. **Live** in the replay pane follows a running session as
 it is written: it draws the recent output, then each byte as the daemon
 sees it. The terminal keeps the size it had when you joined, two
 sessions can be followed at once (fewer while `ttx attach --observed` is
@@ -269,7 +270,7 @@ that shell so the daemon can record its owner. From the checkout, use
 `target/release/ttx list` to see your terminals and start
 `target/release/ttx shell`. Inside that shell, type
 `target/release/ttx search --store --pretty 'a phrase from the build error'`.
-The store index refreshes about a second after a terminal speaks, and at
+The store index refreshes a fraction of a second after a terminal speaks, and at
 least once a minute. A busy store is indexed in larger passes, each
 followed by a rest ten times its length, so indexing stays near a tenth
 of one core. Use `target/release/ttx commands --store`

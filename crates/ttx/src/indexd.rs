@@ -37,8 +37,9 @@ use crate::textlog::TextLog;
 const EVERY: Duration = Duration::from_secs(60);
 /// The shortest wait between passes, however busy the terminals are. A
 /// slow pass waits ten times its own length instead, so a chatty terminal
-/// costs the indexer a tenth of a core at most.
-const SOONEST: Duration = Duration::from_millis(500);
+/// costs the indexer a tenth of a core at most. Only the minute's own
+/// sweep, when it took under six seconds, is followed by this short wait.
+const SOONEST: Duration = Duration::from_millis(100);
 /// How often a waiting indexer looks for growth when the kernel cannot tell it.
 const LOOK: Duration = Duration::from_secs(1);
 /// A terminal quiet this long is dropped from memory; if it speaks again
@@ -71,6 +72,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // The recordings the next pass visits; `None` is every one.
     let mut dirty: Option<HashSet<PathBuf>> = None;
     let mut full = Instant::now();
+    // The minute's own visit to everything, which no burst of terminals brought on.
+    let mut sweep = false;
+    // What the file says already, so a restart that changed nothing wakes nobody.
+    let mut head = fs::read_to_string(data.join("index").join("commands-head")).ok();
     loop {
         let started = Instant::now();
         if dirty.is_none() {
@@ -91,18 +96,34 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         if let Err(e) = pass(&data, &db, &mut idx, &mut open, &mut host, dirty.as_ref()) {
             eprintln!("ttx indexd: {e:#}");
         }
+        // The daemon asks the index about commands only when this file changes,
+        // so output alone costs its watchers nothing.
+        if let Ok(now) = idx.command_head()
+            && head.as_deref() != Some(now.as_str())
+            && fs::write(data.join("index").join("commands-head"), &now).is_ok()
+        {
+            head = Some(now);
+        }
         let waiting = Instant::now();
-        std::thread::sleep(SOONEST.max(started.elapsed() * 10));
+        // The sweep comes once a minute whatever the load, so a quick one earns no
+        // long rest: a command typed during it should not wait ten times its length.
+        let quick = started.elapsed() * 10 <= EVERY;
+        let rest = if std::mem::take(&mut sweep) && quick {
+            SOONEST
+        } else {
+            SOONEST.max(started.elapsed() * 10)
+        };
+        std::thread::sleep(rest);
         dirty = None;
         match &mut watch {
             Some(watch) if covered => {
                 // What leaves no bytes in a recording is found by visiting them all,
                 // every minute however busy the terminals are.
                 let wait = EVERY.saturating_sub(full.elapsed());
-                if let Some(Changed::Some(dirs)) = watch.wait(wait)
-                    && full.elapsed() < EVERY
-                {
-                    dirty = Some(dirs);
+                match watch.wait(wait) {
+                    Some(Changed::Some(dirs)) if full.elapsed() < EVERY => dirty = Some(dirs),
+                    Some(Changed::All) => {}
+                    _ => sweep = true,
                 }
             }
             _ => {
@@ -764,6 +785,7 @@ mod tests {
         let mut idx = ingest::open(&db).expect("index");
         let mut host = ingest::HostReader::default();
         let only = HashSet::from([observed.clone()]);
+        let head = idx.command_head().expect("journal head");
         super::pass(
             data.path(),
             &db,
@@ -773,6 +795,8 @@ mod tests {
             Some(&only),
         )
         .expect("pass");
+        // Output alone moves no command, so the daemon's watchers are not woken.
+        assert_eq!(idx.command_head().expect("journal head"), head);
         assert!(hits(&idx, "first") > 0);
         assert_eq!(hits(&idx, "quiet"), 0);
         assert_eq!(
