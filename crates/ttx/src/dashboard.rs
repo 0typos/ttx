@@ -150,6 +150,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/events", get(events))
         .route("/api/history", get(history::commands))
         .route("/api/recordings", get(history::recordings))
+        .route("/api/sessions", get(history::sessions))
         .route("/api/search", get(history::search))
         .route("/api/replay/{*recording}", get(history::replay))
         .route("/api/terminals/{id}", get(terminal))

@@ -36,8 +36,7 @@ let forceOutputRefresh = false;
 let terminalRequest = 0;
 let liveTerminals = new Map();
 let recordingRows = [];
-let recordingQuery = "";
-let recordingLimit = null;
+let recordingFilter = null;
 let recordingRequest = 0;
 let recordingRefreshAt = 0;
 let terminalPage = null;
@@ -46,6 +45,8 @@ let searchRequest = 0;
 let replay = null;
 const idle = 3;
 const outputLimit = 4 << 20;
+// The clock places a command in its cast up to about this many seconds late.
+const clockLate = 5;
 let restore = null;
 const openKey = "ttx-open";
 const raw = byId("raw-input");
@@ -65,6 +66,10 @@ function span(ms) {
   const s = Math.floor(ms / 1000);
   if (s < 60) return `${(ms / 1000).toFixed(1)} s`;
   return s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+}
+
+function count(n, noun, plural = "s") {
+  return `${n} ${noun}${n === 1 ? "" : plural}`;
 }
 
 function clock(ms) {
@@ -236,7 +241,7 @@ function sessionRow(id, title, meta, state, live = false, paused = false) {
   button.type = "button";
   button.className = "session-row";
   button.dataset.recording = id;
-  button.onclick = () => openTerminal(id, live ? title : "Retained session", live, button);
+  button.onclick = () => live ? openTerminal(id, title, true) : openSession(id);
   heading.className = "session-row-title";
   heading.textContent = title;
   status.className = "meta session-row-state";
@@ -262,39 +267,67 @@ function activeRecording(key) {
 }
 
 function renderRecordings() {
-  const rows = recordingRows.filter(item => !activeRecording(item.recording));
+  const found = recordingFilter !== null;
+  const rows = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording));
+  label("recordings-title", found ? "Matching sessions" : "Recorded");
+  byId("recording-clear").hidden = !found;
   const list = byId("recordings");
-  if (recordingLimit !== null) {
-    label("recording-status", recordingRows.length === recordingLimit
-      ? `Showing the newest ${recordingLimit} matches. Filter by ID for older sessions.`
-      : rows.length ? "" : "No retained sessions match.");
-  }
-  const signature = JSON.stringify(rows);
+  const signature = JSON.stringify([rows, found && rows.map(item => Boolean(activeRecording(item.recording)))]);
   if (list.dataset.snapshot === signature) return;
   list.dataset.snapshot = signature;
   const focused = list.contains(document.activeElement) && document.activeElement.dataset.recording;
-  list.replaceChildren(...rows.map(item => sessionRow(item.recording,
-    item.created_ms ? clock(item.created_ms) : item.recording,
-    item.created_ms ? item.recording : "", item.recording.startsWith("owned/") ? "Retained" : "Ended")));
+  list.replaceChildren(...rows.map(item => found
+    ? sessionRow(item.recording, clock(item.last_ms),
+      [count(item.commands, "command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
+      activeRecording(item.recording) ? "Live" : "Ended")
+    : sessionRow(item.recording,
+      item.created_ms ? clock(item.created_ms) : item.recording,
+      item.created_ms ? item.recording : "", item.recording.startsWith("owned/") ? "Retained" : "Ended")));
   if (focused) [...list.querySelectorAll("button")].find(button => button.dataset.recording === focused)?.focus({ preventScroll: true });
   markSession();
 }
 
+// List every recorded session, or with a filter only those whose commands or output match it.
 async function refreshRecordings(force = false) {
-  if (!key || (!force && Date.now() < recordingRefreshAt)) return;
+  // Only the open drawer shows this list, and a search costs the daemon several queries.
+  if (!key || (!force && (byId("drawer").inert || Date.now() < recordingRefreshAt))) return;
   const request = ++recordingRequest;
   recordingRefreshAt = Date.now() + 15000;
+  const filter = recordingFilter;
+  const params = new URLSearchParams();
+  if (filter) {
+    const since = filter.span === "custom" ? filter.since : filter.span ? Date.now() - Number(filter.span) : null;
+    if (filter.query) params.set("query", filter.query);
+    if (since) params.set("since_ms", since);
+    if (filter.span === "custom" && filter.before) params.set("before_ms", filter.before);
+  }
   try {
-    const data = await api(`/api/recordings?${new URLSearchParams({ query: recordingQuery })}`);
+    const data = await api(filter ? `/api/sessions?${params}` : "/api/recordings");
     if (request !== recordingRequest) return;
-    recordingRows = data.recordings;
-    recordingLimit = data.limit;
+    recordingRows = filter ? data.sessions : data.recordings;
+    label("recording-status", !recordingRows.length ? (filter ? "No sessions match." : "No recorded sessions yet.")
+      : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Narrow the window for the rest."}`
+      : recordingRows.length === data.limit ? `Showing the newest ${data.limit} sessions. Narrow by time or text for older ones.` : "");
     renderRecordings();
   } catch (error) {
     if (request !== recordingRequest) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    recordingLimit = null;
     label("recording-status", error.message);
+  }
+}
+
+// The session browser drops from under the header and is out of reach while it is away.
+function setDrawer(open) {
+  const drawer = byId("drawer");
+  const inside = drawer.contains(document.activeElement);
+  drawer.inert = !open;
+  drawer.toggleAttribute("data-open", open);
+  byId("drawer-toggle").setAttribute("aria-expanded", String(open));
+  if (open) {
+    refreshRecordings(true);
+    (drawer.querySelector(".session-row") ?? byId("recording-query")).focus({ preventScroll: true });
+  } else if (inside) {
+    byId("drawer-toggle").focus();
   }
 }
 
@@ -414,7 +447,7 @@ function reveal(key) {
 function openSession(recording, show = true, at = null) {
   if (show) go("session-list");
   const live = activeRecording(recording);
-  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : "Retained session", Boolean(live), null, show, at);
+  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : "Retained session", Boolean(live), show, at);
 }
 
 function entries(id, records, describe) {
@@ -427,9 +460,10 @@ function entries(id, records, describe) {
   }));
 }
 
-async function openTerminal(id, title, live, opener, focus = true, at = null) {
+async function openTerminal(id, title, live, focus = true, at = null) {
   const request = ++terminalRequest;
-  const terminal = { id, recording: id, opener, at };
+  const terminal = { id, recording: id, at };
+  setDrawer(false);
   activeTerminal = terminal;
   terminalPage = null;
   byId("terminal-detail").hidden = false;
@@ -614,7 +648,6 @@ function openCommand(item, fold) {
     element.querySelector(".play-command").onclick = () => {
       const { recording, started_ms } = panel.item;
       if (activeTerminal?.recording !== recording || !fold.closest("#terminal-commands")) return openSession(recording, true, started_ms);
-      byId("replay").scrollIntoView({ block: "nearest" });
       showInReplay(recording, started_ms, true, fold.parentElement.dataset.invocation);
     };
     element.querySelector("[data-copy=command]").hidden = item.command == null;
@@ -671,47 +704,111 @@ function showOutput({ element }, value) {
   element.querySelector("[data-copy=output]").hidden = !value;
 }
 
-// Read the command's own cast and show everything it printed, not the index's preview.
-async function loadFullOutput(panel, attempt = 0) {
+// Stream a cast and keep its output events between the bounds `range` derives from the header.
+// Output before `counted` is only lead-in for finding a command, so just its tail is kept.
+async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity]) {
+  const response = await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store" });
+  if (!response.ok) {
+    throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const events = [];
+  let [from, to, counted] = range({});
+  let rest = "";
+  let lead = 0;
+  let length = 0;
+  read: for (let chunk; length <= outputLimit && !(chunk = await reader.read()).done;) {
+    const lines = (rest + chunk.value).split("\n");
+    rest = lines.pop();
+    for (const line of lines) {
+      const event = JSON.parse(line);
+      if (!Array.isArray(event)) [from, to, counted] = range(event);
+      else if (event[0] > to) break read;
+      else if (event[1] !== "o" || event[0] < from) continue;
+      else if (event[0] >= counted) length += events[events.push(event) - 1][2].length;
+      else for (lead += events[events.push(event) - 1][2].length; lead > 1 << 18 && events.length > 1;) lead -= events.shift()[2].length;
+    }
+  }
+  await reader.cancel();
+  return { events, cut: length > outputLimit };
+}
+
+// Cut one command's output out of its session's events, for commands the daemon cannot export alone.
+// `start` and `end` are the clock's estimate in cast seconds, which runs up to `clockLate` late.
+function commandSlice(events, command, start, end) {
+  const text = data => data.map(event => event[2]).join("");
+  // The shell echoed the command line as it ran. One echo ending in reach of the estimate is the command.
+  const head = text(events.filter(event => event[0] <= start + .05));
+  const line = (command ?? "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const echoes = line ? [...head.matchAll(new RegExp(`${line}[ \\t]*(?:\\x1b\\[[0-?]*[ -\\/]*[@-~])*\\r`, "g"))].map(match => {
+    const stop = match.index + match[0].length;
+    let seen = 0;
+    return [stop, events.find(event => (seen += event[2].length) >= stop)[0]];
+  }).filter(([, time]) => time >= start - clockLate) : [];
+  if (echoes.length === 1) {
+    const [[stop, echoed]] = echoes;
+    const raw = text(events.filter(event => event[0] <= echoed + end - start + .05));
+    return { raw: raw.slice(stop).replace(/^\n/, ""), exact: true };
+  }
+  return { raw: text(events.filter(event => event[0] >= start - clockLate && event[0] <= end)), exact: false };
+}
+
+// Show everything the command printed, not the index's preview.
+async function loadFullOutput(panel) {
   const { element, item, fold } = panel;
   const status = element.querySelector(".command-status");
   const current = () => outputPanels.get(fold) === panel;
-  panel.full = null;
-  try {
-    const response = await fetch(`${replayPath(item.recording)}?${new URLSearchParams({ command: item.id })}`, {
-      headers: { "X-Ttx-Access": key }, cache: "no-store",
-    });
-    if (response.status === 429 && attempt < 5) {
-      // The server streams two casts at a time.
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      if (current() && fold.open) return loadFullOutput(panel, attempt + 1);
-      panel.full = undefined;
-      return;
-    }
-    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let raw = "";
-    let rest = "";
-    for (let chunk; raw.length <= outputLimit && !(chunk = await reader.read()).done;) {
-      const lines = (rest + chunk.value).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        const event = JSON.parse(line);
-        if (event[1] === "o") raw += event[2];
+  const path = replayPath(item.recording);
+  // The server streams two casts at a time, so a busy reply is worth waiting out.
+  const stream = async (...request) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await castEvents(...request);
+      } catch (error) {
+        if (error.status !== 429 || attempt === 5 || !current() || !fold.open) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1500));
       }
     }
-    const cut = raw.length > outputLimit;
-    if (cut) await reader.cancel();
+  };
+  panel.full = null;
+  try {
+    let found = null;
+    let note = "Full output";
+    // Only shell-integrated commands export alone.
+    if (item.method === "osc133") {
+      try {
+        found = await stream(`${path}?${new URLSearchParams({ command: item.id })}`);
+        found.raw = found.events.map(event => event[2]).join("");
+      } catch (error) {
+        if (error.status === 429 || error.status === 401) throw error;
+      }
+    }
+    if (!found) {
+      // Others are cut from the session's cast, with a minute of lead-in to find the typed line.
+      let base;
+      found = await stream(path, header => {
+        base = header.timestamp;
+        const start = item.started_ms / 1000 - base;
+        return [start - 60, item.ended_ms / 1000 - base + .05, start - clockLate];
+      });
+      if (!base) throw new Error("the recording has no start time");
+      const slice = commandSlice(found.events, item.command, item.started_ms / 1000 - base, item.ended_ms / 1000 - base);
+      found.raw = slice.raw;
+      note = slice.exact ? "Full output · cut from the session after this command's echo"
+        : "Output around this command · cut from the session by time, so it may include its neighbours";
+    }
     if (!current()) return;
-    if (raw.includes("\x1b[?1049h")) {
+    if (found.raw.includes("\x1b[?1049h")) {
       status.textContent = "Full-screen program · showing its indexed screen. Use the replay for the rest.";
       return;
     }
-    panel.full = plainText(raw.slice(0, outputLimit));
+    panel.full = plainText(found.raw.slice(0, outputLimit));
     showOutput(panel, panel.full);
-    status.textContent = !panel.full ? "This command printed nothing."
-      : cut ? `Output · first ${size(outputLimit)} shown. Use the replay or ttx export for the rest.` : "Full output";
+    status.textContent = found.cut ? `Output · first ${size(outputLimit)} shown. Use the replay or ttx export for the rest.`
+      : panel.full ? note : "This command printed nothing.";
   } catch (error) {
+    // A busy server is worth another try when the fold is next opened.
+    if (error.status === 429) panel.full = undefined;
     if (current()) status.textContent += ` · Full output unavailable: ${error.message}`;
   }
 }
@@ -820,13 +917,14 @@ function lock(message = "") {
   searchRequest++;
   recordingRequest++;
   recordingRefreshAt = 0;
-  recordingQuery = "";
-  recordingLimit = null;
+  recordingFilter = null;
   recordingRows = [];
+  byId("recording-search").reset();
+  byId("recording-custom").hidden = true;
+  setDrawer(false);
   liveTerminals.clear();
   byId("sessions").replaceChildren();
   delete byId("sessions").dataset.snapshot;
-  byId("recording-query").value = "";
   renderRecordings();
   byId("terminal-detail").hidden = true;
   outputPanels.clear();
@@ -867,6 +965,7 @@ function connect() {
       byId("dashboard-nav").hidden = false;
       showView(focusAfterSignIn);
       try { restore = sessionStorage.getItem(openKey); } catch {}
+      setDrawer(!restore);
       focusAfterSignIn = false;
       byId("refresh").hidden = false;
       byId("sign-out").hidden = false;
@@ -956,7 +1055,7 @@ async function loadReplay(recording, at, play, row) {
     }
     marks.sort((a, b) => a[0] - b[0]);
     current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, byId("player"), {
-      controls: true, fit: "width", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
+      controls: true, fit: "both", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
     current.player.addEventListener("marker", ({ index }) => { if (marks[index][2]) markPlaying(marks[index][2]); });
     label("replay-status", "");
@@ -974,12 +1073,12 @@ async function loadReplay(recording, at, play, row) {
 function castTime({ base, times, cuts, starts }, ms) {
   // The header's start is in whole seconds and precedes the first event, so this estimate runs late.
   const late = ms / 1000 - base + .05;
-  if (!base || !times.length || late < 0 || late > times.at(-1) + 5) return null;
+  if (!base || !times.length || late < 0 || late > times.at(-1) + clockLate) return null;
   // The shell marks each command start (OSC 133 C). The last one in reach of the estimate is exact.
   let event = -1;
   for (const index of starts) {
     if (times[index] > late) break;
-    if (times[index] >= late - 5) event = index;
+    if (times[index] >= late - clockLate) event = index;
   }
   if (event < 0) {
     // No mark: aim two seconds early and take the last event before that.
@@ -1087,7 +1186,6 @@ byId("confirm").addEventListener("change", controls);
 byId("reset").addEventListener("click", fill);
 byId("refresh").addEventListener("click", refresh);
 byId("close-terminal").addEventListener("click", () => {
-  const { id, opener } = activeTerminal;
   activeTerminal = terminalPage = null;
   terminalRequest++;
   stopReplay();
@@ -1096,15 +1194,22 @@ byId("close-terminal").addEventListener("click", () => {
   try { sessionStorage.removeItem(openKey); } catch {}
   byId("session-placeholder").hidden = false;
   markSession();
-  const rows = [opener, ...document.querySelectorAll(".session-row")];
-  (rows.find(row => row?.isConnected && row.dataset.recording === id) ?? byId("recording-query")).focus();
+  setDrawer(true);
 });
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
 document.addEventListener("keydown", (event) => {
-  // Single-key shortcuts act only from the page or a command list, never from a control.
-  if (event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden
-    || !(event.target === document.body || event.target.closest?.(".tape"))) return;
+  const open = byId("drawer").hasAttribute("data-open");
+  if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden) return;
+  if (event.key === "Escape" && open) return setDrawer(false);
+  // Single-key shortcuts never act from a field.
+  if (event.target.matches?.("input, select, textarea")) return;
+  if (event.key === "`") {
+    event.preventDefault();
+    return setDrawer(!open);
+  }
+  // The rest act only from the page, a heading or a command list, and not under the open drawer.
+  if (open || !(event.target === document.body || event.target.matches?.("h1, h2") || event.target.closest?.(".tape"))) return;
   if (event.key === "/") {
     event.preventDefault();
     go("history");
@@ -1118,13 +1223,31 @@ document.addEventListener("keydown", (event) => {
   next?.focus({ preventScroll: true });
   next?.scrollIntoView({ block: "nearest" });
 });
+function findSessions(filter) {
+  recordingFilter = filter;
+  recordingRows = [];
+  renderRecordings();
+  label("recording-status", filter ? "Finding sessions…" : "Loading recorded sessions…");
+  refreshRecordings(true);
+}
 byId("recording-search").addEventListener("submit", event => {
   event.preventDefault();
-  recordingQuery = byId("recording-query").value.trim();
-  recordingLimit = null;
-  label("recording-status", "Loading retained sessions…");
-  refreshRecordings(true);
+  const query = byId("recording-query").value.trim();
+  const since = Date.parse(byId("recording-since").value) || null;
+  const before = Date.parse(byId("recording-before").value) || null;
+  // "Between" with neither end set is no window at all.
+  const span = byId("recording-window").value === "custom" && !since && !before ? "" : byId("recording-window").value;
+  if (span === "custom" && since && before && since >= before) return label("recording-status", "The window ends before it starts.");
+  findSessions(query || span ? { query, span, since, before } : null);
 });
+byId("recording-window").addEventListener("change", event => { byId("recording-custom").hidden = event.target.value !== "custom"; });
+byId("recording-clear").addEventListener("click", () => {
+  byId("recording-search").reset();
+  byId("recording-custom").hidden = true;
+  findSessions(null);
+});
+byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
+byId("drawer-close").addEventListener("click", () => setDrawer(false));
 byId("search").addEventListener("submit", (event) => {
   event.preventDefault();
   searchHistory(byId("search-query").value.trim());
@@ -1142,6 +1265,9 @@ window.addEventListener("pagehide", () => {
   connection?.close();
 });
 window.addEventListener("pageshow", (event) => { if (event.persisted) connect(); });
+// The header wraps on narrow screens, and the session view and scroll offsets are sized from it.
+new ResizeObserver(([entry]) => document.documentElement.style.setProperty("--header-offset", `${entry.target.offsetHeight}px`))
+  .observe(document.querySelector(".app-header"));
 if (key) connect();
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();

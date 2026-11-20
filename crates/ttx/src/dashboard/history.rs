@@ -1,5 +1,6 @@
 //! Dashboard history and replay through the daemon's scoped store APIs.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,10 +11,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use ttx_api::v1::{
-    CommandPageBefore, ExportCommandRequest, ExportStoreRequest, ListStoreCommandsRequest,
-    SearchStoreRequest,
+    CommandFilters, CommandPageBefore, ExportCommandRequest, ExportStoreRequest,
+    ListStoreCommandsRequest, SearchStoreRequest,
 };
 
 use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
@@ -50,6 +51,112 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
         Ok(json!({"recordings": recordings, "limit": RECORDINGS}))
     })
     .await
+}
+
+/// Pages of matching commands read before a session search reports itself partial.
+const SESSION_PAGES: usize = 3;
+
+/// Narrow sessions to a window of command start times and to text they contain.
+#[derive(Deserialize)]
+pub(super) struct Sessions {
+    query: Option<String>,
+    since_ms: Option<u64>,
+    before_ms: Option<u64>,
+}
+
+/// One recording's share of a session search.
+#[derive(Default)]
+struct Found {
+    commands: u32,
+    hits: u32,
+    last_ms: u64,
+    sample: Option<String>,
+}
+
+impl Found {
+    /// Count one match, keeping the newest moment and the first sample seen.
+    fn note(&mut self, unix_ns: u64, sample: Option<&str>) {
+        self.last_ms = self.last_ms.max(unix_ns / 1_000_000);
+        if self.sample.is_none() {
+            self.sample = sample.map(str::to_owned);
+        }
+    }
+}
+
+/// Find the sessions whose commands started in a window, or whose commands or output hold text.
+pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
+    let query = find.query.unwrap_or_default();
+    let filters = CommandFilters {
+        since_unix_ns: find.since_ms.map(|ms| ms.saturating_mul(1_000_000)),
+        before_unix_ns: find.before_ms.map(|ms| ms.saturating_mul(1_000_000)),
+        ..Default::default()
+    };
+    dashboard_call(async {
+        let mut daemon = connect().await?;
+        let mut found = HashMap::<String, Found>::new();
+        let mut page_before = None;
+        let mut complete = false;
+        for _ in 0..SESSION_PAGES {
+            let reply = daemon
+                .list_store_commands(ListStoreCommandsRequest {
+                    query: query.clone(),
+                    filters: Some(filters.clone()),
+                    page_before,
+                    limit: RECORDINGS,
+                    ..Default::default()
+                })
+                .await;
+            // A later page that fails leaves the earlier pages as a partial answer.
+            let reply = match reply {
+                Ok(reply) => reply.into_inner(),
+                Err(_) if !found.is_empty() => break,
+                Err(error) => return Err(error.into()),
+            };
+            anyhow::ensure!(reply.filters_applied, "update ttxd to search sessions");
+            for row in reply.commands {
+                let entry = found.entry(row.recording).or_default();
+                entry.commands += 1;
+                entry.note(row.start_ns, row.text.as_deref());
+            }
+            page_before = reply.next_page_before;
+            if page_before.is_none() {
+                complete = true;
+                break;
+            }
+        }
+        if !query.is_empty() {
+            let hits = daemon
+                .search_store(SearchStoreRequest {
+                    query: crate::ingest::fts_query(&[query]),
+                    limit: RECORDINGS,
+                    filters: Some(filters),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            anyhow::ensure!(hits.filters_applied, "update ttxd to search sessions");
+            let hits = hits.hits;
+            complete &= hits.len() < RECORDINGS as usize;
+            for hit in hits {
+                let entry = found.entry(hit.recording).or_default();
+                entry.hits += 1;
+                entry.note(hit.last_unix_ns, Some(&hit.snippet));
+            }
+        }
+        let mut sessions = found.into_iter().collect::<Vec<_>>();
+        sessions.sort_by(|a, b| b.1.last_ms.cmp(&a.1.last_ms).then_with(|| a.0.cmp(&b.0)));
+        let sessions = sessions.into_iter().map(session_json).collect::<Vec<_>>();
+        Ok(json!({ "sessions": sessions, "complete": complete }))
+    })
+    .await
+}
+
+/// Describe one found session for the browser.
+fn session_json((recording, found): (String, Found)) -> Value {
+    json!({
+        "recording": recording, "commands": found.commands, "hits": found.hits,
+        "last_ms": found.last_ms, "sample": found.sample,
+    })
 }
 
 /// Select a single page of indexed commands, optionally within one recording.

@@ -16,6 +16,7 @@
     <nav id="dashboard-nav" aria-label="Dashboard" hidden>
       <a href="#session-list" aria-current="page">Sessions</a>
       <a href="#history" id="history-link">Search</a>
+      <button id="drawer-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="drawer">Pick session <kbd>`</kbd></button>
       <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></a>
     </nav>
     <div class="account">
@@ -23,6 +24,41 @@
       <button id="refresh" class="secondary" type="button" hidden>Refresh</button>
       <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
     </div>
+  </div>
+  <div class="drawer-clip">
+  <aside id="drawer" class="session-browser" aria-label="Session browser" inert>
+    <div class="shell">
+      <form id="recording-search" role="search" aria-label="Find sessions">
+        <input id="recording-query" type="text" aria-label="Sessions containing a command or string" placeholder="Sessions containing a command or string" maxlength="1000">
+        <select id="recording-window" aria-label="Time window">
+          <option value="">Any time</option>
+          <option value="3600000">Last hour</option>
+          <option value="86400000">Last 24 hours</option>
+          <option value="604800000">Last 7 days</option>
+          <option value="custom">Between…</option>
+        </select>
+        <span id="recording-custom" hidden>
+          <label>From <input id="recording-since" type="datetime-local"></label>
+          <label>To <input id="recording-before" type="datetime-local"></label>
+        </span>
+        <button type="submit">Find</button>
+        <button id="recording-clear" class="secondary" type="button" hidden>Clear</button>
+        <button id="drawer-close" class="secondary" type="button">Close <kbd>Esc</kbd></button>
+      </form>
+      <div class="drawer-lists">
+        <section aria-labelledby="live-title">
+          <h2 class="rail-heading" id="live-title">Live <span id="session-count"></span></h2>
+          <p id="session-empty" class="meta"></p>
+          <ul id="sessions"></ul>
+        </section>
+        <section aria-labelledby="recordings-title">
+          <h2 class="rail-heading" id="recordings-title">Recorded</h2>
+          <p id="recording-status" class="meta" role="status"></p>
+          <ul id="recordings"></ul>
+        </section>
+      </div>
+    </div>
+  </aside>
   </div>
 </header>
 <main class="shell">
@@ -45,24 +81,11 @@
     <p id="report-error" class="error" role="alert" hidden></p>
     <section class="view" id="session-list" aria-labelledby="session-title">
       <h1 id="session-title" class="visually-hidden" tabindex="-1">Terminal sessions</h1>
-      <div class="session-workspace">
-        <aside class="session-browser" aria-label="Session browser">
-          <h2 class="rail-heading">Live <span id="session-count"></span></h2>
-          <p id="session-empty" class="meta"></p>
-          <ul id="sessions"></ul>
-          <h2 class="rail-heading">Recorded</h2>
-          <form id="recording-search" class="copy-field" role="search" aria-label="Find retained sessions">
-            <input id="recording-query" type="text" aria-label="Recording ID" placeholder="Filter by recording ID" maxlength="100">
-            <button class="secondary" type="submit">Filter</button>
-          </form>
-          <p id="recording-status" class="meta" role="status"></p>
-          <ul id="recordings"></ul>
-        </aside>
         <div class="workspace">
           <section id="session-placeholder" aria-labelledby="command-title">
             <div class="session-heading">
               <h2 id="command-title">Latest system commands</h2>
-              <p class="meta">Across all sessions. Pick a session for its full tape.</p>
+              <p class="meta">Across all sessions. Press <kbd>`</kbd> to pick a session for its full tape and replay.</p>
             </div>
             <p id="command-empty" class="meta"></p>
             <ul id="commands" class="tape"></ul>
@@ -78,13 +101,7 @@
               <p id="terminal-follow" class="meta"></p>
             </div>
             <div class="session-body">
-              <section id="replay" aria-labelledby="replay-title">
-                <div class="section-heading"><h3 id="replay-title">Replay</h3><button id="terminal-replay" class="secondary" type="button">Play from start</button></div>
-                <p id="replay-status" class="meta" role="status"></p>
-                <div id="player"></div>
-                <p class="meta">Open a command to move the replay to just before it ran, with its prompt and what came before. Marks on the bar are the commands loaded when the replay opened.</p>
-              </section>
-              <div>
+              <div class="tape-column">
                 <div id="pulse" class="pulse" aria-hidden="true"></div>
                 <div class="tape-bar">
                   <div class="filters" role="group" aria-label="Filter loaded commands">
@@ -92,16 +109,25 @@
                     <button type="button" data-filter="fail" aria-pressed="false">Failed <span></span></button>
                     <button type="button" data-filter="open" aria-pressed="false">Still open <span></span></button>
                   </div>
-                  <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search</p>
+                  <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search · <kbd>`</kbd> sessions</p>
                 </div>
-                <p id="terminal-history-status" class="meta" role="status"></p>
-                <ul id="terminal-commands" class="tape" data-filter="all"></ul>
-                <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
+                <div class="tape-scroll">
+                  <p id="terminal-history-status" class="meta" role="status"></p>
+                  <ul id="terminal-commands" class="tape" data-filter="all"></ul>
+                  <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
+                </div>
               </div>
+              <section id="replay" aria-labelledby="replay-title">
+                <div class="section-heading">
+                  <h3 id="replay-title">Replay</h3>
+                  <p id="replay-status" class="meta" role="status"></p>
+                  <button id="terminal-replay" class="secondary" type="button">Play from start</button>
+                </div>
+                <div id="player"></div>
+              </section>
             </div>
           </section>
         </div>
-      </div>
     </section>
     <section class="view" aria-labelledby="history-title" id="history" hidden>
       <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands and output across retained sessions.</p></div>

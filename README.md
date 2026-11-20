@@ -145,13 +145,23 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-**Sessions** lists live terminals and recorded sessions on the left and
-opens with the latest eight system commands. Select a session to read its
-commands as a tape: each line carries its exit state, duration, and start
-time, and expands to show everything the command printed, as text with
-terminal control sequences removed, up to 4 MiB. A short indexed preview
-stands in while that loads, and for full-screen programs and commands
-still running. Multiple commands can stay open.
+**Sessions** opens with the latest eight system commands. **Pick
+session**, or the backtick key, drops the session browser from under the
+header, and `Esc` sends it back. It lists live terminals and recorded
+sessions. Narrow them to a time window, or to sessions whose commands or
+output contain a string. A search reads the newest 600 matching commands
+and 200 output matches, and says when there may be more.
+
+Select a session to read its commands as a tape in the upper two thirds
+of the window, above its replay. Each line carries its exit state,
+duration, and start time, and expands to show everything the command
+printed, as text with terminal control sequences removed, up to 4 MiB. A
+short indexed preview stands in while that loads, and for full-screen
+programs and commands still running. Commands found without shell
+integration cannot be exported alone, so their output is cut from the
+session recording after the command's echoed line. When that line is
+missing or repeated the cut is by time, and may include neighbouring
+commands. Multiple commands can stay open.
 The timeline above the tape draws one bar per loaded command, taller for
 longer runs and coloured by exit state. Click a bar to jump to its
 command, or filter the tape to failed or still-open commands. An open
@@ -164,7 +174,7 @@ to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** holds retention settings
 and capture notices. Its tab shows a count while notices exist.
 
-An open session keeps its replay beside the tape. Expanding a command
+The replay fills the lower third of an open session. Expanding a command
 shows its output beneath it and moves the replay to just before that
 command ran, so the prompt and what came before stay in view. **Replay
 from here** plays from that point, and marks on the replay bar are the
