@@ -12,7 +12,8 @@
 //! A pass follows as soon as the kernel reports a recording changed, so a
 //! command is searchable within a moment, and otherwise once a minute for
 //! what leaves no bytes behind (assertions, releases, expiry of derived
-//! text). A waiting indexer does no work. A burst is one larger pass, and
+//! text). A waiting indexer does no work, and a pass the kernel brought
+//! on visits only the recordings it named. A burst is one larger pass, and
 //! each pass is followed by a rest ten times its length.
 
 use std::collections::{HashMap, HashSet};
@@ -64,26 +65,47 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     fs::create_dir_all(data.join("index"))?;
     let mut idx = ingest::open(&db)?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
-    let watch = Watch::new().ok();
+    let mut host = ingest::HostReader::default();
+    let mut watch = Watch::new().ok();
     let mut told = false;
+    // The recordings the next pass visits; `None` is every one.
+    let mut dirty: Option<HashSet<PathBuf>> = None;
+    let mut full = Instant::now();
     loop {
         let started = Instant::now();
-        // Watched or measured first, so bytes that land during the pass bring the next one.
-        let covered = watch.as_ref().filter(|watch| watch.cover(&data));
-        let seen = covered.is_none().then(|| written(&data));
-        if covered.is_none() && !std::mem::replace(&mut told, true) {
-            eprintln!("ttx indexd: the store cannot be watched; looking every second instead");
+        if dirty.is_none() {
+            full = started;
         }
-        if let Err(e) = pass(&data, &db, &mut idx, &mut open) {
+        // Watched or measured first, so bytes that land during the pass bring the next one.
+        let covered = watch.as_mut().is_some_and(|watch| match &dirty {
+            Some(dirs) => dirs.iter().all(|dir| watch.add(dir, Kind::Recording)),
+            None => watch.cover(&data),
+        });
+        if !covered {
+            dirty = None;
+            if !std::mem::replace(&mut told, true) {
+                eprintln!("ttx indexd: the store cannot be watched; looking every second instead");
+            }
+        }
+        let seen = (!covered).then(|| written(&data));
+        if let Err(e) = pass(&data, &db, &mut idx, &mut open, &mut host, dirty.as_ref()) {
             eprintln!("ttx indexd: {e:#}");
         }
         let waiting = Instant::now();
         std::thread::sleep(SOONEST.max(started.elapsed() * 10));
-        match (covered, seen) {
-            (Some(watch), _) => {
-                watch.wait(EVERY.saturating_sub(waiting.elapsed()));
+        dirty = None;
+        match &mut watch {
+            Some(watch) if covered => {
+                // What leaves no bytes in a recording is found by visiting them all,
+                // every minute however busy the terminals are.
+                let wait = EVERY.saturating_sub(full.elapsed());
+                if let Some(Changed::Some(dirs)) = watch.wait(wait)
+                    && full.elapsed() < EVERY
+                {
+                    dirty = Some(dirs);
+                }
             }
-            (None, seen) => {
+            _ => {
                 while waiting.elapsed() < EVERY && Some(written(&data)) == seen {
                     std::thread::sleep(LOOK);
                 }
@@ -92,8 +114,33 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// What a watched directory holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The store's shape: a change here calls for a look at everything.
+    Top,
+    /// Recordings, each a directory.
+    Parent,
+    /// One recording's segments.
+    Recording,
+    /// One boot's process facts.
+    Host,
+}
+
+/// What changed while the indexer waited.
+#[derive(Debug, PartialEq)]
+enum Changed {
+    /// More than can be named: every recording is visited.
+    All,
+    /// These recordings, and the process facts if it names none.
+    Some(HashSet<PathBuf>),
+}
+
 /// The kernel's word that the store changed, so a waiting indexer does no work.
-struct Watch(OwnedFd);
+struct Watch {
+    fd: OwnedFd,
+    watched: HashMap<i32, (PathBuf, Kind)>,
+}
 
 impl Watch {
     fn new() -> std::io::Result<Self> {
@@ -102,42 +149,57 @@ impl Watch {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: the descriptor was just created and nothing else owns it.
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        Ok(Self {
+            // SAFETY: the descriptor was just created and nothing else owns it.
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            watched: HashMap::new(),
+        })
     }
 
     /// Watch every directory whose change calls for a pass. False if one that
     /// exists could not be watched, so the caller measures the store instead.
-    fn cover(&self, data: &Path) -> bool {
-        // The daemon rewrites its own journals in the store root every second,
-        // so only a recording's directory is watched for writes.
-        const SHAPE: u32 =
-            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
+    fn cover(&mut self, data: &Path) -> bool {
         // Each parent before it is listed, so a child made meanwhile is announced.
         let owned = data.join("owned");
-        let mut covered = [data, &data.join("terminals"), &owned]
+        let host = data.join("host");
+        let mut covered = [data, &host, &owned]
             .into_iter()
-            .all(|dir| self.add(dir, SHAPE));
-        covered &= subdirs(&owned).iter().all(|dir| self.add(dir, SHAPE));
+            .all(|dir| self.add(dir, Kind::Top));
+        covered &= self.add(&data.join("terminals"), Kind::Parent);
+        covered &= subdirs(&owned)
+            .iter()
+            .all(|dir| self.add(dir, Kind::Parent));
+        covered &= subdirs(&host).iter().all(|dir| self.add(dir, Kind::Host));
         covered &= recordings(data)
             .iter()
-            .all(|dir| self.add(dir, SHAPE | libc::IN_MODIFY));
+            .all(|dir| self.add(dir, Kind::Recording));
         covered
     }
 
     /// Watch one directory. One not there yet is announced by its parent's watch.
-    fn add(&self, dir: &Path, mask: u32) -> bool {
+    fn add(&mut self, dir: &Path, kind: Kind) -> bool {
         let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
             return false;
         };
+        let shape = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
+        // The daemon rewrites its own journals in the store root every second,
+        // so only segments are watched for writes.
+        let mask = match kind {
+            Kind::Recording | Kind::Host => shape | libc::IN_MODIFY,
+            Kind::Top | Kind::Parent => shape,
+        };
         // SAFETY: `path` is a NUL-terminated string that outlives the call.
-        let added = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), mask) };
-        added >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
+        let added = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), mask) };
+        if added >= 0 {
+            self.watched.insert(added, (dir.to_owned(), kind));
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
     }
 
-    /// Wait for a change, then forget which: a pass reads the store itself.
-    fn wait(&self, limit: Duration) -> bool {
-        let fd = self.0.as_raw_fd();
+    /// Wait for a change and say what it touched. `None` if nothing did.
+    fn wait(&mut self, limit: Duration) -> Option<Changed> {
+        let fd = self.fd.as_raw_fd();
         let mut poll = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -145,11 +207,54 @@ impl Watch {
         };
         let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: `poll` is one valid entry for the length given.
-        let changed = unsafe { libc::poll(&raw mut poll, 1, limit) } > 0;
+        unsafe { libc::poll(&raw mut poll, 1, limit) };
+        let (mut dirs, mut all, mut any) = (HashSet::new(), false, false);
         let mut events = [0u8; 16384];
-        // SAFETY: the buffer is valid for its length, and the descriptor does not block.
-        while unsafe { libc::read(fd, events.as_mut_ptr().cast(), events.len()) } > 0 {}
-        changed
+        loop {
+            // SAFETY: the buffer is valid for its length, and the descriptor does not block.
+            let read = unsafe { libc::read(fd, events.as_mut_ptr().cast(), events.len()) };
+            let Ok(read) = usize::try_from(read) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            any = true;
+            // Each event: watch i32, mask u32, cookie u32, name length u32, name.
+            let mut rest = &events[..read];
+            while let Some((head, tail)) = rest.split_first_chunk::<16>() {
+                let field = |at: usize| {
+                    u32::from_ne_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]])
+                };
+                let (mask, len) = (field(4), field(12) as usize);
+                let name = tail.get(..len).unwrap_or_default();
+                rest = tail.get(len..).unwrap_or_default();
+                let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                let made = mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0;
+                let watch = field(0) as i32;
+                if mask & libc::IN_IGNORED != 0 {
+                    self.watched.remove(&watch);
+                }
+                match self.watched.get(&watch) {
+                    // A watch the kernel dropped, or a queue that overflowed.
+                    _ if mask & (libc::IN_IGNORED | libc::IN_Q_OVERFLOW) != 0 => all = true,
+                    Some((dir, Kind::Recording)) => {
+                        dirs.insert(dir.clone());
+                    }
+                    Some((dir, Kind::Parent)) if made && !name.is_empty() => {
+                        dirs.insert(dir.join(std::ffi::OsStr::from_bytes(name)));
+                    }
+                    // The pass reads which terminals the new facts concern.
+                    Some((_, Kind::Host)) => {}
+                    _ => all = true,
+                }
+            }
+        }
+        match (any, all) {
+            (false, _) => None,
+            (true, true) => Some(Changed::All),
+            (true, false) => Some(Changed::Some(dirs)),
+        }
     }
 }
 
@@ -182,8 +287,27 @@ fn pass(
     db: &Path,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
+    host: &mut ingest::HostReader,
+    only: Option<&HashSet<PathBuf>>,
 ) -> anyhow::Result<()> {
-    let host = ingest::host_facts(&data.join("host"));
+    let (host, spoken) = host.read(&data.join("host"));
+    let dirs = match only {
+        Some(only) => {
+            let mut dirs: Vec<PathBuf> = only.iter().cloned().collect();
+            // A process fact concerns its terminal even when no byte followed.
+            dirs.extend(
+                spoken
+                    .iter()
+                    .map(|id| data.join("terminals").join(id))
+                    .filter(|dir| !only.contains(dir) && dir.is_dir()),
+            );
+            dirs
+        }
+        None => recordings(data),
+    };
+    if dirs.is_empty() {
+        return Ok(());
+    }
     let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
     let uids: Vec<PathBuf> = subdirs(&data.join("owned"));
     let owned = ingest::owned_proxies(
@@ -193,9 +317,9 @@ fn pass(
             .collect::<Vec<_>>(),
     );
     let owed = db.with_extension("scrub-owed");
-    for dir in recordings(data) {
+    for dir in dirs {
         // One terminal must not stop the rest; it is retried next pass.
-        match one(data, &dir, &host, &owned, &assertions, &owed, idx, open) {
+        match one(data, &dir, host, &owned, &assertions, &owed, idx, open) {
             Ok(()) => {}
             Err(e) => {
                 open.remove(&dir);
@@ -516,6 +640,23 @@ mod tests {
         })
     }
 
+    /// One pass over every recording, reading the host facts afresh.
+    fn pass(
+        data: &Path,
+        db: &Path,
+        idx: &mut Index,
+        open: &mut HashMap<PathBuf, Open>,
+    ) -> anyhow::Result<()> {
+        super::pass(
+            data,
+            db,
+            idx,
+            open,
+            &mut ingest::HostReader::default(),
+            None,
+        )
+    }
+
     /// A segment named by its stream id, as the store writes them, in time
     /// order (ids minted in one millisecond need not sort as made).
     fn segment(dir: &Path, at: u64, text: &str) -> PathBuf {
@@ -563,33 +704,47 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_indexer_is_woken_by_growth_and_not_by_its_own_pass() {
+    fn a_waiting_indexer_is_told_which_recordings_grew_and_not_of_its_own_pass() {
         let data = tempfile::tempdir().expect("tempdir");
         let observed = data.path().join("terminals").join(Id::now().to_string());
+        let quiet = data.path().join("terminals").join(Id::now().to_string());
         let uid = data.path().join("owned").join("1000");
-        fs::create_dir_all(&observed).expect("observed recording");
-        fs::create_dir_all(&uid).expect("owned recordings");
+        let boot = data.path().join("host").join("boot");
+        for dir in [&observed, &quiet, &uid, &boot] {
+            fs::create_dir_all(dir).expect("store directory");
+        }
+        segment(&quiet, 9, "quiet");
         // The daemon makes these before the indexer starts.
         fs::create_dir_all(data.path().join("index")).expect("index directory");
         fs::create_dir_all(data.path().join("text")).expect("text directory");
         let receipts = data.path().join("output-receipts-boot");
         fs::write(&receipts, [0; 36]).expect("receipts");
-        let watch = Watch::new().expect("inotify");
+        let mut watch = Watch::new().expect("inotify");
         assert!(watch.cover(data.path()));
-        assert!(!watch.wait(Duration::ZERO));
+        assert_eq!(watch.wait(Duration::ZERO), None);
+        let some = |dirs: &[&PathBuf]| {
+            Some(Changed::Some(
+                dirs.iter().map(|dir| (*dir).clone()).collect(),
+            ))
+        };
 
         segment(&observed, 1, "first");
-        assert!(watch.wait(Duration::from_secs(5)));
-        assert!(!watch.wait(Duration::ZERO));
+        assert_eq!(watch.wait(Duration::from_secs(5)), some(&[&observed]));
+        assert_eq!(watch.wait(Duration::ZERO), None);
 
-        // A recording that appears while waiting is announced by its uid's directory.
+        // A recording that appears while waiting is named by its uid's directory.
         let owned = uid.join(Id::now().to_string());
         fs::create_dir(&owned).expect("owned recording");
-        assert!(watch.wait(Duration::from_secs(5)));
-        assert!(watch.cover(data.path()));
-        watch.wait(Duration::ZERO);
+        assert_eq!(watch.wait(Duration::from_secs(5)), some(&[&owned]));
+        assert!(watch.add(&owned, Kind::Recording));
         segment(&owned, 2, "second");
-        assert!(watch.wait(Duration::from_secs(5)));
+        assert_eq!(watch.wait(Duration::from_secs(5)), some(&[&owned]));
+
+        // Process facts name no recording, and a new uid changes the store's shape.
+        fs::write(boot.join("facts.seg"), b"fact").expect("host segment");
+        assert_eq!(watch.wait(Duration::from_secs(5)), some(&[]));
+        fs::create_dir(data.path().join("owned").join("1001")).expect("another uid");
+        assert_eq!(watch.wait(Duration::from_secs(5)), Some(Changed::All));
 
         // The daemon's journal in the store root is rewritten every second.
         fs::OpenOptions::new()
@@ -598,16 +753,31 @@ mod tests {
             .expect("open receipts")
             .set_len(36)
             .expect("checkpoint");
-        assert!(
-            !watch.wait(Duration::ZERO),
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            None,
             "a receipt checkpoint is not growth"
         );
 
+        // A pass told of one recording indexes it alone, and does not wake the next.
         let db = data.path().join("index").join("index.sqlite");
         let mut idx = ingest::open(&db).expect("index");
-        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
-        assert!(
-            !watch.wait(Duration::ZERO),
+        let mut host = ingest::HostReader::default();
+        let only = HashSet::from([observed.clone()]);
+        super::pass(
+            data.path(),
+            &db,
+            &mut idx,
+            &mut HashMap::new(),
+            &mut host,
+            Some(&only),
+        )
+        .expect("pass");
+        assert!(hits(&idx, "first") > 0);
+        assert_eq!(hits(&idx, "quiet"), 0);
+        assert_eq!(
+            watch.wait(Duration::ZERO),
+            None,
             "a pass must not bring on the next"
         );
     }

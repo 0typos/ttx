@@ -1729,16 +1729,10 @@ pub(crate) fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
     None
 }
 
-/// Replay the daemon's host segments: terminal frames bind a tty object to
-/// a terminal id (release frames unbind), and exec, ctty, exit, and handoff
-/// frames on a bound tty become that terminal's facts. Unreadable host
-/// segments give fewer facts, so weaker derivation, never an error.
-pub(crate) fn host_facts(host: &Path) -> Host {
-    let mut out = HostFacts::new();
-    let mut boots = HashMap::new();
-    let mut released = std::collections::HashSet::new();
+/// The daemon's host segments in replay order.
+fn host_segments(host: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(host) else {
-        return Host::default();
+        return Vec::new();
     };
     // One directory per boot (older stores kept segments flat).
     let mut segments: Vec<PathBuf> = Vec::new();
@@ -1769,124 +1763,187 @@ pub(crate) fn host_facts(host: &Path) -> Host {
         }
     }
     groups.sort_by(|a, b| a[0].file_name().cmp(&b[0].file_name()));
-    let segments: Vec<PathBuf> = groups.into_iter().flatten().collect();
-    let mut bound: HashMap<u64, String> = HashMap::new();
-    // Facts about a tty not yet bound: the daemon writes a terminal frame
-    // at the terminal's first byte, after the session leader's exec and
-    // ctty facts, so those wait here for the binding (and are dropped by a
-    // release first).
-    let mut orphans: HashMap<u64, Vec<(u64, Fact)>> = HashMap::new();
-    let mut boot_dir: Option<PathBuf> = None;
-    for seg in segments {
-        // A tty object's address means nothing across a reboot.
-        let dir = seg.parent().map(Path::to_path_buf);
-        if dir != boot_dir {
-            bound.clear();
-            orphans.clear();
-            boot_dir = dir;
+    groups.into_iter().flatten().collect()
+}
+
+/// The host segments replayed so far, so that a later read takes in only
+/// what the daemon has written since.
+#[derive(Default)]
+pub(crate) struct HostReader {
+    host: Host,
+    /// Each segment replayed, the offset its next frame starts at, and its length then.
+    read: Vec<(PathBuf, u64, u64)>,
+    bound: HashMap<u64, String>,
+    /// Facts about a tty not yet bound: the daemon writes a terminal frame
+    /// at the terminal's first byte, after the session leader's exec and
+    /// ctty facts, so those wait here for the binding (and are dropped by a
+    /// release first).
+    orphans: HashMap<u64, Vec<(u64, Fact)>>,
+    boot_dir: Option<PathBuf>,
+}
+
+impl HostReader {
+    /// Replay the daemon's host segments: terminal frames bind a tty object to
+    /// a terminal id (release frames unbind), and exec, ctty, exit, and handoff
+    /// frames on a bound tty become that terminal's facts. Unreadable host
+    /// segments give fewer facts, so weaker derivation, never an error.
+    /// Also names the terminals this read said something new about.
+    pub(crate) fn read(&mut self, host: &Path) -> (&Host, std::collections::HashSet<String>) {
+        let segments = host_segments(host);
+        let size = |seg: &Path| fs::metadata(seg).map_or(0, |file| file.len());
+        // The daemon only appends, and only to its newest segment. Anything
+        // else (a segment gone, cut short, changed, or out of order) is replayed whole.
+        let newest = self.read.len().saturating_sub(1);
+        let appended =
+            self.read.len() <= segments.len()
+                && self.read.iter().zip(&segments).enumerate().all(
+                    |(at, ((seen, from, len), now))| {
+                        seen == now
+                            && if at == newest {
+                                size(now) >= *from
+                            } else {
+                                size(now) == *len
+                            }
+                    },
+                );
+        if !appended {
+            *self = Self::default();
         }
-        let Ok(reader) = Reader::open(&seg) else {
-            continue;
-        };
-        for payload in reader {
-            let Ok(payload) = payload else { break };
-            let Ok(frame) = ttx_frame::decode(&payload) else {
+        // The newest segment read may have grown; those before it are done,
+        // and reading them again would take their boot for a new one.
+        let resume = self.read.len().saturating_sub(1);
+        let known = self.read.len();
+        self.read
+            .extend(segments.into_iter().skip(known).map(|seg| (seg, 0, 0)));
+        let Host {
+            facts: out,
+            boots,
+            released,
+        } = &mut self.host;
+        let (bound, orphans) = (&mut self.bound, &mut self.orphans);
+        let mut touched = std::collections::HashSet::new();
+        for (seg, from, len) in &mut self.read[resume..] {
+            *len = size(seg);
+            // A tty object's address means nothing across a reboot.
+            let dir = seg.parent().map(Path::to_path_buf);
+            if dir != self.boot_dir {
+                bound.clear();
+                orphans.clear();
+                self.boot_dir = dir;
+            }
+            let Ok(mut reader) = Reader::open_at(seg, *from) else {
                 continue;
             };
-            let at = frame.time.map_or(0, |t| t.unix_ns);
-            let tty = |t: Option<&v1::TtyRef>| t.map_or(0, |t| t.tty_ptr);
-            let exec = |p: &v1::Process| Fact::Exec {
-                pid: p.tgid,
-                ppid: p.ppid,
-                pgid: p.pgid,
-                sid: p.sid,
-                comm: p.comm.clone(),
-            };
-            let (ptr, fact) = match frame.body {
-                Some(Body::Terminal(t)) => {
-                    if let Ok(id) = <[u8; 16]>::try_from(t.id.as_slice()) {
-                        let ptr = tty(t.tty.as_ref());
-                        let id = Id::from_bytes(id).to_string();
-                        boots.insert(id.clone(), t.boot_id.clone());
-                        if let Some(early) = orphans.remove(&ptr) {
-                            out.entry(id.clone()).or_default().extend(early);
+            // A frame caught half written is read whole on a later pass.
+            while let Some(Ok(payload)) = reader.next() {
+                *from = reader.offset();
+                let Ok(frame) = ttx_frame::decode(&payload) else {
+                    continue;
+                };
+                let at = frame.time.map_or(0, |t| t.unix_ns);
+                let tty = |t: Option<&v1::TtyRef>| t.map_or(0, |t| t.tty_ptr);
+                let exec = |p: &v1::Process| Fact::Exec {
+                    pid: p.tgid,
+                    ppid: p.ppid,
+                    pgid: p.pgid,
+                    sid: p.sid,
+                    comm: p.comm.clone(),
+                };
+                let (ptr, fact) = match frame.body {
+                    Some(Body::Terminal(t)) => {
+                        if let Ok(id) = <[u8; 16]>::try_from(t.id.as_slice()) {
+                            let ptr = tty(t.tty.as_ref());
+                            let id = Id::from_bytes(id).to_string();
+                            boots.insert(id.clone(), t.boot_id.clone());
+                            touched.insert(id.clone());
+                            if let Some(early) = orphans.remove(&ptr) {
+                                out.entry(id.clone()).or_default().extend(early);
+                            }
+                            bound.insert(ptr, id);
                         }
-                        bound.insert(ptr, id);
+                        continue;
                     }
-                    continue;
-                }
-                Some(Body::Release(r)) => {
-                    let ptr = tty(r.tty.as_ref());
-                    if let Some(id) = bound.remove(&ptr) {
-                        released.insert(id);
+                    Some(Body::Release(r)) => {
+                        let ptr = tty(r.tty.as_ref());
+                        if let Some(id) = bound.remove(&ptr) {
+                            touched.insert(id.clone());
+                            released.insert(id);
+                        }
+                        orphans.remove(&ptr);
+                        continue;
                     }
-                    orphans.remove(&ptr);
-                    continue;
-                }
-                Some(Body::Exec(e)) => match &e.process {
-                    Some(p) => (tty(e.ctty.as_ref()), exec(p)),
-                    None => continue,
-                },
-                Some(Body::Ctty(c)) => match &c.process {
-                    Some(p) => (tty(c.tty.as_ref()), exec(p)),
-                    None => continue,
-                },
-                Some(Body::Exit(e)) => match &e.process {
-                    Some(p) => (
-                        tty(e.ctty.as_ref()),
-                        Fact::Exit {
-                            pid: p.tgid,
-                            status: e.exit_code,
+                    Some(Body::Exec(e)) => match &e.process {
+                        Some(p) => (tty(e.ctty.as_ref()), exec(p)),
+                        None => continue,
+                    },
+                    Some(Body::Ctty(c)) => match &c.process {
+                        Some(p) => (tty(c.tty.as_ref()), exec(p)),
+                        None => continue,
+                    },
+                    Some(Body::Exit(e)) => match &e.process {
+                        Some(p) => (
+                            tty(e.ctty.as_ref()),
+                            Fact::Exit {
+                                pid: p.tgid,
+                                status: e.exit_code,
+                            },
+                        ),
+                        None => continue,
+                    },
+                    // The counted discard summary follows its own earlier
+                    // boundary and must not affect new commands.
+                    Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => continue,
+                    // Lost process events concern every bound terminal.
+                    Some(Body::Gap(g)) => {
+                        for terminal in bound.values() {
+                            touched.insert(terminal.clone());
+                            out.entry(terminal.clone())
+                                .or_default()
+                                .push((at, Fact::Gap));
+                        }
+                        if !g.crash_window.is_empty()
+                            || matches!(
+                                g.reason.as_str(),
+                                "process events lost"
+                                    | "storage unavailable"
+                                    | "unclean daemon stop (loss count unknown)"
+                            )
+                        {
+                            released.extend(bound.drain().map(|(_, id)| id));
+                            orphans.clear();
+                        }
+                        continue;
+                    }
+                    Some(Body::Handoff(h)) if h.ret == 0 && h.target_pgrp > 0 => (
+                        tty(h.tty.as_ref()),
+                        Fact::Handoff {
+                            pgrp: h.target_pgrp.unsigned_abs(),
                         },
                     ),
-                    None => continue,
-                },
-                // The counted discard summary follows its own earlier
-                // boundary and must not affect new commands.
-                Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => continue,
-                // Lost process events concern every bound terminal.
-                Some(Body::Gap(g)) => {
-                    for terminal in bound.values() {
-                        out.entry(terminal.clone())
-                            .or_default()
-                            .push((at, Fact::Gap));
-                    }
-                    if !g.crash_window.is_empty()
-                        || matches!(
-                            g.reason.as_str(),
-                            "process events lost"
-                                | "storage unavailable"
-                                | "unclean daemon stop (loss count unknown)"
-                        )
-                    {
-                        released.extend(bound.drain().map(|(_, id)| id));
-                        orphans.clear();
-                    }
-                    continue;
+                    _ => continue,
+                };
+                if let Some(terminal) = bound.get(&ptr) {
+                    touched.insert(terminal.clone());
+                    out.entry(terminal.clone()).or_default().push((at, fact));
+                } else if ptr != 0 {
+                    orphans.entry(ptr).or_default().push((at, fact));
                 }
-                Some(Body::Handoff(h)) if h.ret == 0 && h.target_pgrp > 0 => (
-                    tty(h.tty.as_ref()),
-                    Fact::Handoff {
-                        pgrp: h.target_pgrp.unsigned_abs(),
-                    },
-                ),
-                _ => continue,
-            };
-            if let Some(terminal) = bound.get(&ptr) {
-                out.entry(terminal.clone()).or_default().push((at, fact));
-            } else if ptr != 0 {
-                orphans.entry(ptr).or_default().push((at, fact));
             }
         }
+        for terminal in &touched {
+            if let Some(facts) = out.get_mut(terminal) {
+                facts.sort_by_key(|(t, _)| *t);
+            }
+        }
+        (&self.host, touched)
     }
-    for facts in out.values_mut() {
-        facts.sort_by_key(|(t, _)| *t);
-    }
-    Host {
-        facts: out,
-        boots,
-        released,
-    }
+}
+
+/// Replay every host segment once.
+pub(crate) fn host_facts(host: &Path) -> Host {
+    let mut reader = HostReader::default();
+    let _ = reader.read(host);
+    reader.host
 }
 
 /// Primary-screen lines present when an explicit shell command began.
@@ -2397,6 +2454,115 @@ mod tests {
             host.facts[&new.to_string()].as_slice(),
             [(5, Fact::Exec { .. })]
         ));
+    }
+
+    #[test]
+    fn host_segments_read_as_they_grow_say_what_one_whole_read_says() {
+        let host = tempfile::tempdir().expect("tempdir");
+        let boot = host.path().join("boot");
+        fs::create_dir_all(&boot).expect("boot directory");
+        let frame = |time, body| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: time,
+                    unix_ns: time,
+                }),
+                body: Some(body),
+            })
+        };
+        let tty = |tty_ptr| v1::TtyRef { tty_ptr, index: 3 };
+        let terminal = |id: Id, at| {
+            Body::Terminal(v1::Terminal {
+                id: id.to_bytes().to_vec(),
+                tty: Some(tty(at)),
+                ..Default::default()
+            })
+        };
+        let exec = |at| {
+            Body::Exec(v1::Exec {
+                ctty: Some(tty(at)),
+                process: Some(v1::Process::default()),
+                ..Default::default()
+            })
+        };
+        let (one, two) = (Id::from_u128(1), Id::from_u128(2));
+        let said = |host: &Host| {
+            let mut facts: Vec<_> = host.facts.iter().collect();
+            facts.sort_by_key(|(id, _)| (*id).clone());
+            let mut boots: Vec<_> = host.boots.iter().collect();
+            boots.sort();
+            let mut released: Vec<_> = host.released.iter().collect();
+            released.sort();
+            format!("{facts:?} {boots:?} {released:?}")
+        };
+
+        // An earlier boot used the same tty address for another terminal.
+        let before = host.path().join("before");
+        fs::create_dir_all(&before).expect("boot directory");
+        let zero = Id::from_u128(3);
+        let mut earlier =
+            ttx_log::Writer::create(&before.join(format!("{}.seg", Id::from_u128(5))), Id::now())
+                .expect("host segment");
+        earlier
+            .append(&frame(1, terminal(zero, 17)))
+            .expect("frame");
+        earlier.append(&frame(2, exec(17))).expect("frame");
+        earlier.sync().expect("sync");
+
+        let first = boot.join(format!("{}.seg", Id::from_u128(10)));
+        let mut writer = ttx_log::Writer::create(&first, Id::now()).expect("host segment");
+        writer.append(&frame(1, terminal(one, 17))).expect("frame");
+        writer.append(&frame(9, exec(17))).expect("frame");
+        // Waits for the terminal frame that binds its tty.
+        writer.append(&frame(3, exec(18))).expect("frame");
+        writer.sync().expect("sync");
+        let mut reader = HostReader::default();
+        assert_eq!(
+            said(reader.read(host.path()).0),
+            said(&host_facts(host.path()))
+        );
+        assert_eq!(reader.host.facts[&one.to_string()].len(), 1);
+
+        // An earlier fact arrives late, the orphan is bound, and a frame is caught half written.
+        writer.append(&frame(4, exec(17))).expect("frame");
+        writer.append(&frame(5, terminal(two, 18))).expect("frame");
+        writer.sync().expect("sync");
+        let whole = fs::metadata(&first).expect("segment").len();
+        writer.append(&frame(6, exec(18))).expect("frame");
+        writer.sync().expect("sync");
+        let grown = fs::read(&first).expect("segment");
+        fs::write(&first, &grown[..grown.len() - 2]).expect("tear");
+        let _ = reader.read(host.path());
+        assert_eq!(reader.read[1].1, whole);
+        assert_eq!(reader.host.facts[&two.to_string()].len(), 1);
+
+        // The frame is completed and the daemon starts its next segment.
+        fs::write(&first, &grown).expect("complete");
+        let second = boot.join(format!("{}.seg", Id::from_u128(11)));
+        let mut next = ttx_log::Writer::create(&second, Id::now()).expect("host segment");
+        next.append(&frame(7, Body::Release(v1::Release { tty: Some(tty(17)) })))
+            .expect("frame");
+        next.sync().expect("sync");
+        assert_eq!(
+            said(reader.read(host.path()).0),
+            said(&host_facts(host.path()))
+        );
+        assert_eq!(reader.host.facts[&one.to_string()].len(), 2);
+        assert_eq!(reader.host.facts[&zero.to_string()].len(), 1);
+        assert!(reader.host.released.contains(&one.to_string()));
+
+        // A read names the terminals it said something new about, and no others.
+        next.append(&frame(8, exec(18))).expect("frame");
+        next.sync().expect("sync");
+        let (_, spoken) = reader.read(host.path());
+        assert_eq!(spoken, HashSet::from([two.to_string()]));
+
+        // A segment that goes away is not something the daemon does: start again.
+        fs::remove_file(&first).expect("remove");
+        assert_eq!(
+            said(reader.read(host.path()).0),
+            said(&host_facts(host.path()))
+        );
     }
 
     #[test]
