@@ -24,6 +24,82 @@ pub(crate) fn with_daemon<T>(
     daemon_call(None, f)
 }
 
+/// `ttx label <recording> [text...]`: name a recording, or with no text take
+/// its name away. `.` is the `ttx shell` this is typed in.
+pub fn label(args: &[String]) -> anyhow::Result<()> {
+    let [recording, text @ ..] = args else {
+        anyhow::bail!(
+            "usage: ttx label <recording | .> [text...]   (no text removes the label; `.` is this ttx shell)"
+        );
+    };
+    let recording = match std::env::var("TTX_TERMINAL") {
+        // SAFETY: geteuid has no preconditions.
+        Ok(here) if recording == "." || *recording == here => {
+            format!("owned/{}/{here}", unsafe { libc::geteuid() })
+        }
+        _ if recording == "." => anyhow::bail!("`.` names a ttx shell, and this is not one"),
+        _ => recording.clone(),
+    };
+    let label = text.join(" ");
+    set_label(None, recording.clone(), label.clone())
+        .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    if label.trim().is_empty() {
+        println!("{recording} has no label now");
+    } else {
+        println!("{recording} is labelled {}", label.trim());
+    }
+    Ok(())
+}
+
+/// Ask the daemon to label a recording.
+fn set_label(
+    deadline: Option<Duration>,
+    recording: String,
+    label: String,
+) -> Result<(), tonic::Status> {
+    daemon_call(deadline, async move |mut client| {
+        Ok(client
+            .set_label(ttx_api::v1::SetLabelRequest { recording, label })
+            .await
+            .map(|_| ()))
+    })
+    .unwrap_or_else(|error| Err(tonic::Status::unavailable(format!("{error:#}"))))
+}
+
+/// A label for `ttx shell --label`, refused before the shell starts when
+/// the daemon would refuse it.
+pub(crate) fn launch_label(label: &str) -> anyhow::Result<String> {
+    let label = ttx_api::clean_label(label).map_err(|why| anyhow::anyhow!("{why}"))?;
+    // A name that reads as an option is a slip: `ttx shell --label --agent`.
+    anyhow::ensure!(
+        !label.is_empty() && !label.starts_with('-'),
+        "usage: ttx shell --label NAME [command...]"
+    );
+    Ok(label)
+}
+
+/// Name a starting shell's recording. The daemon asks this proxy which
+/// recording it makes, so this runs beside the proxy's loop, and tries
+/// again for a while: the daemon may be starting too. It says nothing, as
+/// the terminal now belongs to the shell.
+pub(crate) fn label_at_launch(recording: String, label: String) {
+    std::thread::spawn(move || {
+        for wait in [0, 300, 1000, 3000, 10_000, 30_000] {
+            std::thread::sleep(Duration::from_millis(wait));
+            let tried = set_label(
+                Some(Duration::from_secs(5)),
+                recording.clone(),
+                label.clone(),
+            );
+            // An answer that another try cannot change ends the tries.
+            if !matches!(&tried, Err(status) if matches!(status.code(), tonic::Code::Unavailable | tonic::Code::FailedPrecondition | tonic::Code::PermissionDenied))
+            {
+                return;
+            }
+        }
+    });
+}
+
 /// Print effective retention targets and the daemon's last storage sample.
 pub fn storage() -> anyhow::Result<()> {
     let storage = with_daemon(async |mut client| {

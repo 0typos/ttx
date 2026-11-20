@@ -16,6 +16,9 @@ mod health;
 #[path = "../indexer.rs"]
 mod indexer;
 #[allow(dead_code)]
+#[path = "../labels.rs"]
+mod labels;
+#[allow(dead_code)]
 #[path = "../live.rs"]
 mod live;
 #[allow(dead_code)]

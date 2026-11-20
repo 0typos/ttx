@@ -14,6 +14,7 @@ mod delete;
 mod grants;
 mod health;
 mod indexer;
+mod labels;
 mod live;
 mod observed;
 mod owned;

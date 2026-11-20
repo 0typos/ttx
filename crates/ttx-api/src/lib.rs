@@ -35,6 +35,26 @@ impl v1::CommandFilters {
     }
 }
 
+/// A recording's label as it is kept: trimmed, at most 64 characters, and
+/// nothing a reader cannot see. Empty means no label.
+pub fn clean_label(label: &str) -> Result<String, &'static str> {
+    let label = label.trim();
+    if label.chars().count() > 64 {
+        return Err("a label is at most 64 characters");
+    }
+    // Controls, and the invisible, blank and direction-changing characters
+    // that would let one label pass for another or for none.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}')
+    };
+    if label.chars().any(hidden) {
+        return Err("a label is plain text on one line");
+    }
+    Ok(label.to_owned())
+}
+
 /// Where ttxd listens by default. Root-owned, world-connectable for now;
 /// scoping arrives with grants.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/ttx/ttxd.sock";
@@ -81,5 +101,29 @@ pub mod proxy {
 
     pub fn name(proxy_pid: u32) -> String {
         format!("ttx-proxy-{proxy_pid}")
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::clean_label;
+
+    #[test]
+    fn labels_are_short_plain_text() {
+        assert_eq!(clean_label("  deploy prod  ").as_deref(), Ok("deploy prod"));
+        assert_eq!(clean_label("").as_deref(), Ok(""));
+        assert_eq!(clean_label(&"x".repeat(64)).map(|l| l.len()), Ok(64));
+        let long = "x".repeat(65);
+        for bad in [
+            long.as_str(),
+            "a\tb",
+            "a\nb",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "\u{1b}[31m",
+            "\u{3164}",
+        ] {
+            assert!(clean_label(bad).is_err(), "{bad:?}");
+        }
     }
 }

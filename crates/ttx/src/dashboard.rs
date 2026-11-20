@@ -18,9 +18,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use ttx_api::v1::{
-    GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetRetentionRequest,
-    StoreCommand, WatchCommandsRequest, WatchHealthRequest, WatchObservedLiveRequest,
-    ttxd_client::TtxdClient,
+    GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetLabelRequest,
+    SetRetentionRequest, StoreCommand, WatchCommandsRequest, WatchHealthRequest,
+    WatchObservedLiveRequest, ttxd_client::TtxdClient,
 };
 use ttx_id::Id;
 
@@ -199,6 +199,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/login/{code}", post(check_login))
         .route("/api/logout", post(end_login))
         .route("/api/retention", post(retention))
+        .route("/api/label", post(label))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), authorize))
         .layer(middleware::map_response_with_state(Arc::clone(&state), |State(state): State<Arc<Dashboard>>, mut response: Response| async move {
@@ -251,7 +252,8 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     let scope = state.scope(access(headers));
     match scope {
         None => StatusCode::UNAUTHORIZED.into_response(),
-        Some(login::Scope::Monitor) if path == "/api/retention" => {
+        // Monitoring reads. Whatever changes something, bar ending the session itself, is managing.
+        Some(login::Scope::Monitor) if request.method() != Method::GET && path != "/api/logout" => {
             StatusCode::FORBIDDEN.into_response()
         }
         Some(_) => next.run(request).await,
@@ -576,6 +578,7 @@ async fn snapshot(include_history: bool) -> Reply {
                     "recording": id_string(&t.id), "managed": t.managed_recording,
                     "session": t.session_leader.as_ref().map(|p| &p.comm),
                     "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
+                    "label": t.label,
                 })
             })
             .collect();
@@ -756,6 +759,25 @@ async fn retention(Json(form): Json<Value>) -> Reply {
     Ok(Json(crate::client::storage_json(res.into_inner())))
 }
 
+/// Name a session, or with an empty label take its name away.
+async fn label(Json(form): Json<Value>) -> Reply {
+    let text = |name: &str| {
+        form[name]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("invalid {name}")))
+    };
+    let request = SetLabelRequest {
+        recording: text("recording")?,
+        label: text("label")?,
+    };
+    dashboard_call(async {
+        crate::client::connect().await?.set_label(request).await?;
+        Ok(json!({}))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,6 +816,8 @@ mod tests {
         let (pending, pending_secret) = logins.begin(3000, now).unwrap();
         let (approved, monitor) = logins.begin(3000, now).unwrap();
         assert!(logins.approve(&approved, login::Scope::Monitor, now));
+        let (managing, manage) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&managing, login::Scope::Manage, now));
         let app = router(Arc::new(Dashboard {
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
@@ -857,6 +881,29 @@ mod tests {
                 &monitor,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::FORBIDDEN,
+            ),
+            // Naming a session is a change too; a managing viewer gets as far as its empty body.
+            (
+                "127.0.0.1:3000",
+                "/api/label",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/label",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            // Ending its own session is the one thing a monitoring viewer may post.
+            (
+                "127.0.0.1:3000",
+                "/api/logout",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::OK,
             ),
         ] {
             let mut request = Request::builder()

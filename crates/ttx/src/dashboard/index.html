@@ -96,6 +96,12 @@
                 <h2 id="terminal-detail-title" tabindex="-1"></h2>
                 <p id="terminal-foreground" aria-live="polite"></p>
                 <p id="terminal-recording" class="meta"></p>
+                <form id="label-form" class="label-form" hidden>
+                  <label for="session-label">Label</label>
+                  <input id="session-label" type="text" maxlength="64" autocomplete="off" spellcheck="false">
+                  <button class="secondary" type="submit">Save label</button>
+                  <span id="label-status" class="meta" role="status"></span>
+                </form>
               </div>
               <button id="close-terminal" class="secondary" type="button">Close session</button>
               <p id="terminal-follow" class="meta"></p>

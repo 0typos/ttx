@@ -36,21 +36,27 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
             })
             .await?
             .into_inner();
-        let keys = reply
+        let listed = reply
             .recordings
-            .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?
-            .keys;
-        let recordings = keys
+            .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?;
+        let recordings = listed
+            .keys
             .into_iter()
             .filter_map(|key| {
-                let tail = key.rsplit('/').next()?;
-                let id = tail.parse::<ttx_id::Id>().ok()?;
-                Some(json!({"recording": key, "created_ms": id.unix_millis()}))
+                let created = created_ms(&key)?;
+                let label = listed.labels.get(&key);
+                Some(json!({"recording": key, "created_ms": created, "label": label}))
             })
             .collect::<Vec<_>>();
         Ok(json!({"recordings": recordings, "limit": RECORDINGS}))
     })
     .await
+}
+
+/// When a recording began, from the time its id was minted.
+fn created_ms(key: &str) -> Option<u64> {
+    let id = key.rsplit('/').next()?.parse::<ttx_id::Id>().ok()?;
+    Some(id.unix_millis())
 }
 
 /// Pages of matching commands read before a session search reports itself partial.
@@ -71,6 +77,7 @@ struct Found {
     hits: u32,
     last_ms: u64,
     sample: Option<String>,
+    label: Option<String>,
 }
 
 impl Found {
@@ -127,7 +134,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
         if !query.is_empty() {
             let hits = daemon
                 .search_store(SearchStoreRequest {
-                    query: crate::ingest::fts_query(&[query]),
+                    query: crate::ingest::fts_query(std::slice::from_ref(&query)),
                     limit: RECORDINGS,
                     filters: Some(filters),
                     ..Default::default()
@@ -143,6 +150,38 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
                 entry.note(hit.last_unix_ns, Some(&hit.snippet));
             }
         }
+        if !query.is_empty() {
+            // A session is also found by the name it was given, within the window by when it began.
+            let named = daemon
+                .list_store_commands(ListStoreCommandsRequest {
+                    recordings_only: true,
+                    query: query.clone(),
+                    limit: RECORDINGS,
+                    ..Default::default()
+                })
+                .await?
+                .into_inner()
+                .recordings
+                .unwrap_or_default();
+            let wanted = query.to_uppercase();
+            for (key, label) in named.labels {
+                // The listing also matches keys, which is not what was asked for here.
+                if !label.to_uppercase().contains(&wanted) {
+                    continue;
+                }
+                let Some(created) = created_ms(&key) else {
+                    continue;
+                };
+                if find.since_ms.is_some_and(|since| created < since)
+                    || find.before_ms.is_some_and(|before| created >= before)
+                {
+                    continue;
+                }
+                let entry = found.entry(key).or_default();
+                entry.last_ms = entry.last_ms.max(created);
+                entry.label = Some(label);
+            }
+        }
         let mut sessions = found.into_iter().collect::<Vec<_>>();
         sessions.sort_by(|a, b| b.1.last_ms.cmp(&a.1.last_ms).then_with(|| a.0.cmp(&b.0)));
         let sessions = sessions.into_iter().map(session_json).collect::<Vec<_>>();
@@ -155,7 +194,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
 fn session_json((recording, found): (String, Found)) -> Value {
     json!({
         "recording": recording, "commands": found.commands, "hits": found.hits,
-        "last_ms": found.last_ms, "sample": found.sample,
+        "last_ms": found.last_ms, "sample": found.sample, "label": found.label,
     })
 }
 

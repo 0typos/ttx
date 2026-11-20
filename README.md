@@ -139,6 +139,16 @@ for page reloads for up to eight hours. Browser tab duplication or restore
 can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
 the launcher ends all its sessions.
 
+Sessions can be named. `ttx shell --label NAME` names a recording as it
+starts, `ttx label <recording> [text]` names or (with no text) unnames one
+afterwards, and `ttx label . text` names the `ttx shell` you are in. In the
+dashboard a session approved with `--manage-retention` shows a **Label**
+box on an open session; everyone sees the names, and the cabinet's search
+finds sessions by them. A label is at most 64 characters of plain text. A
+`ttx shell` has its own recording and the daemon's copy of it. They share
+one label from the first time a signed-in dashboard lists the running
+session; a shell that ran with no dashboard open keeps them apart.
+
 To reach it from another device, put a TLS reverse proxy in front and name
 the address it serves: `sudo ttx dashboard --port 18792 --origin
 https://ttx.example.net`. The dashboard still listens only on loopback and

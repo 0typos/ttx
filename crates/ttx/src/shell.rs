@@ -47,7 +47,12 @@ const VEOF: u8 = 0x04;
 /// Run the proxy until the command's side of the terminal closes; returns
 /// the exit status to leave with.
 pub fn run(command: &[String]) -> anyhow::Result<i32> {
-    run_as(command, false)
+    run_as(command, false, None)
+}
+
+/// `ttx shell --label NAME [command...]`: the same, with its recording named from the start.
+pub fn run_labelled(label: &str, command: &[String]) -> anyhow::Result<i32> {
+    run_as(command, false, Some(crate::client::launch_label(label)?))
 }
 
 /// `ttx private [command...]` (DELIVERABLES section 8, acceptance criterion
@@ -58,10 +63,10 @@ pub fn run(command: &[String]) -> anyhow::Result<i32> {
 /// first process is vouched for by this proxy; the terminal `ttx private`
 /// was typed at must vouch, strictly, for the proxy itself.
 pub fn private(command: &[String]) -> anyhow::Result<i32> {
-    run_as(command, true)
+    run_as(command, true, None)
 }
 
-fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
+fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::Result<i32> {
     protect_proxy()?;
 
     // SAFETY: isatty on a descriptor we do not own only queries it.
@@ -144,6 +149,11 @@ fn run_as(command: &[String], private: bool) -> anyhow::Result<i32> {
         Some((segment, mut delivery)) => {
             let spool = start_writer(segment).context("start spool writer")?;
             delivery.start().context("start spool delivery")?;
+            if let Some(label) = label {
+                // SAFETY: geteuid has no preconditions.
+                let uid = unsafe { libc::geteuid() };
+                crate::client::label_at_launch(format!("owned/{uid}/{id}"), label);
+            }
             (spool, Some(delivery))
         }
         None => (Spool::discard(), None),

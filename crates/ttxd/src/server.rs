@@ -35,8 +35,8 @@ use ttx_api::v1::{
     ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
     QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
     RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings, WatchCommandsRequest,
-    WatchHealthRequest, WatchLiveRequest,
+    SetLabelReply, SetLabelRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
+    StoreRecordings, WatchCommandsRequest, WatchHealthRequest, WatchLiveRequest,
 };
 use ttx_api::v1::{GetStorageRequest, SetRetentionRequest, StorageStatus};
 
@@ -323,6 +323,7 @@ fn commands_child(
     data: &Path,
     scope: HistoryScope,
     req: &ListStoreCommandsRequest,
+    labels: &Mutex<crate::labels::Labels>,
 ) -> Result<ListStoreCommandsReply, Status> {
     if req.query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
@@ -351,9 +352,18 @@ fn commands_child(
     let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
     let limit = req.limit.clamp(1, 200);
     if req.recordings_only {
-        let query = req.query.to_ascii_uppercase();
+        let query = req.query.to_uppercase();
+        // A copy, so the lock is not held while the store is walked.
+        let labels = labels
+            .lock()
+            .map_err(|_| Status::internal("labels poisoned"))?
+            .clone();
+        // A recording is found by its key or by the name it was given.
         keys.retain(|key| {
-            key.to_ascii_uppercase().contains(&query)
+            (key.to_ascii_uppercase().contains(&query)
+                || labels
+                    .get(key)
+                    .is_some_and(|label| label.to_uppercase().contains(&query)))
                 && RecordingKey::parse(key)
                     .is_some_and(|key| recording_available(data, &key.dir(data)))
         });
@@ -364,8 +374,12 @@ fn commands_child(
                 .then_with(|| a.cmp(b))
         });
         keys.truncate(limit as usize);
+        let labels = keys
+            .iter()
+            .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
+            .collect();
         return Ok(ListStoreCommandsReply {
-            recordings: Some(StoreRecordings { keys }),
+            recordings: Some(StoreRecordings { keys, labels }),
             ..Default::default()
         });
     }
@@ -1027,6 +1041,7 @@ struct Service {
     sockets: tokio::sync::Mutex<Option<(Instant, Arc<Sockets>)>>,
     tracking: Option<Tracking>,
     grants: Arc<Mutex<crate::grants::Grants>>,
+    labels: Arc<Mutex<crate::labels::Labels>>,
 }
 
 /// The grants, written out when they change once this is dropped.
@@ -1512,6 +1527,40 @@ impl Ttxd for Service {
                 }
             }
         }
+        // A terminal shows its owner and root the name of its recording. A
+        // shell's own recording and the daemon's copy of it are one session,
+        // noted the first time the two are seen together. A listing never
+        // waits for a label being saved: it goes without them that once.
+        let mut pairs = Vec::new();
+        if let Ok(labels) = self.labels.try_lock() {
+            for t in &mut terminals {
+                let Some(id) = <[u8; 16]>::try_from(t.id.as_slice())
+                    .ok()
+                    .map(|id| Id::from_bytes(id).to_string())
+                else {
+                    continue;
+                };
+                if let Some(own) = &t.managed_recording
+                    && !labels.pairs(&id, own)
+                {
+                    pairs.push((id.clone(), own.clone()));
+                }
+                if uid == 0 || t.owner_uid == Some(uid) {
+                    let own = t.managed_recording.as_ref().and_then(|key| labels.get(key));
+                    t.label = own.or_else(|| labels.get(&id)).cloned();
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            let labels = Arc::clone(&self.labels);
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut labels) = labels.lock() {
+                    for (copy, own) in pairs {
+                        let _ = labels.pair(&copy, &own);
+                    }
+                }
+            });
+        }
         Ok(Response::new(ListTerminalsReply { terminals }))
     }
 
@@ -1872,6 +1921,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
+        let labels = Arc::clone(&self.labels);
         self.run_history(uid, move |binary, data| {
             let scope = match &req.token {
                 Some(token) => HistoryScope::OwnedRecording {
@@ -1880,7 +1930,7 @@ impl Ttxd for Service {
                 },
                 None => owner_history_scope(&live, uid, pid, "store commands are listed")?,
             };
-            let reply = commands_child(binary, data, scope, &req)?;
+            let reply = commands_child(binary, data, scope, &req, &labels)?;
             if let Some(token) = &req.token {
                 grant_recording(&grants, token, uid, binary)?;
             }
@@ -2280,8 +2330,66 @@ impl Ttxd for Service {
         };
         if !removed.is_empty() {
             self.audit("deleted", uid, &removed.join(" "));
+            let (labels, gone) = (Arc::clone(&self.labels), removed.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut labels) = labels.lock() {
+                    let _ = labels.forget(&gone);
+                }
+            });
         }
         Ok(Response::new(DeleteRecordingReply { removed }))
+    }
+
+    async fn set_label(
+        &self,
+        request: Request<SetLabelRequest>,
+    ) -> Result<Response<SetLabelReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let req = request.into_inner();
+        let label = ttx_api::clean_label(&req.label).map_err(Status::invalid_argument)?;
+        // Canonical, so it names one recording and never a path.
+        let key = RecordingKey::parse(&req.recording)
+            .ok_or_else(|| Status::invalid_argument("not a recording key"))?;
+        let (binary, data) = self.history_store()?;
+        let live = Arc::clone(&self.live);
+        let labels = Arc::clone(&self.labels);
+        let name = req.recording.clone();
+        let changed = tokio::task::spawn_blocking(move || {
+            // A shell may name the recording it is making, once, before the store holds it.
+            let at_launch = uid != 0
+                && matches!(key, RecordingKey::Owned(owner, id) if owner == uid
+                    && crate::live::start_ticks(pid)
+                        .map(|start| crate::grants::Proxy { pid, start })
+                        .and_then(|proxy| proxy_recording(proxy, uid, &binary, RECORDING_ID).ok())
+                        == Some(id));
+            if uid != 0 && !at_launch {
+                let scope = owner_history_scope(&live, uid, pid, "recordings are labelled")?;
+                if !scope.keys(&data).is_some_and(|keys| keys.contains(&name)) {
+                    return Err(Status::permission_denied("not a recording of yours"));
+                }
+            }
+            let mut labels = labels
+                .lock()
+                .map_err(|_| Status::internal("labels poisoned"))?;
+            // Root names what the store holds, or a shell seen running that it does not hold yet.
+            if uid == 0
+                && !label.is_empty()
+                && !recording_available(&data, &key.dir(&data))
+                && !labels.paired(&name)
+            {
+                return Err(Status::not_found("no such recording"));
+            }
+            labels
+                .set(&name, &label, at_launch)
+                .map_err(|error| Status::internal(format!("could not save the label: {error}")))
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        if changed {
+            // The key alone: the trail outlives a label that is cleared.
+            self.audit("labelled", uid, &req.recording);
+        }
+        Ok(Response::new(SetLabelReply {}))
     }
 }
 
@@ -2338,6 +2446,13 @@ pub fn spawn(
                     .add_service(TtxdServer::new(Service {
                         live,
                         sockets: tokio::sync::Mutex::new(None),
+                        labels: Arc::new(Mutex::new(
+                            tracking
+                                .as_ref()
+                                .and_then(|t| t.search.as_ref())
+                                .map(|(_, data)| crate::labels::Labels::load(data))
+                                .unwrap_or_default(),
+                        )),
                         tracking,
                         grants,
                     }))
