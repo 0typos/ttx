@@ -1114,6 +1114,21 @@ function markPlaying(key) {
   }
 }
 
+// The replay's height and zoom are the viewer's own, so they stay in this browser.
+function replayView(change = {}) {
+  const view = { share: 33, zoom: 1 };
+  try { Object.assign(view, JSON.parse(localStorage.getItem("ttx-replay")), change); } catch { Object.assign(view, change); }
+  view.share = Math.min(85, Math.max(15, Number(view.share) || 33));
+  view.zoom = Math.min(4, Math.max(1, Number(view.zoom) || 1));
+  try { localStorage.setItem("ttx-replay", JSON.stringify(view)); } catch {}
+  const body = document.querySelector(".session-body");
+  body.style.setProperty("--share", view.share);
+  body.style.setProperty("--zoom", view.zoom);
+  byId("replay-share").value = view.share;
+  label("zoom-fit", view.zoom === 1 ? "Fit" : `${view.zoom * 100}%`);
+  return view;
+}
+
 function stopReplay() {
   replay?.abort.abort();
   replay?.player?.dispose();
@@ -1246,6 +1261,11 @@ byId("recording-clear").addEventListener("click", () => {
   byId("recording-custom").hidden = true;
   findSessions(null);
 });
+byId("replay-share").addEventListener("input", event => replayView({ share: event.target.value }));
+byId("zoom-in").addEventListener("click", () => replayView({ zoom: replayView().zoom + .25 }));
+byId("zoom-out").addEventListener("click", () => replayView({ zoom: replayView().zoom - .25 }));
+byId("zoom-fit").addEventListener("click", () => replayView({ zoom: 1 }));
+replayView();
 byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
 byId("drawer-close").addEventListener("click", () => setDrawer(false));
 byId("search").addEventListener("submit", (event) => {

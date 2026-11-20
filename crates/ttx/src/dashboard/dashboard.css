@@ -166,15 +166,22 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 .command-body .toolbar { gap: .4rem; }
 button.play-command, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
-.session-body { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 2fr) minmax(0, 1fr) / minmax(0, 1fr); gap: .6rem; }
+.session-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: .6rem; }
+/* The viewer sets the replay's share of the height, a third unless changed. */
+.tape-column { flex: calc(100 - var(--share, 33)) 1 0; }
+#replay { flex: var(--share, 33) 1 0; }
 .tape-column, #replay { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .tape-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 #replay { padding: .4rem .7rem .5rem; background: var(--surface); border: 1px solid var(--stroke); border-block-start: 2px solid var(--magenta); }
-#replay .section-heading { flex-wrap: nowrap; }
+#replay .toolbar { gap: .3rem; }
+#replay label { display: flex; align-items: center; gap: .35rem; }
+#replay-share { inline-size: 6rem; accent-color: var(--magenta); }
 #replay-title { color: var(--magenta); font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; }
 #replay-status { flex: 1; margin: 0; min-width: 0; }
-#terminal-replay { min-height: 1.7rem; padding-block: .1rem; }
-#player { flex: 1; min-height: 0; margin-top: .4rem; }
+#replay button { min-height: 1.7rem; padding-block: .1rem; }
+/* Zoom enlarges the box the player fits itself to, and the frame scrolls over it. */
+#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: auto; }
+#player { inline-size: calc(var(--zoom, 1) * 100%); block-size: calc(var(--zoom, 1) * 100%); }
 .command-entry[aria-current] .command-name::before { content: "▶ "; color: var(--magenta); }
 
 .search-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.4rem; }

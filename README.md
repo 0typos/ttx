@@ -174,7 +174,8 @@ to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** holds retention settings
 and capture notices. Its tab shows a count while notices exist.
 
-The replay fills the lower third of an open session. Expanding a command
+The replay fills the lower third of an open session. Its **Height**
+slider and zoom buttons resize it, and the browser remembers both. Expanding a command
 shows its output beneath it and moves the replay to just before that
 command ran, so the prompt and what came before stay in view. **Replay
 from here** plays from that point, and marks on the replay bar are the
