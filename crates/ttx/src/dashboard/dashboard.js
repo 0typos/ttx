@@ -316,10 +316,11 @@ async function refreshRecordings(force = false) {
   }
 }
 
-// The session browser drops from under the header and is out of reach while it is away.
+// The session cabinet slides in from the left, is out of reach while away, and stays how the viewer left it.
 function setDrawer(open) {
   const drawer = byId("drawer");
   const inside = drawer.contains(document.activeElement);
+  try { localStorage.setItem("ttx-drawer", Number(open)); } catch {}
   drawer.inert = !open;
   drawer.toggleAttribute("data-open", open);
   byId("drawer-toggle").setAttribute("aria-expanded", String(open));
@@ -463,7 +464,8 @@ function entries(id, records, describe) {
 async function openTerminal(id, title, live, focus = true, at = null) {
   const request = ++terminalRequest;
   const terminal = { id, recording: id, at };
-  setDrawer(false);
+  // The cabinet covers a narrow window, so it steps aside there.
+  if (window.matchMedia("(max-width: 56rem)").matches) setDrawer(false);
   activeTerminal = terminal;
   terminalPage = null;
   byId("terminal-detail").hidden = false;
@@ -965,7 +967,9 @@ function connect() {
       byId("dashboard-nav").hidden = false;
       showView(focusAfterSignIn);
       try { restore = sessionStorage.getItem(openKey); } catch {}
-      setDrawer(!restore);
+      let folded = false;
+      try { folded = localStorage.getItem("ttx-drawer") === "0"; } catch {}
+      setDrawer(!folded);
       focusAfterSignIn = false;
       byId("refresh").hidden = false;
       byId("sign-out").hidden = false;
@@ -1053,15 +1057,39 @@ async function loadReplay(recording, at, play, row) {
       const time = item.recording === recording ? castTime(current, item.started_ms) : null;
       if (time !== null) marks.push([time, item.command ?? "", invocation(item)]);
     }
+    // Every command the shell marked gets a point, whether or not its row is loaded.
+    const claimed = new Set(marks.map(mark => mark[0]));
+    for (const index of current.starts) {
+      const time = Math.max(0, current.times[index] - current.cuts[index] - .001);
+      if (!claimed.has(time)) marks.push([time, "command", null]);
+    }
     marks.sort((a, b) => a[0] - b[0]);
     current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, byId("player"), {
       controls: true, fit: "both", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
-    current.player.addEventListener("marker", ({ index }) => { if (marks[index][2]) markPlaying(marks[index][2]); });
+    const terminal = byId("player").querySelector(".ap-player");
+    if (terminal) stretch.observe(terminal);
+    // Follow the replay wherever it is played or dragged to, and show its command in the list.
+    // Rows loaded since the replay opened are placed as they are first seen.
+    const placed = new Map();
+    current.watch = setInterval(async () => {
+      const time = await current.player.getCurrentTime();
+      if (replay !== current) return;
+      let at = null;
+      for (const item of terminalPage?.rows() ?? []) {
+        const row = invocation(item);
+        if (!placed.has(row)) placed.set(row, item.recording === recording ? castTime(current, item.started_ms) : null);
+        const start = placed.get(row);
+        // Commands that share a moment keep the one the viewer chose.
+        if (start !== null && start <= time + .01 && (!at || start > at[0] || (start === at[0] && row === current.chosen))) at = [start, row];
+      }
+      if (at) markPlaying(at[1]);
+    }, 400);
     label("replay-status", "");
     await seekReplay(current.at ?? 0, current.play, current.row);
   } catch (error) {
     if (replay !== current) return;
+    clearInterval(current.watch);
     current.player?.dispose();
     current.player = null;
     current.failed = true;
@@ -1102,6 +1130,7 @@ async function seekReplay(ms, play, row = null) {
   else label("replay-status", "");
   if (time !== null) {
     await player.seek(time);
+    replay.chosen = row;
     markPlaying(row);
   }
   if (play && replay?.player === player) await player.play();
@@ -1109,10 +1138,22 @@ async function seekReplay(ms, play, row = null) {
 
 function markPlaying(key) {
   for (const row of byId("terminal-commands").children) {
-    if (key && row.dataset.invocation === key) row.setAttribute("aria-current", "true");
-    else row.removeAttribute("aria-current");
+    if (!key || row.dataset.invocation !== key) row.removeAttribute("aria-current");
+    else if (!row.hasAttribute("aria-current")) {
+      row.setAttribute("aria-current", "true");
+      row.scrollIntoView({ block: "nearest" });
+    }
   }
 }
+
+// The player keeps the terminal's shape, which leaves a short wide pane mostly empty.
+// Stretch it sideways so the terminal always spans the pane.
+const stretch = new ResizeObserver(() => {
+  const box = byId("player");
+  const terminal = box.querySelector(".ap-player");
+  box.style.transform = terminal?.offsetWidth ? `scaleX(${box.clientWidth / terminal.offsetWidth})` : "";
+});
+stretch.observe(byId("player"));
 
 // The replay's height and zoom are the viewer's own, so they stay in this browser.
 function replayView(change = {}) {
@@ -1131,6 +1172,7 @@ function replayView(change = {}) {
 
 function stopReplay() {
   replay?.abort.abort();
+  clearInterval(replay?.watch);
   replay?.player?.dispose();
   replay = null;
   byId("player").replaceChildren();
@@ -1209,22 +1251,21 @@ byId("close-terminal").addEventListener("click", () => {
   try { sessionStorage.removeItem(openKey); } catch {}
   byId("session-placeholder").hidden = false;
   markSession();
-  setDrawer(true);
 });
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
 document.addEventListener("keydown", (event) => {
   const open = byId("drawer").hasAttribute("data-open");
   if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden) return;
-  if (event.key === "Escape" && open) return setDrawer(false);
+  if (event.key === "Escape" && event.target.closest?.("#drawer")) return setDrawer(false);
   // Single-key shortcuts never act from a field.
   if (event.target.matches?.("input, select, textarea")) return;
   if (event.key === "`") {
     event.preventDefault();
     return setDrawer(!open);
   }
-  // The rest act only from the page, a heading or a command list, and not under the open drawer.
-  if (open || !(event.target === document.body || event.target.matches?.("h1, h2") || event.target.closest?.(".tape"))) return;
+  // The rest act only from the page, a heading or a command list.
+  if (!(event.target === document.body || event.target.matches?.("h1, h2") || event.target.closest?.(".tape"))) return;
   if (event.key === "/") {
     event.preventDefault();
     go("history");

@@ -16,7 +16,7 @@
     <nav id="dashboard-nav" aria-label="Dashboard" hidden>
       <a href="#session-list" aria-current="page">Sessions</a>
       <a href="#history" id="history-link">Search</a>
-      <button id="drawer-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="drawer">Pick session <kbd>`</kbd></button>
+      <button id="drawer-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="drawer">Sessions <kbd>`</kbd></button>
       <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></a>
     </nav>
     <div class="account">
@@ -43,7 +43,7 @@
         </span>
         <button type="submit">Find</button>
         <button id="recording-clear" class="secondary" type="button" hidden>Clear</button>
-        <button id="drawer-close" class="secondary" type="button">Close <kbd>Esc</kbd></button>
+        <button id="drawer-close" class="secondary" type="button" aria-label="Collapse the session list">« Collapse</button>
       </form>
       <div class="drawer-lists">
         <section aria-labelledby="live-title">
@@ -85,7 +85,7 @@
           <section id="session-placeholder" aria-labelledby="command-title">
             <div class="session-heading">
               <h2 id="command-title">Latest system commands</h2>
-              <p class="meta">Across all sessions. Press <kbd>`</kbd> to pick a session for its full tape and replay.</p>
+              <p class="meta">Across all sessions. Pick a session on the left for its full tape and replay. <kbd>`</kbd> folds that list away.</p>
             </div>
             <p id="command-empty" class="meta"></p>
             <ul id="commands" class="tape"></ul>

@@ -145,12 +145,13 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-**Sessions** opens with the latest eight system commands. **Pick
-session**, or the backtick key, drops the session browser from under the
-header, and `Esc` sends it back. It lists live terminals and recorded
-sessions. Narrow them to a time window, or to sessions whose commands or
-output contain a string. A search reads the newest 600 matching commands
-and 200 output matches, and says when there may be more.
+**Sessions** opens with the latest eight system commands beside a cabinet
+on the left that lists live terminals and recorded sessions. The
+**Sessions** button or the backtick key folds the cabinet away to the left
+and brings it back, and the browser remembers which. Narrow the list to a
+time window, or to sessions whose commands or output contain a string. A
+search reads the newest 600 matching commands and 200 output matches, and
+says when there may be more.
 
 Select a session to read its commands as a tape in the upper two thirds
 of the window, above its replay. Each line carries its exit state,
@@ -178,8 +179,10 @@ The replay fills the lower third of an open session. Its **Height**
 slider and zoom buttons resize it, and the browser remembers both. Expanding a command
 shows its output beneath it and moves the replay to just before that
 command ran, so the prompt and what came before stay in view. **Replay
-from here** plays from that point, and marks on the replay bar are the
-commands loaded when the replay opened. Where the shell reports command
+from here** plays from that point. Points on the replay bar are the
+commands the shell marked and those loaded when the replay opened, and
+the command the replay is on is highlighted in the list. The terminal is
+stretched sideways to span the pane, so a taller pane distorts it less. Where the shell reports command
 starts with OSC 133 the replay lands exactly on them. Otherwise it aims
 about two seconds early, and can miss after the host was suspended. Each expanded command can copy its
 text, its output, or the `ttx export` command for its cast. For

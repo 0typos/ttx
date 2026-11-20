@@ -81,18 +81,20 @@ input[type=checkbox] { accent-color: var(--cyan); }
 #approval label { display: block; margin-bottom: .55rem; font-weight: 650; }
 #approval-status { color: var(--cyan); margin-top: .7rem; }
 
-/* The session browser drops from behind the header, console style, and slides back out of the way. */
-/* The clip hides the drawer while it is above its resting place and lets clicks through beside it. */
-.drawer-clip { position: absolute; inset: 100% 0 auto; height: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
-#drawer { pointer-events: auto; max-height: min(70vh, 34rem); overflow-y: auto; padding-block: .8rem 1rem; background: var(--surface); border-block-end: 2px solid var(--cyan); box-shadow: 0 1.2rem 2.5rem rgb(0 0 0 / .55); translate: 0 -100%; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
+/* The session browser is a cabinet on the left that slides away to the left. */
+.drawer-clip { position: absolute; inset: 100% auto auto 0; inline-size: min(21rem, 92vw); block-size: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
+#drawer { pointer-events: auto; block-size: 100%; overflow-y: auto; padding-block: .8rem 1rem; background: var(--surface); border-inline-end: 1px solid var(--stroke); translate: -100% 0; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
 #drawer[data-open] { translate: 0; visibility: visible; transition-delay: 0s; }
+#drawer .shell { padding-inline: .9rem; }
 #recording-search { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
-#recording-query { flex: 1 1 16rem; width: auto; }
-#recording-custom { display: flex; flex-wrap: wrap; gap: .4rem; }
-#recording-custom label { display: flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .8rem; }
+#recording-query, #recording-window { flex: 1 1 100%; width: auto; }
+#recording-custom { display: grid; gap: .4rem; flex: 1 1 100%; }
+#recording-custom label { display: flex; align-items: center; justify-content: space-between; gap: .35rem; color: var(--muted); font-size: .8rem; }
 #drawer-close { margin-inline-start: auto; }
-.drawer-lists { display: grid; grid-template-columns: minmax(13rem, 1fr) 3fr; gap: .4rem 1.5rem; margin-top: .5rem; }
-#sessions, #recordings { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .3rem; margin: 0; }
+.drawer-lists { margin-top: .5rem; }
+#sessions, #recordings { margin: 0 0 .6rem; }
+/* On a wide window the open cabinet takes its own column and the page moves over. */
+@media (min-width: 56.01rem) { body:has(#drawer[data-open]) main.shell { padding-inline-start: 22rem; } }
 .rail-heading { font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-block: .5rem .35rem; }
 .rail-heading span { color: var(--cyan); }
 .session-browser li { border: 0; padding: 0; }
@@ -180,8 +182,11 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 #replay-status { flex: 1; margin: 0; min-width: 0; }
 #replay button { min-height: 1.7rem; padding-block: .1rem; }
 /* Zoom enlarges the box the player fits itself to, and the frame scrolls over it. */
-#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: auto; }
+#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: hidden auto; }
 #player { inline-size: calc(var(--zoom, 1) * 100%); block-size: calc(var(--zoom, 1) * 100%); }
+/* The command the replay is on. */
+.command-entry[aria-current] .command-head { background: color-mix(in srgb, var(--magenta) 22%, var(--base)); outline: 1px solid var(--magenta); outline-offset: -1px; }
+.command-entry[aria-current] .command-name { color: var(--ink); }
 .command-entry[aria-current] .command-name::before { content: "▶ "; color: var(--magenta); }
 
 .search-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.4rem; }
@@ -216,9 +221,6 @@ summary { cursor: pointer; }
   #drawer { transition: none; }
 }
 @media (hover: none) { .keys { display: none; } }
-@media (max-width: 56rem) {
-  .drawer-lists { grid-template-columns: minmax(0, 1fr); }
-}
 @media (max-width: 40rem) {
   :root { --header-offset: 5.4rem; }
   .masthead { gap: .3rem .8rem; padding-block: .4rem 0; }
