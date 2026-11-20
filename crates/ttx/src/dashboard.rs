@@ -342,9 +342,11 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
         Ok(Some(Ok(Message::Text(secret)))) => secret,
         _ => return,
     };
-    let mut ticks = tokio::time::interval(Duration::from_secs(1));
+    // A new command is sent within a tick; status alone is sampled every other one.
+    let mut ticks = tokio::time::interval(Duration::from_millis(500));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut history_at = Instant::now();
+    let mut status = true;
     let mut epoch = state.command_epoch.load(Ordering::Relaxed);
     let mut last = None;
     loop {
@@ -367,6 +369,10 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             break;
         };
         let current = state.command_epoch.load(Ordering::Relaxed);
+        status = !status;
+        if epoch == current && status {
+            continue;
+        }
         let include_history = epoch != current || Instant::now() >= history_at;
         epoch = current;
         if include_history {

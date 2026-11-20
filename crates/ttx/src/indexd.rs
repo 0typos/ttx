@@ -9,13 +9,18 @@
 //! `<data>/index.sqlite`: records from segments whose raw expired as the
 //! log holds them, the rest as derived now, assertions applied to both.
 //!
-//! A pass follows soon after a recording grows, so a command is searchable
-//! within seconds, and otherwise once a minute for what leaves no bytes
-//! behind (assertions, releases, expiry of derived text).
+//! A pass follows as soon as the kernel reports a recording changed, so a
+//! command is searchable within a moment, and otherwise once a minute for
+//! what leaves no bytes behind (assertions, releases, expiry of derived
+//! text). A waiting indexer does no work. A burst is one larger pass, and
+//! each pass is followed by a rest ten times its length.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,8 +37,8 @@ const EVERY: Duration = Duration::from_secs(60);
 /// The shortest wait between passes, however busy the terminals are. A
 /// slow pass waits ten times its own length instead, so a chatty terminal
 /// costs the indexer a tenth of a core at most.
-const SOONEST: Duration = Duration::from_secs(3);
-/// How often a waiting indexer looks for growth.
+const SOONEST: Duration = Duration::from_millis(500);
+/// How often a waiting indexer looks for growth when the kernel cannot tell it.
 const LOOK: Duration = Duration::from_secs(1);
 /// A terminal quiet this long is dropped from memory; if it speaks again
 /// its retained raw is replayed, and the log keeps what it had.
@@ -59,18 +64,92 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     fs::create_dir_all(data.join("index"))?;
     let mut idx = ingest::open(&db)?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
+    let watch = Watch::new().ok();
+    let mut told = false;
     loop {
-        // Measured first, so bytes that land during the pass bring the next one.
-        let seen = written(&data);
         let started = Instant::now();
+        // Watched or measured first, so bytes that land during the pass bring the next one.
+        let covered = watch.as_ref().filter(|watch| watch.cover(&data));
+        let seen = covered.is_none().then(|| written(&data));
+        if covered.is_none() && !std::mem::replace(&mut told, true) {
+            eprintln!("ttx indexd: the store cannot be watched; looking every second instead");
+        }
         if let Err(e) = pass(&data, &db, &mut idx, &mut open) {
             eprintln!("ttx indexd: {e:#}");
         }
         let waiting = Instant::now();
         std::thread::sleep(SOONEST.max(started.elapsed() * 10));
-        while waiting.elapsed() < EVERY && written(&data) == seen {
-            std::thread::sleep(LOOK);
+        match (covered, seen) {
+            (Some(watch), _) => {
+                watch.wait(EVERY.saturating_sub(waiting.elapsed()));
+            }
+            (None, seen) => {
+                while waiting.elapsed() < EVERY && Some(written(&data)) == seen {
+                    std::thread::sleep(LOOK);
+                }
+            }
         }
+    }
+}
+
+/// The kernel's word that the store changed, so a waiting indexer does no work.
+struct Watch(OwnedFd);
+
+impl Watch {
+    fn new() -> std::io::Result<Self> {
+        // SAFETY: the call takes no pointers.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor was just created and nothing else owns it.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Watch every directory whose change calls for a pass. False if one that
+    /// exists could not be watched, so the caller measures the store instead.
+    fn cover(&self, data: &Path) -> bool {
+        // The daemon rewrites its own journals in the store root every second,
+        // so only a recording's directory is watched for writes.
+        const SHAPE: u32 =
+            libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
+        // Each parent before it is listed, so a child made meanwhile is announced.
+        let owned = data.join("owned");
+        let mut covered = [data, &data.join("terminals"), &owned]
+            .into_iter()
+            .all(|dir| self.add(dir, SHAPE));
+        covered &= subdirs(&owned).iter().all(|dir| self.add(dir, SHAPE));
+        covered &= recordings(data)
+            .iter()
+            .all(|dir| self.add(dir, SHAPE | libc::IN_MODIFY));
+        covered
+    }
+
+    /// Watch one directory. One not there yet is announced by its parent's watch.
+    fn add(&self, dir: &Path, mask: u32) -> bool {
+        let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        let added = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), mask) };
+        added >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
+    }
+
+    /// Wait for a change, then forget which: a pass reads the store itself.
+    fn wait(&self, limit: Duration) -> bool {
+        let fd = self.0.as_raw_fd();
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: `poll` is one valid entry for the length given.
+        let changed = unsafe { libc::poll(&raw mut poll, 1, limit) } > 0;
+        let mut events = [0u8; 16384];
+        // SAFETY: the buffer is valid for its length, and the descriptor does not block.
+        while unsafe { libc::read(fd, events.as_mut_ptr().cast(), events.len()) } > 0 {}
+        changed
     }
 }
 
@@ -481,6 +560,56 @@ mod tests {
         let mut idx = ingest::open(&db).expect("index");
         let _ = pass(data.path(), &db, &mut idx, &mut HashMap::new());
         assert_eq!(written(data.path()), three);
+    }
+
+    #[test]
+    fn a_waiting_indexer_is_woken_by_growth_and_not_by_its_own_pass() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let observed = data.path().join("terminals").join(Id::now().to_string());
+        let uid = data.path().join("owned").join("1000");
+        fs::create_dir_all(&observed).expect("observed recording");
+        fs::create_dir_all(&uid).expect("owned recordings");
+        // The daemon makes these before the indexer starts.
+        fs::create_dir_all(data.path().join("index")).expect("index directory");
+        fs::create_dir_all(data.path().join("text")).expect("text directory");
+        let receipts = data.path().join("output-receipts-boot");
+        fs::write(&receipts, [0; 36]).expect("receipts");
+        let watch = Watch::new().expect("inotify");
+        assert!(watch.cover(data.path()));
+        assert!(!watch.wait(Duration::ZERO));
+
+        segment(&observed, 1, "first");
+        assert!(watch.wait(Duration::from_secs(5)));
+        assert!(!watch.wait(Duration::ZERO));
+
+        // A recording that appears while waiting is announced by its uid's directory.
+        let owned = uid.join(Id::now().to_string());
+        fs::create_dir(&owned).expect("owned recording");
+        assert!(watch.wait(Duration::from_secs(5)));
+        assert!(watch.cover(data.path()));
+        watch.wait(Duration::ZERO);
+        segment(&owned, 2, "second");
+        assert!(watch.wait(Duration::from_secs(5)));
+
+        // The daemon's journal in the store root is rewritten every second.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&receipts)
+            .expect("open receipts")
+            .set_len(36)
+            .expect("checkpoint");
+        assert!(
+            !watch.wait(Duration::ZERO),
+            "a receipt checkpoint is not growth"
+        );
+
+        let db = data.path().join("index").join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert!(
+            !watch.wait(Duration::ZERO),
+            "a pass must not bring on the next"
+        );
     }
 
     #[test]

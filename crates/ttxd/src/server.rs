@@ -583,6 +583,20 @@ struct CommandWatch {
     pending: VecDeque<CommandNotice>,
     initial: bool,
     idle: bool,
+    stamp: IndexStamp,
+    /// The last early look found nothing, so the next one waits its full time.
+    patient: bool,
+}
+
+/// What the index's files look like from outside: different once the indexer has written.
+type IndexStamp = [Option<(std::time::SystemTime, u64)>; 2];
+
+/// Read the stamp without opening the index.
+fn index_stamp(data: &Path) -> IndexStamp {
+    ["index.sqlite", "index.sqlite-wal"].map(|name| {
+        let file = std::fs::metadata(data.join("index").join(name)).ok()?;
+        Some((file.modified().ok()?, file.len()))
+    })
 }
 
 impl CommandWatch {
@@ -599,8 +613,16 @@ impl CommandWatch {
                 .map_err(|_| Status::internal("command watch authorization failed"))??;
                 return Ok(Some((notice, self)));
             }
+            let mut early = false;
             if self.idle {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                // Ask again as soon as the indexer has written, and every 2 s regardless.
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    early = !self.patient && index_stamp(&self.access.data) != self.stamp;
+                    if early {
+                        break;
+                    }
+                }
             }
             let access = Arc::clone(&self.access);
             let after = self.cursor.clone();
@@ -613,6 +635,8 @@ impl CommandWatch {
                 self.idle = true;
                 continue;
             };
+            // Taken before the page, so a write during it is asked about next.
+            self.stamp = index_stamp(&self.access.data);
             let page = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
                 access.page(after)
@@ -620,6 +644,8 @@ impl CommandWatch {
             .await
             .map_err(|_| Status::internal("command journal query failed"))??;
             self.idle = page.changes.is_empty();
+            // Output alone also writes the index: do not spawn a query for each write.
+            self.patient = early && self.idle;
             self.pending.extend(page.changes);
             if self.initial {
                 self.initial = false;
@@ -1908,6 +1934,8 @@ impl Ttxd for Service {
             pending: VecDeque::new(),
             initial: true,
             idle: false,
+            stamp: IndexStamp::default(),
+            patient: false,
         };
         Ok(Response::new(Box::pin(futures_util::stream::try_unfold(
             watch,
