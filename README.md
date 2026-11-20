@@ -187,7 +187,8 @@ open the session behind any match. **Storage** holds retention settings
 and capture notices. Its tab shows a count while notices exist.
 
 The replay fills the lower third of an open session. Its **Height**
-slider and zoom buttons resize it, and the browser remembers both. Expanding a command
+slider and the − and + buttons give it more or less of the window, and the
+browser remembers the size. The whole terminal stays in view at any size. Expanding a command
 shows its output beneath it and moves the replay to just before that
 command ran, so the prompt and what came before stay in view. **Replay
 from here** plays from that point. Points on the replay bar are the

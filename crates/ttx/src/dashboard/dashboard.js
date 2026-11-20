@@ -1376,18 +1376,15 @@ const stretch = new ResizeObserver(() => {
   }
 });
 
-// The replay's height and zoom are the viewer's own, so they stay in this browser.
-function replayView(change = {}) {
-  const view = { share: 33, zoom: 1 };
-  try { Object.assign(view, JSON.parse(localStorage.getItem("ttx-replay")), change); } catch { Object.assign(view, change); }
-  view.share = Math.min(85, Math.max(15, Number(view.share) || 33));
-  view.zoom = Math.min(4, Math.max(1, Number(view.zoom) || 1));
-  try { localStorage.setItem("ttx-replay", JSON.stringify(view)); } catch {}
-  const body = document.querySelector(".session-body");
-  body.style.setProperty("--share", view.share);
-  body.style.setProperty("--zoom", view.zoom);
-  byId("replay-share").value = view.share;
-  label("zoom-fit", view.zoom === 1 ? "Fit" : `${view.zoom * 100}%`);
+// The replay's share of the height is the viewer's own, so it stays in this browser.
+// Zooming grows the pane rather than scrolling inside it, so the whole terminal stays in view.
+function replayView(share) {
+  let view = 33;
+  try { view = share ?? JSON.parse(localStorage.getItem("ttx-replay")).share; } catch { view = share ?? 33; }
+  view = Math.min(85, Math.max(15, Number(view) || 33));
+  try { localStorage.setItem("ttx-replay", JSON.stringify({ share: view })); } catch {}
+  document.querySelector(".session-body").style.setProperty("--share", view);
+  byId("replay-share").value = view;
   return view;
 }
 
@@ -1516,10 +1513,10 @@ byId("recording-clear").addEventListener("click", () => {
   byId("recording-custom").hidden = true;
   findSessions(null);
 });
-byId("replay-share").addEventListener("input", event => replayView({ share: event.target.value }));
-byId("zoom-in").addEventListener("click", () => replayView({ zoom: replayView().zoom + .25 }));
-byId("zoom-out").addEventListener("click", () => replayView({ zoom: replayView().zoom - .25 }));
-byId("zoom-fit").addEventListener("click", () => replayView({ zoom: 1 }));
+byId("replay-share").addEventListener("input", event => replayView(event.target.value));
+byId("zoom-in").addEventListener("click", () => replayView(replayView() + 13));
+byId("zoom-out").addEventListener("click", () => replayView(replayView() - 13));
+byId("zoom-fit").addEventListener("click", () => replayView(33));
 replayView();
 byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
 byId("drawer-close").addEventListener("click", () => setDrawer(false));

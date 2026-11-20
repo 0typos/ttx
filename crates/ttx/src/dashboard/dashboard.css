@@ -183,9 +183,8 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 #replay-title { color: var(--magenta); font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; }
 #replay-status { flex: 1; margin: 0; min-width: 0; }
 #replay button { min-height: 1.7rem; padding-block: .1rem; }
-/* Zoom enlarges the box the player fits itself to, and the frame scrolls over it. */
-#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: hidden auto; }
-.player-box { inline-size: calc(var(--zoom, 1) * 100%); block-size: calc(var(--zoom, 1) * 100%); }
+#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: hidden; }
+.player-box { block-size: 100%; }
 /* One tab per watched session. The one in front is the replay showing. */
 #replay-tabs { display: flex; gap: .25rem; min-width: 0; overflow-x: auto; }
 #replay-tabs button { min-height: 1.7rem; padding: .1rem .6rem; font: .78rem var(--mono); color: var(--muted); background: transparent; border-color: var(--stroke); border-radius: 0; white-space: nowrap; }
