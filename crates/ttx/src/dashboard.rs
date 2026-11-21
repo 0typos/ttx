@@ -304,6 +304,9 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/player.js", get(|| async {
             ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("dashboard/player/asciinema-player.min.js"))
         }))
+        .route("/favicon.svg", get(|| async {
+            ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("dashboard/favicon.svg"))
+        }))
         .route("/player.css", get(|| async {
             ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("dashboard/player/asciinema-player.css"))
         }))
@@ -338,7 +341,7 @@ fn router(state: Arc<Dashboard>) -> Router {
                 headers.insert(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000".parse().unwrap());
             }
             headers.insert(header::CONTENT_SECURITY_POLICY,
-                format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' {}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.origin.replacen("http", "ws", 1)).parse().unwrap());
+                format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self' {}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.origin.replacen("http", "ws", 1)).parse().unwrap());
             response
         }))
         .with_state(state)
