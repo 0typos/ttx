@@ -405,11 +405,6 @@ fn commands_child(
                 .cmp(&a[a.len() - 26..])
                 .then_with(|| a.cmp(b))
         });
-        keys.truncate(limit as usize);
-        let labels = keys
-            .iter()
-            .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
-            .collect();
         // The index counts each one's commands. A list is still a list without them: the
         // index may not be built yet, or the installed ttx may predate the question.
         let counted = (req.facts && !keys.is_empty())
@@ -430,6 +425,11 @@ fn commands_child(
                     .map(|counted| counted.facts)
             })
             .flatten();
+        newest_of_each(&mut keys, counted.as_ref(), limit as usize);
+        let labels = keys
+            .iter()
+            .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
+            .collect();
         let facts = keys
             .iter()
             .filter(|_| req.facts)
@@ -560,6 +560,30 @@ fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
         })
         .filter_map(|entry| canonical_id(entry.file_name().to_str()?))
         .collect()
+}
+
+/// Cut a newest-first list to the newest `limit`. Where the commands were counted, to the
+/// newest `limit` that have any and the newest `limit` that have none: most terminals are
+/// opened by programs for themselves, and would crowd out the ones somebody worked in.
+fn newest_of_each(
+    keys: &mut Vec<String>,
+    counted: Option<&HashMap<String, ttx_api::v1::RecordingFacts>>,
+    limit: usize,
+) {
+    let Some(counted) = counted else {
+        return keys.truncate(limit);
+    };
+    let (mut busy, mut quiet) = (0, 0);
+    keys.retain(|key| {
+        let commands = counted.get(key).and_then(|facts| facts.commands);
+        let seen = if commands.unwrap_or(0) > 0 {
+            &mut busy
+        } else {
+            &mut quiet
+        };
+        *seen += 1;
+        *seen <= limit
+    });
 }
 
 /// When a recording's newest segment was last written, in Unix milliseconds.
@@ -3268,6 +3292,28 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_listing_keeps_the_newest_with_commands_and_the_newest_without() {
+        let counted = [("d", 1), ("b", 2), ("a", 3)]
+            .into_iter()
+            .map(|(key, commands)| {
+                let facts = ttx_api::v1::RecordingFacts {
+                    commands: Some(commands),
+                    written_ms: 0,
+                };
+                (key.to_owned(), facts)
+            })
+            .collect();
+        let newest = || ["f", "e", "d", "c", "b", "a"].map(String::from).to_vec();
+        let mut keys = newest();
+        super::newest_of_each(&mut keys, Some(&counted), 2);
+        assert_eq!(keys, ["f", "e", "d", "b"]);
+        // Uncounted, it is the newest and no more.
+        let mut keys = newest();
+        super::newest_of_each(&mut keys, None, 2);
+        assert_eq!(keys, ["f", "e"]);
+    }
+
     #[test]
     fn a_recording_was_last_written_when_its_newest_segment_was() {
         use std::time::{Duration, UNIX_EPOCH};

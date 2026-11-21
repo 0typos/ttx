@@ -478,7 +478,7 @@ async function refreshRecordings(force = false) {
     recordingRows = filter ? data.sessions : data.recordings;
     label("recording-status", !recordingRows.length ? (filter ? "No sessions match." : "No recorded sessions yet.")
       : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Narrow the window for the rest."}`
-      : recordingRows.length === data.limit ? `Showing the newest ${data.limit} sessions. Narrow by time or text for older ones.` : "");
+      : recordingRows.filter(item => item.commands !== 0).length >= data.limit ? `Showing the newest ${data.limit} sessions with commands. Narrow by time or text for older ones.` : "");
     renderRecordings();
   } catch (error) {
     if (request !== recordingRequest) return;

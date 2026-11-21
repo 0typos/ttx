@@ -173,7 +173,8 @@ message ListStoreCommandsRequest {
   bool recordings_only = 6;
   optional CommandFilters filters = 7;
   optional CommandPageBefore page_before = 8;
-  // With recordings_only: also say what is known of each recording listed.
+  // With recordings_only: also say what is known of each recording listed, and list up to
+  // `limit` recordings that have commands and up to `limit` that have none.
   bool facts = 9;
 }
 
