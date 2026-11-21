@@ -169,6 +169,19 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         proxy_pid: std::process::id(),
         proxy_start: crate::shell::own_start_ticks(),
     })));
+    // What the command was started with, after the frame that says which terminal this is.
+    let started_with = ttx_api::environment(
+        &env.iter()
+            .flat_map(|entry| entry.as_bytes_with_nul().iter().copied())
+            .collect::<Vec<u8>>(),
+    );
+    if !private && !started_with.is_empty() {
+        spool.record(frame(Body::Marker(v1::Marker {
+            kind: ttx_api::ENVIRONMENT.into(),
+            reason: started_with,
+            ..v1::Marker::default()
+        })));
+    }
 
     let raw = outer.as_ref().map(RawMode::enter).transpose();
     // The queue is a convenience: without it the terminal still works. A

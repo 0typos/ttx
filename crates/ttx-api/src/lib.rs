@@ -35,6 +35,89 @@ impl v1::CommandFilters {
     }
 }
 
+/// The kind of the marker frame that holds a session's starting environment.
+pub const ENVIRONMENT: &str = "environment";
+
+/// What is kept of a shell's starting environment, from the `NAME=value`
+/// entries the kernel keeps for a process (`/proc/<pid>/environ`): a line a
+/// variable, sorted by name. A variable whose name says it holds a secret,
+/// or whose value carries a password in a URL, is kept by name with its
+/// value hidden: an environment is where tokens live, and a recording is
+/// read by more people than the shell was. Names are a guess at what is
+/// secret, so the rest is still not for publishing.
+pub fn environment(raw: &[u8]) -> String {
+    // Parts of a name that say its value is a secret.
+    const SECRET: [&str; 14] = [
+        "TOKEN",
+        "SECRET",
+        "PASS",
+        "KEY",
+        "CREDENTIAL",
+        "PRIVATE",
+        "COOKIE",
+        "AUTH",
+        "SIGNATURE",
+        "GRANT",
+        "DSN",
+        "JWT",
+        "WEBHOOK",
+        "SESSION_ID",
+    ];
+    // `user:password@` after any `://` in the value.
+    let in_url = |value: &str| {
+        value.split("://").skip(1).any(|rest| {
+            let end = rest.find(['/', ' ', ',', ';']).unwrap_or(rest.len());
+            rest[..end]
+                .split_once('@')
+                .is_some_and(|(user, _)| user.contains(':'))
+        })
+    };
+    // One long run of letters and digits with no words in it reads as a key, whatever it is called.
+    let random = |value: &str| {
+        value.len() >= 24
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+=-".contains(&b))
+            && value.bytes().any(|b| b.is_ascii_digit())
+            && value.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    // A name given twice means what a program asking for it gets: the first.
+    let mut names = std::collections::HashSet::new();
+    let mut kept: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (name, value) = entry.split_once('=')?;
+            let plain = !name.is_empty()
+                && name.len() <= 128
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !plain || !names.insert(name.to_owned()) {
+                return None;
+            }
+            let upper = name.to_ascii_uppercase();
+            let secret = SECRET.iter().any(|word| upper.contains(word))
+                || upper.ends_with("_PAT")
+                || upper.ends_with("_PWD")
+                || in_url(value)
+                || random(value);
+            let value: String = if secret {
+                "(hidden)".into()
+            } else {
+                // One line a variable, and nothing a reader cannot see.
+                let mut kept: String = value.chars().filter(|c| !hidden(*c)).take(2048).collect();
+                if value.chars().count() > 2048 {
+                    kept.push('…');
+                }
+                kept
+            };
+            Some(format!("{name}={value}"))
+        })
+        .take(512)
+        .collect();
+    kept.sort();
+    kept.join("\n")
+}
+
 /// Controls, and the invisible, blank and direction-changing characters
 /// that would let one piece of text pass for another or for none.
 pub fn hidden(c: char) -> bool {
@@ -113,6 +196,58 @@ pub mod proxy {
 #[cfg(test)]
 mod label_tests {
     use super::clean_label;
+
+    #[test]
+    fn an_environment_is_kept_by_name_with_what_looks_secret_hidden() {
+        let kept = |raw: &[u8]| super::environment(raw);
+        // Shown as they are, sorted, the first of a repeated name, and never over a line.
+        assert_eq!(
+            kept(b"PATH=/usr/bin:/bin\0EDITOR=nvim\0PATH=/second\0MULTI=one\ntwo\0not a variable\0=nameless\0BAD NAME=x\0"),
+            "EDITOR=nvim\nMULTI=onetwo\nPATH=/usr/bin:/bin"
+        );
+        // Hidden by what the name says.
+        for name in [
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "PGPASSWORD",
+            "SMTP_PASS",
+            "MYSQL_PWD",
+            "GH_PAT",
+            "SSH_KEY",
+            "TTX_GRANT",
+            "SENTRY_DSN",
+            "SLACK_WEBHOOK_URL",
+            "DOCKER_AUTH_CONFIG",
+            "MY_JWT",
+        ] {
+            assert_eq!(
+                kept(format!("{name}=x").as_bytes()),
+                format!("{name}=(hidden)")
+            );
+        }
+        // Hidden by what the value is: a password in a URL, anywhere in it, and one long random run.
+        for value in [
+            "postgres://app:hunter2@db/app",
+            "https://pypi.org/simple https://u:p@mirror.example/simple",
+            "a1b2c3d4e5f6a7b8c9d0e1f2a3b4",
+        ] {
+            assert_eq!(kept(format!("THING={value}").as_bytes()), "THING=(hidden)");
+        }
+        // Not everything with an at sign or a long value is a secret.
+        for value in [
+            "https://example.net/a@b",
+            "/home/me/.local/share/a-long-path-with-1-digit",
+            "git@example.net:me/repo.git",
+        ] {
+            assert_eq!(
+                kept(format!("THING={value}").as_bytes()),
+                format!("THING={value}")
+            );
+        }
+        assert_eq!(kept(b""), "");
+        let long = format!("LONG={}", "x ".repeat(3000));
+        assert_eq!(kept(long.as_bytes()).chars().count(), 5 + 2048 + 1);
+    }
 
     #[test]
     fn labels_are_short_plain_text() {

@@ -1292,6 +1292,21 @@ function showInReplay(recording, ms, play = false, row = null, fresh = true) {
   return loadReplay(recording, ms, play, row);
 }
 
+// The environment the session in front started with, as its recording has it.
+function showEnvironment() {
+  const box = byId("environment");
+  const env = replay?.env;
+  // Nothing is said until the recording has been read, and then it says if there is none.
+  box.hidden = !replay || env === undefined;
+  if (box.hidden) return byId("environment-list").replaceChildren();
+  const names = Object.keys(env ?? {}).sort();
+  label("environment-summary", names.length ? `Environment · ${count(names.length, "variable")}` : "Environment was not recorded for this session");
+  byId("environment-list").replaceChildren(...names.flatMap(name => [
+    Object.assign(document.createElement("dt"), { textContent: name }),
+    Object.assign(document.createElement("dd"), { textContent: env[name] }),
+  ]));
+}
+
 // Bring one session's replay to the front. The others pause where they are.
 function focusReplay(recording) {
   for (const [name, state] of replays) {
@@ -1303,6 +1318,7 @@ function focusReplay(recording) {
   replay = replays.get(recording) ?? null;
   label("replay-status", replay?.note ?? "");
   byId("replay-live").setAttribute("aria-pressed", String(Boolean(replay?.live)));
+  showEnvironment();
   if (!replay) markPlaying(null);
 }
 
@@ -1369,7 +1385,10 @@ async function fillReplay(current) {
     current.fetched = Date.parse(response.headers.get("Date")) || current.fetched;
     const lines = (await response.text()).split(/(?<=\n)/);
     if (replays.get(recording) !== current) return;
-    current.base = JSON.parse(lines[0]).timestamp;
+    const header = JSON.parse(lines[0]);
+    current.base = header.timestamp;
+    current.env = header.env ?? null;
+    if (replay === current) showEnvironment();
     // Repeat the player's idle compression so cast moments map onto its timeline.
     current.times = [];
     current.cuts = [];
@@ -1501,6 +1520,8 @@ function showLive(recording) {
       const lines = (await response.text()).split("\n");
       if (replays.get(recording) !== current) return;
       const header = JSON.parse(lines[0]);
+      current.env = header.env ?? null;
+      if (replay === current) showEnvironment();
       let [cols, rows] = [header.width, header.height];
       let past = "";
       for (const line of lines.slice(1)) {

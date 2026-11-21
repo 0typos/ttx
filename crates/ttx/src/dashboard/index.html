@@ -112,6 +112,11 @@
                 <h2 id="terminal-detail-title" tabindex="-1"></h2>
                 <p id="terminal-foreground" aria-live="polite"></p>
                 <p id="terminal-recording" class="meta"></p>
+                <details id="environment" hidden>
+                  <summary id="environment-summary" class="meta"></summary>
+                  <p class="meta">What the shell was started with. Values whose names look like secrets are hidden; what it exported later is not here.</p>
+                  <dl id="environment-list"></dl>
+                </details>
                 <form id="label-form" class="label-form" hidden>
                   <label for="session-label">Label</label>
                   <input id="session-label" type="text" maxlength="64" autocomplete="off" spellcheck="false">

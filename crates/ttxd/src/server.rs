@@ -891,7 +891,8 @@ fn canonical_uid(s: &str) -> Option<u32> {
 
 /// The requested cast payload. Command export uses its own worker entry point.
 enum ExportSelection {
-    Recording(Option<(RangeInclusive<Id>, Option<u64>)>),
+    /// The selection, and whether the header carries the starting environment.
+    Recording(Option<(RangeInclusive<Id>, Option<u64>)>, bool),
     Command(Id),
 }
 
@@ -906,7 +907,7 @@ fn start_export(
     if !recording_available(data, &dir) {
         return Err(Status::not_found("recording is unavailable"));
     }
-    if let ExportSelection::Recording(Some((range, offset))) = &selection {
+    if let ExportSelection::Recording(Some((range, offset)), _) = &selection {
         let files = retained_segments(&dir, range)
             .map_err(|_| Status::not_found("segment is unavailable"))?
             .ok_or_else(|| Status::failed_precondition("raw segment expired"))?;
@@ -923,8 +924,13 @@ fn start_export(
     let mut command = crate::indexer::sandboxed(binary, data, false)
         .map_err(|e| Status::internal(e.to_string()))?;
     match selection {
-        ExportSelection::Recording(selection) => {
+        ExportSelection::Recording(selection, environment) => {
             command.arg("__export").arg(dir);
+            if environment {
+                command.env("TTX_EXPORT_ENVIRONMENT", "1");
+            } else {
+                command.env_remove("TTX_EXPORT_ENVIRONMENT");
+            }
             if let Some((range, offset)) = selection {
                 let (first, last) = (range.start(), range.end());
                 command.arg(if first == last {
@@ -2168,7 +2174,7 @@ impl Ttxd for Service {
             pid,
             key,
             req.token,
-            ExportSelection::Recording(selection),
+            ExportSelection::Recording(selection, req.environment),
         )
         .await
     }

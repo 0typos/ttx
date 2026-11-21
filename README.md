@@ -139,6 +139,19 @@ for page reloads for up to eight hours (longer under `--origin`, below). Browser
 can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
 the launcher ends all its sessions.
 
+A recording opens with the environment its shell was started with: the
+daemon reads it for an ordinary terminal's session leader as the terminal
+first speaks, and a `ttx shell` records what it gave its command. It is
+the starting environment only; what the shell exports later is not seen.
+Variables whose names look like secrets (`TOKEN`, `SECRET`, `PASS`, `KEY`,
+`AUTH`, `GRANT`, and the like), URLs that carry a password, and long random
+values are kept by name with the value hidden; that is a guess, so treat
+the rest as you would the recording. The dashboard shows it under
+**Environment** on an open session; `ttx export` leaves it out of the cast.
+A terminal whose session leader is not yet a shell when it first speaks (an
+ssh login that prints a banner, `su`, `sudo`) records none, and so do
+private shells and recordings begun before this was built.
+
 Sessions can be named. `ttx shell --label NAME` names a recording as it
 starts, `ttx label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx label . text` names the `ttx shell` you are in. In the

@@ -544,10 +544,23 @@ impl Store {
 
     /// Record one driver write from the byte ring. Returns the id of the
     /// terminal it was written to, or `None` if the write was skipped.
+    #[cfg(test)]
     pub fn bytes(
         &mut self,
         h: &ByteHeader,
         data: &[u8],
+        w: &mut Written,
+    ) -> io::Result<Option<Id>> {
+        self.bytes_from(h, data, None, w)
+    }
+
+    /// [`Store::bytes`], with the environment the terminal's shell started
+    /// in, to open the recording with if this write begins one.
+    pub fn bytes_from(
+        &mut self,
+        h: &ByteHeader,
+        data: &[u8],
+        environment: Option<&str>,
         w: &mut Written,
     ) -> io::Result<Option<Id>> {
         if h.subtype != PTY_TYPE_SLAVE && h.subtype != PTY_TYPE_MASTER {
@@ -555,7 +568,7 @@ impl Store {
             return Ok(None);
         }
         let time = self.clock.time(h.ts_ns);
-        self.ensure_terminal(h, &time, w)?;
+        self.ensure_terminal(h, &time, environment, w)?;
         let terminal = self
             .terminals
             .get_mut(&h.tty_ptr)
@@ -674,7 +687,7 @@ impl Store {
             cols: 0,
             comm: [0; 16],
         };
-        self.ensure_terminal(&opening, &time, w)?;
+        self.ensure_terminal(&opening, &time, None, w)?;
         Ok(Ok(time))
     }
 
@@ -716,6 +729,11 @@ impl Store {
         })?;
         w.frames += 1;
         terminal.segment.inner.flush()
+    }
+
+    /// Whether the next byte from `tty` opens a recording rather than adding to an open one.
+    pub fn opens(&self, tty: u64) -> bool {
+        !self.terminals.contains_key(&tty)
     }
 
     /// A terminal the kernel made private, for the daemon's mirror of its
@@ -1163,6 +1181,7 @@ impl Store {
         &mut self,
         h: &ByteHeader,
         time: &v1::Time,
+        environment: Option<&str>,
         w: &mut Written,
     ) -> io::Result<()> {
         let reused = self
@@ -1217,6 +1236,20 @@ impl Store {
                 })?;
                 w.frames += 1;
                 w.terminals_seen += 1;
+                // A new recording opens with the environment its shell started in, where a
+                // reader finds it before anything the terminal says. Only there: the host's
+                // own segments outlive a recording that is deleted.
+                if let Some(environment) = environment.filter(|kept| !resumed && !kept.is_empty()) {
+                    segment.append(&v1::Frame {
+                        time: Some(*time),
+                        body: Some(Body::Marker(v1::Marker {
+                            kind: ttx_api::ENVIRONMENT.into(),
+                            reason: environment.to_owned(),
+                            ..v1::Marker::default()
+                        })),
+                    })?;
+                    w.frames += 1;
+                }
                 if !resumed && let Some(gap) = &self.pending_gap {
                     segment.append(gap)?;
                     w.frames += 1;
@@ -1456,6 +1489,68 @@ mod tests {
             uid: 0,
             gid: 0,
         }
+    }
+
+    #[test]
+    fn a_new_recording_opens_with_its_shells_environment_and_the_host_log_holds_none() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).unwrap();
+        let mut written = Written::default();
+        assert!(store.opens(10));
+        let env = Some("EDITOR=nvim\nPATH=/usr/bin");
+        let id = store
+            .bytes_from(
+                &header(10, 1, PTY_TYPE_SLAVE, 1, 1),
+                b"$ ",
+                env,
+                &mut written,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!store.opens(10));
+        // Given again for a terminal already recording, it is not written again, and
+        // the next terminal at that address, given none, gets none of this one's.
+        store
+            .bytes_from(
+                &header(10, 1, PTY_TYPE_SLAVE, 2, 1),
+                b"ls",
+                Some("LATER=1"),
+                &mut written,
+            )
+            .unwrap();
+        let next = store
+            .bytes(&header(10, 2, PTY_TYPE_SLAVE, 3, 1), b"$ ", &mut written)
+            .unwrap()
+            .unwrap();
+        assert_ne!(next, id);
+        store.sync().unwrap();
+        let marked = |frames: Vec<v1::Frame>| -> Vec<(usize, String)> {
+            frames
+                .into_iter()
+                .enumerate()
+                .filter_map(|(at, frame)| match frame.body {
+                    Some(Body::Marker(m)) if m.kind == ttx_api::ENVIRONMENT => Some((at, m.reason)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let terminal = frames(&root.path().join("terminals").join(id.to_string()));
+        let first_output = terminal
+            .iter()
+            .position(|frame| matches!(frame.body, Some(Body::Output(_))))
+            .unwrap();
+        let kept = marked(terminal);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1, "EDITOR=nvim\nPATH=/usr/bin");
+        assert!(kept[0].0 < first_output);
+        assert!(
+            marked(frames(
+                &root.path().join("terminals").join(next.to_string())
+            ))
+            .is_empty()
+        );
+        let host = frames(&root.path().join("host").join("boot"));
+        assert!(marked(host).is_empty());
     }
 
     #[test]

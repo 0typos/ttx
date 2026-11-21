@@ -75,6 +75,7 @@ fn export_store(recording: &str, segment: Option<&str>, offset: Option<u64>) -> 
         segment: segment.map(str::to_owned),
         token: crate::client::optional_grant()?,
         offset,
+        environment: false,
     };
     crate::client::with_daemon(async move |mut client| {
         copy_cast(client.export_store(request).await?.into_inner()).await
@@ -386,6 +387,13 @@ fn cast(
                     }
                     c.gap(out, at, &label)?;
                 }
+                // Not a moment on the timeline: it belongs in the header, if that is still to come.
+                Some(Body::Marker(m)) if m.kind == ttx_api::ENVIRONMENT => {
+                    // Only for a reader who asked (the daemon says so for the dashboard).
+                    if !c.started && std::env::var_os("TTX_EXPORT_ENVIRONMENT").is_some() {
+                        c.env = Some(m.reason);
+                    }
+                }
                 Some(Body::Marker(m)) if stops_capture(&m) => c.gap(out, at, marker_label(&m))?,
                 Some(Body::Marker(m)) => c.marker(out, at, marker_label(&m))?,
                 _ => {}
@@ -412,6 +420,8 @@ struct Cast {
     last_frame: u64,
     monotonic: Option<bool>,
     timestamp: u64,
+    /// The session's starting environment, a `NAME=value` a line, for the header.
+    env: Option<String>,
     size: (u32, u32),
     /// Output waiting to become one event, and when it began.
     pending: Vec<u8>,
@@ -455,6 +465,14 @@ impl Cast {
         )?;
         if self.timestamp != 0 {
             write!(out, ", \"timestamp\": {}", self.timestamp / 1_000_000_000)?;
+        }
+        if let Some(env) = &self.env {
+            let pairs: Vec<String> = env
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(name, value)| format!("{}: {}", json(name), json(value)))
+                .collect();
+            write!(out, ", \"env\": {{{}}}", pairs.join(", "))?;
         }
         writeln!(out, "}}")?;
         self.started = true;
@@ -942,6 +960,21 @@ mod tests {
         assert_eq!(incomplete_tail(e), 0);
         assert_eq!(incomplete_tail(&"✓".as_bytes()[..2]), 2);
         assert_eq!(incomplete_tail(b"abc"), 0);
+    }
+
+    #[test]
+    fn a_sessions_environment_goes_in_the_cast_header() {
+        let mut cast = Cast {
+            env: Some("EDITOR=nvim\nGREETING=say \"hi\"\nTOKEN=(hidden)".into()),
+            ..Cast::default()
+        };
+        let mut out = Vec::new();
+        cast.header(&mut out, 0).expect("header");
+        let header: serde_json::Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(header["env"]["EDITOR"], "nvim");
+        assert_eq!(header["env"]["GREETING"], "say \"hi\"");
+        assert_eq!(header["env"]["TOKEN"], "(hidden)");
+        assert_eq!(header["version"], 2);
     }
 
     #[test]

@@ -889,6 +889,44 @@ fn store_discard(
 }
 
 /// One driver write, after every process event stamped at or before it.
+/// What is kept of the environment the shell `pid` was started with: the
+/// kernel's record of it, which later `export`s in the shell do not change.
+/// None unless `pid` is running a shell now and still is once it has been
+/// read: a session leader that has yet to become the shell (sshd's child,
+/// `su`, sudo's monitor) still has the environment of whoever started it,
+/// which belongs to another user's session. None for a private shell.
+fn environment_of(pid: u32) -> Option<String> {
+    use std::io::Read;
+    const MOST: u64 = 1 << 17;
+    let shell = || {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .filter(|comm| live::SHELLS.contains(&comm.trim()))
+    };
+    let before = shell()?;
+    let mut raw = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/environ"))
+        .ok()?
+        .take(MOST)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if shell()? != before {
+        return None;
+    }
+    // Cut off at the limit, the last entry may be half a value: half a secret reads as none.
+    if raw.len() as u64 == MOST {
+        let whole = raw.iter().rposition(|byte| *byte == 0).unwrap_or(0);
+        raw.truncate(whole);
+    }
+    if raw
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"TTX_PRIVATE="))
+    {
+        return None;
+    }
+    Some(ttx_api::environment(&raw)).filter(|kept| !kept.is_empty())
+}
+
 fn write_byte(
     h: &ByteHeader,
     data: &[u8],
@@ -908,7 +946,15 @@ fn write_byte(
     if already_in_outage && output {
         store.lost_output(data.len());
     }
-    stored(store, |s| s.bytes(h, data, totals).map(|i| id = i)).context("write byte frame")?;
+    // A recording about to begin opens with the environment its shell started in.
+    let environment = (store.opens(h.tty_ptr) && !already_in_outage)
+        .then(|| live.session_leader(h.tty_ptr).and_then(environment_of))
+        .flatten();
+    stored(store, |s| {
+        s.bytes_from(h, data, environment.as_deref(), totals)
+            .map(|i| id = i)
+    })
+    .context("write byte frame")?;
     if !already_in_outage && store.in_outage() && output && !store.output_has_receipt() {
         store.lost_output(data.len());
     }

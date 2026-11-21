@@ -273,6 +273,9 @@ message ExportStoreRequest {
   optional string token = 3;
   // Start at this frame boundary within the first selected segment.
   optional uint64 offset = 4;
+  // Put the session's recorded starting environment in the cast's header.
+  // Off unless asked: a cast is shared more freely than a recording is read.
+  bool environment = 5;
 }
 
 message ExportStoreChunk {

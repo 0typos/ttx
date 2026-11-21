@@ -329,6 +329,8 @@ pub(super) async fn replay(
             daemon
                 .export_store(ExportStoreRequest {
                     recording,
+                    // The replay's header shows what the shell started with.
+                    environment: true,
                     ..Default::default()
                 })
                 .await?

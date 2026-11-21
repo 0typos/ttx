@@ -769,7 +769,7 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
 
 /// The programs that read a terminal for commands: what "typing into a
 /// shell" may type into.
-const SHELLS: &[&str] = &[
+pub const SHELLS: &[&str] = &[
     "bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish",
     "pwsh", "ash",
 ];
