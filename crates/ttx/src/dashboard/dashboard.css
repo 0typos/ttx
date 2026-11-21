@@ -192,8 +192,8 @@ details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
 button.icon { position: relative; display: grid; place-items: center; min-height: 0; inline-size: 1.6rem; block-size: 1.6rem; padding: 0; color: var(--muted); background: var(--raised); border: 1px solid var(--stroke); border-radius: .2rem; }
 button.icon:hover, button.icon:focus-visible { color: var(--ink); }
 button.icon svg { inline-size: 1rem; block-size: 1rem; }
-button.icon.raw-toggle { inline-size: auto; padding-inline: .4rem; font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; }
-button.icon.raw-toggle[aria-pressed=true] { color: var(--base); background: var(--cyan); border-color: var(--cyan); }
+button.icon.text-toggle { inline-size: auto; padding-inline: .4rem; font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+button.icon.text-toggle[aria-pressed=true] { color: var(--base); background: var(--cyan); border-color: var(--cyan); }
 /* Each says what it does as soon as it is pointed at or reached by keyboard, and what came of it once used. */
 button.icon[aria-label]:hover::after, button.icon[aria-label]:focus-visible::after, button.icon[data-said]::after { content: attr(aria-label); position: absolute; z-index: 2; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; padding: .15rem .45rem; color: var(--base); background: var(--ink); border-radius: .2rem; font: 400 .7rem var(--mono); letter-spacing: 0; text-transform: none; white-space: nowrap; pointer-events: none; }
 button.icon[data-said]::after { content: attr(data-said); }

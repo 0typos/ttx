@@ -984,8 +984,13 @@ function openCommand(item, fold) {
     panel = { fold, element, item, loaded: false, loading: false };
     outputPanels.set(fold, panel);
     showFacts(panel);
-    element.querySelector(".raw-toggle").onclick = () => {
-      panel.bytes = !panel.bytes;
+    // The output as text (the default), as it was displayed, or as the bytes captured.
+    for (const view of ["raw", "styled"]) element.querySelector(`.${view}-toggle`).onclick = () => {
+      panel.view = panel.view === view ? "text" : view;
+      showOutput(panel);
+    };
+    element.querySelector(".prompt-toggle").onclick = () => {
+      panel.lead = !panel.lead;
       showOutput(panel);
     };
     element.querySelector(".play-command").onclick = () => {
@@ -1000,7 +1005,7 @@ function openCommand(item, fold) {
     open.hidden = Boolean(fold.closest("#terminal-commands"));
     open.onclick = () => openSession(panel.item.recording);
     for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
-      command: panel.item.command ?? "", output: (panel.bytes ? panel.raw : null) ?? panel.text ?? "",
+      command: panel.item.command ?? "", output: (panel.view === "raw" ? panel.raw : null) ?? panel.text ?? "",
       export: `ttx export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
     }[el.dataset.copy]);
     fold.append(element);
@@ -1046,16 +1051,110 @@ async function refreshCommand(panel) {
 // The bytes as they were captured, with each control shown as its picture (␛, ␍) and lines kept.
 const pictured = raw => raw.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, char => char === "\x7f" ? "␡" : String.fromCharCode(0x2400 + char.charCodeAt(0)));
 
-// The output block shows the text the bytes left behind, or the bytes themselves where the viewer asks.
+// xterm's colours: the sixteen named ones in this page's palette, then its colour cube and greys.
+const named16 = ["#1b2430", "#ff6b81", "#7ee787", "#ffe168", "#6cb6ff", "#ff83db", "#63e9f0", "#d5dfea",
+  "#5c6b7d", "#ff8fa0", "#a5f3b0", "#fff0a0", "#9ccfff", "#ffb0e8", "#a0f4f8", "#ffffff"];
+function colour256(n) {
+  if (n < 16) return named16[n];
+  if (n > 231) return `rgb(${[0, 0, 0].fill(8 + (n - 232) * 10)})`;
+  const level = value => value ? 55 + value * 40 : 0;
+  return `rgb(${level(Math.floor((n - 16) / 36))},${level(Math.floor((n - 16) / 6) % 6)},${level((n - 16) % 6)})`;
+}
+
+// One "select graphic rendition" sequence applied to the pen that draws the cells after it.
+function rendition(pen, params) {
+  const codes = (params || "0").split(/[;:]/).map(Number);
+  pen = { ...pen };
+  for (let at = 0; at < codes.length; at++) {
+    const code = codes[at];
+    const wide = () => {
+      // 38 and 48 take a colour from the cube (5;n) or in full (2;r;g;b).
+      if (codes[at + 1] === 5) return colour256((at += 2, codes[at] ?? 0) & 255);
+      if (codes[at + 1] === 2) return `rgb(${[codes[at + 2], codes[at + 3], codes[(at += 4)]].map(part => (part ?? 0) & 255)})`;
+    };
+    if (code === 0) pen = {};
+    else if (code === 1) pen.bold = true;
+    else if (code === 2) pen.dim = true;
+    else if (code === 3) pen.italic = true;
+    else if (code === 4) pen.underline = true;
+    else if (code === 7) pen.inverse = true;
+    else if (code === 9) pen.strike = true;
+    else if (code === 22) pen.bold = pen.dim = false;
+    else if (code === 23) pen.italic = false;
+    else if (code === 24) pen.underline = false;
+    else if (code === 27) pen.inverse = false;
+    else if (code === 29) pen.strike = false;
+    else if (code >= 30 && code <= 37) pen.fg = named16[code - 30];
+    else if (code === 38) pen.fg = wide();
+    else if (code === 39) pen.fg = undefined;
+    else if (code >= 40 && code <= 47) pen.bg = named16[code - 40];
+    else if (code === 48) pen.bg = wide();
+    else if (code === 49) pen.bg = undefined;
+    else if (code >= 90 && code <= 97) pen.fg = named16[code - 82];
+    else if (code >= 100 && code <= 107) pen.bg = named16[code - 92];
+  }
+  return pen;
+}
+
+// Terminal bytes as they were displayed: the text plainText leaves, in the colours and weight it had.
+function styledText(raw) {
+  const lines = [[]];
+  let [column, pen] = [0, {}];
+  for (const [whole, params, final] of raw.matchAll(/\x1b\[([0-?]*)[ -\/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\^_=>]|[^]/gu)) {
+    const line = lines.at(-1);
+    if (final === "m") pen = rendition(pen, params);
+    else if (final === "K" && /^[02]?$/.test(params)) line.length = Math.min(line.length, column);
+    else if (whole.length > 1 && whole[0] === "\x1b") continue;
+    else if (whole === "\n") column = (lines.push([]), 0);
+    else if (whole === "\r") column = 0;
+    else if (whole === "\b") column = Math.max(0, column - 1);
+    else if (whole >= " " || whole === "\t") line[column++] = [whole, pen];
+  }
+  while (lines.length > 1 && !lines.at(-1).some(cell => cell?.[0].trim())) lines.pop();
+  const shown = document.createDocumentFragment();
+  for (const [index, line] of lines.entries()) {
+    // Neighbouring cells drawn with one pen are one run.
+    for (let at = 0; at < line.length;) {
+      const pen = line[at]?.[1];
+      let text = "";
+      for (; at < line.length && line[at]?.[1] === pen; at++) text += line[at]?.[0] ?? " ";
+      const run = Object.assign(document.createElement("span"), { textContent: text });
+      let [fg, bg] = [pen?.fg, pen?.bg];
+      if (pen?.inverse) [fg, bg] = [bg ?? "var(--surface)", fg ?? "var(--ink)"];
+      // Set through the style object, which the page's content policy allows where a style attribute is not.
+      if (fg) run.style.color = fg;
+      if (bg) run.style.backgroundColor = bg;
+      if (pen?.bold) run.style.fontWeight = "700";
+      if (pen?.dim) run.style.opacity = ".6";
+      if (pen?.italic) run.style.fontStyle = "italic";
+      if (pen?.underline || pen?.strike) run.style.textDecoration = [pen.underline && "underline", pen.strike && "line-through"].filter(Boolean).join(" ");
+      shown.append(run);
+    }
+    if (index < lines.length - 1) shown.append("\n");
+  }
+  return shown;
+}
+
+// The output block shows the text the bytes left behind; asked, it shows them as they were displayed,
+// or the bytes themselves, and can lead with the prompt the command was typed at.
 function showOutput(panel, value = panel.text) {
   panel.text = value;
   const { element } = panel;
-  const toggle = element.querySelector(".raw-toggle");
-  const bytes = Boolean(panel.bytes && panel.raw);
-  toggle.hidden = !panel.raw;
-  toggle.setAttribute("aria-pressed", String(bytes));
-  element.querySelector(".command-output").textContent = bytes ? pictured(panel.raw) : value ?? "";
-  element.querySelector("[data-copy=output]").hidden = !(bytes || value);
+  const view = panel.raw ? panel.view ?? "text" : "text";
+  const lead = panel.lead && panel.prompt ? `${panel.prompt}\n` : "";
+  for (const name of ["raw", "styled"]) {
+    const toggle = element.querySelector(`.${name}-toggle`);
+    // A full-screen program's bytes draw a screen, not lines: there is nothing to colour line by line.
+    toggle.hidden = !panel.raw || (name === "styled" && panel.screen);
+    toggle.setAttribute("aria-pressed", String(view === name));
+  }
+  const prompt = element.querySelector(".prompt-toggle");
+  prompt.hidden = !panel.prompt;
+  prompt.setAttribute("aria-pressed", String(Boolean(lead)));
+  const output = element.querySelector(".command-output");
+  if (view === "styled") output.replaceChildren(styledText(lead + panel.raw));
+  else output.textContent = view === "raw" ? pictured(lead + panel.raw) : (lead ? `${plainText(lead)}\n` : "") + (value ?? "");
+  element.querySelector("[data-copy=output]").hidden = !(view !== "text" || value);
 }
 
 // What is known about a command besides its output, in a fold that starts closed.
@@ -1065,6 +1164,7 @@ function showFacts(panel) {
   const names = Object.keys(env ?? {}).sort();
   const facts = [
     ["Command", item.command],
+    ["Prompt", panel.prompt ? styledText(panel.prompt) : null],
     ["Started", timestamp(item.started_ms)],
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],
@@ -1079,11 +1179,13 @@ function showFacts(panel) {
   ].filter(([, value]) => value != null && value !== "");
   const pair = (name, value, kind = "") => [
     Object.assign(document.createElement("dt"), { textContent: name, className: kind }),
-    Object.assign(document.createElement("dd"), { textContent: value, className: kind }),
+    Object.assign(document.createElement("dd"), { className: kind }),
   ];
+  // A value is text, or what was drawn (the prompt, in its colours).
+  const filled = ([dt, dd], value) => (dd.append(value), [dt, dd]);
   element.querySelector(".facts").replaceChildren(
-    ...facts.flatMap(([name, value]) => pair(name, value)),
-    ...names.flatMap(name => pair(name, env[name], "variable")),
+    ...facts.flatMap(([name, value]) => filled(pair(name, value), value)),
+    ...names.flatMap(name => filled(pair(name, env[name], "variable"), env[name])),
   );
 }
 
@@ -1131,7 +1233,9 @@ function commandSlice(events, command, start, end) {
   if (echoes.length === 1) {
     const [[stop, echoed]] = echoes;
     const raw = text(events.filter(event => event[0] <= echoed + end - start + .05));
-    return { raw: raw.slice(stop).replace(/^\n/, ""), exact: true };
+    // The line the echo ends is the prompt as it stood, with the command typed at it.
+    const prompt = raw.slice(raw.lastIndexOf("\n", stop - 2) + 1, stop).replace(/\r$/, "");
+    return { raw: raw.slice(stop).replace(/^\n/, ""), exact: true, prompt };
   }
   return { raw: text(events.filter(event => event[0] >= start - clockLate && event[0] <= end)), exact: false };
 }
@@ -1178,6 +1282,7 @@ async function loadFullOutput(panel) {
       if (!base) throw new Error("the recording has no start time");
       const slice = commandSlice(found.events, item.command, item.started_ms / 1000 - base, item.ended_ms / 1000 - base);
       found.raw = slice.raw;
+      panel.prompt = slice.prompt;
       panel.source = slice.exact ? "Cut from the session after this command's echo" : "Cut from the session by time";
       note = slice.exact ? "" : "Cut from the session by time, so it may include its neighbours";
     }
@@ -1186,6 +1291,7 @@ async function loadFullOutput(panel) {
     if (found.raw.includes("\x1b[?1049h")) {
       status.textContent = "Full-screen program · showing its indexed screen. Use the replay for the rest.";
       panel.source = "The index's screen preview";
+      panel.screen = true;
       showOutput(panel);
       return;
     }
@@ -2019,7 +2125,8 @@ document.addEventListener("keydown", (event) => {
   }
   const step = { j: 1, k: -1 }[event.key];
   if (!step) return;
-  const rows = [...document.querySelectorAll(".tape summary")].filter(row => row.offsetParent);
+  // Commands only: a metadata fold inside an open one is not a step.
+  const rows = [...document.querySelectorAll(".tape summary.command-head")].filter(row => row.offsetParent);
   const at = rows.indexOf(document.activeElement);
   const next = rows[at < 0 ? 0 : at + step];
   next?.focus({ preventScroll: true });
