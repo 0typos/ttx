@@ -1571,7 +1571,9 @@ impl Session {
             }
             Some(Body::Exit(e)) => deriver.exited_at(Some(coord(0)), at, e.exit_code),
             Some(Body::Input(i)) => {
-                let queued = i.source == i32::from(v1::Source::Queue);
+                // Typed for someone by a proxy's queue or by the daemon: theirs, not the keyboard's.
+                let queued = i.source == i32::from(v1::Source::Queue)
+                    || i.source == i32::from(v1::Source::Api);
                 if i.enters > 0 {
                     // Inside a full-screen program a return is not a
                     // submission to the shell. A queued line names its

@@ -55,6 +55,9 @@ pub const FD_UNKNOWN: u32 = u32::MAX;
 /// `TIOCSPGRP`: set the tty's foreground process group. `TIOCSCTTY`: acquire
 /// the tty as controlling.
 pub const TIOCSPGRP: u32 = 0x5410;
+/// `TIOCGPGRP`: read the tty's foreground process group. The daemon asks it
+/// of a descriptor to learn which tty object the descriptor is.
+pub const TIOCGPGRP: u32 = 0x540f;
 pub const TIOCSCTTY: u32 = 0x540e;
 
 // ---- Kernel-side counters (one slot each in the STATS per-CPU array) ----

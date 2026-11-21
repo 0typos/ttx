@@ -133,6 +133,26 @@ pub struct Capture {
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
     owners: Option<PtyOwners>,
+    probe: Option<Probe>,
+}
+
+/// Asks the kernel which tty object a descriptor is. Only the process that
+/// loaded the programs has it: a daemon that took over pinned programs
+/// cannot ask.
+pub struct Probe(HashMap<MapData, u64, u64>);
+
+impl Probe {
+    /// The slave tty object, by the pointer capture events carry, on which
+    /// the thread `asker` (its `pid_tgid` as the kernel packs it: the
+    /// process id in the high half, the thread id in the low) performs
+    /// `TIOCGPGRP` during `ask`. `None` if the kernel saw no such call.
+    pub fn tty_seen(&mut self, asker: u64, ask: impl FnOnce()) -> Option<u64> {
+        self.0.insert(asker, 0, 0).ok()?;
+        ask();
+        let seen = self.0.get(&asker, 0).ok();
+        let _ = self.0.remove(&asker);
+        seen.filter(|tty| *tty != 0)
+    }
 }
 
 /// Creation UID evidence for live slave tty objects.
@@ -256,6 +276,9 @@ impl Capture {
             .map_err(|e| LoadError::Map("UNTRACKED", e))?;
         let owners = HashMap::try_from(take_map(&mut ebpf, OWNERS_MAP)?)
             .map_err(|e| LoadError::Map(OWNERS_MAP, e))?;
+        let probe = take_map(&mut ebpf, "PROBE")
+            .ok()
+            .and_then(|map| HashMap::try_from(map).ok());
 
         Ok(Capture {
             _ebpf: Some(ebpf),
@@ -265,6 +288,7 @@ impl Capture {
             stats,
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),
+            probe: probe.map(Probe),
         })
     }
 
@@ -288,6 +312,7 @@ impl Capture {
                 .flatten()
                 .and_then(|m| HashMap::try_from(m).ok())
                 .map(PtyOwners),
+            probe: None,
         })
     }
 
@@ -358,6 +383,11 @@ impl Capture {
     /// The untracked set, once: the daemon hands it to whoever changes it.
     pub fn take_untracked(&mut self) -> Option<Untracked> {
         self.untracked.take()
+    }
+
+    /// The tty identity probe, once, if this process loaded the programs.
+    pub fn take_probe(&mut self) -> Option<Probe> {
+        self.probe.take()
     }
 
     /// Hand the creation UID map to the terminal listing service.

@@ -437,6 +437,7 @@ fn source(s: i32) -> &'static str {
         v1::Source::Unknown => "unknown",
         v1::Source::Keyboard => "keyboard",
         v1::Source::Queue => "queue",
+        v1::Source::Api => "api",
     })
 }
 

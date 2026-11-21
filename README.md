@@ -160,9 +160,26 @@ curses passphrase box, are not recognised), refuses `ttx untrack`,
 paused, and records the keys with the sending process and its login user.
 The keys are also in your command line, so in `sudo`'s log and your shell
 history: do not send secrets this way. The caller must be root with full
-administrative capability on the host, the proxy takes such input only
-from the daemon's own process, and terminals that are not a `ttx shell`
-are refused for now.
+administrative capability on the host, and the proxy takes such input
+only from the daemon's own process.
+
+A terminal that is not a `ttx shell` is typed into by the daemon itself,
+and only when `ttxd` was started with `--allow-input`. The daemon opens the
+terminal through a process that holds it, has the kernel confirm which
+terminal that is before a byte is sent, refuses while a line is read
+without echo or while earlier input is unread, and refuses a terminal
+whose capture is paused. It types only where a shell is in the terminal's
+foreground: not into an editor, `ssh`, a `tmux` or `screen` client, `sudo`
+or any other program, which would take the keys or pass them on, and not
+into a terminal a `ttx shell` runs in, was started from, or made. It hands
+the keys to the kernel (`TIOCSTI`) and records them with their sender in
+that terminal's recording before anything the terminal says in answer.
+That is blunt next to a `ttx shell`: the keys can land in the middle of
+what someone is typing, the kernel does not say whether a full line
+buffer dropped any, and a shell is known by its name. Typing is off, with
+a line in the daemon's log, when the daemon lacks `CAP_SYS_ADMIN`, when it
+took over kernel programs pinned by an earlier start, and from the moment
+it loses track of process events until it is restarted.
 
 To reach it from another device, put a TLS reverse proxy in front and name
 the address it serves: `sudo ttx dashboard --port 18792 --origin

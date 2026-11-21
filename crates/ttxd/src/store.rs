@@ -626,6 +626,98 @@ impl Store {
         Ok(Some(id))
     }
 
+    /// Whether keys may be typed into this observed terminal now, which is
+    /// only when they can be recorded: it is still the terminal named, its
+    /// capture is on, and the store is writing. Opens its recording if a
+    /// quiet spell closed it. The outer error is the disk's; the inner one
+    /// is why nothing may be typed. Returns the moment to date the keys by.
+    pub fn may_type(
+        &mut self,
+        tty: u64,
+        id: Id,
+        untracked: Option<&ttx_bpf::Untracked>,
+        w: &mut Written,
+    ) -> io::Result<Result<v1::Time, &'static str>> {
+        // First: an outage forgets which terminals there are.
+        if self.in_outage() {
+            return Ok(Err("the store cannot record now: nothing is typed then"));
+        }
+        let bound = self
+            .terminals
+            .get(&tty)
+            .map(|t| (t.id, t.index))
+            .or_else(|| self.known.get(&tty).map(|k| (k.id, k.index)));
+        let Some((_, index)) = bound.filter(|(bound, _)| *bound == id) else {
+            return Ok(Err("the terminal is no longer the one named"));
+        };
+        if self.private.contains(&tty) || untracked.is_some_and(|set| set.contains(tty)) {
+            return Ok(Err(
+                "capture is paused for this terminal: nothing is typed then",
+            ));
+        }
+        let time = self.clock.current();
+        // Opened as the terminal's next byte would open it.
+        let opening = ByteHeader {
+            version: 0,
+            pid: 0,
+            tgid: 0,
+            fd: 0,
+            ts_ns: time.mono_ns,
+            tty_ptr: tty,
+            tty_index: index,
+            subtype: PTY_TYPE_MASTER,
+            seq: 0,
+            len: 0,
+            total: 0,
+            lflag: 0,
+            rows: 0,
+            cols: 0,
+            comm: [0; 16],
+        };
+        self.ensure_terminal(&opening, &time, w)?;
+        Ok(Ok(time))
+    }
+
+    /// Record keys the daemon has just typed into an observed terminal
+    /// ([`Store::may_type`] said it could), before anything the terminal
+    /// says in answer is written. Capture never sees such keys itself: they
+    /// reach the terminal without passing its other end.
+    pub fn typed(
+        &mut self,
+        tty: u64,
+        data: &[u8],
+        principal: &str,
+        time: v1::Time,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        let Some(terminal) = self.terminals.get_mut(&tty) else {
+            return Err(io::Error::other("the terminal's recording is not open"));
+        };
+        let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let enters = data.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
+        terminal.segment.append(&v1::Frame {
+            time: Some(time),
+            body: Some(Body::Input(v1::Input {
+                writer: Some(v1::Writer {
+                    pid: std::process::id(),
+                    tgid: std::process::id(),
+                    fd: 0,
+                    comm: "ttxd".into(),
+                }),
+                total: len,
+                len,
+                enters: u32::try_from(enters).unwrap_or(u32::MAX),
+                source: v1::Source::Api.into(),
+                admitted: data.to_vec(),
+                principal: principal.to_owned(),
+                raw: true,
+                ..v1::Input::default()
+            })),
+        })?;
+        w.frames += 1;
+        terminal.segment.inner.flush()
+    }
+
     /// A terminal the kernel made private, for the daemon's mirror of its
     /// set.
     pub fn note_inherited(&mut self, tty_ptr: u64) {
@@ -1364,6 +1456,81 @@ mod tests {
             uid: 0,
             gid: 0,
         }
+    }
+
+    #[test]
+    fn typed_keys_are_recorded_with_their_sender_only_where_capture_is_on() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).unwrap();
+        let mut written = Written::default();
+        let id = store
+            .bytes(&header(10, 1, PTY_TYPE_SLAVE, 1, 1), b"$ ", &mut written)
+            .unwrap()
+            .unwrap();
+
+        // Another terminal's id, a private terminal and a failing store type nothing.
+        let other = Id::now();
+        assert!(
+            store
+                .may_type(10, other, None, &mut written)
+                .unwrap()
+                .is_err()
+        );
+        assert!(store.may_type(99, id, None, &mut written).unwrap().is_err());
+        store.set_private(10, true);
+        assert!(store.may_type(10, id, None, &mut written).unwrap().is_err());
+        store.set_private(10, false);
+        store.enter_outage();
+        assert!(store.may_type(10, id, None, &mut written).unwrap().is_err());
+        assert!(
+            store
+                .typed(99, b"x", "root pid 7 (ttx)", store.time(1), &mut written)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn typed_keys_reopen_a_quiet_terminals_own_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).unwrap();
+        let mut written = Written::default();
+        let id = store
+            .bytes(&header(10, 1, PTY_TYPE_SLAVE, 1, 1), b"$ ", &mut written)
+            .unwrap()
+            .unwrap();
+        let dir = root.path().join("terminals").join(id.to_string());
+        // A restart leaves the terminal known but its recording closed, as a quiet spell does.
+        store.sync().unwrap();
+        drop(store);
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).unwrap();
+        let time = store
+            .may_type(10, id, None, &mut written)
+            .unwrap()
+            .expect("may type");
+        store
+            .typed(10, b"make\r", "root pid 7 (ttx)", time, &mut written)
+            .unwrap();
+        let typed: Vec<_> = frames(&dir)
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Input(input)) => Some(input),
+                _ => None,
+            })
+            .collect();
+        let [input] = typed.as_slice() else {
+            panic!("one input frame, not {typed:?}");
+        };
+        assert_eq!(input.source, i32::from(v1::Source::Api));
+        assert_eq!(input.admitted, b"make\r");
+        assert_eq!(input.principal, "root pid 7 (ttx)");
+        assert_eq!((input.len, input.enters, input.raw), (5, 1, true));
+        // The same recording, not a new one for the same terminal.
+        assert_eq!(
+            std::fs::read_dir(root.path().join("terminals"))
+                .unwrap()
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

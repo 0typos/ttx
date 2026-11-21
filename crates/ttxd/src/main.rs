@@ -59,7 +59,7 @@ const STORAGE_RETELL: Duration = Duration::from_secs(600);
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
-         [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G]",
+         [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input]",
     )?;
     let data_dir = opts.data_dir;
     prepare_store(&data_dir)?;
@@ -149,6 +149,19 @@ fn main() -> anyhow::Result<()> {
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
     let mut untracked = cap.take_untracked();
+    // Typing into a terminal needs the kernel's word on which terminal a
+    // descriptor is, and the operator's leave.
+    let able = std::fs::read_to_string("/proc/self/status")
+        .is_ok_and(|status| server::holds_admin(&status));
+    let mut probe = cap.take_probe().filter(|_| opts.allow_input && able);
+    let (type_tx, typings) = std::sync::mpsc::channel::<server::TypeRequest>();
+    if opts.allow_input && probe.is_none() {
+        eprintln!(
+            "ttxd: --allow-input needs CAP_SYS_ADMIN and kernel programs this daemon loaded itself \
+             (not ones taken over from an earlier start): typing into terminals is off"
+        );
+    }
+    let typing = probe.is_some().then_some(type_tx);
     let mirror: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(
         untracked
             .as_ref()
@@ -188,6 +201,7 @@ fn main() -> anyhow::Result<()> {
             untracked: Arc::clone(&mirror),
             owners,
             requests: request_tx,
+            typing,
             observe: observe_tx,
             audit: audit_tx,
             deleter: Arc::clone(&deleter),
@@ -418,6 +432,85 @@ fn main() -> anyhow::Result<()> {
             &mut meta_drops,
             untracked.as_ref(),
         )?;
+        // Keys are typed only once everything the terminal already said is
+        // written, and one request a pass, so each one's echo is written
+        // before the next request is recorded.
+        if let Ok(req) = typings.try_recv() {
+            let mut passes = 0;
+            while passes < 64
+                && drain(
+                    &mut cap,
+                    &mut store,
+                    &live,
+                    &mut totals,
+                    &mut bad_version,
+                    &mut meta_drops,
+                    untracked.as_ref(),
+                )?
+            {
+                passes += 1;
+            }
+            let unsure = lock(&live).map_or(true, |live| live.uncertain_through != 0);
+            let typed = if passes >= 64 {
+                Err(server::TypeError::Refused(
+                    "capture is too busy to place the keys: nothing typed".into(),
+                ))
+            } else if unsure {
+                Err(server::TypeError::Refused(
+                    "the daemon lost track of some processes: nothing typed".into(),
+                ))
+            } else {
+                type_keys(
+                    &req,
+                    probe.as_mut(),
+                    &mut store,
+                    &mut totals,
+                    untracked.as_ref(),
+                )
+            };
+            let (kind, what) = match &typed {
+                Ok(queued) => (
+                    "input",
+                    format!(
+                        "{}: {queued} of {} bytes from {}",
+                        req.id,
+                        req.data.len(),
+                        req.who
+                    ),
+                ),
+                Err(server::TypeError::Refused(why)) => (
+                    "input-refused",
+                    format!("{}: {why} (from {})", req.id, req.who),
+                ),
+                Err(server::TypeError::Unrecorded(why)) => {
+                    // The store may be unable to take even this: say it where it will be seen.
+                    eprintln!(
+                        "ttxd: keys typed into {} for {} went unrecorded: {why}",
+                        req.id, req.who
+                    );
+                    (
+                        "input-unrecorded",
+                        format!("{}: {why} (from {})", req.id, req.who),
+                    )
+                }
+            };
+            let note = ttx_frame::v1::Marker {
+                kind: kind.into(),
+                tty: Some(ttx_frame::v1::TtyRef {
+                    tty_ptr: req.tty,
+                    index: req.index,
+                }),
+                uid: req.uid,
+                reason: what,
+                private: false,
+            };
+            // The sender hears first: a note that cannot be written must not leave it guessing.
+            let _ = req.done.send(typed);
+            if let Err(error) = stored(&mut store, |s| s.marker(&note, &mut totals)) {
+                eprintln!("ttxd: could not note typed input: {error:#}");
+            }
+            spoken = true;
+        }
         if meta_drops != told_meta {
             timed.clear();
             groups.clear();
@@ -1322,6 +1415,122 @@ fn account_drops(
     Ok(())
 }
 
+/// Type an administrator's keys into an observed terminal through a
+/// descriptor already opened on it. Nothing is typed unless the request is
+/// still wanted, the kernel confirms the descriptor is that terminal, the
+/// terminal is not reading a hidden line, it has read what it was given,
+/// and the keys can be recorded. The keys go on record as soon as they are
+/// typed, before any answer to them is read from the rings. The count is of
+/// bytes handed to the terminal, which says nothing of whether its line
+/// discipline had room for them.
+fn type_keys(
+    req: &server::TypeRequest,
+    probe: Option<&mut ttx_bpf::Probe>,
+    store: &mut Store,
+    totals: &mut Written,
+    untracked: Option<&ttx_bpf::Untracked>,
+) -> Result<u32, server::TypeError> {
+    use server::TypeError::{Refused, Unrecorded};
+    use std::os::fd::AsRawFd;
+    // Whoever asked has been told it did not happen.
+    let late = || {
+        (Instant::now() >= req.deadline)
+            .then(|| Refused("the request waited too long: nothing typed".into()))
+    };
+    if let Some(late) = late() {
+        return Err(late);
+    }
+    let fd = req.fd.as_raw_fd();
+    let probe = probe.ok_or_else(|| {
+        Refused("this daemon cannot confirm which terminal a descriptor is".into())
+    })?;
+    // SAFETY: gettid has no preconditions.
+    let thread = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+    let asker = u64::from(std::process::id()) << 32 | thread;
+    let seen = probe.tty_seen(asker, || {
+        let mut group: libc::pid_t = 0;
+        // Refused for a terminal that is not ours, as expected: the kernel
+        // hook has seen the call by then.
+        // SAFETY: the ioctl writes at most one pid_t through a valid pointer.
+        unsafe { libc::ioctl(fd, libc::TIOCGPGRP, &raw mut group) };
+    });
+    if seen != Some(req.tty) {
+        return Err(Refused(
+            "the kernel did not confirm that terminal: nothing typed".into(),
+        ));
+    }
+    let hidden = || {
+        // SAFETY: termios is plain data, and tcgetattr fills it through a valid pointer.
+        let mut modes: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { libc::tcgetattr(fd, &raw mut modes) } != 0 {
+            return Err(Refused(
+                "the terminal's modes could not be read: nothing typed".into(),
+            ));
+        }
+        if modes.c_lflag & libc::ICANON != 0 && modes.c_lflag & libc::ECHO == 0 {
+            return Err(Refused(
+                "a line is being read without echo (a password?): nothing typed".into(),
+            ));
+        }
+        Ok(())
+    };
+    hidden()?;
+    let mut unread: libc::c_int = 0;
+    // SAFETY: the ioctl writes one int through a valid pointer.
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut unread) } != 0 || unread > 0 {
+        return Err(Refused(
+            "the terminal has input it has not read yet: nothing typed".into(),
+        ));
+    }
+    let time = match store.may_type(req.tty, req.id, untracked, totals) {
+        Ok(Ok(time)) => time,
+        Ok(Err(why)) => return Err(Refused(why.into())),
+        Err(error) => {
+            if store::storage_trouble(&error) {
+                store.enter_outage();
+            }
+            return Err(Refused(format!(
+                "the terminal's recording could not be opened, so nothing was typed: {error}"
+            )));
+        }
+    };
+    // Time has passed since the request was judged: look once more, right
+    // before the keys, at who asked, what the terminal is reading, and what
+    // would read them.
+    if let Some(late) = late() {
+        return Err(late);
+    }
+    hidden()?;
+    if let Some(why) = server::not_for_a_shell(req.index, &req.binary) {
+        return Err(Refused(why));
+    }
+    let mut queued = 0;
+    let mut refused = None;
+    for byte in &req.data {
+        // SAFETY: TIOCSTI reads one byte through a valid pointer.
+        if unsafe { libc::ioctl(fd, libc::TIOCSTI, std::ptr::from_ref(byte)) } != 0 {
+            refused = Some(std::io::Error::last_os_error());
+            break;
+        }
+        queued += 1;
+    }
+    if queued == 0 {
+        let error = refused.map_or_else(String::new, |error| format!(": {error}"));
+        return Err(Refused(format!("the kernel refused the keys{error}")));
+    }
+    // Exactly what was handed over, dated before any answer to it.
+    if let Err(error) = store.typed(req.tty, &req.data[..queued], &req.who, time, totals) {
+        if store::storage_trouble(&error) {
+            store.enter_outage();
+        }
+        return Err(Unrecorded(format!(
+            "{queued} bytes were typed, but could not be recorded: {error}"
+        )));
+    }
+    Ok(u32::try_from(queued).unwrap_or(u32::MAX))
+}
+
 /// A store write, unless storage is failing: then the record is dropped
 /// and counted, and a storage error starts the outage (recovery matrix:
 /// a full disk stops recording, not the daemon).
@@ -1377,6 +1586,8 @@ struct Options {
     raw_cap: u64,
     /// Derived text past this many bytes expires (default: four raw caps).
     text_cap: Option<u64>,
+    /// Whether administrators may have the daemon type into observed terminals.
+    allow_input: bool,
 }
 
 impl Options {
@@ -1389,6 +1600,7 @@ impl Options {
             indexer: indexer::default_binary(),
             raw_cap: 20 << 30,
             text_cap: None,
+            allow_input: false,
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -1407,6 +1619,7 @@ impl Options {
                     ));
                 }
                 "--no-indexer" => opts.indexer = None,
+                "--allow-input" => opts.allow_input = true,
                 "--text-cap" => {
                     opts.text_cap = Some(
                         args.next()

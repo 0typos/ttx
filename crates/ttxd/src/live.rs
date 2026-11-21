@@ -234,6 +234,18 @@ impl Live {
             .map(|(ptr, _)| *ptr)
     }
 
+    /// The processes whose controlling terminal is `tty`, and its pts index.
+    pub fn on_terminal(&self, tty: u64) -> Option<(i32, Vec<u32>)> {
+        let index = self.terminals.get(&tty)?.index;
+        let pids = self
+            .processes
+            .values()
+            .filter(|p| p.tty_ptr == tty && p.tty_index == index)
+            .map(|p| p.pid)
+            .collect();
+        Some((index, pids))
+    }
+
     /// Remember the proxy lifetime established when raw capture binds the recording.
     pub fn note_recording_proxy(&mut self, tty_ptr: u64, pid: u32, start: u64) {
         if let Some(terminal) = self.terminals.get_mut(&tty_ptr) {
@@ -755,6 +767,84 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
     })
 }
 
+/// The programs that read a terminal for commands: what "typing into a
+/// shell" may type into.
+const SHELLS: &[&str] = &[
+    "bash", "zsh", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish",
+    "pwsh", "ash",
+];
+
+/// Why keys typed into pts `index` would not simply be read by a shell
+/// waiting there, or `None` if they would. Judged from `proc_dir` as it is
+/// now, so it holds where the daemon's own picture of processes has gaps.
+///
+/// The terminal's foreground must be a shell: any other program (an editor,
+/// `ssh`, a `tmux` or `screen` client, `sudo`, a `ttx shell`) would take the
+/// keys for itself or pass them somewhere else. And no `ttx` proxy may be
+/// on the terminal, descend from a process on it, or be an ancestor of one:
+/// the shell inside a `ttx shell` is typed into through its proxy, and a
+/// proxy must never take such keys for its keyboard. `is_ttx` says whether a
+/// process is a `ttx` by more than its name. Terminals in other devpts
+/// instances share numbers, which can only add refusals.
+pub fn not_for_a_shell(
+    proc_dir: &Path,
+    index: i32,
+    is_ttx: &dyn Fn(u32) -> bool,
+) -> Option<String> {
+    let all: HashMap<u32, Process> = std::fs::read_dir(proc_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            Some((pid, parse_stat(pid, &stat)?))
+        })
+        .collect();
+    let here = |p: &Process| p.tty_index == index;
+    let ttx = |p: &Process| p.comm == "ttx" || is_ttx(p.pid);
+    // Whether a process or one of its ancestors is such a one, to a depth no real tree has.
+    let reaches = |from: &Process, such: &dyn Fn(&Process) -> bool| {
+        let mut at = Some(from);
+        for _ in 0..64 {
+            let Some(process) = at else {
+                return false;
+            };
+            if such(process) {
+                return true;
+            }
+            at = (process.ppid != 0 && process.ppid != process.pid)
+                .then(|| all.get(&process.ppid))
+                .flatten();
+        }
+        false
+    };
+    if all
+        .values()
+        .any(|p| (here(p) && reaches(p, &ttx)) || (ttx(p) && reaches(p, &here)))
+    {
+        return Some("a ttx shell is involved with that terminal: send to the shell itself".into());
+    }
+    let Some(foreground) = all.values().find(|p| here(p)).map(|p| p.tpgid) else {
+        return Some("no process has that terminal: nothing would read the keys".into());
+    };
+    let mut front = all
+        .values()
+        .filter(|p| here(p) && p.pgid == foreground)
+        .peekable();
+    if front.peek().is_none() {
+        return Some(
+            "that terminal's foreground has no process: nothing would read the keys".into(),
+        );
+    }
+    front.find(|p| !SHELLS.contains(&p.comm.as_str())).map(|p| {
+        let name: String = p.comm.chars().filter(char::is_ascii_graphic).collect();
+        format!(
+            "the terminal's foreground is {name}, not a shell: the keys would go to that program, or wherever it sends them"
+        )
+    })
+}
+
 fn comm(raw: &[u8; 16]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(16);
     String::from_utf8_lossy(&raw[..end]).into_owned()
@@ -762,6 +852,94 @@ fn comm(raw: &[u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A fake `/proc` of `(pid, comm, parent, group, pts index, foreground group)`.
+    fn procs(list: &[(u32, &str, u32, u32, i32, u32)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (pid, comm, parent, group, index, foreground) in list {
+            let tty = if *index < 0 { 0 } else { (136 << 8) | *index };
+            std::fs::create_dir(dir.path().join(pid.to_string())).expect("pid");
+            std::fs::write(
+                dir.path().join(pid.to_string()).join("stat"),
+                format!("{pid} ({comm}) S {parent} {group} 100 {tty} {foreground} 0 0\n"),
+            )
+            .expect("stat");
+        }
+        dir
+    }
+
+    #[test]
+    fn keys_are_for_a_shell_at_its_prompt_and_never_near_a_ttx_shell() {
+        let why = |list: &[(u32, &str, u32, u32, i32, u32)], index| {
+            super::not_for_a_shell(procs(list).path(), index, &|pid| pid == 77)
+        };
+        // A shell in the foreground of its terminal, alone or under a terminal emulator.
+        assert_eq!(
+            why(
+                &[
+                    (1, "systemd", 0, 1, -1, 0),
+                    (10, "kitty", 1, 10, -1, 0),
+                    (100, "fish", 10, 100, 7, 100)
+                ],
+                7
+            ),
+            None
+        );
+        // Something else in the foreground takes the keys, or sends them on.
+        for program in ["vim", "ssh", "tmux: client", "sudo", "python3"] {
+            let said = why(
+                &[
+                    (100, "bash", 1, 100, 7, 200),
+                    (200, program, 100, 200, 7, 200),
+                ],
+                7,
+            );
+            assert!(
+                said.is_some_and(|said| said.contains("not a shell")),
+                "{program}"
+            );
+        }
+        // Nobody there, or nobody in front.
+        assert!(why(&[(100, "bash", 1, 100, 8, 100)], 7).is_some());
+        assert!(why(&[(100, "bash", 1, 100, 7, 999)], 7).is_some());
+        // A ttx shell run from the terminal: the proxy is in front, and its shell is on another pts.
+        let run_here = [
+            (100, "bash", 1, 100, 7, 200),
+            (200, "ttx", 100, 200, 7, 200),
+            (300, "bash", 200, 300, 9, 300),
+        ];
+        assert!(why(&run_here, 7).is_some_and(|said| said.contains("ttx shell")));
+        // The shell inside it has a shell in front, and is still the proxy's.
+        assert!(why(&run_here, 9).is_some_and(|said| said.contains("ttx shell")));
+        // Under sudo's own pty or `script`: the proxy descends from a process on the terminal named.
+        let under = [
+            (100, "bash", 1, 100, 7, 200),
+            (200, "sudo", 100, 200, 7, 200),
+            (210, "sudo", 200, 210, 8, 220),
+            (220, "ttx", 210, 220, 8, 220),
+        ];
+        assert!(why(&under, 7).is_some());
+        // A proxy that does not go by its name is known by what it runs.
+        assert!(
+            why(
+                &[
+                    (100, "bash", 1, 100, 7, 100),
+                    (77, "renamed", 100, 77, 7, 100)
+                ],
+                7
+            )
+            .is_some_and(|said| said.contains("ttx shell"))
+        );
+        // A client of a terminal multiplexer passes keys to panes the tree does not show.
+        let pane = [
+            (100, "bash", 1, 100, 7, 200),
+            (200, "tmux: client", 100, 200, 7, 200),
+            (300, "tmux: server", 1, 300, -1, 0),
+            (400, "bash", 300, 400, 9, 500),
+            (500, "ttx", 400, 500, 9, 500),
+        ];
+        assert!(why(&pane, 7).is_some_and(|said| said.contains("not a shell")));
+    }
+
     use super::*;
     use ttx_bpf_event::{EVENT_VERSION, KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE};
 

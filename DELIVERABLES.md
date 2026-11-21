@@ -121,7 +121,7 @@ Invariants:
 10. Capture-health problems reach a human immediately.
 11. Every terminal has an owner: the uid of its slave node at creation. Humanness is an actor attribute, not an ownership rule.
 
-Non-goals: keystroke injection into unowned terminals, and `ttx attach` can never gain `w` or `x`; exact command text from raw keystrokes; tamper resistance against local root; listing remote shells without a coordinating `ttxd`; treating every `/bin/sh -c` as a shell; editing inside a committed segment.
+Non-goals: keystroke injection into unowned terminals by anyone but an administrator through a daemon started with `--allow-input` (added 2026-11-20 at the owner's request: root only, kernel-confirmed terminal, recorded with its sender, never near a `ttx shell`), and `ttx attach` can never gain `w` or `x`; exact command text from raw keystrokes; tamper resistance against local root; listing remote shells without a coordinating `ttxd`; treating every `/bin/sh -c` as a shell; editing inside a committed segment.
 
 ## 7. Requirements by priority
 

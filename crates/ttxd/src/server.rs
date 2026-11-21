@@ -75,6 +75,35 @@ pub struct TrackRequest {
 
 /// What `SetTracking` reaches: the drain loop, and a mirror of the set for
 /// listings.
+/// Why a request to type did not end with keys typed and on record.
+pub enum TypeError {
+    /// Nothing was typed.
+    Refused(String),
+    /// Keys were typed, and the record of them could not be written.
+    Unrecorded(String),
+}
+
+/// Keys an administrator sends to an observed terminal. The capture loop
+/// types them, so the record of them is ordered against what the terminal
+/// said before and says after.
+pub struct TypeRequest {
+    pub id: Id,
+    /// The terminal as the kernel names it, and its pts index.
+    pub tty: u64,
+    pub index: i32,
+    /// Opened on what should be that terminal; the loop has the kernel confirm it.
+    pub fd: OwnedFd,
+    pub data: Vec<u8>,
+    pub uid: u32,
+    pub who: String,
+    /// The installed `ttx`, to know a proxy by.
+    pub binary: PathBuf,
+    /// Past this the sender has been told nothing was typed, and nothing is.
+    pub deadline: Instant,
+    /// How many bytes were handed to the terminal, or why not all were recorded as such.
+    pub done: std::sync::mpsc::Sender<Result<u32, TypeError>>,
+}
+
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
     pub storage: Arc<Mutex<StorageStatus>>,
@@ -82,6 +111,8 @@ pub struct Tracking {
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
     pub requests: std::sync::mpsc::Sender<TrackRequest>,
+    /// Keys for the capture loop to type into observed terminals, where the daemon allows it.
+    pub typing: Option<std::sync::mpsc::Sender<TypeRequest>>,
     pub observe: std::sync::mpsc::SyncSender<crate::observed::Request>,
     /// Grant issues and revocations, for the host segment.
     pub audit: std::sync::mpsc::Sender<frame::Marker>,
@@ -2428,6 +2459,7 @@ impl Ttxd for Service {
             .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
         let binary = tracking.proxy_binary()?;
         let audit = tracking.audit.clone();
+        let typing = tracking.typing.clone();
         let live = Arc::clone(&self.live);
         let wait = Duration::from_millis(u64::from(req.wait_ms)).min(Duration::from_secs(30));
         // The whole request runs here, record included: a caller that goes
@@ -2452,25 +2484,116 @@ impl Ttxd for Service {
                     "the sender needs full administrative capability on this host",
                 ));
             }
-            let (tty, proxy, owned) = {
+            let (tty, proxy, owned, relays, unsure, on_terminal) = {
                 let live = live
                     .lock()
                     .map_err(|_| Status::internal("live model poisoned"))?;
                 let tty = live
                     .tty_of(id)
                     .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
-                (tty, live.recording_proxy(tty), live.owner_proxy(tty).is_some())
+                // A ttx shell run from this terminal, or from one this terminal
+                // relays, reads it as its keyboard.
+                let relays = live.all_proxies().into_iter().any(|proxy| {
+                    let Some((mut theirs, _)) = live.ctty_of(proxy) else {
+                        return false;
+                    };
+                    for _ in 0..8 {
+                        if theirs == tty {
+                            return true;
+                        }
+                        match live.outer_relays(theirs).first() {
+                            Some((outer, _)) => theirs = *outer,
+                            None => break,
+                        }
+                    }
+                    false
+                });
+                (
+                    tty,
+                    live.recording_proxy(tty),
+                    live.owner_proxy(tty).is_some(),
+                    relays,
+                    live.uncertain_through != 0,
+                    live.on_terminal(tty),
+                )
             };
-            // The proxy's own queue types it, so its rules and its record hold.
+            // A ttx shell's own queue types it, so its rules and its record hold.
             // Typing behind a proxy's back would also pass for its keyboard.
             let Some(proxy) = proxy else {
-                return Err(if owned {
-                    Status::unavailable("the terminal's ttx shell is not known well enough yet")
-                } else {
-                    Status::unimplemented(
-                        "that terminal is not a ttx shell: typing into other terminals is not built yet",
-                    )
-                });
+                if owned {
+                    return Err(Status::unavailable(
+                        "the terminal's ttx shell is not known well enough yet",
+                    ));
+                }
+                let Some(typing) = typing else {
+                    return Err(Status::failed_precondition(
+                        "typing into terminals that are not a ttx shell is off: ttxd needs --allow-input, CAP_SYS_ADMIN, and kernel programs it loaded itself",
+                    ));
+                };
+                let refuse = |why: &str| {
+                    note("input-refused", format!("{id}: {why} (from {who})"));
+                    Status::failed_precondition(why.to_owned())
+                };
+                // Keys typed there would pass for that shell's own keyboard,
+                // and with it for the hand that grants and deletes.
+                let (index, pids) = on_terminal
+                    .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
+                // What the daemon knows of processes has a hole in it: it cannot
+                // say no ttx shell is involved, so it does not type.
+                if unsure {
+                    return Err(refuse(
+                        "the daemon lost track of some processes and cannot tell what would read the keys: restart ttxd to type again",
+                    ));
+                }
+                if relays {
+                    return Err(refuse(
+                        "a ttx shell is involved with that terminal: send to the shell itself",
+                    ));
+                }
+                if let Some(why) = not_for_a_shell(index, &binary) {
+                    return Err(refuse(&why));
+                }
+                if req
+                    .data
+                    .iter()
+                    .position(|&b| b == b'\r' || b == b'\n')
+                    .is_some_and(|at| at + 1 < req.data.len())
+                {
+                    return Err(refuse("input ends at its first return: send the rest after"));
+                }
+                let Some(fd) = open_slave(&pids, index) else {
+                    return Err(refuse(
+                        "no process on that terminal has it open where the daemon can reach it",
+                    ));
+                };
+                let (done, typed) = std::sync::mpsc::channel();
+                typing
+                    .send(TypeRequest {
+                        id,
+                        tty,
+                        index,
+                        fd,
+                        data: req.data,
+                        uid,
+                        who,
+                        binary: binary.clone(),
+                        // Sooner than this side gives up, so "not typed" stays true.
+                        deadline: Instant::now() + Duration::from_secs(4),
+                        done,
+                    })
+                    .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+                // The loop records what it did, typed or refused.
+                return match typed.recv_timeout(Duration::from_secs(6)) {
+                    Ok(Ok(queued)) => Ok(queued),
+                    Ok(Err(TypeError::Refused(why))) => Err(Status::failed_precondition(why)),
+                    Ok(Err(TypeError::Unrecorded(why))) => Err(Status::data_loss(why)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Status::unavailable(
+                        "the capture loop was too busy to take the keys: nothing was typed",
+                    )),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Status::unavailable(
+                        "the capture loop stopped while it had the keys: they may or may not have been typed",
+                    )),
+                };
             };
             // The same proxy process before and after, and still that terminal's.
             let same = || {
@@ -2500,7 +2623,7 @@ impl Ttxd for Service {
                 Some(reply) if reply.typed && bound => {
                     // The proxy records the keys and their sender; this trail says only that it happened.
                     note("input", format!("{id}: {sent} bytes from {who}"));
-                    Ok(())
+                    Ok(u32::try_from(sent).unwrap_or(u32::MAX))
                 }
                 Some(reply) if reply.typed => {
                     note("input", format!("{id}: {sent} bytes from {who}, as the terminal changed"));
@@ -2527,9 +2650,76 @@ impl Ttxd for Service {
             }
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))??;
-        Ok(Response::new(SendInputReply {}))
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map(|queued| {
+            Response::new(SendInputReply {
+                queued: Some(queued),
+            })
+        })
     }
+}
+
+/// Open the slave side of pts `index` through a process that has it open,
+/// so the right devpts instance is used whichever mount the daemon sees.
+/// Read-only: typing asks the kernel, not the file. What is opened is only
+/// a candidate until the kernel says which terminal it is.
+///
+/// A process chooses what its descriptors are, so each is first held as a
+/// path (which opens nothing and cannot hang) and looked at: only a pty
+/// slave of that number on a devpts mount is then opened, and it is that
+/// same held file which is opened, not whatever the descriptor is by then.
+fn open_slave(pids: &[u32], index: i32) -> Option<OwnedFd> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let minor = u32::try_from(index).ok()?;
+    let mut pids = pids.to_vec();
+    pids.sort_unstable();
+    for pid in pids.iter().take(64) {
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for entry in fds.flatten().take(256) {
+            let Ok(held) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+                .open(entry.path())
+            else {
+                continue;
+            };
+            let slave = held.metadata().is_ok_and(|meta| {
+                // Unix98 pty slaves.
+                meta.file_type().is_char_device()
+                    && libc::major(meta.rdev()) == 136
+                    && libc::minor(meta.rdev()) == minor
+            });
+            // SAFETY: statfs is plain data, filled through a valid pointer.
+            let mut mount: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: as above, on a descriptor held open here.
+            let devpts = unsafe { libc::fstatfs(held.as_raw_fd(), &raw mut mount) } == 0
+                && mount.f_type == libc::DEVPTS_SUPER_MAGIC;
+            if !(slave && devpts) {
+                continue;
+            }
+            // Never our controlling terminal, and never a wait for the other end.
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(format!("/proc/self/fd/{}", held.as_raw_fd()))
+            {
+                return Some(file.into());
+            }
+        }
+    }
+    None
+}
+
+/// Why keys typed into pts `index` would not simply be read by a shell
+/// waiting there (see [`crate::live::not_for_a_shell`]), with `binary` the
+/// installed `ttx`.
+pub(crate) fn not_for_a_shell(index: i32, binary: &Path) -> Option<String> {
+    crate::live::not_for_a_shell(Path::new("/proc"), index, &|pid| {
+        same_file(Path::new(&format!("/proc/{pid}/exe")), binary)
+    })
 }
 
 /// The most input one request types.
@@ -2544,7 +2734,7 @@ fn administrator(pid: u32) -> bool {
 }
 
 /// Whether a `/proc/<pid>/status` text shows CAP_SYS_ADMIN in effect.
-fn holds_admin(status: &str) -> bool {
+pub(crate) fn holds_admin(status: &str) -> bool {
     const CAP_SYS_ADMIN: u32 = 21;
     status
         .lines()
@@ -2996,6 +3186,45 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_terminal_is_opened_through_a_process_that_holds_it_and_no_other_is() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills both descriptors; the other arguments may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut master,
+                &raw mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        let device = std::fs::File::from(slave.try_clone().expect("clone"))
+            .metadata()
+            .expect("slave")
+            .rdev();
+        let index = i32::try_from(libc::minor(device)).expect("pts index");
+        let found = super::open_slave(&[std::process::id()], index).expect("our own pts");
+        let same = std::fs::File::from(found).metadata().expect("found").rdev();
+        assert_eq!(same, device);
+        // The master side is no slave of that number, and nor is a file that is only named like one.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("pts")).expect("mkdir");
+        let decoy =
+            std::fs::File::create(dir.path().join("pts").join(index.to_string())).expect("decoy");
+        drop(slave);
+        assert!(super::open_slave(&[std::process::id()], index).is_none());
+        drop((master, decoy));
+        assert!(super::open_slave(&[std::process::id()], 1_000_000).is_none());
+        assert!(super::open_slave(&[u32::MAX - 1], index).is_none());
+    }
+
     #[test]
     fn only_a_process_with_cap_sys_admin_in_effect_counts_as_an_administrator() {
         // Full capabilities, then everything but CAP_SYS_ADMIN (bit 21), then none.

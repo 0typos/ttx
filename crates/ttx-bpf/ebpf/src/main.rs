@@ -32,7 +32,7 @@ use ttx_bpf_event::{
     KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL,
     STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
     STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
-    STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED, TIOCSPGRP,
+    STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -176,6 +176,13 @@ static OUTPUT_WRITES: HashMap<[u64; 3], Meta> = HashMap::with_max_entries(65536,
 /// process on it opens and leads (sudo's pty, `script`) is private too.
 #[map]
 static UNTRACKED: HashMap<u64, u8> = HashMap::with_max_entries(4096, 0);
+
+/// A thread of the daemon asking which tty object a descriptor of its own
+/// is: it puts its pid_tgid here, calls `TIOCGPGRP` on the descriptor, and
+/// reads back the slave pointer. Only a key already present is written, so
+/// nobody else's calls leave anything here.
+#[map]
+static PROBE: HashMap<u64, u64> = HashMap::with_max_entries(16, 0);
 
 /// Slave tty pointer to [creation monotonic nanoseconds, inode UID].
 #[map]
@@ -522,6 +529,15 @@ pub fn on_exit(_ctx: TracePointContext) -> u32 {
 #[fexit(function = "tty_jobctrl_ioctl")]
 pub fn on_jobctrl(ctx: FExitContext) -> u32 {
     let cmd: u32 = ctx.arg(3);
+    if cmd == TIOCGPGRP {
+        let asker = bpf_get_current_pid_tgid();
+        if let Some(slot) = PROBE.get_ptr_mut(&asker) {
+            let real_tty: *const u8 = ctx.arg(1);
+            // SAFETY: the map value is valid for a write while the program runs.
+            unsafe { slot.write(pty(real_tty).slave as u64) };
+        }
+        return 0;
+    }
     if cmd != TIOCSPGRP {
         return 0;
     }

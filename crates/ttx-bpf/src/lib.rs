@@ -14,5 +14,5 @@ pub mod btf;
 pub mod loader;
 
 pub use btf::{Btf, BtfError};
-pub use loader::{Capture, LoadError, Untracked};
+pub use loader::{Capture, LoadError, Probe, Untracked};
 pub use ttx_bpf_event as event;

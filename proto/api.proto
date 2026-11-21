@@ -80,7 +80,10 @@ service Ttxd {
   // Type into a running terminal. Root with full administrative capability
   // only. A `ttx shell` is asked to type it by its own rules (the keyboard
   // quiet, never into a password read, never a privacy control) and records
-  // it with the sender; other terminals are refused.
+  // it with the sender. Any other terminal is typed into by the daemon
+  // itself: only when it was started with --allow-input, only once the
+  // kernel confirms which terminal it holds, never while a line is read
+  // without echo, and recorded in that terminal's recording.
   rpc SendInput(SendInputRequest) returns (SendInputReply);
 }
 
@@ -236,8 +239,12 @@ message SendInputRequest {
   uint32 wait_ms = 3;
 }
 
-// Success means the terminal's proxy typed the keys.
-message SendInputReply {}
+// Success means the keys were handed to the terminal.
+message SendInputReply {
+  // Bytes handed over. For a terminal that is not a `ttx shell` the kernel
+  // does not say whether its line had room for them all.
+  optional uint32 queued = 1;
+}
 
 message StoreCommand {
   bytes id = 1;

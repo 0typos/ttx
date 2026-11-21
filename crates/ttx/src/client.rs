@@ -106,14 +106,22 @@ pub fn send(mut args: &[String]) -> anyhow::Result<()> {
         data: keys,
         wait_ms,
     };
-    with_daemon(async move |mut client| {
-        client
+    let queued = with_daemon(async move |mut client| {
+        let reply = client
             .send_input(request)
             .await
             .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
-        Ok(())
+        // A daemon from before the count existed sends none: it typed all or refused.
+        Ok(reply
+            .into_inner()
+            .queued
+            .map_or(sent, |queued| queued as usize))
     })?;
-    println!("typed {sent} bytes");
+    anyhow::ensure!(
+        queued == sent,
+        "only {queued} of {sent} bytes were handed to the terminal"
+    );
+    println!("handed {sent} bytes to the terminal");
     Ok(())
 }
 

@@ -138,9 +138,11 @@ message Output {
 }
 
 // A master-side driver write: the emulator sent input to the line
-// discipline (keystrokes, pastes, replies). On observed terminals the bytes
-// are never stored, only their count and how many were line ends, which is
-// what gives observed terminals their Enter timing. On owned terminals the
+// discipline (keystrokes, pastes, replies). On observed terminals keyboard
+// bytes are never stored, only their count and how many were line ends,
+// which is what gives observed terminals their Enter timing; keys the
+// daemon typed there for an administrator (SOURCE_API) are stored, with
+// who sent them, as they never passed the master side. On owned terminals the
 // proxy admitted the bytes itself and stores them in `admitted` with their
 // source. While the slave is in canonical mode with echo off (the password
 // prompt idiom) bytes and counts are withheld on both.
@@ -155,10 +157,11 @@ message Input {
   uint32 enters = 6;
   bool withheld = 7;
   Source source = 8;
-  // Owned terminals: the bytes, for queue injections only (an agent's
-  // submitted line); keyboard bytes are never stored.
+  // The bytes, for input someone had typed for them: a queue injection on
+  // an owned terminal (an agent's submitted line), or keys the daemon typed
+  // into an observed one. Keyboard bytes are never stored.
   bytes admitted = 9;
-  // Who submitted a queue injection.
+  // Who submitted a queue injection or sent keys through the daemon.
   string principal = 10;
   // Queued raw input (a grant's `w` bit): keys, not a submitted line or an
   // agent's argv; its returns are counted in `enters`.
@@ -172,6 +175,9 @@ enum Source {
   SOURCE_KEYBOARD = 1;
   // The proxy's submission queue, typed when the line was clear.
   SOURCE_QUEUE = 2;
+  // The daemon typed it into an observed terminal for an administrator
+  // (`SendInput`); `admitted` holds the bytes and `principal` the sender.
+  SOURCE_API = 3;
 }
 
 // The slave's line settings and window size, recorded when a terminal's
