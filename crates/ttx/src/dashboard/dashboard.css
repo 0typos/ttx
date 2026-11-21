@@ -82,7 +82,7 @@ input[type=checkbox] { accent-color: var(--cyan); }
 #approval-status { color: var(--cyan); margin-top: .7rem; }
 
 /* The session browser is a cabinet on the left that slides away to the left. */
-.drawer-clip { position: absolute; inset: 100% auto auto 0; inline-size: min(21rem, 92vw); block-size: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
+.drawer-clip { position: absolute; inset: 100% auto auto 0; inline-size: min(27rem, 92vw); block-size: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
 #drawer { pointer-events: auto; block-size: 100%; overflow-y: auto; padding-block: .8rem 1rem; background: var(--surface); border-inline-end: 1px solid var(--stroke); translate: -100% 0; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
 #drawer[data-open] { translate: 0; visibility: visible; transition-delay: 0s; }
 #drawer .shell { padding-inline: .9rem; }
@@ -94,16 +94,21 @@ input[type=checkbox] { accent-color: var(--cyan); }
 .drawer-lists { margin-top: .5rem; }
 #sessions, #recordings { margin: 0 0 .6rem; }
 /* On a wide window the open cabinet takes its own column and the page moves over. */
-@media (min-width: 56.01rem) { body:has(#drawer[data-open]) main.shell { padding-inline-start: 22rem; } }
+@media (min-width: 56.01rem) { body:has(#drawer[data-open]) main.shell { padding-inline-start: 28rem; } }
 .rail-heading { font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-block: .5rem .35rem; }
 .rail-heading span { color: var(--cyan); }
+.rail-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+/* A count is short and is kept whole: the label gives way to it. */
+.session-row[data-counted] > .meta { flex: 1 0 auto; }
+.session-row > .meta.session-when { flex: none; text-align: start; font: .76rem var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.session-hash { flex: none; font: .68rem var(--mono); color: color-mix(in srgb, var(--muted) 60%, transparent); }
 .session-browser li { display: flex; align-items: stretch; gap: .2rem; border: 0; padding: 0; }
 .session-add { flex: none; min-height: 0; inline-size: 1.9rem; padding: 0; font: 1rem var(--mono); border-color: transparent; color: var(--muted); }
 .session-row[aria-current=true] + .session-add { color: var(--cyan); }
 .session-row { background: transparent; text-align: left; color: var(--ink); width: 100%; min-width: 0; min-height: 0; padding: .22rem .5rem; display: flex; align-items: baseline; gap: .6rem; border: 0; border-inline-start: 2px solid var(--stroke); border-radius: 0; }
 .session-row:hover:not(:disabled) { background: var(--raised); filter: none; }
 .session-row[aria-current=true] { border-inline-start-color: var(--cyan); background: var(--raised); }
-.session-row-title { display: flex; flex: none; max-inline-size: 62%; gap: .5rem; align-items: baseline; overflow-wrap: anywhere; font: 650 .82rem var(--mono); }
+.session-row-title { display: flex; flex: 0 1 auto; min-inline-size: 0; max-inline-size: 62%; gap: .5rem; align-items: baseline; overflow: hidden; white-space: nowrap; font: 650 .82rem var(--mono); }
 .session-row .meta { font-weight: 400; }
 /* One line a session: its name and state, then what is known of it, cut short where it runs out of room. */
 .session-row > .meta { flex: 1; min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: end; font-size: .74rem; }

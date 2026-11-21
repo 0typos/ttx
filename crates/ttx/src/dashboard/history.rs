@@ -30,6 +30,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
         let reply = daemon
             .list_store_commands(ListStoreCommandsRequest {
                 recordings_only: true,
+                facts: true,
                 query: filter.query.unwrap_or_default(),
                 limit: RECORDINGS,
                 ..Default::default()
@@ -45,7 +46,12 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
             .filter_map(|key| {
                 let created = created_ms(&key)?;
                 let label = listed.labels.get(&key);
-                Some(json!({"recording": key, "created_ms": created, "label": label}))
+                let facts = listed.facts.get(&key);
+                Some(json!({
+                    "recording": key, "created_ms": created, "label": label,
+                    "commands": facts.and_then(|facts| facts.commands),
+                    "ended_ms": facts.map(|facts| facts.written_ms).filter(|ms| *ms > 0),
+                }))
             })
             .collect::<Vec<_>>();
         Ok(json!({"recordings": recordings, "limit": RECORDINGS}))

@@ -301,7 +301,8 @@ function renderTerminals(sessions) {
 }
 
 // `title` is what the row shows; a live row opens under `opens`, its terminal's own name.
-function sessionRow(id, title, meta, state, live = false, paused = false, opens = title) {
+// A recorded row leads with `when` it ran and ends in the short form of its id.
+function sessionRow(id, title, meta, state, live = false, paused = false, opens = title, when = null) {
   const row = document.createElement("li");
   const button = document.createElement("button");
   const heading = document.createElement("span");
@@ -310,16 +311,18 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   button.type = "button";
   button.className = "session-row";
   button.dataset.recording = id;
+  button.dataset.name = title || when;
   button.onclick = () => live ? openTerminal(id, opens, true) : openSession(id);
   const add = document.createElement("button");
   add.type = "button";
   add.className = "secondary session-add";
   add.dataset.recording = id;
   add.textContent = "+";
-  add.setAttribute("aria-label", `Watch ${title} alongside`);
+  add.setAttribute("aria-label", `Watch ${title || when} alongside`);
   add.onclick = () => live ? openTerminal(id, opens, true, false, null, true) : openSession(id, false, null, true);
   heading.className = "session-row-title";
   heading.textContent = title;
+  heading.title = title;
   status.className = "meta session-row-state";
   status.textContent = state;
   if (live) status.setAttribute(paused ? "data-paused" : "data-live", "");
@@ -329,6 +332,12 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   details.textContent = meta;
   details.title = meta;
   button.append(heading, details);
+  if (when) {
+    if (meta.length < 24) button.dataset.counted = "";
+    button.prepend(Object.assign(document.createElement("span"), { className: "meta session-when", textContent: when }));
+    // Like a commit's short hash: enough to tell two apart, the whole of it on hover.
+    button.append(Object.assign(document.createElement("span"), { className: "session-hash", textContent: id.slice(-7).toLowerCase(), title: id }));
+  }
   row.append(button, add);
   return row;
 }
@@ -340,7 +349,7 @@ function markSession() {
     if (shown) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
     const add = row.nextElementSibling;
-    const name = row.querySelector(".session-row-title").firstChild.textContent;
+    const name = row.dataset.name;
     add.textContent = shown ? "−" : "+";
     add.setAttribute("aria-label", shown ? `Stop watching ${name}` : `Watch ${name} alongside`);
   }
@@ -350,9 +359,30 @@ function activeRecording(key) {
   return liveTerminals.get(key) ?? [...liveTerminals.values()].find(item => item.managed === key);
 }
 
+// When a session ran: its start, and its end with the date left off where it is the start's.
+function ran(start, end) {
+  if (start == null) return "";
+  const [from, to] = [new Date(start), end ? new Date(end) : null];
+  const time = { hour: "numeric", minute: "2-digit" };
+  const full = { month: "numeric", day: "numeric", ...time };
+  const short = (date, form) => date.toLocaleString(undefined, form).replace(", ", " ");
+  if (!to) return short(from, full);
+  return `${short(from, full)} – ${short(to, to.toDateString() === from.toDateString() ? time : full)}`;
+}
+
+// The cabinet's orders. The list arrives newest started first, and holds only the newest the server lists.
+const sessionSorts = {
+  oldest: (a, b) => (a.created_ms ?? 0) - (b.created_ms ?? 0),
+  ended: (a, b) => (b.ended_ms ?? b.last_ms ?? 0) - (a.ended_ms ?? a.last_ms ?? 0),
+  most: (a, b) => (b.commands ?? 0) - (a.commands ?? 0),
+  fewest: (a, b) => (a.commands ?? 0) - (b.commands ?? 0),
+};
+
 function renderRecordings() {
   const found = recordingFilter !== null;
-  const rows = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording));
+  const listed = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording));
+  const order = byId("recording-sort").value;
+  const rows = sessionSorts[order] ? listed.toSorted(sessionSorts[order]) : listed;
   label("recordings-title", found ? "Matching sessions" : "Recorded");
   byId("recording-clear").hidden = !found;
   const list = byId("recordings");
@@ -362,14 +392,13 @@ function renderRecordings() {
   list.dataset.snapshot = signature;
   const focused = list.contains(document.activeElement) && document.activeElement;
   list.replaceChildren(...rows.map(item => found
-    ? sessionRow(item.recording, labelOf(item.recording) ?? clock(item.last_ms),
-      [labelOf(item.recording) ? clock(item.last_ms) : null, count(item.commands, "command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
-      activeRecording(item.recording) ? "Live" : "Ended")
-    : sessionRow(item.recording,
-      labelOf(item.recording) ?? (item.created_ms ? clock(item.created_ms) : item.recording),
-      [labelOf(item.recording) && item.created_ms ? clock(item.created_ms) : null,
-        labelOf(item.recording) || item.created_ms ? item.recording : null].filter(Boolean).join(" · "),
-      item.recording.startsWith("owned/") ? "shell" : "")));
+    ? sessionRow(item.recording, labelOf(item.recording) ?? "",
+      [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
+      activeRecording(item.recording) ? "Live" : "Ended", false, false, undefined, ran(item.last_ms))
+    : sessionRow(item.recording, labelOf(item.recording) ?? "",
+      item.commands == null ? "" : count(item.commands, "command"),
+      item.recording.startsWith("owned/") ? "shell" : "", false, false, undefined,
+      ran(item.created_ms, item.ended_ms) || item.recording)));
   refocus(list, focused);
   markSession();
 }
@@ -1919,6 +1948,7 @@ byId("recording-search").addEventListener("submit", event => {
   if (span === "custom" && since && before && since >= before) return label("recording-status", "The window ends before it starts.");
   findSessions(query || span ? { query, span, since, before } : null);
 });
+byId("recording-sort").addEventListener("change", renderRecordings);
 byId("recording-window").addEventListener("change", event => { byId("recording-custom").hidden = event.target.value !== "custom"; });
 byId("recording-clear").addEventListener("click", () => {
   byId("recording-search").reset();

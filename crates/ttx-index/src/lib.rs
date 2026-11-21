@@ -522,6 +522,19 @@ impl Index {
         self.page_commands_in(keys, limit, text, id, metadata, None)
     }
 
+    /// How many commands each of the authorized recordings has. One with none is left out.
+    pub fn command_counts(&self, keys: &[String]) -> Result<Vec<(String, u64)>, Error> {
+        self.allow_keys(keys)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT terminal, COUNT(*) FROM commands
+             WHERE terminal IN (SELECT key FROM temp.allowed) GROUP BY terminal",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Page authorized commands strictly before a position in the descending listing.
     pub fn page_commands_in(
         &self,
@@ -999,6 +1012,12 @@ mod tests {
         assert_eq!(own[0].terminal, "mine");
         assert_eq!(own[0].exit, Some(0));
         assert!(idx.commands_in(&[], 1).expect("empty scope").is_empty());
+        // Counted only where asked: a peer's recording is not in the answer.
+        assert_eq!(
+            idx.command_counts(&["mine".into(), "none".into()])
+                .expect("counts"),
+            [("mine".to_owned(), 1)]
+        );
     }
 
     #[test]

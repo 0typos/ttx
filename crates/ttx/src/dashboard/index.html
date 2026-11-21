@@ -53,7 +53,16 @@
           <ul id="sessions"></ul>
         </section>
         <section aria-labelledby="recordings-title">
-          <h2 class="rail-heading" id="recordings-title">Recorded</h2>
+          <div class="rail-head">
+            <h2 class="rail-heading" id="recordings-title">Recorded</h2>
+            <select id="recording-sort" aria-label="Order recorded sessions by">
+              <option value="newest">Newest started</option>
+              <option value="oldest">Oldest started</option>
+              <option value="ended">Last ended</option>
+              <option value="most">Most commands</option>
+              <option value="fewest">Fewest commands</option>
+            </select>
+          </div>
           <p id="recording-status" class="meta" role="status"></p>
           <ul id="recordings"></ul>
         </section>

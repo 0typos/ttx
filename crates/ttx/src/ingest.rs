@@ -1088,6 +1088,28 @@ fn index_filters(
 pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
+    if req.counts {
+        let facts = idx
+            .command_counts(&req.keys)?
+            .into_iter()
+            .map(|(key, commands)| {
+                let facts = ttx_api::v1::RecordingFacts {
+                    commands: Some(commands),
+                    written_ms: 0,
+                };
+                (key, facts)
+            })
+            .collect();
+        let reply = ttx_api::v1::ListStoreCommandsReply {
+            recordings: Some(ttx_api::v1::StoreRecordings {
+                facts,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        std::io::stdout().write_all(&reply.encode_to_vec())?;
+        return Ok(());
+    }
     let limit = req.limit.clamp(1, 200) as usize;
     let id = req.command_id.as_deref();
     let filters = index_filters(req.filters.as_ref())?;

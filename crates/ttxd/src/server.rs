@@ -410,8 +410,50 @@ fn commands_child(
             .iter()
             .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
             .collect();
+        // The index counts each one's commands. A list is still a list without them: the
+        // index may not be built yet, or the installed ttx may predate the question.
+        let counted = (req.facts && !keys.is_empty())
+            .then(|| {
+                let request = ttx_api::v1::SearchChildRequest {
+                    keys: keys.clone(),
+                    counts: true,
+                    ..Default::default()
+                };
+                history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
+                    .inspect_err(|status| {
+                        if status.code() != tonic::Code::Unavailable {
+                            eprintln!("ttxd: counting commands: {}", status.message());
+                        }
+                    })
+                    .ok()?
+                    .recordings
+                    .map(|counted| counted.facts)
+            })
+            .flatten();
+        let facts = keys
+            .iter()
+            .filter(|_| req.facts)
+            .map(|key| {
+                let facts = ttx_api::v1::RecordingFacts {
+                    commands: counted.as_ref().map(|counted| {
+                        counted
+                            .get(key)
+                            .and_then(|facts| facts.commands)
+                            .unwrap_or(0)
+                    }),
+                    written_ms: RecordingKey::parse(key)
+                        .and_then(|key| last_written(&key.dir(data)))
+                        .unwrap_or(0),
+                };
+                (key.clone(), facts)
+            })
+            .collect();
         return Ok(ListStoreCommandsReply {
-            recordings: Some(StoreRecordings { keys, labels }),
+            recordings: Some(StoreRecordings {
+                keys,
+                labels,
+                facts,
+            }),
             ..Default::default()
         });
     }
@@ -518,6 +560,21 @@ fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
         })
         .filter_map(|entry| canonical_id(entry.file_name().to_str()?))
         .collect()
+}
+
+/// When a recording's newest segment was last written, in Unix milliseconds.
+/// Only segments: retention and sealing leave marker files beside them long after.
+fn last_written(dir: &Path) -> Option<u64> {
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            (entry.path().extension()? == "seg").then_some(())?;
+            entry.metadata().ok()?.modified().ok()
+        })
+        .max()?;
+    let since = newest.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
 }
 
 /// Whether a recording can still be read through the store.
@@ -3211,6 +3268,19 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_recording_was_last_written_when_its_newest_segment_was() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::last_written(dir.path()), None);
+        for (name, seconds) in [("a.seg", 10), ("b.seg", 20), ("b.expired", 30)] {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        assert_eq!(super::last_written(dir.path()), Some(20_000));
+    }
+
     #[test]
     fn a_terminal_is_opened_through_a_process_that_holds_it_and_no_other_is() {
         use std::os::fd::FromRawFd;
