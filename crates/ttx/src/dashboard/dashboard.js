@@ -279,8 +279,8 @@ function renderTerminals(sessions) {
   renderLive();
   renderRecordings();
   updateFollowing();
-  // A label given elsewhere, or a change in what this viewer may do, shows in the heading.
-  const named = JSON.stringify([manageRetention, watched.map(terminal => labelOf(terminal.recording) ?? labelOf(terminal.id))]);
+  // A label given elsewhere shows in the heading.
+  const named = JSON.stringify(watched.map(terminal => labelOf(terminal.recording) ?? labelOf(terminal.id)));
   const list = byId("sessions");
   if (watched.length && list.dataset.named !== named) heading();
   list.dataset.named = named;
@@ -386,7 +386,6 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
 // The lists hold still while one of their rows is a field.
 let naming = null;
 function nameSession(row, recording) {
-  if (!manageRetention) return label("recording-status", "Labelling needs a sign-in approved with --manage-retention.");
   const form = document.createElement("form");
   const field = Object.assign(document.createElement("input"), { type: "text", maxLength: 64, value: labelOf(recording) ?? "", placeholder: "Label, or empty for none", autocomplete: "off", spellcheck: false });
   field.setAttribute("aria-label", "Session label");
@@ -405,7 +404,7 @@ function nameSession(row, recording) {
       label("recording-status", "");
     } catch (error) {
       if (error.status === 401) return lock("The session expired. Sign in again.");
-      label("recording-status", error.status === 403 ? "Approve the sign-in with --manage-retention to label sessions." : error.message);
+      label("recording-status", error.message);
     }
     redeal();
   };
@@ -807,9 +806,9 @@ function heading() {
     if (tab) tab.textContent = name(terminal);
   }
   showControl();
-  // Naming a session changes it, so the form is for a viewer approved to manage, on one session.
+  // Any signed-in viewer may name a session; the form is for one session at a time.
   const form = byId("label-form");
-  const editable = manageRetention && watched.length === 1;
+  const editable = watched.length === 1;
   if (form.hidden === editable || form.dataset.recording !== watched[0]?.recording) {
     form.hidden = !editable;
     form.dataset.recording = watched[0]?.recording ?? "";
@@ -2377,7 +2376,7 @@ byId("label-form").addEventListener("submit", async event => {
     renderRecordings();
   } catch (error) {
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    label("label-status", error.status === 403 ? "Approve the sign-in with --manage-retention to label sessions." : error.message);
+    label("label-status", error.message);
   }
 });
 for (const select of document.querySelectorAll(".sort")) {

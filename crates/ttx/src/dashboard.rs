@@ -401,8 +401,11 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     }
     match scope {
         None => StatusCode::UNAUTHORIZED.into_response(),
-        // Monitoring reads. Whatever changes something, bar ending the session itself, is managing.
-        Some(login::Scope::Monitor) if request.method() != Method::GET && path != "/api/logout" => {
+        // Monitoring reads. Whatever changes something is managing, bar ending the session itself
+        // and naming a session: a name any viewer may replace or remove, and no recorded byte.
+        Some(login::Scope::Monitor)
+            if request.method() != Method::GET && !matches!(path, "/api/logout" | "/api/label") =>
+        {
             StatusCode::FORBIDDEN.into_response()
         }
         Some(_) => next.run(request).await,
@@ -526,7 +529,7 @@ async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Va
             &part("authenticator")?,
             &part("signature")?,
         )?;
-        // A touch alone reads. A touch with the key's own PIN or fingerprint
+        // A touch alone monitors. A touch with the key's own PIN or fingerprint
         // may do what the key was registered for.
         let scope = if verified {
             key.scope
@@ -1274,13 +1277,13 @@ mod tests {
                 Some("http://127.0.0.1:3000"),
                 StatusCode::FORBIDDEN,
             ),
-            // Naming a session is a change too; a managing viewer gets as far as its empty body.
+            // Naming a session is open to every signed-in viewer: each gets as far as its empty body.
             (
                 "127.0.0.1:3000",
                 "/api/label",
                 &monitor,
                 Some("http://127.0.0.1:3000"),
-                StatusCode::FORBIDDEN,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
             (
                 "127.0.0.1:3000",
@@ -1288,6 +1291,14 @@ mod tests {
                 &manage,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            // Only the naming route itself is open to it, not what lies beneath.
+            (
+                "127.0.0.1:3000",
+                "/api/label/x",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
             ),
             // A security key sign-in starts with no session; registering one takes leave.
             (
@@ -1339,9 +1350,9 @@ mod tests {
                 "/api/label",
                 &typist,
                 Some("http://127.0.0.1:3000"),
-                StatusCode::FORBIDDEN,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
-            // Ending its own session is the one thing a monitoring viewer may post.
+            // Ending its own session is open to a monitoring viewer too.
             (
                 "127.0.0.1:3000",
                 "/api/logout",

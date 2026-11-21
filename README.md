@@ -132,8 +132,10 @@ sudo ttx dashboard
 ```
 
 Open the printed loopback URL and click **Start sign-in**. Copy and run
-`sudo ttx approve CODE` from the dashboard. It grants read-only monitoring
-by default. Add `--manage-retention` to allow retention changes.
+`sudo ttx approve CODE` from the dashboard. By default it grants monitoring:
+reading everything and naming sessions, which can replace or remove a name
+another viewer or `ttx label` gave. Add `--manage-retention` to allow
+retention changes.
 The code expires after two minutes. The browser stores the approved session
 for page reloads for up to eight hours (longer under `--origin`, below). Browser tab duplication or restore
 can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
@@ -155,8 +157,8 @@ private shells and recordings begun before this was built.
 Sessions can be named. `ttx shell --label NAME` names a recording as it
 starts, `ttx label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx label . text` names the `ttx shell` you are in. In the
-dashboard a session approved with `--manage-retention` shows a **Label**
-box on an open session; everyone sees the names, and the cabinet's search
+dashboard any signed-in viewer can name a session, from the **Label** box
+on an open session or the pencil beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share
 one label from the first time a signed-in dashboard lists the running
@@ -221,7 +223,7 @@ key once from a browser signed in by code: approve it with
 `sudo ttx approve CODE --enroll yubikey` (add `--manage-retention` for a
 key that may also manage), then press **Register security key** in the
 page within five minutes. After that **Sign in with security key** is a
-touch of the key. A touch alone reads; a key that also checked its PIN or
+touch of the key. A touch alone monitors (reads, and names sessions); a key that also checked its PIN or
 fingerprint gets what it was registered for. Typing into a terminal is
 never given by a key, only by `--control`. Keys that report syncing
 between devices are refused. Under `--origin` every session, by key or by
