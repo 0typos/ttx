@@ -176,6 +176,23 @@
                   </div>
                   <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search · <kbd>`</kbd> sessions</p>
                 </div>
+                <form id="rule-form" class="rules" role="search" aria-label="Rules for which loaded commands are shown">
+                  <select id="rule-mode" aria-label="Show only, or hide, what matches">
+                    <option value="show">Show only</option>
+                    <option value="hide">Hide</option>
+                  </select>
+                  <select id="rule-field" aria-label="What the expression is matched against">
+                    <option value="command">command</option>
+                    <option value="directory">directory</option>
+                    <option value="exit">exit code</option>
+                    <option value="session">session</option>
+                    <option value="any">any of these</option>
+                  </select>
+                  <input id="rule-pattern" type="text" aria-label="Regular expression, case ignored" placeholder="matching regex, e.g. ^cargo (test|build)" maxlength="300" spellcheck="false" autocomplete="off">
+                  <button class="secondary" type="submit">Add rule</button>
+                  <ul id="rules"></ul>
+                  <span id="rule-status" class="meta" role="status"></span>
+                </form>
                 <div class="tape-scroll">
                   <p id="terminal-history-status" class="meta" role="status"></p>
                   <ul id="terminal-commands" class="tape" data-filter="all"></ul>

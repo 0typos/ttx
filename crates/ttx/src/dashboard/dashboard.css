@@ -290,6 +290,14 @@ summary { cursor: pointer; }
 .label-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
 .label-form input { flex: 0 1 18rem; min-width: 8rem; }
 .send-enter { display: inline-flex; align-items: center; gap: .35rem; }
+/* Rules for the list: small, on one line where there is room, each rule a chip that removes itself. */
+.rules { display: flex; align-items: center; gap: .3rem; flex-wrap: wrap; padding-block: .1rem .3rem; }
+.rules select, .rules input, .rules button { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }
+.rules input { flex: 1 1 12rem; }
+#rules { display: contents; list-style: none; }
+#rules li { display: contents; border: 0; padding: 0; }
+#rules button { font-family: var(--mono); font-weight: 400; color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 45%, var(--stroke)); border-radius: 1rem; }
+#rules button[data-hide=true] { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 45%, var(--stroke)); }
 .tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 /* A list's controls are tools beside it, smaller than what it lists. */
 .sort, #recording-sort, .follow { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }

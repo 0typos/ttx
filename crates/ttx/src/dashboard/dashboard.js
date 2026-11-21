@@ -809,14 +809,50 @@ function loadTerminalPage(terminal) {
 }
 
 // The watched sessions' commands as one stream, newest first.
-function tapeRows() {
+// The viewer's rules for which loaded commands the followed sessions' list shows: a regular
+// expression, case ignored, against one thing known of a command. A command is shown when it
+// matches every "show" rule and no "hide" rule. They stay in this browser.
+const ruleFields = {
+  command: item => item.command ?? "",
+  directory: item => item.directory ?? "",
+  exit: item => ({ open: "open", unknown: "unknown" }[state(item)] ?? String(item.exit)),
+  session: item => [labelOf(item.recording), watched.find(terminal => terminal.recording === item.recording)?.title, item.recording].filter(Boolean).join("\n"),
+};
+ruleFields.any = item => ["command", "directory", "exit", "session"].map(field => ruleFields[field](item)).join("\n");
+let rules = [];
+function setRules(next) {
+  // A rule that does not compile (one kept from an older page, say) is dropped, not obeyed.
+  rules = next.flatMap(({ hide, field, pattern }) => {
+    try { return ruleFields[field] ? [{ hide: Boolean(hide), field, pattern: String(pattern), test: new RegExp(pattern, "i") }] : []; } catch { return []; }
+  });
+  try { localStorage.setItem("ttx-rules", JSON.stringify(rules.map(({ hide, field, pattern }) => ({ hide, field, pattern })))); } catch {}
+  byId("rules").replaceChildren(...rules.map((rule, at) => {
+    const chip = button(`${rule.hide ? "Hide" : "Show"} ${rule.field} /${rule.pattern}/ ×`, () => setRules(rules.filter((_, other) => other !== at)));
+    chip.dataset.hide = rule.hide;
+    chip.setAttribute("aria-label", `Remove the rule: ${rule.hide ? "hide" : "show only"} ${rule.field} matching ${rule.pattern}`);
+    const item = document.createElement("li");
+    item.append(chip);
+    return item;
+  }));
+  // What a rule now hides is folded away with it; what still shows stays as it was.
+  const kept = new Set(tapeRows().map(invocation));
+  for (const row of byId("terminal-commands").children) {
+    if (!kept.has(row.dataset.invocation)) row.querySelector(".command-fold")?.removeAttribute("open");
+  }
+  tapeSnapshot = "";
+  renderTape();
+}
+const passes = item => rules.every(rule => rule.test.test(ruleFields[rule.field](item)) !== rule.hide);
+
+// The loaded commands of the followed sessions, newest first; `all` leaves the viewer's rules aside.
+function tapeRows(all = false) {
   // Rows older than a session's loaded edge wait until that session has loaded as far back.
   const edge = watched.filter(({ page }) => page?.more() && page.rows().length)
     .reduce((newest, { page }) => {
       const ns = BigInt(page.rows().at(-1).started_ns);
       return ns > newest ? ns : newest;
     }, 0n);
-  return watched.flatMap(({ page }) => page?.rows() ?? []).filter(item => BigInt(item.started_ns) >= edge)
+  return watched.flatMap(({ page }) => page?.rows() ?? []).filter(item => BigInt(item.started_ns) >= edge && (all || passes(item)))
     .sort((a, b) => {
       const gap = BigInt(b.started_ns) - BigInt(a.started_ns);
       return gap > 0n ? 1 : gap < 0n ? -1 : 0;
@@ -829,8 +865,11 @@ function renderTape() {
   if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
   tapeSnapshot = snapshot;
   byId("older-terminal").hidden = !watched.some(({ page }) => page?.more());
+  const loaded = rules.length ? tapeRows(true).length : rows.length;
+  label("rule-status", rules.length ? `${rows.length} of ${count(loaded, "loaded command")} shown` : "");
   label("terminal-history-status", watched.map(({ page }) => page?.note).find(Boolean)
-    ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? "" : "No indexed commands found."));
+    ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? ""
+      : loaded ? "No loaded command passes the rules. Load older commands, or change the rules." : "No indexed commands found."));
 }
 
 function updateFollowing() {
@@ -2150,6 +2189,15 @@ byId("recording-search").addEventListener("submit", event => {
   findSessions(query || span ? { query, span, since, before } : null);
 });
 byId("recording-sort").addEventListener("change", renderRecordings);
+byId("rule-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const pattern = byId("rule-pattern").value;
+  if (!pattern) return;
+  try { new RegExp(pattern, "i"); } catch (error) { return label("rule-status", `Not a regular expression: ${error.message}`); }
+  byId("rule-pattern").value = "";
+  setRules([...rules, { hide: byId("rule-mode").value === "hide", field: byId("rule-field").value, pattern }]);
+});
+try { setRules(JSON.parse(localStorage.getItem("ttx-rules")) ?? []); } catch {}
 byId("replay-pin").addEventListener("click", () => setReplay({ pinned: !replayDock.pinned, open: true }));
 byId("replay-hide").addEventListener("click", () => setReplay({ open: false }));
 byId("replay-toggle").addEventListener("click", () => {
