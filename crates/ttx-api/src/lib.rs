@@ -241,6 +241,17 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
     if out.last().is_some_and(String::is_empty) {
         out.pop();
     }
+    // What `ttx private` is asked to run is private from its first word: the launcher's own
+    // line, started on an ordinary terminal, is not to carry it.
+    if let [program, verb, rest @ ..] = out.as_mut_slice()
+        && (program == "ttx" || program.ends_with("/ttx"))
+        && matches!(verb.as_str(), "private" | "__private")
+        && !rest.is_empty()
+    {
+        out.truncate(2);
+        out.push(HIDDEN.into());
+        return out;
+    }
     if cut && let Some(last) = out.last_mut() {
         let at = last.rfind(char::is_whitespace).map_or(0, |at| at + 1);
         last.truncate(at);
@@ -427,6 +438,11 @@ mod label_tests {
             super::arguments(b"git\0push https://u:pa", true),
             ["git", "push (hidden)"]
         );
+        assert_eq!(
+            kept(&["/usr/local/bin/ttx", "private", "sh", "-c", "pass show x"]),
+            ["/usr/local/bin/ttx", "private", "(hidden)"]
+        );
+        same(&["ttx", "private"]);
         assert!(super::arguments(b"", false).is_empty());
         assert!(super::arguments(&[0xff, 0, b'=', 0, b':', b' ', 0], true).len() == 3);
     }
