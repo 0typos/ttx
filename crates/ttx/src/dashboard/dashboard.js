@@ -491,13 +491,28 @@ function ran(start, end) {
   return `${short(from, full)} – ${short(to, to.toDateString() === from.toDateString() ? time : full)}`;
 }
 
-// The cabinet's orders. The list arrives newest started first, and holds only the newest the server lists.
-const sessionSorts = {
-  oldest: (a, b) => (a.created_ms ?? 0) - (b.created_ms ?? 0),
-  ended: (a, b) => (b.ended_ms ?? b.last_ms ?? 0) - (a.ended_ms ?? a.last_ms ?? 0),
-  most: (a, b) => (b.commands ?? 0) - (a.commands ?? 0),
-  fewest: (a, b) => (a.commands ?? 0) - (b.commands ?? 0),
+// The cabinet's order: any column of its table, either way, by a click on the heading, and
+// kept in this browser. The list holds only the newest the server lists.
+const sessionKeys = {
+  name: item => (labelOf(item.recording) ?? item.recording.slice(-7)).toLowerCase(),
+  kind: item => sessionKind(item),
+  by: item => item.by ?? "",
+  started: item => item.created_ms ?? 0,
+  took: item => Math.max(0, (item.ended_ms ?? 0) - (item.created_ms ?? 0)),
+  cmds: item => item.commands ?? -1,
+  bytes: item => item.bytes ?? -1,
 };
+let sessionSort = { key: "started", down: true };
+try {
+  const kept = JSON.parse(localStorage.getItem("ttx-session-sort"));
+  if (sessionKeys[kept?.key]) sessionSort = { key: kept.key, down: Boolean(kept.down) };
+} catch {}
+function sortSessions(key) {
+  // The same heading again turns the order round; another starts words A to Z and amounts largest first.
+  sessionSort = key === sessionSort.key ? { key, down: !sessionSort.down } : { key, down: !["name", "kind", "by"].includes(key) };
+  try { localStorage.setItem("ttx-session-sort", JSON.stringify(sessionSort)); } catch {}
+  renderRecordings();
+}
 
 // What a recorded session most likely was. The store does not record how a terminal was started,
 // so this is told from what was found in it.
@@ -513,13 +528,23 @@ const dayFolds = new Map();
 function renderRecordings() {
   const found = recordingFilter !== null;
   const listed = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording) && !isWatched(item.recording));
-  const order = byId("recording-sort").value;
-  const rows = sessionSorts[order] ? listed.toSorted(sessionSorts[order]) : listed;
+  const { key: order, down } = sessionSort;
+  const by = sessionKeys[order];
+  const rows = listed.toSorted((a, b) => {
+    const [x, y] = [by(a), by(b)];
+    const way = typeof x === "string" ? x.localeCompare(y) : x - y;
+    // Ties keep the newest first, whichever way the column runs.
+    return (down ? -way : way) || (b.created_ms ?? 0) - (a.created_ms ?? 0);
+  });
+  for (const head of byId("session-cols").children) {
+    if (head.dataset.sort === order) head.setAttribute("aria-sort", down ? "descending" : "ascending");
+    else head.removeAttribute("aria-sort");
+  }
   label("recordings-title", found ? "Matching sessions" : "Recorded");
   byId("recording-clear").hidden = !found;
   const list = byId("recordings");
   for (const item of rows) learnLabel(item.recording, found && !item.label ? undefined : item.label);
-  const signature = JSON.stringify([rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
+  const signature = JSON.stringify([sessionSort, rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
   if (list.dataset.snapshot === signature || naming?.isConnected) return markRows();
   list.dataset.snapshot = signature;
   // A session with no commands has nothing to list: those wait in a fold of their own.
@@ -539,7 +564,7 @@ function renderRecordings() {
       [item.bytes == null ? "—" : size(item.bytes), true],
     ]);
   // Days fold where the order is by start; ranked by anything else, a session's day is in its row.
-  const dated = !found && (order === "newest" || order === "oldest");
+  const dated = !found && order === "started";
   const listing = () => Object.assign(document.createElement("ul"), { className: "session-list" });
   const busy = rows.filter(item => !quiet.includes(item));
   byId("session-cols").hidden = found || !rows.length;
@@ -552,7 +577,7 @@ function renderRecordings() {
     // A fold a day, newest first unless the oldest were asked for; the first starts open, and
     // each stays as the viewer left it.
     const days = Map.groupBy(busy, item => new Date(item.created_ms).toDateString());
-    const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (order === "oldest" ? -1 : 1));
+    const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (down ? 1 : -1));
     list.replaceChildren(...byDay.map(([day, items], index) => {
       const fold = Object.assign(document.createElement("details"), { className: "day" });
       fold.dataset.day = day;
@@ -2388,7 +2413,7 @@ byId("recording-search").addEventListener("submit", event => {
   if (span === "custom" && since && before && since >= before) return label("recording-status", "The window ends before it starts.");
   findSessions(query || span ? { query, span, since, before } : null);
 });
-byId("recording-sort").addEventListener("change", renderRecordings);
+for (const head of byId("session-cols").children) head.addEventListener("click", () => sortSessions(head.dataset.sort));
 byId("rule-form").addEventListener("submit", event => {
   event.preventDefault();
   const pattern = byId("rule-pattern").value;

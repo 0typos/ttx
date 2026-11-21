@@ -11,8 +11,8 @@
   --magenta: #ff83db;
   --header-offset: 3.6rem;
   /* The session cabinet's width, and the columns its recorded sessions share with their headings. */
-  --cabinet: 43rem;
-  --session-cols: minmax(6rem, 1fr) 4.6rem 4.6rem 4.4rem 4.2rem 2.6rem 4.6rem;
+  --cabinet: 46rem;
+  --session-cols: minmax(6rem, 1fr) 4.6rem 4.6rem 6.4rem 4.4rem 3.6rem 5.2rem;
   /* A prompt's icons and separators are Nerd Font glyphs: use one where the viewer has it installed. */
   --mono: "JetBrainsMono Nerd Font Mono", ui-monospace, "SFMono-Regular", "JetBrains Mono", Consolas, monospace, "Symbols Nerd Font Mono", "Symbols Nerd Font";
   font: 0.9375rem/1.5 system-ui, sans-serif;
@@ -128,14 +128,18 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 .session-list { margin: 0 0 .3rem; padding: 0; list-style: none; }
 /* In a window too narrow for the columns, the recorded table scrolls sideways within the cabinet. */
 #recorded-box { overflow-x: auto; }
-#recorded-box > .session-cols, #recorded-box .session-list { min-inline-size: 37rem; }
+#recorded-box > .session-cols, #recorded-box .session-list { min-inline-size: 40rem; }
 /* The headings sit over the cells: the same columns, less the two buttons that end a row. */
 .session-cols, .session-row.session-cells { display: grid; grid-template-columns: var(--session-cols); column-gap: .5rem; align-items: baseline; }
 .session-cols { margin-inline-end: 4.2rem; padding: .15rem .5rem .15rem calc(.5rem + 2px); font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .session-cells .session-row-title { max-inline-size: none; }
 .session-row.session-cells > .meta { flex: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; font-size: .74rem; }
+/* A heading orders the table by its column; the one in use shows which way. */
+.session-cols button { min-height: 0; padding: 0; overflow: hidden; white-space: nowrap; text-align: start; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; background: none; border: 0; border-radius: 0; cursor: pointer; }
+.session-cols button:hover, .session-cols button[aria-sort] { color: var(--ink); }
+.session-cols button[aria-sort=ascending]::after { content: " ▲"; color: var(--cyan); }
+.session-cols button[aria-sort=descending]::after { content: " ▼"; color: var(--cyan); }
 .session-cols .num, .session-row.session-cells > .meta.num { text-align: end; font-variant-numeric: tabular-nums; }
-.rail-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
 /* Unlabelled, a session goes by its short id, quietly. */
 .session-row-title.unnamed { font-weight: 400; font-size: .74rem; color: var(--muted); }
 .session-name { font-size: .8rem; inline-size: 1.6rem; }
@@ -340,7 +344,7 @@ summary { cursor: pointer; }
 #rules button[data-hide=true] { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 45%, var(--stroke)); }
 .tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 /* A list's controls are tools beside it, smaller than what it lists. */
-.sort, #recording-sort, .follow, .prompts { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }
+.sort, .follow, .prompts { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }
 label:has(> .sort) { font-size: .76rem; color: var(--muted); }
 #terminal-follow { font-size: .8rem; }
 .prompts[aria-pressed=true] { color: var(--base); background: var(--cyan); border-color: var(--cyan); }

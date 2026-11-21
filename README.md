@@ -294,7 +294,9 @@ Open it in a browser session you trust.
 250, by the buttons above them) beside a cabinet on the left. The cabinet
 has three folding sections: the sessions you are following, live terminals,
 and recorded sessions. Recorded sessions fold by day under shared column
-headings: label or short id, kind, user, start, duration, commands, and the
+headings; a click on a heading orders the table by that column, and a
+second click turns the order round (ordered by anything but the start,
+the days give way to one list). The headings are: label or short id, kind, user, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
 whether commands were found; how a terminal was launched is not recorded.
