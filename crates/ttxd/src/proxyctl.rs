@@ -1,6 +1,6 @@
 //! Questions to a `ttx` proxy over its control socket (`ttx_api::proxy`).
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -9,6 +9,10 @@ use std::time::Duration;
 /// answers in time or the answer is not from that process. The name is
 /// abstract and anyone can bind it, so the listener's credentials must be
 /// the proxy's own; the connect never blocks (a full backlog is no answer).
+///
+/// The listener's credentials say who made the socket, not who answers on
+/// it: a process can listen, hand the socket to another, and then become
+/// `ttx`. So every answer is also checked for who sent it ([`receive`]).
 pub fn ask(pid: u32, op: u8, arg: u32) -> Option<bool> {
     let answer = request::<1>(pid, op, arg)?;
     Some(answer[0] == 1)
@@ -26,7 +30,7 @@ pub fn history_lease(pid: u32) -> Option<(ttx_id::Id, UnixStream)> {
         .write_all(&[ttx_api::proxy::LEASE_HISTORY, 0, 0, 0, 0])
         .ok()?;
     let mut id = [0; 16];
-    socket.read_exact(&mut id).ok()?;
+    fill(&socket, pid, &mut id)?;
     socket.set_nonblocking(true).ok()?;
     Some((ttx_id::Id::from_bytes(id), socket))
 }
@@ -37,7 +41,7 @@ pub fn watch_output(pid: u32) -> Option<UnixStream> {
     let op = ttx_api::proxy::WATCH_OUTPUT;
     socket.write_all(&[op, 0, 0, 0, 0]).ok()?;
     let mut ready = [0u8; 1];
-    socket.read_exact(&mut ready).ok()?;
+    fill(&socket, pid, &mut ready)?;
     if ready != [1] {
         return None;
     }
@@ -59,17 +63,14 @@ pub fn inject(pid: u32, submit: &[u8], wait: Duration) -> Option<Vec<u8>> {
     socket.write_all(submit).ok()?;
     // One deadline for the whole answer, however slowly it comes.
     let deadline = std::time::Instant::now() + wait + Duration::from_secs(2);
-    let mut fill = |buffer: &mut [u8]| {
+    let fill = |buffer: &mut [u8]| {
         let mut filled = 0;
         while filled < buffer.len() {
             let left = deadline.checked_duration_since(std::time::Instant::now())?;
             socket
                 .set_read_timeout(Some(left.max(Duration::from_millis(1))))
                 .ok()?;
-            match socket.read(&mut buffer[filled..]) {
-                Ok(0) | Err(_) => return None,
-                Ok(n) => filled += n,
-            }
+            filled += receive(&socket, pid, &mut buffer[filled..])?;
         }
         Some(())
     };
@@ -92,8 +93,54 @@ fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
     req[1..].copy_from_slice(&arg.to_le_bytes());
     s.write_all(&req).ok()?;
     let mut answer = [0u8; N];
-    s.read_exact(&mut answer).ok()?;
+    fill(&s, pid, &mut answer)?;
     Some(answer)
+}
+
+/// Fill `buffer` with bytes `pid` itself sent.
+fn fill(socket: &UnixStream, pid: u32, buffer: &mut [u8]) -> Option<()> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        filled += receive(socket, pid, &mut buffer[filled..])?;
+    }
+    Some(())
+}
+
+/// Read once from the socket, taking only what the process `pid` sent: the
+/// kernel stamps each message with its sender (the socket asks for that
+/// when it is made), and a process cannot claim another's pid. `None` at
+/// the end of the stream, on an error or timeout, and for bytes from anyone else.
+fn receive(socket: &UnixStream, pid: u32, buffer: &mut [u8]) -> Option<usize> {
+    let mut data = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    // Room for one credentials message, aligned for its header.
+    let mut control = [0u64; 8];
+    // SAFETY: msghdr is plain data; zeroed is valid.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &raw mut data;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = size_of_val(&control);
+    // SAFETY: the message points at one valid buffer and one valid control area.
+    let read = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
+    let read = usize::try_from(read).ok().filter(|read| *read > 0)?;
+    let mut sender = None;
+    // SAFETY: the kernel filled `message`; the macros walk only what it wrote.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&raw const message);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_CREDENTIALS
+            {
+                let cred: libc::ucred = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast());
+                sender = Some(cred.pid);
+            }
+            header = libc::CMSG_NXTHDR(&raw const message, header);
+        }
+    }
+    (sender.and_then(|sender| u32::try_from(sender).ok()) == Some(pid)).then_some(read)
 }
 
 /// Connect to the proxy by its kernel-authenticated peer PID.
@@ -112,6 +159,21 @@ fn open_verified(pid: u32) -> Option<UnixStream> {
     }
     // SAFETY: a fresh descriptor nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Before anything can be sent to it: each message then says who sent it.
+    let on: libc::c_int = 1;
+    // SAFETY: the option reads one int through a valid pointer.
+    let stamped = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if stamped != 0 {
+        return None;
+    }
     // SAFETY: sockaddr_un is plain data; zeroed is valid.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -159,4 +221,54 @@ fn open_verified(pid: u32) -> Option<UnixStream> {
     s.set_read_timeout(Some(Duration::from_millis(150))).ok()?;
     s.set_write_timeout(Some(Duration::from_millis(150))).ok()?;
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_counts_only_from_the_process_asked() {
+        let (ours, mut theirs) = UnixStream::pair().expect("pair");
+        let on: libc::c_int = 1;
+        // SAFETY: the option reads one int through a valid pointer.
+        let stamped = unsafe {
+            libc::setsockopt(
+                ours.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(stamped, 0);
+        ours.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let me = std::process::id();
+
+        // What this process sent is taken as its own, and as nobody else's.
+        theirs.write_all(b"yes").expect("write");
+        let mut answer = [0u8; 3];
+        assert_eq!(fill(&ours, me, &mut answer), Some(()));
+        assert_eq!(&answer, b"yes");
+        theirs.write_all(b"y").expect("write");
+        assert_eq!(receive(&ours, me + 1, &mut answer), None);
+
+        // Another process holding the same socket answers in its own name only:
+        // a helper left behind by whoever made the socket is not the proxy.
+        // SAFETY: the child only writes to a descriptor it inherited and exits.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // SAFETY: as above; _exit runs no destructors of the test harness.
+            unsafe {
+                libc::write(theirs.as_raw_fd(), b"1".as_ptr().cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        assert!(child > 0);
+        let mut status = 0;
+        // SAFETY: waits for the child just made.
+        unsafe { libc::waitpid(child, &raw mut status, 0) };
+        assert_eq!(receive(&ours, me, &mut answer), None);
+    }
 }

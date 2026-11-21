@@ -1,6 +1,6 @@
 //! The proxy's control socket for the daemon (DISCOVERY, Actors: "the
 //! human's authority is attested by the proxy"). An abstract unix socket
-//! named `ttx-proxy-<pid>`, served only to root (the daemon), with one
+//! named `ttx-proxy-<pid>`, served only to the daemon's own process, with one
 //! request per connection: a byte naming the operation and a little-endian
 //! u32 argument. Most replies are one byte.
 //!
@@ -66,7 +66,7 @@ impl Control {
     /// Answer every waiting request with `answer(op, arg)`.
     pub fn serve(&self, mut answer: impl FnMut(u8, u32) -> bool) {
         while let Ok((mut s, _)) = self.listener.accept() {
-            if !from_root(&s)
+            if !from_daemon(&s)
                 || s.set_nonblocking(false).is_err()
                 || s.set_read_timeout(Some(Duration::from_millis(200)))
                     .is_err()
@@ -97,11 +97,6 @@ impl Control {
                 continue;
             }
             if req[0] == ttx_api::proxy::INJECT {
-                // Uid 0 is not the daemon: a contained or capability-less root
-                // reaches this socket too, and must not type here.
-                if peer(&s).map(|cred| cred.pid) != daemon_pid() {
-                    continue;
-                }
                 let mut vouched = self
                     .vouched
                     .lock()
@@ -236,8 +231,12 @@ impl Control {
     }
 }
 
-fn from_root(s: &UnixStream) -> bool {
-    peer(s).is_some_and(|cred| cred.uid == 0)
+/// Whether the peer is the daemon itself. Uid 0 alone is not: a contained
+/// or capability-less root reaches this socket too, and must not stop the
+/// recording, watch it, or have keys typed here. The daemon is the process
+/// listening where only root can put a socket.
+fn from_daemon(s: &UnixStream) -> bool {
+    peer(s).is_some_and(|cred| cred.uid == 0 && Some(cred.pid) == daemon_pid())
 }
 
 /// The process listening on the daemon's socket, which only root can put
