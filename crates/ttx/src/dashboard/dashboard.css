@@ -152,23 +152,41 @@ li > span { display: block; }
 .command-entry[data-state=open] { --state: var(--yellow); }
 .command-entry[data-state=unknown] { --state: var(--muted); }
 details.command-fold { padding: 0; margin: 0; border: 0; color: inherit; }
-.command-head { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 1rem; width: 100%; padding: .38rem .5rem .38rem 1.8rem; list-style: none; }
+.command-head { position: relative; display: flex; align-items: baseline; gap: 0 1rem; width: 100%; padding: .38rem .5rem .38rem 1.8rem; list-style: none; }
 .command-head::-webkit-details-marker { display: none; }
 summary.command-head:hover, .command-fold[open] > .command-head { background: var(--raised); }
 /* The mark's shape repeats the state so it never rests on colour alone. */
 .command-head::before { content: ""; position: absolute; inset-inline-start: .68rem; top: .78rem; translate: -50%; inline-size: .55rem; block-size: .55rem; border: 2px solid var(--state); border-radius: 50%; background: var(--state); }
 [data-state=fail] .command-head::before, [data-state=unknown] .command-head::before { border-radius: 0; }
 [data-state=open] .command-head::before, [data-state=unknown] .command-head::before { background: var(--base); }
-.command-name { font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+/* A command is one line however long it is; the whole of it is in its metadata. */
+.command-name { flex: 1; min-width: 0; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
 .command-name::before { content: "❯ "; color: var(--state); }
 [data-state=fail] .command-name { color: var(--magenta); }
 .command-when { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
-.command-meta { grid-column: 1 / -1; }
-.command-body { margin: 0 0 .6rem 1.8rem; padding: .5rem 0 .2rem .9rem; border-inline-start: 2px solid var(--state); }
-.command-time, .confirm, .over-target { color: var(--yellow); }
-.command-status { font-size: .8rem; }
-.command-output { background: var(--surface); padding: .7rem .8rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; margin-block: .5rem; font-size: .85rem; }
-.command-body .toolbar { gap: .4rem; }
+.command-meta { min-inline-size: 5.5em; font-family: var(--mono); white-space: nowrap; text-align: end; color: var(--state); }
+.command-body { margin: 0 0 .5rem 1.8rem; padding: .3rem 0 .1rem .9rem; border-inline-start: 2px solid var(--state); }
+.confirm, .over-target { color: var(--yellow); }
+.command-status { margin: .2rem 0 0; font-size: .8rem; }
+.command-status:empty { display: none; }
+details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
+.command-facts summary, #environment summary { cursor: pointer; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .8rem; max-block-size: 14rem; overflow: auto; margin: .3rem 0 0; font: .78rem var(--mono); }
+.facts dt { color: var(--muted); }
+.facts dt.variable { color: var(--cyan); }
+.facts dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The output is a terminal block, with what can be done to it in its corner. */
+.command-screen { position: relative; margin-block: .4rem .2rem; background: var(--surface); border: 1px solid var(--stroke); }
+.command-output { margin: 0; padding: .6rem .8rem; min-block-size: 2.7rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; font-size: .85rem; }
+.screen-tools { position: absolute; inset-block-start: .3rem; inset-inline-end: 1rem; display: flex; gap: .2rem; opacity: .6; }
+.command-screen:hover .screen-tools, .screen-tools:focus-within { opacity: 1; }
+button.icon { position: relative; display: grid; place-items: center; min-height: 0; inline-size: 1.6rem; block-size: 1.6rem; padding: 0; color: var(--muted); background: var(--raised); border: 1px solid var(--stroke); border-radius: .2rem; }
+button.icon:hover, button.icon:focus-visible { color: var(--ink); }
+button.icon svg { inline-size: 1rem; block-size: 1rem; }
+button.icon.raw-toggle { inline-size: auto; padding-inline: .4rem; font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+button.icon.raw-toggle[aria-pressed=true] { color: var(--base); background: var(--cyan); border-color: var(--cyan); }
+button.icon[data-said]::after { content: attr(data-said); position: absolute; z-index: 1; inset-block-start: calc(100% + .2rem); inset-inline-end: 0; padding: .1rem .4rem; color: var(--base); background: var(--ink); font: .7rem var(--mono); white-space: nowrap; }
+button.icon[hidden] { display: none; }
 button.play-command, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
 .session-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: .6rem; }
@@ -247,8 +265,9 @@ summary { cursor: pointer; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
   #close-terminal { justify-self: start; }
   .session-heading > div:first-child p { display: block; margin-inline-start: 0; }
-  .command-head { grid-template-columns: minmax(0, 1fr); }
-  .command-when { text-align: start; }
+  .command-head { flex-wrap: wrap; }
+  .command-name { flex-basis: 100%; }
+  .command-meta { margin-inline-start: auto; }
 }
 
 .label-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
@@ -259,7 +278,4 @@ summary { cursor: pointer; }
 /* Started within a millisecond of a neighbour: their order is not certain. */
 .command-entry[data-moment] .command-when::after { content: " ≈"; color: var(--magenta); }
 #environment { margin-block-start: .4rem; }
-#environment summary { cursor: pointer; }
-#environment-list { display: grid; grid-template-columns: max-content 1fr; gap: .1rem .8rem; max-block-size: 14rem; overflow: auto; margin: .3rem 0 0; font: .78rem var(--mono); }
 #environment-list dt { color: var(--cyan); }
-#environment-list dd { margin: 0; overflow-wrap: anywhere; }

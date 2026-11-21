@@ -123,16 +123,19 @@ function button(text, onclick) {
 }
 
 async function copy(el, value) {
-  el.dataset.label ??= el.textContent;
+  // An icon button keeps its picture and says the result beside it.
+  const icon = el.classList.contains("icon");
+  el.dataset.label ??= el.getAttribute("aria-label") ?? el.textContent;
+  let said = "Copied";
   try {
     await navigator.clipboard.writeText(value);
-    el.textContent = "Copied";
   } catch {
-    el.textContent = "Copy failed";
+    said = "Copy failed";
   }
-  label("announce", `${el.dataset.label}: ${el.textContent}`);
+  if (icon) el.dataset.said = said; else el.textContent = said;
+  label("announce", `${el.dataset.label}: ${said}`);
   setTimeout(() => {
-    el.textContent = el.dataset.label;
+    if (icon) delete el.dataset.said; else el.textContent = el.dataset.label;
     label("announce", "");
   }, 1200);
 }
@@ -431,6 +434,8 @@ function commandTime(command) {
   return [timestamp(command.started_ms), command.ended_ms == null ? "" : `Ended ${timestamp(command.ended_ms)}`].filter(Boolean).join(" · ");
 }
 
+const exitOf = item => ({ open: "Still open", unknown: "Exit unknown" }[state(item)] ?? `Exit ${item.exit}`);
+
 function invocation(item) {
   return JSON.stringify([item.recording, item.id]);
 }
@@ -493,10 +498,8 @@ function commandEntries(id, commands, keepExpanded = false) {
     // Among several sessions each command says which one it came from.
     const session = id === "terminal-commands" && watched.length > 1 && watched.find(terminal => terminal.recording === item.recording);
     if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session.title }));
-    row.querySelector(".command-meta").textContent = [
-      { open: "Still open", unknown: "Exit unknown" }[row.dataset.state] ?? `Exit ${item.exit}`,
-      item.directory, id === "terminal-commands" ? null : item.recording,
-    ].filter(Boolean).join(" · ");
+    row.querySelector(".command-name").title = item.command ?? "";
+    row.querySelector(".command-meta").textContent = exitOf(item);
     previous.delete(key);
     if (row !== position) list.insertBefore(row, position);
     position = row.nextElementSibling;
@@ -550,6 +553,7 @@ function follow(id, commands) {
     // 256 KiB is kept; the whole output loads when the command ends.
     mine.raw = (mine.raw + decoder.decode(event.data, { stream: true })).slice(-(256 << 10));
     status.textContent = "Live output · from when it was followed. The whole output loads when the command ends.";
+    panel.raw = mine.raw;
     showOutput(panel, plainText(mine.raw));
     const output = panel.element.querySelector(".command-output");
     output.scrollTop = output.scrollHeight;
@@ -902,7 +906,11 @@ function openCommand(item, fold) {
     const element = byId("output-template").content.firstElementChild.cloneNode(true);
     panel = { fold, element, item, loaded: false, loading: false };
     outputPanels.set(fold, panel);
-    element.querySelector(".command-time").textContent = commandTime(item);
+    showFacts(panel);
+    element.querySelector(".raw-toggle").onclick = () => {
+      panel.bytes = !panel.bytes;
+      showOutput(panel);
+    };
     element.querySelector(".play-command").onclick = () => {
       const { recording, started_ms } = panel.item;
       if (!watched.some(terminal => terminal.recording === recording)) return openSession(recording, true, started_ms);
@@ -915,7 +923,7 @@ function openCommand(item, fold) {
     open.hidden = Boolean(fold.closest("#terminal-commands"));
     open.onclick = () => openSession(panel.item.recording);
     for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
-      command: panel.item.command ?? "", output: panel.full ?? panel.item.output ?? "",
+      command: panel.item.command ?? "", output: (panel.bytes ? panel.raw : null) ?? panel.text ?? "",
       export: `ttx export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
     }[el.dataset.copy]);
     fold.append(element);
@@ -936,13 +944,11 @@ async function refreshCommand(panel) {
     panel.loaded = true;
     // The command is over: what was followed live gives way to the whole output.
     if (detail.ended && tail?.panel === panel) stopTail();
-    element.querySelector(".command-time").textContent = commandTime(detail);
     element.querySelector("[data-copy=export]").hidden = !detail.ended;
     // The index keeps only a short screen preview. It stands in until the recorded output arrives.
     if (typeof panel.full !== "string" && !panel.live) {
-      status.textContent = detail.output
-        ? `Indexed output preview · ${detail.method}`
-        : "No output preview is indexed for this invocation.";
+      status.textContent = detail.output ? "" : "No output preview is indexed for this invocation.";
+      panel.source = "The index's screen preview";
       showOutput(panel, detail.output);
       if (detail.ended && panel.full === undefined) loadFullOutput(panel);
     }
@@ -956,14 +962,52 @@ async function refreshCommand(panel) {
     status.textContent = error.message;
   } finally {
     panel.loading = false;
+    showFacts(panel);
   }
 }
 
-function showOutput({ element }, value) {
-  const output = element.querySelector(".command-output");
-  output.textContent = value ?? "";
-  output.hidden = !value;
-  element.querySelector("[data-copy=output]").hidden = !value;
+// The bytes as they were captured, with each control shown as its picture (␛, ␍) and lines kept.
+const pictured = raw => raw.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, char => char === "\x7f" ? "␡" : String.fromCharCode(0x2400 + char.charCodeAt(0)));
+
+// The output block shows the text the bytes left behind, or the bytes themselves where the viewer asks.
+function showOutput(panel, value = panel.text) {
+  panel.text = value;
+  const { element } = panel;
+  const toggle = element.querySelector(".raw-toggle");
+  const bytes = Boolean(panel.bytes && panel.raw);
+  toggle.hidden = !panel.raw;
+  toggle.setAttribute("aria-pressed", String(bytes));
+  element.querySelector(".command-output").textContent = bytes ? pictured(panel.raw) : value ?? "";
+  element.querySelector("[data-copy=output]").hidden = !(bytes || value);
+}
+
+// What is known about a command besides its output, in a fold that starts closed.
+function showFacts(panel) {
+  const { element, item } = panel;
+  const env = replays.get(item.recording)?.env;
+  const names = Object.keys(env ?? {}).sort();
+  const facts = [
+    ["Command", item.command],
+    ["Started", timestamp(item.started_ms)],
+    ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
+    ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],
+    ["Exit", exitOf(item)],
+    ["Directory", item.directory],
+    ["Session", item.recording],
+    ["Command id", item.id],
+    ["Found by", item.method],
+    ["Output", panel.source],
+    ["Environment", env === undefined ? "Shown once this session's replay has loaded"
+      : names.length ? `${count(names.length, "variable")} the shell started with` : "Not recorded for this session"],
+  ].filter(([, value]) => value != null && value !== "");
+  const pair = (name, value, kind = "") => [
+    Object.assign(document.createElement("dt"), { textContent: name, className: kind }),
+    Object.assign(document.createElement("dd"), { textContent: value, className: kind }),
+  ];
+  element.querySelector(".facts").replaceChildren(
+    ...facts.flatMap(([name, value]) => pair(name, value)),
+    ...names.flatMap(name => pair(name, env[name], "variable")),
+  );
 }
 
 // Stream a cast and keep its output events between the bounds `range` derives from the header.
@@ -1035,7 +1079,8 @@ async function loadFullOutput(panel) {
   panel.full = null;
   try {
     let found = null;
-    let note = "Full output";
+    let note = "";
+    panel.source = "The command's own export";
     // Only shell-integrated commands export alone.
     if (item.method === "osc133") {
       try {
@@ -1056,22 +1101,27 @@ async function loadFullOutput(panel) {
       if (!base) throw new Error("the recording has no start time");
       const slice = commandSlice(found.events, item.command, item.started_ms / 1000 - base, item.ended_ms / 1000 - base);
       found.raw = slice.raw;
-      note = slice.exact ? "Full output · cut from the session after this command's echo"
-        : "Output around this command · cut from the session by time, so it may include its neighbours";
+      panel.source = slice.exact ? "Cut from the session after this command's echo" : "Cut from the session by time";
+      note = slice.exact ? "" : "Cut from the session by time, so it may include its neighbours";
     }
     if (!current()) return;
+    panel.raw = found.raw.slice(0, outputLimit);
     if (found.raw.includes("\x1b[?1049h")) {
       status.textContent = "Full-screen program · showing its indexed screen. Use the replay for the rest.";
+      panel.source = "The index's screen preview";
+      showOutput(panel);
       return;
     }
-    panel.full = plainText(found.raw.slice(0, outputLimit));
+    panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = found.cut ? `Output · first ${size(outputLimit)} shown. Use the replay or ttx export for the rest.`
+    status.textContent = found.cut ? `First ${size(outputLimit)} shown. Use the replay or ttx export for the rest.`
       : panel.full ? note : "This command printed nothing.";
   } catch (error) {
     // A busy server is worth another try when the fold is next opened.
     if (error.status === 429) panel.full = undefined;
-    if (current()) status.textContent += ` · Full output unavailable: ${error.message}`;
+    if (current()) status.textContent = [status.textContent, `The whole output is unavailable: ${error.message}`].filter(Boolean).join(" · ");
+  } finally {
+    if (current()) showFacts(panel);
   }
 }
 
@@ -1294,6 +1344,7 @@ function showInReplay(recording, ms, play = false, row = null, fresh = true) {
 
 // The environment the session in front started with, as its recording has it.
 function showEnvironment() {
+  for (const panel of outputPanels.values()) showFacts(panel);
   const box = byId("environment");
   const env = replay?.env;
   // Nothing is said until the recording has been read, and then it says if there is none.
