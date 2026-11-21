@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "crates/ttx/src/dashboard/dashboard.css"
+        ],
+        "createdAt": "2026-11-21T17:22:07.220Z",
+        "reason": "User confirmed: accent borders on the error banner and unlock card are intentional"
+      }
+    ]
+  }
+}
