@@ -175,9 +175,11 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 /* Commands and their output are the main view, with the replay to their right. A narrow
    window stacks them, the replay below. */
 @media (min-width: 56.01rem) { .session-body { flex-direction: row; } }
-/* The viewer sets the replay's share of the width (of the height when stacked), a third unless changed. */
-.tape-column { flex: calc(100 - var(--share, 33)) 1 0; }
-#replay { flex: var(--share, 33) 1 0; }
+/* The replay takes what its terminal needs, up to the viewer's share of the width (of the height
+   when stacked); the script narrows it to the terminal. The commands have the rest. */
+.tape-column { flex: 1 1 0; }
+#replay { flex: 0 1 auto; max-block-size: calc(var(--share, 45) * 1%); }
+@media (min-width: 56.01rem) { #replay { align-self: flex-start; max-block-size: 100%; inline-size: calc(var(--share, 45) * 1%); min-inline-size: 18rem; } }
 .tape-column, #replay { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .tape-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 #replay { padding: .4rem .7rem .5rem; background: var(--surface); border: 1px solid var(--stroke); border-block-start: 2px solid var(--magenta); }
@@ -187,8 +189,8 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 #replay-title { color: var(--magenta); font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; }
 #replay-status { flex: 1; margin: 0; min-width: 0; }
 #replay button { min-height: 1.7rem; padding-block: .1rem; }
-#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: hidden; }
-.player-box { block-size: 100%; }
+#player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: auto; }
+.player-box { inline-size: max-content; font-size: 15px; }
 /* One tab per watched session. The one in front is the replay showing. */
 #replay-tabs { display: flex; gap: .25rem; min-width: 0; overflow-x: auto; }
 #replay-tabs button { min-height: 1.7rem; padding: .1rem .6rem; font: .78rem var(--mono); color: var(--muted); background: transparent; border-color: var(--stroke); border-radius: 0; white-space: nowrap; }

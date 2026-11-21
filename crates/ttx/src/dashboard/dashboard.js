@@ -1419,7 +1419,7 @@ async function fillReplay(current) {
     }
     marks.sort((a, b) => a[0] - b[0]);
     current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, box, {
-      controls: true, fit: "both", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
+      controls: true, fit: false, terminalFontSize: "1em", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
     current.terminal = box.querySelector(".ap-player");
     if (current.terminal) stretch.observe(current.terminal);
@@ -1549,7 +1549,7 @@ function showLive(recording) {
         },
         stop() {},
         getTiming: () => ({ time: null, rate: 0 }),
-      }), box, { controls: false, fit: "both", autoPlay: true });
+      }), box, { controls: false, fit: false, terminalFontSize: "1em", autoPlay: true });
       current.terminal = box.querySelector(".ap-player");
       if (current.terminal) stretch.observe(current.terminal);
       if (current.live) replayNote(current, "Live");
@@ -1656,22 +1656,36 @@ function markPlaying(key) {
 
 // The player keeps the terminal's shape, which leaves a short wide pane mostly empty.
 // Stretch it sideways so the terminal always spans the pane.
-const stretch = new ResizeObserver(() => {
-  for (const box of document.querySelectorAll(".player-box")) {
-    const terminal = box.querySelector(".ap-player");
-    box.style.transform = terminal?.offsetWidth ? `scaleX(${box.clientWidth / terminal.offsetWidth})` : "";
-  }
-});
+// A replay is drawn in its terminal's own proportions at a reading size, and its pane is only
+// as large as that takes. Where the viewer's share of the window is too small for it, the text
+// shrinks as far as SMALL and after that the pane scrolls.
+const [READ, SMALL] = [15, 13];
+function fitReplay() {
+  const body = document.querySelector(".session-body"), pane = byId("replay"), frame = byId("player-frame");
+  const box = frame.querySelector(".player-box:not([hidden])"), terminal = box?.querySelector(".ap-player");
+  if (!terminal?.offsetWidth) return void (pane.style.inlineSize = "");
+  const row = getComputedStyle(body).flexDirection === "row";
+  const share = Number(body.style.getPropertyValue("--share")) / 100;
+  const size = parseFloat(getComputedStyle(box).fontSize);
+  const [besideW, besideH] = [pane.offsetWidth - frame.clientWidth, pane.offsetHeight - frame.clientHeight];
+  const wide = body.clientWidth * (row ? share : 1) - besideW;
+  const tall = body.clientHeight * (row ? 1 : share) - besideH;
+  const next = Math.max(SMALL, Math.min(READ, size * wide / terminal.offsetWidth, size * tall / terminal.offsetHeight));
+  if (Math.abs(next - size) > .05) box.style.fontSize = `${next}px`;
+  pane.style.inlineSize = row ? `${Math.min(body.clientWidth * share, terminal.offsetWidth + besideW + 1)}px` : "";
+}
+const stretch = new ResizeObserver(fitReplay);
+stretch.observe(document.querySelector(".session-body"));
 
-// The replay's share of the height is the viewer's own, so it stays in this browser.
-// Zooming grows the pane rather than scrolling inside it, so the whole terminal stays in view.
+// The most of the view the replay may take is the viewer's own, so it stays in this browser.
 function replayView(share) {
-  let view = 33;
-  try { view = share ?? JSON.parse(localStorage.getItem("ttx-replay")).share; } catch { view = share ?? 33; }
-  view = Math.min(85, Math.max(15, Number(view) || 33));
-  try { localStorage.setItem("ttx-replay", JSON.stringify({ share: view })); } catch {}
+  let view = 45;
+  try { view = share ?? JSON.parse(localStorage.getItem("ttx-replay-most")).share; } catch { view = share ?? 45; }
+  view = Math.min(85, Math.max(15, Number(view) || 45));
+  try { localStorage.setItem("ttx-replay-most", JSON.stringify({ share: view })); } catch {}
   document.querySelector(".session-body").style.setProperty("--share", view);
   byId("replay-share").value = view;
+  fitReplay();
   return view;
 }
 
@@ -1863,7 +1877,7 @@ byId("recording-clear").addEventListener("click", () => {
 byId("replay-share").addEventListener("input", event => replayView(event.target.value));
 byId("zoom-in").addEventListener("click", () => replayView(replayView() + 13));
 byId("zoom-out").addEventListener("click", () => replayView(replayView() - 13));
-byId("zoom-fit").addEventListener("click", () => replayView(33));
+byId("zoom-fit").addEventListener("click", () => replayView(45));
 replayView();
 byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
 byId("drawer-close").addEventListener("click", () => setDrawer(false));
