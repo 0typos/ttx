@@ -249,6 +249,17 @@ fn proxy_noted(dir: &Path) -> Option<(String, u32, u64)> {
 pub(crate) type Owners = std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>>;
 
 pub(crate) fn owners(data: &Path) -> Owners {
+    let mut out = Owners::default();
+    for seg in host_segments(data) {
+        for (id, owner) in owners_in(&seg) {
+            out.entry(id).or_default().push(owner);
+        }
+    }
+    out
+}
+
+/// The host segments, oldest first.
+fn host_segments(data: &Path) -> Vec<PathBuf> {
     let host = data.join("host");
     let mut segs: Vec<PathBuf> = Vec::new();
     for e in fs::read_dir(&host).into_iter().flatten().flatten() {
@@ -267,26 +278,32 @@ pub(crate) fn owners(data: &Path) -> Owners {
     }
     segs.retain(|p| p.extension().is_some_and(|e| e == "seg"));
     segs.sort();
-    let mut out: std::collections::HashMap<String, Vec<ttx_frame::v1::Owner>> = Default::default();
-    for seg in segs {
-        let Ok(reader) = Reader::open(&seg) else {
-            continue;
-        };
-        for payload in reader {
-            let Ok(payload) = payload else { break };
-            if let Ok(ttx_frame::v1::Frame {
-                body: Some(Body::Owner(o)),
-                ..
-            }) = ttx_frame::decode(&payload)
-                && let Ok(id) = <[u8; 16]>::try_from(o.id.as_slice())
-            {
-                out.entry(ttx_id::Id::from_bytes(id).to_string())
-                    .or_default()
-                    .push(o);
-            }
+    segs
+}
+
+/// One host segment's owner records, each with its recording's id.
+fn owners_in(seg: &Path) -> Vec<(String, ttx_frame::v1::Owner)> {
+    owners_from(seg, 0).0
+}
+
+/// A host segment's owner records from `offset` on, and where the reading stopped: the next
+/// frame's offset, for a later call to go on from as the segment grows.
+pub(crate) fn owners_from(seg: &Path, offset: u64) -> (Vec<(String, ttx_frame::v1::Owner)>, u64) {
+    let mut out = Vec::new();
+    let Ok(mut reader) = Reader::open_at(seg, offset) else {
+        return (out, offset);
+    };
+    while let Some(Ok(payload)) = reader.next() {
+        if let Ok(ttx_frame::v1::Frame {
+            body: Some(Body::Owner(o)),
+            ..
+        }) = ttx_frame::decode(&payload)
+            && let Ok(id) = <[u8; 16]>::try_from(o.id.as_slice())
+        {
+            out.push((ttx_id::Id::from_bytes(id).to_string(), o));
         }
     }
-    out
+    (out, reader.offset())
 }
 
 /// Finish deletions a crash interrupted.

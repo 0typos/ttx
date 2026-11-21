@@ -231,6 +231,12 @@ message RecordingFacts {
   optional uint64 commands = 1;
   // When the recording was last written to. Zero if unknown.
   uint64 written_ms = 2;
+  // The raw bytes its retained segments hold.
+  uint64 bytes = 3;
+  // Whose terminal it was, where the store's records name one user alone.
+  optional uint32 uid = 4;
+  // The shell seen writing to it (`fish`, `bash`), or empty where none was among its first output.
+  string shell = 5;
 }
 
 message SetLabelRequest {

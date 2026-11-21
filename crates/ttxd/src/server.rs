@@ -196,19 +196,20 @@ impl Drop for UserSlot {
     }
 }
 
-/// The host segments' owner records, read again only when the segments
-/// change (they only grow; a scan on every search would be unbounded work
-/// any uid could ask for).
-/// The host segments (path, length) the cached owner records were read from.
-type HostSegments = Vec<(std::path::PathBuf, u64)>;
+/// The host segments' owner records. The segments only grow, so each is read on from where
+/// the last look stopped: a scan of them all on every search or listing would be unbounded
+/// work any uid could ask for.
+#[derive(Default)]
+struct OwnersCache {
+    /// Per host segment: where reading stopped, and the records found before there.
+    read: HashMap<PathBuf, (u64, Vec<(String, frame::Owner)>)>,
+    merged: Arc<crate::delete::Owners>,
+}
 
-/// Owner records, and the segments they were read from.
-type OwnersCache = Option<(HostSegments, Arc<crate::delete::Owners>)>;
-
-static OWNERS: std::sync::LazyLock<Mutex<OwnersCache>> = std::sync::LazyLock::new(Default::default);
+static OWNERS: LazyLock<Mutex<OwnersCache>> = LazyLock::new(Default::default);
 
 fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
-    let mut segs: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let mut segs: Vec<(PathBuf, u64)> = Vec::new();
     let mut stack = vec![data.join("host")];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -224,14 +225,35 @@ fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
     let mut cache = OWNERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((seen, owners)) = cache.as_ref()
-        && *seen == segs
-    {
-        return Arc::clone(owners);
+    let before = cache.read.len();
+    cache
+        .read
+        .retain(|path, _| segs.iter().any(|(seg, _)| seg == path));
+    let mut changed = cache.read.len() != before;
+    for (path, len) in &segs {
+        let (stopped, records) = cache.read.entry(path.clone()).or_default();
+        // A segment shorter than it was read is another file by that name.
+        if *len < *stopped {
+            (*stopped, changed) = (0, true);
+            records.clear();
+        }
+        if *stopped < *len {
+            let (more, at) = crate::delete::owners_from(path, *stopped);
+            changed |= !more.is_empty();
+            records.extend(more);
+            *stopped = at;
+        }
     }
-    let owners = Arc::new(crate::delete::owners(data));
-    *cache = Some((segs, Arc::clone(&owners)));
-    owners
+    if changed {
+        let mut merged = crate::delete::Owners::default();
+        for (path, _) in &segs {
+            for (id, owner) in &cache.read[path].1 {
+                merged.entry(id.clone()).or_default().push(owner.clone());
+            }
+        }
+        cache.merged = Arc::new(merged);
+    }
+    Arc::clone(&cache.merged)
 }
 
 /// The recordings `uid` may search: its owned ones, and the observed ones
@@ -326,7 +348,7 @@ fn search_child(
     let request = ttx_api::v1::SearchChildRequest {
         query,
         keys: keys.clone().unwrap_or_default(),
-        limit: limit.clamp(1, 200),
+        limit: limit.clamp(1, 250),
         all,
         filters,
         ..Default::default()
@@ -382,7 +404,7 @@ fn commands_child(
     let mut keys = scope.keys(data);
     restrict_recording(data, &mut keys, req.recording.clone())?;
     let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
-    let limit = req.limit.clamp(1, 200);
+    let limit = req.limit.clamp(1, 250);
     if req.recordings_only {
         let query = req.query.to_uppercase();
         // A copy, so the lock is not held while the store is walked.
@@ -430,10 +452,31 @@ fn commands_child(
             .iter()
             .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
             .collect();
+        // Whose each terminal was, by the store's own records of it.
+        let owners = if req.facts {
+            owners_cached(data)
+        } else {
+            Arc::default()
+        };
         let facts = keys
             .iter()
             .filter(|_| req.facts)
             .map(|key| {
+                let parsed = RecordingKey::parse(key);
+                let (written_ms, bytes) = parsed
+                    .as_ref()
+                    .and_then(|key| segments_held(&key.dir(data)))
+                    .unwrap_or_default();
+                let uid = match &parsed {
+                    Some(RecordingKey::Owned(uid, _)) => Some(*uid),
+                    _ => owners.get(key).and_then(|records| {
+                        let first = *records.first()?.uids.first()?;
+                        records
+                            .iter()
+                            .all(|o| crate::delete::sole(o, first))
+                            .then_some(first)
+                    }),
+                };
                 let facts = ttx_api::v1::RecordingFacts {
                     commands: counted.as_ref().map(|counted| {
                         counted
@@ -441,9 +484,17 @@ fn commands_child(
                             .and_then(|facts| facts.commands)
                             .unwrap_or(0)
                     }),
-                    written_ms: RecordingKey::parse(key)
-                        .and_then(|key| last_written(&key.dir(data)))
-                        .unwrap_or(0),
+                    written_ms,
+                    bytes,
+                    uid,
+                    // Only the daemon's own recordings: a spool's frames are its user's to shape.
+                    shell: match &parsed {
+                        Some(observed @ RecordingKey::Observed(_)) => {
+                            shell_seen(key, &observed.dir(data), written_ms)
+                        }
+                        _ => None,
+                    }
+                    .unwrap_or_default(),
                 };
                 (key.clone(), facts)
             })
@@ -586,19 +637,72 @@ fn newest_of_each(
     });
 }
 
-/// When a recording's newest segment was last written, in Unix milliseconds.
-/// Only segments: retention and sealing leave marker files beside them long after.
-fn last_written(dir: &Path) -> Option<u64> {
-    let newest = std::fs::read_dir(dir)
+/// The shell that wrote to a recording's terminal: the first of its early output frames a
+/// known shell wrote. A terminal a program opened for itself has none. Remembered once the
+/// answer is settled: found, looked for through every early frame, or not found in a
+/// recording an hour quiet.
+fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<String> {
+    use ttx_frame::v1::frame::Body;
+    const FRAMES: usize = 400;
+    static SEEN: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+    if let Some(known) = SEEN
+        .lock()
+        .ok()
+        .and_then(|seen| seen.as_ref()?.get(key).cloned())
+    {
+        return known;
+    }
+    let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            (entry.path().extension()? == "seg").then_some(())?;
-            entry.metadata().ok()?.modified().ok()
-        })
-        .max()?;
-    let since = newest.duration_since(std::time::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_millis()).ok()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "seg"))
+        .collect();
+    segments.sort();
+    let mut read = 0;
+    let found = ttx_log::Reader::open(segments.first()?)
+        .ok()?
+        .take(FRAMES)
+        .map_while(Result::ok)
+        .inspect(|_| read += 1)
+        .find_map(|payload| match ttx_frame::decode(&payload).ok()?.body? {
+            Body::Output(output) => {
+                let comm = output.writer?.comm;
+                crate::live::SHELLS.contains(&comm.as_str()).then_some(comm)
+            }
+            _ => None,
+        });
+    let quiet = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|now| now.as_millis() > u128::from(written_ms) + 3_600_000);
+    if (found.is_some() || read == FRAMES || quiet)
+        && let Ok(mut seen) = SEEN.lock()
+    {
+        let seen = seen.get_or_insert_with(HashMap::new);
+        // Deleted recordings are never asked after again: start over rather than keep them all.
+        if seen.len() >= 20_000 {
+            seen.clear();
+        }
+        seen.insert(key.to_owned(), found.clone());
+    }
+    found
+}
+
+/// When a recording's newest segment was last written, in Unix milliseconds, and the bytes
+/// its segments hold. Only segments: retention and sealing leave marker files beside them
+/// long after.
+fn segments_held(dir: &Path) -> Option<(u64, u64)> {
+    let (mut newest, mut bytes) = (None, 0u64);
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if entry.path().extension().is_none_or(|e| e != "seg") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        bytes += meta.len();
+        newest = newest.max(meta.modified().ok());
+    }
+    let since = newest?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((u64::try_from(since.as_millis()).ok()?, bytes))
 }
 
 /// Whether a recording can still be read through the store.
@@ -3299,7 +3403,7 @@ mod tests {
             .map(|(key, commands)| {
                 let facts = ttx_api::v1::RecordingFacts {
                     commands: Some(commands),
-                    written_ms: 0,
+                    ..Default::default()
                 };
                 (key.to_owned(), facts)
             })
@@ -3315,16 +3419,72 @@ mod tests {
     }
 
     #[test]
+    fn a_recordings_shell_is_the_first_known_one_seen_writing_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, writers, want) in [
+            (
+                "shelled",
+                &["sshd-session", "fish", "bash"][..],
+                Some("fish"),
+            ),
+            ("program", &["cargo", "rustc"][..], None),
+        ] {
+            let recording = dir.path().join(name);
+            std::fs::create_dir(&recording).unwrap();
+            let mut log = ttx_log::Writer::create(&recording.join("a.seg"), Id::now()).unwrap();
+            for comm in writers {
+                log.append(&ttx_frame::encode(&frame::Frame {
+                    time: None,
+                    body: Some(frame::frame::Body::Output(frame::Output {
+                        writer: Some(frame::Writer {
+                            comm: (*comm).into(),
+                            ..Default::default()
+                        }),
+                        data: b"x".to_vec(),
+                        ..Default::default()
+                    })),
+                }))
+                .unwrap();
+            }
+            log.sync().unwrap();
+            // Written this instant, a recording with no shell yet may still get one: only a
+            // shell that was found is remembered.
+            let fresh = format!("fresh-{name}");
+            assert_eq!(
+                super::shell_seen(&fresh, &recording, u64::MAX / 2).as_deref(),
+                want
+            );
+            // Written long ago, so the answer is settled and remembered.
+            assert_eq!(super::shell_seen(name, &recording, 1).as_deref(), want);
+            std::fs::remove_dir_all(&recording).unwrap();
+            assert_eq!(
+                super::shell_seen(&fresh, &recording, u64::MAX / 2).as_deref(),
+                want
+            );
+            assert_eq!(
+                super::shell_seen(name, &recording, 1).as_deref(),
+                want,
+                "remembered"
+            );
+        }
+    }
+
+    #[test]
     fn a_recording_was_last_written_when_its_newest_segment_was() {
         use std::time::{Duration, UNIX_EPOCH};
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(super::last_written(dir.path()), None);
+        assert_eq!(super::segments_held(dir.path()), None);
         for (name, seconds) in [("a.seg", 10), ("b.seg", 20), ("b.expired", 30)] {
-            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name), [0; 7]).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(name))
+                .unwrap();
             file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
                 .unwrap();
         }
-        assert_eq!(super::last_written(dir.path()), Some(20_000));
+        // Two segments of seven bytes; the marker beside them counts for neither fact.
+        assert_eq!(super::segments_held(dir.path()), Some((20_000, 14)));
     }
 
     #[test]

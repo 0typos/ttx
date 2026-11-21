@@ -278,10 +278,17 @@ notices, effective retention targets, and storage measurements. Open
 relay commands. An approved tab can view host-wide command metadata.
 Open it in a browser session you trust.
 
-**Sessions** opens with the latest eight system commands beside a cabinet
-on the left that lists live terminals and recorded sessions. The
-**Sessions** button or the backtick key folds the cabinet away to the left
-and brings it back, and the browser remembers which. Narrow the list to a
+**Sessions** opens with the latest 25 system commands (or 50, 100, 175 or
+250, by the buttons above them) beside a cabinet on the left. The cabinet
+has three folding sections: the sessions you are following, live terminals,
+and recorded sessions. Recorded sessions fold by day under shared column
+headings: label or short id, kind, user, start, duration, commands, and the
+raw output still held. Kind is the shell seen writing to the terminal
+(`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
+whether commands were found; how a terminal was launched is not recorded.
+The menu button, the **ttx** name or the backtick key folds the cabinet away
+to the left and brings it back, and the browser remembers which. **?** lists
+the keys. Narrow the list to a
 time window, or search for command text, output, or a session label.
 Search reads at most 600 matching commands, 200 output matches, and 200
 recordings for label matching. The dashboard flags some truncated searches.

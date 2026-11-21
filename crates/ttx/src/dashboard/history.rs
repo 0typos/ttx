@@ -40,6 +40,8 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
         let listed = reply
             .recordings
             .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?;
+        // The dashboard runs on the host it shows: its own account names serve.
+        let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
         let recordings = listed
             .keys
             .into_iter()
@@ -51,12 +53,28 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                     "recording": key, "created_ms": created, "label": label,
                     "commands": facts.and_then(|facts| facts.commands),
                     "ended_ms": facts.map(|facts| facts.written_ms).filter(|ms| *ms > 0),
+                    // Zero from a daemon that does not say, and never true of a recording that is listed.
+                    "bytes": facts.map(|facts| facts.bytes).filter(|bytes| *bytes > 0),
+                    "shell": facts.map(|facts| facts.shell.as_str()).filter(|shell| !shell.is_empty()),
+                    "by": facts.and_then(|facts| facts.uid).map(|uid| user(&users, uid)),
                 }))
             })
             .collect::<Vec<_>>();
         Ok(json!({"recordings": recordings, "limit": RECORDINGS}))
     })
     .await
+}
+
+/// A user's name from the host's account list, or the number where it has none.
+fn user(passwd: &str, uid: u32) -> String {
+    passwd
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            (fields.nth(1)?.parse() == Ok(uid)).then(|| name.to_owned())
+        })
+        .unwrap_or_else(|| uid.to_string())
 }
 
 /// When a recording began, from the time its id was minted.
@@ -400,4 +418,16 @@ pub(super) async fn replay(
         Body::from_stream(body),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_user_goes_by_the_hosts_name_for_it_or_by_number() {
+        let passwd =
+            "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/fish\nbroken\n";
+        assert_eq!(super::user(passwd, 1000), "me");
+        assert_eq!(super::user(passwd, 0), "root");
+        assert_eq!(super::user(passwd, 77), "77");
+    }
 }

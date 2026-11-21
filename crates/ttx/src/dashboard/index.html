@@ -13,7 +13,7 @@
 <body>
 <header class="app-header">
   <div class="shell masthead">
-    <button id="drawer-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="drawer" aria-label="Session list" title="Show or hide the session list (`)"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><kbd>`</kbd></button>
+    <button id="drawer-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="drawer" aria-label="Session list" title="Show or hide the session list (`)"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg></button>
     <a class="brand" href="#session-list" aria-label="ttx sessions" title="Show or hide the session list (`)">ttx</a>
     <nav id="dashboard-nav" aria-label="Dashboard" hidden>
       <a href="#session-list" aria-current="page">Sessions</a>
@@ -47,18 +47,18 @@
         <button id="drawer-close" class="secondary" type="button" aria-label="Collapse the session list">« Collapse</button>
       </form>
       <div class="drawer-lists">
-        <section id="following-box" aria-labelledby="following-title" hidden>
-          <h2 class="rail-heading" id="following-title">Following <span id="following-count"></span></h2>
+        <details id="following-box" class="bucket" open hidden>
+          <summary class="rail-heading">Following <span id="following-count"></span></summary>
           <ul id="following"></ul>
-        </section>
-        <section aria-labelledby="live-title">
-          <h2 class="rail-heading" id="live-title">Live <span id="session-count"></span></h2>
+        </details>
+        <details id="live-box" class="bucket" open>
+          <summary class="rail-heading" id="live-title">Live <span id="session-count"></span></summary>
           <p id="session-empty" class="meta"></p>
           <ul id="sessions"></ul>
-        </section>
-        <section aria-labelledby="recordings-title">
+        </details>
+        <details id="recorded-box" class="bucket" open>
+          <summary class="rail-heading"><span id="recordings-title">Recorded</span> <span id="recorded-count"></span></summary>
           <div class="rail-head">
-            <h2 class="rail-heading" id="recordings-title">Recorded</h2>
             <select id="recording-sort" aria-label="Order recorded sessions by">
               <option value="newest">Newest started</option>
               <option value="oldest">Oldest started</option>
@@ -68,13 +68,14 @@
             </select>
           </div>
           <p id="recording-status" class="meta" role="status"></p>
-          <ul id="recordings"></ul>
+          <div id="session-cols" class="session-cols" aria-hidden="true"><span>Session</span><span>Kind</span><span>By</span><span>Started</span><span class="num">Took</span><span class="num">Cmds</span><span class="num">Output</span></div>
+          <div id="recordings"></div>
           <details id="quiet-box" hidden>
             <summary class="rail-heading">No commands <span id="quiet-count"></span></summary>
             <p class="meta">Captured, with no command to list: a terminal a program opened for itself, or one where nothing was typed at a shell. Each still replays.</p>
             <ul id="quiet"></ul>
           </details>
-        </section>
+        </details>
       </div>
     </div>
   </aside>
@@ -122,6 +123,7 @@
                     </select></label>
                     <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                     <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Prompt</button>
+                    <span class="feed-size" role="group" aria-label="How many of the latest commands to show">Show <button class="secondary" type="button" data-feed="25" aria-pressed="false">25</button><button class="secondary" type="button" data-feed="50" aria-pressed="false">50</button><button class="secondary" type="button" data-feed="100" aria-pressed="false">100</button><button class="secondary" type="button" data-feed="175" aria-pressed="false">175</button><button class="secondary" type="button" data-feed="250" aria-pressed="false">250</button></span>
                   </div>
             <p id="command-empty" class="meta"></p>
             <ul id="commands" class="tape"></ul>
@@ -176,7 +178,7 @@
                     <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                     <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Prompt</button>
                   </div>
-                  <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search · <kbd>`</kbd> sessions</p>
+                  <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search · <kbd>`</kbd> sessions · <kbd>?</kbd> help</p>
                 </div>
                 <form id="rule-form" class="rules" role="search" aria-label="Rules for which loaded commands are shown">
                   <select id="rule-mode" aria-label="Show only, or hide, what matches">
@@ -317,5 +319,11 @@
     <p id="announce" class="visually-hidden" role="status"></p>
   </div>
 </main>
+<dialog id="help" aria-labelledby="help-title">
+  <h2 id="help-title">Keys</h2>
+  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down or up the commands</dd><dt><kbd>Enter</kbd></dt><dd>Fold or unfold the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd></dl>
+  <p class="meta">Single keys act anywhere outside a text field.</p>
+  <form method="dialog"><button class="secondary">Close</button></form>
+</dialog>
 </body>
 </html>

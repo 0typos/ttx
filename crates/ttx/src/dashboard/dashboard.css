@@ -10,6 +10,9 @@
   --yellow: #ffe168;
   --magenta: #ff83db;
   --header-offset: 3.6rem;
+  /* The session cabinet's width, and the columns its recorded sessions share with their headings. */
+  --cabinet: 43rem;
+  --session-cols: minmax(6rem, 1fr) 4.6rem 4.6rem 4.4rem 4.2rem 2.6rem 4.6rem;
   /* A prompt's icons and separators are Nerd Font glyphs: use one where the viewer has it installed. */
   --mono: "JetBrainsMono Nerd Font Mono", ui-monospace, "SFMono-Regular", "JetBrains Mono", Consolas, monospace, "Symbols Nerd Font Mono", "Symbols Nerd Font";
   font: 0.9375rem/1.5 system-ui, sans-serif;
@@ -38,7 +41,6 @@ nav a { align-self: stretch; }
 /* The session list opens from the left: its button is at the left edge, three bars and its key. */
 #drawer-toggle { display: inline-flex; align-items: center; gap: .35rem; min-height: 1.9rem; padding: .15rem .45rem; margin-inline-end: -.8rem; }
 #drawer-toggle svg { inline-size: 1.1rem; block-size: 1.1rem; }
-#drawer-toggle kbd { margin: 0; }
 #drawer-toggle[aria-expanded=true] { color: var(--cyan); border-color: var(--cyan); }
 .masthead:has(#dashboard-nav[hidden]) #drawer-toggle { display: none; }
 nav a { display: flex; align-items: center; gap: .4rem; padding-inline: .8rem; color: var(--muted); text-decoration: none; font: .86rem var(--mono); border-block-end: 2px solid transparent; }
@@ -89,7 +91,7 @@ input[type=checkbox] { accent-color: var(--cyan); }
 #approval-status { color: var(--cyan); margin-top: .7rem; }
 
 /* The session browser is a cabinet on the left that slides away to the left. */
-.drawer-clip { position: absolute; inset: 100% auto auto 0; inline-size: min(27rem, 92vw); block-size: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
+.drawer-clip { position: absolute; inset: 100% auto auto 0; inline-size: min(var(--cabinet), 92vw); block-size: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
 #drawer { pointer-events: auto; block-size: 100%; overflow-y: auto; padding-block: .8rem 1rem; background: var(--surface); border-inline-end: 1px solid var(--stroke); translate: -100% 0; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
 #drawer[data-open] { translate: 0; visibility: visible; transition-delay: 0s; }
 #drawer .shell { padding-inline: .9rem; }
@@ -101,13 +103,38 @@ input[type=checkbox] { accent-color: var(--cyan); }
 .drawer-lists { margin-top: .5rem; }
 #sessions, #recordings { margin: 0 0 .6rem; }
 /* On a wide window the open cabinet takes its own column and the page moves over. */
-@media (min-width: 56.01rem) { body:has(#drawer[data-open]) main.shell { padding-inline-start: 28rem; } }
+@media (min-width: 72.01rem) { body:has(#drawer[data-open]) main.shell { padding-inline-start: calc(var(--cabinet) + 1rem); } }
 .rail-heading { font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-block: .5rem .35rem; }
 .rail-heading span { color: var(--cyan); }
+.rail-heading #recordings-title { color: inherit; }
 details#quiet-box { margin: .5rem 0 0; padding: 0; border: 0; color: inherit; }
 #quiet-box summary { cursor: pointer; }
 #quiet-box .session-row { opacity: .75; }
 #following-box { padding-block-end: .3rem; border-block-end: 1px solid var(--stroke); }
+/* Each of the cabinet's sections folds, and so does each day of what was recorded. */
+/* How many of the latest commands to show: a row of sizes, one pressed. */
+.feed-size { display: inline-flex; align-items: center; gap: .2rem; font-size: .78rem; color: var(--muted); }
+.feed-size button { min-height: 1.7rem; padding: .1rem .45rem; font: .74rem var(--mono); }
+.feed-size button[aria-pressed=true] { color: var(--cyan); border-color: var(--cyan); }
+/* The keys, on `?`. */
+#help { max-inline-size: min(30rem, 92vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
+#help::backdrop { background: rgb(0 0 0 / .55); }
+#help h2 { margin: 0 0 .6rem; font: 700 1rem var(--mono); }
+.help-keys { display: grid; grid-template-columns: max-content 1fr; gap: .35rem .9rem; margin: 0 0 .7rem; }
+.help-keys dt, .help-keys dd { margin: 0; }
+details.bucket, details.day { margin: 0; padding: 0; border: 0; color: inherit; background: none; }
+details.day > summary { padding: .2rem .1rem; font: 650 .78rem var(--mono); color: var(--ink); border-block-start: 1px solid var(--stroke); }
+details.day > summary .meta { font-weight: 400; font-size: .72rem; }
+.session-list { margin: 0 0 .3rem; padding: 0; list-style: none; }
+/* In a window too narrow for the columns, the recorded table scrolls sideways within the cabinet. */
+#recorded-box { overflow-x: auto; }
+#recorded-box > .session-cols, #recorded-box .session-list { min-inline-size: 37rem; }
+/* The headings sit over the cells: the same columns, less the two buttons that end a row. */
+.session-cols, .session-row.session-cells { display: grid; grid-template-columns: var(--session-cols); column-gap: .5rem; align-items: baseline; }
+.session-cols { margin-inline-end: 4.2rem; padding: .15rem .5rem .15rem calc(.5rem + 2px); font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.session-cells .session-row-title { max-inline-size: none; }
+.session-row.session-cells > .meta { flex: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; font-size: .74rem; }
+.session-cols .num, .session-row.session-cells > .meta.num { text-align: end; font-variant-numeric: tabular-nums; }
 .rail-head { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
 /* Unlabelled, a session goes by its short id, quietly. */
 .session-row-title.unnamed { font-weight: 400; font-size: .74rem; color: var(--muted); }
@@ -287,7 +314,6 @@ summary { cursor: pointer; }
   :root { --header-offset: 5.4rem; }
   .masthead { gap: .3rem .8rem; padding-block: .4rem 0; }
   .masthead nav { order: 1; width: 100%; }
-  #drawer-toggle kbd { display: none; }
   nav a { padding: .4rem .7rem; }
   .account button { min-height: 1.9rem; padding: .2rem .45rem; font-size: .8rem; }
   .search-results, .settings, .storage-grid, .fields, .options { grid-template-columns: 1fr; }

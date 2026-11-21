@@ -203,11 +203,22 @@ function controls() {
   return { proposed, lowers };
 }
 
+// How many of the latest commands across all sessions are asked for and shown: the viewer's
+// choice, kept in this browser.
+const feedSizes = [25, 50, 100, 175, 250];
+let feedLimit = 25;
+try { feedLimit = feedSizes.find(n => n === Number(localStorage.getItem("ttx-feed"))) ?? 25; } catch {}
+function setFeed(limit) {
+  feedLimit = limit;
+  try { localStorage.setItem("ttx-feed", limit); } catch {}
+  for (const button of document.querySelectorAll(".feed-size button")) button.setAttribute("aria-pressed", String(Number(button.dataset.feed) === limit));
+}
+
 function render(report) {
   if (report.storage) renderStorage(report.storage);
   if (report.sessions) renderTerminals(report.sessions);
   if (report.commands) {
-    feedRows = report.commands.slice(0, 8);
+    feedRows = report.commands.slice(0, feedLimit);
     commandEntries("commands", feedRows);
     label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
   }
@@ -333,7 +344,7 @@ function renderFollowing() {
 // `title` is what the row shows; a live row opens under `opens`, its terminal's own name.
 // A recorded row goes by its label, or unlabelled by the short form of its id, like a commit's;
 // `when` it ran follows in the small print.
-function sessionRow(id, title, meta, state, live = false, paused = false, opens = title, when = null) {
+function sessionRow(id, title, meta, state, live = false, paused = false, opens = title, when = null, cells = null) {
   const row = document.createElement("li");
   const button = document.createElement("button");
   const heading = document.createElement("span");
@@ -370,6 +381,15 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   details.textContent = [meta, when].filter(Boolean).join(" · ");
   details.title = details.textContent;
   button.append(heading, details);
+  // Under the cabinet's column headings a session is a row of cells, named once above.
+  if (cells) {
+    button.classList.add("session-cells");
+    details.remove();
+    button.append(...cells.map(([text, numeric]) => {
+      const cell = Object.assign(document.createElement("span"), { className: numeric ? "meta num" : "meta", textContent: text, title: text });
+      return cell;
+    }));
+  }
   const name = document.createElement("button");
   name.type = "button";
   name.className = "secondary session-name";
@@ -479,6 +499,17 @@ const sessionSorts = {
   fewest: (a, b) => (a.commands ?? 0) - (b.commands ?? 0),
 };
 
+// What a recorded session most likely was. The store does not record how a terminal was started,
+// so this is told from what was found in it.
+function sessionKind(item) {
+  if (item.recording.startsWith("owned/")) return "ttx shell";
+  // The shell seen writing to it, by name; with none, a guess from whether commands were found.
+  return item.shell ?? (item.commands == null ? "—" : item.commands > 0 ? "shell" : "program");
+}
+
+// Which of the cabinet's days are folded open, as the viewer left them.
+const dayFolds = new Map();
+
 function renderRecordings() {
   const found = recordingFilter !== null;
   const listed = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording) && !isWatched(item.recording));
@@ -496,15 +527,47 @@ function renderRecordings() {
   byId("quiet-box").hidden = !quiet.length;
   label("quiet-count", quiet.length);
   const focused = document.activeElement;
+  const hour = ms => new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const row = item => found
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       activeRecording(item.recording) ? "Live" : "Ended", false, false, undefined, ran(item.last_ms))
-    : sessionRow(item.recording, labelOf(item.recording) ?? "",
-      item.commands == null ? "" : count(item.commands, "command"),
-      item.recording.startsWith("owned/") ? "shell" : "", false, false, undefined,
-      ran(item.created_ms, item.ended_ms) || item.recording);
-  list.replaceChildren(...rows.filter(item => !quiet.includes(item)).map(row));
+    : sessionRow(item.recording, labelOf(item.recording) ?? "", "", "", false, false, undefined, null, [
+      [sessionKind(item)], [item.by ?? "—"], [dated ? hour(item.created_ms) : ran(item.created_ms)],
+      [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
+      [item.commands == null ? "—" : String(item.commands), true],
+      [item.bytes == null ? "—" : size(item.bytes), true],
+    ]);
+  // Days fold where the order is by start; ranked by anything else, a session's day is in its row.
+  const dated = !found && (order === "newest" || order === "oldest");
+  const listing = () => Object.assign(document.createElement("ul"), { className: "session-list" });
+  const busy = rows.filter(item => !quiet.includes(item));
+  byId("session-cols").hidden = found || !rows.length;
+  label("recorded-count", found ? "" : busy.length);
+  if (!dated) {
+    const all = listing();
+    all.append(...busy.map(row));
+    list.replaceChildren(all);
+  } else {
+    // A fold a day, newest first unless the oldest were asked for; the first starts open, and
+    // each stays as the viewer left it.
+    const days = Map.groupBy(busy, item => new Date(item.created_ms).toDateString());
+    const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (order === "oldest" ? -1 : 1));
+    list.replaceChildren(...byDay.map(([day, items], index) => {
+      const fold = Object.assign(document.createElement("details"), { className: "day" });
+      fold.dataset.day = day;
+      fold.open = dayFolds.get(day) ?? index === 0;
+      const summary = document.createElement("summary");
+      // Only the viewer's own folding is kept: a click arrives before the fold has changed.
+      summary.addEventListener("click", () => dayFolds.set(day, !fold.open));
+      summary.textContent = new Date(day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+      summary.append(Object.assign(document.createElement("span"), { className: "meta", textContent: ` ${count(items.length, "session")}` }));
+      const all = listing();
+      all.append(...items.map(row));
+      fold.append(summary, all);
+      return fold;
+    }));
+  }
   byId("quiet").replaceChildren(...quiet.map(row));
   refocus(list, focused);
   refocus(byId("quiet"), focused);
@@ -1543,7 +1606,7 @@ async function refresh() {
   refreshing = true;
   const version = mutation;
   try {
-    const report = await api("/api/status");
+    const report = await api(`/api/status?commands=${feedLimit}`);
     if (version !== mutation || !key) return;
     render(report);
     await refreshDetails(true);
@@ -1613,7 +1676,7 @@ function connect() {
   label("connection", "Connecting…");
   byId("connection").dataset.state = "pending";
   socket?.close();
-  const connection = new WebSocket(`${location.origin.replace("http", "ws")}/api/events`);
+  const connection = new WebSocket(`${location.origin.replace("http", "ws")}/api/events?commands=${feedLimit}`);
   socket = connection;
   connection.addEventListener("open", () => {
     if (socket === connection && key) connection.send(key);
@@ -2279,6 +2342,10 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && event.target.closest?.("#drawer")) return setDrawer(false);
   // Single-key shortcuts never act from a field.
   if (event.target.matches?.("input, select, textarea")) return;
+  if (event.key === "?") {
+    event.preventDefault();
+    return byId("help").open ? byId("help").close() : byId("help").showModal();
+  }
   if (event.key === "`") {
     event.preventDefault();
     return setDrawer(!open);
@@ -2392,6 +2459,11 @@ for (const select of document.querySelectorAll(".sort")) {
     tapeSnapshot = "";
     if (watched.length) renderTape();
   });
+}
+setFeed(feedLimit);
+for (const button of document.querySelectorAll(".feed-size button")) {
+  // The server sends that many from now on, over a new connection, and at once.
+  button.addEventListener("click", () => { setFeed(Number(button.dataset.feed)); connect(); refresh(); });
 }
 for (const toggle of document.querySelectorAll(".prompts")) {
   toggle.setAttribute("aria-pressed", String(showPrompt));

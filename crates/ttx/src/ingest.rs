@@ -1005,7 +1005,7 @@ pub(crate) fn search_store(
     Ok(reply.hits)
 }
 
-/// At most 2 KiB of a history field, at a character boundary: 200 rows fit
+/// At most 2 KiB of a history field, at a character boundary: 250 rows fit
 /// the daemon's cap on a reply.
 fn cut(mut s: String) -> String {
     if s.len() > 2048 {
@@ -1095,7 +1095,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             .map(|(key, commands)| {
                 let facts = ttx_api::v1::RecordingFacts {
                     commands: Some(commands),
-                    written_ms: 0,
+                    ..Default::default()
                 };
                 (key, facts)
             })
@@ -1110,7 +1110,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         std::io::stdout().write_all(&reply.encode_to_vec())?;
         return Ok(());
     }
-    let limit = req.limit.clamp(1, 200) as usize;
+    let limit = req.limit.clamp(1, 250) as usize;
     let id = req.command_id.as_deref();
     let filters = index_filters(req.filters.as_ref())?;
     let position = req

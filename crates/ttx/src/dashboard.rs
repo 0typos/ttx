@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
-use axum::extract::{DefaultBodyLimit, Path, Request, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -639,7 +641,12 @@ impl Dashboard {
 }
 
 /// Accept a bounded connection after middleware verifies its Host and Origin.
-async fn events(State(state): State<Arc<Dashboard>>, upgrade: WebSocketUpgrade) -> Response {
+async fn events(
+    State(state): State<Arc<Dashboard>>,
+    Query(asked): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let commands = feed_size(&asked);
     let Ok(slot) = Arc::clone(&state.sockets).try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -648,12 +655,12 @@ async fn events(State(state): State<Arc<Dashboard>>, upgrade: WebSocketUpgrade) 
         .max_frame_size(128)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            stream_events(state, socket).await;
+            stream_events(state, socket, commands).await;
         })
 }
 
 /// Push changes in capture and storage snapshots, with indexed queries at a lower cadence.
-async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
+async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: u32) {
     let secret = match tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {
         Ok(Some(Ok(Message::Text(secret)))) => secret,
         _ => return,
@@ -698,7 +705,7 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             history_at = Instant::now() + Duration::from_secs(10);
         }
         let gathering = Instant::now();
-        let report = snapshot(include_history)
+        let report = snapshot(include_history, commands)
             .await
             .map(
                 |Json(report)| json!({ "manage": scope == login::Scope::Manage, "report": report }),
@@ -864,12 +871,20 @@ async fn send_event(socket: &mut WebSocket, message: Message) -> bool {
     )
 }
 
-async fn status() -> Reply {
-    snapshot(true).await
+async fn status(Query(asked): Query<HashMap<String, String>>) -> Reply {
+    snapshot(true, feed_size(&asked)).await
+}
+
+/// How many of the latest commands a viewer asked to see: 25 unless said, 250 at most.
+fn feed_size(asked: &HashMap<String, String>) -> u32 {
+    asked
+        .get("commands")
+        .and_then(|commands| commands.parse::<u32>().ok())
+        .map_or(25, |commands| commands.clamp(1, 250))
 }
 
 /// Sample live daemon data and optionally the latest batch from the index.
-async fn snapshot(include_history: bool) -> Reply {
+async fn snapshot(include_history: bool, commands: u32) -> Reply {
     dashboard_call(async {
         let mut daemon = crate::client::connect().await?;
         let mut sessions_client = daemon.clone();
@@ -886,7 +901,7 @@ async fn snapshot(include_history: bool) -> Reply {
                     Some(
                         history_client
                             .list_store_commands(ListStoreCommandsRequest {
-                                limit: 8,
+                                limit: commands,
                                 ..Default::default()
                             })
                             .await,
@@ -1173,6 +1188,16 @@ async fn label(Json(form): Json<Value>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_feed_is_25_commands_unless_asked_and_250_at_most() {
+        let asked = |n: &str| HashMap::from([("commands".to_owned(), n.to_owned())]);
+        assert_eq!(feed_size(&HashMap::new()), 25);
+        assert_eq!(feed_size(&asked("100")), 100);
+        assert_eq!(feed_size(&asked("9999")), 250);
+        assert_eq!(feed_size(&asked("0")), 1);
+        assert_eq!(feed_size(&asked("many")), 25);
+    }
     use axum::body::Body;
     use tower::ServiceExt;
 
