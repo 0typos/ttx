@@ -276,28 +276,58 @@ function renderTerminals(sessions) {
     learnLabel(item.recording, item.label);
     learnLabel(item.managed, item.label);
   }
-  label("session-count", liveTerminals.size);
-  label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
-  const list = byId("sessions");
-  const snapshot = JSON.stringify([...liveTerminals.values()]);
-  if (list.dataset.snapshot !== snapshot) {
-    list.dataset.snapshot = snapshot;
-    const focused = document.activeElement;
-    list.replaceChildren(...[...liveTerminals.values()].map(item => {
-      const title = `pts${item.tty}`;
-      const named = labelOf(item.recording);
-      const meta = [named ? title : null, item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
-        item.owner == null ? null : `UID ${item.owner}`].filter(Boolean).join(" · ");
-      return sessionRow(item.recording, named ?? title, meta, item.paused ? "Paused" : "Live", true, item.paused, title);
-    }));
-    refocus(list, focused);
-  }
+  renderLive();
   renderRecordings();
   updateFollowing();
   // A label given elsewhere, or a change in what this viewer may do, shows in the heading.
   const named = JSON.stringify([manageRetention, watched.map(terminal => labelOf(terminal.recording) ?? labelOf(terminal.id))]);
+  const list = byId("sessions");
   if (watched.length && list.dataset.named !== named) heading();
   list.dataset.named = named;
+}
+
+const isWatched = id => watched.some(terminal => terminal.id === id || terminal.recording === id);
+
+function liveRow(item) {
+  const title = `pts${item.tty}`;
+  const named = labelOf(item.recording);
+  const meta = [named ? title : null, item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
+    item.owner == null ? null : `UID ${item.owner}`].filter(Boolean).join(" · ");
+  return sessionRow(item.recording, named ?? title, meta, item.paused ? "Paused" : "Live", true, item.paused, title);
+}
+
+// Active terminals not already being followed.
+function renderLive() {
+  const rows = [...liveTerminals.values()].filter(item => !isWatched(item.recording) && !isWatched(item.managed));
+  label("session-count", liveTerminals.size);
+  label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
+  const list = byId("sessions");
+  const snapshot = JSON.stringify([rows, rows.map(item => labelOf(item.recording))]);
+  if (list.dataset.snapshot === snapshot) return;
+  list.dataset.snapshot = snapshot;
+  const focused = document.activeElement;
+  list.replaceChildren(...rows.map(liveRow));
+  refocus(list, focused);
+}
+
+// The sessions in view, live or ended, in a bucket of their own at the top of the cabinet.
+function renderFollowing() {
+  const list = byId("following");
+  byId("following-box").hidden = !watched.length;
+  label("following-count", watched.length || "");
+  const rows = watched.map(terminal => {
+    const live = activeRecording(terminal.id) ?? activeRecording(terminal.recording);
+    return { terminal: [terminal.id, terminal.recording, terminal.title], live, named: labelOf(terminal.recording) ?? labelOf(terminal.id),
+      listed: recordingRows.find(item => item.recording === terminal.recording) };
+  });
+  const snapshot = JSON.stringify(rows);
+  if (list.dataset.snapshot === snapshot) return;
+  list.dataset.snapshot = snapshot;
+  const focused = document.activeElement;
+  list.replaceChildren(...rows.map(({ terminal: [id, recording, title], live, named, listed }) => live ? liveRow(live)
+    : sessionRow(recording ?? id, named ?? (listed ? "" : title), listed?.commands == null ? "" : count(listed.commands, "command"),
+      "Ended", false, false, undefined, listed ? ran(listed.created_ms, listed.ended_ms) : null)));
+  refocus(list, focused);
 }
 
 // `title` is what the row shows; a live row opens under `opens`, its terminal's own name.
@@ -319,7 +349,11 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   add.dataset.recording = id;
   add.textContent = "+";
   add.setAttribute("aria-label", `Watch ${title || when} alongside`);
-  add.onclick = () => live ? openTerminal(id, opens, true, false, null, true) : openSession(id, false, null, true);
+  add.onclick = () => {
+    if (live) openTerminal(id, opens, true, false, null, true); else openSession(id, false, null, true);
+    // The row has moved to another bucket: the keyboard stays on it.
+    [...document.querySelectorAll("#drawer .session-add")].find(el => el.dataset.recording === id)?.focus({ preventScroll: true });
+  };
   heading.className = "session-row-title";
   heading.textContent = title;
   heading.title = title;
@@ -342,10 +376,17 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   return row;
 }
 
+// What is followed has changed: every bucket is dealt again.
 function markSession() {
+  renderLive();
+  renderRecordings();
+}
+
+function markRows() {
+  renderFollowing();
   for (const row of document.querySelectorAll(".session-row")) {
     const id = row.dataset.recording;
-    const shown = watched.some(terminal => terminal.id === id || terminal.recording === id);
+    const shown = isWatched(id) || [...liveTerminals.values()].some(item => item.recording === id && isWatched(item.managed));
     if (shown) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
     const add = row.nextElementSibling;
@@ -380,7 +421,7 @@ const sessionSorts = {
 
 function renderRecordings() {
   const found = recordingFilter !== null;
-  const listed = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording));
+  const listed = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording) && !isWatched(item.recording));
   const order = byId("recording-sort").value;
   const rows = sessionSorts[order] ? listed.toSorted(sessionSorts[order]) : listed;
   label("recordings-title", found ? "Matching sessions" : "Recorded");
@@ -388,19 +429,26 @@ function renderRecordings() {
   const list = byId("recordings");
   for (const item of rows) learnLabel(item.recording, found && !item.label ? undefined : item.label);
   const signature = JSON.stringify([rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
-  if (list.dataset.snapshot === signature) return;
+  if (list.dataset.snapshot === signature) return markRows();
   list.dataset.snapshot = signature;
-  const focused = list.contains(document.activeElement) && document.activeElement;
-  list.replaceChildren(...rows.map(item => found
+  // A session with no commands has nothing to list: those wait in a fold of their own.
+  const quiet = found ? [] : rows.filter(item => item.commands === 0);
+  byId("quiet-box").hidden = !quiet.length;
+  label("quiet-count", quiet.length);
+  const focused = document.activeElement;
+  const row = item => found
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       activeRecording(item.recording) ? "Live" : "Ended", false, false, undefined, ran(item.last_ms))
     : sessionRow(item.recording, labelOf(item.recording) ?? "",
       item.commands == null ? "" : count(item.commands, "command"),
       item.recording.startsWith("owned/") ? "shell" : "", false, false, undefined,
-      ran(item.created_ms, item.ended_ms) || item.recording)));
+      ran(item.created_ms, item.ended_ms) || item.recording);
+  list.replaceChildren(...rows.filter(item => !quiet.includes(item)).map(row));
+  byId("quiet").replaceChildren(...quiet.map(row));
   refocus(list, focused);
-  markSession();
+  refocus(byId("quiet"), focused);
+  markRows();
 }
 
 // Keep keyboard focus on the same session's same button when its list is rebuilt.
@@ -1354,6 +1402,8 @@ function replayPath(recording) {
 
 // Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
 function showInReplay(recording, ms, play = false, row = null, fresh = true) {
+  // Asked to play, the replay comes out; only seeking to a command leaves it where it is.
+  if (play && !replayDock.pinned && !replayDock.open) setReplay({ open: true });
   const state = replays.get(recording);
   // Reading a command's output does not leave a live view; asking to play does.
   if (state?.live && !play) return focusReplay(recording);
@@ -1736,6 +1786,26 @@ function markPlaying(key) {
 
 // The player keeps the terminal's shape, which leaves a short wide pane mostly empty.
 // Stretch it sideways so the terminal always spans the pane.
+// The replay slides in over the page from the right, or is pinned beside the commands. Which, and
+// whether it is out, are the viewer's own and stay in this browser.
+let replayDock = { pinned: false, open: false };
+try { replayDock = { ...replayDock, ...JSON.parse(localStorage.getItem("ttx-replay-dock")) }; } catch {}
+function setReplay(change = {}) {
+  replayDock = { ...replayDock, ...change };
+  try { localStorage.setItem("ttx-replay-dock", JSON.stringify(replayDock)); } catch {}
+  const pane = byId("replay"), toggle = byId("replay-toggle"), { pinned, open } = replayDock;
+  const inside = pane.contains(document.activeElement);
+  pane.toggleAttribute("data-overlay", !pinned);
+  pane.toggleAttribute("data-open", !pinned && open);
+  pane.inert = !pinned && !open;
+  byId("replay-pin").setAttribute("aria-pressed", String(pinned));
+  byId("replay-hide").hidden = pinned;
+  toggle.hidden = pinned || open;
+  toggle.setAttribute("aria-expanded", String(open));
+  if (inside && pane.inert) toggle.focus({ preventScroll: true });
+  fitReplay();
+}
+
 // A replay is drawn in its terminal's own proportions at a reading size, and its pane is only
 // as large as that takes. Where the viewer's share of the window is too small for it, the text
 // shrinks as far as SMALL and after that the pane scrolls.
@@ -1744,18 +1814,22 @@ function fitReplay() {
   const body = document.querySelector(".session-body"), pane = byId("replay"), frame = byId("player-frame");
   const box = frame.querySelector(".player-box:not([hidden])"), terminal = box?.querySelector(".ap-player");
   if (!terminal?.offsetWidth) return void (pane.style.inlineSize = "");
-  const row = getComputedStyle(body).flexDirection === "row";
-  const share = Number(body.style.getPropertyValue("--share")) / 100;
+  // Slid over the page it has the window to measure against, and all of a narrow one.
+  const overlay = pane.hasAttribute("data-overlay");
+  const row = overlay || getComputedStyle(body).flexDirection === "row";
+  const share = overlay && matchMedia("(max-width: 56rem)").matches ? 1 : Number(body.style.getPropertyValue("--share")) / 100;
+  const room = overlay ? { clientWidth: innerWidth, clientHeight: pane.offsetHeight } : body;
   const size = parseFloat(getComputedStyle(box).fontSize);
   const [besideW, besideH] = [pane.offsetWidth - frame.clientWidth, pane.offsetHeight - frame.clientHeight];
-  const wide = body.clientWidth * (row ? share : 1) - besideW;
-  const tall = body.clientHeight * (row ? 1 : share) - besideH;
+  const wide = room.clientWidth * (row ? share : 1) - besideW;
+  const tall = room.clientHeight * (row ? 1 : share) - besideH;
   const next = Math.max(SMALL, Math.min(READ, size * wide / terminal.offsetWidth, size * tall / terminal.offsetHeight));
   if (Math.abs(next - size) > .05) box.style.fontSize = `${next}px`;
-  pane.style.inlineSize = row ? `${Math.min(body.clientWidth * share, terminal.offsetWidth + besideW + 1)}px` : "";
+  pane.style.inlineSize = row ? `${Math.min(room.clientWidth * share, terminal.offsetWidth + besideW + 1)}px` : "";
 }
 const stretch = new ResizeObserver(fitReplay);
 stretch.observe(document.querySelector(".session-body"));
+addEventListener("resize", fitReplay);
 
 // The most of the view the replay may take is the viewer's own, so it stays in this browser.
 function replayView(share) {
@@ -1916,6 +1990,11 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     return setDrawer(!open);
   }
+  // The replay's own key, where a session is open and the replay is not pinned in place.
+  if ((event.key === "\\" || (event.key === "Escape" && event.target.closest?.("#replay"))) && !replayDock.pinned && !byId("terminal-detail").hidden) {
+    event.preventDefault();
+    return setReplay({ open: event.key === "\\" && !replayDock.open });
+  }
   // The rest act only from the page, a heading or a command list.
   if (!(event.target === document.body || event.target.matches?.("h1, h2") || event.target.closest?.(".tape"))) return;
   if (event.key === "/") {
@@ -1949,6 +2028,13 @@ byId("recording-search").addEventListener("submit", event => {
   findSessions(query || span ? { query, span, since, before } : null);
 });
 byId("recording-sort").addEventListener("change", renderRecordings);
+byId("replay-pin").addEventListener("click", () => setReplay({ pinned: !replayDock.pinned, open: true }));
+byId("replay-hide").addEventListener("click", () => setReplay({ open: false }));
+byId("replay-toggle").addEventListener("click", () => {
+  setReplay({ open: true });
+  byId("replay-hide").focus({ preventScroll: true });
+});
+setReplay();
 byId("recording-window").addEventListener("change", event => { byId("recording-custom").hidden = event.target.value !== "custom"; });
 byId("recording-clear").addEventListener("click", () => {
   byId("recording-search").reset();

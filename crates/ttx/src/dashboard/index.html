@@ -47,6 +47,10 @@
         <button id="drawer-close" class="secondary" type="button" aria-label="Collapse the session list">« Collapse</button>
       </form>
       <div class="drawer-lists">
+        <section id="following-box" aria-labelledby="following-title" hidden>
+          <h2 class="rail-heading" id="following-title">Following <span id="following-count"></span></h2>
+          <ul id="following"></ul>
+        </section>
         <section aria-labelledby="live-title">
           <h2 class="rail-heading" id="live-title">Live <span id="session-count"></span></h2>
           <p id="session-empty" class="meta"></p>
@@ -65,6 +69,11 @@
           </div>
           <p id="recording-status" class="meta" role="status"></p>
           <ul id="recordings"></ul>
+          <details id="quiet-box" hidden>
+            <summary class="rail-heading">No commands <span id="quiet-count"></span></summary>
+            <p class="meta">Captured, with no command to list: a terminal a program opened for itself, or one where nothing was typed at a shell. Each still replays.</p>
+            <ul id="quiet"></ul>
+          </details>
         </section>
       </div>
     </div>
@@ -173,12 +182,15 @@
                   <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
                 </div>
               </div>
+              <button id="replay-toggle" class="secondary" type="button" aria-controls="replay" aria-expanded="false">Replay <kbd>\</kbd></button>
               <section id="replay" aria-labelledby="replay-title">
                 <div class="section-heading">
                   <h3 id="replay-title">Replay</h3>
                   <div id="replay-tabs" role="group" aria-label="Session replays"></div>
                   <p id="replay-status" class="meta" role="status"></p>
                   <div class="toolbar">
+                    <button id="replay-hide" class="secondary" type="button" aria-label="Hide the replay" title="Hide the replay (\)">»</button>
+                    <button id="replay-pin" class="secondary" type="button" aria-pressed="false" title="Keep the replay beside the commands instead of over them">Pin</button>
                     <label class="meta">Size <input id="replay-share" type="range" min="15" max="85" value="45"></label>
                     <button id="zoom-out" class="secondary" type="button" aria-label="Make the replay smaller">−</button>
                     <button id="zoom-fit" class="secondary" type="button" aria-label="Return the replay to its usual size">Fit</button>
