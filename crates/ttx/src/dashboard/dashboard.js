@@ -1836,7 +1836,7 @@ async function fillReplay(current) {
     }
     marks.sort((a, b) => a[0] - b[0]);
     current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, box, {
-      controls: true, fit: false, terminalFontSize: "1em", idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
+      controls: true, fit: false, terminalFontSize: "1em", terminalFontFamily: termFont(), idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
     current.terminal = box.querySelector(".ap-player");
     if (current.terminal) stretch.observe(current.terminal);
@@ -1966,7 +1966,7 @@ function showLive(recording) {
         },
         stop() {},
         getTiming: () => ({ time: null, rate: 0 }),
-      }), box, { controls: false, fit: false, terminalFontSize: "1em", autoPlay: true });
+      }), box, { controls: false, fit: false, terminalFontSize: "1em", terminalFontFamily: termFont(), autoPlay: true });
       current.terminal = box.querySelector(".ap-player");
       if (current.terminal) stretch.observe(current.terminal);
       if (current.live) replayNote(current, "Live");
@@ -2120,6 +2120,9 @@ function fitReplay() {
 const stretch = new ResizeObserver(fitReplay);
 stretch.observe(document.querySelector(".session-body"));
 addEventListener("resize", fitReplay);
+
+// The replay measures and draws with the page's own terminal font, so a prompt's glyphs match the outputs.
+const termFont = () => getComputedStyle(document.documentElement).getPropertyValue("--mono").trim();
 
 // The most of the view the replay may take is the viewer's own, so it stays in this browser.
 function replayView(share) {
