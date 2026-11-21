@@ -1089,10 +1089,7 @@ function openCommand(item, fold) {
       panel.view = panel.view === view ? "text" : view;
       showOutput(panel);
     };
-    element.querySelector(".prompt-toggle").onclick = () => {
-      panel.lead = !panel.lead;
-      showOutput(panel);
-    };
+    element.querySelector(".prompt-toggle").onclick = () => setPrompts(!showPrompt);
     element.querySelector(".play-command").onclick = () => {
       const { recording, started_ms } = panel.item;
       if (!watched.some(terminal => terminal.recording === recording)) return openSession(recording, true, started_ms);
@@ -1105,7 +1102,7 @@ function openCommand(item, fold) {
     open.hidden = Boolean(fold.closest("#terminal-commands"));
     open.onclick = () => openSession(panel.item.recording);
     for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
-      command: panel.item.command ?? "", output: (panel.view === "raw" ? panel.raw : null) ?? panel.text ?? "",
+      command: panel.item.command ?? "", output: (panel.view === "raw" ? panel.raw : null) ?? panel.shown ?? panel.text ?? "",
       export: `ttx export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
     }[el.dataset.copy]);
     fold.append(element);
@@ -1197,7 +1194,7 @@ function rendition(pen, params) {
 }
 
 // Terminal bytes as they were displayed: the text plainText leaves, in the colours and weight it had.
-function styledText(raw) {
+function styledText(raw, from = 0, to = Infinity) {
   const lines = [[]];
   let [column, pen] = [0, {}];
   for (const [whole, params, final] of raw.matchAll(/\x1b\[([0-?]*)[ -\/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\^_=>]|[^]/gu)) {
@@ -1210,6 +1207,9 @@ function styledText(raw) {
     else if (whole === "\b") column = Math.max(0, column - 1);
     else if (whole >= " " || whole === "\t") line[column++] = [whole, pen];
   }
+  // Only the lines asked for, less any left empty at the end.
+  lines.splice(Math.min(to, lines.length));
+  lines.splice(0, from);
   while (lines.length > 1 && !lines.at(-1).some(cell => cell?.[0].trim())) lines.pop();
   const shown = document.createDocumentFragment();
   for (const [index, line] of lines.entries()) {
@@ -1235,13 +1235,52 @@ function styledText(raw) {
   return shown;
 }
 
+// Which of the lines cut for a command are its own output. The line it was typed at is the one
+// ending in the command: `typed` where the cut found it, else looked for near the top. What comes
+// before the command on that line is the prompt, and lines at the end that begin with it are the
+// shell asking for the next one.
+function ownLines(lines, command, typed = null) {
+  const first = (command ?? "").trim().split("\n")[0];
+  let [from, lead] = [0, typed];
+  if (lead == null && first) {
+    const at = lines.slice(0, 40).findLastIndex(line => line.trimEnd().endsWith(first));
+    if (at >= 0) [from, lead] = [at + 1, lines[at]];
+  }
+  const prefix = lead != null && first && lead.trimEnd().endsWith(first) ? lead.trimEnd().slice(0, -first.length).trim() : "";
+  let to = lines.length;
+  while (to > from && (!lines[to - 1].trim() || (prefix && lines[to - 1].trim().startsWith(prefix)))) to--;
+  return { from, to, lead };
+}
+
+// Whether outputs show the shell's prompt: the line a command was typed at, and the prompt that
+// came back after it. Off unless the viewer turns it on, and theirs to keep in this browser.
+let showPrompt = false;
+try { showPrompt = localStorage.getItem("ttx-prompt") === "1"; } catch {}
+function setPrompts(on) {
+  showPrompt = on;
+  try { localStorage.setItem("ttx-prompt", on ? "1" : "0"); } catch {}
+  for (const toggle of document.querySelectorAll(".prompts")) toggle.setAttribute("aria-pressed", String(on));
+  for (const panel of outputPanels.values()) {
+    showOutput(panel);
+    showFacts(panel);
+  }
+}
+
 // The output block shows the text the bytes left behind; asked, it shows them as they were displayed,
-// or the bytes themselves, and can lead with the prompt the command was typed at.
+// or the bytes themselves. The prompt is left out of it unless the viewer wants prompts shown.
 function showOutput(panel, value = panel.text) {
   panel.text = value;
   const { element } = panel;
   const view = panel.raw ? panel.view ?? "text" : "text";
-  const lead = panel.lead && panel.prompt ? `${panel.prompt}\n` : "";
+  // Where the bytes are in hand and draw lines, the command's own lines are told from the prompt's.
+  const lines = panel.raw && !panel.screen && typeof value === "string" ? value.split("\n") : null;
+  const own = lines && ownLines(lines, panel.item.command, panel.prompt ? plainText(panel.prompt) : null);
+  panel.typed = own?.lead ?? null;
+  const lead = showPrompt && panel.prompt ? `${panel.prompt}\n` : "";
+  // The typed line is among the lines themselves where the cut did not find it apart.
+  const from = own ? (showPrompt && !panel.prompt ? Math.max(0, own.from - 1) : own.from) : 0;
+  const to = own && !showPrompt ? own.to : Infinity;
+  panel.shown = lines ? (lead ? `${plainText(lead)}\n` : "") + lines.slice(from, to).join("\n") : value ?? "";
   for (const name of ["raw", "styled"]) {
     const toggle = element.querySelector(`.${name}-toggle`);
     // A full-screen program's bytes draw a screen, not lines: there is nothing to colour line by line.
@@ -1249,12 +1288,12 @@ function showOutput(panel, value = panel.text) {
     toggle.setAttribute("aria-pressed", String(view === name));
   }
   const prompt = element.querySelector(".prompt-toggle");
-  prompt.hidden = !panel.prompt;
-  prompt.setAttribute("aria-pressed", String(Boolean(lead)));
+  prompt.hidden = !lines;
+  prompt.setAttribute("aria-pressed", String(showPrompt));
   const output = element.querySelector(".command-output");
-  if (view === "styled") output.replaceChildren(styledText(lead + panel.raw));
-  else output.textContent = view === "raw" ? pictured(lead + panel.raw) : (lead ? `${plainText(lead)}\n` : "") + (value ?? "");
-  element.querySelector("[data-copy=output]").hidden = !(view !== "text" || value);
+  if (view === "styled") output.replaceChildren(lead ? styledText(lead + panel.raw) : styledText(panel.raw, from, to));
+  else output.textContent = view === "raw" ? pictured(lead + panel.raw) : panel.shown;
+  element.querySelector("[data-copy=output]").hidden = !(view !== "text" || panel.shown);
 }
 
 // What is known about a command besides its output, in a fold that starts closed.
@@ -1264,7 +1303,7 @@ function showFacts(panel) {
   const names = Object.keys(env ?? {}).sort();
   const facts = [
     ["Command", item.command],
-    ["Prompt", panel.prompt ? styledText(panel.prompt) : null],
+    ["Prompt", panel.prompt ? styledText(panel.prompt) : panel.typed],
     ["Started", timestamp(item.started_ms)],
     ["Ended", item.ended_ms == null ? null : timestamp(item.ended_ms)],
     ["Took", item.ended_ms == null ? null : span(item.ended_ms - item.started_ms)],
@@ -2314,6 +2353,10 @@ for (const select of document.querySelectorAll(".sort")) {
     tapeSnapshot = "";
     if (watched.length) renderTape();
   });
+}
+for (const toggle of document.querySelectorAll(".prompts")) {
+  toggle.setAttribute("aria-pressed", String(showPrompt));
+  toggle.addEventListener("click", () => setPrompts(!showPrompt));
 }
 for (const toggle of document.querySelectorAll(".follow")) {
   toggle.setAttribute("aria-pressed", String(following));
