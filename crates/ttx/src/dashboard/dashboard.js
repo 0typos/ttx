@@ -303,7 +303,7 @@ function renderLive() {
   label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
   const list = byId("sessions");
   const snapshot = JSON.stringify([rows, rows.map(item => labelOf(item.recording))]);
-  if (list.dataset.snapshot === snapshot) return;
+  if (list.dataset.snapshot === snapshot || naming?.isConnected) return;
   list.dataset.snapshot = snapshot;
   const focused = document.activeElement;
   list.replaceChildren(...rows.map(liveRow));
@@ -321,7 +321,7 @@ function renderFollowing() {
       listed: recordingRows.find(item => item.recording === terminal.recording) };
   });
   const snapshot = JSON.stringify(rows);
-  if (list.dataset.snapshot === snapshot) return;
+  if (list.dataset.snapshot === snapshot || naming?.isConnected) return;
   list.dataset.snapshot = snapshot;
   const focused = document.activeElement;
   list.replaceChildren(...rows.map(({ terminal: [id, recording, title], live, named, listed }) => live ? liveRow(live)
@@ -331,7 +331,8 @@ function renderFollowing() {
 }
 
 // `title` is what the row shows; a live row opens under `opens`, its terminal's own name.
-// A recorded row leads with `when` it ran and ends in the short form of its id.
+// A recorded row goes by its label, or unlabelled by the short form of its id, like a commit's;
+// `when` it ran follows in the small print.
 function sessionRow(id, title, meta, state, live = false, paused = false, opens = title, when = null) {
   const row = document.createElement("li");
   const button = document.createElement("button");
@@ -341,39 +342,99 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   button.type = "button";
   button.className = "session-row";
   button.dataset.recording = id;
-  button.dataset.name = title || when;
+  const short = id.slice(-7).toLowerCase();
+  button.dataset.name = title || short;
+  button.title = id;
   button.onclick = () => live ? openTerminal(id, opens, true) : openSession(id);
   const add = document.createElement("button");
   add.type = "button";
   add.className = "secondary session-add";
   add.dataset.recording = id;
   add.textContent = "+";
-  add.setAttribute("aria-label", `Watch ${title || when} alongside`);
+  add.setAttribute("aria-label", `Watch ${title || short} alongside`);
   add.onclick = () => {
     if (live) openTerminal(id, opens, true, false, null, true); else openSession(id, false, null, true);
     // The row has moved to another bucket: the keyboard stays on it.
     [...document.querySelectorAll("#drawer .session-add")].find(el => el.dataset.recording === id)?.focus({ preventScroll: true });
   };
   heading.className = "session-row-title";
-  heading.textContent = title;
-  heading.title = title;
+  heading.textContent = title || short;
+  heading.title = title || id;
+  heading.classList.toggle("unnamed", !title);
   status.className = "meta session-row-state";
   status.textContent = state;
   if (live) status.setAttribute(paused ? "data-paused" : "data-live", "");
   heading.append(status);
   details.className = "meta";
   // Cut short where the row runs out of room: the whole of it is in the tooltip.
-  details.textContent = meta;
-  details.title = meta;
+  details.textContent = [meta, when].filter(Boolean).join(" · ");
+  details.title = details.textContent;
   button.append(heading, details);
-  if (when) {
-    if (meta.length < 24) button.dataset.counted = "";
-    button.prepend(Object.assign(document.createElement("span"), { className: "meta session-when", textContent: when }));
-    // Like a commit's short hash: enough to tell two apart, the whole of it on hover.
-    button.append(Object.assign(document.createElement("span"), { className: "session-hash", textContent: id.slice(-7).toLowerCase(), title: id }));
-  }
-  row.append(button, add);
+  const name = document.createElement("button");
+  name.type = "button";
+  name.className = "secondary session-name";
+  name.dataset.recording = id;
+  name.textContent = "✎";
+  name.title = labelOf(id) ? "Change the label" : "Give it a label";
+  name.setAttribute("aria-label", `Label ${title || short}`);
+  name.onclick = () => nameSession(row, id);
+  row.append(button, add, name);
   return row;
+}
+
+// Label a session where it is listed: its row becomes a field, Enter keeps it and Escape leaves it.
+// The lists hold still while one of their rows is a field.
+let naming = null;
+function nameSession(row, recording) {
+  if (!manageRetention) return label("recording-status", "Labelling needs a sign-in approved with --manage-retention.");
+  const form = document.createElement("form");
+  const field = Object.assign(document.createElement("input"), { type: "text", maxLength: 64, value: labelOf(recording) ?? "", placeholder: "Label, or empty for none", autocomplete: "off", spellcheck: false });
+  field.setAttribute("aria-label", "Session label");
+  form.className = "session-naming";
+  form.append(field);
+  // Put back whichever lists the row may be in, as they were or with the new name.
+  const redeal = () => {
+    naming = null;
+    for (const list of ["following", "sessions", "recordings"]) byId(list).dataset.snapshot = "";
+    heading();
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    try {
+      await saveLabel(recording, field.value.trim());
+      label("recording-status", "");
+    } catch (error) {
+      if (error.status === 401) return lock("The session expired. Sign in again.");
+      label("recording-status", error.status === 403 ? "Approve the sign-in with --manage-retention to label sessions." : error.message);
+    }
+    redeal();
+  };
+  field.onkeydown = event => {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    redeal();
+  };
+  naming = form;
+  row.replaceChildren(form);
+  // Left for something else, the row goes back as it was.
+  field.onblur = () => naming === form && redeal();
+  field.focus();
+  field.select();
+}
+
+// Name a session, or with nothing take its name away.
+async function saveLabel(recording, value) {
+  // A running `ttx shell` is kept under its own key and under the daemon's copy, which
+  // the daemon treats as one session. The copy is the key the store is sure to hold.
+  const live = activeRecording(recording);
+  const recordings = [...new Set([recording, live?.recording, live?.managed].filter(Boolean))];
+  await api("/api/label", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recording: live?.recording ?? recording, label: value }),
+  });
+  for (const key of recordings) learnLabel(key, value || null);
+  for (const row of recordingRows) if (recordings.includes(row.recording)) row.label = value || null;
 }
 
 // What is followed has changed: every bucket is dealt again.
@@ -429,7 +490,7 @@ function renderRecordings() {
   const list = byId("recordings");
   for (const item of rows) learnLabel(item.recording, found && !item.label ? undefined : item.label);
   const signature = JSON.stringify([rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
-  if (list.dataset.snapshot === signature) return markRows();
+  if (list.dataset.snapshot === signature || naming?.isConnected) return markRows();
   list.dataset.snapshot = signature;
   // A session with no commands has nothing to list: those wait in a fold of their own.
   const quiet = found ? [] : rows.filter(item => item.commands === 0);
@@ -738,9 +799,9 @@ function heading() {
   // A session goes by its label where it has one, with its key always beside it.
   const name = terminal => labelOf(terminal.recording) ?? labelOf(terminal.id) ?? terminal.title;
   label("terminal-detail-title", watched.length === 1 ? name(watched[0]) : count(watched.length, "session"));
-  label("terminal-recording", watched.map(terminal => watched.length === 1
-    ? [labelOf(terminal.recording) ?? labelOf(terminal.id) ? terminal.title : null, terminal.recording].filter(Boolean).join(" · ")
-    : name(terminal)).join(" · "));
+  // Several are named where they are listed, in the cabinet and on the replay's tabs, not again here.
+  label("terminal-recording", watched.length === 1
+    ? [labelOf(watched[0].recording) ?? labelOf(watched[0].id) ? watched[0].title : null, watched[0].recording].filter(Boolean).join(" · ") : "");
   for (const terminal of watched) {
     const tab = replays.get(terminal.recording)?.tab;
     if (tab) tab.textContent = name(terminal);
@@ -2231,19 +2292,9 @@ byId("label-form").addEventListener("submit", async event => {
   event.preventDefault();
   const terminal = watched[0];
   if (!terminal || watched.length !== 1) return;
-  // A running `ttx shell` is kept under its own key and under the daemon's copy, which
-  // the daemon treats as one session. The copy is the key the store is sure to hold.
-  const live = activeRecording(terminal.recording);
-  const recordings = [...new Set([terminal.recording, live?.recording, live?.managed].filter(Boolean))];
   const value = byId("session-label").value.trim();
   try {
-    await api("/api/label", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ recording: live?.recording ?? terminal.recording, label: value }),
-    });
-    for (const recording of recordings) learnLabel(recording, value || null);
-    for (const row of recordingRows) if (recordings.includes(row.recording)) row.label = value || null;
+    await saveLabel(terminal.recording, value);
     label("label-status", value ? "Saved." : "Label removed.");
     byId("sessions").dataset.snapshot = "";
     heading();
