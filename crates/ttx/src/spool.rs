@@ -229,6 +229,7 @@ impl Outbox {
                     .unwrap_or_else(PoisonError::into_inner);
             };
             drop(pending);
+            let began = std::time::Instant::now();
             let result = if let Some(request) = request {
                 client::commit_private_segment(request.clone(), RETRY)
                     .map(|reply| Some((request, reply)))
@@ -242,6 +243,11 @@ impl Outbox {
                     pending.acknowledge(&request, reply)?;
                     bound = true;
                     pending.last_error = None;
+                    drop(pending);
+                    // The spool now syncs many times a second while a terminal speaks. Rest
+                    // ten times what a commit took, so a chatty terminal asks a tenth of
+                    // the daemon's time at most; what was synced meanwhile goes as one.
+                    thread::sleep((began.elapsed() * 10).min(RETRY));
                 }
                 Err(error) if permanently_refused(&error) => return Err(error),
                 Err(error) => {

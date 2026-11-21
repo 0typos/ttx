@@ -17,6 +17,10 @@ use ttx_log::Rotating;
 
 const QUEUE: usize = 4096;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// How soon frames waiting in the buffer are synced, so the daemon (which
+/// takes only what is on disk) hears of a command while it is still new. A
+/// slow disk waits ten times its last sync instead, never past [`SYNC_EVERY`].
+const SYNC_SOON: Duration = Duration::from_millis(50);
 
 pub struct Spool {
     tx: Option<SyncSender<v1::Frame>>,
@@ -126,15 +130,24 @@ fn write(
     let mut pending = 0u64;
     let mut failed = 0u64;
     let mut synced = Instant::now();
+    let mut cost = Duration::ZERO;
     loop {
-        // Sync on a deadline, busy or idle.
-        let wait = SYNC_EVERY.saturating_sub(synced.elapsed());
+        // Sync on a deadline, busy or idle; sooner while frames wait.
+        let every = if pending == 0 {
+            SYNC_EVERY
+        } else {
+            SYNC_SOON.max(cost * 10).min(SYNC_EVERY)
+        };
+        let wait = every.saturating_sub(synced.elapsed());
         let received = rx.recv_timeout(wait);
         // Written means on disk: only a sync that succeeds with nothing
         // owed says the recording works again (appends are buffered).
         let closing = matches!(received, Err(RecvTimeoutError::Disconnected));
-        if closing || synced.elapsed() >= SYNC_EVERY {
-            if segment.sync().is_ok() {
+        if closing || synced.elapsed() >= every {
+            let began = Instant::now();
+            let done = segment.sync();
+            cost = began.elapsed();
+            if done.is_ok() {
                 if pending != 0 {
                     set_failing(failed != 0);
                 }
