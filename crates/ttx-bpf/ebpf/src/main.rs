@@ -58,6 +58,8 @@ static OFF_TASK_REAL_PARENT: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_TGID: u32 = 0;
 #[unsafe(no_mangle)]
+static OFF_TASK_PID: u32 = 0;
+#[unsafe(no_mangle)]
 static OFF_TASK_SIGNAL: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_EXIT_CODE: u32 = 0;
@@ -188,10 +190,20 @@ static PROBE: HashMap<u64, u64> = HashMap::with_max_entries(16, 0);
 #[map]
 static PTY_OWNERS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(32768, 0);
 
+/// Processes begun in a private terminal's tree, by tgid: a child is put here as it is made,
+/// so one that leaves the terminal (`setsid`, as an agent's commands do) is private still.
+/// Pinned with [`UNTRACKED`]. Full, a new child is not marked: 65536 private processes at once.
+#[map]
+static PRIVATE_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
+
 const PRIVATE: u8 = 2;
 
 fn private_tty(tty_ptr: u64) -> bool {
     unsafe { UNTRACKED.get(&tty_ptr) }.is_some_and(|value| *value == PRIVATE)
+}
+
+fn private_task(tgid: u32) -> bool {
+    unsafe { PRIVATE_TASKS.get(&tgid) }.is_some()
 }
 
 fn stat(index: u32) {
@@ -457,8 +469,15 @@ macro_rules! meta_init {
         let ts_ns = unsafe { bpf_ktime_get_ns() };
         let info = current_task_info();
         // Keep PID invalidation for private exits, with no command name.
-        let private = matches!($kind, KIND_EXEC | KIND_EXIT) && private_tty(info.tty_ptr);
+        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        // A process of a private tree names itself in no event, whatever the event is about.
+        let tainted = private_task(tgid);
+        let private =
+            matches!($kind, KIND_EXEC | KIND_EXIT) && (private_tty(info.tty_ptr) || tainted);
         if $kind == KIND_EXEC && private {
+            // Private by its terminal alone until now (the tree's first process execs in
+            // place): by itself from here, for when the terminal hangs up under it.
+            let _ = PRIVATE_TASKS.insert(&tgid, &1, 0);
             None
         } else {
             match $map.reserve::<MetaEvent>(0) {
@@ -479,7 +498,7 @@ macro_rules! meta_init {
                         (&raw mut (*slot).exit_code).write(info.exit_code);
                         (&raw mut (*slot).ret).write(i64::from(private));
                         (&raw mut (*slot).tty_ptr).write(info.tty_ptr);
-                        if private {
+                        if private || tainted {
                             let comm = (&raw mut (*slot).comm).cast::<u64>();
                             // Keep LLVM from lowering the pair to memset on BPF.
                             comm.write_volatile(0);
@@ -521,6 +540,43 @@ pub fn on_exit(_ctx: TracePointContext) -> u32 {
     stat(STAT_EXIT);
     if let Some((entry, _slot)) = meta_init!(META, KIND_EXIT) {
         entry.submit(0);
+    }
+    0
+}
+
+// void release_task(struct task_struct *p)
+//
+// `p` is reaped. A thread group's leader goes last, with its pid still the group's: when a
+// thread other than the leader execs, the old leader is reaped under the thread's pid, and
+// the process, which lives on, keeps its mark.
+#[fentry(function = "release_task")]
+pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
+    let task: *const u8 = ctx.arg(0);
+    let tgid: u32 = kread(task, off(&OFF_TASK_TGID), 0u32);
+    if tgid != 0 && kread(task, off(&OFF_TASK_PID), 0u32) == tgid {
+        let _ = PRIVATE_TASKS.remove(&tgid);
+    }
+    0
+}
+
+// void wake_up_new_task(struct task_struct *p)
+//
+// The current task has made `p`, about to run for the first time. A child of a private
+// terminal's tree is private before it can exec or leave the terminal.
+#[fentry(function = "wake_up_new_task")]
+pub fn on_new_task(ctx: FEntryContext) -> u32 {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let child: *const u8 = ctx.arg(0);
+    let made: u32 = kread(child, off(&OFF_TASK_TGID), 0u32);
+    if made == 0 {
+        return 0;
+    }
+    if private_task(tgid) || private_tty(current_task_info().tty_ptr) {
+        let _ = PRIVATE_TASKS.insert(&made, &1, 0);
+    } else if made != tgid {
+        // A mark left by an earlier process of this number (its reaping went unseen while the
+        // hooks were replaced) is not this one's.
+        let _ = PRIVATE_TASKS.remove(&made);
     }
     0
 }
@@ -627,8 +683,8 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
     // Told to the daemon in the event (`ret` 1), ordered with it: the
     // kernel's decision, not one the daemon remakes from its own model.
     let is_private = private_tty(slave as u64)
-        || (parent_tty != 0
-            && private_tty(parent_tty)
+        || (((parent_tty != 0 && private_tty(parent_tty))
+            || private_task((bpf_get_current_pid_tgid() >> 32) as u32))
             && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_ok());
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     if let Some((entry, slot)) = meta_init!(META, KIND_CTTY) {

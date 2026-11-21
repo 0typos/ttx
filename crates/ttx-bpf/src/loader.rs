@@ -54,7 +54,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 16] = [
+pub const OFFSETS: [(&str, &str, &str); 17] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -65,6 +65,7 @@ pub const OFFSETS: [(&str, &str, &str); 16] = [
     ("OFF_TERMIOS_LFLAG", "ktermios", "c_lflag"),
     ("OFF_TASK_REAL_PARENT", "task_struct", "real_parent"),
     ("OFF_TASK_TGID", "task_struct", "tgid"),
+    ("OFF_TASK_PID", "task_struct", "pid"),
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
     ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
     ("OFF_SIG_PIDS", "signal_struct", "pids"),
@@ -98,6 +99,14 @@ const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
 const OWNERS_MAP: &str = "PTY_OWNERS";
+/// The processes of private terminals' trees: kept wherever the untracked set is.
+const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
+/// Mark a private tree's new children, and unmark a process when it is reaped. Added after
+/// the core set, like the hooks below.
+const TASK_HOOKS: [(&str, &str); 2] = [
+    ("on_new_task", "wake_up_new_task"),
+    ("on_task_reaped", "release_task"),
+];
 const OWNER_HOOK: (&str, &str) = ("on_pty_owner", "devpts_pty_new");
 const OUTPUT_HOOK: (&str, &str) = ("on_pty_output", "pty_write");
 
@@ -228,7 +237,10 @@ impl Capture {
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
-            for name in MAPS.into_iter().chain([UNTRACKED_MAP, OWNERS_MAP]) {
+            for name in MAPS
+                .into_iter()
+                .chain([UNTRACKED_MAP, OWNERS_MAP, PRIVATE_TASKS_MAP])
+            {
                 loader.map_pin_path(name, dir.join(name));
             }
         }
@@ -249,7 +261,7 @@ impl Capture {
                 pin_link(link, &link_pin(dir, prog))?;
             }
         }
-        for (prog, func) in FENTRIES {
+        for (prog, func) in FENTRIES.into_iter().chain(TASK_HOOKS) {
             let f: &mut FEntry = program(&mut ebpf, prog)?;
             f.load(func, &kbtf)
                 .map_err(|e| LoadError::Program(prog, e))?;
@@ -330,7 +342,9 @@ impl Capture {
 
     /// Pins added after the core set, needed to take over the current build.
     pub fn current_pins(pins: &Path) -> bool {
-        pins.join(OWNERS_MAP).exists() && link_pin(pins, OUTPUT_HOOK.0).exists()
+        pins.join(OWNERS_MAP).exists()
+            && link_pin(pins, OUTPUT_HOOK.0).exists()
+            && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
     }
 
     /// Removes every pin under `pins`, detaching the programs once no
@@ -346,7 +360,7 @@ impl Capture {
         // Keep inheriting privacy and retiring released keys while the
         // old programs are unpinned and their replacements attach.
         let mut lifecycle = Vec::new();
-        for name in ["on_ctty", "on_release"] {
+        for name in ["on_ctty", "on_release", TASK_HOOKS[0].0, TASK_HOOKS[1].0] {
             let path = link_pin(pins, name);
             if path.exists() {
                 lifecycle.push(PinnedLink::from_pin(path).map_err(|e| LoadError::Link(name, e))?);
@@ -366,7 +380,9 @@ impl Capture {
             .collect();
         if !keep_untracked {
             paths.push(pins.join(UNTRACKED_MAP));
+            paths.push(pins.join(PRIVATE_TASKS_MAP));
         }
+        paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
         paths.push(link_pin(pins, OUTPUT_HOOK.0));
@@ -535,12 +551,21 @@ mod tests {
         fs::write(dir.path().join("BYTES"), b"").expect("touch");
         let untracked = dir.path().join(UNTRACKED_MAP);
         fs::write(&untracked, b"private").expect("untracked state");
+        // The private processes are kept with the private terminals; their hooks are not.
+        let tasks = dir.path().join(PRIVATE_TASKS_MAP);
+        fs::write(&tasks, b"tree").expect("private tasks");
+        let hooks = TASK_HOOKS.map(|(p, _)| link_pin(dir.path(), p));
+        for hook in &hooks {
+            fs::write(hook, b"").expect("task hook");
+        }
         assert!(!Capture::pins_complete(dir.path()));
         Capture::remove_pins(dir.path(), true).expect("prepare replacement");
         assert!(!dir.path().join("BYTES").exists());
         assert_eq!(fs::read(&untracked).expect("untracked pin"), b"private");
+        assert_eq!(fs::read(&tasks).expect("private tasks pin"), b"tree");
+        assert!(hooks.iter().all(|hook| !hook.exists()));
         Capture::unload(dir.path()).expect("unload");
-        assert!(!untracked.exists());
+        assert!(!untracked.exists() && !tasks.exists());
     }
 
     #[test]
@@ -553,5 +578,13 @@ mod tests {
             fs::write(link_pin(dir.path(), p), b"").expect("touch link");
         }
         assert!(Capture::pins_complete(dir.path()));
+        // A set from before private processes were marked is complete, and not current.
+        fs::write(dir.path().join(OWNERS_MAP), b"").expect("owners");
+        fs::write(link_pin(dir.path(), OUTPUT_HOOK.0), b"").expect("output hook");
+        assert!(!Capture::current_pins(dir.path()));
+        for (hook, _) in TASK_HOOKS {
+            fs::write(link_pin(dir.path(), hook), b"").expect("task hook");
+        }
+        assert!(Capture::current_pins(dir.path()));
     }
 }
