@@ -33,7 +33,12 @@ main.shell { padding-block: 1rem; }
 @keyframes blink { to { opacity: 0; } }
 nav { display: flex; align-self: stretch; align-items: center; }
 nav a { align-self: stretch; }
-#drawer-toggle { white-space: nowrap; margin-inline: .4rem; }
+/* The session list opens from the left: its button is at the left edge, three bars and its key. */
+#drawer-toggle { display: inline-flex; align-items: center; gap: .35rem; min-height: 1.9rem; padding: .15rem .45rem; margin-inline-end: -.8rem; }
+#drawer-toggle svg { inline-size: 1.1rem; block-size: 1.1rem; }
+#drawer-toggle kbd { margin: 0; }
+#drawer-toggle[aria-expanded=true] { color: var(--cyan); border-color: var(--cyan); }
+.masthead:has(#dashboard-nav[hidden]) #drawer-toggle { display: none; }
 nav a { display: flex; align-items: center; gap: .4rem; padding-inline: .8rem; color: var(--muted); text-decoration: none; font: .86rem var(--mono); border-block-end: 2px solid transparent; }
 nav a:hover, nav a[aria-current] { color: var(--ink); }
 nav a[aria-current] { border-block-end-color: var(--cyan); }
