@@ -1,10 +1,11 @@
-//! Retention (decisions 13 and 30): raw segments over the size cap go,
+//! Retention (decisions 13, 27 and 30): raw segments over the size cap go,
 //! oldest first across every terminal, by the daemon's own copy's mtime (a
 //! spool names its segments as it likes). Protect the newest segment of
 //! writable observed recordings, open managed recordings, and legacy
-//! mirrors. Take only segments whose text the indexer has logged, unless the
-//! store is past the hard limit, when the oldest go anyway, marked
-//! unrendered. Each leaves `<segment id>.expired`, synced before the
+//! mirrors. The observed copy of a `ttx shell` that closed complete goes
+//! before all else. Otherwise take only segments whose text the indexer has
+//! logged, unless the store is past the hard limit, when the oldest go
+//! anyway, marked unrendered. Each leaves `<segment id>.expired`, synced before the
 //! segment and its index are removed; host segments are never taken.
 
 use std::collections::HashSet;
@@ -31,6 +32,8 @@ struct Candidate {
     bytes: u64,
     rendered: bool,
     newest: bool,
+    /// A `ttx shell` saved these bytes too, whole: the first to go.
+    copy: bool,
 }
 
 pub fn spawn(
@@ -45,8 +48,12 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("ttxd-retention".into())
         .spawn(move || {
+            let mut over = false;
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
+                // Read before the lock, and only when the last pass ended over the cap: the host
+                // segments only grow, and a stale read does no more than keep a copy a pass longer.
+                let owners = over.then(|| crate::delete::owners(&data));
                 // A mirror pass and an eviction wait for each other.
                 let _pass = mirror
                     .lock()
@@ -59,9 +66,10 @@ pub fn spawn(
                     (status.raw_cap_bytes, status.text_cap_bytes)
                 };
                 let mut raw_bytes = None;
-                match evict(&data, cap, now, &open, Some(&health)) {
+                match evict(&data, cap, now, &open, Some(&health), owners.as_ref()) {
                     Ok((gone, held)) => {
                         raw_bytes = Some(held);
+                        over = held > cap || !gone.is_empty();
                         let unrendered = gone.iter().filter(|(_, rendered)| !rendered).count();
                         if unrendered > 0 {
                             health.emit(
@@ -317,6 +325,7 @@ fn evict(
     now_ns: u128,
     open: &Mutex<HashSet<Id>>,
     health: Option<&crate::health::Health>,
+    owners: Option<&crate::delete::Owners>,
 ) -> std::io::Result<(Vec<(PathBuf, bool)>, u64)> {
     let mut held = 0u64;
     let mut candidates = Vec::new();
@@ -371,13 +380,21 @@ fn evict(
                 bytes,
                 rendered,
                 newest: i == newest,
+                copy: false,
             });
         }
     }
     if held <= cap {
         return Ok((Vec::new(), held));
     }
-    candidates.sort_by_key(|c| c.mtime);
+    // What is held twice goes before what is held once, indexed or not: the index never read it.
+    let twice = owners.map_or_else(HashSet::new, |o| saved_twice(data, &terminals, open, o));
+    for c in &mut candidates {
+        if c.seg.parent().is_some_and(|dir| twice.contains(dir)) {
+            (c.copy, c.rendered) = (true, true);
+        }
+    }
+    candidates.sort_by_key(|c| (!c.copy, c.mtime));
     // Past this, text not yet logged goes too, rather than the disk.
     let hard = cap.saturating_add(cap / 4);
     let mut out = Vec::new();
@@ -396,7 +413,12 @@ fn evict(
             {
                 continue;
             }
-            let why = if c.rendered {
+            let why = if c.copy {
+                format!(
+                    "retention at {now_ns}: over the raw cap of {cap} bytes, and its `ttx shell` \
+                     saved these bytes too\n"
+                )
+            } else if c.rendered {
                 format!("retention at {now_ns}: over the raw cap of {cap} bytes\n")
             } else {
                 format!("retention at {now_ns}: over the hard limit, before its text was logged\n")
@@ -407,6 +429,66 @@ fn evict(
         }
     }
     Ok((out, held))
+}
+
+/// Observed recordings a `ttx shell` also saved (DISCOVERY decision 27): the daemon's own owner
+/// records name one proxy for the terminal, by pid, boot and start, and that proxy's spool is
+/// bound by the daemon, closed with its final upload confirmed, and still holds all the raw it
+/// sent. An interrupted or thinned spool vouches for nothing, and its observed copy is kept as
+/// before. A spool that dropped frames under load says so in a gap frame and still closes
+/// complete: what it dropped is then in neither copy.
+fn saved_twice(
+    data: &Path,
+    terminals: &Path,
+    open: &Mutex<HashSet<Id>>,
+    owners: &crate::delete::Owners,
+) -> HashSet<PathBuf> {
+    let whole: Vec<(u32, owned::PrivateOwner)> = recordings(data)
+        .into_iter()
+        .filter(|dir| dir.parent() != Some(terminals) && tombstone::no_links(data, dir))
+        .filter(|dir| fs::read(dir.join(tombstone::PRIVATE_CLOSED)).is_ok_and(|m| m.is_empty()))
+        .filter(|dir| {
+            let names: Vec<PathBuf> = fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            let has = |ext: &str| {
+                names
+                    .iter()
+                    .any(|p| p.extension().is_some_and(|e| e == ext))
+            };
+            has("seg") && !has("expired")
+        })
+        .filter_map(|dir| {
+            let uid = dir.parent()?.file_name()?.to_str()?.parse().ok()?;
+            Some((uid, owned::private_owner(&dir).ok()??))
+        })
+        .collect();
+    if whole.is_empty() {
+        return HashSet::new();
+    }
+    owners
+        .iter()
+        .filter(|(_, records)| {
+            whole.iter().any(|(uid, owner)| {
+                records.iter().all(|o| {
+                    o.proxy_pid == owner.proxy.pid
+                        && o.boot_id == owner.boot
+                        // A pid is reused within a boot: only a record that knows the start counts.
+                        && o.proxy_start != 0
+                        && o.proxy_start == owner.proxy.start
+                        && crate::delete::sole(o, *uid)
+                })
+            })
+        })
+        .filter(|(id, _)| {
+            id.parse()
+                .is_ok_and(|id: Id| open.lock().is_ok_and(|ids| !ids.contains(&id)))
+        })
+        .map(|(id, _)| terminals.join(id))
+        .collect()
 }
 
 /// Mark a segment expired, then remove it and its index.
@@ -511,7 +593,7 @@ mod tests {
         rendered(data.path(), "A", "a2");
         // 400 held, cap 250: a1 and a2 go (rendered), a3 and b1 are newest.
         let open = Mutex::default();
-        let (gone, _) = evict(data.path(), 250, 7, &open, None).expect("evict");
+        let (gone, _) = evict(data.path(), 250, 7, &open, None, None).expect("evict");
         assert_eq!(
             gone,
             vec![(a.join("a1.seg"), true), (a.join("a2.seg"), true)]
@@ -520,7 +602,7 @@ mod tests {
         assert!(a.join("a3.seg").exists() && b.join("b1.seg").exists());
         // Under the cap: nothing more.
         assert!(
-            evict(data.path(), 250, 8, &open, None)
+            evict(data.path(), 250, 8, &open, None, None)
                 .expect("again")
                 .0
                 .is_empty()
@@ -534,14 +616,16 @@ mod tests {
         let open = Mutex::default();
         // No watermark: 300 held, cap 250, hard 312: nothing goes.
         assert!(
-            evict(data.path(), 250, 7, &open, None)
+            evict(data.path(), 250, 7, &open, None, None)
                 .expect("evict")
                 .0
                 .is_empty()
         );
         // Cap 200, hard 250: the oldest goes, marked unrendered.
         assert_eq!(
-            evict(data.path(), 200, 7, &open, None).expect("evict").0,
+            evict(data.path(), 200, 7, &open, None, None)
+                .expect("evict")
+                .0,
             vec![(a.join("a1.seg"), false)]
         );
         let why = fs::read_to_string(a.join("a1.expired")).expect("marker");
@@ -565,7 +649,7 @@ mod tests {
         fs::write(owned.join("only.seg"), [0; 100]).expect("owned segment");
         let open = Mutex::new(HashSet::from([active_id]));
 
-        let (gone, held) = evict(data.path(), 100, 7, &open, None).expect("evict");
+        let (gone, held) = evict(data.path(), 100, 7, &open, None, None).expect("evict");
         assert_eq!(gone, [(closed.join("only.seg"), true)]);
         assert_eq!(
             held, 200,
@@ -573,6 +657,67 @@ mod tests {
         );
         assert!(active.join("only.seg").exists());
         assert!(owned.join("only.seg").exists());
+    }
+
+    #[test]
+    fn a_closed_shells_observed_copy_goes_before_anything_held_once() {
+        // (closure marker, uid on the daemon's record, start on it, terminal open) -> the copy goes
+        let rows: [(&[u8], u32, u64, bool, bool); 5] = [
+            (b"", 1000, 77, false, true),
+            (tombstone::PRIVATE_INTERRUPTED, 1000, 77, false, false),
+            (b"", 1001, 77, false, false),
+            // A record that never learnt the proxy's start could be an earlier process at that pid.
+            (b"", 1000, 0, false, false),
+            (b"", 1000, 77, true, false),
+        ];
+        for (closure, uid, start, live, copy_goes) in rows {
+            let data = tempfile::tempdir().expect("tempdir");
+            let root = data.path();
+            let (older, twin) = (Id::from_u128(1), Id::from_u128(2));
+            let once = recording(root, &older.to_string(), &["only"], 100);
+            rendered(root, &older.to_string(), "only");
+            // Newer than what is held once, and never indexed: it would be the last to go.
+            let copy = recording(root, &twin.to_string(), &["zero", "only"], 50);
+            let spool = root.join("owned/1000").join(Id::from_u128(3).to_string());
+            fs::create_dir_all(&spool).expect("owned recording");
+            fs::write(spool.join("only.seg"), [0; 100]).expect("owned segment");
+            fs::write(spool.join(".private-owner"), "boot-1 4242 77\n").expect("binding");
+            fs::write(spool.join(tombstone::PRIVATE_CLOSED), closure).expect("closure");
+            // The daemon's own record of whose proxy the copy's terminal belonged to.
+            let owners = crate::delete::Owners::from([(
+                twin.to_string(),
+                vec![ttx_frame::v1::Owner {
+                    id: twin.to_bytes().to_vec(),
+                    uids: vec![uid],
+                    how: "exec".into(),
+                    proxy_pid: 4242,
+                    proxy_start: start,
+                    boot_id: "boot-1".into(),
+                }],
+            )]);
+            let open = Mutex::new(if live {
+                HashSet::from([twin])
+            } else {
+                HashSet::new()
+            });
+
+            let (gone, _) = evict(root, 250, 7, &open, None, Some(&owners)).expect("evict");
+            let want = if copy_goes {
+                copy.join("zero.seg")
+            } else {
+                once.join("only.seg")
+            };
+            assert_eq!(
+                gone,
+                [(want, true)],
+                "{closure:?} uid {uid} start {start} live {live}"
+            );
+            assert!(spool.join("only.seg").exists());
+            if copy_goes {
+                let why = fs::read_to_string(copy.join("zero.expired")).expect("marker");
+                assert!(why.contains("saved these bytes too"), "{why}");
+            }
+        }
     }
 
     #[test]
@@ -594,7 +739,12 @@ mod tests {
             .expect("binding");
         }
         let open = Mutex::default();
-        assert!(evict(root, 170, 7, &open, None).expect("scan").0.is_empty());
+        assert!(
+            evict(root, 170, 7, &open, None, None)
+                .expect("scan")
+                .0
+                .is_empty()
+        );
         assert!(closed.join(tombstone::PRIVATE_CLOSED).is_file());
         assert!(!active.join(tombstone::PRIVATE_CLOSED).exists());
 
@@ -605,7 +755,7 @@ mod tests {
             fs::create_dir_all(&text).expect("text directory");
             fs::write(text.join(tombstone::RENDERED), "only.seg").expect("watermark");
         }
-        let (gone, held) = evict(root, 170, 8, &open, None).expect("evict");
+        let (gone, held) = evict(root, 170, 8, &open, None, None).expect("evict");
         assert_eq!(gone, [(closed.join("only.seg"), true)]);
         assert_eq!(held, 100);
         assert!(closed.join("only.expired").is_file());

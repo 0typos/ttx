@@ -131,6 +131,14 @@ actual disk usage higher. Above 125% of the raw target, the daemon can
 expire eligible raw segments before their text is indexed. Lowering a
 target may permanently remove old history or replay data.
 
+A `ttx shell` is held twice: its own recording and the daemon's observed
+copy of the same terminal. Once the shell has exited and the daemon has its
+final upload, the observed copy is the first raw to expire when the store is
+over its raw target. Under the target both are kept. A shell killed before
+that, or one still running when its own recording was thinned, keeps its
+observed copy to the hard limit. A shell that dropped output under load
+marks the gap in its recording; the observed copy is not kept to fill it.
+
 If your disk can spare about 30 GiB plus headroom, one starting point is
 `--raw-cap 10G --text-cap 20G`. Measure usage after normal work before
 increasing either target. Larger raw limits retain more asciinema replay.

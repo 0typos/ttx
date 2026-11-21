@@ -466,8 +466,9 @@ fn one(
     }
     // The daemon also observes every `ttx shell`'s inner pty: the proxy's
     // spool is that recording, and this copy is left out of the index. The
-    // match rests on the spool's say-so, so retention gives the copy no
-    // watermark: its raw goes only at the hard limit.
+    // match here rests on the spool's say-so, so it gives the copy no
+    // watermark; retention expires the copy first only on the daemon's own
+    // records of who owned the terminal.
     if observed
         && let Some(boot) = host.boots.get(&id)
         && let Some(writer) = ingest::first_master_writer(&segments[..segments.len().min(1)])
