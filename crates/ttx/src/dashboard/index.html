@@ -65,6 +65,7 @@
   <section id="unlock" aria-labelledby="unlock-title">
     <h1 id="unlock-title">Unlock your dashboard</h1>
     <p>Approve access from a local terminal. Your sudo password stays there.</p>
+    <button id="key-sign-in" type="button" hidden>Sign in with security key</button>
     <button id="sign-in" type="button">Start sign-in</button>
     <div id="approval" hidden>
       <label for="approval-command">Run this command in your terminal</label>
@@ -79,6 +80,10 @@
   </section>
   <div id="dashboard" hidden>
     <p id="report-error" class="error" role="alert" hidden></p>
+    <p id="enrol" hidden>
+      <button id="enrol-button" class="secondary" type="button">Register security key</button>
+      <span id="enrol-status" class="meta" role="status"></span>
+    </p>
     <section class="view" id="session-list" aria-labelledby="session-title">
       <h1 id="session-title" class="visually-hidden" tabindex="-1">Terminal sessions</h1>
         <div class="workspace">

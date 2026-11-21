@@ -2,6 +2,7 @@
 
 mod history;
 mod login;
+mod passkey;
 
 use std::future::IntoFuture;
 use std::net::Ipv4Addr;
@@ -32,6 +33,9 @@ struct Dashboard {
     port: u16,
     launcher: String,
     logins: Arc<Mutex<login::Logins>>,
+    /// Security keys and the sessions kept on disk, where the dashboard has
+    /// one public origin for them to belong to.
+    keys: Option<(passkey::Verifier, passkey::Store)>,
     requests: tokio::sync::Semaphore,
     command_epoch: AtomicU64,
     sockets: Arc<tokio::sync::Semaphore>,
@@ -41,8 +45,7 @@ struct Dashboard {
 
 /// Approve a browser session through its root-only local socket.
 pub fn approve(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str =
-        "usage: sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>]";
+    const USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>] [--enroll KEY-NAME]";
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
@@ -53,7 +56,7 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!(USAGE);
     };
     let mut options = rest;
-    let (mut scope, mut control) = (login::Scope::Monitor, None);
+    let (mut scope, mut control, mut enrol) = (login::Scope::Monitor, None, None);
     loop {
         match options {
             [] => break,
@@ -70,13 +73,27 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
                 ));
                 options = rest;
             }
+            // Leave to register one security key, which then signs in with this scope.
+            [option, name, rest @ ..] if option == "--enroll" && enrol.is_none() => {
+                anyhow::ensure!(
+                    passkey::named(name),
+                    "a key's name is 1 to 32 lowercase letters, digits and hyphens"
+                );
+                enrol = Some(name.as_str());
+                options = rest;
+            }
             _ => anyhow::bail!(USAGE),
         }
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(login::confirm(code, scope, control.map(|(_, id)| id)))?;
+        .block_on(login::confirm(
+            code,
+            scope,
+            control.map(|(_, id)| id),
+            enrol,
+        ))?;
     println!(
         "Approved dashboard login {code} for {}{}.",
         if scope == login::Scope::Manage {
@@ -88,6 +105,73 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
             ", and for 15 minutes to type into {terminal}"
         ))
     );
+    if let Some(name) = enrol {
+        println!("That browser may register the security key {name} in the next 5 minutes.");
+    }
+    Ok(())
+}
+
+/// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
+/// list and end what is kept on disk, for every origin a dashboard has served.
+fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str =
+        "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]";
+    // SAFETY: geteuid has no preconditions.
+    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
+    let stores = passkey::Store::all(std::path::Path::new(passkey::STATE));
+    let scope = login::Scope::as_str;
+    let ago = |then: u64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        match now.saturating_sub(then) {
+            secs if secs < 120 => format!("{secs} s ago"),
+            secs if secs < 7200 => format!("{} min ago", secs / 60),
+            secs => format!("{} h ago", secs / 3600),
+        }
+    };
+    match (verb, args) {
+        ("sessions", []) => {
+            for (host, store) in &stores {
+                for session in store.sessions_now() {
+                    println!(
+                        "{host}  {}  {:<7}  used {:<10}  begun {:<10}  {}",
+                        session.id,
+                        scope(session.scope),
+                        ago(session.last_seen),
+                        ago(session.created),
+                        session.how
+                    );
+                }
+            }
+        }
+        ("revoke", [id]) => {
+            let ended: usize = stores.iter().map(|(_, store)| store.revoke(id)).sum();
+            anyhow::ensure!(ended > 0 || id == "all", "no session {id}");
+            println!("ended {ended} sessions");
+        }
+        ("passkeys", []) => {
+            for (host, store) in &stores {
+                for key in store.list() {
+                    println!(
+                        "{host}  {:<32}  {:<7}  registered {}",
+                        key.name,
+                        scope(key.scope),
+                        ago(key.created)
+                    );
+                }
+            }
+        }
+        ("passkeys", [remove, name]) if remove == "remove" => {
+            let removed = stores
+                .iter()
+                .filter(|(_, store)| store.remove(name).is_ok())
+                .count();
+            anyhow::ensure!(removed > 0, "no security key {name}");
+            println!("removed {name}; sessions it began last until they end or are revoked");
+        }
+        _ => anyhow::bail!(USAGE),
+    }
     Ok(())
 }
 
@@ -124,9 +208,12 @@ fn listen(mut args: &[String]) -> anyhow::Result<(u16, Option<String>)> {
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     match args {
         [verb, rest @ ..] if verb == "approve" => return approve(rest),
+        [verb, rest @ ..] if matches!(verb.as_str(), "sessions" | "revoke" | "passkeys") => {
+            return kept(verb, rest);
+        }
         [help] if help == "--help" => {
             println!(
-                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>]"
+                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME] | sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>] [--enroll KEY-NAME]"
             );
             return Ok(());
         }
@@ -158,12 +245,24 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         let logins = Arc::new(Mutex::new(login::Logins::default()));
         tokio::spawn(login::serve(approvals, port, Arc::clone(&logins)));
         eprintln!("Open {origin}");
+        // A security key signs in to one origin, and a session kept on disk
+        // belongs to one: a dashboard on a loopback port of the day has neither.
+        let keys = passkey::Verifier::new(&origin).and_then(|site| {
+            match passkey::Store::open(std::path::Path::new(passkey::STATE), site.host()) {
+                Ok(store) => Some((site, store)),
+                Err(error) => {
+                    eprintln!("ttx: no security keys or lasting sessions: {error}");
+                    None
+                }
+            }
+        });
         let state = Arc::new(Dashboard {
             host,
             origin,
             port,
             launcher,
             logins,
+            keys,
             command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(4),
             sockets: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -220,6 +319,10 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/commands/{id}/{*recording}", get(command))
         .route("/api/login", post(begin_login))
         .route("/api/login/{code}", post(check_login))
+        .route("/api/passkey/begin", post(passkey_begin))
+        .route("/api/passkey/finish", post(passkey_finish))
+        .route("/api/passkey/enrol/begin", post(enrol_begin))
+        .route("/api/passkey/enrol", post(enrol_finish))
         .route("/api/logout", post(end_login))
         .route("/api/retention", post(retention))
         .route("/api/label", post(label))
@@ -270,13 +373,25 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     let Ok(_request) = state.requests.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    if path == "/api/login" || path.starts_with("/api/login/") {
+    // Signing in, by a code or a key, is what one does before having a session.
+    if path == "/api/login"
+        || path.starts_with("/api/login/")
+        || path == "/api/passkey/begin"
+        || path == "/api/passkey/finish"
+    {
         return next.run(request).await;
     }
     let scope = state.scope(access(headers));
     // Typing into a terminal is its own leave, which neither scope implies.
     if scope.is_some() && path == "/api/send" {
         return match state.controlling(access(headers)) {
+            Some(_) => next.run(request).await,
+            None => StatusCode::FORBIDDEN.into_response(),
+        };
+    }
+    // Registering a key takes its own leave too, given with the approval.
+    if scope.is_some() && path.starts_with("/api/passkey/enrol") {
+        return match state.enrolling(access(headers)) {
             Some(_) => next.run(request).await,
             None => StatusCode::FORBIDDEN.into_response(),
         };
@@ -320,22 +435,35 @@ async fn check_login(
     Path(code): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> Reply {
-    let scope = state
-        .logins
-        .lock()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dashboard login unavailable".into(),
-            )
-        })?
-        .pending(&code, access(&headers), Instant::now())
+    let unavailable = || {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "dashboard login unavailable".to_owned(),
+        )
+    };
+    let secret = access(&headers);
+    let mut logins = state.logins.lock().map_err(|_| unavailable())?;
+    let scope = logins
+        .pending(&code, secret, Instant::now())
         .ok_or_else(|| {
             (
                 StatusCode::UNAUTHORIZED,
                 "dashboard login expired or invalid".into(),
             )
         })?;
+    // Where sessions are kept on disk, an approved one begins there, once.
+    if let Some((_, store)) = &state.keys
+        && let Some((scope, approver)) = logins.keep(&code, secret, Instant::now())
+    {
+        let how = approver.map_or_else(
+            || "approved by root".to_owned(),
+            |uid| format!("approved by login uid {uid}"),
+        );
+        store
+            .begin(secret, scope, &how)
+            .map_err(|_| unavailable())?;
+        logins.kept(&code);
+    }
     Ok(Json(
         json!({"approved": scope.is_some(), "manage": scope == Some(login::Scope::Manage)}),
     ))
@@ -352,7 +480,135 @@ async fn end_login(State(state): State<Arc<Dashboard>>, headers: axum::http::Hea
             )
         })?
         .end(access(&headers));
+    if let Some((_, store)) = &state.keys {
+        store.end(access(&headers));
+    }
     Ok(Json(json!({})))
+}
+
+/// Start a sign-in with a security key: a challenge, and the keys that may answer it.
+async fn passkey_begin(State(state): State<Arc<Dashboard>>) -> Reply {
+    let Some((site, store)) = &state.keys else {
+        return Ok(Json(json!({ "credentials": [] })));
+    };
+    let challenge = site
+        .challenge(passkey::For::SigningIn)
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no challenge".to_owned()))?;
+    let credentials: Vec<_> = store
+        .list()
+        .iter()
+        .map(|key| passkey::encode(&key.id))
+        .collect();
+    Ok(Json(
+        json!({ "challenge": challenge, "host": site.host(), "credentials": credentials }),
+    ))
+}
+
+/// Finish a sign-in with a security key. One answer for every way it can fail.
+async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Value>) -> Reply {
+    let refused = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            "the security key was not accepted".to_owned(),
+        )
+    };
+    let part = |name: &str| form[name].as_str().and_then(passkey::decode);
+    let signed_in = || {
+        let (site, store) = state.keys.as_ref()?;
+        let id = part("id")?;
+        let key = store.list().into_iter().find(|key| key.id == id)?;
+        let verified = site.signed_in(
+            &key,
+            &part("client")?,
+            &part("authenticator")?,
+            &part("signature")?,
+        )?;
+        // A touch alone reads. A touch with the key's own PIN or fingerprint
+        // may do what the key was registered for.
+        let scope = if verified {
+            key.scope
+        } else {
+            login::Scope::Monitor
+        };
+        let secret: String = site
+            .random::<32>()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        store
+            .begin(
+                secret.as_bytes(),
+                scope,
+                &format!("security key {}", key.name),
+            )
+            .ok()?;
+        Some(json!({ "secret": secret, "manage": scope == login::Scope::Manage }))
+    };
+    signed_in().map(Json).ok_or_else(refused)
+}
+
+/// Start registering a security key, for a session approved to.
+async fn enrol_begin(State(state): State<Arc<Dashboard>>, headers: axum::http::HeaderMap) -> Reply {
+    let unavailable = || {
+        (
+            StatusCode::CONFLICT,
+            "security keys need a public origin".to_owned(),
+        )
+    };
+    let (site, store) = state.keys.as_ref().ok_or_else(unavailable)?;
+    let (name, _) = state.enrolling(access(&headers)).ok_or((
+        StatusCode::FORBIDDEN,
+        "no leave to register a key".to_owned(),
+    ))?;
+    let made = site
+        .challenge(passkey::For::Enrolling)
+        .zip(site.random::<16>())
+        .ok_or_else(unavailable)?;
+    let known: Vec<_> = store
+        .list()
+        .iter()
+        .map(|key| passkey::encode(&key.id))
+        .collect();
+    Ok(Json(json!({
+        "challenge": made.0, "host": site.host(), "name": name,
+        "user": passkey::encode(&made.1), "exclude": known,
+    })))
+}
+
+/// Keep the security key a session was approved to register.
+async fn enrol_finish(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
+    let refused = |why: &str| (StatusCode::BAD_REQUEST, why.to_owned());
+    let (site, store) = state
+        .keys
+        .as_ref()
+        .ok_or_else(|| refused("security keys need a public origin"))?;
+    let (name, scope) = state.enrolling(access(&headers)).ok_or((
+        StatusCode::FORBIDDEN,
+        "no leave to register a key".to_owned(),
+    ))?;
+    let part = |name: &str| form[name].as_str().and_then(passkey::decode);
+    let key = part("client")
+        .zip(part("authenticator"))
+        .and_then(|(client, authenticator)| site.enrolled(&name, scope, &client, &authenticator))
+        .ok_or_else(|| {
+            refused("that key was not accepted: it must be a hardware key that does not sync")
+        })?;
+    store.enrol(&key).map_err(|error| {
+        refused(if error.kind() == std::io::ErrorKind::AlreadyExists {
+            "a key is registered under that name already"
+        } else {
+            "that key could not be registered: it may be registered already"
+        })
+    })?;
+    // Used up only once a key is kept, so a slip with the key can be tried again.
+    if let Ok(mut logins) = state.logins.lock() {
+        logins.take_enrol(access(&headers), Instant::now());
+    }
+    Ok(Json(json!({ "name": name })))
 }
 
 impl Dashboard {
@@ -361,9 +617,18 @@ impl Dashboard {
         self.logins.lock().ok()?.controlling(secret, Instant::now())
     }
 
-    /// Recheck the capability against the launcher’s current login records.
+    /// The name this session may register a security key under now, if any.
+    fn enrolling(&self, secret: &[u8]) -> Option<(String, login::Scope)> {
+        self.logins.lock().ok()?.enrolling(secret, Instant::now())
+    }
+
+    /// What the holder of `secret` may do now. Where sessions are kept on
+    /// disk that record is what stands, so one revoked there is over at once.
     fn scope(&self, secret: &[u8]) -> Option<login::Scope> {
-        self.logins.lock().ok()?.authorized(secret, Instant::now())
+        match &self.keys {
+            Some((_, store)) => store.scope(secret),
+            None => self.logins.lock().ok()?.authorized(secret, Instant::now()),
+        }
     }
 }
 
@@ -437,6 +702,7 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             );
         // The terminal this session may type into, how long for, and its next send's number.
         let mut report = report;
+        report["enrol"] = json!(state.enrolling(secret.as_bytes()).map(|(name, _)| name));
         report["control"] = state
             .controlling(secret.as_bytes())
             .map_or(Value::Null, |leave| {
@@ -946,6 +1212,7 @@ mod tests {
             port: 3000,
             launcher: "sudo ttx approve".into(),
             logins: Arc::new(Mutex::new(logins)),
+            keys: None,
             command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(1),
             sockets: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1018,6 +1285,35 @@ mod tests {
                 &manage,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            // A security key sign-in starts with no session; registering one takes leave.
+            (
+                "127.0.0.1:3000",
+                "/api/passkey/begin",
+                "",
+                Some("http://127.0.0.1:3000"),
+                StatusCode::OK,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/passkey/finish",
+                "",
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/passkey/enrol/begin",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/passkey/enrol",
+                "",
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNAUTHORIZED,
             ),
             // Typing into a terminal takes its own leave, which managing does not give
             // and a monitoring viewer may hold.
@@ -1097,6 +1393,163 @@ mod tests {
         }
     }
 
+    /// Post JSON to a dashboard served at its public origin, as a browser there would.
+    async fn post(app: &Router, path: &str, secret: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .uri(path)
+            .method(Method::POST)
+            .header(header::HOST, "ttx.example.net")
+            .header(header::ORIGIN, "https://ttx.example.net")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-ttx-access", secret)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_security_key_signs_in_by_what_it_proved_and_kept_sessions_end_when_revoked() {
+        use passkey::testing::{AT, Key, UP, UV, client};
+        const ORIGIN: &str = "https://ttx.example.net";
+        let kept = tempfile::tempdir().unwrap();
+        let site = passkey::Verifier::new(ORIGIN).unwrap();
+        let store = passkey::Store::open(kept.path(), site.host()).unwrap();
+        let now = Instant::now();
+        let mut logins = login::Logins::default();
+        let (code, by_code) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&code, login::Scope::Monitor, None, now));
+        logins.note(&code, Some(1000), Some("yubikey".into()), now);
+        let state = Arc::new(Dashboard {
+            host: "ttx.example.net".into(),
+            origin: ORIGIN.into(),
+            port: 3000,
+            launcher: "sudo ttx approve".into(),
+            logins: Arc::new(Mutex::new(logins)),
+            keys: Some((site, store)),
+            command_epoch: AtomicU64::new(0),
+            requests: tokio::sync::Semaphore::new(4),
+            sockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            lives: Arc::new(tokio::sync::Semaphore::new(1)),
+            replays: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        let app = router(Arc::clone(&state));
+        let store = &state.keys.as_ref().unwrap().1;
+        // A monitoring session is told no on a change; none at all is not let in.
+        let may_change = |secret: String| {
+            let app = app.clone();
+            async move { post(&app, "/api/retention", &secret, json!({})).await.0 }
+        };
+
+        // The code that was approved begins a session on disk when its browser asks, once.
+        assert_eq!(may_change(by_code.clone()).await, StatusCode::UNAUTHORIZED);
+        let asked = post(&app, &format!("/api/login/{code}"), &by_code, json!({})).await;
+        assert_eq!(asked.1["approved"], true);
+        assert_eq!(may_change(by_code.clone()).await, StatusCode::FORBIDDEN);
+
+        // That session may register one key, under the name its approval gave.
+        let key = Key::new();
+        let begin = post(&app, "/api/passkey/enrol/begin", &by_code, json!({}))
+            .await
+            .1;
+        let said = client(
+            "webauthn.create",
+            begin["challenge"].as_str().unwrap(),
+            ORIGIN,
+        );
+        let made = json!({
+            "client": passkey::encode(&said),
+            "authenticator": passkey::encode(&key.created("ttx.example.net", UP | AT)),
+        });
+        assert_eq!(
+            post(&app, "/api/passkey/enrol", &by_code, made.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&app, "/api/passkey/enrol", &by_code, made).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(store.list().len(), 1);
+        // The key was registered by a monitoring approval: make it one that may manage.
+        store.remove("yubikey").unwrap();
+        let mut managing = passkey::Passkey {
+            name: "yubikey".into(),
+            id: key.id.clone(),
+            key: key.point().to_vec(),
+            scope: login::Scope::Manage,
+            created: 1,
+        };
+        store.enrol(&managing).unwrap();
+        managing.name = "other".into();
+
+        let sign_in = |flags: u8| {
+            let app = app.clone();
+            let key = &key;
+            async move {
+                let begin = post(&app, "/api/passkey/begin", "", json!({})).await.1;
+                assert_eq!(begin["credentials"][0], passkey::encode(&key.id));
+                let said = client("webauthn.get", begin["challenge"].as_str().unwrap(), ORIGIN);
+                let data = key.data("ttx.example.net", flags);
+                let answer = json!({
+                    "id": passkey::encode(&key.id), "client": passkey::encode(&said),
+                    "authenticator": passkey::encode(&data),
+                    "signature": passkey::encode(&key.sign(&data, &said)),
+                });
+                (
+                    post(&app, "/api/passkey/finish", "", answer.clone()).await,
+                    answer,
+                )
+            }
+        };
+        // A touch alone reads, whatever the key was registered for.
+        let ((status, touched), answer) = sign_in(UP).await;
+        assert_eq!(
+            (status, &touched["manage"]),
+            (StatusCode::OK, &json!(false))
+        );
+        let touched = touched["secret"].as_str().unwrap().to_owned();
+        assert_eq!(may_change(touched.clone()).await, StatusCode::FORBIDDEN);
+        // The same answer again signs nobody in.
+        assert_eq!(
+            post(&app, "/api/passkey/finish", "", answer).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // A touch with the key's own check of its user may manage.
+        let ((status, verified), _) = sign_in(UP | UV).await;
+        assert_eq!(
+            (status, &verified["manage"]),
+            (StatusCode::OK, &json!(true))
+        );
+        let verified = verified["secret"].as_str().unwrap().to_owned();
+        assert_eq!(may_change(verified.clone()).await, StatusCode::BAD_REQUEST);
+        // No user present, and a key nobody registered, are refused the same way.
+        assert_eq!(sign_in(0).await.0.0, StatusCode::UNAUTHORIZED);
+        let bad = json!({"id": passkey::encode(b"unknown"), "client": "", "authenticator": "", "signature": ""});
+        assert_eq!(
+            post(&app, "/api/passkey/finish", "", bad).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Revoked on disk, every session is over at its next request, and asking
+        // about the approved code again does not bring one back.
+        assert_eq!(store.revoke("all"), 3);
+        for secret in [touched, verified, by_code.clone()] {
+            assert_eq!(may_change(secret).await, StatusCode::UNAUTHORIZED);
+        }
+        let again = post(&app, &format!("/api/login/{code}"), &by_code, json!({})).await;
+        assert_eq!(again.1["approved"], true);
+        assert_eq!(may_change(by_code).await, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn event_stream_requires_origin_and_live_approval() {
         use futures_util::{SinkExt, StreamExt};
@@ -1117,6 +1570,7 @@ mod tests {
             port: addr.port(),
             launcher: "sudo ttx approve".into(),
             logins: Arc::new(Mutex::new(logins)),
+            keys: None,
             command_epoch: AtomicU64::new(0),
             requests: tokio::sync::Semaphore::new(1),
             sockets: Arc::new(tokio::sync::Semaphore::new(2)),

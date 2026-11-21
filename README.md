@@ -135,7 +135,7 @@ Open the printed loopback URL and click **Start sign-in**. Copy and run
 `sudo ttx approve CODE` from the dashboard. It grants read-only monitoring
 by default. Add `--manage-retention` to allow retention changes.
 The code expires after two minutes. The browser stores the approved session
-for page reloads for up to eight hours. Browser tab duplication or restore
+for page reloads for up to eight hours (longer under `--origin`, below). Browser tab duplication or restore
 can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
 the launcher ends all its sessions.
 
@@ -201,6 +201,23 @@ takes a new sign-in. Whatever applies to `ttx send` applies here, and
 for an ordinary terminal that includes its dangers: a browser with this
 leave types as the terminal's user, and with a recent `sudo` there can
 become root. Give it for terminals you would hand your keyboard to.
+
+A dashboard served under one public name (`--origin`) can be signed in to
+with a security key, and keeps its sessions across a restart. Register a
+key once from a browser signed in by code: approve it with
+`sudo ttx approve CODE --enroll yubikey` (add `--manage-retention` for a
+key that may also manage), then press **Register security key** in the
+page within five minutes. After that **Sign in with security key** is a
+touch of the key. A touch alone reads; a key that also checked its PIN or
+fingerprint gets what it was registered for. Typing into a terminal is
+never given by a key, only by `--control`. Keys that report syncing
+between devices are refused. Under `--origin` every session, by key or by
+code, lasts a week, or a day without use, and outlives the launcher;
+`sudo ttx dashboard sessions` lists them, `sudo ttx dashboard revoke
+<id | all>` ends them at their next request, and `sudo ttx dashboard
+passkeys [remove NAME]` lists and removes keys (revoke a lost key's
+sessions as well). All of it is kept under `/var/lib/ttx-dashboard`, one
+small root-only file each.
 
 To reach it from another device, put a TLS reverse proxy in front and name
 the address it serves: `sudo ttx dashboard --port 18792 --origin

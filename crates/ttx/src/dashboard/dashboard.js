@@ -1085,6 +1085,7 @@ function lock(message = "") {
   latest = baseline = null;
   dirty = false;
   byId("sign-in").disabled = false;
+  offerKey();
   try { sessionStorage.removeItem(sessionKey); } catch {}
   clearTimeout(reconnect);
   socket?.close();
@@ -1134,7 +1135,10 @@ function connect() {
   });
   connection.addEventListener("message", ({ data }) => {
     if (socket !== connection || !key) return;
-    const { manage, report, error, control: leave } = JSON.parse(data);
+    const { manage, report, error, control: leave, enrol } = JSON.parse(data);
+    // Leave to register a security key, under the name the approval gave it.
+    byId("enrol").hidden = !enrol;
+    if (enrol) byId("enrol-button").textContent = `Register security key “${enrol}”`;
     socketDelay = 1000;
     manageRetention = manage;
     control = leave ?? null;
@@ -1578,6 +1582,66 @@ function stopReplay(recording) {
   if (replay === state) wantReplay(replays.keys().next().value);
 }
 
+// What a security key signs and returns is bytes; they travel as unpadded URL-safe base64.
+const bytesOut = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const bytesIn = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), char => char.charCodeAt(0));
+const posted = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+// Offer the security key where this dashboard has any registered and the browser can use one.
+async function offerKey() {
+  if (!window.PublicKeyCredential) return;
+  try {
+    byId("key-sign-in").hidden = !(await api("/api/passkey/begin", { method: "POST" })).credentials.length;
+  } catch {
+    // A busy server says nothing about which keys there are: leave the button as it was.
+  }
+}
+
+byId("key-sign-in").addEventListener("click", async () => {
+  if (key) return;
+  label("unlock-error", "");
+  try {
+    const begin = await api("/api/passkey/begin", { method: "POST" });
+    const used = await navigator.credentials.get({ publicKey: {
+      challenge: bytesIn(begin.challenge), rpId: begin.host, userVerification: "preferred", timeout: 100000,
+      allowCredentials: begin.credentials.map(id => ({ type: "public-key", id: bytesIn(id) })),
+    } });
+    const result = await api("/api/passkey/finish", posted({
+      id: bytesOut(used.rawId), client: bytesOut(used.response.clientDataJSON),
+      authenticator: bytesOut(used.response.authenticatorData), signature: bytesOut(used.response.signature),
+    }));
+    key = result.secret;
+    focusAfterSignIn = true;
+    try { sessionStorage.setItem(sessionKey, key); } catch {}
+    connect();
+  } catch (error) {
+    label("unlock-error", error.name === "NotAllowedError" ? "The security key was not used." : error.message);
+  }
+});
+
+byId("enrol-button").addEventListener("click", async () => {
+  label("enrol-status", "");
+  try {
+    const begin = await api("/api/passkey/enrol/begin", { method: "POST" });
+    const made = await navigator.credentials.create({ publicKey: {
+      rp: { id: begin.host, name: "ttx dashboard" },
+      user: { id: bytesIn(begin.user), name: begin.name, displayName: begin.name },
+      challenge: bytesIn(begin.challenge), pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      // A key you hold, not one a password manager copies between devices.
+      authenticatorSelection: { authenticatorAttachment: "cross-platform", residentKey: "discouraged", userVerification: "preferred" },
+      attestation: "none", timeout: 100000,
+      excludeCredentials: begin.exclude.map(id => ({ type: "public-key", id: bytesIn(id) })),
+    } });
+    await api("/api/passkey/enrol", posted({
+      client: bytesOut(made.response.clientDataJSON), authenticator: bytesOut(made.response.getAuthenticatorData()),
+    }));
+    label("enrol-status", `Registered ${begin.name}. Next time, sign in with the security key.`);
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("enrol-status", error.name === "NotAllowedError" || error.name === "InvalidStateError" ? "The security key was not registered." : error.message);
+  }
+});
+
 byId("sign-in").addEventListener("click", async () => {
   if (key) return;
   const start = byId("sign-in");
@@ -1782,7 +1846,7 @@ window.addEventListener("pageshow", (event) => { if (event.persisted) connect();
 // The header wraps on narrow screens, and the session view and scroll offsets are sized from it.
 new ResizeObserver(([entry]) => document.documentElement.style.setProperty("--header-offset", `${entry.target.offsetHeight}px`))
   .observe(document.querySelector(".app-header"));
-if (key) connect();
+if (key) connect(); else offerKey();
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!manageRetention || save.disabled || busy) return;

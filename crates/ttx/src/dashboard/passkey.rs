@@ -1,0 +1,768 @@
+//! Sign-in with a security key, and the sessions that outlive a restart.
+//!
+//! Only what this dashboard needs of WebAuthn: one origin, ES256 keys,
+//! no attestation. The browser hands over the authenticator's own bytes
+//! (`getAuthenticatorData()`), so nothing here parses CBOR beyond matching
+//! the one shape a P-256 public key has.
+//!
+//! State is one small root-only file per passkey and per session, under a
+//! directory named for the origin's host. A file is written once: enrolling
+//! or signing in creates one, revoking removes it, and a session's last use
+//! is its file's modification time. So the dashboard and the command line
+//! never rewrite each other's work.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::rand::SecureRandom;
+use ring::{digest, hmac, rand, signature};
+
+use super::login::Scope;
+
+/// Where every dashboard's passkeys and sessions live, one directory a host.
+pub const STATE: &str = "/var/lib/ttx-dashboard";
+/// How long a challenge may wait for the key to be touched.
+const CHALLENGE: u64 = 120;
+/// A session ends this long after it began, or this long after its last use.
+const LONGEST: u64 = 7 * 24 * 3600;
+const IDLE: u64 = 24 * 3600;
+
+/// User present, user verified, backup eligible, attested credential data, extension data.
+const UP: u8 = 0x01;
+const UV: u8 = 0x04;
+const BE: u8 = 0x08;
+const AT: u8 = 0x40;
+const ED: u8 = 0x80;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+pub fn encode(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(text).ok()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    (text.len() % 2 == 0)
+        .then(|| {
+            (0..text.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+                .collect()
+        })
+        .flatten()
+}
+
+/// A registered security key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Passkey {
+    pub name: String,
+    pub id: Vec<u8>,
+    /// The P-256 public key as an uncompressed point: 4, x, y.
+    pub key: Vec<u8>,
+    /// What a sign-in that also verified its user (a PIN or fingerprint) may do.
+    pub scope: Scope,
+    pub created: u64,
+}
+
+/// A name for a passkey that is also a safe file name.
+pub fn named(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+}
+
+/// Checks ceremonies for one origin. The key that signs challenges is made
+/// at start: a challenge does not outlive the process, and none is stored,
+/// so no flood of requests can push out a sign-in that is under way.
+pub struct Verifier {
+    origin: String,
+    host: String,
+    key: hmac::Key,
+    random: rand::SystemRandom,
+    /// Challenges are timed from here, so a stepped wall clock changes nothing.
+    started: std::time::Instant,
+    /// Challenges that have signed someone in, until their time is up: one
+    /// answer signs in once. Only a valid signature adds one.
+    used: std::sync::Mutex<Vec<(Vec<u8>, u64)>>,
+}
+
+/// Which ceremony a challenge was issued for: one is no good for the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum For {
+    Enrolling = 1,
+    SigningIn = 2,
+}
+
+impl Verifier {
+    pub fn new(origin: &str) -> Option<Verifier> {
+        let host = origin.strip_prefix("https://")?;
+        let random = rand::SystemRandom::new();
+        let key = hmac::Key::generate(hmac::HMAC_SHA256, &random).ok()?;
+        Some(Verifier {
+            origin: origin.to_owned(),
+            host: host.to_owned(),
+            key,
+            random,
+            started: std::time::Instant::now(),
+            used: std::sync::Mutex::default(),
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Seconds since this verifier was made.
+    fn clock(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// Random bytes, as a secret or a user handle.
+    pub fn random<const N: usize>(&self) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        self.random.fill(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// A challenge for the browser: a nonce and its last moment, signed.
+    pub fn challenge(&self, purpose: For) -> Option<String> {
+        self.challenge_at(purpose, self.clock())
+    }
+
+    fn challenge_at(&self, purpose: For, now: u64) -> Option<String> {
+        let mut body = self.random::<16>()?.to_vec();
+        body.extend((now + CHALLENGE).to_be_bytes());
+        let tag = hmac::sign(&self.key, &[&[purpose as u8][..], &body].concat());
+        body.extend(tag.as_ref());
+        Some(encode(&body))
+    }
+
+    /// Whether this process issued `challenge` for `purpose` and it has time left.
+    fn issued(&self, challenge: &str, purpose: For, now: u64) -> bool {
+        let Some(bytes) = decode(challenge) else {
+            return false;
+        };
+        let Some((body, tag)) = bytes.split_at_checked(24) else {
+            return false;
+        };
+        let until = u64::from_be_bytes(body[16..].try_into().unwrap_or_default());
+        now < until && hmac::verify(&self.key, &[&[purpose as u8][..], body].concat(), tag).is_ok()
+    }
+
+    /// What the browser says it did: the right kind of ceremony, for a
+    /// challenge of ours, on this origin and no other. The bytes are
+    /// hashed as they came; this only reads them.
+    fn client(&self, client_data: &[u8], kind: &str, purpose: For, now: u64) -> bool {
+        let Ok(data) = serde_json::from_slice::<serde_json::Value>(client_data) else {
+            return false;
+        };
+        data["type"] == kind
+            && data["origin"] == self.origin.as_str()
+            && data["crossOrigin"].as_bool() != Some(true)
+            && data["challenge"]
+                .as_str()
+                .is_some_and(|challenge| self.issued(challenge, purpose, now))
+    }
+
+    /// The flags of authenticator data made for this site with its user
+    /// present, and what follows the fixed part.
+    fn authenticator<'a>(&self, data: &'a [u8]) -> Option<(u8, &'a [u8])> {
+        let (fixed, rest) = data.split_at_checked(37)?;
+        let site = digest::digest(&digest::SHA256, self.host.as_bytes());
+        (fixed[..32] == *site.as_ref() && fixed[32] & UP != 0).then_some((fixed[32], rest))
+    }
+
+    /// Take a new credential from an enrolment: the browser's account of the
+    /// ceremony and the authenticator's data. `None` for anything amiss,
+    /// and for a key that syncs to other devices, which is not the thing
+    /// on the owner's keyring this is meant to be.
+    pub fn enrolled(
+        &self,
+        name: &str,
+        scope: Scope,
+        client_data: &[u8],
+        authenticator_data: &[u8],
+    ) -> Option<Passkey> {
+        self.enrolled_at(name, scope, client_data, authenticator_data, self.clock())
+    }
+
+    fn enrolled_at(
+        &self,
+        name: &str,
+        scope: Scope,
+        client_data: &[u8],
+        authenticator_data: &[u8],
+        now: u64,
+    ) -> Option<Passkey> {
+        if !named(name) || !self.client(client_data, "webauthn.create", For::Enrolling, now) {
+            return None;
+        }
+        let (flags, rest) = self.authenticator(authenticator_data)?;
+        if flags & AT == 0 || flags & BE != 0 {
+            return None;
+        }
+        // The authenticator's model (16 bytes), the credential id's length, the id, the key.
+        let (_, rest) = rest.split_at_checked(16)?;
+        let (length, rest) = rest.split_at_checked(2)?;
+        let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
+        if !(1..=1023).contains(&length) {
+            return None;
+        }
+        let (id, rest) = rest.split_at_checked(length)?;
+        // A P-256 signing key in its one canonical form: a map of five,
+        // kty EC2, alg ES256, crv P-256, then x and y of 32 bytes each.
+        let (key, after) = rest.split_at_checked(77)?;
+        if key[..10] != [0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]
+            || key[42..45] != [0x22, 0x58, 0x20]
+            || (!after.is_empty() && flags & ED == 0)
+        {
+            return None;
+        }
+        Some(Passkey {
+            name: name.to_owned(),
+            id: id.to_vec(),
+            key: [&[4][..], &key[10..42], &key[45..77]].concat(),
+            scope,
+            created: self::now(),
+        })
+    }
+
+    /// Check a sign-in made with `passkey`. Says whether the key also
+    /// verified its user, or `None` if the sign-in does not hold.
+    pub fn signed_in(
+        &self,
+        passkey: &Passkey,
+        client_data: &[u8],
+        authenticator_data: &[u8],
+        signed: &[u8],
+    ) -> Option<bool> {
+        self.signed_in_at(
+            passkey,
+            client_data,
+            authenticator_data,
+            signed,
+            self.clock(),
+        )
+    }
+
+    fn signed_in_at(
+        &self,
+        passkey: &Passkey,
+        client_data: &[u8],
+        authenticator_data: &[u8],
+        signed: &[u8],
+        now: u64,
+    ) -> Option<bool> {
+        if !self.client(client_data, "webauthn.get", For::SigningIn, now) {
+            return None;
+        }
+        let (flags, rest) = self.authenticator(authenticator_data)?;
+        if flags & (AT | BE) != 0 || (!rest.is_empty() && flags & ED == 0) {
+            return None;
+        }
+        // The key signs its own data followed by the hash of the browser's account.
+        let said = digest::digest(&digest::SHA256, client_data);
+        let message = [authenticator_data, said.as_ref()].concat();
+        signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &passkey.key)
+            .verify(&message, signed)
+            .ok()?;
+        // The answer held: its challenge is spent.
+        let challenge = serde_json::from_slice::<serde_json::Value>(client_data).ok()?["challenge"]
+            .as_str()
+            .and_then(decode)?;
+        let mut used = self.used.lock().ok()?;
+        used.retain(|(_, until)| now < *until);
+        if used.iter().any(|(spent, _)| *spent == challenge) {
+            return None;
+        }
+        used.push((challenge, now + CHALLENGE));
+        Some(flags & UV != 0)
+    }
+}
+
+/// A session as it is kept and listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The start of the secret's hash: what the file is called and what revokes it.
+    pub id: String,
+    pub scope: Scope,
+    /// The passkey's name, or who approved a code.
+    pub how: String,
+    pub created: u64,
+    pub last_seen: u64,
+}
+
+/// The passkeys and sessions of one host's dashboard.
+pub struct Store(PathBuf);
+
+impl Store {
+    /// Open the state of the dashboard served at `host`, making its
+    /// directories for root alone. Refuses a directory that is not root's.
+    pub fn open(state: &Path, host: &str) -> io::Result<Store> {
+        let store = Store(state.join(host));
+        for dir in [state, &store.0, &store.passkeys(), &store.sessions()] {
+            match DirBuilder::new().mode(0o700).create(dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+            let meta = fs::symlink_metadata(dir)?;
+            // Ours, and nobody else may put a file there: a file there is a session.
+            // SAFETY: geteuid has no preconditions.
+            if !meta.is_dir()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o022 != 0
+            {
+                return Err(io::Error::other(format!(
+                    "{} is not a directory of ours",
+                    dir.display()
+                )));
+            }
+        }
+        // Sessions nobody came back to are only found by looking.
+        store.sessions_now();
+        Ok(store)
+    }
+
+    /// Every host's store under `state`, for the command line.
+    pub fn all(state: &Path) -> Vec<(String, Store)> {
+        let mut hosts: Vec<_> = fs::read_dir(state)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, Store(entry.path()))))
+            .collect();
+        hosts.sort_by(|a, b| a.0.cmp(&b.0));
+        hosts
+    }
+
+    fn passkeys(&self) -> PathBuf {
+        self.0.join("passkeys")
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.0.join("sessions")
+    }
+
+    /// Write a file once, whole, for root alone. Fails if it is there already.
+    fn create(path: &Path, text: &str) -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    }
+
+    /// Keep a new passkey. Fails if one has that name or that credential already.
+    pub fn enrol(&self, passkey: &Passkey) -> io::Result<()> {
+        if self.list().iter().any(|known| known.id == passkey.id) {
+            return Err(io::Error::other("that key is already registered"));
+        }
+        let scope = passkey.scope.as_str();
+        Self::create(
+            &self.passkeys().join(&passkey.name),
+            &format!(
+                "id {}\nkey {}\nscope {scope}\ncreated {}\n",
+                hex(&passkey.id),
+                hex(&passkey.key),
+                passkey.created
+            ),
+        )
+    }
+
+    pub fn list(&self) -> Vec<Passkey> {
+        let mut keys: Vec<Passkey> = fs::read_dir(self.passkeys())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .ok()
+                    .filter(|name| named(name))?;
+                let text = fs::read_to_string(entry.path()).ok()?;
+                let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key));
+                Some(Passkey {
+                    name,
+                    id: unhex(field("id ")?)?,
+                    key: unhex(field("key ")?).filter(|key| key.len() == 65)?,
+                    scope: Scope::named(field("scope ")?),
+                    created: field("created ")?.parse().ok()?,
+                })
+            })
+            .collect();
+        keys.sort_by(|a, b| a.name.cmp(&b.name));
+        keys
+    }
+
+    /// Forget a passkey. Sessions it made end by their own clock, or by `revoke`.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        if !named(name) {
+            return Err(io::Error::other("no such passkey"));
+        }
+        fs::remove_file(self.passkeys().join(name))
+    }
+
+    fn file(&self, secret: &[u8]) -> (PathBuf, String) {
+        let hash = hex(digest::digest(&digest::SHA256, secret).as_ref());
+        (self.sessions().join(&hash[..32]), hash)
+    }
+
+    /// Begin a session for the browser that holds `secret`.
+    pub fn begin(&self, secret: &[u8], scope: Scope, how: &str) -> io::Result<()> {
+        let (path, hash) = self.file(secret);
+        let scope = scope.as_str();
+        let how: String = how.chars().filter(|c| !c.is_control()).take(80).collect();
+        match Self::create(
+            &path,
+            &format!("hash {hash}\nscope {scope}\nhow {how}\ncreated {}\n", now()),
+        ) {
+            // The same browser, told twice.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            done => done,
+        }
+    }
+
+    fn read(path: &Path, now: u64) -> Option<(Session, String)> {
+        let meta = fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())?;
+        let text = fs::read_to_string(path).ok()?;
+        let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key));
+        let created: u64 = field("created ")?.parse().ok()?;
+        let last_seen = u64::try_from(meta.mtime()).ok()?.max(created);
+        // Begun in a future this clock has not reached is as good as expired.
+        if now >= created + LONGEST || now >= last_seen + IDLE || created > now + 300 {
+            // Its time is up: nothing may come of it again.
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        let session = Session {
+            id: path.file_name()?.to_str()?.to_owned(),
+            scope: Scope::named(field("scope ")?),
+            how: field("how ").unwrap_or_default().to_owned(),
+            created,
+            last_seen,
+        };
+        Some((session, field("hash ")?.to_owned()))
+    }
+
+    /// What the holder of `secret` may do, if its session stands. Using a
+    /// session keeps it from going idle; the note of that is made at most
+    /// once a minute.
+    pub fn scope(&self, secret: &[u8]) -> Option<Scope> {
+        let (path, hash) = self.file(secret);
+        let now = now();
+        let (session, kept) = Self::read(&path, now)?;
+        // The file is named by part of the hash: all of it must match.
+        if kept != hash {
+            return None;
+        }
+        if now >= session.last_seen + 60
+            && let Ok(file) = File::options().write(true).open(&path)
+        {
+            let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(now));
+        }
+        Some(session.scope)
+    }
+
+    /// End the session of the browser that holds `secret`.
+    pub fn end(&self, secret: &[u8]) {
+        let _ = fs::remove_file(self.file(secret).0);
+    }
+
+    pub fn sessions_now(&self) -> Vec<Session> {
+        let now = now();
+        let mut sessions: Vec<Session> = fs::read_dir(self.sessions())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| Some(Self::read(&entry.path(), now)?.0))
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.last_seen));
+        sessions
+    }
+
+    /// End the session listed as `id`, or with `all` every one. Says how many ended.
+    pub fn revoke(&self, id: &str) -> usize {
+        self.sessions_now()
+            .iter()
+            .filter(|session| id == "all" || session.id == id)
+            .filter(|session| fs::remove_file(self.sessions().join(&session.id)).is_ok())
+            .count()
+    }
+}
+
+/// A security key in software, for tests here and of the handlers.
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+
+    pub const UP: u8 = super::UP;
+    pub const UV: u8 = super::UV;
+    pub const AT: u8 = super::AT;
+
+    /// It holds one P-256 key and signs as an authenticator does.
+    pub struct Key {
+        pair: EcdsaKeyPair,
+        random: rand::SystemRandom,
+        pub id: Vec<u8>,
+    }
+
+    impl Key {
+        pub fn new() -> Key {
+            let random = rand::SystemRandom::new();
+            let made = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random)
+                .expect("key");
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, made.as_ref(), &random)
+                    .expect("pair");
+            Key {
+                pair,
+                random,
+                id: vec![7; 48],
+            }
+        }
+
+        pub fn point(&self) -> &[u8] {
+            self.pair.public_key().as_ref()
+        }
+
+        pub fn data(&self, host: &str, flags: u8) -> Vec<u8> {
+            let mut data = digest::digest(&digest::SHA256, host.as_bytes())
+                .as_ref()
+                .to_vec();
+            data.push(flags);
+            data.extend([0, 0, 0, 0]);
+            data
+        }
+
+        /// Authenticator data for a registration: the fixed part, then the new credential.
+        pub fn created(&self, host: &str, flags: u8) -> Vec<u8> {
+            let point = self.point();
+            let mut data = self.data(host, flags);
+            data.extend([0; 16]);
+            data.extend(u16::try_from(self.id.len()).expect("length").to_be_bytes());
+            data.extend(&self.id);
+            data.extend([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+            data.extend(&point[1..33]);
+            data.extend([0x22, 0x58, 0x20]);
+            data.extend(&point[33..]);
+            data
+        }
+
+        pub fn sign(&self, data: &[u8], client: &[u8]) -> Vec<u8> {
+            let said = digest::digest(&digest::SHA256, client);
+            self.pair
+                .sign(&self.random, &[data, said.as_ref()].concat())
+                .expect("signature")
+                .as_ref()
+                .to_vec()
+        }
+    }
+
+    pub fn client(kind: &str, challenge: &str, origin: &str) -> Vec<u8> {
+        format!(
+            r#"{{"type":"{kind}","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
+        )
+        .into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{Key, client};
+    use super::*;
+
+    const ORIGIN: &str = "https://ttx.example.net";
+
+    #[test]
+    fn a_key_enrols_and_signs_in_only_for_this_site_and_a_fresh_challenge_of_the_right_kind() {
+        let site = Verifier::new(ORIGIN).expect("verifier");
+        let key = Key::new();
+        let enrol = |challenge: &str, origin: &str, host: &str, flags: u8| {
+            site.enrolled(
+                "yubikey",
+                Scope::Manage,
+                &client("webauthn.create", challenge, origin),
+                &key.created(host, flags),
+            )
+        };
+        let made = site.challenge(For::Enrolling).expect("challenge");
+        let passkey = enrol(&made, ORIGIN, site.host(), UP | AT).expect("enrolled");
+        assert_eq!(passkey.id, key.id);
+        assert_eq!(passkey.key, key.point());
+
+        // Another site's page, another site's key data, a challenge for signing in, no
+        // user present, a key that syncs elsewhere, and a name that is no file name.
+        let other = site.challenge(For::SigningIn).expect("challenge");
+        assert!(enrol(&made, "https://evil.example.net", site.host(), UP | AT).is_none());
+        assert!(enrol(&made, ORIGIN, "evil.example.net", UP | AT).is_none());
+        assert!(enrol(&other, ORIGIN, site.host(), UP | AT).is_none());
+        assert!(enrol(&made, ORIGIN, site.host(), AT).is_none());
+        assert!(enrol(&made, ORIGIN, site.host(), UP | AT | BE).is_none());
+        assert!(enrol(&made, ORIGIN, site.host(), UP).is_none());
+        let named_badly = site.enrolled(
+            "../x",
+            Scope::Manage,
+            &client("webauthn.create", &made, ORIGIN),
+            &key.created(site.host(), UP | AT),
+        );
+        assert!(named_badly.is_none());
+
+        let sign = |challenge: &str, origin: &str, flags: u8, kind: &str| {
+            let said = client(kind, challenge, origin);
+            let data = key.data(site.host(), flags);
+            let signed = key.sign(&data, &said);
+            site.signed_in(&passkey, &said, &data, &signed)
+        };
+        // Each answer spends its challenge, so each try here has its own.
+        let fresh = || site.challenge(For::SigningIn).expect("challenge");
+        let ask = site.challenge(For::SigningIn).expect("challenge");
+        // A touch signs in; a touch with the key's PIN says so.
+        assert_eq!(sign(&fresh(), ORIGIN, UP, "webauthn.get"), Some(false));
+        assert_eq!(sign(&fresh(), ORIGIN, UP | UV, "webauthn.get"), Some(true));
+        assert_eq!(
+            sign(&fresh(), "https://evil.example.net", UP, "webauthn.get"),
+            None
+        );
+        assert_eq!(sign(&made, ORIGIN, UP, "webauthn.get"), None);
+        assert_eq!(sign(&fresh(), ORIGIN, 0, "webauthn.get"), None);
+        assert_eq!(sign(&fresh(), ORIGIN, UP, "webauthn.create"), None);
+        assert_eq!(sign("AAAA", ORIGIN, UP, "webauthn.get"), None);
+        // A key that says it syncs, data that carries a new credential, a page framed by another site.
+        assert_eq!(sign(&fresh(), ORIGIN, UP | BE, "webauthn.get"), None);
+        assert_eq!(sign(&fresh(), ORIGIN, UP | AT, "webauthn.get"), None);
+        let framed = String::from_utf8(client("webauthn.get", &ask, ORIGIN))
+            .expect("text")
+            .replace("\"crossOrigin\":false", "\"crossOrigin\":true")
+            .into_bytes();
+        let data = key.data(site.host(), UP);
+        assert_eq!(
+            site.signed_in(&passkey, &framed, &data, &key.sign(&data, &framed)),
+            None
+        );
+        // Cut short anywhere, a registration is refused and nothing is read past its end.
+        let whole = key.created(site.host(), UP | AT);
+        for length in 0..whole.len() {
+            let cut = client("webauthn.create", &made, ORIGIN);
+            assert!(
+                site.enrolled("yubikey", Scope::Manage, &cut, &whole[..length])
+                    .is_none()
+            );
+        }
+
+        // A signature over other data, another key's signature, and a challenge whose time is up.
+        let said = client("webauthn.get", &ask, ORIGIN);
+        let data = key.data(site.host(), UP);
+        let signed = key.sign(&data, &said);
+        let tampered = key.data(site.host(), UP | UV);
+        assert_eq!(site.signed_in(&passkey, &said, &tampered, &signed), None);
+        let stranger = Key::new().sign(&data, &said);
+        assert_eq!(site.signed_in(&passkey, &said, &data, &stranger), None);
+        let later = site.clock() + CHALLENGE;
+        assert_eq!(
+            site.signed_in_at(&passkey, &said, &data, &signed, later),
+            None
+        );
+        // An answer signs in once: seen again, by whoever saw it pass, it is refused.
+        assert_eq!(site.signed_in(&passkey, &said, &data, &signed), Some(false));
+        assert_eq!(site.signed_in(&passkey, &said, &data, &signed), None);
+        // Another dashboard, or this one after a restart, did not issue it.
+        let restarted = Verifier::new(ORIGIN).expect("verifier");
+        assert_eq!(restarted.signed_in(&passkey, &said, &data, &signed), None);
+    }
+
+    #[test]
+    fn passkeys_and_sessions_are_kept_one_file_each_and_end_by_removal_or_time() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(state.path(), "ttx.example.net").expect("store");
+        let passkey = Passkey {
+            name: "yubikey".into(),
+            id: vec![1, 2, 3],
+            key: vec![4; 65],
+            scope: Scope::Manage,
+            created: 5,
+        };
+        store.enrol(&passkey).expect("enrol");
+        // The same key under another name, and another key under the same name.
+        assert!(
+            store
+                .enrol(&Passkey {
+                    name: "again".into(),
+                    ..passkey.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .enrol(&Passkey {
+                    id: vec![9],
+                    ..passkey.clone()
+                })
+                .is_err()
+        );
+        assert_eq!(store.list(), [passkey]);
+        assert!(store.remove("../sessions").is_err());
+
+        store
+            .begin(b"one", Scope::Manage, "passkey yubikey")
+            .expect("begin");
+        store
+            .begin(b"two", Scope::Monitor, "approved by login uid 1000")
+            .expect("begin");
+        assert_eq!(store.scope(b"one"), Some(Scope::Manage));
+        assert_eq!(store.scope(b"two"), Some(Scope::Monitor));
+        assert_eq!(store.scope(b"three"), None);
+        let listed = store.sessions_now();
+        assert_eq!(listed.len(), 2);
+
+        // Revoked by the id it is listed under, while the holder is using it: it stays ended.
+        let id = store
+            .file(b"one")
+            .0
+            .file_name()
+            .expect("name")
+            .to_str()
+            .expect("text")
+            .to_owned();
+        assert_eq!(store.revoke(&id), 1);
+        assert_eq!(store.scope(b"one"), None);
+        assert_eq!(store.scope(b"two"), Some(Scope::Monitor));
+        store.end(b"two");
+        assert_eq!(store.scope(b"two"), None);
+
+        // A session left alone a day, or a week old, is over.
+        store.begin(b"idle", Scope::Monitor, "test").expect("begin");
+        let path = store.file(b"idle").0;
+        assert!(Store::read(&path, now() + IDLE - 5).is_some());
+        assert!(Store::read(&path, now() + IDLE).is_none());
+        assert_eq!(store.scope(b"idle"), None);
+        assert_eq!(Store::all(state.path()).len(), 1);
+        assert_eq!(store.remove("yubikey").ok(), Some(()));
+        assert!(store.list().is_empty());
+    }
+}

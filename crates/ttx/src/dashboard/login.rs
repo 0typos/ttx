@@ -16,6 +16,8 @@ const SESSION: Duration = Duration::from_secs(8 * 60 * 60);
 /// How long an approval to type into a terminal lasts. The session then
 /// reads on, and typing again takes a new sign-in.
 const CONTROL: Duration = Duration::from_secs(15 * 60);
+/// How long an approval to register a security key waits for the key.
+const ENROL: Duration = Duration::from_secs(5 * 60);
 const IO_LIMIT: Duration = Duration::from_secs(3);
 const MAX_LOGINS: usize = 24;
 const CODE_BYTES: usize = 12;
@@ -26,11 +28,35 @@ pub enum Scope {
     Manage,
 }
 
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Monitor => "monitor",
+            Scope::Manage => "manage",
+        }
+    }
+
+    /// The scope a kept record names: anything but `manage` only reads.
+    pub fn named(text: &str) -> Scope {
+        if text == "manage" {
+            Scope::Manage
+        } else {
+            Scope::Monitor
+        }
+    }
+}
+
 struct Login {
     secret: String,
     expires: Instant,
     scope: Option<Scope>,
     control: Option<Control>,
+    /// The login uid of whoever ran the approval, for the record.
+    approver: Option<u32>,
+    /// A session on disk has been begun for this login: it is not begun twice.
+    kept: bool,
+    /// Leave to register one security key under this name, until then.
+    enrol: Option<(String, Instant)>,
 }
 
 /// Leave to type into one terminal, for a while.
@@ -60,7 +86,13 @@ pub struct Logins(HashMap<String, Login>);
 impl Logins {
     pub fn begin(&mut self, port: u16, now: Instant) -> anyhow::Result<(String, String)> {
         self.0.retain(|_, login| login.expires > now);
-        anyhow::ensure!(self.0.len() < MAX_LOGINS, "too many dashboard logins");
+        // Only those waiting count: what root approved cannot be crowded out by asking.
+        let waiting = self
+            .0
+            .values()
+            .filter(|login| login.scope.is_none())
+            .count();
+        anyhow::ensure!(waiting < MAX_LOGINS, "too many dashboard logins");
         let code = format!("{port}-{}", random_hex::<6>()?);
         anyhow::ensure!(!self.0.contains_key(&code), "retry dashboard login");
         let secret = random_hex::<32>()?;
@@ -71,6 +103,9 @@ impl Logins {
                 expires: now + PENDING,
                 scope: None,
                 control: None,
+                approver: None,
+                kept: false,
+                enrol: None,
             },
         );
         Ok((code, secret))
@@ -100,6 +135,59 @@ impl Logins {
             sends: 0,
         });
         true
+    }
+
+    /// Note who approved a login just approved, and any leave to register a key.
+    pub fn note(&mut self, code: &str, approver: Option<u32>, enrol: Option<String>, now: Instant) {
+        if let Some(login) = self.0.get_mut(code) {
+            login.approver = approver;
+            login.enrol = enrol.map(|name| (name, now + ENROL));
+        }
+    }
+
+    /// The scope and approver of an approved login whose session on disk has
+    /// not been begun, for beginning it. A later ask must not begin it again
+    /// ([`Logins::kept`]), or a revoked session would come back.
+    pub fn keep(
+        &mut self,
+        code: &str,
+        presented: &[u8],
+        now: Instant,
+    ) -> Option<(Scope, Option<u32>)> {
+        let login = self.0.get_mut(code)?;
+        let scope = login.scope?;
+        if login.kept || login.expires <= now || !matches_secret(&login.secret, presented) {
+            return None;
+        }
+        Some((scope, login.approver))
+    }
+
+    /// The session on disk was begun: it is not begun again.
+    pub fn kept(&mut self, code: &str) {
+        if let Some(login) = self.0.get_mut(code) {
+            login.kept = true;
+        }
+    }
+
+    /// The name a session may register a security key under now, and the scope that key gets.
+    pub fn enrolling(&self, presented: &[u8], now: Instant) -> Option<(String, Scope)> {
+        self.0.values().find_map(|login| {
+            let scope = login.scope?;
+            let (name, until) = login.enrol.as_ref()?;
+            (login.expires > now && *until > now && matches_secret(&login.secret, presented))
+                .then(|| (name.clone(), scope))
+        })
+    }
+
+    /// Use up a session's leave to register a key.
+    pub fn take_enrol(&mut self, presented: &[u8], now: Instant) -> Option<(String, Scope)> {
+        let leave = self.enrolling(presented, now)?;
+        for login in self.0.values_mut() {
+            if matches_secret(&login.secret, presented) {
+                login.enrol = None;
+            }
+        }
+        Some(leave)
     }
 
     /// The terminal a session may type into now, if any.
@@ -219,8 +307,14 @@ fn split_code(code: &str) -> anyhow::Result<(u16, &str)> {
 }
 
 /// Send an explicit scope over the private socket of the browser's launcher,
-/// and with `control` the terminal the session may type into.
-pub async fn confirm(code: &str, scope: Scope, control: Option<[u8; 16]>) -> anyhow::Result<()> {
+/// with `control` the terminal the session may type into, and with `enrol`
+/// the name it may register a security key under.
+pub async fn confirm(
+    code: &str,
+    scope: Scope,
+    control: Option<[u8; 16]>,
+    enrol: Option<&str>,
+) -> anyhow::Result<()> {
     let (port, nonce) = split_code(code)?;
     tokio::time::timeout(IO_LIMIT, async {
         let mut stream = UnixStream::connect(socket_dir(port).join("approve.sock"))
@@ -231,17 +325,29 @@ pub async fn confirm(code: &str, scope: Scope, control: Option<[u8; 16]>) -> any
             "dashboard approval listener is not root"
         );
         let mut request = [0; CODE_BYTES + 1];
-        // A capital letter says a terminal's id follows the code.
-        request[0] = match (scope, control) {
-            (Scope::Monitor, None) => b'r',
-            (Scope::Manage, None) => b'w',
-            (Scope::Monitor, Some(_)) => b'R',
-            (Scope::Manage, Some(_)) => b'W',
+        // `e` and `m` are `r` and `w` with a key's name at the end. A capital
+        // letter says a terminal's id follows the code.
+        let letter = match (scope, enrol.is_some()) {
+            (Scope::Monitor, false) => b'r',
+            (Scope::Manage, false) => b'w',
+            (Scope::Monitor, true) => b'e',
+            (Scope::Manage, true) => b'm',
+        };
+        request[0] = if control.is_some() {
+            letter.to_ascii_uppercase()
+        } else {
+            letter
         };
         request[1..].copy_from_slice(nonce.as_bytes());
         stream.write_all(&request).await?;
         if let Some(terminal) = control {
             stream.write_all(&terminal).await?;
+        }
+        if let Some(name) = enrol {
+            stream
+                .write_all(&[u8::try_from(name.len()).context("the name is too long")?])
+                .await?;
+            stream.write_all(name.as_bytes()).await?;
         }
         let mut result = [0];
         stream
@@ -271,23 +377,35 @@ pub async fn serve(
         let _ = tokio::time::timeout(IO_LIMIT, async {
             let mut message = [0; CODE_BYTES + 1];
             stream.read_exact(&mut message).await?;
-            let scope = match message[0] {
-                b'r' | b'R' => Scope::Monitor,
-                b'w' | b'W' => Scope::Manage,
+            let scope = match message[0].to_ascii_lowercase() {
+                b'r' | b'e' => Scope::Monitor,
+                b'w' | b'm' => Scope::Manage,
                 _ => return Ok(()),
             };
+            // Who ran the approval: the user who logged in, whatever they became since.
+            let approver = stream
+                .peer_cred()
+                .ok()
+                .and_then(|cred| cred.pid())
+                .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/loginuid")).ok())
+                .and_then(|uid| uid.trim().parse::<u32>().ok())
+                .filter(|uid| *uid != u32::MAX);
             let control = if message[0].is_ascii_uppercase() {
                 let mut terminal = [0; 16];
                 stream.read_exact(&mut terminal).await?;
-                // Who ran the approval: the user who logged in, whatever they became since.
-                let approver = stream
-                    .peer_cred()
-                    .ok()
-                    .and_then(|cred| cred.pid())
-                    .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/loginuid")).ok())
-                    .and_then(|uid| uid.trim().parse::<u32>().ok())
-                    .filter(|uid| *uid != u32::MAX);
                 Some((terminal, approver))
+            } else {
+                None
+            };
+            let enrol = if matches!(message[0].to_ascii_lowercase(), b'e' | b'm') {
+                let mut length = [0];
+                stream.read_exact(&mut length).await?;
+                let mut name = vec![0; usize::from(length[0])];
+                stream.read_exact(&mut name).await?;
+                match String::from_utf8(name) {
+                    Ok(name) if super::passkey::named(&name) => Some(name),
+                    _ => return Ok(()),
+                }
             } else {
                 None
             };
@@ -295,8 +413,13 @@ pub async fn serve(
                 .ok()
                 .is_some_and(|nonce| {
                     let code = format!("{port}-{nonce}");
+                    let now = Instant::now();
                     logins.lock().ok().is_some_and(|mut logins| {
-                        logins.approve(&code, scope, control, Instant::now())
+                        let approved = logins.approve(&code, scope, control, now);
+                        if approved {
+                            logins.note(&code, approver, enrol, now);
+                        }
+                        approved
                     })
                 });
             stream.write_all(&[u8::from(approved)]).await
@@ -370,6 +493,38 @@ mod tests {
         assert!(logins.approve(&third, Scope::Monitor, Some(([8; 16], None)), now));
         logins.end(leaving.as_bytes());
         assert_eq!(logins.controlling(leaving.as_bytes(), now), None);
+
+        // A session kept on disk is begun once, by the browser that holds the secret.
+        logins.note(&third, Some(1000), Some("yubikey".into()), now);
+        assert_eq!(logins.keep(&third, typing.as_bytes(), now), None);
+        // (`third` signed out above, so it has nothing to keep; the typist does.)
+        assert_eq!(
+            logins.keep(&typist, typing.as_bytes(), now),
+            Some((Scope::Monitor, None))
+        );
+        logins.kept(&typist);
+        assert_eq!(logins.keep(&typist, typing.as_bytes(), now), None);
+
+        // Leave to register a key is for one key, under the name the approval gave, for a while.
+        let (fourth, enrolling) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&fourth, Scope::Manage, None, now));
+        assert_eq!(logins.enrolling(enrolling.as_bytes(), now), None);
+        logins.note(&fourth, Some(1000), Some("yubikey".into()), now);
+        assert_eq!(logins.enrolling(typing.as_bytes(), now), None);
+        assert_eq!(logins.enrolling(enrolling.as_bytes(), now + ENROL), None);
+        let leave = Some(("yubikey".to_owned(), Scope::Manage));
+        assert_eq!(logins.take_enrol(enrolling.as_bytes(), now), leave);
+        assert_eq!(logins.take_enrol(enrolling.as_bytes(), now), None);
+
+        // Those waiting to be approved cannot crowd out those who were.
+        for _ in 0..MAX_LOGINS {
+            logins.begin(3000, now).unwrap();
+        }
+        assert!(logins.begin(3000, now).is_err());
+        assert_eq!(
+            logins.authorized(typing.as_bytes(), now),
+            Some(Scope::Monitor)
+        );
 
         // It lapses on its own, and the session reads on.
         let later = now + CONTROL;
