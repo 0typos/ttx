@@ -322,7 +322,9 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   if (live) status.setAttribute(paused ? "data-paused" : "data-live", "");
   heading.append(status);
   details.className = "meta";
+  // Cut short where the row runs out of room: the whole of it is in the tooltip.
   details.textContent = meta;
+  details.title = meta;
   button.append(heading, details);
   row.append(button, add);
   return row;
@@ -364,7 +366,7 @@ function renderRecordings() {
       labelOf(item.recording) ?? (item.created_ms ? clock(item.created_ms) : item.recording),
       [labelOf(item.recording) && item.created_ms ? clock(item.created_ms) : null,
         labelOf(item.recording) || item.created_ms ? item.recording : null].filter(Boolean).join(" · "),
-      item.recording.startsWith("owned/") ? "Retained" : "Ended")));
+      item.recording.startsWith("owned/") ? "shell" : "")));
   refocus(list, focused);
   markSession();
 }

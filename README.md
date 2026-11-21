@@ -254,8 +254,9 @@ that session's next command or a second past its own end. Where sessions
 are loaded to different depths, the stream stops at the shallowest until
 **Load older commands** brings the rest.
 
-Select a session to read its commands as a tape in the upper two thirds
-of the window, above its replay. Each line carries its exit state,
+Select a session to read its commands as a tape in the middle of the
+window, between the session cabinet on the left and its replay on the
+right (below it in a narrow window). Each line carries its exit state,
 duration, and start time, and expands to show everything the command
 printed, as text with terminal control sequences removed, up to 4 MiB. A
 short indexed preview stands in while that loads, and for full-screen
@@ -290,7 +291,7 @@ to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** holds retention settings
 and capture notices. Its tab shows a count while notices exist.
 
-The replay fills the lower third of an open session. Its **Height**
+The replay takes the right third of an open session. Its **Size**
 slider and the − and + buttons give it more or less of the window, and the
 browser remembers the size. The whole terminal stays in view at any size. Expanding a command
 shows its output beneath it and moves the replay to just before that

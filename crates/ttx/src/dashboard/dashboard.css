@@ -100,12 +100,13 @@ input[type=checkbox] { accent-color: var(--cyan); }
 .session-browser li { display: flex; align-items: stretch; gap: .2rem; border: 0; padding: 0; }
 .session-add { flex: none; min-height: 0; inline-size: 1.9rem; padding: 0; font: 1rem var(--mono); border-color: transparent; color: var(--muted); }
 .session-row[aria-current=true] + .session-add { color: var(--cyan); }
-.session-row { background: transparent; text-align: left; color: var(--ink); width: 100%; min-width: 0; min-height: 0; padding: .4rem .55rem; display: grid; gap: .05rem; border: 0; border-inline-start: 2px solid var(--stroke); border-radius: 0; }
+.session-row { background: transparent; text-align: left; color: var(--ink); width: 100%; min-width: 0; min-height: 0; padding: .22rem .5rem; display: flex; align-items: baseline; gap: .6rem; border: 0; border-inline-start: 2px solid var(--stroke); border-radius: 0; }
 .session-row:hover:not(:disabled) { background: var(--raised); filter: none; }
 .session-row[aria-current=true] { border-inline-start-color: var(--cyan); background: var(--raised); }
-.session-row-title { display: flex; justify-content: space-between; gap: .5rem; align-items: baseline; overflow-wrap: anywhere; font: 650 .9rem var(--mono); }
+.session-row-title { display: flex; flex: none; max-inline-size: 62%; gap: .5rem; align-items: baseline; overflow-wrap: anywhere; font: 650 .82rem var(--mono); }
 .session-row .meta { font-weight: 400; }
-.session-row > .meta { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* One line a session: its name and state, then what is known of it, cut short where it runs out of room. */
+.session-row > .meta { flex: 1; min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: end; font-size: .74rem; }
 .session-row-state { display: inline-flex; flex: none; align-items: center; gap: .4rem; }
 .session-row-state[data-live]::before, .session-row-state[data-paused]::before { content: ""; inline-size: .42rem; block-size: .42rem; border-radius: 50%; background: currentColor; }
 .session-row-state[data-live], #terminal-follow[data-live], #terminal-foreground { color: var(--cyan); }
@@ -171,7 +172,10 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 button.play-command, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
 .session-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: .6rem; }
-/* The viewer sets the replay's share of the height, a third unless changed. */
+/* Commands and their output are the main view, with the replay to their right. A narrow
+   window stacks them, the replay below. */
+@media (min-width: 56.01rem) { .session-body { flex-direction: row; } }
+/* The viewer sets the replay's share of the width (of the height when stacked), a third unless changed. */
 .tape-column { flex: calc(100 - var(--share, 33)) 1 0; }
 #replay { flex: var(--share, 33) 1 0; }
 .tape-column, #replay { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
