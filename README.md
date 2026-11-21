@@ -181,7 +181,10 @@ A terminal whose session leader is not yet a shell when it first speaks (an
 ssh login that prints a banner, `su`, `sudo`) records none, and so do
 private shells and recordings begun before this was built.
 
-The daemon also records what each program in a login user's session was
+Held back in this build while its storage moves out of the host log into
+per-user recordings that expire and can be deleted (nothing new is
+written; what an earlier build wrote is still there until it is stripped):
+the daemon can record what each program in a login user's session was
 started with: its arguments, its user, and for a command started without a
 terminal (as a coding agent starts its commands) the directory it ran in.
 This is kept in the root-only host log, which retention does not expire,

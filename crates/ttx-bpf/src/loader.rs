@@ -106,6 +106,10 @@ const OWNERS_MAP: &str = "PTY_OWNERS";
 const ARGS_MAP: &str = "ARGS";
 /// The cgroup every login user's processes are under.
 const USER_SLICE: &str = "/sys/fs/cgroup/user.slice";
+/// Whether arguments are read at all. Off while their home is moved out of the host log,
+/// which is never expired, into per-user run recordings: with no slice named, the kernel
+/// programs read none.
+const ARGUMENTS: bool = false;
 /// The processes of private terminals' trees: kept wherever the untracked set is.
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// Mark a private tree's new children, and unmark a process when it is reaped. Added after
@@ -245,7 +249,10 @@ impl Capture {
         // cgroup v1) the id stays 0 and no arguments are read.
         let user_slice = {
             use std::os::unix::fs::MetadataExt;
-            fs::metadata(USER_SLICE).map_or(0u64, |meta| meta.ino())
+            fs::metadata(USER_SLICE)
+                .ok()
+                .filter(|_| ARGUMENTS)
+                .map_or(0u64, |meta| meta.ino())
         };
         loader.override_global("USER_SLICE", &user_slice, true);
         let pty_type = resolver.tty_driver_pty_type();
