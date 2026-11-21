@@ -251,6 +251,12 @@ fn main() -> anyhow::Result<()> {
         data_dir.display(),
         std::process::id()
     );
+    // The kernel programs read arguments only beneath this cgroup, and found none to name.
+    if !std::path::Path::new("/sys/fs/cgroup/user.slice").is_dir() {
+        eprintln!(
+            "ttxd: no user.slice cgroup here: what programs are started with is not recorded"
+        );
+    }
 
     let mut fds = [
         libc::pollfd {
@@ -771,6 +777,33 @@ fn drain(
     if !metadata_ready {
         store.publish_open();
         return Ok(true);
+    }
+    // What programs were started with: facts for the host log alone, in the order they came.
+    let mut budget = DRAIN_BUDGET;
+    while budget > 0
+        && let Some(item) = cap.args().and_then(|ring| ring.next())
+    {
+        budget -= 1;
+        let Some(h) = decode::<ttx_bpf_event::ArgsHeader>(&item) else {
+            totals.skipped += 1;
+            continue;
+        };
+        if h.version != EVENT_VERSION {
+            *bad_version += 1;
+            continue;
+        }
+        let start = size_of::<ttx_bpf_event::ArgsHeader>();
+        let Some(area) = item.get(start..start + h.len as usize) else {
+            totals.skipped += 1;
+            continue;
+        };
+        if h.ts_ns > live.uncertain_through {
+            let area = area.to_vec();
+            drop(item);
+            // Read on a takeover, an event is minutes old.
+            let fresh = monotonic_ns().saturating_sub(h.ts_ns) < 1_000_000_000;
+            stored(store, |s| s.args(&h, &area, fresh, totals))?;
+        }
     }
     live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
     let observing = store.observed_drop_cursor().is_some();

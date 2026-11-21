@@ -181,6 +181,18 @@ A terminal whose session leader is not yet a shell when it first speaks (an
 ssh login that prints a banner, `su`, `sudo`) records none, and so do
 private shells and recordings begun before this was built.
 
+The daemon also records what each program in a login user's session was
+started with: its arguments, its user, and for a command started without a
+terminal (as a coding agent starts its commands) the directory it ran in.
+This is kept in the root-only host log, which retention does not expire,
+and `sudo ttx dump` prints it; nothing in the dashboard shows it yet.
+Programs of system services are recorded by name only, and nothing is
+recorded for a private terminal's processes or on a terminal that is
+paused or untracked. What reads as a secret on a command line is kept as
+`(hidden)`: the value of an option, assignment or `-H` header whose name
+says secret, a URL carrying a password, and long random words. That is a
+guess, so treat the rest as you would the recording.
+
 Sessions can be named. `ttx shell --label NAME` names a recording as it
 starts, `ttx label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx label . text` names the `ttx shell` you are in. In the

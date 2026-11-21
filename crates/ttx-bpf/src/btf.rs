@@ -45,8 +45,10 @@ pub enum BtfError {
 
 /// A parsed BTF blob, indexed for struct member lookups only.
 pub struct Btf {
-    /// (struct name) -> [(member name, byte offset)].
-    structs: HashMap<String, Vec<(String, u32)>>,
+    /// (struct name) -> its type id.
+    structs: HashMap<String, u32>,
+    /// (struct or union type id) -> [(member name, byte offset, member type id)].
+    members: HashMap<u32, Vec<(String, u32, u32)>>,
     tty_driver_pty_type: u16,
 }
 
@@ -89,15 +91,28 @@ impl Btf {
 
     /// Byte offset of `member` within `struct_name`.
     pub fn member_offset(&self, struct_name: &str, member: &str) -> Result<u32, BtfError> {
-        let members = self
+        let id = self
             .structs
             .get(struct_name)
             .ok_or_else(|| BtfError::NoStruct(struct_name.to_owned()))?;
+        self.member_in(*id, member, 0)
+            .ok_or_else(|| BtfError::NoMember(struct_name.to_owned(), member.to_owned()))
+    }
+
+    /// A member by name, looked for through the unnamed structs and unions the kernel wraps
+    /// fields in (`mm_struct` keeps nearly all of its own in one).
+    fn member_in(&self, id: u32, member: &str, depth: u8) -> Option<u32> {
+        let members = self.members.get(&id)?;
+        if let Some((_, off, _)) = members.iter().find(|(n, _, _)| n == member) {
+            return Some(*off);
+        }
+        if depth == 4 {
+            return None;
+        }
         members
             .iter()
-            .find(|(n, _)| n == member)
-            .map(|(_, off)| *off)
-            .ok_or_else(|| BtfError::NoMember(struct_name.to_owned(), member.to_owned()))
+            .filter(|(n, _, _)| n.is_empty())
+            .find_map(|(_, off, ty)| Some(off + self.member_in(*ty, member, depth + 1)?))
     }
 }
 
@@ -116,10 +131,14 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
     let mut at = 0usize;
     let mut btf = Btf {
         structs: HashMap::new(),
+        members: HashMap::new(),
         // Before tty_driver_type became an enum, PTY was the macro 0x0004.
         tty_driver_pty_type: 4,
     };
+    // Type ids count from 1, in the order the types are laid out.
+    let mut id = 0u32;
     while at + 12 <= types.len() {
+        id += 1;
         let name_off = u32_at(types, at)?;
         let info = u32_at(types, at + 4)?;
         let kind = (info >> 24) & 0x1f;
@@ -134,7 +153,7 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
             KIND_DATASEC | KIND_ENUM64 => 12 * vlen,
             _ => 0,
         };
-        if kind == KIND_STRUCT && name_off != 0 {
+        if kind == KIND_STRUCT || kind == KIND_UNION {
             let mut members = Vec::with_capacity(vlen);
             for i in 0..vlen {
                 let m = at + 12 * i;
@@ -148,10 +167,13 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
                 } else {
                     raw_off
                 };
-                members.push((m_name, bit_off / 8));
+                members.push((m_name, bit_off / 8, u32_at(types, m + 4)?));
             }
-            btf.structs
-                .insert(string_at(strings, name_off).to_owned(), members);
+            if kind == KIND_STRUCT && name_off != 0 {
+                btf.structs
+                    .insert(string_at(strings, name_off).to_owned(), id);
+            }
+            btf.members.insert(id, members);
         } else if kind == KIND_ENUM && string_at(strings, name_off) == "tty_driver_type" {
             for i in 0..vlen {
                 let entry = at + 8 * i;
@@ -229,6 +251,42 @@ mod tests {
         assert_eq!(btf.member_offset("myst", "index").unwrap(), 4);
         assert_eq!(btf.member_offset("myst", "driver").unwrap(), 16);
         assert_eq!(btf.tty_driver_pty_type(), 4);
+    }
+
+    #[test]
+    fn a_member_is_found_through_the_unnamed_struct_that_wraps_it() {
+        // 1 "outer" | 7 "a" | 9 "b". Type 1: an unnamed struct of `a` at byte 0 and `b` at
+        // byte 4. Type 2: `outer`, holding type 1, unnamed, at byte 8, and its own `a` at 0.
+        let strings = b"\0outer\0a\0b\0";
+        let words: [u32; 18] = [
+            0,
+            (KIND_STRUCT << 24) | 2,
+            8,
+            7,
+            0,
+            0,
+            9,
+            0,
+            32, // type 1
+            1,
+            (KIND_STRUCT << 24) | 2,
+            16,
+            0,
+            1,
+            64,
+            7,
+            0,
+            0, // type 2
+        ];
+        let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let btf = index_types(&types, strings).expect("types");
+        assert_eq!(btf.member_offset("outer", "b").unwrap(), 12);
+        // Its own member of a name comes before one wrapped inside.
+        assert_eq!(btf.member_offset("outer", "a").unwrap(), 0);
+        assert!(matches!(
+            btf.member_offset("outer", "c"),
+            Err(BtfError::NoMember(_, _))
+        ));
     }
 
     #[test]

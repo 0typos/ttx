@@ -79,7 +79,11 @@ pub const STAT_CTTY: u32 = 11;
 pub const STAT_UNTRACKED: u32 = 12;
 /// Tracked PTY output bytes accepted by the driver but not enqueued.
 pub const STAT_LOST_OUTPUT_BYTES: u32 = 13;
-pub const STAT_COUNT: u32 = 14;
+/// Argument lists not sent: the ring was full, or the process's memory could not be read.
+pub const STAT_ARGS_DROP: u32 = 14;
+/// Children of a private tree that could not be marked: the set was full.
+pub const STAT_PRIVATE_FULL: u32 = 15;
+pub const STAT_COUNT: u32 = 16;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -96,6 +100,8 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "ctty acquired",
     "untracked skip",
     "output bytes lost before enqueue",
+    "argument lists dropped",
+    "private children unmarked",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
@@ -137,6 +143,41 @@ const _: () = assert!(size_of::<ByteHeader>() == 72);
 #[repr(C)]
 pub struct ByteEvent<const N: usize> {
     pub header: ByteHeader,
+    pub data: [u8; N],
+}
+
+/// Payload classes of an argument event: what most programs are started with, and room for
+/// the line an agent hands a shell.
+pub const ARGS_SMALL: usize = 256;
+pub const ARGS_LARGE: usize = 4096;
+
+/// What a program was started with: the head of its argument area, the arguments as the
+/// kernel laid them out, each ended by a NUL. Sent beside the exec event of a process in a
+/// user's session and never for a private one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ArgsHeader {
+    pub version: u32,
+    /// Bytes of the argument area that follow.
+    pub len: u32,
+    /// The exec event's own time: with `tgid`, which exec this is.
+    pub ts_ns: u64,
+    pub pid: u32,
+    pub tgid: u32,
+    /// The whole argument area's length: more than `len` where it was cut.
+    pub total: u32,
+    /// 1 for a process that leads its session or its group and has no terminal.
+    pub leader: u32,
+    /// The process's real uid as it was started.
+    pub uid: u32,
+    /// Zero: the struct has no hole for the ring to carry unwritten.
+    pub reserved: u32,
+}
+
+/// An argument event of payload class `N` (`ARGS_SMALL` or `ARGS_LARGE`).
+#[repr(C)]
+pub struct ArgsEvent<const N: usize> {
+    pub header: ArgsHeader,
     pub data: [u8; N],
 }
 

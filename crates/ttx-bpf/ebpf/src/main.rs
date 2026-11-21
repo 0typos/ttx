@@ -21,18 +21,19 @@ use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_NOEXIST},
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
-        bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
+        bpf_probe_read_kernel_buf, bpf_probe_read_user, bpf_probe_read_user_buf, generated,
     },
     macros::{fentry, fexit, map, tracepoint},
     maps::{HashMap, PerCpuArray, RingBuf},
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
-    ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY, KIND_EXEC, KIND_EXIT, KIND_HANDOFF,
-    KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL,
-    STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
-    STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
-    STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED, TIOCGPGRP, TIOCSPGRP,
+    ARGS_LARGE, ARGS_SMALL, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY, KIND_EXEC,
+    KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER,
+    PTY_TYPE_SLAVE, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT,
+    STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF,
+    STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE,
+    STAT_UNTRACKED, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -59,6 +60,16 @@ static OFF_TASK_REAL_PARENT: u32 = 0;
 static OFF_TASK_TGID: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_PID: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_MM: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_MM_ARG_START: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_MM_ARG_END: u32 = 0;
+/// The cgroup id of `user.slice`, the parent of every login user's processes; 0 where the
+/// daemon found none, and then no argument is read.
+#[unsafe(no_mangle)]
+static USER_SLICE: u64 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_SIGNAL: u32 = 0;
 #[unsafe(no_mangle)]
@@ -160,6 +171,11 @@ static BYTES: RingBuf = RingBuf::with_byte_size(64 << 20, 0);
 
 #[map]
 static META: RingBuf = RingBuf::with_byte_size(4 << 20, 0);
+
+/// What programs were started with. Apart from [`META`]: an argument list is fifty times an
+/// event there, and a build's worth of them must not push a terminal's handoff out.
+#[map]
+static ARGS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
@@ -524,10 +540,97 @@ macro_rules! meta_init {
 #[tracepoint(category = "sched", name = "sched_process_exec")]
 pub fn on_exec(_ctx: TracePointContext) -> u32 {
     stat(STAT_EXEC);
-    if let Some((entry, _slot)) = meta_init!(META, KIND_EXEC) {
+    // No event for a private process, and then no arguments either.
+    if let Some((entry, slot)) = meta_init!(META, KIND_EXEC) {
+        let ts_ns = unsafe { (*slot).ts_ns };
         entry.submit(0);
+        arguments(ts_ns);
     }
     0
+}
+
+/// Send what the current process, in a user's session, was just started with.
+fn arguments(ts_ns: u64) {
+    let slice = unsafe { read_volatile(&USER_SLICE) };
+    // Level 1 of the hierarchy: `user.slice` itself, for everything beneath it.
+    if slice == 0 || unsafe { generated::bpf_get_current_ancestor_cgroup_id(1) } != slice {
+        return;
+    }
+    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let mm: *const u8 = kread(task, off(&OFF_TASK_MM), 0u64) as usize as *const u8;
+    let start: u64 = kread(mm, off(&OFF_MM_ARG_START), 0u64);
+    let end: u64 = kread(mm, off(&OFF_MM_ARG_END), 0u64);
+    if start == 0 || end <= start {
+        return;
+    }
+    let info = current_task_info();
+    // On a terminal that is dark for any reason (untracked, paused, private, or outward of
+    // one that is), what was typed there is not to come back as what was run there.
+    if info.tty_ptr != 0 && unsafe { UNTRACKED.get(&info.tty_ptr) }.is_some() {
+        return;
+    }
+    let total = (end - start).min(u64::from(u32::MAX)) as u32;
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let tgid = (pid_tgid >> 32) as u32;
+    // The line itself, for a command an agent or a service started; its head, for the rest.
+    let leader = info.tty_ptr == 0 && (info.sid == tgid || info.pgid == tgid);
+    let m = ArgsMeta {
+        ts_ns,
+        pid_tgid,
+        total,
+        leader: u32::from(leader),
+    };
+    let sent = if leader {
+        emit_args::<ARGS_LARGE>(&m, start as *const u8, total.min(ARGS_LARGE as u32))
+    } else {
+        emit_args::<ARGS_SMALL>(&m, start as *const u8, total.min(ARGS_SMALL as u32))
+    };
+    if !sent {
+        stat(STAT_ARGS_DROP);
+    }
+}
+
+/// What an argument event says besides the arguments.
+struct ArgsMeta {
+    ts_ns: u64,
+    pid_tgid: u64,
+    total: u32,
+    leader: u32,
+}
+
+/// Reserve an argument event of payload class `N` and fill it from the process's own memory.
+/// The length is re-read and re-checked here, as [`emit`] does, so the bound is in sight of
+/// the copy.
+#[inline(never)]
+fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
+    let len = unsafe { read_volatile(&len) };
+    if len == 0 || len > N as u32 {
+        return false;
+    }
+    let Some(mut entry) = ARGS.reserve::<ArgsEvent<N>>(0) else {
+        return false;
+    };
+    let slot: *mut ArgsEvent<N> = entry.as_mut_ptr();
+    unsafe {
+        let h = &raw mut (*slot).header;
+        (&raw mut (*h).version).write(EVENT_VERSION);
+        (&raw mut (*h).len).write(len);
+        (&raw mut (*h).ts_ns).write(m.ts_ns);
+        (&raw mut (*h).pid).write(m.pid_tgid as u32);
+        (&raw mut (*h).tgid).write((m.pid_tgid >> 32) as u32);
+        (&raw mut (*h).total).write(m.total);
+        (&raw mut (*h).leader).write(m.leader);
+        (&raw mut (*h).uid).write(bpf_get_current_uid_gid() as u32);
+        (&raw mut (*h).reserved).write(0);
+        let data = (&raw mut (*slot).data).cast::<u8>();
+        let dst = core::slice::from_raw_parts_mut(data, len as usize);
+        if bpf_probe_read_user_buf(src, dst).is_err() {
+            entry.discard(0);
+            return false;
+        }
+    }
+    entry.submit(0);
+    true
 }
 
 #[tracepoint(category = "sched", name = "sched_process_exit")]
@@ -572,7 +675,9 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
         return 0;
     }
     if private_task(tgid) || private_tty(current_task_info().tty_ptr) {
-        let _ = PRIVATE_TASKS.insert(&made, &1, 0);
+        if PRIVATE_TASKS.insert(&made, &1, 0).is_err() {
+            stat(STAT_PRIVATE_FULL);
+        }
     } else if made != tgid {
         // A mark left by an earlier process of this number (its reaping went unseen while the
         // hooks were replaced) is not this one's.

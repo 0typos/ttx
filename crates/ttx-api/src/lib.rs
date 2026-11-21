@@ -46,41 +46,6 @@ pub const ENVIRONMENT: &str = "environment";
 /// read by more people than the shell was. Names are a guess at what is
 /// secret, so the rest is still not for publishing.
 pub fn environment(raw: &[u8]) -> String {
-    // Parts of a name that say its value is a secret.
-    const SECRET: [&str; 14] = [
-        "TOKEN",
-        "SECRET",
-        "PASS",
-        "KEY",
-        "CREDENTIAL",
-        "PRIVATE",
-        "COOKIE",
-        "AUTH",
-        "SIGNATURE",
-        "GRANT",
-        "DSN",
-        "JWT",
-        "WEBHOOK",
-        "SESSION_ID",
-    ];
-    // `user:password@` after any `://` in the value.
-    let in_url = |value: &str| {
-        value.split("://").skip(1).any(|rest| {
-            let end = rest.find(['/', ' ', ',', ';']).unwrap_or(rest.len());
-            rest[..end]
-                .split_once('@')
-                .is_some_and(|(user, _)| user.contains(':'))
-        })
-    };
-    // One long run of letters and digits with no words in it reads as a key, whatever it is called.
-    let random = |value: &str| {
-        value.len() >= 24
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_+=-".contains(&b))
-            && value.bytes().any(|b| b.is_ascii_digit())
-            && value.bytes().any(|b| b.is_ascii_alphabetic())
-    };
     // A name given twice means what a program asking for it gets: the first.
     let mut names = std::collections::HashSet::new();
     let mut kept: Vec<String> = raw
@@ -94,12 +59,7 @@ pub fn environment(raw: &[u8]) -> String {
             if !plain || !names.insert(name.to_owned()) {
                 return None;
             }
-            let upper = name.to_ascii_uppercase();
-            let secret = SECRET.iter().any(|word| upper.contains(word))
-                || upper.ends_with("_PAT")
-                || upper.ends_with("_PWD")
-                || in_url(value)
-                || random(value);
+            let secret = secret_name(name) || in_url(value) || random(value);
             let value: String = if secret {
                 "(hidden)".into()
             } else {
@@ -116,6 +76,177 @@ pub fn environment(raw: &[u8]) -> String {
         .collect();
     kept.sort();
     kept.join("\n")
+}
+
+/// Whether a variable's or an option's name says its value is a secret.
+fn secret_name(name: &str) -> bool {
+    const SECRET: [&str; 14] = [
+        "TOKEN",
+        "SECRET",
+        "PASS",
+        "KEY",
+        "CREDENTIAL",
+        "PRIVATE",
+        "COOKIE",
+        "AUTH",
+        "SIGNATURE",
+        "GRANT",
+        "DSN",
+        "JWT",
+        "WEBHOOK",
+        "SESSION_ID",
+    ];
+    let upper = name.to_ascii_uppercase().replace('-', "_");
+    SECRET.iter().any(|word| upper.contains(word))
+        || upper.ends_with("_PAT")
+        || upper.ends_with("_PWD")
+}
+
+/// `user:password@` after any `://` in the value.
+fn in_url(value: &str) -> bool {
+    value.split("://").skip(1).any(|rest| {
+        let end = rest.find(['/', ' ', ',', ';']).unwrap_or(rest.len());
+        rest[..end]
+            .split_once('@')
+            .is_some_and(|(user, _)| user.contains(':'))
+    })
+}
+
+/// One long run of letters and digits reads as a key, whatever it is called, unless it is
+/// made of words (`x86_64-unknown-linux-gnu`).
+fn random(value: &str) -> bool {
+    let wordy = value
+        .split(['-', '_', '.', '+', '='])
+        .filter(|part| part.len() >= 3 && part.bytes().all(|b| b.is_ascii_lowercase()))
+        .count()
+        >= 2;
+    value.len() >= 24
+        && !wordy
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+=-".contains(&b))
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// What is kept of the arguments a program was started with, from the kernel's argument area
+/// (each argument ended by a NUL). A command line is where a token gets pasted, so what reads
+/// as one is kept as `(hidden)`:
+///
+/// - the value of an assignment or option whose name says secret, anywhere in a word
+///   (`--token=…`, `API_KEY=…`, `user=bob&password=…`), and the word after such an option
+///   (`--password …`);
+/// - a header's value after `-H` or `--header` where its name says secret (`Authorization: …`);
+/// - a URL carrying a password, and any long random word.
+///
+/// A script handed to `sh -c` is one argument: its words are looked at one by one and its
+/// spacing is kept. Where the area was `cut`, the last word may be half of a secret and is
+/// hidden. All of it is a guess: a secret under a plain name in plain words is kept as typed.
+pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
+    const HIDDEN: &str = "(hidden)";
+    let quote = |c: char| c == '"' || c == '\'';
+    // A name that says secret, less the ordinary options that only contain such a word.
+    let secret = |name: &str, value: &str| {
+        secret_name(name)
+            && !name
+                .to_ascii_uppercase()
+                .trim_end_matches('S')
+                .ends_with("AUTHOR")
+            && !value.is_empty()
+            && !value.bytes().all(|b| b.is_ascii_digit())
+    };
+    // One word standing alone: an assignment to a secret name is cut at its `=`.
+    let alone = |word: &str| -> String {
+        for (at, _) in word.match_indices('=') {
+            let name = word[..at]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c)))
+                .next()
+                .unwrap_or("");
+            if secret(name.trim_start_matches('-'), &word[at + 1..]) {
+                return format!("{}={HIDDEN}", &word[..at]);
+            }
+        }
+        if in_url(word) || random(word.trim_matches(|c| quote(c) || ",;".contains(c))) {
+            return HIDDEN.into();
+        }
+        word.to_owned()
+    };
+    let mut out: Vec<String> = Vec::new();
+    // Carried from one word to the next, and from an argument that was one word to the next
+    // argument: the next is a secret option's value, or a header.
+    let (mut value_next, mut header_next) = (false, false);
+    for argument in raw.split(|byte| *byte == 0).take(256) {
+        let argument: String = String::from_utf8_lossy(argument)
+            .chars()
+            .filter(|c| !hidden(*c) || c.is_whitespace())
+            .take(4096)
+            .collect();
+        let mut kept = String::with_capacity(argument.len());
+        // Within a header whose name says secret: nothing more of it is kept, up to the
+        // word that closes its quotes, or the argument's end.
+        let mut in_header = false;
+        let mut words = 0;
+        for piece in argument.split_inclusive(char::is_whitespace) {
+            let text = piece.trim_end_matches(char::is_whitespace);
+            let space = &piece[text.len()..];
+            if text.is_empty() {
+                kept.push_str(space);
+                continue;
+            }
+            words += 1;
+            let (value, header) = (
+                std::mem::take(&mut value_next),
+                std::mem::take(&mut header_next),
+            );
+            if in_header {
+                if text.ends_with(quote) {
+                    in_header = false;
+                    kept.push_str(&text[text.len() - 1..]);
+                    kept.push_str(space);
+                }
+                continue;
+            }
+            let name = text.trim_start_matches(quote);
+            if header
+                && let Some((name, rest)) = name.split_once(':')
+                && secret(name, "x")
+                && !rest.starts_with("//")
+            {
+                kept.push_str(&text[..text.len() - rest.len()]);
+                kept.push_str(if rest.is_empty() { " " } else { "" });
+                kept.push_str(HIDDEN);
+                in_header = !text.ends_with(quote) || rest.is_empty();
+                if !in_header {
+                    kept.push_str(&text[text.len() - 1..]);
+                }
+                kept.push_str(if in_header { "" } else { space });
+                continue;
+            }
+            if value && !text.starts_with('-') {
+                kept.push_str(HIDDEN);
+            } else {
+                kept.push_str(&alone(text));
+                value_next = text.starts_with('-') && !text.contains('=') && secret(text, "x");
+                header_next = text == "-H" || text == "--header";
+            }
+            kept.push_str(space);
+        }
+        // Only an argument that was the option itself hands its state to the next one.
+        if words != 1 {
+            (value_next, header_next) = (false, false);
+        }
+        out.push(kept.trim_end_matches(' ').to_owned());
+    }
+    // The area ends in a NUL: no argument follows the last.
+    if out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    if cut && let Some(last) = out.last_mut() {
+        let at = last.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+        last.truncate(at);
+        last.push_str(HIDDEN);
+    }
+    out
 }
 
 /// Controls, and the invisible, blank and direction-changing characters
@@ -196,6 +327,109 @@ pub mod proxy {
 #[cfg(test)]
 mod label_tests {
     use super::clean_label;
+
+    #[test]
+    fn arguments_keep_the_command_and_hide_what_reads_as_a_secret() {
+        let kept = |args: &[&str]| {
+            let mut raw = args.join("\0").into_bytes();
+            raw.push(0);
+            super::arguments(&raw, false)
+        };
+        let same = |args: &[&str]| assert_eq!(kept(args), args, "kept as typed");
+        same(&[
+            "cargo",
+            "test",
+            "-p",
+            "ttxd",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+        ]);
+        same(&["git", "commit", "-m", "fix auth: token handling"]);
+        same(&["git", "log", "--author=bob"]);
+        same(&["sort", "--key=2", "-H", "plain: text"]);
+        assert_eq!(
+            kept(&[
+                "tool",
+                "--token=abc",
+                "--password",
+                "hunter2",
+                "API_KEY=x",
+                "--level=3"
+            ]),
+            [
+                "tool",
+                "--token=(hidden)",
+                "--password",
+                "(hidden)",
+                "API_KEY=(hidden)",
+                "--level=3"
+            ]
+        );
+        // A secret name anywhere in a word hides from there to the word's end.
+        assert_eq!(
+            kept(&[
+                "curl",
+                "-d",
+                "user=bob&password=hunter2",
+                "--env=API_TOKEN=abc",
+                "https://h/x?a=1&token=abc"
+            ]),
+            [
+                "curl",
+                "-d",
+                "user=bob&password=(hidden)",
+                "--env=API_TOKEN=(hidden)",
+                "https://h/x?a=1&token=(hidden)"
+            ]
+        );
+        // A header's whole value, however it is spaced or encoded.
+        for header in [
+            "Authorization: Bearer abc.def",
+            "Authorization: Basic dXNlcjpwYXNz",
+        ] {
+            assert_eq!(
+                kept(&["curl", "-H", header, "next"]),
+                ["curl", "-H", "Authorization: (hidden)", "next"]
+            );
+        }
+        assert_eq!(
+            kept(&["curl", "-H", "Authorization:Bearer a.b.c"]),
+            ["curl", "-H", "Authorization:(hidden)"]
+        );
+        assert_eq!(
+            kept(&["curl", "https://me:pw@host/x"]),
+            ["curl", "(hidden)"]
+        );
+        // A script is one argument: its words are looked at, its spacing kept.
+        assert_eq!(
+            kept(&[
+                "bash",
+                "-c",
+                "export TOKEN=abc;\n  curl -H 'Cookie: a=b; c=d'  https://h/ && git push https://u:p@h/r  main"
+            ]),
+            [
+                "bash",
+                "-c",
+                "export TOKEN=(hidden)\n  curl -H 'Cookie: (hidden)'  https://h/ && git push (hidden)  main"
+            ]
+        );
+        assert_eq!(
+            kept(&["x", "ghx1A2b3C4d5E6f7G8h9I0jK1l2M3n"]),
+            ["x", "(hidden)"]
+        );
+        // An option that only looks like it takes a secret hides one word, not the rest.
+        assert_eq!(
+            kept(&["x", "--key-file", "k.pem", "next"]),
+            ["x", "--key-file", "(hidden)", "next"]
+        );
+        // Cut short, the last word may be half of anything.
+        assert_eq!(
+            super::arguments(b"git\0push https://u:pa", true),
+            ["git", "push (hidden)"]
+        );
+        assert!(super::arguments(b"", false).is_empty());
+        assert!(super::arguments(&[0xff, 0, b'=', 0, b':', b' ', 0], true).len() == 3);
+    }
 
     #[test]
     fn an_environment_is_kept_by_name_with_what_looks_secret_hidden() {

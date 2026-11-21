@@ -333,6 +333,18 @@ fn describe(frame: &v1::Frame) -> String {
             text
         }
         Some(Body::Exec(e)) => format!("{} {}", process(e.process.as_ref()), tty(e.ctty.as_ref())),
+        Some(Body::Args(a)) => format!(
+            "pid {}{} {:?}{}{}",
+            a.tgid,
+            if a.leader { " leader" } else { "" },
+            a.argv,
+            if a.cut { " (cut)" } else { "" },
+            if a.cwd.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", client::clean(&a.cwd))
+            }
+        ),
         Some(Body::Exit(e)) => format!(
             "{} code {:#x} {}",
             process(e.process.as_ref()),

@@ -942,6 +942,41 @@ impl Store {
         Ok(())
     }
 
+    /// Record what a program was started with, on the host segment.
+    pub fn args(
+        &mut self,
+        h: &ttx_bpf_event::ArgsHeader,
+        area: &[u8],
+        fresh: bool,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        if self.legacy_metadata {
+            w.skipped += 1;
+            return Ok(());
+        }
+        // Where it runs, for a command leader just started: later, the number may be another
+        // process's. Not asked for every compiler a build starts.
+        let cwd = (h.leader == 1 && fresh)
+            .then(|| std::fs::read_link(format!("/proc/{}/cwd", h.tgid)).ok())
+            .flatten()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.host.append(&v1::Frame {
+            time: Some(self.clock.time(h.ts_ns)),
+            body: Some(Body::Args(v1::Args {
+                pid: h.pid,
+                tgid: h.tgid,
+                argv: ttx_api::arguments(area, h.total > h.len),
+                cut: h.total > h.len,
+                cwd,
+                leader: h.leader == 1,
+                uid: h.uid,
+            })),
+        })?;
+        w.frames += 1;
+        Ok(())
+    }
+
     /// Record a tracking change on the host segment and, when it is open,
     /// on the terminal's own.
     pub fn marker(&mut self, m: &v1::Marker, w: &mut Written) -> io::Result<()> {
@@ -2131,6 +2166,36 @@ mod tests {
         };
         assert_eq!(exec.process.as_ref().map(|p| p.comm.as_str()), Some("ls"));
         assert_eq!(exec.ctty.as_ref().map(|t| t.index), Some(4));
+    }
+
+    #[test]
+    fn what_a_program_was_started_with_goes_to_the_host_segment_scrubbed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let area = b"curl\0--token=abc\0https://example.test/";
+        let header = ttx_bpf_event::ArgsHeader {
+            version: EVENT_VERSION,
+            len: area.len() as u32,
+            ts_ns: 5,
+            pid: 7,
+            tgid: 7,
+            // Longer than what was read: cut.
+            total: 9000,
+            leader: 0,
+            uid: 1000,
+            reserved: 0,
+        };
+        store.args(&header, area, true, &mut w).expect("args");
+        store.sync().expect("sync");
+        let host = frames(&root.path().join("host").join("boot"));
+        let Some(Body::Args(args)) = &host[0].body else {
+            panic!("args frame");
+        };
+        // Cut, its last word may be half of anything, and is hidden with the token.
+        assert_eq!(args.argv, ["curl", "--token=(hidden)", "(hidden)"]);
+        assert!(args.cut && !args.leader && args.cwd.is_empty());
+        assert_eq!((args.pid, args.tgid, args.uid), (7, 7, 1000));
     }
 
     #[test]

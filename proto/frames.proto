@@ -36,7 +36,28 @@ message Frame {
     DerivedSubmission submission = 15;
     DerivedCommand command = 16;
     Owner owner = 17;
+    Args args = 18;
   }
+}
+
+// What a program was started with, read from the kernel as it was started, on the host
+// segment beside its exec. Only for processes in a login user's session, and never for one
+// of a private terminal's tree. The arguments are kept as `ttx_api::arguments` leaves them:
+// what reads as a secret is `(hidden)`.
+message Args {
+  uint32 pid = 1;
+  uint32 tgid = 2;
+  repeated string argv = 3;
+  // The argument area was longer than what was read: the last argument may be cut short,
+  // and more may have followed.
+  bool cut = 4;
+  // Where it was started, when the process was still there to ask; empty otherwise.
+  string cwd = 5;
+  // It leads its session or its process group and has no terminal: a command something
+  // other than a person at a terminal started.
+  bool leader = 6;
+  // Whose it was: the process's real uid as it was started.
+  uint32 uid = 7;
 }
 
 // Who an observed terminal belonged to, written when its tty object is

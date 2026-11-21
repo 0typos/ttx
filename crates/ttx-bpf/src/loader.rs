@@ -54,7 +54,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 17] = [
+pub const OFFSETS: [(&str, &str, &str); 20] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -66,6 +66,9 @@ pub const OFFSETS: [(&str, &str, &str); 17] = [
     ("OFF_TASK_REAL_PARENT", "task_struct", "real_parent"),
     ("OFF_TASK_TGID", "task_struct", "tgid"),
     ("OFF_TASK_PID", "task_struct", "pid"),
+    ("OFF_TASK_MM", "task_struct", "mm"),
+    ("OFF_MM_ARG_START", "mm_struct", "arg_start"),
+    ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
     ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
     ("OFF_SIG_PIDS", "signal_struct", "pids"),
@@ -99,6 +102,10 @@ const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
 const OWNERS_MAP: &str = "PTY_OWNERS";
+/// What programs were started with. Added after the core set.
+const ARGS_MAP: &str = "ARGS";
+/// The cgroup every login user's processes are under.
+const USER_SLICE: &str = "/sys/fs/cgroup/user.slice";
 /// The processes of private terminals' trees: kept wherever the untracked set is.
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// Mark a private tree's new children, and unmark a process when it is reaped. Added after
@@ -139,6 +146,7 @@ pub struct Capture {
     bytes: RingBuf<MapData>,
     byte_map_id: u32,
     meta: RingBuf<MapData>,
+    args: Option<RingBuf<MapData>>,
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
     owners: Option<PtyOwners>,
@@ -233,13 +241,20 @@ impl Capture {
                 loader.override_global(global, off, true);
             }
         }
+        // A cgroup's id is its directory's inode number. With no such slice (no systemd, or
+        // cgroup v1) the id stays 0 and no arguments are read.
+        let user_slice = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(USER_SLICE).map_or(0u64, |meta| meta.ino())
+        };
+        loader.override_global("USER_SLICE", &user_slice, true);
         let pty_type = resolver.tty_driver_pty_type();
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
-            for name in MAPS
-                .into_iter()
-                .chain([UNTRACKED_MAP, OWNERS_MAP, PRIVATE_TASKS_MAP])
+            for name in
+                MAPS.into_iter()
+                    .chain([UNTRACKED_MAP, OWNERS_MAP, PRIVATE_TASKS_MAP, ARGS_MAP])
             {
                 loader.map_pin_path(name, dir.join(name));
             }
@@ -282,6 +297,7 @@ impl Capture {
             && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
         let (bytes, byte_map_id) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
         let meta = ring(&mut ebpf, "META")?;
+        let args = ring(&mut ebpf, ARGS_MAP)?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
@@ -297,6 +313,7 @@ impl Capture {
             bytes,
             byte_map_id,
             meta,
+            args: Some(args),
             stats,
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),
@@ -316,6 +333,7 @@ impl Capture {
             bytes,
             byte_map_id,
             meta,
+            args: pinned_ring(pins, ARGS_MAP).ok(),
             stats,
             untracked: Capture::pinned_untracked(pins),
             owners: link_pin(pins, OWNER_HOOK.0)
@@ -343,6 +361,7 @@ impl Capture {
     /// Pins added after the core set, needed to take over the current build.
     pub fn current_pins(pins: &Path) -> bool {
         pins.join(OWNERS_MAP).exists()
+            && pins.join(ARGS_MAP).exists()
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
     }
@@ -375,7 +394,7 @@ impl Capture {
     fn remove_pins(pins: &Path, keep_untracked: bool) -> Result<(), LoadError> {
         let mut paths: Vec<PathBuf> = MAPS
             .iter()
-            .chain([&OWNERS_MAP])
+            .chain([&OWNERS_MAP, &ARGS_MAP])
             .map(|m| pins.join(m))
             .collect();
         if !keep_untracked {
@@ -436,6 +455,11 @@ impl Capture {
     /// The meta-event ring (exec, exit, handoff).
     pub fn meta(&mut self) -> &mut RingBuf<MapData> {
         &mut self.meta
+    }
+
+    /// The ring of what programs were started with; none on a set pinned before there was one.
+    pub fn args(&mut self) -> Option<&mut RingBuf<MapData>> {
+        self.args.as_mut()
     }
 
     /// The byte ring together with the counters, for a reader that must
@@ -580,6 +604,7 @@ mod tests {
         assert!(Capture::pins_complete(dir.path()));
         // A set from before private processes were marked is complete, and not current.
         fs::write(dir.path().join(OWNERS_MAP), b"").expect("owners");
+        fs::write(dir.path().join(ARGS_MAP), b"").expect("args");
         fs::write(link_pin(dir.path(), OUTPUT_HOOK.0), b"").expect("output hook");
         assert!(!Capture::current_pins(dir.path()));
         for (hook, _) in TASK_HOOKS {
