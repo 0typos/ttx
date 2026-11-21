@@ -2348,6 +2348,12 @@ byId("zoom-out").addEventListener("click", () => replayView(replayView() - 13));
 byId("zoom-fit").addEventListener("click", () => replayView(45));
 replayView();
 byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
+// Signed in, the name opens and closes the session list too.
+document.querySelector(".brand").addEventListener("click", event => {
+  if (byId("dashboard-nav").hidden) return;
+  event.preventDefault();
+  byId("drawer-toggle").click();
+});
 byId("drawer-close").addEventListener("click", () => setDrawer(false));
 byId("search").addEventListener("submit", (event) => {
   event.preventDefault();

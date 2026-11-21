@@ -25,7 +25,8 @@ body { margin: 0; }
 main.shell { padding-block: 1rem; }
 .app-header { position: sticky; top: 0; z-index: 2; background: color-mix(in srgb, var(--base) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--stroke); }
 .masthead, .account, .section-heading, .toolbar { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
-.masthead { min-height: 3rem; column-gap: 1.6rem; }
+/* The bar spans the window: the session list's opener and the name sit at its left edge. */
+.masthead { max-width: none; min-height: 3rem; column-gap: 1.6rem; padding-inline: .75rem; }
 .account { margin-inline-start: auto; }
 .section-heading { justify-content: space-between; }
 .brand { color: var(--cyan); text-decoration: none; font: 750 1.3rem/1 var(--mono); }
@@ -227,7 +228,10 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 /* Unpinned, the replay is a sheet that slides in from the right over the page, the full height below the header. */
 #replay[data-overlay] { position: fixed; z-index: 4; inset-block: var(--header-offset) 0; inset-inline-end: 0; align-self: auto; max-block-size: none; inline-size: calc(var(--share, 45) * 1vw); min-inline-size: min(22rem, 100vw); max-inline-size: 100vw; box-shadow: -1.5rem 0 3rem rgb(0 0 0 / .55); translate: 100% 0; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
 #replay[data-overlay][data-open] { translate: 0; visibility: visible; transition-delay: 0s; }
-#replay-toggle { position: fixed; z-index: 3; right: 0; top: 45%; writing-mode: vertical-rl; min-height: 0; padding: .7rem .25rem; color: var(--magenta); background: var(--surface); border-color: var(--magenta); border-inline-end: 0; border-radius: .3rem 0 0 .3rem; }
+/* Closed, the replay leaves a slim pull on the window's edge. */
+#replay-toggle { position: fixed; z-index: 3; right: 0; top: 50%; translate: 0 -50%; display: grid; place-items: center; inline-size: .95rem; block-size: 4.5rem; min-height: 0; padding: 0; color: var(--muted, inherit); background: var(--surface); border: 1px solid var(--stroke); border-inline-end: 0; border-radius: .5rem 0 0 .5rem; cursor: pointer; transition: inline-size .12s ease-out, color .12s; }
+#replay-toggle svg { inline-size: .5rem; block-size: 1rem; }
+#replay-toggle:hover, #replay-toggle:focus-visible { inline-size: 1.4rem; color: var(--magenta); border-color: var(--magenta); }
 #replay-toggle[hidden] { display: none; }
 #replay-pin[aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
 #player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: auto; }

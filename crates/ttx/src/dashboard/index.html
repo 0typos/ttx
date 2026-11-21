@@ -14,7 +14,7 @@
 <header class="app-header">
   <div class="shell masthead">
     <button id="drawer-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="drawer" aria-label="Session list" title="Show or hide the session list (`)"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><kbd>`</kbd></button>
-    <a class="brand" href="#session-list" aria-label="ttx sessions">ttx</a>
+    <a class="brand" href="#session-list" aria-label="ttx sessions" title="Show or hide the session list (`)">ttx</a>
     <nav id="dashboard-nav" aria-label="Dashboard" hidden>
       <a href="#session-list" aria-current="page">Sessions</a>
       <a href="#history" id="history-link">Search</a>
@@ -201,7 +201,7 @@
                   <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>
                 </div>
               </div>
-              <button id="replay-toggle" class="secondary" type="button" aria-controls="replay" aria-expanded="false">Replay <kbd>\</kbd></button>
+              <button id="replay-toggle" type="button" aria-controls="replay" aria-expanded="false" aria-label="Open the replay" title="Open the replay (\)"><svg viewBox="0 0 8 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3 2 8l4 5"/></svg></button>
               <section id="replay" aria-labelledby="replay-title">
                 <div class="section-heading">
                   <h3 id="replay-title">Replay</h3>
