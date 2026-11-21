@@ -1,5 +1,8 @@
 # Handoff to the ttx/ttxd thread: additive design input from the terminal-stack thread
 
+Historical design input. See [implementation status](../IMPLEMENTATION.md)
+for the current ttx baseline and deferred integration.
+
 You are the engineer working on ttx/ttxd. This document comes from a parallel thread that started on multiplexers and ended up specifying (a) a companion daemon, `muxd`, that will be ttx's first external consumer, and (b) a refinement of ttx's own submission/command/attribution model. Nothing here overrides `DISCOVERY.md` or the approved design of 2026-09-09. Treat it as proposals to reconcile, each marked with what it assumes about your current design and what to check. Where a proposal conflicts with a decision you have already made and validated, your decision stands; say so and record why.
 
 Read this first, then the resources in the order listed at the end.

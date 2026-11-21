@@ -1,5 +1,8 @@
 # Handoff: Multi-tenant terminal session daemon
 
+Historical design input. See [implementation status](../IMPLEMENTATION.md)
+for the current ttx baseline and deferred integration.
+
 ## Role
 
 You are the lead engineer on a new Rust project: a single-process terminal session daemon that replaces a per-session stack of `ttyd + zellij server + proxy pty + bash` with one daemon hosting hundreds of sessions, served directly to browsers and native clients over WebSocket. Working name: `muxd` (rename freely; keep it short and CLI-friendly).

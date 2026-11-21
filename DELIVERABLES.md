@@ -2,6 +2,11 @@
 
 Approved 2026-09-09 as the basis for implementation planning. Everything here derives from DISCOVERY.md; tags follow the same legend. Changes after this point go through DISCOVERY.md first.
 
+This is the approved design and acceptance baseline. See the
+[current implementation](IMPLEMENTATION.md#current-component-behavior)
+and [hardening milestone](IMPLEMENTATION.md#hardening-before-feature-expansion)
+for shipped behavior, known gaps, and planned verification.
+
 ## 1. Problem statement
 
 Terminal work leaves no reliable memory. Output scrolls away, commands scatter across terminals, multiplexers, and hosts, and the tools that help (`script`, asciinema, shell history) only work when you remembered to use them and only record what the shell itself knew. Agents make it worse: they act in terminals on your behalf and afterwards nobody can say precisely what they typed, what ran under it, and whether it collided with a human's keystrokes.
@@ -195,6 +200,13 @@ Threats explicitly not addressed: a hostile local root; tampering with the evide
 
 ## 9. Failure-mode and recovery matrix
 
+This matrix describes expected behavior. The present daemon exits when
+required eBPF setup fails. Managed proxies can spool locally during the
+outage. Degraded startup that keeps daemon history and ingestion available
+remains open. Rust-built capture objects patch offsets from runtime BTF.
+The deletion API currently supports whole recordings, with selective
+segment deletion still open.
+
 | Failure | Detection | Keyboard effect | Data effect | Recovery | Notification |
 |---|---|---|---|---|---|
 | Daemon crash, observed terminal | supervisor | none | pinned buffers hold events; gap event if overrun | restart, drain, emit gap | yes if gap |
@@ -205,7 +217,7 @@ Threats explicitly not addressed: a hostile local root; tampering with the evide
 | Index corrupt or missing | open error | none | none; evidence intact | rebuild from logs | yes |
 | Event backend down | connect error | none | none; events remain in local log | shipper resumes from cursor | no, unless prolonged |
 | eBPF fails to load | load error | none | observed terminals not recorded; owned still are | retry; degrade with loud notice | yes, immediately |
-| Kernel version incompatible with a hook | CO-RE relocation failure | none | specific facts missing, recorded as unavailable | degrade per hook | yes |
+| Kernel version incompatible with a hook | BTF lookup, program load, or attach failure | none | specific facts missing, recorded as unavailable | degrade per hook | yes |
 | Clock jump | monotonic versus wall delta | none | events carry both clocks; ordering uses monotonic | none | no |
 | Host reboot | boot id changes | n/a | sessions from the old boot marked terminated by reboot | none | no |
 

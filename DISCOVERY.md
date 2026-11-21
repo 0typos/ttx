@@ -1,7 +1,9 @@
 # ttx / ttxd living requirements model
 
-Status: model and implementation proposal approved by the user 2026-09-09. Repository in the 0typos namespace; aya for BPF; Ghostty terminal core for rendered text. Phase 0 spikes may begin.
-Last updated: 2026-09-09 at approval. Corrections applied; items needing the user's decision are listed under 'Critique items awaiting decision'.
+The requirements model was approved 2026-09-09. This document records
+requirements, decisions, experiments, and open ideas. See
+[implementation status](IMPLEMENTATION.md#current-component-behavior) for
+current behavior and the next milestone.
 
 Provenance tags:
 
@@ -184,6 +186,11 @@ There is no central object. Recording belongs to terminal; session belongs to pr
 
 ## Failure-mode expectations
 
+The table records the target behavior. Today, a required eBPF load or
+attach failure exits `ttxd` before it serves history or ingests managed
+spools. Existing managed proxies can spool locally. Managed-only daemon
+operation and its health reporting remain open. Fleet shipping is deferred.
+
 | Failure | Keyboard experience | Record |
 |---|---|---|
 | Daemon crash, observed terminal | none | pinned ring buffer holds events; long outage yields gap event with byte count |
@@ -204,6 +211,10 @@ Decided in round 3, card 1. `[DEC]`
 - Derived tables and full-text indexes live in SQLite (or equivalent) and are rebuildable from the two logs at any time.
 - Retention is tiered `[DEC]`: raw segments age out by size cap (oldest segments first, across all terminals, so a long-lived window cannot pin the cap) or age cap; rendered text, command records, and process facts are kept much longer or indefinitely. A recording whose raw bytes expired is marked "raw expired": search works, replay is reported unavailable rather than silently absent. "Keep until shipped" is layered on when fleet arrives. `[DEF]`
 - Deletion `[DEC]`: the owner may delete a whole recording. Files are removed and the identity is tombstoned in the index so derived records and hashes referencing it resolve to "deleted by owner at T". The owner may also delete any set of a recording's segments, each tombstoned, which removes a bounded time range without rewriting anything. No edits inside a committed segment. `[NG]` Segment rotation length (time or size, whichever first) is tuned in the experiments.
+- Current implementation: retention uses raw and derived-text size targets.
+  Hard-limit eviction can remove raw before it has been indexed. The
+  deletion API supports whole recordings. Selective segment deletion and
+  age-based retention remain open.
 - Content-addressed storage of raw bytes is deferred until dedup rates are measured or fleet shipping arrives; the log record then changes from inline bytes to a hash reference with nothing above storage noticing. `[DEF]`
 
 ## Open questions
@@ -263,6 +274,42 @@ May decisions the approved model deliberately reverses, recorded so they are not
 - Encryption at rest. `[DEF]`
 - `ttx ignore -- cmd`: a normal command record (command line, exit status, duration, process facts) with output bytes not stored, marked as ignored noise. Deferred because per-segment retention and rendered-text dedup cover most noise, and a second similar command invites using the leaky form for secrets. `[DEF]` pending user confirmation
 - Pipe byte capture between tracked processes, capped head-and-tail by default with per-command opt-in for full capture; never enters the asciicast. `[DEF]`
+
+### Session discovery backlog
+
+The dashboard already searches session labels, command text, and output
+within a time window, subject to bounded results. The command CLI already
+supports exact working-directory matches with `--directory`. The
+[hardening milestone](IMPLEMENTATION.md#hardening-before-feature-expansion)
+comes before expanding discovery.
+
+- [ ] **Advanced session filters.** Find sessions by combining time range,
+  active duration, command count, command or output text, exit status, and
+  launch context. Show matching sessions with the commands or output that
+  matched. The existing command metadata filters are a starting point.
+  Filter and paginate by session so a busy recording cannot crowd out
+  older matches and the UI can report result completeness accurately.
+- [ ] **Find commands by directory.** Answer “What commands ran from or
+  touched this directory?” Search by recorded working directory, path
+  references in command text or argv, and filesystem reads or writes where
+  observed. Support exact paths, optional subtree matching, and fuzzy lookup
+  for partial paths. Resolve relative references against the recorded working
+  directory when possible. Show the matched path and whether the evidence
+  was a working directory, a reference, or an observed access, including
+  when access data is unavailable.
+- [ ] **Rank sessions by likely value.** Try an explainable score combining
+  command count, associated output, active command time, and execution context
+  where available. Cap the influence of repetitive output and measure active
+  time separately from time left open. Compare the ranking against sessions
+  we'd actually revisit, including short sessions and unattended runs. Show
+  which signals contributed and which were unavailable.
+- [ ] **Record session launch context.** Distinguish interactive terminal
+  launches, unattended launches, and unknowns. Capture the launching terminal
+  application when identifiable, and keep the launch context separate from
+  command execution mode because automation can run inside an interactive
+  terminal and unattended jobs can allocate a PTY. Investigate process ancestry,
+  PTY ownership, and explicit proxy launch metadata as evidence. Keep both
+  interactive and unattended sessions discoverable.
 
 ## Conflicts and tradeoffs
 

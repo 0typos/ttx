@@ -13,7 +13,8 @@ asciinema replay. The automated E5 fidelity comparison and DW-1
 boundary-correction checks passed. The walkthroughs below are optional.
 See [deployment](#dogfood) to install it, [DISCOVERY.md](DISCOVERY.md) for
 verification results, and [IMPLEMENTATION.md](IMPLEMENTATION.md) for the
-roadmap.
+roadmap. Add session discovery ideas to the
+[backlog](DISCOVERY.md#session-discovery-backlog).
 
 ```sh
 just check          # workspace formatting, lint, tests, and eBPF formatting
@@ -65,6 +66,24 @@ sudo mkdir -m 0700 /var/lib/ttx
 sudo systemctl daemon-reload
 sudo systemctl enable --now ttxd.service
 ```
+
+### What runs on the host
+
+Installation and upgrade currently use the manual commands on this page.
+Installing the binaries and unit places files on disk. Enabling and
+starting the unit runs host-wide capture. The daemon also starts an
+adjacent `ttx` as the indexer when available, unless started with
+`--no-indexer`. Managed recording begins when you invoke `ttx shell`.
+The dashboard starts separately with `ttx dashboard`. Typing into
+observed terminals requires `ttxd --allow-input` and terminal-specific
+approval.
+
+Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
+startup failures, and `sudo ttx storage` for retention status. If required
+eBPF setup fails, the daemon exits. Existing managed proxies can spool
+locally, and daemon history is unavailable until it starts successfully.
+The [operator tooling plan](IMPLEMENTATION.md#hardening-before-feature-expansion)
+covers preflight, status, rollback, and uninstall.
 
 ### Upgrade an existing installation
 
@@ -255,9 +274,11 @@ Open it in a browser session you trust.
 on the left that lists live terminals and recorded sessions. The
 **Sessions** button or the backtick key folds the cabinet away to the left
 and brings it back, and the browser remembers which. Narrow the list to a
-time window, or to sessions whose commands or output contain a string. A
-search reads the newest 600 matching commands and 200 output matches, and
-says when there may be more.
+time window, or search for command text, output, or a session label.
+Search reads at most 600 matching commands, 200 output matches, and 200
+recordings for label matching. The dashboard flags some truncated searches.
+Label lookup applies the time window after selecting the newest matching
+recordings, so an older label match can be omitted without that indicator.
 
 Each session in the cabinet has a **+** button that watches it alongside
 the sessions already in view, and **−** takes it back out. Several
@@ -272,8 +293,10 @@ are loaded to different depths, the stream stops at the shallowest until
 Select a session to read its commands as a tape in the middle of the
 window, between the session cabinet on the left and its replay on the
 right (below it in a narrow window). Each line carries its exit state,
-duration, and start time, and expands to show everything the command
-printed, as text with terminal control sequences removed, up to 4 MiB. A
+duration, and start time, and expands to show captured output up to 4 MiB,
+including supported terminal colors. Use the prompt toggle to show the
+shell prompt when available. Show and hide rules filter the commands
+already loaded in the tape using regular expressions. A
 short indexed preview stands in while that loads, and for full-screen
 programs and commands still running. Commands found without shell
 integration cannot be exported alone, so their output is cut from the

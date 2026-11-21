@@ -1,8 +1,55 @@
-# ttx / ttxd implementation proposal, draft 1
+# ttx / ttxd implementation status and roadmap
 
-Status: approved by the user 2026-09-09 with three changes (0typos repository, aya, Ghostty terminal core). Builds on the approved model in DISCOVERY.md and DELIVERABLES.md. Anything here that contradicts those files is a mistake in this file.
+The single-host beta follows the approved [requirements](DISCOVERY.md) and
+[acceptance baseline](DELIVERABLES.md). The [README](README.md#dogfood)
+documents installation and use. The build history below records earlier
+implementation slices.
 
-## 1. Phases
+## Roadmap to a dependable single-host release
+
+The endpoint is a daily-use Linux release that an operator can install,
+configure, diagnose, upgrade, roll back, and remove. Capture, search, and
+replay work within measured resource budgets and preserve terminal
+responsiveness under load. Operators explicitly enable each component and
+can see when capture, history, or replay is incomplete. The dashboard is
+optional and supports session discovery, command inspection, replay, and
+health.
+
+| Order | Milestone | Status | Exit evidence |
+|---|---|---|---|
+| 0 | Single-host beta | Baseline delivered | Observed and managed capture, indexed history, replay, and scoped agent use are implemented. Prior fidelity and correction/rebuild evidence is recorded in [Discovery](DISCOVERY.md#experiments-queued). |
+| 1 | Capture and spool | Next | Measure idle overhead and terminal latency under burst output, slow or full disks, and daemon restarts. Set budgets for representative Linux hosts. Verify bounded work, visible loss, and the documented response to unsupported eBPF startup. |
+| 2 | Storage, indexing, and history | Queued | Bound CPU, memory, and disk use with long sessions and concurrent queries. Verify expiry, rebuild, and backlog recovery. Expose index lag and incomplete results. |
+| 3 | Explicit activation and operator tooling | Queued | Verify preflight, install, enable, status, upgrade, rollback, and uninstall on fresh and existing installs. Show effective configuration and degraded components. Preserve recordings unless removal is requested. |
+| 4 | Dashboard and session discovery | Queued | Verify navigation, command inspection, replay, and health with large histories, slow responses, and unavailable components. Paginate and filter by session before limiting results, and show when search is incomplete. |
+
+Work through one component boundary at a time. Record its current behavior,
+measure a baseline, simplify or fix the highest-impact failure, and verify
+the change before moving to the next slice. Update the milestone status
+with the evidence and remaining limitations at each checkpoint. Start by
+measuring terminal responsiveness and capture loss on the capture-to-spool
+path.
+
+The [discovery backlog](DISCOVERY.md#session-discovery-backlog) holds
+additional filters, directory search, launch attribution, and value ranking
+for later iterations. Fleet and muxd remain deferred.
+
+## Current component behavior
+
+| Component | Activation and responsibility | Known limits and operator visibility |
+|---|---|---|
+| Kernel capture and daemon | Starting `ttxd` attaches eBPF hooks and drains terminal and process events into the root-owned store. The system service runs it at boot once enabled. | Ring overruns produce gaps and health notices. Required capture setup failure aborts startup and is reported in the service log. Serving managed recordings and history through that failure is open. |
+| PTY proxy and spool | Invoking `ttx shell` creates a managed terminal. The proxy forwards terminal I/O and hands frames to a bounded spool queue. | The spool can buffer locally during daemon outages. Queue and storage failures can leave recording gaps. A proxy crash can end its terminal. |
+| Store and retention | The daemon owns segment commits, expiry and whole-recording deletion. The raw and derived-text targets are configurable. | Targets are eviction thresholds. Active segments, indexes and host logs can add disk usage. Emergency expiry can remove raw before indexing. Raw expiry can make replay unavailable while derived history survives. |
+| Renderer, indexer and history | The daemon can start an adjacent `ttx` binary as its sandboxed indexer. `--indexer` selects it and `--no-indexer` disables it. The worker derives searchable history from recorded evidence. | Results lag capture. Retained evidence and derived archives govern rebuild coverage. The daemon reports indexer failures through health notices. |
+| API and dashboard | The daemon serves its Unix socket. `ttx dashboard` starts a separate loopback listener with browser approval. Observed-terminal input also requires `ttxd --allow-input`. | Session discovery is bounded and can omit older matches. Operator signals include the service log, capture notices, and storage status. |
+
+Prior acceptance runs covered fidelity, correction and rebuild, and selected
+recovery paths. The [experiment record](DISCOVERY.md#experiments-queued)
+contains that evidence. Interactive latency, sustained resource budgets, and
+coverage across supported kernels remain hardening work.
+
+## 1. Original delivery phases
 
 | Phase | Goal | Exit |
 |---|---|---|
@@ -12,6 +59,17 @@ Status: approved by the user 2026-09-09 with three changes (0typos repository, a
 | 3. Fleet foundations | Shipper from the local logs, signed grants, cross-host ids exercised | Deferred; not planned in detail here |
 
 Phase 0 and the first steps of phase 1 overlap: the log format and id scheme are needed by the spikes that keep their output, so they are built first and kept.
+
+### Hardening before feature expansion
+
+Review each component at its boundary with the next one. Record what owns the
+state, how much work can accumulate, what happens when a dependency fails, what
+the operator can see, and which configuration enables it. Keep a component
+disabled until an explicit setting enables it under a documented design.
+
+The current service starts host capture when enabled, and daemon startup
+can discover an adjacent indexer binary. Document the migration for
+existing installations before changing those defaults.
 
 ### Daily-use beta
 
@@ -59,12 +117,13 @@ The fleet phase and deferred features remain tracked below and in
 `ttx dashboard` uses the existing Unix socket and serves only loopback;
 `--port` and `--origin` let a TLS reverse proxy publish it under one name. A
 root operator approves a browser challenge over a private Unix socket.
-Monitoring and retention management are separate approval scopes. The
-tab displays session and command activity, capture notices,
-effective startup options, and the last retention sample. Only retention
-targets are editable while running. Daemon-side changes compare the current
-pair, require confirmation for decreases, and persist an override under
-the same lock as the retention sweep.
+Approved viewers can browse and label sessions, inspect command output,
+watch activity, and replay recordings. Passkeys are available under a
+configured origin. Retention management and time-limited control of a
+specific terminal require separate approval. The dashboard displays capture
+notices, effective startup options, and the last retention sample. The
+daemon compares retention targets before applying a change, requires
+confirmation for decreases, and persists the override under the sweep lock.
 
 ## 2. Build order inside phase 1
 
@@ -179,4 +238,9 @@ Spikes that produce a keeper, the log format and the harness, are written to kee
 
 ## 7. What is not in this proposal
 
-Fleet transport, signed grants, encryption, `ttx ignore`, pipe bytes, hide state, global locks, remote web access, and daemon network transport. Each is in DISCOVERY.md under deferred.
+Fleet transport, signed grants, encryption, `ttx ignore`, pipe bytes, hide
+state, global locks, and daemon network transport remain deferred. Browser
+access through a configured TLS reverse proxy is supported today. The
+[terminal stack](docs/terminal-stack-handoff.md) and
+[muxd](docs/muxd-handoff-prompt.md) handoffs are design inputs for deferred
+integration.
