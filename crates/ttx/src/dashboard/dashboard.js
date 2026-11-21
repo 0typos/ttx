@@ -1379,6 +1379,27 @@ function commandSlice(events, command, start, end) {
   return { raw: text(events.filter(event => event[0] >= start - clockLate && event[0] <= end)), exact: false };
 }
 
+// A shell that marks its commands marks its prompt too: from the last prompt mark before the command
+// ran to where typing began. With no mark for that, the prompt is what was drawn in one go.
+function markedPrompt(events, command, start) {
+  const head = events.filter(event => event[0] <= start + .05);
+  const text = head.map(event => event[2]).join("");
+  const ran = text.lastIndexOf("\x1b]133;C");
+  const at = text.lastIndexOf("\x1b]133;A", ran < 0 ? Infinity : ran);
+  if (at < 0) return undefined;
+  let stop = text.indexOf("\x1b]133;B", at);
+  if (stop < 0 || (ran >= 0 && stop > ran)) {
+    let [seen, last] = [0, null];
+    stop = ran < 0 ? text.length : ran;
+    for (const event of head) {
+      if (seen > at && last != null && event[0] - last > .15) { stop = Math.min(stop, seen); break; }
+      seen += event[2].length;
+      if (seen > at) last = event[0];
+    }
+  }
+  return text.slice(at, stop).replace(/[\r\n]+$/, "") + (command ?? "").trim().split("\n")[0];
+}
+
 // Show everything the command printed, not the index's preview.
 async function loadFullOutput(panel) {
   const { element, item, fold } = panel;
@@ -1409,6 +1430,16 @@ async function loadFullOutput(panel) {
       } catch (error) {
         if (error.status === 429 || error.status === 401) throw error;
       }
+      // Its own export starts after the prompt, which is in the session's cast just before it.
+      if (found) try {
+        let base;
+        const lead = await stream(path, header => {
+          base = header.timestamp;
+          const start = item.started_ms / 1000 - base;
+          return [start - 60, start + .05, Infinity];
+        });
+        if (base) panel.prompt = markedPrompt(lead.events, item.command, item.started_ms / 1000 - base);
+      } catch {}
     }
     if (!found) {
       // Others are cut from the session's cast, with a minute of lead-in to find the typed line.
