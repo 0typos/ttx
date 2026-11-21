@@ -226,6 +226,14 @@ impl Live {
             .is_some_and(|terminal| terminal.id == Some(id))
     }
 
+    /// The live tty a recording is bound to.
+    pub fn tty_of(&self, id: Id) -> Option<u64> {
+        self.terminals
+            .iter()
+            .find(|(_, terminal)| terminal.id == Some(id))
+            .map(|(ptr, _)| *ptr)
+    }
+
     /// Remember the proxy lifetime established when raw capture binds the recording.
     pub fn note_recording_proxy(&mut self, tty_ptr: u64, pid: u32, start: u64) {
         if let Some(terminal) = self.terminals.get_mut(&tty_ptr) {

@@ -45,6 +45,46 @@ pub fn watch_output(pid: u32) -> Option<UnixStream> {
     Some(socket)
 }
 
+/// Hand the proxy one queue submission the daemon vouches for and wait for
+/// its encoded reply: it types when its keyboard is quiet, so the answer
+/// can take as long as the submission allows.
+pub fn inject(pid: u32, submit: &[u8], wait: Duration) -> Option<Vec<u8>> {
+    let mut socket = open_verified(pid)?;
+    socket
+        .write_all(&[ttx_api::proxy::INJECT, 0, 0, 0, 0])
+        .ok()?;
+    socket
+        .write_all(&u32::try_from(submit.len()).ok()?.to_le_bytes())
+        .ok()?;
+    socket.write_all(submit).ok()?;
+    // One deadline for the whole answer, however slowly it comes.
+    let deadline = std::time::Instant::now() + wait + Duration::from_secs(2);
+    let mut fill = |buffer: &mut [u8]| {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let left = deadline.checked_duration_since(std::time::Instant::now())?;
+            socket
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .ok()?;
+            match socket.read(&mut buffer[filled..]) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => filled += n,
+            }
+        }
+        Some(())
+    };
+    let mut len = [0u8; 4];
+    fill(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    // A reply is a flag and a sentence.
+    if len > 4096 {
+        return None;
+    }
+    let mut reply = vec![0u8; len];
+    fill(&mut reply)?;
+    Some(reply)
+}
+
 /// Exchange one fixed-size request and reply with the named proxy.
 fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
     let mut s = open_verified(pid)?;

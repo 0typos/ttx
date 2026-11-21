@@ -35,8 +35,9 @@ use ttx_api::v1::{
     ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
     QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
     RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SetLabelReply, SetLabelRequest, SetTrackingReply, SetTrackingRequest, StoreHit,
-    StoreRecordings, WatchCommandsRequest, WatchHealthRequest, WatchLiveRequest,
+    SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest, SetTrackingReply,
+    SetTrackingRequest, StoreHit, StoreRecordings, WatchCommandsRequest, WatchHealthRequest,
+    WatchLiveRequest,
 };
 use ttx_api::v1::{GetStorageRequest, SetRetentionRequest, StorageStatus};
 
@@ -2399,6 +2400,176 @@ impl Ttxd for Service {
         }
         Ok(Response::new(SetLabelReply {}))
     }
+
+    async fn send_input(
+        &self,
+        request: Request<SendInputRequest>,
+    ) -> Result<Response<SendInputReply>, Status> {
+        use ttx_frame::Message;
+        // The kernel's handle on the process that connected: its pid alone
+        // could be another process by the time it is looked at.
+        let (uid, pid, peer) = private_peer(&request)
+            .map_err(|_| Status::failed_precondition("typing needs SO_PEERPIDFD"))?;
+        let req = request.into_inner();
+        if uid != 0 {
+            return Err(Status::permission_denied(
+                "typing through the daemon is root's; in a ttx shell use `ttx submit --raw` with a w grant",
+            ));
+        }
+        let id = <[u8; 16]>::try_from(req.terminal.as_slice())
+            .map(Id::from_bytes)
+            .map_err(|_| Status::invalid_argument("a terminal id is 16 bytes"))?;
+        if req.data.is_empty() || req.data.len() > MAX_INPUT {
+            return Err(Status::invalid_argument("input is 1 to 1024 bytes"));
+        }
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
+        let binary = tracking.proxy_binary()?;
+        let audit = tracking.audit.clone();
+        let live = Arc::clone(&self.live);
+        let wait = Duration::from_millis(u64::from(req.wait_ms)).min(Duration::from_secs(30));
+        // The whole request runs here, record included: a caller that goes
+        // away cannot have its keys typed with nothing said of it.
+        tokio::task::spawn_blocking(move || {
+            let note = |kind: &str, what: String| {
+                let _ = audit.send(frame::Marker {
+                    kind: kind.into(),
+                    tty: None,
+                    uid,
+                    reason: what,
+                    private: false,
+                });
+            };
+            // Uid 0 alone could be a container's root, which could not type there itself.
+            let able = administrator(pid);
+            let who = sender(pid);
+            require_live_peer(&peer)?;
+            if !able {
+                note("input-refused", format!("{id}: {who} lacks administrative capability"));
+                return Err(Status::permission_denied(
+                    "the sender needs full administrative capability on this host",
+                ));
+            }
+            let (tty, proxy, owned) = {
+                let live = live
+                    .lock()
+                    .map_err(|_| Status::internal("live model poisoned"))?;
+                let tty = live
+                    .tty_of(id)
+                    .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
+                (tty, live.recording_proxy(tty), live.owner_proxy(tty).is_some())
+            };
+            // The proxy's own queue types it, so its rules and its record hold.
+            // Typing behind a proxy's back would also pass for its keyboard.
+            let Some(proxy) = proxy else {
+                return Err(if owned {
+                    Status::unavailable("the terminal's ttx shell is not known well enough yet")
+                } else {
+                    Status::unimplemented(
+                        "that terminal is not a ttx shell: typing into other terminals is not built yet",
+                    )
+                });
+            };
+            // The same proxy process before and after, and still that terminal's.
+            let same = || {
+                crate::live::start_ticks(proxy.pid) == Some(proxy.start)
+                    && require_configured_proxy(proxy, &binary).is_ok()
+            };
+            if !same() {
+                return Err(Status::failed_precondition(
+                    "the terminal's ttx shell has ended or is not the installed ttx",
+                ));
+            }
+            let sent = req.data.len();
+            let submit = ttx_frame::queue::Submit {
+                raw: req.data,
+                principal: who.clone(),
+                wait_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let answer = crate::proxyctl::inject(proxy.pid, &submit, wait)
+                .and_then(|answer| ttx_frame::queue::Reply::decode(answer.as_slice()).ok());
+            let bound = same()
+                && live
+                    .lock()
+                    .is_ok_and(|live| live.has_recording(tty, id));
+            match answer {
+                Some(reply) if reply.typed && bound => {
+                    // The proxy records the keys and their sender; this trail says only that it happened.
+                    note("input", format!("{id}: {sent} bytes from {who}"));
+                    Ok(())
+                }
+                Some(reply) if reply.typed => {
+                    note("input", format!("{id}: {sent} bytes from {who}, as the terminal changed"));
+                    Err(Status::aborted(
+                        "the keys were typed, but the terminal changed meanwhile: check where they went",
+                    ))
+                }
+                Some(reply) => {
+                    let why: String = reply
+                        .refused
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect();
+                    note("input-refused", format!("{id}: {why} (from {who})"));
+                    Err(Status::failed_precondition(why))
+                }
+                None => {
+                    note("input-unknown", format!("{id}: {sent} bytes from {who}, no answer"));
+                    Err(Status::unavailable(
+                        "the terminal's ttx shell did not answer (one started before this version cannot); the keys may or may not have been typed",
+                    ))
+                }
+            }
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(SendInputReply {}))
+    }
+}
+
+/// The most input one request types.
+const MAX_INPUT: usize = 1024;
+
+/// Whether `pid` holds CAP_SYS_ADMIN in the daemon's own user namespace: a
+/// root that could have typed into the terminal without the daemon's help.
+fn administrator(pid: u32) -> bool {
+    let namespace = |of: &str| std::fs::read_link(format!("/proc/{of}/ns/user")).ok();
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| holds_admin(&status))
+        && namespace(&pid.to_string()).is_some_and(|theirs| Some(theirs) == namespace("self"))
+}
+
+/// Whether a `/proc/<pid>/status` text shows CAP_SYS_ADMIN in effect.
+fn holds_admin(status: &str) -> bool {
+    const CAP_SYS_ADMIN: u32 = 21;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+        .is_some_and(|caps| (caps >> CAP_SYS_ADMIN) & 1 == 1)
+}
+
+/// Who sent input, for the record: the process, and the user who logged in to run it.
+fn sender(pid: u32) -> String {
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/{name}"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default()
+    };
+    // The name is the process's own to choose: plain characters only.
+    let comm: String = read("comm")
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .collect();
+    match read("loginuid").parse::<u32>() {
+        // Unset for a process no login started.
+        Ok(login) if login != u32::MAX => format!("root pid {pid} ({comm}), login uid {login}"),
+        _ => format!("root pid {pid} ({comm})"),
+    }
 }
 
 impl Service {
@@ -2825,6 +2996,23 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_process_with_cap_sys_admin_in_effect_counts_as_an_administrator() {
+        // Full capabilities, then everything but CAP_SYS_ADMIN (bit 21), then none.
+        assert!(super::holds_admin(
+            "Name:\tttx\nCapEff:\t000001ffffffffff\n"
+        ));
+        assert!(!super::holds_admin(
+            "Name:\tttx\nCapEff:\t000001ffffdfffff\n"
+        ));
+        assert!(!super::holds_admin("CapEff:\t0000000000000000\n"));
+        // Permitted or bounding capabilities that are not in effect do not count.
+        assert!(!super::holds_admin(
+            "CapPrm:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n"
+        ));
+        assert!(!super::holds_admin("CapEff:\tnonsense\n"));
+    }
+
     #[test]
     fn replay_is_resolved_only_for_the_recordings_own_raw_segment() {
         use ttx_id::Id;

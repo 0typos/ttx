@@ -77,6 +77,11 @@ service Ttxd {
   // any; an owner names their own from their keyboard; a `ttx shell` names
   // its own recording once, at launch.
   rpc SetLabel(SetLabelRequest) returns (SetLabelReply);
+  // Type into a running terminal. Root with full administrative capability
+  // only. A `ttx shell` is asked to type it by its own rules (the keyboard
+  // quiet, never into a password read, never a privacy control) and records
+  // it with the sender; other terminals are refused.
+  rpc SendInput(SendInputRequest) returns (SendInputReply);
 }
 
 message GetStorageRequest {}
@@ -221,6 +226,18 @@ message SetLabelRequest {
 }
 
 message SetLabelReply {}
+
+message SendInputRequest {
+  // The running terminal's id, as `ListTerminals` gives it.
+  bytes terminal = 1;
+  // The keys, at most 1024 bytes and ending at their first return.
+  bytes data = 2;
+  // How long to wait for the keyboard to fall quiet before refusing.
+  uint32 wait_ms = 3;
+}
+
+// Success means the terminal's proxy typed the keys.
+message SendInputReply {}
 
 message StoreCommand {
   bytes id = 1;

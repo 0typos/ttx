@@ -11,6 +11,7 @@
 //! - `p 0` / `r 0`: the daemon untracked or re-tracked this terminal; the
 //!   proxy stops or resumes its own spool and marks the change in it.
 //! - `o 0`: subscribe to framed live output after a positive reply.
+//! - `k 0`: input the daemon vouches for, handed to the submission queue.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -27,6 +28,10 @@ pub struct Control {
     recording: Option<[u8; 16]>,
     watchers: Mutex<Vec<UnixStream>>,
     history: Mutex<Vec<UnixStream>>,
+    /// Connections carrying input the daemon vouches for, until the queue takes them.
+    vouched: Mutex<Vec<UnixStream>>,
+    /// Why typed input is not taken now, or empty when it is.
+    no_input: Mutex<&'static str>,
     finished: AtomicBool,
 }
 
@@ -48,6 +53,8 @@ impl Control {
             recording,
             watchers: Mutex::default(),
             history: Mutex::default(),
+            vouched: Mutex::default(),
+            no_input: Mutex::new("this terminal takes no typed input"),
             finished: AtomicBool::default(),
         })
     }
@@ -87,6 +94,39 @@ impl Control {
             }
             if req[0] == ttx_api::proxy::LEASE_HISTORY {
                 self.lease_history(s);
+                continue;
+            }
+            if req[0] == ttx_api::proxy::INJECT {
+                // Uid 0 is not the daemon: a contained or capability-less root
+                // reaches this socket too, and must not type here.
+                if peer(&s).map(|cred| cred.pid) != daemon_pid() {
+                    continue;
+                }
+                let mut vouched = self
+                    .vouched
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let why = *self
+                    .no_input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The queue bounds what waits; this only bounds what it has not taken yet.
+                let why = match why {
+                    "" if self.finished.load(Ordering::Relaxed) => "the terminal has ended",
+                    "" if vouched.len() >= MAX_WATCHERS => "too many submissions waiting",
+                    why => why,
+                };
+                if !why.is_empty() {
+                    crate::queue::send_reply(
+                        &mut s,
+                        &ttx_frame::queue::Reply {
+                            refused: why.into(),
+                            ..Default::default()
+                        },
+                    );
+                } else if s.set_nonblocking(true).is_ok() {
+                    vouched.push(s);
+                }
                 continue;
             }
             let arg = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
@@ -141,6 +181,25 @@ impl Control {
         }
     }
 
+    /// Say whether typed input is taken now: `""` when it is, else why not.
+    pub fn take_input(&self, why_not: &'static str) {
+        *self
+            .no_input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = why_not;
+    }
+
+    /// The daemon's connections that carry input for the queue. They were
+    /// made by the daemon's own process, so what they ask needs no grant.
+    pub fn take_vouched(&self) -> Vec<UnixStream> {
+        std::mem::take(
+            &mut *self
+                .vouched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// Forward output without delaying the terminal for a slow peer.
     pub fn publish_output(&self, bytes: &[u8]) {
         let mut watchers = self.watchers();
@@ -178,6 +237,18 @@ impl Control {
 }
 
 fn from_root(s: &UnixStream) -> bool {
+    peer(s).is_some_and(|cred| cred.uid == 0)
+}
+
+/// The process listening on the daemon's socket, which only root can put
+/// where that socket lives.
+fn daemon_pid() -> Option<i32> {
+    let daemon = UnixStream::connect(ttx_api::socket_path()).ok()?;
+    Some(peer(&daemon)?.pid)
+}
+
+/// The credentials a socket's other end had when it connected or listened.
+fn peer(s: &UnixStream) -> Option<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: u32::MAX,
@@ -194,7 +265,7 @@ fn from_root(s: &UnixStream) -> bool {
             &mut len,
         )
     };
-    rc == 0 && cred.uid == 0
+    (rc == 0).then_some(cred)
 }
 
 /// Whether `pid` runs in the foreground group `fg` of the terminal.
@@ -300,6 +371,8 @@ mod tests {
             recording: Some([1; 16]),
             watchers: Mutex::default(),
             history: Mutex::default(),
+            vouched: Mutex::default(),
+            no_input: Mutex::new(""),
             finished: AtomicBool::default(),
         }
     }

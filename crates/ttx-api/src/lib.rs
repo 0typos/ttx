@@ -96,6 +96,11 @@ pub mod proxy {
     /// Subscribe to output. After byte 1, each frame is a little-endian
     /// length and its data. A zero length marks orderly completion.
     pub const WATCH_OUTPUT: u8 = b'o';
+    /// Input the daemon vouches for. After the request header comes one
+    /// queue submission (a little-endian length and a `ttx.queue.v1.Submit`
+    /// whose `principal` the daemon wrote), answered by one length and
+    /// `Reply` once the proxy has typed or refused it by its own rules.
+    pub const INJECT: u8 = b'k';
     /// Maximum payload of one live output frame.
     pub const LIVE_BLOCK: usize = 64 * 1024;
 

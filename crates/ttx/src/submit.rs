@@ -115,7 +115,7 @@ fn ask(terminal: &str, req: &Submit) -> anyhow::Result<Reply> {
 }
 
 /// `\r`, `\n`, `\t`, `\e`, `\\`, `\xNN` to bytes.
-fn unescape(s: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn unescape(s: &str) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut bytes = s.bytes();
     while let Some(b) = bytes.next() {

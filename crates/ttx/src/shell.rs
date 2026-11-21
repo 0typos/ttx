@@ -518,6 +518,14 @@ impl Relay {
     /// The daemon's questions and orders (see `control`).
     fn serve_control(&mut self) {
         let Some(c) = self.control.take() else { return };
+        // Keys the daemon sends are typed by the queue, and kept in the recording.
+        c.take_input(if self.queue.is_none() {
+            "this terminal takes no typed input"
+        } else if self.paused {
+            "the terminal is not being recorded: no typed input then"
+        } else {
+            ""
+        });
         c.serve(|op, arg| match op {
             control::ATTEST if self.bootstrap == Some(arg) => {
                 self.bootstrap = None;
@@ -547,6 +555,12 @@ impl Relay {
             }
             _ => false,
         });
+        // Input the daemon vouches for joins the queue, under the queue's own rules.
+        for stream in c.take_vouched() {
+            if let Some(queue) = self.queue.as_mut() {
+                queue.admit(stream);
+            }
+        }
         self.control = Some(c);
     }
 

@@ -51,6 +51,72 @@ pub fn label(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ttx send [--wait SECS] <ptsN | terminal id> <keys...>`: have the daemon
+/// type keys into a running `ttx shell`. Root's. One return at most, and
+/// last: what follows a return would be read by whatever runs next.
+pub fn send(mut args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...>   (\\r is return, one a time; `ttx list` shows terminals)";
+    let mut wait_ms = 5000;
+    if let [flag, secs, rest @ ..] = args
+        && flag == "--wait"
+    {
+        let secs: f64 = secs.parse().context("--wait takes seconds")?;
+        anyhow::ensure!(secs > 0.0 && secs <= 30.0, "--wait takes 0 to 30 seconds");
+        wait_ms = (secs * 1000.0) as u32;
+        args = rest;
+    }
+    let [terminal, keys @ ..] = args else {
+        anyhow::bail!(USAGE);
+    };
+    // An option after the terminal would be typed into it.
+    anyhow::ensure!(
+        !keys.is_empty() && !terminal.starts_with('-') && keys[0] != "--wait",
+        USAGE
+    );
+    let keys = crate::submit::unescape(&keys.join(" "))?;
+    anyhow::ensure!(!keys.is_empty(), "no keys to send");
+    anyhow::ensure!(
+        keys.iter()
+            .position(|b| *b == b'\r' || *b == b'\n')
+            .is_none_or(|at| at + 1 == keys.len()),
+        "send one line at a time: keys end at their first return"
+    );
+    let id = match terminal.strip_prefix("pts").map(str::parse::<i32>) {
+        Some(Ok(index)) => {
+            let mut found = fetch()?.into_iter().filter(|t| t.index == index);
+            let one = found
+                .next()
+                .with_context(|| format!("no terminal pts{index}"))?;
+            anyhow::ensure!(
+                found.next().is_none(),
+                "several terminals are pts{index}: name one by its id"
+            );
+            anyhow::ensure!(!one.id.is_empty(), "pts{index} has produced no output yet");
+            one.id
+        }
+        _ => terminal
+            .parse::<ttx_id::Id>()
+            .map_err(|e| anyhow::anyhow!("{terminal}: {e:?}"))?
+            .to_bytes()
+            .to_vec(),
+    };
+    let sent = keys.len();
+    let request = ttx_api::v1::SendInputRequest {
+        terminal: id,
+        data: keys,
+        wait_ms,
+    };
+    with_daemon(async move |mut client| {
+        client
+            .send_input(request)
+            .await
+            .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+        Ok(())
+    })?;
+    println!("typed {sent} bytes");
+    Ok(())
+}
+
 /// Ask the daemon to label a recording.
 fn set_label(
     deadline: Option<Duration>,

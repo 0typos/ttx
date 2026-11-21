@@ -149,6 +149,21 @@ finds sessions by them. A label is at most 64 characters of plain text. A
 one label from the first time a signed-in dashboard lists the running
 session; a shell that ran with no dashboard open keeps them apart.
 
+Root can type into a running `ttx shell` through the daemon:
+`sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,
+and `\e`, `\t`, `\xNN` work as in `ttx submit --raw`), one line at a
+time. The shell's own proxy does the typing, by its own rules: it waits
+for the keyboard to be quiet, refuses while the terminal reads a line
+without echo (a `sudo` password; programs that read keys raw, such as a
+curses passphrase box, are not recognised), refuses `ttx untrack`,
+`track`, `pause`, `resume` and `private`, refuses while the terminal is
+paused, and records the keys with the sending process and its login user.
+The keys are also in your command line, so in `sudo`'s log and your shell
+history: do not send secrets this way. The caller must be root with full
+administrative capability on the host, the proxy takes such input only
+from the daemon's own process, and terminals that are not a `ttx shell`
+are refused for now.
+
 To reach it from another device, put a TLS reverse proxy in front and name
 the address it serves: `sudo ttx dashboard --port 18792 --origin
 https://ttx.example.net`. The dashboard still listens only on loopback and

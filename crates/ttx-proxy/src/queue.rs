@@ -169,6 +169,9 @@ struct Conn {
     since: Instant,
     request: Option<(Submit, Instant)>,
     grant: Grant,
+    /// The daemon sent this over the proxy's root-only control socket and
+    /// names the sender itself: there is no grant to check.
+    vouched: bool,
 }
 
 /// Checks a bearer grant (decision 19): the daemon over its socket for a
@@ -415,6 +418,15 @@ impl Queue {
     fn grant(&mut self, i: usize, now: bool) -> Option<Result<String, String>> {
         let token = self.conns[i].request.as_ref()?.0.grant.clone();
         let bit = bit_for(&self.conns[i].request.as_ref()?.0);
+        if self.conns[i].vouched {
+            // The daemon vouches for keys alone: never a line run for a
+            // principal it named, never an argv.
+            return Some(if bit == 'w' {
+                Ok(self.conns[i].request.as_ref()?.0.principal.clone())
+            } else {
+                Err("the daemon sends raw input only".into())
+            });
+        }
         if token.is_empty() {
             return Some(Err(
                 "a grant is required: `ttx grant` from the terminal, then TTX_GRANT".into(),
@@ -465,8 +477,13 @@ impl Queue {
     /// record.
     fn refuse(&mut self, i: usize, why: &str) {
         if let Some(mut c) = self.conns.remove(i) {
-            // The token is a secret: nothing of it goes on record.
-            self.refusals.push(format!("refused: {why}"));
+            // The token is a secret: nothing of it goes on record. Whom the
+            // daemon vouched for is not.
+            let from = match &c.request {
+                Some((req, _)) if c.vouched => format!(" (from {})", req.principal),
+                _ => String::new(),
+            };
+            self.refusals.push(format!("refused: {why}{from}"));
             reply(&mut c.stream, false, why);
         }
     }
@@ -567,6 +584,23 @@ impl Queue {
         })
     }
 
+    /// Take a connection the daemon vouches for (see `Control::take_vouched`).
+    /// Its request is read and decided like any other, by the same rules.
+    pub fn admit(&mut self, mut stream: UnixStream) {
+        if self.conns.len() >= MAX_CONNS {
+            reply(&mut stream, false, "too many submissions waiting");
+            return;
+        }
+        self.conns.push_back(Conn {
+            stream,
+            buf: Vec::new(),
+            since: Instant::now(),
+            request: None,
+            grant: Grant::Unchecked,
+            vouched: true,
+        });
+    }
+
     fn accept(&mut self) {
         while let Ok((mut stream, _)) = self.listener.accept() {
             if !same_uid(&stream) || stream.set_nonblocking(true).is_err() {
@@ -582,6 +616,7 @@ impl Queue {
                 since: Instant::now(),
                 request: None,
                 grant: Grant::Unchecked,
+                vouched: false,
             });
         }
     }
@@ -943,6 +978,121 @@ mod tests {
             inj.is_none() && refused[0].contains("privacy"),
             "{refused:?}"
         );
+    }
+
+    /// Hand the queue one request the way the daemon's control socket does, or
+    /// the way a local client does, and serve it until it answers.
+    fn sent(raw: &[u8], vouched: bool, no_echo: bool) -> (Option<Injection>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("q.sock");
+        // A verifier that would refuse anything it was asked.
+        struct Nobody;
+        impl Verifier for Nobody {
+            fn check(&self, _: &str, _: char) -> Result<Checked, String> {
+                Err("no such grant".into())
+            }
+        }
+        let mut q = Queue::open(&path, std::sync::Arc::new(Nobody)).expect("open");
+        let mut client = if vouched {
+            let (ours, theirs) = UnixStream::pair().expect("pair");
+            theirs.set_nonblocking(true).expect("nonblocking");
+            q.admit(theirs);
+            ours
+        } else {
+            UnixStream::connect(&path).expect("connect")
+        };
+        let msg = Submit {
+            raw: raw.to_vec(),
+            principal: "root pid 7 (ttx)".into(),
+            wait_ms: 5000,
+            ..Submit::default()
+        }
+        .encode_to_vec();
+        client
+            .write_all(&u32::try_from(msg.len()).expect("len").to_le_bytes())
+            .expect("write");
+        client.write_all(&msg).expect("write");
+        let mut line = Line::default();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some(inj) = q.service(&mut line, no_echo, || None) {
+                return (Some(inj), q.take_refusals());
+            }
+            let refused = q.take_refusals();
+            if !refused.is_empty() {
+                return (None, refused);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the queue never answered");
+    }
+
+    /// Why the queue refuses a daemon-vouched request that is not raw keys.
+    fn refused_vouched(mut msg: Submit) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut q =
+            Queue::open(&dir.path().join("q.sock"), std::sync::Arc::new(OnlyW)).expect("open");
+        let (mut ours, theirs) = UnixStream::pair().expect("pair");
+        theirs.set_nonblocking(true).expect("nonblocking");
+        q.admit(theirs);
+        let runs = !msg.argv.is_empty();
+        msg.principal = "root pid 7 (ttx)".into();
+        msg.wait_ms = 5000;
+        let msg = msg.encode_to_vec();
+        ours.write_all(&u32::try_from(msg.len()).expect("len").to_le_bytes())
+            .expect("write");
+        ours.write_all(&msg).expect("write");
+        let mut line = Line::default();
+        // A prompt waiting for input, so that only the rule under test refuses.
+        line.output(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            // A shell's terminal types lines; an agent's executes an argv.
+            let typed = if runs {
+                q.take_exec(true).is_some()
+            } else {
+                q.service(&mut line, false, || None).is_some()
+            };
+            assert!(!typed, "the daemon's word ran something other than keys");
+            if let Some(why) = q.take_refusals().pop() {
+                return why;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the queue never answered");
+    }
+
+    #[test]
+    fn input_the_daemon_vouches_for_needs_no_grant_but_keeps_the_queues_rules() {
+        let (inj, refused) = sent(b"y\r", true, false);
+        let inj = inj.expect("typed");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(inj.raw && inj.bytes == b"y\r" && inj.principal == "root pid 7 (ttx)");
+        // The same request from a local client names no grant, and its principal is not believed.
+        let (inj, refused) = sent(b"y\r", false, false);
+        assert!(inj.is_none() && refused[0].contains("grant"), "{refused:?}");
+        assert!(
+            refused_vouched(Submit {
+                text: "make".into(),
+                ..Submit::default()
+            })
+            .contains("raw input only")
+        );
+        assert!(
+            refused_vouched(Submit {
+                argv: vec!["/bin/true".into()],
+                ..Submit::default()
+            })
+            .contains("raw input only")
+        );
+        for (raw, no_echo, why) in [
+            (&b"y\r"[..], true, "password"),
+            (b"y\rhunter2\r", false, "first return"),
+            (b"ttx untrack\r", false, "privacy"),
+        ] {
+            let (inj, refused) = sent(raw, true, no_echo);
+            assert!(inj.is_none() && refused[0].contains(why), "{refused:?}");
+        }
     }
 
     #[test]
