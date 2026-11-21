@@ -124,7 +124,16 @@ struct Terminal {
     state: Option<v1::State>,
     /// A password is being read and its marker frame is already written.
     withholding: bool,
+    /// Looks still to be taken for the environment its shell started in: none once it is
+    /// recorded, for a resumed recording, or when it is given up on.
+    environment_looks: u8,
+    environment_due: Instant,
 }
+
+/// A login's shell takes its starter's place within a moment of the terminal first
+/// speaking, and a terminal with no shell at its head never has one: a few looks, spaced.
+const ENVIRONMENT_LOOKS: u8 = 20;
+const ENVIRONMENT_EVERY: Duration = Duration::from_millis(500);
 
 /// The id and pts index a tty object was last bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,6 +740,48 @@ impl Store {
         terminal.segment.inner.flush()
     }
 
+    /// Whether the recording open on `tty` began without its shell's environment and is due
+    /// another look for it.
+    pub fn wants_environment(&self, tty: u64) -> bool {
+        self.terminals.get(&tty).is_some_and(|terminal| {
+            terminal.environment_looks > 0 && terminal.environment_due <= Instant::now()
+        })
+    }
+
+    /// What a look found for the recording open on the terminal `h` names: its shell's
+    /// environment, recorded from here on, or nothing yet.
+    pub fn environment(
+        &mut self,
+        h: &ByteHeader,
+        environment: Option<&str>,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        let time = self.clock.time(h.ts_ns);
+        let Some(terminal) = self.terminals.get_mut(&h.tty_ptr) else {
+            return Ok(());
+        };
+        let Some(environment) = environment.filter(|kept| !kept.is_empty()) else {
+            terminal.environment_looks = terminal.environment_looks.saturating_sub(1);
+            terminal.environment_due = Instant::now() + ENVIRONMENT_EVERY;
+            return Ok(());
+        };
+        // A segment begins with its head state: left for the write that starts one.
+        if terminal.environment_looks == 0 || terminal.segment.is_fresh() {
+            return Ok(());
+        }
+        terminal.environment_looks = 0;
+        terminal.segment.append(&v1::Frame {
+            time: Some(time),
+            body: Some(Body::Marker(v1::Marker {
+                kind: ttx_api::ENVIRONMENT.into(),
+                reason: environment.to_owned(),
+                ..v1::Marker::default()
+            })),
+        })?;
+        w.frames += 1;
+        Ok(())
+    }
+
     /// Whether the next byte from `tty` opens a recording rather than adding to an open one.
     pub fn opens(&self, tty: u64) -> bool {
         !self.terminals.contains_key(&tty)
@@ -1239,7 +1290,8 @@ impl Store {
                 // A new recording opens with the environment its shell started in, where a
                 // reader finds it before anything the terminal says. Only there: the host's
                 // own segments outlive a recording that is deleted.
-                if let Some(environment) = environment.filter(|kept| !resumed && !kept.is_empty()) {
+                let environment = environment.filter(|kept| !resumed && !kept.is_empty());
+                if let Some(environment) = environment {
                     segment.append(&v1::Frame {
                         time: Some(*time),
                         body: Some(Body::Marker(v1::Marker {
@@ -1263,6 +1315,14 @@ impl Store {
                     last_seen: Instant::now(),
                     state: None,
                     withholding: false,
+                    environment_looks: if resumed || environment.is_some() {
+                        0
+                    } else {
+                        ENVIRONMENT_LOOKS
+                    },
+                    // The next write may already be the shell's: a login's banner and its
+                    // first prompt come a moment apart.
+                    environment_due: Instant::now(),
                 });
                 Ok(())
             }
@@ -1518,11 +1578,25 @@ mod tests {
                 &mut written,
             )
             .unwrap();
+        assert!(!store.wants_environment(10));
         let next = store
             .bytes(&header(10, 2, PTY_TYPE_SLAVE, 3, 1), b"$ ", &mut written)
             .unwrap()
             .unwrap();
         assert_ne!(next, id);
+        // Begun without one, it is looked for again after a moment, and recorded once when found.
+        let late = header(11, 3, PTY_TYPE_SLAVE, 4, 1);
+        let later = store.bytes(&late, b"login", &mut written).unwrap().unwrap();
+        assert!(store.wants_environment(11));
+        store.environment(&late, None, &mut written).unwrap();
+        assert!(!store.wants_environment(11));
+        store
+            .environment(&late, Some("SHELL=/bin/fish"), &mut written)
+            .unwrap();
+        store
+            .environment(&late, Some("AGAIN=1"), &mut written)
+            .unwrap();
+        assert!(!store.wants_environment(11));
         store.sync().unwrap();
         let marked = |frames: Vec<v1::Frame>| -> Vec<(usize, String)> {
             frames
@@ -1534,6 +1608,11 @@ mod tests {
                 })
                 .collect()
         };
+        let found = marked(frames(
+            &root.path().join("terminals").join(later.to_string()),
+        ));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "SHELL=/bin/fish");
         let terminal = frames(&root.path().join("terminals").join(id.to_string()));
         let first_output = terminal
             .iter()

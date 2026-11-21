@@ -194,7 +194,9 @@ button.icon:hover, button.icon:focus-visible { color: var(--ink); }
 button.icon svg { inline-size: 1rem; block-size: 1rem; }
 button.icon.raw-toggle { inline-size: auto; padding-inline: .4rem; font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 button.icon.raw-toggle[aria-pressed=true] { color: var(--base); background: var(--cyan); border-color: var(--cyan); }
-button.icon[data-said]::after { content: attr(data-said); position: absolute; z-index: 1; inset-block-start: calc(100% + .2rem); inset-inline-end: 0; padding: .1rem .4rem; color: var(--base); background: var(--ink); font: .7rem var(--mono); white-space: nowrap; }
+/* Each says what it does as soon as it is pointed at or reached by keyboard, and what came of it once used. */
+button.icon[aria-label]:hover::after, button.icon[aria-label]:focus-visible::after, button.icon[data-said]::after { content: attr(aria-label); position: absolute; z-index: 2; inset-block-start: calc(100% + .25rem); inset-inline-end: 0; padding: .15rem .45rem; color: var(--base); background: var(--ink); border-radius: .2rem; font: 400 .7rem var(--mono); letter-spacing: 0; text-transform: none; white-space: nowrap; pointer-events: none; }
+button.icon[data-said]::after { content: attr(data-said); }
 button.icon[hidden] { display: none; }
 button.play-command, #terminal-replay { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 48%, var(--stroke)); }
 
@@ -289,6 +291,10 @@ summary { cursor: pointer; }
 .label-form input { flex: 0 1 18rem; min-width: 8rem; }
 .send-enter { display: inline-flex; align-items: center; gap: .35rem; }
 .tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+/* A list's controls are tools beside it, smaller than what it lists. */
+.sort, #recording-sort, .follow { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }
+label:has(> .sort) { font-size: .76rem; color: var(--muted); }
+#terminal-follow { font-size: .8rem; }
 .follow[aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
 /* Started within a millisecond of a neighbour: their order is not certain. */
 .command-entry[data-moment] .command-when::after { content: " ≈"; color: var(--magenta); }

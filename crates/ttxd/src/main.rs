@@ -958,6 +958,13 @@ fn write_byte(
     if !already_in_outage && store.in_outage() && output && !store.output_has_receipt() {
         store.lost_output(data.len());
     }
+    // Begun before its shell was there to ask (a login's banner, a daemon that had only just
+    // started): look again as the terminal speaks.
+    if !store.in_outage() && store.wants_environment(h.tty_ptr) {
+        let found = live.session_leader(h.tty_ptr).and_then(environment_of);
+        stored(store, |s| s.environment(h, found.as_deref(), totals))
+            .context("write environment frame")?;
+    }
     // The live model follows even when storage fails: relays and owners
     // are found from it.
     let pty =

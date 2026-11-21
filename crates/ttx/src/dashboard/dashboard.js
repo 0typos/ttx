@@ -1437,6 +1437,18 @@ function showEnvironment() {
   ]));
 }
 
+// An environment learnt after the terminal first spoke comes as an event of its own kind, not in the
+// header. It is taken out of the cast, which the player would not know what to do with.
+function lateEnvironment(lines) {
+  const at = lines.findIndex(line => /^\[[^,]*,\s*"e"/.test(line));
+  if (at < 0) return null;
+  const [line] = lines.splice(at, 1);
+  return Object.fromEntries(JSON.parse(line)[2].split("\n").map(entry => {
+    const cut = entry.indexOf("=");
+    return [entry.slice(0, cut), entry.slice(cut + 1)];
+  }));
+}
+
 // Bring one session's replay to the front. The others pause where they are.
 function focusReplay(recording) {
   for (const [name, state] of replays) {
@@ -1517,7 +1529,7 @@ async function fillReplay(current) {
     if (replays.get(recording) !== current) return;
     const header = JSON.parse(lines[0]);
     current.base = header.timestamp;
-    current.env = header.env ?? null;
+    current.env = header.env ?? lateEnvironment(lines);
     if (replay === current) showEnvironment();
     // Repeat the player's idle compression so cast moments map onto its timeline.
     current.times = [];
@@ -1650,7 +1662,7 @@ function showLive(recording) {
       const lines = (await response.text()).split("\n");
       if (replays.get(recording) !== current) return;
       const header = JSON.parse(lines[0]);
-      current.env = header.env ?? null;
+      current.env = header.env ?? lateEnvironment(lines);
       if (replay === current) showEnvironment();
       let [cols, rows] = [header.width, header.height];
       let past = "";
@@ -1800,6 +1812,8 @@ function setReplay(change = {}) {
   pane.inert = !pinned && !open;
   byId("replay-pin").setAttribute("aria-pressed", String(pinned));
   byId("replay-hide").hidden = pinned;
+  // Its size is the viewer's to set only where it shares the page.
+  for (const el of document.querySelectorAll(".replay-size")) el.hidden = !pinned;
   toggle.hidden = pinned || open;
   toggle.setAttribute("aria-expanded", String(open));
   if (inside && pane.inert) toggle.focus({ preventScroll: true });
@@ -1807,9 +1821,10 @@ function setReplay(change = {}) {
 }
 
 // A replay is drawn in its terminal's own proportions at a reading size, and its pane is only
-// as large as that takes. Where the viewer's share of the window is too small for it, the text
-// shrinks as far as SMALL and after that the pane scrolls.
-const [READ, SMALL] = [15, 13];
+// as large as that takes. With less room than that the text shrinks, so the whole terminal and
+// the player's controls under it are always in view. Pinned, the room is the viewer's share of
+// the window; out over the page it is nearly all of it.
+const [READ, SMALL] = [15, 5];
 function fitReplay() {
   const body = document.querySelector(".session-body"), pane = byId("replay"), frame = byId("player-frame");
   const box = frame.querySelector(".player-box:not([hidden])"), terminal = box?.querySelector(".ap-player");
@@ -1817,7 +1832,7 @@ function fitReplay() {
   // Slid over the page it has the window to measure against, and all of a narrow one.
   const overlay = pane.hasAttribute("data-overlay");
   const row = overlay || getComputedStyle(body).flexDirection === "row";
-  const share = overlay && matchMedia("(max-width: 56rem)").matches ? 1 : Number(body.style.getPropertyValue("--share")) / 100;
+  const share = overlay ? (matchMedia("(max-width: 56rem)").matches ? 1 : .92) : Number(body.style.getPropertyValue("--share")) / 100;
   const room = overlay ? { clientWidth: innerWidth, clientHeight: pane.offsetHeight } : body;
   const size = parseFloat(getComputedStyle(box).fontSize);
   const [besideW, besideH] = [pane.offsetWidth - frame.clientWidth, pane.offsetHeight - frame.clientHeight];

@@ -312,6 +312,8 @@ fn cast(
     let interrupted = selection.is_none() && recording_interrupted(dir)?;
     let snapshot = snapshot(dir, selection.as_ref(), store)?;
     let mut c = Cast {
+        // Only for a reader who asked (the daemon says so for the dashboard).
+        env_wanted: std::env::var_os("TTX_EXPORT_ENVIRONMENT").is_some(),
         partial: selection.as_ref().map(|range| {
             if range.start() == range.end() {
                 "partial recording: selected segment"
@@ -390,9 +392,7 @@ fn cast(
                 // Not a moment on the timeline: it belongs in the header, if that is still to come.
                 Some(Body::Marker(m)) if m.kind == ttx_api::ENVIRONMENT => {
                     // Only for a reader who asked (the daemon says so for the dashboard).
-                    if !c.started && std::env::var_os("TTX_EXPORT_ENVIRONMENT").is_some() {
-                        c.env = Some(m.reason);
-                    }
+                    c.environment(out, at, m.reason)?;
                 }
                 Some(Body::Marker(m)) if stops_capture(&m) => c.gap(out, at, marker_label(&m))?,
                 Some(Body::Marker(m)) => c.marker(out, at, marker_label(&m))?,
@@ -413,6 +413,8 @@ fn cast(
 
 #[derive(Default)]
 struct Cast {
+    /// Whether the session's starting environment is to be in the cast.
+    env_wanted: bool,
     started: bool,
     partial: Option<&'static str>,
     start_ns: u64,
@@ -520,6 +522,21 @@ impl Cast {
             self.pending_at = at;
         }
         self.pending.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// The session's starting environment, once: in the header where that is still to come.
+    /// Learnt after the terminal first spoke, it is an event of a kind asciicast does not
+    /// have, which the dashboard takes out again before playing the cast.
+    fn environment(&mut self, out: &mut impl Write, at: u64, kept: String) -> anyhow::Result<()> {
+        if !self.env_wanted || self.env.is_some() {
+            return Ok(());
+        }
+        if self.started {
+            self.flush(out, false)?;
+            self.event(out, at, "e", &kept)?;
+        }
+        self.env = Some(kept);
         Ok(())
     }
 
@@ -960,6 +977,35 @@ mod tests {
         assert_eq!(incomplete_tail(e), 0);
         assert_eq!(incomplete_tail(&"✓".as_bytes()[..2]), 2);
         assert_eq!(incomplete_tail(b"abc"), 0);
+    }
+
+    #[test]
+    fn an_environment_learnt_late_is_one_event_after_the_output_before_it() {
+        let mut out = Vec::new();
+        let mut c = Cast {
+            env_wanted: true,
+            ..Cast::default()
+        };
+        c.output(&mut out, 1_000_000_000, b"banner")
+            .expect("output");
+        c.environment(&mut out, 1_000_000_000, "SHELL=/bin/fish".into())
+            .expect("late");
+        c.environment(&mut out, 2_000_000_000, "AGAIN=1".into())
+            .expect("again");
+        c.finish(&mut out).expect("finish");
+        let out = String::from_utf8(out).expect("utf8");
+        let events: Vec<&str> = out.lines().skip(1).collect();
+        assert_eq!(events.len(), 2, "{out}");
+        assert!(events[0].contains("\"o\", \"banner\""));
+        assert!(events[1].contains("\"e\", \"SHELL=/bin/fish\""));
+        // Unasked, it is nowhere in the cast.
+        let (mut quiet, mut out) = (Cast::default(), Vec::new());
+        quiet.output(&mut out, 1, b"banner").expect("output");
+        quiet
+            .environment(&mut out, 1, "SHELL=/bin/fish".into())
+            .expect("late");
+        quiet.finish(&mut out).expect("finish");
+        assert!(!String::from_utf8(out).expect("utf8").contains("SHELL"));
     }
 
     #[test]

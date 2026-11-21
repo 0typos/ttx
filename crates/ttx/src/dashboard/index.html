@@ -191,10 +191,10 @@
                   <div class="toolbar">
                     <button id="replay-hide" class="secondary" type="button" aria-label="Hide the replay" title="Hide the replay (\)">»</button>
                     <button id="replay-pin" class="secondary" type="button" aria-pressed="false" title="Keep the replay beside the commands instead of over them">Pin</button>
-                    <label class="meta">Size <input id="replay-share" type="range" min="15" max="85" value="45"></label>
-                    <button id="zoom-out" class="secondary" type="button" aria-label="Make the replay smaller">−</button>
-                    <button id="zoom-fit" class="secondary" type="button" aria-label="Return the replay to its usual size">Fit</button>
-                    <button id="zoom-in" class="secondary" type="button" aria-label="Make the replay larger">+</button>
+                    <label class="meta replay-size">Size <input id="replay-share" type="range" min="15" max="85" value="45"></label>
+                    <button id="zoom-out" class="secondary replay-size" type="button" aria-label="Make the replay smaller">−</button>
+                    <button id="zoom-fit" class="secondary replay-size" type="button" aria-label="Return the replay to its usual size">Fit</button>
+                    <button id="zoom-in" class="secondary replay-size" type="button" aria-label="Make the replay larger">+</button>
                     <button id="replay-live" class="secondary" type="button" aria-pressed="false">Live</button>
                     <button id="terminal-replay" class="secondary" type="button">Play from start</button>
                     <button id="stream-play" class="secondary" type="button">Play commands</button>
@@ -282,12 +282,12 @@
         <p class="command-status meta" role="status">Loading…</p>
         <div class="command-screen">
           <div class="screen-tools">
-            <button class="icon raw-toggle" type="button" aria-pressed="false" title="Show the bytes as captured instead of the text they left" hidden>raw</button>
-            <button class="icon play-command" type="button" aria-label="Replay from here" title="Replay from here"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l8 5-8 5z"/></svg></button>
-            <button class="icon open-session" type="button" aria-label="Open session" title="Open session"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h4v4M13 3L7 9M11 9.5V13H3V5h3.5"/></svg></button>
-            <button class="icon copy-command" type="button" aria-label="Copy command" title="Copy command" data-copy="command"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4l4 4-4 4M9 12h4"/></svg></button>
-            <button class="icon copy-output" type="button" aria-label="Copy output" title="Copy output" data-copy="output" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
-            <button class="icon copy-export" type="button" aria-label="Copy export command" title="Copy export command" data-copy="export" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg></button>
+            <button class="icon raw-toggle" type="button" aria-pressed="false" aria-label="Show the bytes as captured" hidden>raw</button>
+            <button class="icon play-command" type="button" aria-label="Replay from here"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3l8 5-8 5z"/></svg></button>
+            <button class="icon open-session" type="button" aria-label="Open session"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h4v4M13 3L7 9M11 9.5V13H3V5h3.5"/></svg></button>
+            <button class="icon copy-command" type="button" aria-label="Copy command" data-copy="command"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4l4 4-4 4M9 12h4"/></svg></button>
+            <button class="icon copy-output" type="button" aria-label="Copy output" data-copy="output" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
+            <button class="icon copy-export" type="button" aria-label="Copy export command" data-copy="export" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8M5 7l3 3 3-3M3 13h10"/></svg></button>
           </div>
           <pre class="command-output"></pre>
         </div>
