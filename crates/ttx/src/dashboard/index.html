@@ -92,6 +92,17 @@
               <h2 id="command-title">Latest system commands</h2>
               <p class="meta">Across all sessions. Pick a session on the left for its full tape and replay. <kbd>`</kbd> folds that list away.</p>
             </div>
+            <div class="tape-tools">
+                    <label>Sort <select class="sort" aria-label="Sort loaded commands">
+                      <option value="newest">Newest started</option>
+                      <option value="oldest">Oldest started</option>
+                      <option value="ended">Latest ended</option>
+                      <option value="longest">Longest running</option>
+                      <option value="failed">Failed first</option>
+                      <option value="session">By session</option>
+                    </select></label>
+                    <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
+                  </div>
             <p id="command-empty" class="meta"></p>
             <ul id="commands" class="tape"></ul>
           </section>
@@ -127,6 +138,17 @@
                     <button type="button" data-filter="all" aria-pressed="true">All <span></span></button>
                     <button type="button" data-filter="fail" aria-pressed="false">Failed <span></span></button>
                     <button type="button" data-filter="open" aria-pressed="false">Still open <span></span></button>
+                  </div>
+                  <div class="tape-tools">
+                    <label>Sort <select class="sort" aria-label="Sort loaded commands">
+                      <option value="newest">Newest started</option>
+                      <option value="oldest">Oldest started</option>
+                      <option value="ended">Latest ended</option>
+                      <option value="longest">Longest running</option>
+                      <option value="failed">Failed first</option>
+                      <option value="session">By session</option>
+                    </select></label>
+                    <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                   </div>
                   <p class="meta keys"><kbd>j</kbd><kbd>k</kbd> move · <kbd>Enter</kbd> fold · <kbd>/</kbd> search · <kbd>`</kbd> sessions</p>
                 </div>

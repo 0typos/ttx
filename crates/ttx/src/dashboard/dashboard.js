@@ -83,8 +83,31 @@ function count(n, noun, plural = "s") {
 function clock(ms) {
   const date = new Date(ms);
   return date.toDateString() === new Date().toDateString() ? date.toLocaleTimeString()
-    : date.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+    : date.toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
 }
+
+// How loaded commands are ordered. They arrive newest started first, which every other order falls back on.
+const started = (a, b) => {
+  const gap = BigInt(b.started_ns) - BigInt(a.started_ns);
+  return gap > 0n ? 1 : gap < 0n ? -1 : 0;
+};
+const lasted = item => (item.ended_ms ?? Date.now()) - item.started_ms;
+const sorts = {
+  newest: started,
+  oldest: (a, b) => started(b, a),
+  // A command still running has not ended yet: it is the latest.
+  ended: (a, b) => (b.ended_ms ?? Infinity) - (a.ended_ms ?? Infinity) || started(a, b),
+  longest: (a, b) => lasted(b) - lasted(a) || started(a, b),
+  failed: (a, b) => ["fail", "open", "unknown", "ok"].indexOf(state(a)) - ["fail", "open", "unknown", "ok"].indexOf(state(b)) || started(a, b),
+  session: (a, b) => a.recording.localeCompare(b.recording) || started(a, b),
+};
+let sortBy = "newest";
+try { sortBy = sorts[localStorage.getItem("ttx-sort")] ? localStorage.getItem("ttx-sort") : "newest"; } catch {}
+// Follow: the newest running command opens itself and shows its output as it is written.
+let following = false;
+try { following = sessionStorage.getItem("ttx-follow") === "1"; } catch {}
+let tail = null;
+let feedRows = [];
 
 function state(item) {
   return item.ended === false ? "open" : item.exit === null ? "unknown" : item.exit === 0 ? "ok" : "fail";
@@ -181,7 +204,8 @@ function render(report) {
   if (report.storage) renderStorage(report.storage);
   if (report.sessions) renderTerminals(report.sessions);
   if (report.commands) {
-    commandEntries("commands", report.commands.slice(0, 8));
+    feedRows = report.commands.slice(0, 8);
+    commandEntries("commands", feedRows);
     label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
   }
   if (report.notices) {
@@ -415,8 +439,13 @@ function commandEntries(id, commands, keepExpanded = false) {
   const focused = document.activeElement;
   const hadFocus = list.contains(focused);
   let position = list.firstElementChild;
-  for (const item of commands) {
+  const shown = sortBy === "newest" ? commands : commands.toSorted(sorts[sortBy]);
+  // By start time, neighbours within a millisecond are one moment, and within a second need its fraction.
+  const within = (a, b, ns) => a && b && (sortBy === "newest" || sortBy === "oldest")
+    && (BigInt(a.started_ns) - BigInt(b.started_ns)) ** 2n < ns * ns;
+  for (const [index, item] of shown.entries()) {
     const key = invocation(item);
+    const neighbours = [shown[index - 1], shown[index + 1]];
     let row = previous.get(key);
     if (!row) {
       row = document.createElement("li");
@@ -453,8 +482,12 @@ function commandEntries(id, commands, keepExpanded = false) {
     row.dataset.state = state(item);
     row.querySelector(".command-name").textContent = item.command ?? "Command text unavailable";
     const when = row.querySelector(".command-when");
-    when.textContent = [item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms)].filter(Boolean).join(" · ");
-    when.title = commandTime(item);
+    const fraction = neighbours.some(other => within(item, other, 1000000000n))
+      ? ` .${String(item.started_ms % 1000).padStart(3, "0")}` : "";
+    when.textContent = [item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
+    const moment = neighbours.some(other => within(item, other, 1000000n));
+    when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
+    if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
     // Among several sessions each command says which one it came from.
     const session = id === "terminal-commands" && watched.length > 1 && watched.find(terminal => terminal.recording === item.recording);
     if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session.title }));
@@ -479,6 +512,51 @@ function commandEntries(id, commands, keepExpanded = false) {
     (list.contains(focused) ? focused : list.querySelector("summary"))?.focus({ preventScroll: true });
   }
   if (id === "terminal-commands") renderPulse(commands);
+  if (id !== "history-commands") follow(id, commands);
+}
+
+function stopTail() {
+  const ending = tail;
+  tail = null;
+  if (!ending) return;
+  ending.panel.live = false;
+  ending.socket.close();
+}
+
+// With Follow on, open the newest command still running in the list in view and show what it
+// writes as it writes it. One at a time: the daemon lets few terminals be watched at once.
+function follow(id, commands) {
+  if (!following || byId(id).closest("[hidden]")) return;
+  const item = commands.find(command => !command.ended && command.id && command.recording && activeRecording(command.recording));
+  if (!item || tail?.key === invocation(item)) return;
+  const fold = [...byId(id).children].find(row => row.dataset.invocation === invocation(item))?.querySelector(".command-fold");
+  if (!fold) return;
+  stopTail();
+  fold.open = true;
+  openCommand(item, fold);
+  const panel = outputPanels.get(fold);
+  const socket = new WebSocket(`${location.origin.replace("http", "ws")}/api/live/${activeRecording(item.recording).recording}`);
+  socket.binaryType = "arraybuffer";
+  const decoder = new TextDecoder();
+  const mine = tail = { key: invocation(item), socket, panel, raw: "" };
+  panel.live = true;
+  const status = panel.element.querySelector(".command-status");
+  socket.addEventListener("open", () => socket.send(key));
+  socket.addEventListener("message", event => {
+    if (typeof event.data === "string" || tail !== mine) return;
+    // shortcut: output from before the command was noticed is not here, and only the last
+    // 256 KiB is kept; the whole output loads when the command ends.
+    mine.raw = (mine.raw + decoder.decode(event.data, { stream: true })).slice(-(256 << 10));
+    status.textContent = "Live output · from when it was followed. The whole output loads when the command ends.";
+    showOutput(panel, plainText(mine.raw));
+    const output = panel.element.querySelector(".command-output");
+    output.scrollTop = output.scrollHeight;
+  });
+  socket.addEventListener("close", event => {
+    if (tail === mine) tail = null;
+    panel.live = false;
+    if (event.reason && !panel.item.ended) status.textContent = `Live output ended. ${event.reason}`;
+  });
 }
 
 // One bar per loaded command, oldest first: height is log duration, colour is the exit state.
@@ -854,10 +932,12 @@ async function refreshCommand(panel) {
     if (outputPanels.get(panel.fold) !== panel) return;
     panel.item = detail;
     panel.loaded = true;
+    // The command is over: what was followed live gives way to the whole output.
+    if (detail.ended && tail?.panel === panel) stopTail();
     element.querySelector(".command-time").textContent = commandTime(detail);
     element.querySelector("[data-copy=export]").hidden = !detail.ended;
     // The index keeps only a short screen preview. It stands in until the recorded output arrives.
-    if (typeof panel.full !== "string") {
+    if (typeof panel.full !== "string" && !panel.live) {
       status.textContent = detail.output
         ? `Indexed output preview · ${detail.method}`
         : "No output preview is indexed for this invocation.";
@@ -1082,6 +1162,7 @@ function lock(message = "") {
   key = "";
   manageRetention = false;
   control = null;
+  stopTail();
   latest = baseline = null;
   dirty = false;
   byId("sign-in").disabled = false;
@@ -1798,6 +1879,29 @@ byId("label-form").addEventListener("submit", async event => {
     label("label-status", error.status === 403 ? "Approve the sign-in with --manage-retention to label sessions." : error.message);
   }
 });
+for (const select of document.querySelectorAll(".sort")) {
+  select.value = sortBy;
+  select.addEventListener("change", () => {
+    sortBy = select.value;
+    try { localStorage.setItem("ttx-sort", sortBy); } catch {}
+    for (const other of document.querySelectorAll(".sort")) other.value = sortBy;
+    commandEntries("commands", feedRows);
+    tapeSnapshot = "";
+    if (watched.length) renderTape();
+  });
+}
+for (const toggle of document.querySelectorAll(".follow")) {
+  toggle.setAttribute("aria-pressed", String(following));
+  toggle.addEventListener("click", () => {
+    following = !following;
+    try { sessionStorage.setItem("ttx-follow", following ? "1" : "0"); } catch {}
+    for (const other of document.querySelectorAll(".follow")) other.setAttribute("aria-pressed", String(following));
+    if (!following) return stopTail();
+    follow("commands", feedRows);
+    if (watched.length) follow("terminal-commands", tapeRows());
+  });
+}
+
 // Return does not send, in the box or on its checkbox: what is typed into a terminal is sent on purpose.
 byId("send-form").addEventListener("keydown", event => {
   if (event.key === "Enter" && event.target !== byId("send-button")) event.preventDefault();

@@ -270,7 +270,14 @@ command, or filter the tape to failed or still-open commands. An open
 live session follows foreground activity over the WebSocket and refreshes
 history when the index commits new entries: within about half a second
 of a command starting in an observed terminal, and a second or two for a
-`ttx shell`. **Live** in the replay pane follows a running session as
+`ttx shell`. Commands are listed by when they started, to the second,
+and to the millisecond where neighbours share a second; those that started
+within a millisecond of each other are marked `≈`, since their order
+cannot be told. **Sort** reorders the loaded commands by start, end,
+duration, failure or session. **Follow live** opens the newest command
+still running, in a session or across the system, and shows what it writes
+as it writes it, one command at a time; output from before it was noticed
+appears when the command ends. **Live** in the replay pane follows a running session as
 it is written: it draws the recent output, then each byte as the daemon
 sees it. The terminal keeps the size it had when you joined, two
 sessions can be followed at once (fewer while `ttx attach --observed` is

@@ -248,3 +248,7 @@ summary { cursor: pointer; }
 .label-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
 .label-form input { flex: 0 1 18rem; min-width: 8rem; }
 .send-enter { display: inline-flex; align-items: center; gap: .35rem; }
+.tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.follow[aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
+/* Started within a millisecond of a neighbour: their order is not certain. */
+.command-entry[data-moment] .command-when::after { content: " ≈"; color: var(--magenta); }
