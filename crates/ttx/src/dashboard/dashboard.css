@@ -227,11 +227,14 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 /* Unpinned, the replay is a sheet that slides in from the right over the page, the full height below the header. */
 #replay[data-overlay] { position: fixed; z-index: 4; inset-block: var(--header-offset) 0; inset-inline-end: 0; align-self: auto; max-block-size: none; inline-size: calc(var(--share, 45) * 1vw); min-inline-size: min(22rem, 100vw); max-inline-size: 100vw; box-shadow: -1.5rem 0 3rem rgb(0 0 0 / .55); translate: 100% 0; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
 #replay[data-overlay][data-open] { translate: 0; visibility: visible; transition-delay: 0s; }
-#replay-toggle { position: fixed; z-index: 3; inset-inline-end: 0; inset-block-start: 45%; writing-mode: vertical-rl; min-height: 0; padding: .7rem .25rem; color: var(--magenta); background: var(--surface); border-color: var(--magenta); border-inline-end: 0; border-radius: .3rem 0 0 .3rem; }
+#replay-toggle { position: fixed; z-index: 3; right: 0; top: 45%; writing-mode: vertical-rl; min-height: 0; padding: .7rem .25rem; color: var(--magenta); background: var(--surface); border-color: var(--magenta); border-inline-end: 0; border-radius: .3rem 0 0 .3rem; }
 #replay-toggle[hidden] { display: none; }
 #replay-pin[aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
 #player-frame { flex: 1; min-height: 0; margin-top: .4rem; overflow: auto; }
-.player-box { inline-size: max-content; font-size: 15px; }
+/* In a window taller than the recording, the player still reaches the sheet's foot, so its controls sit there. */
+#player-frame, .player-box:not([hidden]), .player-box .ap-wrapper { display: flex; flex-direction: column; }
+.player-box { flex: 1 0 auto; align-self: flex-start; inline-size: max-content; font-size: 15px; }
+.player-box .ap-wrapper, .player-box .ap-player { flex: 1 0 auto; }
 /* One tab per watched session. The one in front is the replay showing. */
 #replay-tabs { display: flex; gap: .25rem; min-width: 0; overflow-x: auto; }
 #replay-tabs button { min-height: 1.7rem; padding: .1rem .6rem; font: .78rem var(--mono); color: var(--muted); background: transparent; border-color: var(--stroke); border-radius: 0; white-space: nowrap; }

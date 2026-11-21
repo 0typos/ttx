@@ -2072,7 +2072,7 @@ function setReplay(change = {}) {
 const [READ, SMALL] = [15, 5];
 function fitReplay() {
   const body = document.querySelector(".session-body"), pane = byId("replay"), frame = byId("player-frame");
-  const box = frame.querySelector(".player-box:not([hidden])"), terminal = box?.querySelector(".ap-player");
+  const box = frame.querySelector(".player-box:not([hidden])"), terminal = box?.querySelector(".ap-term");
   if (!terminal?.offsetWidth) return void (pane.style.inlineSize = "");
   // Slid over the page it has the window to measure against, and all of a narrow one.
   const overlay = pane.hasAttribute("data-overlay");
