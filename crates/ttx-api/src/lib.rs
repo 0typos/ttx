@@ -35,6 +35,14 @@ impl v1::CommandFilters {
     }
 }
 
+/// Controls, and the invisible, blank and direction-changing characters
+/// that would let one piece of text pass for another or for none.
+pub fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}')
+}
+
 /// A recording's label as it is kept: trimmed, at most 64 characters, and
 /// nothing a reader cannot see. Empty means no label.
 pub fn clean_label(label: &str) -> Result<String, &'static str> {
@@ -42,13 +50,6 @@ pub fn clean_label(label: &str) -> Result<String, &'static str> {
     if label.chars().count() > 64 {
         return Err("a label is at most 64 characters");
     }
-    // Controls, and the invisible, blank and direction-changing characters
-    // that would let one label pass for another or for none.
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}')
-    };
     if label.chars().any(hidden) {
         return Err("a label is plain text on one line");
     }

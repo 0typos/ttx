@@ -55,7 +55,7 @@ pub fn label(args: &[String]) -> anyhow::Result<()> {
 /// type keys into a running `ttx shell`. Root's. One return at most, and
 /// last: what follows a return would be read by whatever runs next.
 pub fn send(mut args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...>   (\\r is return, one a time; `ttx list` shows terminals)";
+    const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id>   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
     let mut wait_ms = 5000;
     if let [flag, secs, rest @ ..] = args
         && flag == "--wait"
@@ -65,8 +65,22 @@ pub fn send(mut args: &[String]) -> anyhow::Result<()> {
         wait_ms = (secs * 1000.0) as u32;
         args = rest;
     }
-    let [terminal, keys @ ..] = args else {
-        anyhow::bail!(USAGE);
+    // `--wrap`: start a `ttx shell` there, so that grants can be issued for
+    // the terminal and what holders type goes through the shell's own rules.
+    // The path is typed into someone's shell, and the shell it starts can be
+    // granted only if it is the daemon's own ttx: an installed one, then.
+    let wrap = std::env::current_exe()
+        .ok()
+        .and_then(|ttx| ttx.to_str().map(str::to_owned))
+        .filter(|ttx| matches!(ttx.as_str(), "/usr/bin/ttx" | "/usr/local/bin/ttx"))
+        .map(|ttx| format!("{ttx} shell\\r"));
+    let (terminal, keys) = match args {
+        [flag, _] if flag == "--wrap" && wrap.is_none() => {
+            anyhow::bail!("--wrap needs the installed ttx (/usr/bin/ttx or /usr/local/bin/ttx)")
+        }
+        [flag, terminal] if flag == "--wrap" => (terminal, wrap.as_slice()),
+        [terminal, keys @ ..] => (terminal, keys),
+        [] => anyhow::bail!(USAGE),
     };
     // An option after the terminal would be typed into it.
     anyhow::ensure!(
@@ -81,30 +95,13 @@ pub fn send(mut args: &[String]) -> anyhow::Result<()> {
             .is_none_or(|at| at + 1 == keys.len()),
         "send one line at a time: keys end at their first return"
     );
-    let id = match terminal.strip_prefix("pts").map(str::parse::<i32>) {
-        Some(Ok(index)) => {
-            let mut found = fetch()?.into_iter().filter(|t| t.index == index);
-            let one = found
-                .next()
-                .with_context(|| format!("no terminal pts{index}"))?;
-            anyhow::ensure!(
-                found.next().is_none(),
-                "several terminals are pts{index}: name one by its id"
-            );
-            anyhow::ensure!(!one.id.is_empty(), "pts{index} has produced no output yet");
-            one.id
-        }
-        _ => terminal
-            .parse::<ttx_id::Id>()
-            .map_err(|e| anyhow::anyhow!("{terminal}: {e:?}"))?
-            .to_bytes()
-            .to_vec(),
-    };
+    let id = terminal_id(terminal)?;
     let sent = keys.len();
     let request = ttx_api::v1::SendInputRequest {
         terminal: id,
         data: keys,
         wait_ms,
+        ..Default::default()
     };
     let queued = with_daemon(async move |mut client| {
         let reply = client
@@ -123,6 +120,29 @@ pub fn send(mut args: &[String]) -> anyhow::Result<()> {
     );
     println!("handed {sent} bytes to the terminal");
     Ok(())
+}
+
+/// The id of the running terminal named `ptsN` or by its id.
+pub(crate) fn terminal_id(terminal: &str) -> anyhow::Result<Vec<u8>> {
+    match terminal.strip_prefix("pts").map(str::parse::<i32>) {
+        Some(Ok(index)) => {
+            let mut found = fetch()?.into_iter().filter(|t| t.index == index);
+            let one = found
+                .next()
+                .with_context(|| format!("no terminal pts{index}"))?;
+            anyhow::ensure!(
+                found.next().is_none(),
+                "several terminals are pts{index}: name one by its id"
+            );
+            anyhow::ensure!(!one.id.is_empty(), "pts{index} has produced no output yet");
+            Ok(one.id)
+        }
+        _ => Ok(terminal
+            .parse::<ttx_id::Id>()
+            .map_err(|e| anyhow::anyhow!("{terminal}: {e:?}"))?
+            .to_bytes()
+            .to_vec()),
+    }
 }
 
 /// Ask the daemon to label a recording.

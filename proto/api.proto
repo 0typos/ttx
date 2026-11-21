@@ -237,6 +237,10 @@ message SendInputRequest {
   bytes data = 2;
   // How long to wait for the keyboard to fall quiet before refusing.
   uint32 wait_ms = 3;
+  // From the dashboard only: the browser sign-in the keys are sent for, and
+  // the login uid of whoever approved it. Both go on record beside the sender.
+  optional string dashboard_login = 4;
+  optional uint32 approver_login_uid = 5;
 }
 
 // Success means the keys were handed to the terminal.

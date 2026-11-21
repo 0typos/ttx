@@ -102,6 +102,14 @@
                   <button class="secondary" type="submit">Save label</button>
                   <span id="label-status" class="meta" role="status"></span>
                 </form>
+                <form id="send-form" class="label-form" hidden>
+                  <label for="send-keys">Type into this terminal</label>
+                  <input id="send-keys" type="text" maxlength="1000" autocomplete="off" autocapitalize="off" spellcheck="false">
+                  <label class="send-enter"><input id="send-enter" type="checkbox" checked> then Return</label>
+                  <button id="send-button" class="secondary" type="submit">Send</button>
+                  <span id="send-left" class="meta"></span>
+                  <span id="send-status" class="meta" role="status"></span>
+                </form>
               </div>
               <button id="close-terminal" class="secondary" type="button">Close session</button>
               <p id="terminal-follow" class="meta"></p>

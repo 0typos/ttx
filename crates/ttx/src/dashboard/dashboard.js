@@ -22,6 +22,9 @@ let socket = null;
 let reconnect = null;
 let socketDelay = 1000;
 let manageRetention = false;
+// Leave to type into one terminal: its id, the seconds left, and the next send's number.
+let control = null;
+let sending = false;
 let focusAfterSignIn = false;
 let latest = null;
 let baseline = null;
@@ -211,6 +214,17 @@ function renderStorage(storage) {
   byId("limit-fields").disabled = !manageRetention;
   byId("retention-scope").hidden = manageRetention;
 
+}
+
+// The box for typing shows only on the one terminal this sign-in was approved to type into,
+// and only while that leave lasts.
+function showControl() {
+  const terminal = watched.length === 1 ? watched[0] : null;
+  const here = terminal && control && [terminal.id, activeRecording(terminal.recording)?.recording].includes(control.terminal);
+  byId("send-form").hidden = !here;
+  if (!here) return;
+  const left = control.seconds;
+  label("send-left", `Leave to type ends in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
 }
 
 // Take in what a listing says of a session's label: a string names it, null says it has none.
@@ -570,6 +584,7 @@ function heading() {
     const tab = replays.get(terminal.recording)?.tab;
     if (tab) tab.textContent = name(terminal);
   }
+  showControl();
   // Naming a session changes it, so the form is for a viewer approved to manage, on one session.
   const form = byId("label-form");
   const editable = manageRetention && watched.length === 1;
@@ -1066,6 +1081,7 @@ async function refreshDetails(force = false) {
 function lock(message = "") {
   key = "";
   manageRetention = false;
+  control = null;
   latest = baseline = null;
   dirty = false;
   byId("sign-in").disabled = false;
@@ -1118,9 +1134,13 @@ function connect() {
   });
   connection.addEventListener("message", ({ data }) => {
     if (socket !== connection || !key) return;
-    const { manage, report, error } = JSON.parse(data);
+    const { manage, report, error, control: leave } = JSON.parse(data);
     socketDelay = 1000;
     manageRetention = manage;
+    control = leave ?? null;
+    // This report carries the number the next send must name.
+    if (!sending) byId("send-button").disabled = false;
+    showControl();
     if (byId("dashboard").hidden) {
       byId("unlock").hidden = true;
       byId("dashboard").hidden = false;
@@ -1712,6 +1732,34 @@ byId("label-form").addEventListener("submit", async event => {
   } catch (error) {
     if (error.status === 401) return lock("The session expired. Sign in again.");
     label("label-status", error.status === 403 ? "Approve the sign-in with --manage-retention to label sessions." : error.message);
+  }
+});
+// Return does not send, in the box or on its checkbox: what is typed into a terminal is sent on purpose.
+byId("send-form").addEventListener("keydown", event => {
+  if (event.key === "Enter" && event.target !== byId("send-button")) event.preventDefault();
+});
+byId("send-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!control || sending) return;
+  const keys = byId("send-keys").value;
+  const enter = byId("send-enter").checked;
+  if (!keys && !enter) return;
+  // Each send names its number, and the next one comes with the next report: wait for it.
+  sending = true;
+  byId("send-button").disabled = true;
+  try {
+    await api("/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keys, enter, send: control.send }),
+    });
+    byId("send-keys").value = "";
+    label("send-status", "Typed.");
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("send-status", error.status === 403 ? "Leave to type has ended. Sign in again with --control to type." : error.message);
+  } finally {
+    sending = false;
   }
 });
 byId("replay-live").addEventListener("click", () => {

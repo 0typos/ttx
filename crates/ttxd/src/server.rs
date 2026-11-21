@@ -2476,7 +2476,26 @@ impl Ttxd for Service {
             };
             // Uid 0 alone could be a container's root, which could not type there itself.
             let able = administrator(pid);
-            let who = sender(pid);
+            let mut who = sender(pid);
+            // A dashboard names the browser sign-in it types for. Only in the
+            // shape a sign-in code has, so it can pass for nobody else.
+            if let Some(login) = &req.dashboard_login {
+                let (port, nonce) = login.split_once('-').unwrap_or_default();
+                let shaped = (1..=5).contains(&port.len())
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && nonce.len() == 12
+                    && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if !shaped {
+                    return Err(Status::invalid_argument("not a dashboard sign-in code"));
+                }
+                // Said either way, so the dashboard's own login is not read as the approver's.
+                let approver = req
+                    .approver_login_uid
+                    .map_or_else(|| "an unknown login".to_owned(), |uid| format!("login uid {uid}"));
+                who.push_str(&format!(" for dashboard sign-in {login} approved by {approver}"));
+            } else if req.approver_login_uid.is_some() {
+                return Err(Status::invalid_argument("an approver without a dashboard sign-in"));
+            }
             require_live_peer(&peer)?;
             if !able {
                 note("input-refused", format!("{id}: {who} lacks administrative capability"));

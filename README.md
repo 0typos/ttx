@@ -181,6 +181,27 @@ a line in the daemon's log, when the daemon lacks `CAP_SYS_ADMIN`, when it
 took over kernel programs pinned by an earlier start, and from the moment
 it loses track of process events until it is restarted.
 
+To hand a terminal to an agent or another user, make it a `ttx shell`
+and grant that: `sudo ttx send --wrap pts7` starts one in the terminal's
+shell, and a grant issued for it (`ttx grant`, typed there, or by root
+with `--proxy`) lets its holder type through the shell's own rules with
+`ttx submit`. There is no grant for typing straight into an ordinary
+terminal: that would type blind into whatever was half typed, could ride
+a recent `sudo`, and could switch recording off.
+
+The dashboard can type into one terminal for a quarter of an hour:
+approve the sign-in with `sudo ttx approve CODE --control pts7` (with or
+without `--manage-retention`, which does not imply it). A **Type into
+this terminal** box then shows on that terminal's session, and only
+there; the limit is the server's, not the page's. Return in the box does
+nothing: a line is sent with the button, with or without a return after
+it. Each send is recorded with the sign-in's code and the login user who
+approved it. When the time is up the session reads on, and typing again
+takes a new sign-in. Whatever applies to `ttx send` applies here, and
+for an ordinary terminal that includes its dangers: a browser with this
+leave types as the terminal's user, and with a recent `sudo` there can
+become root. Give it for terminals you would hand your keyboard to.
+
 To reach it from another device, put a TLS reverse proxy in front and name
 the address it serves: `sudo ttx dashboard --port 18792 --origin
 https://ttx.example.net`. The dashboard still listens only on loopback and

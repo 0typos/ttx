@@ -41,29 +41,52 @@ struct Dashboard {
 
 /// Approve a browser session through its root-only local socket.
 pub fn approve(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention]";
+    const USAGE: &str =
+        "usage: sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>]";
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
     }
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
-    let (code, scope) = match args {
-        [code] => (code, login::Scope::Monitor),
-        [code, option] if option == "--manage-retention" => (code, login::Scope::Manage),
-        _ => anyhow::bail!(USAGE),
+    let [code, rest @ ..] = args else {
+        anyhow::bail!(USAGE);
     };
+    let mut options = rest;
+    let (mut scope, mut control) = (login::Scope::Monitor, None);
+    loop {
+        match options {
+            [] => break,
+            [option, rest @ ..] if option == "--manage-retention" => {
+                scope = login::Scope::Manage;
+                options = rest;
+            }
+            // Leave to type is for one terminal, named here by whoever approves.
+            [option, terminal, rest @ ..] if option == "--control" && control.is_none() => {
+                let id = crate::client::terminal_id(terminal)?;
+                control = Some((
+                    terminal,
+                    <[u8; 16]>::try_from(id).map_err(|_| anyhow::anyhow!("invalid terminal id"))?,
+                ));
+                options = rest;
+            }
+            _ => anyhow::bail!(USAGE),
+        }
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(login::confirm(code, scope))?;
+        .block_on(login::confirm(code, scope, control.map(|(_, id)| id)))?;
     println!(
-        "Approved dashboard login {code} for {}.",
+        "Approved dashboard login {code} for {}{}.",
         if scope == login::Scope::Manage {
             "monitoring and retention changes"
         } else {
             "read-only monitoring"
-        }
+        },
+        control.map_or_else(String::new, |(terminal, _)| format!(
+            ", and for 15 minutes to type into {terminal}"
+        ))
     );
     Ok(())
 }
@@ -103,7 +126,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         [verb, rest @ ..] if verb == "approve" => return approve(rest),
         [help] if help == "--help" => {
             println!(
-                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx approve CODE [--manage-retention]"
+                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>]"
             );
             return Ok(());
         }
@@ -200,6 +223,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/logout", post(end_login))
         .route("/api/retention", post(retention))
         .route("/api/label", post(label))
+        .route("/api/send", post(send))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), authorize))
         .layer(middleware::map_response_with_state(Arc::clone(&state), |State(state): State<Arc<Dashboard>>, mut response: Response| async move {
@@ -250,6 +274,13 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
         return next.run(request).await;
     }
     let scope = state.scope(access(headers));
+    // Typing into a terminal is its own leave, which neither scope implies.
+    if scope.is_some() && path == "/api/send" {
+        return match state.controlling(access(headers)) {
+            Some(_) => next.run(request).await,
+            None => StatusCode::FORBIDDEN.into_response(),
+        };
+    }
     match scope {
         None => StatusCode::UNAUTHORIZED.into_response(),
         // Monitoring reads. Whatever changes something, bar ending the session itself, is managing.
@@ -325,6 +356,11 @@ async fn end_login(State(state): State<Arc<Dashboard>>, headers: axum::http::Hea
 }
 
 impl Dashboard {
+    /// The terminal this session may type into now, if any.
+    fn controlling(&self, secret: &[u8]) -> Option<login::Controlling> {
+        self.logins.lock().ok()?.controlling(secret, Instant::now())
+    }
+
     /// Recheck the capability against the launcher’s current login records.
     fn scope(&self, secret: &[u8]) -> Option<login::Scope> {
         self.logins.lock().ok()?.authorized(secret, Instant::now())
@@ -399,6 +435,17 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket) {
             .unwrap_or_else(
                 |(_, error)| json!({ "manage": scope == login::Scope::Manage, "error": error }),
             );
+        // The terminal this session may type into, how long for, and its next send's number.
+        let mut report = report;
+        report["control"] = state
+            .controlling(secret.as_bytes())
+            .map_or(Value::Null, |leave| {
+                json!({
+                    "terminal": Id::from_bytes(leave.terminal).to_string(),
+                    "seconds": leave.left.as_secs(),
+                    "send": leave.sends,
+                })
+            });
         if include_history {
             history_ready = Instant::now() + gathering.elapsed() * 5;
             // A change the daemon could not list yet is asked for again.
@@ -770,6 +817,68 @@ async fn retention(Json(form): Json<Value>) -> Reply {
     Ok(Json(crate::client::storage_json(res.into_inner())))
 }
 
+/// Type one line, or part of one, into the terminal this session has leave
+/// to type into. Plain text only: the page offers return as its own choice.
+async fn send(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
+    let bad = |what: &str| (StatusCode::BAD_REQUEST, what.to_owned());
+    let keys = form["keys"].as_str().ok_or_else(|| bad("invalid keys"))?;
+    let enter = form["enter"].as_bool().unwrap_or(false);
+    let number = form["send"].as_u64().ok_or_else(|| bad("invalid send"))?;
+    // Nothing a reader of the line, there or in its replay, could not see.
+    if keys.len() > 1000 || keys.chars().any(ttx_api::hidden) || (keys.is_empty() && !enter) {
+        return Err(bad("keys are up to 1000 bytes of plain text on one line"));
+    }
+    // Taken before anything is typed, so a request seen twice types once.
+    let leave = state
+        .logins
+        .lock()
+        .ok()
+        .and_then(|mut logins| logins.take_send(access(&headers), number, Instant::now()))
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "that send was already made, or leave to type has ended".to_owned(),
+            )
+        })?;
+    let mut data = keys.as_bytes().to_vec();
+    if enter {
+        data.push(b'\r');
+    }
+    let sent = data.len();
+    let request = ttx_api::v1::SendInputRequest {
+        terminal: leave.terminal.to_vec(),
+        data,
+        wait_ms: 5000,
+        dashboard_login: Some(leave.code),
+        approver_login_uid: leave.approver,
+    };
+    let mut daemon = tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let reply = daemon.send_input(request).await.map_err(|e| {
+        let status = match e.code() {
+            tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+            // The terminal, not the request, is why not: the page shows the reason.
+            tonic::Code::FailedPrecondition | tonic::Code::NotFound => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        (status, e.message().to_owned())
+    })?;
+    // The kernel can stop taking a line partway: say so, or its start runs at the next return.
+    match reply.into_inner().queued {
+        Some(queued) if queued as usize != sent => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("only {queued} of {sent} bytes were handed to the terminal"),
+        )),
+        _ => Ok(Json(json!({}))),
+    }
+}
+
 /// Name a session, or with an empty label take its name away.
 async fn label(Json(form): Json<Value>) -> Reply {
     let text = |name: &str| {
@@ -826,9 +935,11 @@ mod tests {
         let now = Instant::now();
         let (pending, pending_secret) = logins.begin(3000, now).unwrap();
         let (approved, monitor) = logins.begin(3000, now).unwrap();
-        assert!(logins.approve(&approved, login::Scope::Monitor, now));
+        assert!(logins.approve(&approved, login::Scope::Monitor, None, now));
         let (managing, manage) = logins.begin(3000, now).unwrap();
-        assert!(logins.approve(&managing, login::Scope::Manage, now));
+        assert!(logins.approve(&managing, login::Scope::Manage, None, now));
+        let (typing, typist) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&typing, login::Scope::Monitor, Some(([7; 16], None)), now));
         let app = router(Arc::new(Dashboard {
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
@@ -908,6 +1019,29 @@ mod tests {
                 Some("http://127.0.0.1:3000"),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
+            // Typing into a terminal takes its own leave, which managing does not give
+            // and a monitoring viewer may hold.
+            (
+                "127.0.0.1:3000",
+                "/api/send",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/send",
+                &typist,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/label",
+                &typist,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
             // Ending its own session is the one thing a monitoring viewer may post.
             (
                 "127.0.0.1:3000",
@@ -931,6 +1065,36 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
         }
+        // A send that is not plain text, or not the one this sign-in makes next, types nothing.
+        for (body, expected) in [
+            (
+                r#"{"keys":"a\tb","enter":true,"send":0}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"keys":"a\u202eb","enter":true,"send":0}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"keys":"make","enter":true,"send":5}"#,
+                StatusCode::CONFLICT,
+            ),
+            (r#"{"keys":"make","enter":true}"#, StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::builder()
+                .uri("/api/send")
+                .method(Method::POST)
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-ttx-access", &typist);
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{body}");
+        }
     }
 
     #[tokio::test]
@@ -946,7 +1110,7 @@ mod tests {
         let mut logins = login::Logins::default();
         let (_, pending) = logins.begin(addr.port(), now).unwrap();
         let (code, approved) = logins.begin(addr.port(), now).unwrap();
-        assert!(logins.approve(&code, login::Scope::Monitor, now));
+        assert!(logins.approve(&code, login::Scope::Monitor, None, now));
         let state = Arc::new(Dashboard {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
