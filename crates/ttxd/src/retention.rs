@@ -8,7 +8,7 @@
 //! anyway, marked unrendered. Each leaves `<segment id>.expired`, synced before the
 //! segment and its index are removed; host segments are never taken.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -139,6 +139,10 @@ fn filesystem_bytes(data: &Path) -> Option<(u64, u64)> {
 /// Whether the newest segment could still grow. A managed recording closes
 /// under the mirror lock and a legacy mirror may still be resumed.
 fn protect_newest(dir: &Path, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bool {
+    // A run is written to until the daemon seals it.
+    if run_owner(dir).is_some() {
+        return !dir.join(crate::runs::CLOSED).is_file();
+    }
     if dir.parent() != Some(terminals) {
         return !dir.join(tombstone::PRIVATE_CLOSED).is_file();
     }
@@ -299,6 +303,22 @@ fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
     std::fs::File::from(dir_fd).sync_all()
 }
 
+/// What one login user's runs may hold, whatever else the store does: sealed runs past it
+/// expire oldest first, before their text is logged if need be.
+const RUN_CAP: u64 = 2 << 30;
+/// What a run segment is charged against that cap besides its bytes: a run of a few hundred
+/// bytes still costs a directory, a segment block, an index block and a marker on the disk.
+const RUN_FLOOR: u64 = 16 << 10;
+
+/// The login user a run directory (`<data>/runs/<uid>/<id>`) belongs to, or none for any
+/// other recording.
+fn run_owner(dir: &Path) -> Option<u32> {
+    let user = dir.parent()?;
+    (user.parent()?.file_name()? == "runs")
+        .then(|| user.file_name()?.to_str()?.parse().ok())
+        .flatten()
+}
+
 /// The recording directories retention covers.
 fn recordings(data: &Path) -> Vec<PathBuf> {
     let dirs = |d: &Path| -> Vec<PathBuf> {
@@ -311,7 +331,13 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
             .collect()
     };
     let mut out = dirs(&data.join("terminals"));
-    for uid in dirs(&data.join("owned")) {
+    // Under `runs/` only a user's directory, by its number, holds runs.
+    let users = dirs(&data.join("runs")).into_iter().filter(|user| {
+        user.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.parse::<u32>().is_ok())
+    });
+    for uid in dirs(&data.join("owned")).into_iter().chain(users) {
         out.extend(dirs(&uid));
     }
     out.retain(|d| !tombstone::is_tombstoned(d));
@@ -333,6 +359,7 @@ fn evict(
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
     for dir in recordings(data) {
         if dir.parent() != Some(terminals.as_path())
+            && run_owner(&dir).is_none()
             && let Some(boot) = &boot
             && tombstone::no_links(data, &dir)
         {
@@ -371,9 +398,12 @@ fn evict(
         for (i, (seg, m)) in segs.into_iter().enumerate() {
             let bytes = m.len() + fs::metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             held += bytes;
-            let rendered = watermark
-                .as_ref()
-                .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()));
+            // shortcut: nothing indexes runs yet, so no watermark will ever come and they are
+            // taken as logged; drop this when the indexer writes `text/runs/<uid>/<id>/rendered`.
+            let rendered = run_owner(&dir).is_some()
+                || watermark
+                    .as_ref()
+                    .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()));
             candidates.push(Candidate {
                 seg,
                 mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -384,9 +414,41 @@ fn evict(
             });
         }
     }
-    if held <= cap {
-        return Ok((Vec::new(), held));
+    // A user's runs have a cap of their own, whatever the store holds: over it, that user's
+    // oldest sealed runs go, logged or not, so no storm of commands can crowd out a terminal.
+    let out = Vec::new();
+    let mut per_user: HashMap<u32, u64> = HashMap::new();
+    for c in &candidates {
+        if let Some(uid) = c.seg.parent().and_then(run_owner) {
+            *per_user.entry(uid).or_default() += c.bytes + RUN_FLOOR;
+        }
     }
+    candidates.sort_by_key(|c| c.mtime);
+    let mut kept = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let dir = c.seg.parent().map(Path::to_path_buf).unwrap_or_default();
+        let over = run_owner(&dir)
+            .and_then(|uid| per_user.get_mut(&uid))
+            .filter(|bytes| **bytes > RUN_CAP);
+        match over {
+            Some(bytes) if !(c.newest && protect_newest(&dir, &terminals, open)) => {
+                let why = format!(
+                    "retention at {now_ns}: over a user's cap for runs of {RUN_CAP} bytes\n"
+                );
+                expire(&c.seg, &why)?;
+                *bytes = bytes.saturating_sub(c.bytes + RUN_FLOOR);
+                held = held.saturating_sub(c.bytes);
+                // Not among what is returned: that list is of what the raw cap took, and
+                // is what the unindexed notice counts. The marker says why this one went.
+            }
+            _ => kept.push(c),
+        }
+    }
+    let mut candidates = kept;
+    if held <= cap {
+        return Ok((out, held));
+    }
+    let mut out = out;
     // What is held twice goes before what is held once, indexed or not: the index never read it.
     let twice = owners.map_or_else(HashSet::new, |o| saved_twice(data, &terminals, open, o));
     for c in &mut candidates {
@@ -397,7 +459,6 @@ fn evict(
     candidates.sort_by_key(|c| (!c.copy, c.mtime));
     // Past this, text not yet logged goes too, rather than the disk.
     let hard = cap.saturating_add(cap / 4);
-    let mut out = Vec::new();
     for pass_unrendered in [false, true] {
         for c in &candidates {
             if held <= cap || (pass_unrendered && held <= hard) {
@@ -717,6 +778,77 @@ mod tests {
                 let why = fs::read_to_string(copy.join("zero.expired")).expect("marker");
                 assert!(why.contains("saved these bytes too"), "{why}");
             }
+        }
+    }
+
+    #[test]
+    fn runs_count_against_the_cap_and_only_a_sealed_one_goes() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let run = |id: u128, sealed: bool| {
+            let dir = root.join("runs/1000").join(Id::from_u128(id).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            fs::write(dir.join("only.seg"), [0; 100]).expect("segment");
+            if sealed {
+                fs::write(dir.join(crate::runs::CLOSED), b"").expect("closed");
+            }
+            dir
+        };
+        let (sealed, open_run) = (run(1, true), run(2, false));
+        // Not a user's directory: nothing under it is a run, or anything else.
+        fs::create_dir_all(root.join("runs/lost+found/x")).expect("stray");
+        let open = Mutex::default();
+        // Under the cap, both are held and counted.
+        assert_eq!(
+            evict(root, 500, 7, &open, None, None).expect("scan"),
+            (vec![], 200)
+        );
+        // Over it, and still over with the sealed one gone: that one goes, as logged (nothing
+        // logs a run yet), and the one still written to stays however far over the store is.
+        let (gone, held) = evict(root, 50, 8, &open, None, None).expect("evict");
+        assert_eq!(gone, [(sealed.join("only.seg"), true)]);
+        assert_eq!(held, 100);
+        assert!(sealed.join("only.expired").is_file() && open_run.join("only.seg").is_file());
+        assert_eq!(run_owner(&sealed), Some(1000));
+        assert_eq!(run_owner(&root.join("owned/1000/x")), None);
+        assert_eq!(run_owner(&root.join("terminals/x")), None);
+    }
+
+    #[test]
+    fn a_users_runs_past_their_own_cap_go_oldest_first_whatever_the_store_holds() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        // Sparse: a length with nothing behind it, which is all the pass reads.
+        let run = |uid: u32, id: u128, sealed: bool| {
+            let dir = root
+                .join("runs")
+                .join(uid.to_string())
+                .join(Id::from_u128(id).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            let segment = fs::File::create(dir.join("only.seg")).expect("segment");
+            segment.set_len(RUN_CAP / 3 + 1).expect("length");
+            segment
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + id as u64))
+                .expect("mtime");
+            if sealed {
+                fs::write(dir.join(crate::runs::CLOSED), b"").expect("closed");
+            }
+            dir
+        };
+        // One user over the cap with two sealed runs and one open; another under it.
+        let (oldest, newer, open_run) =
+            (run(1000, 1, true), run(1000, 2, true), run(1000, 3, false));
+        let other = run(1001, 0, true);
+        let before: u64 = 4 * (RUN_CAP / 3 + 1);
+        let (gone, held) = evict(root, u64::MAX, 7, &Mutex::default(), None, None).expect("evict");
+        // Not counted as taken by the raw cap, which the store is nowhere near.
+        assert!(gone.is_empty());
+        assert_eq!(held, before - (RUN_CAP / 3 + 1));
+        let why = fs::read_to_string(oldest.join("only.expired")).expect("marker");
+        assert!(why.contains("a user's cap for runs"), "{why}");
+        // Two of that user's are left, which is under the cap; the other user's is untouched.
+        for kept in [&newer, &open_run, &other] {
+            assert!(kept.join("only.seg").is_file(), "{}", kept.display());
         }
     }
 

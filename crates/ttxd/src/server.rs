@@ -264,6 +264,8 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
         .into_iter()
         .map(|id| format!("owned/{uid}/{id}"))
         .collect();
+    // A uid's runs are not listed yet: nothing indexes them, so each would be an empty row
+    // crowding out the terminals. They join this list with the indexer that reads them.
     keys.extend(
         owners
             .iter()
@@ -468,7 +470,7 @@ fn commands_child(
                     .and_then(|key| segments_held(&key.dir(data)))
                     .unwrap_or_default();
                 let uid = match &parsed {
-                    Some(RecordingKey::Owned(uid, _)) => Some(*uid),
+                    Some(RecordingKey::Owned(uid, _) | RecordingKey::Run(uid, _)) => Some(*uid),
                     _ => owners.get(key).and_then(|records| {
                         let first = *records.first()?.uids.first()?;
                         records
@@ -1030,6 +1032,8 @@ fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bo
 enum RecordingKey {
     Observed(Id),
     Owned(u32, Id),
+    /// A login user's run: the commands one launcher started without a terminal.
+    Run(u32, Id),
 }
 
 impl RecordingKey {
@@ -1039,6 +1043,7 @@ impl RecordingKey {
         match fields.as_slice() {
             [id] => Some(Self::Observed(canonical_id(id)?)),
             ["owned", uid, id] => Some(Self::Owned(canonical_uid(uid)?, canonical_id(id)?)),
+            ["runs", uid, id] => Some(Self::Run(canonical_uid(uid)?, canonical_id(id)?)),
             _ => None,
         }
     }
@@ -1048,13 +1053,14 @@ impl RecordingKey {
         match self {
             Self::Observed(id) => data.join("terminals").join(id.to_string()),
             Self::Owned(uid, id) => crate::owned::store_dir(data, uid).join(id.to_string()),
+            Self::Run(uid, id) => data.join("runs").join(uid.to_string()).join(id.to_string()),
         }
     }
 
     /// Check the caller's ownership using the same evidence as store search.
     fn owned_by(self, uid: u32, data: &Path) -> bool {
         match self {
-            Self::Owned(owner, _) => uid == owner,
+            Self::Owned(owner, _) | Self::Run(owner, _) => uid == owner,
             Self::Observed(id) => owners_cached(data)
                 .get(&id.to_string())
                 .is_some_and(|records| {
@@ -1132,6 +1138,7 @@ fn start_export(
             let recording = match key {
                 RecordingKey::Observed(id) => id.to_string(),
                 RecordingKey::Owned(uid, id) => format!("owned/{uid}/{id}"),
+                RecordingKey::Run(uid, id) => format!("runs/{uid}/{id}"),
             };
             command
                 .arg("__export-command")
@@ -3466,6 +3473,24 @@ mod tests {
                 want,
                 "remembered"
             );
+        }
+    }
+
+    #[test]
+    fn a_run_key_names_one_users_run_and_is_that_users_alone() {
+        let id = Id::now();
+        let key = RecordingKey::parse(&format!("runs/1000/{id}")).expect("key");
+        assert!(key == RecordingKey::Run(1000, id));
+        let data = Path::new("/data");
+        assert_eq!(key.dir(data), data.join("runs/1000").join(id.to_string()));
+        assert!(RecordingKey::Run(1000, id).owned_by(1000, data));
+        assert!(!RecordingKey::Run(1000, id).owned_by(1001, data));
+        for wrong in [
+            format!("runs/01000/{id}"),
+            format!("runs/1000/../{id}"),
+            "runs/1000".into(),
+        ] {
+            assert!(RecordingKey::parse(&wrong).is_none(), "{wrong}");
         }
     }
 

@@ -51,6 +51,37 @@ impl Deleter {
         if observed.is_dir() {
             return self.delete_observed(id, &observed, owner, by, now_ns, is_live);
         }
+        // A run: its login user's, by where the daemon filed it, or root's to delete. Open or
+        // sealed: the writer finds the tombstone at its next frame and starts another.
+        let users: Vec<u32> = match owner {
+            Some(uid) => vec![uid],
+            None => fs::read_dir(self.data.join("runs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                .collect(),
+        };
+        let run = users
+            .iter()
+            .map(|uid| self.data.join("runs").join(uid.to_string()).join(id))
+            .find(|dir| dir.is_dir());
+        if let Some(dir) = run {
+            if !tombstone::no_links(&self.data, &dir) {
+                return Err(format!("{}: a link in the path", dir.display()));
+            }
+            // Not while retention is expiring its segments.
+            let _pass = self
+                .mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tombstone::is_tombstoned(&dir) {
+                tombstone::finish(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                return Ok(Vec::new());
+            }
+            self.bury(&dir, &format!("deleted by uid {by} at {now_ns}\n"))?;
+            return Ok(vec![id.to_owned()]);
+        }
         let missing = || format!("no recording {id} of yours in the store");
         let (dir, uid) = match owner {
             Some(uid) => (crate::owned::store_dir(&self.data, uid).join(id), uid),
@@ -312,6 +343,12 @@ pub fn finish_all(data: &Path) {
         .into_iter()
         .flatten()
         .flatten()
+        .chain(
+            fs::read_dir(data.join("runs"))
+                .into_iter()
+                .flatten()
+                .flatten(),
+        )
         .flat_map(|u| fs::read_dir(u.path()).into_iter().flatten().flatten())
         .chain(
             fs::read_dir(data.join("terminals"))
@@ -551,6 +588,55 @@ mod tests {
                 .join("a.seg")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_run_is_deleted_by_its_user_or_root_and_by_no_one_else() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let deleter = Deleter::new(data.path().to_path_buf());
+        let run = |uid: u32| {
+            let id = Id::now().to_string();
+            let dir = data.path().join("runs").join(uid.to_string()).join(&id);
+            fs::create_dir_all(&dir).expect("run");
+            fs::write(dir.join("a.seg"), b"cargo test").expect("segment");
+            let text = data
+                .path()
+                .join("text/runs")
+                .join(uid.to_string())
+                .join(&id);
+            fs::create_dir_all(&text).expect("text");
+            fs::write(text.join("a.seg"), b"derived").expect("text");
+            (id, dir, text)
+        };
+        let (mine, dir, text) = run(1000);
+        let (theirs, their_dir, _) = run(1001);
+        // Another user's run is not there for this one to delete.
+        assert!(
+            deleter
+                .delete(&theirs, Some(1000), 1000, 1, &|_| false)
+                .is_err()
+        );
+        assert!(their_dir.join("a.seg").is_file());
+        assert_eq!(
+            deleter.delete(&mine, Some(1000), 1000, 1, &|_| false),
+            Ok(vec![mine.clone()])
+        );
+        assert!(tombstone::is_tombstoned(&dir) && !dir.join("a.seg").exists() && !text.exists());
+        // Again, it is already gone; root deletes anyone's.
+        assert_eq!(
+            deleter.delete(&mine, Some(1000), 1000, 2, &|_| false),
+            Ok(vec![])
+        );
+        assert_eq!(
+            deleter.delete(&theirs, None, 0, 3, &|_| false),
+            Ok(vec![theirs.clone()])
+        );
+        assert!(tombstone::is_tombstoned(&their_dir));
+        // A crash between the tombstone and the removal is finished at the next start.
+        let (_, crashed, _) = run(1000);
+        fs::write(crashed.join(tombstone::TOMBSTONE), b"deleted\n").expect("tombstone");
+        finish_all(data.path());
+        assert!(!crashed.join("a.seg").exists());
     }
 
     #[test]

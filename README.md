@@ -189,8 +189,13 @@ what it was started with (its arguments), its user, the directory it ran
 in, and its exit, with which process launched it. These are kept per login
 user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx dump` prints a run's
-segment; nothing in the dashboard shows runs yet, and they are not yet
-expired or counted against the storage targets.
+segment; nothing in the dashboard shows runs yet. Runs count against the
+raw target like any recording, and a user's runs have a 2 GiB cap of their
+own: past it that user's oldest sealed runs expire first, so a storm of
+commands cannot crowd out terminal history. `ttx delete <run id>` removes
+a run, open or sealed, for its user or root; that is how a command line
+that carried a secret is taken out, at the cost of at most that launcher's
+day.
 
 Nothing is recorded for a private terminal's processes, nor for anything
 begun under a terminal that was paused or untracked when it was made, at
