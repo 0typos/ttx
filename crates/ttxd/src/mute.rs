@@ -438,4 +438,61 @@ mod tests {
         assert_eq!(kept.programs.len(), 1);
         assert!(kept.darken.contains(&me));
     }
+
+    #[test]
+    fn a_deleting_mute_takes_its_launchers_runs_and_no_others() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let me = std::process::id();
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        let start_ns = crate::live::start_ticks(me).expect("own start") * (1_000_000_000 / hz);
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+        let boot = boot.trim();
+        let run = |uid: u32, name: &str, note: String| {
+            let dir = data.path().join("runs").join(uid.to_string()).join(name);
+            fs::create_dir_all(&dir).expect("run dir");
+            fs::write(dir.join(ttx_log::tombstone::RUN_LAUNCHER), note).expect("note");
+        };
+        run(
+            7,
+            "mine",
+            format!("agent {me}\n\n/usr/bin/agent\n{boot} {start_ns}\n"),
+        );
+        // The same number, another process: started later, or in another boot.
+        run(
+            7,
+            "later",
+            format!(
+                "agent {me}\n\n/usr/bin/agent\n{boot} {}\n",
+                start_ns + 5_000_000_000
+            ),
+        );
+        run(
+            7,
+            "reboot",
+            format!("agent {me}\n\n/usr/bin/agent\nother {start_ns}\n"),
+        );
+        run(
+            8,
+            "theirs",
+            format!("agent {me}\n\n/usr/bin/agent\n{boot} {start_ns}\n"),
+        );
+        run(
+            7,
+            "other-program",
+            format!("tool 1\n\n/usr/bin/tool\n{boot} 0\n"),
+        );
+        let ticks = crate::live::start_ticks(me).expect("own start");
+        let mut by_process = runs_of(data.path(), Some(7), &Launched::Process(me, ticks));
+        by_process.sort();
+        assert_eq!(by_process.len(), 1, "{by_process:?}");
+        assert!(by_process[0].ends_with("mine"), "{by_process:?}");
+        // Root's: every user's runs of that program.
+        let mut by_program = runs_of(
+            data.path(),
+            None,
+            &Launched::Program("/usr/bin/agent".into()),
+        );
+        by_program.sort();
+        assert_eq!(by_program.len(), 4, "{by_program:?}");
+    }
 }
