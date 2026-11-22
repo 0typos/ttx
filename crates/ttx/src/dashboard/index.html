@@ -282,6 +282,20 @@
           <p>Identical rendered text is deduplicated in the search index. Raw segments and the derived-text archive are uncompressed.</p>
         </aside>
       </div>
+      <div class="settings levels">
+        <form id="level-form">
+          <h2>What is recorded</h2>
+          <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires approval with <code>--manage-retention</code>.</p>
+          <fieldset id="level-fields" disabled>
+            <label class="confirm"><input type="radio" name="level" value="pipes"> Every terminal, and commands started without one (as an agent starts them) with what they write</label>
+            <label class="confirm"><input type="radio" name="level" value="ptys"> Every terminal</label>
+            <label class="confirm"><input type="radio" name="level" value="shells"> Only <code>ttx shell</code> sessions: the kernel's recording hooks are detached</label>
+            <label class="confirm"><input id="level-input" type="checkbox"> Allow typing into terminals that are not a <code>ttx shell</code></label>
+            <div class="toolbar"><button id="level-save" type="submit" disabled>Apply</button></div>
+          </fieldset>
+          <p id="level-result" role="status"></p>
+        </form>
+      </div>
       <details>
         <summary>Daemon startup options</summary>
         <dl class="options">

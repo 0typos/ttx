@@ -19,9 +19,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aya::maps::{HashMap, Map, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
-use aya::programs::{FEntry, FExit, TracePoint};
+use aya::programs::{FEntry, FExit, Program, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
 
 use crate::btf::{Btf, BtfError};
@@ -138,41 +138,79 @@ const OWNERS_MAP: &str = "PTY_OWNERS";
 const ARGS_MAP: &str = "ARGS";
 /// The cgroup every login user's processes are under.
 const USER_SLICE: &str = "/sys/fs/cgroup/user.slice";
-/// Whether what commands are started with is read at all: off unless the daemon was asked
-/// to record commands. With no slice named, the kernel programs read none.
-static ARGUMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether what recorded commands write to their standard output and error is followed:
-/// off unless asked for. Fixed in the programs when they are loaded.
-static OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Have the programs attached from here on follow what recorded commands write.
-pub fn record_output(on: bool) {
-    OUTPUT.store(on, std::sync::atomic::Ordering::Relaxed);
+/// What is recorded: the kernel's part of it, set while the programs run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// Only `ttx shell` sessions, which record themselves: the recording hooks are detached.
+    Shells = 0,
+    /// Every terminal's output.
+    Ptys = 1,
+    /// That, and what commands without a terminal in login users' sessions are started with
+    /// and write.
+    Pipes = 2,
 }
 
-/// Whether the programs attached from here on follow what recorded commands write.
-pub fn output_recorded() -> bool {
-    OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Shells => "shells",
+            Level::Ptys => "ptys",
+            Level::Pipes => "pipes",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Level> {
+        [Level::Shells, Level::Ptys, Level::Pipes]
+            .into_iter()
+            .find(|l| l.name() == name)
+    }
 }
 
-/// Have the programs attached from here on read what commands in login users' sessions are
-/// started with.
-pub fn record_arguments(on: bool) {
-    ARGUMENTS.store(on, std::sync::atomic::Ordering::Relaxed);
+/// The level the programs start at when they are next loaded.
+static START: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Level::Ptys as u8);
+
+/// Have the programs loaded from here on start at `level`.
+pub fn start_at(level: Level) {
+    START.store(level as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The cgroup id the programs are told to read arguments beneath: 0 when recording is off
-/// or there is no such slice. A cgroup's id is its directory's inode number. Fixed in the
-/// programs when they are loaded, so a daemon taking over a pinned set compares it with the
-/// one that set was loaded with.
+/// The level the programs start at when they are next loaded.
+pub fn starts_at() -> Level {
+    match START.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Level::Shells,
+        2 => Level::Pipes,
+        _ => Level::Ptys,
+    }
+}
+
+/// The cgroup id the programs read arguments beneath: 0 where there is no such slice. A
+/// cgroup's id is its directory's inode number. Fixed in the programs when they are loaded,
+/// so a daemon taking over a pinned set compares it with the one that set was loaded with.
 pub fn user_slice_id() -> u64 {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata(USER_SLICE)
-        .ok()
-        .filter(|_| ARGUMENTS.load(std::sync::atomic::Ordering::Relaxed))
-        .map_or(0, |meta| meta.ino())
+    fs::metadata(USER_SLICE).map_or(0, |meta| meta.ino())
 }
+
+/// The level, as the programs read it. Pinned with the set, so a daemon taking it over can set it.
+const SETTINGS_MAP: &str = "SETTINGS";
+/// What records, by program: detached at [`Level::Shells`] and attached again above it. The
+/// rest keep private and dark processes marked, and terminals' owners known, whatever the
+/// level, so a level raised again finds them right.
+/// `on_exec` is not among them: it marks a private tree's first process, and one on a dark
+/// terminal, at every level, and sends nothing below [`Level::Ptys`]. Loaded again, a program
+/// finds its maps by the descriptors fixed when the object was loaded: every map these use
+/// must stay open in the object or in [`Capture`] (the rings, the counters, the level, the
+/// dark and untracked sets), which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need
+/// not.
+const RECORDING: [&str; 7] = [
+    "on_exit",
+    "on_ksys_write",
+    "on_ksys_write_ret",
+    "on_do_writev",
+    "on_do_writev_ret",
+    "on_pty_write",
+    "on_pty_output",
+];
 /// The processes of private terminals' trees: kept wherever the untracked set is.
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// The processes begun under dark terminals: kept with it too.
@@ -246,6 +284,13 @@ pub struct Capture {
     untracked: Option<Untracked>,
     owners: Option<PtyOwners>,
     probe: Option<Probe>,
+    /// The level the programs read.
+    settings: Option<Array<MapData, u64>>,
+    pins: Option<PathBuf>,
+    /// The splice hooks attached: (entry, exit, function).
+    spliced: Vec<(&'static str, &'static str, &'static str)>,
+    /// The recording hooks are detached ([`Level::Shells`]).
+    detached: bool,
 }
 
 /// Asks the kernel which tty object a descriptor is. Only the process that
@@ -345,14 +390,9 @@ impl Capture {
             }
         }
         let user_slice = user_slice_id();
-        let output = u8::from(output_recorded() && user_slice != 0);
-        let splice = (output == 1)
-            .then(|| {
-                splice_globals(&resolver)
-                    .inspect_err(|why| eprintln!("ttxd: what commands splice is not kept: {why}"))
-                    .ok()
-            })
-            .flatten();
+        let splice = splice_globals(&resolver)
+            .inspect_err(|why| eprintln!("ttxd: what commands splice is not kept: {why}"))
+            .ok();
         if let Some(g) = &splice {
             for ((global, _, _), off) in SPLICE_OFFSETS.iter().zip(&g.offsets) {
                 loader.override_global(global, off, true);
@@ -363,7 +403,6 @@ impl Capture {
             loader.override_global("VMEMMAP_BASE_AT", &g.vmemmap_at, true);
         }
         loader.override_global("USER_SLICE", &user_slice, true);
-        loader.override_global("CAPTURE_OUTPUT", &output, true);
         let pty_type = resolver.tty_driver_pty_type();
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
@@ -375,26 +414,21 @@ impl Capture {
                 DARK_TASKS_MAP,
                 ARGS_MAP,
                 OUT_MAP,
+                SETTINGS_MAP,
             ]) {
                 loader.map_pin_path(name, dir.join(name));
             }
         }
         let mut ebpf = loader.load(object)?;
+        let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
+            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
+        let level = starts_at();
+        settings
+            .set(0, level as u64, 0)
+            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
 
-        for (prog, category, name) in TRACEPOINTS {
-            let tp: &mut TracePoint = program(&mut ebpf, prog)?;
-            tp.load().map_err(|e| LoadError::Program(prog, e))?;
-            let id = tp
-                .attach(category, name)
-                .map_err(|e| LoadError::Program(prog, e))?;
-            if let Some(dir) = pins {
-                let link: FdLink = tp
-                    .take_link(id)
-                    .map_err(|e| LoadError::Program(prog, e))?
-                    .try_into()
-                    .map_err(|e| LoadError::Link(prog, e))?;
-                pin_link(link, &link_pin(dir, prog))?;
-            }
+        for hook in TRACEPOINTS {
+            attach_tracepoint(&mut ebpf, pins, hook)?;
         }
         for hook in FENTRIES.into_iter().chain(TASK_HOOKS) {
             attach_fentry(&mut ebpf, &kbtf, pins, hook)?;
@@ -403,13 +437,17 @@ impl Capture {
             attach_fexit(&mut ebpf, &kbtf, pins, hook)?;
         }
         attach_fexit(&mut ebpf, &kbtf, pins, OUTPUT_HOOK)?;
+        let mut spliced = Vec::new();
         if splice.is_some() {
             // Best effort: without them spliced bytes are not kept, and nothing else changes.
             for (entry, exit, func) in SPLICE_HOOKS {
                 let attached = attach_fexit(&mut ebpf, &kbtf, pins, (exit, func))
                     .and_then(|()| attach_fentry(&mut ebpf, &kbtf, pins, (entry, func)));
-                if let Err(e) = attached {
-                    eprintln!("ttxd: what commands splice through {func} is not kept: {e}");
+                match attached {
+                    Ok(()) => spliced.push((entry, exit, func)),
+                    Err(e) => {
+                        eprintln!("ttxd: what commands splice through {func} is not kept: {e}")
+                    }
                 }
             }
         }
@@ -431,7 +469,7 @@ impl Capture {
             .ok()
             .and_then(|map| HashMap::try_from(map).ok());
 
-        Ok(Capture {
+        let mut capture = Capture {
             _ebpf: Some(ebpf),
             bytes,
             byte_map_id,
@@ -443,7 +481,97 @@ impl Capture {
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),
             probe: probe.map(Probe),
-        })
+            settings: Some(settings),
+            pins: pins.map(Path::to_path_buf),
+            spliced,
+            detached: false,
+        };
+        if level == Level::Shells
+            && let Err(e) = capture.set_level(level)
+        {
+            // The map says it: what is still attached records nothing.
+            eprintln!("ttxd: detach the recording hooks: {e}");
+        }
+        Ok(capture)
+    }
+
+    /// Whether the recording hooks are detached.
+    pub fn detached(&self) -> bool {
+        self.detached
+    }
+
+    /// Set what is recorded, while the programs run. Between [`Level::Ptys`] and
+    /// [`Level::Pipes`] it is one value the programs read; at [`Level::Shells`] the recording
+    /// hooks are detached as well, and attached again on the way back up. Programs taken over
+    /// from an earlier start stay attached, reading the level and doing nothing. Returns
+    /// whether the recording hooks are now detached.
+    pub fn set_level(&mut self, level: Level) -> Result<bool, LoadError> {
+        let settings = self
+            .settings
+            .as_mut()
+            .ok_or(LoadError::MissingMap(SETTINGS_MAP))?;
+        settings
+            .set(0, level as u64, 0)
+            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
+        let Some(ebpf) = self._ebpf.as_mut() else {
+            return Ok(false);
+        };
+        let pins = self.pins.as_deref();
+        let mut hooks: Vec<&'static str> = RECORDING.to_vec();
+        for (entry, exit, _) in &self.spliced {
+            hooks.extend([*entry, *exit]);
+        }
+        // Each hook is taken to where it should be from where it is, so a switch that failed
+        // part way is finished by asking again. Entries before their exits on the way down,
+        // exits first on the way up.
+        let result = if level == Level::Shells {
+            hooks.iter().try_for_each(|&name| {
+                if let Some(dir) = pins {
+                    match fs::remove_file(link_pin(dir, name)) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            return Err(LoadError::PinDir(link_pin(dir, name), e));
+                        }
+                        _ => {}
+                    }
+                }
+                if loaded(ebpf, name) {
+                    unload(ebpf, name)?;
+                }
+                Ok(())
+            })
+        } else if hooks.iter().all(|&name| loaded(ebpf, name)) {
+            Ok(())
+        } else {
+            // A call under way as its exit went keeps its entry's mark: they go before the
+            // exits can meet them.
+            for name in STASHES {
+                clear_keys(ebpf, name);
+            }
+            AyaBtf::from_sys_fs()
+                .map_err(LoadError::KernelBtf)
+                .and_then(|kbtf| {
+                    hooks.iter().rev().try_for_each(|&name| {
+                        if loaded(ebpf, name) {
+                            return Ok(());
+                        }
+                        // Loaded is attached: one whose attaching failed is taken off again.
+                        reattach(ebpf, &kbtf, pins, name, &self.spliced).inspect_err(|_| {
+                            if loaded(ebpf, name) {
+                                let _ = unload(ebpf, name);
+                            }
+                        })
+                    })
+                })
+        };
+        self.detached = !hooks.iter().any(|&name| loaded(ebpf, name));
+        if let Err(e) = result {
+            // A hook missing: what is attached reads the lowest level until it is asked again.
+            if !hooks.iter().all(|&name| loaded(ebpf, name)) {
+                let _ = settings.set(0, Level::Shells as u64, 0);
+            }
+            return Err(e);
+        }
+        Ok(self.detached)
     }
 
     /// Takes over the maps of a set pinned by [`attach`](Self::attach). The
@@ -454,6 +582,12 @@ impl Capture {
         let stats = PerCpuArray::try_from(pinned_map(pins, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         Ok(Capture {
+            settings: pinned_map(pins, SETTINGS_MAP)
+                .ok()
+                .and_then(|map| Array::try_from(map).ok()),
+            pins: Some(pins.to_path_buf()),
+            spliced: Vec::new(),
+            detached: false,
             _ebpf: None,
             bytes,
             byte_map_id,
@@ -492,6 +626,7 @@ impl Capture {
         pins.join(OWNERS_MAP).exists()
             && pins.join(ARGS_MAP).exists()
             && pins.join(OUT_MAP).exists()
+            && pins.join(SETTINGS_MAP).exists()
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
     }
@@ -524,7 +659,7 @@ impl Capture {
     fn remove_pins(pins: &Path, keep_untracked: bool) -> Result<(), LoadError> {
         let mut paths: Vec<PathBuf> = MAPS
             .iter()
-            .chain([&OWNERS_MAP, &ARGS_MAP, &OUT_MAP])
+            .chain([&OWNERS_MAP, &ARGS_MAP, &OUT_MAP, &SETTINGS_MAP])
             .map(|m| pins.join(m))
             .collect();
         if !keep_untracked {
@@ -649,6 +784,98 @@ where
     prog.try_into().map_err(|e| LoadError::Program(name, e))
 }
 
+/// Load, attach, and optionally pin one tracepoint.
+fn attach_tracepoint(
+    ebpf: &mut Ebpf,
+    pins: Option<&Path>,
+    (prog, category, name): (&'static str, &str, &str),
+) -> Result<(), LoadError> {
+    let tp: &mut TracePoint = program(ebpf, prog)?;
+    tp.load().map_err(|e| LoadError::Program(prog, e))?;
+    let id = tp
+        .attach(category, name)
+        .map_err(|e| LoadError::Program(prog, e))?;
+    if let Some(dir) = pins {
+        let link: FdLink = tp
+            .take_link(id)
+            .map_err(|e| LoadError::Program(prog, e))?
+            .try_into()
+            .map_err(|e| LoadError::Link(prog, e))?;
+        pin_link(link, &link_pin(dir, prog))?;
+    }
+    Ok(())
+}
+
+/// The maps an entry leaves a mark in for its exit, by thread, and the size of their values.
+const STASHES: [(&str, usize); 3] = [("FDS", 4), ("SPLICE_AT", 8), ("SPLICE_TO", 8)];
+
+/// Remove every entry of a map keyed by thread.
+fn clear_keys(ebpf: &mut Ebpf, (name, value): (&str, usize)) {
+    fn clear<const N: usize>(name: &str, map: &mut Map) {
+        match HashMap::<&mut MapData, u64, [u8; N]>::try_from(map) {
+            Ok(mut map) => {
+                let keys: Vec<u64> = map.keys().filter_map(Result::ok).collect();
+                for key in keys {
+                    let _ = map.remove(&key);
+                }
+            }
+            Err(e) => eprintln!("ttxd: clear {name}: {e}"),
+        }
+    }
+    if let Some(map) = ebpf.map_mut(name) {
+        match value {
+            4 => clear::<4>(name, map),
+            _ => clear::<8>(name, map),
+        }
+    }
+}
+
+fn loaded(ebpf: &Ebpf, name: &str) -> bool {
+    ebpf.program(name).is_some_and(|p| p.fd().is_ok())
+}
+
+/// Detach and unload one program, which stays in the object to be loaded again.
+fn unload(ebpf: &mut Ebpf, name: &'static str) -> Result<(), LoadError> {
+    let unloaded = match ebpf.program_mut(name) {
+        Some(Program::TracePoint(p)) => p.unload(),
+        Some(Program::FEntry(p)) => p.unload(),
+        Some(Program::FExit(p)) => p.unload(),
+        _ => return Err(LoadError::MissingProgram(name)),
+    };
+    unloaded.map_err(|e| LoadError::Program(name, e))
+}
+
+/// Load and attach again one program [`unload`] took off, where it was before.
+fn reattach(
+    ebpf: &mut Ebpf,
+    btf: &AyaBtf,
+    pins: Option<&Path>,
+    name: &'static str,
+    spliced: &[(&'static str, &'static str, &'static str)],
+) -> Result<(), LoadError> {
+    if let Some(&hook) = TRACEPOINTS.iter().find(|(p, _, _)| *p == name) {
+        return attach_tracepoint(ebpf, pins, hook);
+    }
+    if let Some(&hook) = FENTRIES.iter().find(|(p, _)| *p == name) {
+        return attach_fentry(ebpf, btf, pins, hook);
+    }
+    if let Some(&hook) = FEXITS
+        .iter()
+        .chain([&OUTPUT_HOOK])
+        .find(|(p, _)| *p == name)
+    {
+        return attach_fexit(ebpf, btf, pins, hook);
+    }
+    match spliced
+        .iter()
+        .find(|(entry, exit, _)| *entry == name || *exit == name)
+    {
+        Some(&(entry, _, func)) if entry == name => attach_fentry(ebpf, btf, pins, (name, func)),
+        Some(&(_, _, func)) => attach_fexit(ebpf, btf, pins, (name, func)),
+        None => Err(LoadError::MissingProgram(name)),
+    }
+}
+
 /// Load, attach, and optionally pin one entry trampoline.
 fn attach_fentry(
     ebpf: &mut Ebpf,
@@ -760,7 +987,8 @@ fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
     let data = MapData::from_pin(pins.join(name)).map_err(|e| LoadError::Map(name, e))?;
     Ok(match name {
         "STATS" => Map::PerCpuArray(data),
-        UNTRACKED_MAP | OWNERS_MAP => Map::HashMap(data),
+        SETTINGS_MAP => Map::Array(data),
+        UNTRACKED_MAP | OWNERS_MAP | DARK_TASKS_MAP | PRIVATE_TASKS_MAP => Map::HashMap(data),
         _ => Map::RingBuf(data),
     })
 }
@@ -772,6 +1000,28 @@ fn pinned_ring(pins: &Path, name: &'static str) -> Result<RingBuf<MapData>, Load
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_recording_hook_can_be_attached_again() {
+        let known: Vec<&str> = TRACEPOINTS
+            .iter()
+            .map(|(p, _, _)| *p)
+            .chain(
+                FENTRIES
+                    .iter()
+                    .chain(FEXITS.iter())
+                    .chain([&OUTPUT_HOOK])
+                    .map(|(p, _)| *p),
+            )
+            .collect();
+        for name in RECORDING {
+            assert!(known.contains(&name), "{name} cannot be attached again");
+        }
+        assert!(
+            !RECORDING.contains(&"on_exec"),
+            "exec marks private processes at every level"
+        );
+    }
 
     #[test]
     fn kernel_addresses_are_read_only_where_shown() {
@@ -839,6 +1089,9 @@ mod tests {
         // Nor one from before commands' output was followed.
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(OUT_MAP), b"").expect("out");
+        // Nor one from before the level could change.
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(SETTINGS_MAP), b"").expect("settings");
         assert!(Capture::current_pins(dir.path()));
     }
 }

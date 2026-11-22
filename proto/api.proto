@@ -39,6 +39,11 @@ service Ttxd {
   // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
   // program by root alone. With `delete`, what its runs hold goes too.
   rpc Mute(MuteRequest) returns (MuteReply);
+  // What is recorded (`pipes`: every terminal, and commands without one with what they
+  // write; `ptys`: every terminal; `shells`: only `ttx shell` sessions, the kernel's
+  // recording hooks detached), and whether terminals that are not a ttx shell may be typed
+  // into. Anyone may read them; root alone sets them, and what it sets outlasts a restart.
+  rpc SetLevel(SetLevelRequest) returns (LevelReply);
   // Timed exclusive holds on a terminal's `x` (decision 11): taken and
   // renewed by a grant's holder, released by it, preempted by the
   // terminal's owner (keyboard-attested) or root. Never the keyboard.
@@ -120,6 +125,9 @@ message StorageStatus {
   uint64 output_cap_bytes = 13;
   // Bytes of it held, every user's together.
   optional uint64 output_bytes = 14;
+  // What is recorded (`SetLevel`), and whether terminals may be typed into.
+  string level = 15;
+  bool input = 16;
 }
 
 message FinishPrivateRecordingRequest {
@@ -458,6 +466,19 @@ message MuteRequest {
   bool delete = 4;
   // Only list the mutes in force.
   bool list = 5;
+}
+
+message SetLevelRequest {
+  optional string level = 1;
+  optional bool input = 2;
+}
+
+message LevelReply {
+  string level = 1;
+  bool input = 2;
+  // The kernel's recording hooks are detached.
+  bool detached = 3;
+  repeated string notes = 4;
 }
 
 message MuteReply {

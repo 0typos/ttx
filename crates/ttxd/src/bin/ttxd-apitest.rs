@@ -40,6 +40,9 @@ mod retention_policy;
 #[path = "../server.rs"]
 mod server;
 #[allow(dead_code)]
+#[path = "../settings.rs"]
+mod settings;
+#[allow(dead_code)]
 #[path = "../sockets.rs"]
 mod sockets;
 

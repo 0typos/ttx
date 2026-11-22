@@ -104,6 +104,22 @@ pub struct TypeRequest {
     pub done: std::sync::mpsc::Sender<Result<u32, TypeError>>,
 }
 
+/// A recording level, or whether terminals may be typed into, for the capture loop to put in
+/// force and save: there, so the kernel, the store and the saved settings agree.
+pub struct LevelRequest {
+    pub level: Option<ttx_bpf::Level>,
+    pub input: Option<bool>,
+    pub done: tokio::sync::oneshot::Sender<Result<LevelState, String>>,
+}
+
+/// What is in force once a [`LevelRequest`] is.
+pub struct LevelState {
+    pub level: ttx_bpf::Level,
+    pub input: bool,
+    /// The kernel's recording hooks are detached.
+    pub detached: bool,
+}
+
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
     pub storage: Arc<Mutex<StorageStatus>>,
@@ -126,6 +142,10 @@ pub struct Tracking {
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Launchers not to record.
     pub mutes: Arc<Mutex<crate::mute::Mutes>>,
+    /// The recording level and whether terminals may be typed into, as root last set them.
+    pub settings: Arc<Mutex<crate::settings::Settings>>,
+    /// Level changes, for the capture loop, which holds the kernel programs.
+    pub levels: std::sync::mpsc::Sender<LevelRequest>,
     /// Capture-health notices.
     pub health: Arc<crate::health::Health>,
     /// The `ttx` binary searches run in, and the store; none, no search.
@@ -2675,6 +2695,89 @@ impl Ttxd for Service {
         Ok(Response::new(DeleteRecordingReply { removed }))
     }
 
+    async fn set_level(
+        &self,
+        request: Request<ttx_api::v1::SetLevelRequest>,
+    ) -> Result<Response<ttx_api::v1::LevelReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let req = request.into_inner();
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let settings = Arc::clone(&tracking.settings);
+        let read = || -> Result<ttx_api::v1::LevelReply, Status> {
+            let s = settings
+                .lock()
+                .map_err(|_| Status::internal("settings poisoned"))?;
+            Ok(ttx_api::v1::LevelReply {
+                level: s.level.name().to_owned(),
+                input: s.input,
+                detached: s.detached,
+                notes: Vec::new(),
+            })
+        };
+        if req.level.is_none() && req.input.is_none() {
+            return read().map(Response::new);
+        }
+        // Less or more is recorded of everyone: root's to say.
+        if uid != 0 {
+            self.audit("refused", uid, "set the recording level");
+            return Err(Status::permission_denied(
+                "the recording level is root's to set",
+            ));
+        }
+        let level = req
+            .level
+            .as_deref()
+            .map(|name| {
+                ttx_bpf::Level::parse(name)
+                    .ok_or_else(|| Status::invalid_argument("a level is pipes, ptys or shells"))
+            })
+            .transpose()?;
+        if req.input == Some(true) && tracking.typing.is_none() {
+            return Err(Status::failed_precondition(
+                "typing into terminals needs ttxd to hold CAP_SYS_ADMIN and kernel programs it loaded itself",
+            ));
+        }
+        let (done, answer) = tokio::sync::oneshot::channel();
+        tracking
+            .levels
+            .send(crate::server::LevelRequest {
+                level,
+                input: req.input,
+                done,
+            })
+            .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+        let state = answer
+            .await
+            .map_err(|_| Status::unavailable("the capture loop has stopped"))?
+            .map_err(Status::internal)?;
+        let mut notes = Vec::new();
+        if level.is_some() {
+            notes.push(format!("recording level {}", state.level.name()));
+            if state.level == ttx_bpf::Level::Shells && !state.detached {
+                notes.push(
+                    "the kernel programs were taken over from an earlier start: they stay attached and record nothing until ttxd restarts, which loads them anew"
+                        .to_owned(),
+                );
+            }
+        }
+        if let Some(input) = req.input {
+            notes.push(format!(
+                "typing into terminals {}",
+                if input { "on" } else { "off" }
+            ));
+        }
+        self.audit("level", uid, &notes.join("; "));
+        Ok(Response::new(ttx_api::v1::LevelReply {
+            level: state.level.name().to_owned(),
+            input: state.input,
+            detached: state.detached,
+            notes,
+        }))
+    }
+
     async fn mute(&self, request: Request<MuteRequest>) -> Result<Response<MuteReply>, Status> {
         let (uid, pid) = caller(&request)?;
         let req = request.into_inner();
@@ -2881,7 +2984,10 @@ impl Ttxd for Service {
             .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
         let binary = tracking.proxy_binary()?;
         let audit = tracking.audit.clone();
-        let typing = tracking.typing.clone();
+        let typing = tracking
+            .typing
+            .clone()
+            .filter(|_| tracking.settings.lock().is_ok_and(|s| s.input));
         let live = Arc::clone(&self.live);
         let wait = Duration::from_millis(u64::from(req.wait_ms)).min(Duration::from_secs(30));
         // The whole request runs here, record included: a caller that goes
@@ -2968,7 +3074,7 @@ impl Ttxd for Service {
                 }
                 let Some(typing) = typing else {
                     return Err(Status::failed_precondition(
-                        "typing into terminals that are not a ttx shell is off: ttxd needs --allow-input, CAP_SYS_ADMIN, and kernel programs it loaded itself",
+                        "typing into terminals that are not a ttx shell is off: root turns it on with `ttx level --input on`, and ttxd needs CAP_SYS_ADMIN and kernel programs it loaded itself",
                     ));
                 };
                 let refuse = |why: &str| {

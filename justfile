@@ -30,7 +30,7 @@ check-spikes:
 # own socket and store, with no pinned hooks; a running ttxd is left alone) under
 # sudo, then capture, ownership, the indexer's sandbox, and search checked.
 # Prints PASS/FAIL lines and exits unsuccessfully if any check fails.
-# The daemon keeps its flags (TTXD_EXTRA adds more, e.g. --record-command-output), the
+# The daemon keeps its flags (TTXD_EXTRA adds more, e.g. --level pipes), the
 # dashboard its port; either is put back if it does not come up.
 # Build ttx and ttxd from this commit and install them over the running ones (sudo).
 deploy:
@@ -55,7 +55,7 @@ root-smoke:
     unset TTX_SPOOL TTX_GRANT
     sudo sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$run/ttxd.pid" \
         env TTX_SOCKET="$TTX_SOCKET" "$bin/ttxd" --data-dir "$run/store" \
-        --no-pin --record-commands --record-command-output --raw-cap 64M >"$run/ttxd.log" 2>&1 &
+        --no-pin --level pipes --raw-cap 64M >"$run/ttxd.log" 2>&1 &
     daemon=$!
     trap 'sudo kill -TERM "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; echo "log: $run/ttxd.log"' EXIT
     for _ in $(seq 100); do [ -S "$TTX_SOCKET" ] && break; sleep 0.2; done

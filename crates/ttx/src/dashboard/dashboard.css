@@ -313,7 +313,10 @@ meter::-moz-meter-bar { background: var(--cyan); }
 .fields input { display: block; margin-top: .3rem; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .confirm { display: flex; align-items: start; gap: .45rem; }
-#retention .toolbar { margin-top: .8rem; }
+#retention .toolbar, #level-form .toolbar { margin-top: .8rem; }
+.levels { grid-template-columns: 1fr; margin-top: 1rem; }
+#level-fields { display: grid; gap: .45rem; }
+#level-form .confirm { color: inherit; }
 details { margin-top: 1rem; padding: .65rem 0; border-top: 1px solid var(--stroke); color: var(--muted); }
 summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .4rem .9rem; }

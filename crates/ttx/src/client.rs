@@ -220,6 +220,8 @@ pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
         "pin_dir": storage.pin_dir,
         "indexer": storage.indexer,
         "relay_commands": storage.relay_commands,
+        "level": storage.level,
+        "input": storage.input,
     })
 }
 
@@ -371,6 +373,56 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
     if changed.len() > 1 {
         eprintln!("ttx: (the others relay the same screen)");
     }
+    Ok(())
+}
+
+/// Show or set what is recorded, and whether terminals may be typed into.
+pub fn level(args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: ttx level [pipes|ptys|shells] [--input on|off]";
+    let mut request = ttx_api::v1::SetLevelRequest::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--input" => {
+                request.input = Some(match rest.next().map(String::as_str) {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => anyhow::bail!("{USAGE}"),
+                });
+            }
+            "pipes" | "ptys" | "shells" if request.level.is_none() => {
+                request.level = Some(arg.clone());
+            }
+            _ => anyhow::bail!("{USAGE}"),
+        }
+    }
+    let reply = with_daemon(async move |mut c| {
+        Ok(c.set_level(request)
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .into_inner())
+    })?;
+    for note in &reply.notes {
+        println!("{note}");
+    }
+    let what = match reply.level.as_str() {
+        "pipes" => "every terminal, and commands without one with what they write",
+        "ptys" => "every terminal",
+        _ => "only ttx shell sessions",
+    };
+    println!(
+        "level {}: {what}{}",
+        reply.level,
+        if reply.detached {
+            " (kernel recording hooks detached)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "typing into terminals that are not a ttx shell: {}",
+        if reply.input { "on" } else { "off" }
+    );
     Ok(())
 }
 

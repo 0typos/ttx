@@ -26,6 +26,7 @@ mod retention;
 mod retention_policy;
 mod runs;
 mod server;
+mod settings;
 mod sockets;
 mod store;
 
@@ -40,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use ttx_bpf::Capture;
+use ttx_bpf::{Capture, Level};
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, MetaEvent, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_LOST_OUTPUT_BYTES,
     STAT_META_DROP, STAT_PRIVATE_FULL, decode,
@@ -63,13 +64,15 @@ fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
          [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input] \
-         [--record-commands [--record-command-output [--output-max 256K] [--output-cap 1G]]]",
+         [--level pipes|ptys|shells] [--output-max 256K] [--output-cap 1G]",
     )?;
     let data_dir = opts.data_dir;
-    // Before the kernel programs are attached: they are told at load whose commands to read.
-    ttx_bpf::record_arguments(opts.record_commands);
-    ttx_bpf::loader::record_output(opts.record_output);
     prepare_store(&data_dir)?;
+    // What root set last outlasts a restart; the flags set only the first.
+    let mut settings = settings::Settings::load(&data_dir, opts.level, opts.allow_input);
+    let level = settings.level;
+    // Before the kernel programs are attached: they start at it.
+    ttx_bpf::loader::start_at(level);
     // Every stream and connection is a descriptor: the soft limit (often
     // 1024) up to the hard one, so a crowd of clients meets the caps, not
     // a lack of descriptors (which would stop the daemon).
@@ -105,16 +108,10 @@ fn main() -> anyhow::Result<()> {
         pin_dir: opts.pin_dir.as_ref().map(|path| path.display().to_string()),
         indexer: opts.indexer.as_ref().map(|path| path.display().to_string()),
         relay_commands: opts.relay_commands.clone(),
-        output_max_bytes: if opts.record_output {
-            opts.output_max
-        } else {
-            0
-        },
-        output_cap_bytes: if opts.record_output {
-            opts.output_cap
-        } else {
-            0
-        },
+        output_max_bytes: opts.output_max,
+        output_cap_bytes: opts.output_cap,
+        level: level.name().to_owned(),
+        input: settings.input,
         ..Default::default()
     };
     retention_policy::load(&data_dir, &mut storage).context("read saved retention policy")?;
@@ -127,14 +124,10 @@ fn main() -> anyhow::Result<()> {
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
-    store.record_commands = opts.record_commands;
-    if opts.record_output {
-        store.runs.piped = Some(piped::Piped::new(opts.output_max));
-    }
+    store.record_commands = level == Level::Pipes;
+    store.runs.piped = Some(piped::Piped::new(opts.output_max));
     let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
-    if opts.record_commands {
-        store.runs.mutes = Some(Arc::clone(&mutes));
-    }
+    store.runs.mutes = Some(Arc::clone(&mutes));
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
     let clean_file = data_dir.join(CLEAN_STOP);
@@ -178,14 +171,21 @@ fn main() -> anyhow::Result<()> {
     // descriptor is, and the operator's leave.
     let able = std::fs::read_to_string("/proc/self/status")
         .is_ok_and(|status| server::holds_admin(&status));
-    let mut probe = cap.take_probe().filter(|_| opts.allow_input && able);
+    let mut probe = cap.take_probe().filter(|_| able);
     let (type_tx, typings) = std::sync::mpsc::channel::<server::TypeRequest>();
-    if opts.allow_input && probe.is_none() {
+    if settings.input && probe.is_none() {
         eprintln!(
-            "ttxd: --allow-input needs CAP_SYS_ADMIN and kernel programs this daemon loaded itself \
-             (not ones taken over from an earlier start): typing into terminals is off"
+            "ttxd: typing into terminals needs CAP_SYS_ADMIN and kernel programs this daemon \
+             loaded itself (not ones taken over from an earlier start): it is off"
         );
     }
+    // Programs taken over from an earlier start were loaded at another level, perhaps.
+    match cap.set_level(level) {
+        Ok(detached) => settings.detached = detached,
+        Err(e) => eprintln!("ttxd: set the recording level: {e}"),
+    }
+    let settings = Arc::new(Mutex::new(settings));
+    let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
     let typing = probe.is_some().then_some(type_tx);
     let mirror: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(
         untracked
@@ -240,6 +240,8 @@ fn main() -> anyhow::Result<()> {
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
             mutes: Arc::clone(&mutes),
+            settings: Arc::clone(&settings),
+            levels: level_tx,
         }),
         Arc::new(Mutex::new(grants::Grants::persisted(
             data_dir.join("grants.pb"),
@@ -265,7 +267,7 @@ fn main() -> anyhow::Result<()> {
     }
     retention::spawn(
         data_dir.clone(),
-        storage,
+        Arc::clone(&storage),
         Arc::clone(&deleter.mirror),
         Arc::clone(&health),
         store.open_ids(),
@@ -277,10 +279,11 @@ fn main() -> anyhow::Result<()> {
         data_dir.display(),
         std::process::id()
     );
+    eprintln!("ttxd: recording level {}", level.name());
     // The kernel programs read arguments only beneath this cgroup, and found none to name.
-    if opts.record_commands && !std::path::Path::new("/sys/fs/cgroup/user.slice").is_dir() {
+    if level == Level::Pipes && !std::path::Path::new("/sys/fs/cgroup/user.slice").is_dir() {
         eprintln!(
-            "ttxd: --record-commands needs the user.slice cgroup, and there is none here: no \
+            "ttxd: recording commands needs the user.slice cgroup, and there is none here: no \
              commands are recorded"
         );
     }
@@ -353,6 +356,11 @@ fn main() -> anyhow::Result<()> {
         }
         while let Ok(m) = audits.try_recv() {
             stored(&mut store, |s| s.marker(&m, &mut totals)).context("write audit")?;
+        }
+        // Here, in order, so the kernel, the store and the saved settings agree.
+        while let Ok(req) = levels.try_recv() {
+            let answer = apply_level(&req, &mut cap, &mut store, &live, &settings, &storage);
+            let _ = req.done.send(answer.map_err(|e| format!("{e:#}")));
         }
         while let Ok(req) = requests.try_recv() {
             let result = set_tracking(
@@ -1759,12 +1767,10 @@ struct Options {
     raw_cap: u64,
     /// Derived text past this many bytes expires (default: four raw caps).
     text_cap: Option<u64>,
-    /// Whether administrators may have the daemon type into observed terminals.
+    /// Whether administrators may have the daemon type into observed terminals, at first.
     allow_input: bool,
-    /// Whether the commands launchers start without a terminal are recorded, as runs.
-    record_commands: bool,
-    /// Whether what those commands write to their standard output and error is kept.
-    record_output: bool,
+    /// What is recorded, at first.
+    level: Level,
     /// Bytes kept of each destination's output: half its start, half its end.
     output_max: u64,
     /// Bytes of kept output one user's runs may hold.
@@ -1782,8 +1788,7 @@ impl Options {
             raw_cap: 20 << 30,
             text_cap: None,
             allow_input: false,
-            record_commands: false,
-            record_output: false,
+            level: Level::Ptys,
             output_max: 256 << 10,
             output_cap: 1 << 30,
         };
@@ -1805,8 +1810,18 @@ impl Options {
                 }
                 "--no-indexer" => opts.indexer = None,
                 "--allow-input" => opts.allow_input = true,
-                "--record-commands" => opts.record_commands = true,
-                "--record-command-output" => opts.record_output = true,
+                // The flags of before the level: both say what `pipes` records, output too.
+                "--record-commands" | "--record-command-output" => {
+                    eprintln!("ttxd: {arg} means --level pipes, which keeps commands' output too");
+                    opts.level = Level::Pipes;
+                }
+                "--level" => {
+                    opts.level = args
+                        .next()
+                        .as_deref()
+                        .and_then(Level::parse)
+                        .context("--level is pipes, ptys or shells")?;
+                }
                 "--output-max" => {
                     opts.output_max = args
                         .next()
@@ -1849,10 +1864,6 @@ impl Options {
                 other => anyhow::bail!("unknown argument {other}"),
             }
         }
-        anyhow::ensure!(
-            opts.record_commands || !opts.record_output,
-            "--record-command-output keeps what recorded commands write: it needs --record-commands"
-        );
         Ok(opts)
     }
 }
@@ -1933,15 +1944,18 @@ fn capture(
     };
     // What the programs are, and what they were told at load: whose commands to read. A
     // pinned set loaded with another answer is replaced, as one from another build is.
-    let id = ttx_bpf::loader::object_id(object)
-        ^ ttx_bpf::loader::user_slice_id().rotate_left(17)
-        ^ u64::from(ttx_bpf::loader::output_recorded()).rotate_left(41);
+    let id = ttx_bpf::loader::object_id(object) ^ ttx_bpf::loader::user_slice_id().rotate_left(17);
     let id_file = data_dir.join(PINNED_OBJECT_ID);
     let recorded: Option<u64> = std::fs::read_to_string(&id_file)
         .ok()
         .and_then(|s| s.trim().parse().ok());
     match (Capture::pins_complete(dir), recorded) {
-        (true, Some(recorded)) if recorded == id && Capture::current_pins(dir) => {
+        // At `shells` the recording hooks are detached, which only programs loaded here can be.
+        (true, Some(recorded))
+            if recorded == id
+                && Capture::current_pins(dir)
+                && ttx_bpf::loader::starts_at() != Level::Shells =>
+        {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
@@ -2053,6 +2067,68 @@ fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<PinsLock> {
         );
     }
     Ok(PinsLock(file))
+}
+
+/// Put a level, and whether terminals may be typed into, in force and save them.
+fn apply_level(
+    req: &server::LevelRequest,
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &SharedLive,
+    settings: &Mutex<settings::Settings>,
+    storage: &Mutex<ttx_api::v1::StorageStatus>,
+) -> anyhow::Result<server::LevelState> {
+    let was = settings
+        .lock()
+        .map_err(|_| anyhow::anyhow!("settings poisoned"))?
+        .level;
+    // The kernel and the store first, the settings locked only to write: a reader waits on
+    // nothing slow.
+    let moved = req.level.map(|level| {
+        let result = cap.set_level(level);
+        (level, result, cap.detached())
+    });
+    let mut s = settings
+        .lock()
+        .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
+    if let Some((level, result, detached)) = moved {
+        s.detached = detached;
+        result.context("set the level in the kernel")?;
+        store.record_commands = level == Level::Pipes;
+        if level == Level::Shells {
+            // Nothing followed is heard from again, nor any exit: what each command has is
+            // kept as cut, and the runs' processes are forgotten.
+            if let Some(piped) = store.runs.piped.as_mut() {
+                piped.stop(health::unix_ns());
+            }
+            store.runs.interrupt();
+        } else if was == Level::Shells {
+            // Processes came and went unseen meanwhile: what is running is read again.
+            drop(s);
+            {
+                let mut live = lock(live)?;
+                live.lose_metadata(monotonic_ns());
+                live.census(Path::new("/proc"));
+            }
+            s = settings
+                .lock()
+                .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
+        }
+        s.level = level;
+    }
+    if let Some(input) = req.input {
+        s.input = input;
+    }
+    s.save().context("in force, but not saved past a restart")?;
+    if let Ok(mut status) = storage.lock() {
+        status.level = s.level.name().to_owned();
+        status.input = s.input;
+    }
+    Ok(server::LevelState {
+        level: s.level,
+        input: s.input,
+        detached: s.detached,
+    })
 }
 
 fn lock(live: &SharedLive) -> anyhow::Result<std::sync::MutexGuard<'_, Live>> {

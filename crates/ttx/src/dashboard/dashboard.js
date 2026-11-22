@@ -291,6 +291,7 @@ function renderStorage(storage) {
   if (!dirty && !busy) fill();
   byId("limit-fields").disabled = !manageRetention;
   byId("retention-scope").hidden = manageRetention;
+  showLevel();
 
 }
 
@@ -2709,6 +2710,45 @@ window.addEventListener("pageshow", (event) => { if (event.persisted) connect();
 new ResizeObserver(([entry]) => document.documentElement.style.setProperty("--header-offset", `${entry.target.offsetHeight}px`))
   .observe(document.querySelector(".app-header"));
 if (key) connect(); else offerKey();
+// What is recorded, as the daemon has it, until the viewer changes the form.
+let levelDirty = false;
+function showLevel() {
+  if (!levelDirty && latest?.level) {
+    for (const choice of document.querySelectorAll('#level-form [name="level"]')) choice.checked = choice.value === latest.level;
+    byId("level-input").checked = !!latest.input;
+  }
+  byId("level-fields").disabled = !manageRetention;
+  byId("level-scope").hidden = manageRetention;
+  const picked = document.querySelector('#level-form [name="level"]:checked')?.value;
+  byId("level-save").disabled = !levelDirty || !picked;
+}
+byId("level-form").addEventListener("change", () => { levelDirty = true; showLevel(); });
+byId("level-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!manageRetention || byId("level-save").disabled) return;
+  const result = byId("level-result");
+  result.classList.remove("error");
+  byId("level-save").disabled = true;
+  try {
+    const reply = await api("/api/level", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // Typing is asked about only when it changed: a daemon that cannot type refuses it.
+      body: JSON.stringify({
+        level: document.querySelector('#level-form [name="level"]:checked').value,
+        ...(byId("level-input").checked !== !!latest.input ? { input: byId("level-input").checked } : {}),
+      }),
+    });
+    levelDirty = false;
+    result.textContent = reply.notes.join(". ") + ".";
+  } catch (error) {
+    result.classList.add("error");
+    result.textContent = error.message;
+  } finally {
+    await refresh();
+    showLevel();
+  }
+});
 byId("retention").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!manageRetention || save.disabled || busy) return;

@@ -330,6 +330,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/passkey/enrol", post(enrol_finish))
         .route("/api/logout", post(end_login))
         .route("/api/retention", post(retention))
+        .route("/api/level", post(level))
         .route("/api/label", post(label))
         .route("/api/send", post(send))
         .layer(DefaultBodyLimit::max(4096))
@@ -1112,6 +1113,40 @@ async fn retention(Json(form): Json<Value>) -> Reply {
     Ok(Json(crate::client::storage_json(res.into_inner())))
 }
 
+/// Set what is recorded, and whether terminals may be typed into: a managing sign-in's to do,
+/// as retention is.
+async fn level(Json(form): Json<Value>) -> Reply {
+    let request = ttx_api::v1::SetLevelRequest {
+        level: Some(
+            form["level"]
+                .as_str()
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid level".to_owned()))?
+                .to_owned(),
+        ),
+        input: form["input"].as_bool(),
+    };
+    let mut daemon = tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let reply = daemon
+        .set_level(request)
+        .await
+        .map_err(|e| {
+            let status = match e.code() {
+                tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                tonic::Code::FailedPrecondition => StatusCode::CONFLICT,
+                tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (status, e.message().to_owned())
+        })?
+        .into_inner();
+    Ok(Json(json!({
+        "level": reply.level, "input": reply.input, "detached": reply.detached, "notes": reply.notes,
+    })))
+}
+
 /// Type one line, or part of one, into the terminal this session has leave
 /// to type into. Plain text only: the page offers return as its own choice.
 async fn send(
@@ -1309,6 +1344,14 @@ mod tests {
             (
                 "127.0.0.1:3000",
                 "/api/retention",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            // What is recorded is a managing sign-in's to change, as retention is.
+            (
+                "127.0.0.1:3000",
+                "/api/level",
                 &monitor,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::FORBIDDEN,

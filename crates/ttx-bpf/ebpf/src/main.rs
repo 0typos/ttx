@@ -26,7 +26,7 @@ use aya_ebpf::{
         bpf_probe_read_kernel_buf, bpf_probe_read_user, bpf_probe_read_user_buf, generated,
     },
     macros::{fentry, fexit, map, tracepoint},
-    maps::{HashMap, LruHashMap, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
@@ -103,10 +103,20 @@ static OFF_MM_ARG_END: u32 = 0;
 /// daemon found none, and then no argument is read.
 #[unsafe(no_mangle)]
 static USER_SLICE: u64 = 0;
-/// Nonzero: what recorded commands write to their standard output and error is followed
-/// (`--record-command-output`).
-#[unsafe(no_mangle)]
-static CAPTURE_OUTPUT: u8 = 0;
+
+/// What is recorded, as the daemon sets it while the programs run ([`LEVEL_PTYS`],
+/// [`LEVEL_PIPES`]; 0, only `ttx shell` sessions, which the kernel takes no part in).
+#[map]
+static SETTINGS: Array<u64> = Array::with_max_entries(1, 0);
+/// Every terminal's output.
+const LEVEL_PTYS: u64 = 1;
+/// That, and what commands without a terminal are started with and write.
+const LEVEL_PIPES: u64 = 2;
+
+#[inline(always)]
+fn level() -> u64 {
+    SETTINGS.get(0).copied().unwrap_or(0)
+}
 
 #[unsafe(no_mangle)]
 static OFF_TASK_SIGNAL: u32 = 0;
@@ -464,6 +474,11 @@ struct Out {
 /// opened since is not. Charges the write to that destination's budget.
 #[inline(always)]
 fn followed(fd: u32, ret: u64) -> Option<Out> {
+    // Below `ptys` nothing is followed (programs taken over cannot be detached); between it
+    // and `pipes`, what was followed already is, to its end.
+    if level() < LEVEL_PTYS {
+        return None;
+    }
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let cmd = unsafe { CMD_OF.get(&tgid) }.copied()?;
     let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
@@ -673,7 +688,7 @@ pub fn on_vfs_splice_read(ctx: FExitContext) -> u32 {
 
 #[inline(always)]
 fn splice_read_entry(pipe: *const u8) -> u32 {
-    if unsafe { read_volatile(&CAPTURE_OUTPUT) } == 0 {
+    if level() < LEVEL_PTYS {
         return 0;
     }
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -778,7 +793,7 @@ fn send_spliced(out: &Out, pipe: *const u8, from: u32) {
 /// flight writes, for [`on_splice_read`], when its task is a recorded command's.
 #[inline(always)]
 fn splice_to(out: u64) {
-    if unsafe { read_volatile(&CAPTURE_OUTPUT) } == 0 {
+    if level() < LEVEL_PTYS {
         return;
     }
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -960,6 +975,9 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
 // ssize_t pty_write(struct tty_struct *tty, const u8 *buf, size_t c)
 #[fentry(function = "pty_write")]
 pub fn on_pty_write(ctx: FEntryContext) -> u32 {
+    if level() < LEVEL_PTYS {
+        return 0;
+    }
     stat(STAT_PTY_CALLS);
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
@@ -1157,6 +1175,15 @@ macro_rules! meta_init {
 
 #[tracepoint(category = "sched", name = "sched_process_exec")]
 pub fn on_exec(_ctx: TracePointContext) -> u32 {
+    // Attached at every level: what it marks is what keeps a level raised again right. At
+    // `pipes` reading the arguments marks the same.
+    let level = level();
+    if level < LEVEL_PIPES {
+        mark_at_exec();
+    }
+    if level < LEVEL_PTYS {
+        return 0;
+    }
     stat(STAT_EXEC);
     // No event for a private process, and then no arguments either.
     if let Some((entry, slot)) = meta_init!(META, KIND_EXEC) {
@@ -1167,8 +1194,26 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
     0
 }
 
+/// What an exec marks whatever the level: a private tree's first process private, as the
+/// exec event does (it execs in place, private by its terminal alone until now), and one on a
+/// dark terminal dark, as reading its arguments does.
+#[inline(always)]
+fn mark_at_exec() {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let tty = current_task_info().tty_ptr;
+    if private_tty(tty) && PRIVATE_TASKS.insert(&tgid, &1, 0).is_err() {
+        stat(STAT_PRIVATE_FULL);
+    }
+    if tty != 0 && unsafe { UNTRACKED.get(&tty) }.is_some() {
+        let _ = DARK_TASKS.insert(&tgid, &1, 0);
+    }
+}
+
 /// Send what the current process, in a user's session, was just started with.
 fn arguments(ts_ns: u64) {
+    if level() < LEVEL_PIPES {
+        return;
+    }
     let slice = unsafe { read_volatile(&USER_SLICE) };
     // Level 1 of the hierarchy: `user.slice` itself, for everything beneath it.
     if slice == 0 || unsafe { generated::bpf_get_current_ancestor_cgroup_id(1) } != slice {
@@ -1243,7 +1288,7 @@ fn arguments(ts_ns: u64) {
         stat(STAT_ARGS_DROP);
         return;
     }
-    if !own && unsafe { read_volatile(&CAPTURE_OUTPUT) } != 0 {
+    if !own {
         follow(tgid, cid, &stdio, ts_ns);
     }
 }
@@ -1340,6 +1385,9 @@ pub fn on_exit(_ctx: TracePointContext) -> u32 {
     }
     stat(STAT_EXIT);
     end_out((pid_tgid >> 32) as u32);
+    if level() < LEVEL_PTYS {
+        return 0;
+    }
     if let Some((entry, _slot)) = meta_init!(META, KIND_EXIT) {
         entry.submit(0);
     }

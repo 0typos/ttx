@@ -75,8 +75,28 @@ starting the unit runs host-wide capture. The daemon also starts an
 adjacent `ttx` as the indexer when available, unless started with
 `--no-indexer`. Managed recording begins when you invoke `ttx shell`.
 The dashboard starts separately with `ttx dashboard`. Typing into
-observed terminals requires `ttxd --allow-input` and terminal-specific
-approval.
+observed terminals requires `sudo ttx level --input on` (or `ttxd
+--allow-input` at first start) and terminal-specific approval.
+
+### Choose what is recorded
+
+`ttx level` says what the daemon records, and `sudo ttx level <level>`
+changes it while it runs, as does the dashboard's Storage tab for a sign-in
+approved with `--manage-retention`:
+
+- `pipes`: every terminal, and the commands started without one with what
+  they write (below).
+- `ptys`: every terminal. The default.
+- `shells`: only `ttx shell` sessions, which record themselves. The kernel's
+  recording hooks are detached; the few that keep private and paused
+  terminals' processes marked stay, so a level raised again finds them right.
+
+`--input on|off` says whether terminals that are not a `ttx shell` may be
+typed into. What root sets outlasts a restart; `ttxd --level`,
+`--record-commands` (the same as `--level pipes`) and `--allow-input` set
+only the first. A terminal recorded across a time at `shells` has no mark
+where it was not; commands being followed when the level leaves `pipes`
+are kept to their end, and cut where it goes to `shells`.
 
 Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
 startup failures, and `sudo ttx storage` for retention status. If required
@@ -187,7 +207,7 @@ A terminal whose session leader is not yet a shell when it first speaks (an
 ssh login that prints a banner, `su`, `sudo`) records none, and so do
 private shells and recordings begun before this was built.
 
-Off unless the daemon is started with `--record-commands`: it then records
+At level `pipes` the daemon records
 the commands that are started without a terminal in a login user's session,
 as a coding agent starts its commands (a process with no controlling
 terminal that leads its session or its process group). For each it keeps
@@ -197,8 +217,7 @@ command's standard output and standard error pointed as it started (a file
 and its path, a pipe, a socket, a device, or closed, and whether the two
 were one), which the dashboard shows as **Output went to**.
 
-With `--record-command-output` as well, what each such command writes there
-is kept, when it is a file, a pipe or a socket: the first and last halves
+What each such command writes there is kept as well, when it is a file, a pipe or a socket: the first and last halves
 of `--output-max` bytes of each (default 256K), with a line where bytes in
 between were not kept, beside the run as `<cid>-<slot>.out`. A file on a
 local filesystem is read back at the command's end when the kernel did not
@@ -277,7 +296,7 @@ administrative capability on the host, and the proxy takes such input
 only from the daemon's own process.
 
 A terminal that is not a `ttx shell` is typed into by the daemon itself,
-and only when `ttxd` was started with `--allow-input`. The daemon opens the
+and only while root allows it (`sudo ttx level --input on`). The daemon opens the
 terminal through a process that holds it, has the kernel confirm which
 terminal that is before a byte is sent, refuses while a line is read
 without echo or while earlier input is unread, and refuses a terminal
