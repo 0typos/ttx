@@ -12,7 +12,9 @@
 //! events were lost, and when the daemon starts; the launcher's next command then opens
 //! another, which names the last where the same daemon sealed it. Every
 //! argument frame carries its launcher, so which directory a frame is in decides only what
-//! is expired and deleted together, never how commands are grouped.
+//! is expired and deleted together, never how commands are grouped. A command started by a
+//! command already on record joins that command's run: an agent's shell and what the shell
+//! starts are one run, the agent's.
 
 use std::collections::HashMap;
 use std::fs;
@@ -135,6 +137,12 @@ impl Runs {
         self.settle()?;
         let uid = self.owner(h.session_slice, h.uid);
         let mut key = (uid, h.ppid, h.parent_start_ns);
+        // Started by a command that is itself on record (the shell an agent ran, starting
+        // what its line says): one more command of that launcher's run, not a run of its own
+        // per shell. The frame still names its parent.
+        if let Some(of) = self.commands.get(&h.ppid).filter(|of| of.0 == uid) {
+            key = *of;
+        }
         // A launcher that cannot be told from another of its number, or one too many for
         // this user, shares the user's catch-all: its frames still say whose commands they are.
         let crowded = !self.open.contains_key(&key)
@@ -567,6 +575,39 @@ mod tests {
         runs.args(time(4), &h, b"", false, None).expect("args");
         assert_eq!(run_dirs(root.path(), 1000).len(), 4);
         assert!(!open.join(CLOSED).exists());
+    }
+
+    #[test]
+    fn what_a_recorded_command_starts_joins_that_commands_run() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        // An agent (5) starts a shell (10), which starts a build (11), which starts a tool (12).
+        for (tgid, ppid, start) in [(10, 5, 77), (11, 10, 500), (12, 11, 600)] {
+            runs.args(
+                time(u64::from(tgid)),
+                &header(tgid, ppid, start),
+                b"",
+                false,
+                None,
+            )
+            .expect("args");
+        }
+        // Once the shell has exited, what was its child is a launcher like any other.
+        runs.exit(time(20), &process(10), 0).expect("exit");
+        runs.args(time(21), &header(13, 10, 500), b"", false, None)
+            .expect("args");
+        runs.sync().expect("sync");
+        assert_eq!(run_dirs(root.path(), 1000).len(), 2);
+        let agents = frames(&runs_of(root.path(), 1000, (5, 77))[0]);
+        let parents: Vec<(u32, u32)> = agents
+            .iter()
+            .filter_map(|body| match body {
+                Body::Args(a) => Some((a.tgid, a.ppid)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(parents, [(10, 5), (11, 10), (12, 11)]);
+        assert_eq!(runs_of(root.path(), 1000, (10, 500)).len(), 1);
     }
 
     #[test]
