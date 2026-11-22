@@ -522,6 +522,7 @@ fn commands_store(args: &[String]) -> anyhow::Result<()> {
                 principal: c.principal,
                 pid: c.pid,
                 ppid: c.ppid,
+                stdio: c.stdio,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1152,6 +1153,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
                     output,
                     pid: c.pid,
                     ppid: c.ppid,
+                    stdio: c.stdio.map(cut),
                 })
             })
             .collect::<Result<_, ttx_index::Error>>()?,
@@ -1374,6 +1376,35 @@ pub(crate) struct Session {
     /// A run, which the daemon alone writes: only there is an argument frame a command.
     /// A proxy's spool is its user's to shape, and what it says the kernel saw is not taken.
     run: bool,
+}
+
+/// Where a run's command sent its output, in words: `stdout: file "/tmp/out" (appending) ·
+/// stderr: same`. Nothing where the record does not say.
+pub(crate) fn stdio_words(stdio: &[v1::Stdio]) -> Option<String> {
+    use v1::stdio::Kind;
+    let told: Vec<String> = stdio
+        .iter()
+        .map(|one| {
+            let name = if one.fd == 2 { "stderr" } else { "stdout" };
+            let to = match one.kind() {
+                _ if one.same_as_fd1 => "same".to_owned(),
+                Kind::File if one.path.is_empty() => "file".to_owned(),
+                // Quoted: a name is its owner's to choose, and is not to read as the rest of the line.
+                Kind::File => format!("file {:?}", one.path),
+                Kind::Pipe => "pipe".to_owned(),
+                Kind::Socket => "socket".to_owned(),
+                Kind::Char => "device".to_owned(),
+                Kind::Closed => "closed".to_owned(),
+                Kind::Other => "other".to_owned(),
+            };
+            let appending = one.append && !one.same_as_fd1 && one.kind() == Kind::File;
+            format!(
+                "{name}: {to}{}",
+                if appending { " (appending)" } else { "" }
+            )
+        })
+        .collect();
+    (!told.is_empty()).then(|| told.join(" · "))
 }
 
 impl Session {
@@ -1608,7 +1639,14 @@ impl Session {
             }
             // A run: a command started without a terminal, as the kernel saw it started.
             Some(Body::Args(a)) if self.run => {
-                deriver.launched(coord(0), at, (a.tgid, a.ppid), &a.argv, &a.cwd);
+                deriver.launched(
+                    coord(0),
+                    at,
+                    (a.tgid, a.ppid),
+                    &a.argv,
+                    &a.cwd,
+                    stdio_words(&a.stdio),
+                );
             }
             Some(Body::Input(i)) => {
                 // Typed for someone by a proxy's queue or by the daemon: theirs, not the keyboard's.

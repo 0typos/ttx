@@ -33,7 +33,7 @@ pub enum Error {
     CommandCursorExpired,
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS commands (
     rule_version INTEGER NOT NULL,
     principal TEXT,
     pid INTEGER,
-    ppid INTEGER
+    ppid INTEGER,
+    stdio TEXT
 );
 CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
 CREATE TABLE IF NOT EXISTS command_output_bounds (
@@ -191,6 +192,8 @@ pub struct CommandRow {
     /// A run's command: the process it was and the one that started it.
     pub pid: Option<u32>,
     pub ppid: Option<u32>,
+    /// A run's command: where its output pointed, in words.
+    pub stdio: Option<String>,
 }
 
 /// Metadata predicates applied together before limiting authorized commands.
@@ -307,8 +310,8 @@ impl Index {
             tx.execute(
                 "INSERT INTO commands(id, terminal, start_segment, start_offset,
                     start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
-                    rule_version, principal, pid, ppid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    rule_version, principal, pid, ppid, stdio)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     c.id.to_bytes().as_slice(),
                     terminal,
@@ -326,6 +329,7 @@ impl Index {
                     c.principal,
                     c.pid,
                     c.ppid,
+                    c.stdio,
                 ],
             )?;
             if let Some(bounds) = c.output {
@@ -572,7 +576,8 @@ impl Index {
             ""
         };
         let sql = format!(
-            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal, pid, ppid
+            "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal, pid, ppid,
+                    stdio
              FROM commands cmd
              WHERE (:text = '' OR instr(lower(text), lower(:text)) > 0)
                AND (:id IS NULL OR id = :id)
@@ -607,6 +612,7 @@ impl Index {
                     principal: r.get(8)?,
                     pid: r.get(9)?,
                     ppid: r.get(10)?,
+                    stdio: r.get(11)?,
                 })
             },
         )?;
@@ -911,6 +917,7 @@ mod tests {
             principal: None,
             pid: None,
             ppid: None,
+            stdio: None,
         };
         let d = Derived {
             chunks: vec![
@@ -1007,6 +1014,7 @@ mod tests {
                 principal: Some("tester".into()),
                 pid: None,
                 ppid: None,
+                stdio: None,
             };
             idx.replace(
                 key,
@@ -1060,6 +1068,7 @@ mod tests {
                     principal: None,
                     pid: None,
                     ppid: None,
+                    stdio: None,
                 })
                 .collect();
             idx.replace(
@@ -1110,6 +1119,7 @@ mod tests {
             principal: Some(principal.into()),
             pid: None,
             ppid: None,
+            stdio: None,
         };
         let wanted = command(10, Some(0), "/src", "worker", Some(20));
         let wanted_id = wanted.id.to_bytes();
@@ -1185,6 +1195,7 @@ mod tests {
             principal: None,
             pid: None,
             ppid: None,
+            stdio: None,
         };
         let snapshot = |at, text: &str| {
             (

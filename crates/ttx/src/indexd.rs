@@ -847,6 +847,8 @@ mod tests {
     #[test]
     fn a_runs_commands_are_indexed_overlap_and_survive_its_raw_and_the_index() {
         use ttx_frame::v1::{self, frame::Body};
+        // Where every command here sent its output, as the index words it.
+        const TO: &str = "stdout: file \"/work/out\" (appending) · stderr: same";
         let data = tempfile::tempdir().expect("tempdir");
         let run = Id::now();
         let dir = data.path().join("runs/1000").join(run.to_string());
@@ -872,6 +874,21 @@ mod tests {
                 leader: true,
                 uid: 1000,
                 ppid,
+                stdio: vec![
+                    v1::Stdio {
+                        fd: 1,
+                        kind: v1::stdio::Kind::File.into(),
+                        path: "/work/out".into(),
+                        append: true,
+                        ..Default::default()
+                    },
+                    v1::Stdio {
+                        fd: 2,
+                        kind: v1::stdio::Kind::File.into(),
+                        same_as_fd1: true,
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             })
         };
@@ -934,7 +951,7 @@ mod tests {
                         c.end_ns.map(|ns| ns / S),
                         c.cwd,
                         c.method,
-                        (c.pid, c.ppid),
+                        (c.pid, c.ppid, c.stdio.as_deref() == Some(TO)),
                     )
                 })
                 .collect();
@@ -952,7 +969,7 @@ mod tests {
                 Some(6),
                 text("/work"),
                 "kernel-argv".to_owned(),
-                (Some(10), Some(5)),
+                (Some(10), Some(5), true),
             ),
             (
                 3,
@@ -961,7 +978,7 @@ mod tests {
                 Some(5),
                 text("/work"),
                 "kernel-argv".to_owned(),
-                (Some(11), Some(10)),
+                (Some(11), Some(10), true),
             ),
             (
                 7,
@@ -970,7 +987,7 @@ mod tests {
                 None,
                 text("/work"),
                 "kernel-argv".to_owned(),
-                (Some(12), Some(5)),
+                (Some(12), Some(5), true),
             ),
         ];
         assert_eq!(rows(&idx), want);

@@ -89,6 +89,36 @@ message Args {
   uint32 pgid = 9;
   uint32 sid = 10;
   uint64 parent_start_ns = 11;
+  // The kernel's time of this exec: a process that goes on to exec another program has
+  // another frame with another.
+  uint64 cid = 12;
+  // Where its standard output and standard error pointed as it started; none where the
+  // kernel could not say.
+  repeated Stdio stdio = 13;
+}
+
+// Where one of a command's output descriptors pointed.
+message Stdio {
+  enum Kind {
+    OTHER = 0;
+    FILE = 1;
+    PIPE = 2;
+    SOCKET = 3;
+    CHAR = 4;
+    CLOSED = 5;
+  }
+  // 1 (standard output) or 2 (standard error).
+  uint32 fd = 1;
+  Kind kind = 2;
+  uint64 ino = 3;
+  uint32 fs_magic = 4;
+  // A file's path as the process had it, while it was there to ask and still the same file.
+  string path = 5;
+  bool append = 6;
+  // Where its next write would land.
+  uint64 start = 7;
+  // On descriptor 2: it is the same open file as descriptor 1 (`2>&1`).
+  bool same_as_fd1 = 8;
 }
 
 // Who an observed terminal belonged to, written when its tty object is
@@ -172,6 +202,8 @@ message DerivedCommand {
   // A run's command: the process it was and the one that started it.
   optional uint32 pid = 16;
   optional uint32 ppid = 17;
+  // A run's command: where its output pointed as it started, in words.
+  optional string stdio = 18;
 }
 
 // The task that made a driver write.

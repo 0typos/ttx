@@ -33,7 +33,7 @@ use ttx_bpf_event::{
     PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR,
     STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS,
     STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, STAT_PTY_CALLS,
-    STAT_RELEASE, STAT_UNTRACKED, TIOCGPGRP, TIOCSPGRP,
+    STAT_RELEASE, STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -66,6 +66,32 @@ static OFF_TASK_START_BOOTTIME: u32 = 0;
 static OFF_TASK_GROUP_LEADER: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_MM: u32 = 0;
+// Where a command's descriptors point. Optional as a set: with `OFF_TASK_FILES` left at 0
+// (a kernel without one of these members) nothing is read and every fact is zero.
+#[unsafe(no_mangle)]
+static OFF_TASK_FILES: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_FILES_FDT: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_FDT_MAX: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_FDT_FD: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_FILE_INODE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_FILE_FLAGS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_FILE_POS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_INODE_MODE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_INODE_SB: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_INODE_INO: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_INODE_SIZE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SB_MAGIC: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_MM_ARG_START: u32 = 0;
 #[unsafe(no_mangle)]
@@ -600,8 +626,19 @@ fn arguments(ts_ns: u64) {
     if parent_tty != 0 && unsafe { UNTRACKED.get(&parent_tty) }.is_some() {
         return;
     }
+    // Where its output goes: the open files behind descriptors 1 and 2 as it starts.
+    let mut stdio = [0u64; 2];
+    if off(&OFF_TASK_FILES) != 0 {
+        let files: *const u8 = kread(task, off(&OFF_TASK_FILES), 0u64) as usize as *const u8;
+        let fdt: *const u8 = kread(files, off(&OFF_FILES_FDT), 0u64) as usize as *const u8;
+        if kread(fdt, off(&OFF_FDT_MAX), 0u32) > 2 {
+            let fd: *const u8 = kread(fdt, off(&OFF_FDT_FD), 0u64) as usize as *const u8;
+            stdio = [kread(fd, 8, 0u64), kread(fd, 16, 0u64)];
+        }
+    }
     let total = (end - start).min(u64::from(u32::MAX)) as u32;
     let m = ArgsMeta {
+        stdio,
         ts_ns,
         pid_tgid,
         total,
@@ -622,8 +659,33 @@ fn arguments(ts_ns: u64) {
     }
 }
 
+/// Say where one open file leads, straight into the event: every byte of the fact is
+/// written, zero where the file is none or a read faults.
+#[inline(never)]
+fn fill_fact(file: *const u8, out: *mut StdioFact) {
+    // `O_APPEND`, the same on every architecture this is built for.
+    const O_APPEND: u32 = 0o2000;
+    let inode: *const u8 = kread(file, off(&OFF_FILE_INODE), 0u64) as usize as *const u8;
+    let sb: *const u8 = kread(inode, off(&OFF_INODE_SB), 0u64) as usize as *const u8;
+    let append = kread(file, off(&OFF_FILE_FLAGS), 0u32) & O_APPEND != 0;
+    let start: u64 = if append {
+        kread(inode, off(&OFF_INODE_SIZE), 0u64)
+    } else {
+        kread(file, off(&OFF_FILE_POS), 0u64)
+    };
+    unsafe {
+        (&raw mut (*out).file).write(file as u64);
+        (&raw mut (*out).ino).write(kread(inode, off(&OFF_INODE_INO), 0u64));
+        (&raw mut (*out).start).write(start);
+        (&raw mut (*out).magic).write(kread(sb, off(&OFF_SB_MAGIC), 0u64) as u32);
+        (&raw mut (*out).mode).write(kread(inode, off(&OFF_INODE_MODE), 0u16));
+        (&raw mut (*out).flags).write(if append { STDIO_APPEND } else { 0 });
+    }
+}
+
 /// What an argument event says besides the arguments.
 struct ArgsMeta {
+    stdio: [u64; 2],
     ts_ns: u64,
     pid_tgid: u64,
     total: u32,
@@ -664,6 +726,10 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
         (&raw mut (*h).parent_start_ns).write(m.parent_start_ns);
         (&raw mut (*h).parent_tty).write(m.parent_tty);
         (&raw mut (*h).session_slice).write(m.session_slice);
+        (&raw mut (*h).cid).write(m.ts_ns);
+        let facts = (&raw mut (*h).stdio).cast::<StdioFact>();
+        fill_fact(m.stdio[0] as usize as *const u8, facts);
+        fill_fact(m.stdio[1] as usize as *const u8, facts.add(1));
         let data = (&raw mut (*slot).data).cast::<u8>();
         let dst = core::slice::from_raw_parts_mut(data, len as usize);
         if bpf_probe_read_user_buf(src, dst).is_err() {

@@ -2237,6 +2237,8 @@ mod tests {
             parent_start_ns: 99,
             parent_tty: 0,
             session_slice: 0,
+            cid: 5,
+            stdio: Default::default(),
         };
         // Off, as it is unless asked for, nothing is kept of it.
         store.args(&header, area, false, &mut w).expect("args");

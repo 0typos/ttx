@@ -150,7 +150,29 @@ pub struct ByteEvent<const N: usize> {
 pub const ARGS_LARGE: usize = 4096;
 
 /// The layout of [`ArgsHeader`], which is this ring's alone and changes apart from the rest.
-pub const ARGS_VERSION: u32 = 2;
+pub const ARGS_VERSION: u32 = 3;
+
+/// Where a descriptor of a command pointed as it started: the open file behind it. All
+/// zero where the descriptor was closed or could not be read.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StdioFact {
+    /// The kernel's open-file object: two descriptors with the same one are one open file
+    /// (`2>&1`).
+    pub file: u64,
+    pub ino: u64,
+    /// Where the next write lands: the file's size if it appends, else its position.
+    pub start: u64,
+    /// The filesystem's magic number.
+    pub magic: u32,
+    /// The inode's mode: its type bits say file, pipe, socket or device.
+    pub mode: u16,
+    /// [`STDIO_APPEND`].
+    pub flags: u16,
+}
+
+/// [`StdioFact::flags`]: the file was opened to append.
+pub const STDIO_APPEND: u16 = 1;
 
 /// What a command was started with: the head of its argument area, the arguments as the
 /// kernel laid them out, each ended by a NUL. Sent beside the exec event of a process in a
@@ -186,7 +208,15 @@ pub struct ArgsHeader {
     /// The cgroup two levels down (`user-<uid>.slice`): whose login session it ran in, which
     /// a `sudo` inside it does not change.
     pub session_slice: u64,
+    /// This exec's own time again, for telling one command's output from another's: a
+    /// process that goes on to exec another program sends another event with another.
+    pub cid: u64,
+    /// Where descriptors 1 and 2 pointed.
+    pub stdio: [StdioFact; 2],
 }
+
+// The ring carries it as bytes: no hole, and a size the daemon and the object agree on.
+const _: () = assert!(size_of::<ArgsHeader>() == 144 && size_of::<StdioFact>() == 32);
 
 /// An argument event of payload class `N` ([`ARGS_LARGE`]).
 #[repr(C)]

@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ttx_bpf_event::ArgsHeader;
+use ttx_bpf_event::{ArgsHeader, STDIO_APPEND, StdioFact};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
@@ -237,12 +237,15 @@ impl Runs {
             .flatten()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let stdio = stdio(h, fresh);
         let run = self.open.get_mut(&key).expect("opened above");
         append(
             run,
             &v1::Frame {
                 time: Some(time),
                 body: Some(Body::Args(v1::Args {
+                    cid: h.cid,
+                    stdio,
                     pid: h.pid,
                     tgid: h.tgid,
                     argv: ttx_api::arguments(area, h.total > h.len),
@@ -395,6 +398,76 @@ impl Runs {
     }
 }
 
+/// The path of the regular file with inode number `ino` that `link` (a descriptor's entry
+/// under `/proc`) leads to. The file is held by name only, once, and asked nothing that
+/// its filesystem must answer: this runs where every terminal is drained, and the
+/// filesystem is of the recorded user's choosing.
+fn named(link: &str, ino: u64) -> Option<String> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(link)
+        .ok()?;
+    // SAFETY: statx fills plain data, for a descriptor that is open and an empty path.
+    let known = unsafe {
+        let mut stat: libc::statx = std::mem::zeroed();
+        libc::statx(
+            held.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_TYPE | libc::STATX_INO,
+            &mut stat,
+        ) == 0
+            && u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG
+            && stat.stx_ino == ino
+    };
+    let path = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
+    known.then(|| {
+        path.to_string_lossy()
+            .chars()
+            .filter(|c| !ttx_api::hidden(*c))
+            .collect()
+    })
+}
+
+/// Where a command's standard output and error pointed, from the kernel's facts: none
+/// where the kernel sent none. A file's path is asked of the process while it is `fresh`,
+/// and kept only if what that path leads to is still the file the kernel named.
+fn stdio(h: &ArgsHeader, fresh: bool) -> Vec<v1::Stdio> {
+    use v1::stdio::Kind;
+    if h.stdio.iter().all(|fact| *fact == StdioFact::default()) {
+        return Vec::new();
+    }
+    (1u32..)
+        .zip(h.stdio)
+        .map(|(fd, fact)| {
+            let kind = match u32::from(fact.mode) & libc::S_IFMT {
+                _ if fact.file == 0 => Kind::Closed,
+                libc::S_IFREG => Kind::File,
+                libc::S_IFIFO => Kind::Pipe,
+                libc::S_IFSOCK => Kind::Socket,
+                libc::S_IFCHR => Kind::Char,
+                _ => Kind::Other,
+            };
+            let path = (fresh && kind == Kind::File)
+                .then(|| named(&format!("/proc/{}/fd/{fd}", h.tgid), fact.ino))
+                .flatten()
+                .unwrap_or_default();
+            v1::Stdio {
+                fd,
+                kind: kind.into(),
+                ino: fact.ino,
+                fs_magic: fact.magic,
+                path,
+                append: fact.flags & STDIO_APPEND != 0,
+                start: fact.start,
+                same_as_fd1: fd == 2 && fact.file != 0 && fact.file == h.stdio[0].file,
+            }
+        })
+        .collect()
+}
+
 fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<()> {
     let payload = ttx_frame::encode(frame);
     run.segment
@@ -440,6 +513,8 @@ mod tests {
             parent_start_ns,
             parent_tty: 0,
             session_slice: 0,
+            cid: 0,
+            stdio: [StdioFact::default(); 2],
         }
     }
 
@@ -657,6 +732,47 @@ mod tests {
             fs::read_to_string(both[0].join(LAUNCHER)).expect("launcher"),
             "5\n\n"
         );
+    }
+
+    #[test]
+    fn where_output_went_is_told_by_kind_and_a_file_by_its_path() {
+        use std::os::unix::fs::MetadataExt;
+        let out = tempfile::NamedTempFile::new().expect("file");
+        let meta = out.as_file().metadata().expect("stat");
+        // Descriptors of this very process: its own entry under /proc is what is asked.
+        let fact = |mode: u32, ino: u64| StdioFact {
+            file: 0xf00,
+            ino,
+            start: 7,
+            magic: 1,
+            mode: mode as u16,
+            flags: STDIO_APPEND,
+        };
+        let mut h = header(std::process::id(), 5, 77);
+        h.stdio = [fact(libc::S_IFIFO, 3), fact(libc::S_IFIFO, 3)];
+        let told = stdio(&h, false);
+        assert_eq!(told.len(), 2);
+        assert_eq!((told[0].fd, told[0].kind()), (1, v1::stdio::Kind::Pipe));
+        assert!(told[1].same_as_fd1 && told[0].append && told[0].start == 7);
+        // A closed descriptor is said to be closed; no fact at all says nothing.
+        h.stdio = [StdioFact::default(); 2];
+        assert!(stdio(&h, false).is_empty());
+        h.stdio[1] = fact(libc::S_IFSOCK, 4);
+        let told = stdio(&h, false);
+        assert_eq!(
+            (told[0].kind(), told[1].kind()),
+            (v1::stdio::Kind::Closed, v1::stdio::Kind::Socket)
+        );
+        // A path is kept only for the file the kernel named: this process's descriptor 1 is
+        // not `out`, so asking by that inode keeps none.
+        h.stdio = [fact(libc::S_IFREG, meta.ino()), StdioFact::default()];
+        assert_eq!(stdio(&h, true)[0].path, "");
+        // Asked through the descriptor that is the file, its path is kept; by another
+        // number, as when the descriptor was since pointed elsewhere, it is not.
+        use std::os::fd::AsRawFd;
+        let link = format!("/proc/self/fd/{}", out.as_file().as_raw_fd());
+        assert_eq!(named(&link, meta.ino()).as_deref(), out.path().to_str());
+        assert_eq!(named(&link, meta.ino() + 1), None);
     }
 
     #[test]

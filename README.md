@@ -186,7 +186,11 @@ the commands that are started without a terminal in a login user's session,
 as a coding agent starts its commands (a process with no controlling
 terminal that leads its session or its process group). For each it keeps
 what it was started with (its arguments), its user, the directory it ran
-in, and its exit, with which process launched it. These are kept per login
+in, and its exit, with which process launched it. It also notes where the
+command's standard output and standard error pointed as it started (a file
+and its path, a pipe, a socket, a device, or closed, and whether the two
+were one), which the dashboard shows as **Output went to**; nothing of what
+was written there is kept. These are kept per login
 user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx dump` prints a run's
 segment; remove a run with `ttx delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with

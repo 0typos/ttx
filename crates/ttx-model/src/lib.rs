@@ -184,6 +184,9 @@ pub struct Command {
     /// source program started, directly or through a shell it ran, is told by these.
     pub pid: Option<u32>,
     pub ppid: Option<u32>,
+    /// For a run's command: where its standard output and error pointed as it started,
+    /// in words (`stdout: file "/tmp/out" · stderr: same`).
+    pub stdio: Option<String>,
 }
 
 /// Feed one terminal's evidence in order; take the records at the end.
@@ -412,6 +415,7 @@ impl Deriver {
                     principal: sub.and_then(|s| s.principal.clone()),
                     pid: None,
                     ppid: None,
+                    stdio: None,
                 });
             }
             Mark::Finished { exit } => {
@@ -473,6 +477,7 @@ impl Deriver {
             principal: self.queued_by.take(),
             pid: None,
             ppid: None,
+            stdio: None,
         });
     }
 
@@ -486,6 +491,7 @@ impl Deriver {
         (tgid, ppid): (u32, u32),
         argv: &[String],
         cwd: &str,
+        stdio: Option<String>,
     ) {
         if argv.is_empty() || self.running.contains_key(&tgid) {
             return;
@@ -505,6 +511,7 @@ impl Deriver {
             principal: None,
             pid: Some(tgid),
             ppid: Some(ppid),
+            stdio,
         });
     }
 
@@ -593,6 +600,7 @@ impl Deriver {
             principal: self.submissions[i].principal.clone(),
             pid: None,
             ppid: None,
+            stdio: None,
         });
     }
 
@@ -736,6 +744,7 @@ impl Deriver {
                     principal: sub.principal.clone(),
                     pid: None,
                     ppid: None,
+                    stdio: None,
                 };
                 let pos = self
                     .commands

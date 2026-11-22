@@ -237,6 +237,7 @@ impl TextLog {
                         .map_or_else(Vec::new, |range| range.last_witness.to_bytes().to_vec()),
                     pid: c.pid,
                     ppid: c.ppid,
+                    stdio: c.stdio.clone(),
                 }))?;
                 self.commands
                     .insert(c.id, (c.clone(), ttx_model::RULE_VERSION));
@@ -380,6 +381,7 @@ fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
         principal: c.principal.clone(),
         pid: c.pid,
         ppid: c.ppid,
+        stdio: c.stdio.clone(),
     })
 }
 
@@ -427,6 +429,7 @@ mod tests {
             principal: None,
             pid: None,
             ppid: None,
+            stdio: None,
         }
     }
 

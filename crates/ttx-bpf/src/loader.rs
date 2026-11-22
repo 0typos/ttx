@@ -78,6 +78,23 @@ pub const OFFSETS: [(&str, &str, &str); 22] = [
     ("OFF_PID_NUMBERS", "pid", "numbers"),
     ("OFF_UPID_NR", "upid", "nr"),
 ];
+/// Where a command's descriptors point: optional as a set, since the object reads none of
+/// them while `OFF_TASK_FILES` is left at 0.
+const STDIO_OFFSETS: [(&str, &str, &str); 12] = [
+    ("OFF_TASK_FILES", "task_struct", "files"),
+    ("OFF_FILES_FDT", "files_struct", "fdt"),
+    ("OFF_FDT_MAX", "fdtable", "max_fds"),
+    ("OFF_FDT_FD", "fdtable", "fd"),
+    ("OFF_FILE_INODE", "file", "f_inode"),
+    ("OFF_FILE_FLAGS", "file", "f_flags"),
+    ("OFF_FILE_POS", "file", "f_pos"),
+    ("OFF_INODE_MODE", "inode", "i_mode"),
+    ("OFF_INODE_SB", "inode", "i_sb"),
+    ("OFF_INODE_INO", "inode", "i_ino"),
+    ("OFF_INODE_SIZE", "inode", "i_size"),
+    ("OFF_SB_MAGIC", "super_block", "s_magic"),
+];
+
 const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
     ("OFF_INODE_UID", "inode", "i_uid"),
@@ -264,6 +281,14 @@ impl Capture {
         for ((global, _, _), off) in OWNER_OFFSETS.iter().zip(&owner_offsets) {
             if let Ok(off) = off {
                 loader.override_global(global, off, true);
+            }
+        }
+        let stdio_offsets = STDIO_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
+        if stdio_offsets.iter().all(Result::is_ok) {
+            for ((global, _, _), off) in STDIO_OFFSETS.iter().zip(&stdio_offsets) {
+                if let Ok(off) = off {
+                    loader.override_global(global, off, true);
+                }
             }
         }
         let user_slice = user_slice_id();

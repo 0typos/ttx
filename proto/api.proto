@@ -289,6 +289,8 @@ message StoreCommand {
   // A run's command: the process it was and the one that started it.
   optional uint32 pid = 11;
   optional uint32 ppid = 12;
+  // A run's command: where its output pointed as it started, in words.
+  optional string stdio = 13;
 }
 
 message ExportStoreRequest {

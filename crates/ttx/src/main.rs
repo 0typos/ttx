@@ -342,7 +342,7 @@ fn describe(frame: &v1::Frame) -> String {
             r.launcher_start_ns
         ),
         Some(Body::Args(a)) => format!(
-            "pid {}{} {:?}{}{}",
+            "pid {}{} {:?}{}{}{}",
             a.tgid,
             if a.leader { " leader" } else { "" },
             a.argv,
@@ -351,7 +351,12 @@ fn describe(frame: &v1::Frame) -> String {
                 String::new()
             } else {
                 format!(" in {}", client::clean(&a.cwd))
-            }
+            },
+            ingest::stdio_words(&a.stdio).map_or_else(String::new, |to| format!(
+                " [{} · inodes {:?}]",
+                client::clean(&to),
+                a.stdio.iter().map(|one| one.ino).collect::<Vec<_>>()
+            ))
         ),
         Some(Body::Exit(e)) => format!(
             "{} code {:#x} {}",

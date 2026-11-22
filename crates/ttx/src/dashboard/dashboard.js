@@ -1492,6 +1492,7 @@ function showFacts(panel) {
     ["Command id", item.id],
     ["Found by", item.method],
     ["Process", item.pid == null ? null : `pid ${item.pid}${item.ppid == null ? "" : `, started by pid ${item.ppid}`}`],
+    ["Output went to", item.stdio],
     ["Output", panel.source],
     ["Environment", item.method === "kernel-argv" ? null : env === undefined ? "Shown once this session's replay has loaded"
       : names.length ? `${count(names.length, "variable")} the shell started with` : "Not recorded for this session"],
