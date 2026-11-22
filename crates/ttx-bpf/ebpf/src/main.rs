@@ -649,8 +649,30 @@ fn destination(file: u64) -> (u64, u64) {
 // Every splice into a pipe fills it here, with the pipe locked: `splice` and `sendfile` into
 // a followed pipe, and the task's own pipe on the way to the file a `sendfile` or
 // `copy_file_range` writes ([`SPLICE_TO`]). Writes never see these bytes.
+// `do_splice_read` serves `splice(2)`; `vfs_splice_read`, the same in all but name, serves
+// `sendfile` and the task's own pipe. One may call the other: the depth takes the outermost.
 #[fentry(function = "do_splice_read")]
 pub fn on_splice_read_entry(ctx: FEntryContext) -> u32 {
+    splice_read_entry(ctx.arg(2))
+}
+
+#[fexit(function = "do_splice_read")]
+pub fn on_splice_read(ctx: FExitContext) -> u32 {
+    splice_read_exit(ctx.arg(2), ctx.arg(5))
+}
+
+#[fentry(function = "vfs_splice_read")]
+pub fn on_vfs_splice_read_entry(ctx: FEntryContext) -> u32 {
+    splice_read_entry(ctx.arg(2))
+}
+
+#[fexit(function = "vfs_splice_read")]
+pub fn on_vfs_splice_read(ctx: FExitContext) -> u32 {
+    splice_read_exit(ctx.arg(2), ctx.arg(5))
+}
+
+#[inline(always)]
+fn splice_read_entry(pipe: *const u8) -> u32 {
     if unsafe { read_volatile(&CAPTURE_OUTPUT) } == 0 {
         return 0;
     }
@@ -660,17 +682,14 @@ pub fn on_splice_read_entry(ctx: FEntryContext) -> u32 {
     }
     let at = match unsafe { SPLICE_AT.get(&pid_tgid) } {
         Some(at) => [at[0] + 1, at[1]],
-        None => {
-            let pipe: *const u8 = ctx.arg(2);
-            [1, kread(pipe, off(&OFF_PIPE_HEAD), 0u32)]
-        }
+        None => [1, kread(pipe, off(&OFF_PIPE_HEAD), 0u32)],
     };
     let _ = SPLICE_AT.insert(&pid_tgid, &at, 0);
     0
 }
 
-#[fexit(function = "do_splice_read")]
-pub fn on_splice_read(ctx: FExitContext) -> u32 {
+#[inline(always)]
+fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     let pid_tgid = bpf_get_current_pid_tgid();
     let Some(at) = (unsafe { SPLICE_AT.get(&pid_tgid) }.copied()) else {
         return 0;
@@ -680,7 +699,6 @@ pub fn on_splice_read(ctx: FExitContext) -> u32 {
         return 0;
     }
     let _ = SPLICE_AT.remove(&pid_tgid);
-    let ret: i64 = ctx.arg(5);
     if ret <= 0 {
         return 0;
     }
@@ -688,7 +706,6 @@ pub fn on_splice_read(ctx: FExitContext) -> u32 {
     let Some(cmd) = (unsafe { CMD_OF.get(&tgid) }.copied()) else {
         return 0;
     };
-    let pipe: *const u8 = ctx.arg(2);
     let into = |file: u64| {
         file != 0 && kread(file as usize as *const u8, off(&OFF_FILE_PRIVATE), 0u64) == pipe as u64
     };

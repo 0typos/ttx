@@ -190,8 +190,13 @@ const OWNER_HOOK: (&str, &str) = ("on_pty_owner", "devpts_pty_new");
 /// when output is recorded and the kernel has them, else those bytes are not kept.
 /// Each an entry and its exit, the exit attached first: an entry without its exit would
 /// leave its mark behind.
-const SPLICE_HOOKS: [(&str, &str, &str); 3] = [
+const SPLICE_HOOKS: [(&str, &str, &str); 4] = [
     ("on_splice_read_entry", "on_splice_read", "do_splice_read"),
+    (
+        "on_vfs_splice_read_entry",
+        "on_vfs_splice_read",
+        "vfs_splice_read",
+    ),
     (
         "on_splice_direct",
         "on_splice_direct_ret",
