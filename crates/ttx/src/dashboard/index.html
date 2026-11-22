@@ -61,6 +61,11 @@
           <p id="recording-status" class="meta" role="status"></p>
           <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="by">By</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num">Output</button></div>
           <div id="recordings"></div>
+          <details id="runs-box" class="bucket" open hidden>
+            <summary class="rail-heading">No terminal <span id="runs-count"></span></summary>
+            <p class="meta">Commands started without a terminal, as a coding agent starts them: a row for each program that launched them. What they printed is not recorded.</p>
+            <ul id="runs" class="session-list"></ul>
+          </details>
           <details id="quiet-box" hidden>
             <summary class="rail-heading">No commands <span id="quiet-count"></span></summary>
             <p class="meta">Captured, with no command to list: a terminal a program opened for itself, or one where nothing was typed at a shell. Each still replays.</p>
@@ -115,6 +120,7 @@
                     <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                     <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Prompt</button>
                     <span class="feed-size" role="group" aria-label="How many of the latest commands to show">Show <button class="secondary" type="button" data-feed="25" aria-pressed="false">25</button><button class="secondary" type="button" data-feed="50" aria-pressed="false">50</button><button class="secondary" type="button" data-feed="100" aria-pressed="false">100</button><button class="secondary" type="button" data-feed="175" aria-pressed="false">175</button><button class="secondary" type="button" data-feed="250" aria-pressed="false">250</button></span>
+                    <button class="feed-runs secondary" type="button" aria-pressed="true" title="Include commands that had no terminal, as a coding agent's">No terminal</button>
                   </div>
             <p id="command-empty" class="meta"></p>
             <ul id="commands" class="tape"></ul>

@@ -115,6 +115,9 @@ pub enum Method {
     /// The recorder started the program itself, from a submitted argv (an
     /// agent-owned terminal): text, start, and exit are exact.
     ExecArgv,
+    /// The kernel saw the program started, with what it was started with (a run: a command
+    /// with no terminal): text, start, and exit are exact, and it has no output on record.
+    KernelArgv,
     FgShellCr,
     Osc133,
     /// A human said so (`ttx assert split`).
@@ -126,6 +129,7 @@ impl Method {
         match self {
             Method::QuietAfterCr => "quiet-after-CR",
             Method::ExecArgv => "exec-argv",
+            Method::KernelArgv => "kernel-argv",
             Method::FgShellCr => "fg-shell+CR",
             Method::Osc133 => "osc133",
             Method::Asserted => "asserted",
@@ -136,6 +140,7 @@ impl Method {
         [
             Method::QuietAfterCr,
             Method::ExecArgv,
+            Method::KernelArgv,
             Method::FgShellCr,
             Method::Osc133,
             Method::Asserted,
@@ -195,6 +200,10 @@ pub struct Deriver {
     claims: Vec<Option<usize>>,
     submissions: Vec<Submission>,
     commands: Vec<Command>,
+    /// A run's commands, which overlap: kept apart from a terminal's one-at-a-time list
+    /// until the end, with the processes still running by tgid.
+    launches: Vec<Command>,
+    running: std::collections::HashMap<u32, usize>,
     /// Any OSC 133 marker seen: the shell reports its own commands.
     marked: bool,
     procs: std::collections::HashMap<u32, Fact>,
@@ -239,6 +248,8 @@ impl Deriver {
             claims: Vec::new(),
             submissions: Vec::new(),
             commands: Vec::new(),
+            launches: Vec::new(),
+            running: std::collections::HashMap::new(),
             marked: false,
             procs: std::collections::HashMap::new(),
             shell: None,
@@ -457,6 +468,41 @@ impl Deriver {
         });
     }
 
+    /// A run's argument frame: a launcher started `argv` in `cwd` as process `tgid`. A
+    /// command, exact from its start, that may run beside others: each is told by its
+    /// process, and a process that goes on to exec another program is still that command.
+    pub fn launched(&mut self, at: Coord, unix_ns: u64, tgid: u32, argv: &[String], cwd: &str) {
+        if argv.is_empty() || self.running.contains_key(&tgid) {
+            return;
+        }
+        self.running.insert(tgid, self.launches.len());
+        self.launches.push(Command {
+            id: id(b'c', self.terminal, at, unix_ns),
+            start: at,
+            start_ns: unix_ns,
+            end_ns: None,
+            output: None,
+            text: Some(shell_words(argv)),
+            exit: None,
+            cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+            method: Method::KernelArgv,
+            submission: None,
+            principal: None,
+        });
+    }
+
+    /// The process a run recorded as a command ended with this wait status.
+    pub fn launch_exited(&mut self, tgid: u32, unix_ns: u64, status: i32) {
+        if let Some(command) = self
+            .running
+            .remove(&tgid)
+            .and_then(|i| self.launches.get_mut(i))
+        {
+            command.end_ns = Some(unix_ns);
+            command.exit = Some(exit_code(status));
+        }
+    }
+
     /// The program the recorder started ended with this wait status.
     pub fn exited(&mut self, unix_ns: u64, status: i32) {
         self.exited_at(None, unix_ns, status);
@@ -577,6 +623,8 @@ impl Deriver {
                 c.text.clone_from(&self.submissions[*i].text);
             }
         }
+        // A run's commands, in the order they were started: a run has no others.
+        self.commands.append(&mut self.launches);
         for a in std::mem::take(&mut self.asserts) {
             self.apply(a);
         }

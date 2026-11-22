@@ -116,9 +116,12 @@ const OUTPUT: Color = Color::Magenta;
 const METADATA: Color = Color::Yellow;
 const TEXT: Color = Color::Reset;
 
-/// Managed recordings come from a proxy, observed recordings from the daemon.
+/// Managed recordings come from a proxy, observed recordings from the daemon, and a run is
+/// the commands a launcher started without a terminal.
 fn recording_kind(key: &str) -> &'static str {
-    if key.starts_with("owned/") {
+    if key.starts_with("runs/") {
+        "Run"
+    } else if key.starts_with("owned/") {
         "Managed"
     } else {
         "Observed"
@@ -544,7 +547,7 @@ impl Browser {
         } else {
             format!("  ·  {}", self.screen.query)
         };
-        let more = if total == limit { "+" } else { "" };
+        let more = if total >= limit { "+" } else { "" };
         terminal.line(1, 2, width, TEXT, &format!("{total}{more} results{label}"))?;
 
         let wide = cols >= 94;

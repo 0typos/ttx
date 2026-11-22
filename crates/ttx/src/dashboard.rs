@@ -646,7 +646,7 @@ async fn events(
     Query(asked): Query<HashMap<String, String>>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let commands = feed_size(&asked);
+    let commands = (feed_size(&asked), feed_runs(&asked));
     let Ok(slot) = Arc::clone(&state.sockets).try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
@@ -660,7 +660,7 @@ async fn events(
 }
 
 /// Push changes in capture and storage snapshots, with indexed queries at a lower cadence.
-async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: u32) {
+async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (u32, bool)) {
     let secret = match tokio::time::timeout(Duration::from_secs(5), socket.recv()).await {
         Ok(Some(Ok(Message::Text(secret)))) => secret,
         _ => return,
@@ -872,7 +872,7 @@ async fn send_event(socket: &mut WebSocket, message: Message) -> bool {
 }
 
 async fn status(Query(asked): Query<HashMap<String, String>>) -> Reply {
-    snapshot(true, feed_size(&asked)).await
+    snapshot(true, (feed_size(&asked), feed_runs(&asked))).await
 }
 
 /// How many of the latest commands a viewer asked to see: 25 unless said, 250 at most.
@@ -883,8 +883,14 @@ fn feed_size(asked: &HashMap<String, String>) -> u32 {
         .map_or(25, |commands| commands.clamp(1, 250))
 }
 
-/// Sample live daemon data and optionally the latest batch from the index.
-async fn snapshot(include_history: bool, commands: u32) -> Reply {
+/// Whether the latest commands include those that had no terminal: yes unless told `runs=0`.
+fn feed_runs(asked: &HashMap<String, String>) -> bool {
+    asked.get("runs").is_none_or(|runs| runs != "0")
+}
+
+/// Sample live daemon data and optionally the latest batch from the index: that many
+/// commands, with or without those of runs.
+async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply {
     dashboard_call(async {
         let mut daemon = crate::client::connect().await?;
         let mut sessions_client = daemon.clone();
@@ -902,6 +908,7 @@ async fn snapshot(include_history: bool, commands: u32) -> Reply {
                         history_client
                             .list_store_commands(ListStoreCommandsRequest {
                                 limit: commands,
+                                terminals_only: !runs,
                                 ..Default::default()
                             })
                             .await,
@@ -1197,6 +1204,9 @@ mod tests {
         assert_eq!(feed_size(&asked("9999")), 250);
         assert_eq!(feed_size(&asked("0")), 1);
         assert_eq!(feed_size(&asked("many")), 25);
+        // Commands that had no terminal are in the feed unless it is asked without them.
+        let runs = |v: &str| feed_runs(&HashMap::from([("runs".to_owned(), v.to_owned())]));
+        assert!(feed_runs(&HashMap::new()) && runs("1") && !runs("0"));
     }
     use axum::body::Body;
     use tower::ServiceExt;

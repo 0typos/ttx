@@ -189,7 +189,13 @@ what it was started with (its arguments), its user, the directory it ran
 in, and its exit, with which process launched it. These are kept per login
 user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx dump` prints a run's
-segment; nothing in the dashboard shows runs yet. Runs count against the
+segment. Each becomes a command in the index (found by `kernel-argv`, with
+its line, directory, exit and duration, and nothing of what it printed), so
+`ttx commands`, search and the dashboard have them; a run of 2,000 commands
+is continued in another. In the dashboard a run is a row under **No
+terminal** in the cabinet, named by the program that launched its commands,
+and its commands are in the latest-commands feed unless **No terminal**
+there is switched off. Runs count against the
 raw target like any recording, and a user's runs have a 2 GiB cap of their
 own: past it that user's oldest sealed runs expire first, so a storm of
 commands cannot crowd out terminal history. `ttx delete <run id>` removes

@@ -264,8 +264,12 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
         .into_iter()
         .map(|id| format!("owned/{uid}/{id}"))
         .collect();
-    // A uid's runs are not listed yet: nothing indexes them, so each would be an empty row
-    // crowding out the terminals. They join this list with the indexer that reads them.
+    // Its runs are its own by where they are kept: the daemon alone files them.
+    keys.extend(
+        recording_ids(data, &data.join("runs").join(uid.to_string()))
+            .into_iter()
+            .map(|id| format!("runs/{uid}/{id}")),
+    );
     keys.extend(
         owners
             .iter()
@@ -406,6 +410,9 @@ fn commands_child(
     let mut keys = scope.keys(data);
     restrict_recording(data, &mut keys, req.recording.clone())?;
     let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
+    if req.terminals_only && req.recording.is_none() {
+        keys.retain(|key| !key.starts_with("runs/"));
+    }
     let limit = req.limit.clamp(1, 250);
     if req.recordings_only {
         let query = req.query.to_uppercase();
@@ -449,7 +456,19 @@ fn commands_child(
                     .map(|counted| counted.facts)
             })
             .flatten();
-        newest_of_each(&mut keys, counted.as_ref(), limit as usize);
+        // Runs and terminals are cut to their newest apart: neither crowds out the other.
+        let (mut runs, mut rest): (Vec<String>, Vec<String>) =
+            keys.drain(..).partition(|key| key.starts_with("runs/"));
+        newest_of_each(&mut rest, counted.as_ref(), limit as usize);
+        newest_of_each(&mut runs, counted.as_ref(), limit as usize);
+        keys = rest;
+        keys.append(&mut runs);
+        // One list again, newest first, as its readers take it.
+        keys.sort_unstable_by(|a, b| {
+            b[b.len() - 26..]
+                .cmp(&a[a.len() - 26..])
+                .then_with(|| a.cmp(b))
+        });
         let labels = keys
             .iter()
             .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
@@ -469,6 +488,10 @@ fn commands_child(
                     .as_ref()
                     .and_then(|key| segments_held(&key.dir(data)))
                     .unwrap_or_default();
+                let run = match &parsed {
+                    Some(run @ RecordingKey::Run(..)) => run_seen(key, &run.dir(data)),
+                    _ => None,
+                };
                 let uid = match &parsed {
                     Some(RecordingKey::Owned(uid, _) | RecordingKey::Run(uid, _)) => Some(*uid),
                     _ => owners.get(key).and_then(|records| {
@@ -497,6 +520,11 @@ fn commands_child(
                         _ => None,
                     }
                     .unwrap_or_default(),
+                    launcher: run
+                        .clone()
+                        .map(|(launcher, _)| launcher)
+                        .unwrap_or_default(),
+                    terminal: run.map(|(_, terminal)| terminal).unwrap_or_default(),
                 };
                 (key.clone(), facts)
             })
@@ -585,16 +613,21 @@ fn live_recording_keys(data: &Path) -> Vec<String> {
     if !no_links(data, &owned) {
         return keys;
     }
-    for entry in std::fs::read_dir(owned).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let Some(uid) = name.to_str().and_then(canonical_uid) else {
+    for (kind, root) in [("owned", owned), ("runs", data.join("runs"))] {
+        if !no_links(data, &root) {
             continue;
-        };
-        keys.extend(
-            recording_ids(data, &entry.path())
-                .into_iter()
-                .map(|id| format!("owned/{uid}/{id}")),
-        );
+        }
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(uid) = name.to_str().and_then(canonical_uid) else {
+                continue;
+            };
+            keys.extend(
+                recording_ids(data, &entry.path())
+                    .into_iter()
+                    .map(|id| format!("{kind}/{uid}/{id}")),
+            );
+        }
     }
     keys
 }
@@ -637,6 +670,68 @@ fn newest_of_each(
         *seen += 1;
         *seen <= limit
     });
+}
+
+/// What a run's first frame says of it: its launcher (`name pid`, empty for a catch-all) and
+/// the recording of the terminal the launcher was on, if any. The daemon wrote the frame and
+/// it does not change: remembered once read.
+fn run_seen(key: &str, dir: &Path) -> Option<(String, String)> {
+    use ttx_frame::v1::frame::Body;
+    static SEEN: Mutex<Option<HashMap<String, (String, String)>>> = Mutex::new(None);
+    if let Some(known) = SEEN
+        .lock()
+        .ok()
+        .and_then(|seen| seen.as_ref()?.get(key).cloned())
+    {
+        return Some(known);
+    }
+    // The daemon's own note beside the segments, which outlives them; a run from before
+    // there was one says it in its first frame, while it still has that.
+    let noted = std::fs::read_to_string(dir.join(ttx_log::tombstone::RUN_LAUNCHER))
+        .ok()
+        .and_then(|note| {
+            let mut lines = note.lines();
+            Some((
+                lines.next()?.to_owned(),
+                lines.next().unwrap_or("").to_owned(),
+            ))
+        });
+    let found = match noted {
+        Some(found) => found,
+        None => {
+            let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|e| e == "seg"))
+                .collect();
+            segments.sort();
+            let first = ttx_log::Reader::open(segments.first()?)
+                .ok()?
+                .next()?
+                .ok()?;
+            let Body::Run(run) = ttx_frame::decode(&first).ok()?.body? else {
+                return None;
+            };
+            let launcher = match (run.launcher_pid, run.launcher_comm.as_str()) {
+                (0, _) => String::new(),
+                (pid, "") => pid.to_string(),
+                (pid, comm) => format!("{comm} {pid}"),
+            };
+            let terminal = <[u8; 16]>::try_from(run.terminal.as_slice())
+                .map(|id| Id::from_bytes(id).to_string())
+                .unwrap_or_default();
+            (launcher, terminal)
+        }
+    };
+    if let Ok(mut seen) = SEEN.lock() {
+        let seen = seen.get_or_insert_with(HashMap::new);
+        if seen.len() >= 20_000 {
+            seen.clear();
+        }
+        seen.insert(key.to_owned(), found.clone());
+    }
+    Some(found)
 }
 
 /// The shell that wrote to a recording's terminal: the first of its early output frames a

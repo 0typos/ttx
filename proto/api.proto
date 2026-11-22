@@ -176,6 +176,8 @@ message ListStoreCommandsRequest {
   // With recordings_only: also say what is known of each recording listed, and list up to
   // `limit` recordings that have commands and up to `limit` that have none.
   bool facts = 9;
+  // With no one recording named: leave runs (commands that had no terminal) out.
+  bool terminals_only = 10;
 }
 
 // Exclusive position in the descending command listing.
@@ -237,6 +239,11 @@ message RecordingFacts {
   optional uint32 uid = 4;
   // The shell seen writing to it (`fish`, `bash`), or empty where none was among its first output.
   string shell = 5;
+  // For a run: the program that launched its commands and its pid (`claude 4242`), or empty
+  // for a user's catch-all run and where the launcher was gone before it could be asked.
+  string launcher = 6;
+  // For a run: the recording of the terminal its launcher was on, where it was on one.
+  string terminal = 7;
 }
 
 message SetLabelRequest {

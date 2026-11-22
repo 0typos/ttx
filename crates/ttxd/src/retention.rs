@@ -398,12 +398,9 @@ fn evict(
         for (i, (seg, m)) in segs.into_iter().enumerate() {
             let bytes = m.len() + fs::metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             held += bytes;
-            // shortcut: nothing indexes runs yet, so no watermark will ever come and they are
-            // taken as logged; drop this when the indexer writes `text/runs/<uid>/<id>/rendered`.
-            let rendered = run_owner(&dir).is_some()
-                || watermark
-                    .as_ref()
-                    .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()));
+            let rendered = watermark
+                .as_ref()
+                .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()));
             candidates.push(Candidate {
                 seg,
                 mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -803,10 +800,11 @@ mod tests {
             evict(root, 500, 7, &open, None, None).expect("scan"),
             (vec![], 200)
         );
-        // Over it, and still over with the sealed one gone: that one goes, as logged (nothing
-        // logs a run yet), and the one still written to stays however far over the store is.
+        // Past the hard limit, and still past it with the sealed one gone: that one goes
+        // (unlogged, as the indexer has not been here), and the one still written to stays
+        // however far over the store is.
         let (gone, held) = evict(root, 50, 8, &open, None, None).expect("evict");
-        assert_eq!(gone, [(sealed.join("only.seg"), true)]);
+        assert_eq!(gone, [(sealed.join("only.seg"), false)]);
         assert_eq!(held, 100);
         assert!(sealed.join("only.expired").is_file() && open_run.join("only.seg").is_file());
         assert_eq!(run_owner(&sealed), Some(1000));

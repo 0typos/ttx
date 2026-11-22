@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use ttx_bpf_event::ArgsHeader;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
+use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
 use ttx_log::{Rotating, tombstone};
 
 /// The marker a sealed run carries: nothing more is written to it.
@@ -33,6 +34,9 @@ pub(crate) const CLOSED: &str = "closed";
 const RUN_AGE: Duration = Duration::from_secs(24 * 3600);
 /// And at this size: short of a segment's, so a run is one segment.
 const RUN_BYTES: u64 = 60 << 20;
+/// And at this many commands: the indexer reads a run that is still open whole at each pass,
+/// so a long build under one launcher is several runs, each naming the one before.
+const RUN_COMMANDS: usize = 2000;
 /// New runs a user may have opened between two syncs: each costs a directory and, sealed,
 /// four waits on the disk, on the thread that drains every terminal. Past it, a new launcher
 /// uses the catch-all until the next sync.
@@ -49,6 +53,7 @@ struct Run {
     segment: Rotating,
     opened: Instant,
     bytes: u64,
+    commands: usize,
 }
 
 pub(crate) struct Runs {
@@ -154,6 +159,7 @@ impl Runs {
         let mut frames = 0;
         if self.open.get(&key).is_some_and(|run| {
             run.bytes >= RUN_BYTES
+                || run.commands >= RUN_COMMANDS
                 || run.opened.elapsed() >= RUN_AGE
                 || tombstone::is_tombstoned(&self.dir(uid, run.id))
         }) {
@@ -172,6 +178,7 @@ impl Runs {
                 segment: Rotating::open(&dir)?,
                 opened: Instant::now(),
                 bytes: 0,
+                commands: 0,
             };
             // Who the launcher is, while it is there to ask and is still the same process.
             let comm = (fresh && key.1 != 0)
@@ -180,6 +187,7 @@ impl Runs {
                 .map(|comm| comm.trim().to_owned())
                 .unwrap_or_default();
             let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
+            let terminal_id = terminal.flatten();
             append(
                 &mut run,
                 &v1::Frame {
@@ -190,10 +198,9 @@ impl Runs {
                         uid,
                         launcher_pid: key.1,
                         launcher_start_ns: key.2,
-                        launcher_comm: comm,
+                        launcher_comm: comm.clone(),
                         launcher_tty: tty,
-                        terminal: terminal
-                            .flatten()
+                        terminal: terminal_id
                             .map(|id| id.to_bytes().to_vec())
                             .unwrap_or_default(),
                         continues: self
@@ -205,6 +212,14 @@ impl Runs {
                 },
             )?;
             frames += 1;
+            // Who launched it, for listings, once retention has taken the frame that says so.
+            let launcher = match (key.1, comm.as_str()) {
+                (0, _) => String::new(),
+                (pid, "") => pid.to_string(),
+                (pid, comm) => format!("{comm} {pid}"),
+            };
+            let on = terminal_id.map(|id: Id| id.to_string()).unwrap_or_default();
+            fs::write(dir.join(LAUNCHER), format!("{launcher}\n{on}\n"))?;
             self.owed.pop();
             self.open.insert(key, run);
         }
@@ -235,6 +250,7 @@ impl Runs {
                 })),
             },
         )?;
+        run.commands += 1;
         self.commands.insert(h.tgid, key);
         Ok(frames + 1)
     }
@@ -608,6 +624,31 @@ mod tests {
             .collect();
         assert_eq!(parents, [(10, 5), (11, 10), (12, 11)]);
         assert_eq!(runs_of(root.path(), 1000, (10, 500)).len(), 1);
+    }
+
+    #[test]
+    fn a_long_run_is_sealed_at_its_command_count_and_says_who_launched_it_beside_its_segments() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        for n in 0..RUN_COMMANDS as u32 + 1 {
+            runs.args(
+                time(u64::from(n) + 1),
+                &header(1000 + n, 5, 77),
+                b"",
+                false,
+                None,
+            )
+            .expect("args");
+        }
+        runs.sync().expect("sync");
+        let both = runs_of(root.path(), 1000, (5, 77));
+        assert_eq!(both.len(), 2);
+        assert!(both[0].join(CLOSED).is_file() && !both[1].join(CLOSED).exists());
+        // Not there to ask in a test, the launcher goes by its number; it had no terminal.
+        assert_eq!(
+            fs::read_to_string(both[0].join(LAUNCHER)).expect("launcher"),
+            "5\n\n"
+        );
     }
 
     #[test]

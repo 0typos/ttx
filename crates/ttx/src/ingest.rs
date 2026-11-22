@@ -1367,6 +1367,9 @@ pub(crate) struct Session {
     /// The segment being read and the offset of its next frame; segments
     /// sorted before it are done.
     at: Option<(PathBuf, u64)>,
+    /// A run, which the daemon alone writes: only there is an argument frame a command.
+    /// A proxy's spool is its user's to shape, and what it says the kernel saw is not taken.
+    run: bool,
 }
 
 impl Session {
@@ -1393,6 +1396,7 @@ impl Session {
             screen_start: None,
             last_segment: None,
             at: None,
+            run: key.starts_with("runs/"),
         })
     }
 
@@ -1591,7 +1595,17 @@ impl Session {
             Some(Body::Exec(e)) if !e.argv.is_empty() => {
                 deriver.executed(coord(0), at, &e.argv, &e.cwd);
             }
-            Some(Body::Exit(e)) => deriver.exited_at(Some(coord(0)), at, e.exit_code),
+            Some(Body::Exit(e)) => {
+                deriver.exited_at(Some(coord(0)), at, e.exit_code);
+                // In a run, the exit of the command that process was.
+                if let Some(process) = e.process.as_ref().filter(|_| self.run) {
+                    deriver.launch_exited(process.tgid, at, e.exit_code);
+                }
+            }
+            // A run: a command started without a terminal, as the kernel saw it started.
+            Some(Body::Args(a)) if self.run => {
+                deriver.launched(coord(0), at, a.tgid, &a.argv, &a.cwd);
+            }
             Some(Body::Input(i)) => {
                 // Typed for someone by a proxy's queue or by the daemon: theirs, not the keyboard's.
                 let queued = i.source == i32::from(v1::Source::Queue)

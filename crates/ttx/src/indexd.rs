@@ -182,13 +182,15 @@ impl Watch {
     fn cover(&mut self, data: &Path) -> bool {
         // Each parent before it is listed, so a child made meanwhile is announced.
         let owned = data.join("owned");
+        let runs = data.join("runs");
         let host = data.join("host");
-        let mut covered = [data, &host, &owned]
+        let mut covered = [data, &host, &owned, &runs]
             .into_iter()
             .all(|dir| self.add(dir, Kind::Top));
         covered &= self.add(&data.join("terminals"), Kind::Parent);
         covered &= subdirs(&owned)
             .iter()
+            .chain(&subdirs(&runs))
             .all(|dir| self.add(dir, Kind::Parent));
         covered &= subdirs(&host).iter().all(|dir| self.add(dir, Kind::Host));
         covered &= recordings(data)
@@ -279,10 +281,17 @@ impl Watch {
     }
 }
 
+/// The marker a sealed run carries (`ttxd`'s `runs::CLOSED`): nothing more is written to it.
+const RUN_CLOSED: &str = "closed";
+
 /// Every recording directory in the store: observed terminals, then each uid's owned ones.
 fn recordings(data: &Path) -> Vec<PathBuf> {
     let mut dirs = subdirs(&data.join("terminals"));
     for uid in subdirs(&data.join("owned")) {
+        dirs.extend(subdirs(&uid));
+    }
+    // And each login user's runs: the commands launchers started without a terminal.
+    for uid in subdirs(&data.join("runs")) {
         dirs.extend(subdirs(&uid));
     }
     dirs
@@ -386,10 +395,12 @@ fn one(
     };
     // Its key in the root index: an owned recording under its uid, as two
     // uids' spools may name one id.
+    let run = dir.starts_with(data.join("runs"));
     let key = match dir.parent().and_then(|u| u.file_name()) {
         Some(uid) if dir.starts_with(data.join("owned")) => {
             format!("owned/{}/{id}", uid.to_string_lossy())
         }
+        Some(uid) if run => format!("runs/{}/{id}", uid.to_string_lossy()),
         _ => id.clone(),
     };
     let text = text_dir(data, dir).context("a recording outside the store")?;
@@ -411,9 +422,12 @@ fn one(
     }
     // The host segments speak of observed terminals only: a spool may name
     // an observed terminal's id, and must not take on its facts.
-    let observed = !dir.starts_with(data.join("owned"));
+    let observed = !dir.starts_with(data.join("owned")) && !run;
     // Once this is visible the daemon cannot append another segment.
-    let closed = !observed && dir.join(PRIVATE_CLOSED).is_file();
+    let closed = !observed
+        && dir
+            .join(if run { RUN_CLOSED } else { PRIVATE_CLOSED })
+            .is_file();
     let ended = closed || (observed && host.released.contains(&id));
     let entries: Vec<PathBuf> = fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -828,6 +842,158 @@ mod tests {
             fs::read_to_string(text.join(RENDERED)).expect("watermark"),
             format!("{}.seg", Id::from_u128(1))
         );
+    }
+
+    #[test]
+    fn a_runs_commands_are_indexed_overlap_and_survive_its_raw_and_the_index() {
+        use ttx_frame::v1::{self, frame::Body};
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = Id::now();
+        let dir = data.path().join("runs/1000").join(run.to_string());
+        fs::create_dir_all(&dir).expect("run");
+        let segment = Id::from_u128(7);
+        let path = dir.join(format!("{segment}.seg"));
+        let mut w = ttx_log::Writer::create(&path, segment).expect("segment");
+        let frame = |unix_ns: u64, body: Body| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: unix_ns,
+                    unix_ns,
+                }),
+                body: Some(body),
+            })
+        };
+        let args = |tgid: u32, ppid: u32, argv: &[&str]| {
+            Body::Args(v1::Args {
+                pid: tgid,
+                tgid,
+                argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+                cwd: "/work".into(),
+                leader: true,
+                uid: 1000,
+                ppid,
+                ..Default::default()
+            })
+        };
+        let exit = |tgid: u32, exit_code: i32| {
+            Body::Exit(v1::Exit {
+                process: Some(v1::Process {
+                    pid: tgid,
+                    tgid,
+                    ..Default::default()
+                }),
+                ctty: None,
+                exit_code,
+            })
+        };
+        const S: u64 = 1_000_000_000;
+        for payload in [
+            frame(
+                S,
+                Body::Run(v1::Run {
+                    uid: 1000,
+                    launcher_pid: 5,
+                    ..Default::default()
+                }),
+            ),
+            // A shell and, while it runs, what it starts; then the shell execs once more.
+            frame(2 * S, args(10, 5, &["bash", "-c", "cargo test && true"])),
+            frame(3 * S, args(11, 10, &["cargo", "test"])),
+            frame(4 * S, args(10, 5, &["true"])),
+            frame(5 * S, exit(11, 101 << 8)),
+            frame(6 * S, exit(10, 0)),
+            // Still running when the run was sealed.
+            frame(7 * S, args(12, 5, &["sleep", "1000"])),
+        ] {
+            w.append(&payload).expect("append");
+        }
+        w.sync().expect("sync");
+        fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
+        // The same frames in a user's own spool are that user's say-so, and no command.
+        let spool = data.path().join("owned/1000").join(Id::now().to_string());
+        fs::create_dir_all(&spool).expect("spool");
+        let mut forged = ttx_log::Writer::create(&spool.join(format!("{segment}.seg")), segment)
+            .expect("segment");
+        forged
+            .append(&frame(2 * S, args(10, 5, &["never", "ran"])))
+            .expect("append");
+        forged.sync().expect("sync");
+        let key = format!("runs/1000/{run}");
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let rows = |idx: &Index| {
+            let mut rows: Vec<_> = idx
+                .commands_in(std::slice::from_ref(&key), 10)
+                .expect("commands")
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.start_ns / S,
+                        c.text,
+                        c.exit,
+                        c.end_ns.map(|ns| ns / S),
+                        c.cwd,
+                        c.method,
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let text = |t: &str| Some(t.to_owned());
+        let want = vec![
+            (
+                2,
+                text("bash -c 'cargo test && true'"),
+                Some(0),
+                Some(6),
+                text("/work"),
+                "kernel-argv".to_owned(),
+            ),
+            (
+                3,
+                text("cargo test"),
+                Some(101),
+                Some(5),
+                text("/work"),
+                "kernel-argv".to_owned(),
+            ),
+            (
+                7,
+                text("sleep 1000"),
+                None,
+                None,
+                text("/work"),
+                "kernel-argv".to_owned(),
+            ),
+        ];
+        assert_eq!(rows(&idx), want);
+        assert!(
+            idx.commands(10)
+                .expect("all")
+                .iter()
+                .all(|c| c.terminal == key)
+        );
+        // Sealed and logged: retention may take its raw, and a new index gets the same back.
+        let logged = text_dir(data.path(), &dir).expect("text");
+        assert_eq!(
+            fs::read_to_string(logged.join(RENDERED)).expect("watermark"),
+            format!("{segment}.seg")
+        );
+        fs::write(ttx_log::tombstone::expired_marker(&path), "retention").expect("expire");
+        fs::remove_file(&path).expect("evict");
+        drop(idx);
+        fs::remove_dir_all(data.path().join("index")).expect("drop the index");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("rebuild");
+        assert_eq!(rows(&idx), want, "frozen from the text log");
+        // Deleted, it is forgotten.
+        ttx_log::tombstone::bury(&dir, "deleted\n").expect("bury");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("forget");
+        assert!(rows(&idx).is_empty() && !logged.exists());
     }
 
     #[test]

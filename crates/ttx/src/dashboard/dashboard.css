@@ -228,6 +228,9 @@ details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
 .command-output { margin: 0; padding: .6rem .8rem; min-block-size: 2.7rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; font-size: .85rem; }
 .screen-tools { position: absolute; inset-block-start: .3rem; inset-inline-end: 1rem; display: flex; gap: .2rem; opacity: .6; }
 .command-screen:hover .screen-tools, .screen-tools:focus-within { opacity: 1; }
+/* A command with nothing recorded of what it printed keeps its tools, in line. */
+.command-screen:has(.command-output[hidden]) { border: 0; background: none; padding: 0; }
+.command-screen:has(.command-output[hidden]) .screen-tools { position: static; opacity: 1; }
 button.icon { position: relative; display: grid; place-items: center; min-height: 0; inline-size: 1.6rem; block-size: 1.6rem; padding: 0; color: var(--muted); background: var(--raised); border: 1px solid var(--stroke); border-radius: .2rem; }
 button.icon:hover, button.icon:focus-visible { color: var(--ink); }
 button.icon svg { inline-size: 1rem; block-size: 1rem; }
@@ -344,7 +347,7 @@ summary { cursor: pointer; }
 #rules button[data-hide=true] { color: var(--magenta); border-color: color-mix(in srgb, var(--magenta) 45%, var(--stroke)); }
 .tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 /* A list's controls are tools beside it, smaller than what it lists. */
-.sort, .follow, .prompts { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }
+.sort, .follow, .prompts, .feed-runs { min-height: 1.6rem; padding: .1rem .45rem; font-size: .76rem; }
 label:has(> .sort) { font-size: .76rem; color: var(--muted); }
 #terminal-follow { font-size: .8rem; }
 .prompts[aria-pressed=true] { color: var(--base); background: var(--cyan); border-color: var(--cyan); }

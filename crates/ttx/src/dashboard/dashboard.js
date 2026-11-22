@@ -214,6 +214,11 @@ function setFeed(limit) {
   for (const button of document.querySelectorAll(".feed-size button")) button.setAttribute("aria-pressed", String(Number(button.dataset.feed) === limit));
 }
 
+// Whether that feed includes commands that had no terminal (an agent's): shown unless the
+// viewer turns them off, which is kept in this browser.
+let feedRuns = true;
+try { feedRuns = localStorage.getItem("ttx-feed-runs") !== "0"; } catch {}
+
 function render(report) {
   if (report.storage) renderStorage(report.storage);
   if (report.sessions) renderTerminals(report.sessions);
@@ -336,7 +341,7 @@ function renderFollowing() {
   list.dataset.snapshot = snapshot;
   const focused = document.activeElement;
   list.replaceChildren(...rows.map(({ terminal: [id, recording, title], live, named, listed }) => live ? liveRow(live)
-    : sessionRow(recording ?? id, named ?? (listed ? "" : title), listed?.commands == null ? "" : count(listed.commands, "command"),
+    : sessionRow(recording ?? id, named ?? listed?.launcher ?? (listed ? "" : title), listed?.commands == null ? "" : count(listed.commands, "command"),
       "Ended", false, false, undefined, listed ? ran(listed.created_ms, listed.ended_ms) : null)));
   refocus(list, focused);
 }
@@ -494,7 +499,7 @@ function ran(start, end) {
 // The cabinet's order: any column of its table, either way, by a click on the heading, and
 // kept in this browser. The list holds only the newest the server lists.
 const sessionKeys = {
-  name: item => (labelOf(item.recording) ?? item.recording.slice(-7)).toLowerCase(),
+  name: item => (labelOf(item.recording) ?? item.launcher ?? item.recording.slice(-7)).toLowerCase(),
   kind: item => sessionKind(item),
   by: item => item.by ?? "",
   started: item => item.created_ms ?? 0,
@@ -514,10 +519,15 @@ function sortSessions(key) {
   renderRecordings();
 }
 
+// A run: one launcher's commands that had no terminal, listed apart from the terminals.
+const isRun = item => item.recording.startsWith("runs/");
+
 // What a recorded session most likely was. The store does not record how a terminal was started,
 // so this is told from what was found in it.
 function sessionKind(item) {
   if (item.recording.startsWith("owned/")) return "ttx shell";
+  // A run: the program that launched its commands.
+  if (isRun(item)) return item.launcher?.split(" ").find(word => !/^\d+$/.test(word)) ?? "launcher";
   // The shell seen writing to it, by name; with none, a guess from whether commands were found.
   return item.shell ?? (item.commands == null ? "—" : item.commands > 0 ? "shell" : "program");
 }
@@ -548,7 +558,11 @@ function renderRecordings() {
   if (list.dataset.snapshot === signature || naming?.isConnected) return markRows();
   list.dataset.snapshot = signature;
   // A session with no commands has nothing to list: those wait in a fold of their own.
-  const quiet = found ? [] : rows.filter(item => item.commands === 0);
+  // A run with no commands has nothing at all to show, not even a replay: it is left out.
+  const quiet = found ? [] : rows.filter(item => item.commands === 0 && !isRun(item));
+  const runs = found ? [] : rows.filter(item => isRun(item) && item.commands !== 0);
+  byId("runs-box").hidden = !runs.length;
+  label("runs-count", runs.length);
   byId("quiet-box").hidden = !quiet.length;
   label("quiet-count", quiet.length);
   const focused = document.activeElement;
@@ -557,8 +571,8 @@ function renderRecordings() {
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       activeRecording(item.recording) ? "Live" : "Ended", false, false, undefined, ran(item.last_ms))
-    : sessionRow(item.recording, labelOf(item.recording) ?? "", "", "", false, false, undefined, null, [
-      [sessionKind(item)], [item.by ?? "—"], [dated ? hour(item.created_ms) : ran(item.created_ms)],
+    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", "", false, false, undefined, null, [
+      [sessionKind(item)], [item.by ?? "—"], [dated && !isRun(item) ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
       [item.bytes == null ? "—" : size(item.bytes), true],
@@ -566,7 +580,7 @@ function renderRecordings() {
   // Days fold where the order is by start; ranked by anything else, a session's day is in its row.
   const dated = !found && order === "started";
   const listing = () => Object.assign(document.createElement("ul"), { className: "session-list" });
-  const busy = rows.filter(item => !quiet.includes(item));
+  const busy = rows.filter(item => !quiet.includes(item) && (found || !isRun(item)));
   byId("session-cols").hidden = found || !rows.length;
   label("recorded-count", found ? "" : busy.length);
   if (!dated) {
@@ -595,7 +609,9 @@ function renderRecordings() {
   }
   byId("quiet").replaceChildren(...quiet.map(row));
   refocus(list, focused);
+  byId("runs").replaceChildren(...runs.map(row));
   refocus(byId("quiet"), focused);
+  refocus(byId("runs"), focused);
   markRows();
 }
 
@@ -626,7 +642,7 @@ async function refreshRecordings(force = false) {
     recordingRows = filter ? data.sessions : data.recordings;
     label("recording-status", !recordingRows.length ? (filter ? "No sessions match." : "No recorded sessions yet.")
       : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Narrow the window for the rest."}`
-      : recordingRows.filter(item => item.commands !== 0).length >= data.limit ? `Showing the newest ${data.limit} sessions with commands. Narrow by time or text for older ones.` : "");
+      : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Narrow by time or text for older ones.` : "");
     renderRecordings();
   } catch (error) {
     if (request !== recordingRequest) return;
@@ -830,7 +846,9 @@ function openSession(recording, show = true, at = null, add = false) {
     return showInReplay(recording, at, true);
   }
   const live = activeRecording(recording);
-  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : `Recorded …${recording.slice(-6)}`, Boolean(live), show, at, add);
+  // A run goes by the program that launched its commands, where the list has said which.
+  const launcher = recordingRows.find(item => item.recording === recording)?.launcher;
+  return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : launcher ?? `Recorded …${recording.slice(-6)}`, Boolean(live), show, at, add);
 }
 
 function entries(id, records, describe) {
@@ -883,6 +901,8 @@ async function openTerminal(id, title, live, focus = true, at = null, add = fals
 
 // Name what is in view, and remember it for a reload.
 function heading() {
+  // Whether there is anything to replay follows what is open.
+  setReplay();
   // A session goes by its label where it has one, with its key always beside it.
   const name = terminal => labelOf(terminal.recording) ?? labelOf(terminal.id) ?? terminal.title;
   label("terminal-detail-title", watched.length === 1 ? name(watched[0]) : count(watched.length, "session"));
@@ -951,6 +971,7 @@ function loadTerminalPage(terminal) {
     terminal.at = null;
     // A session opened at a moment plays from it. Otherwise the first replay waits at the start,
     // and a session added beside it is fetched when its tab is first wanted.
+    if (terminal.recording.startsWith("runs/")) return;
     if (at === null && replay && !replay.shell) return void replayShell(terminal.recording);
     return showInReplay(terminal.recording, at, at !== null);
   });
@@ -1208,6 +1229,15 @@ async function refreshCommand(panel) {
     if (outputPanels.get(panel.fold) !== panel) return;
     panel.item = detail;
     panel.loaded = true;
+    // A command with no terminal has its line, its directory and its exit, and nothing it printed.
+    if (detail.method === "kernel-argv") {
+      status.textContent = "Ran without a terminal: what it printed is not recorded.";
+      // The line can still be copied and its session opened; there is nothing to show or play.
+      element.querySelector(".command-output").hidden = true;
+      element.querySelector(".play-command").hidden = true;
+      panel.source = "None: it had no terminal";
+      return showFacts(panel);
+    }
     // The command is over: what was followed live gives way to the whole output.
     if (detail.ended && tail?.panel === panel) stopTail();
     element.querySelector("[data-copy=export]").hidden = !detail.ended;
@@ -1631,7 +1661,7 @@ async function refresh() {
   refreshing = true;
   const version = mutation;
   try {
-    const report = await api(`/api/status?commands=${feedLimit}`);
+    const report = await api(`/api/status?commands=${feedLimit}&runs=${Number(feedRuns)}`);
     if (version !== mutation || !key) return;
     render(report);
     await refreshDetails(true);
@@ -1701,7 +1731,7 @@ function connect() {
   label("connection", "Connecting…");
   byId("connection").dataset.state = "pending";
   socket?.close();
-  const connection = new WebSocket(`${location.origin.replace("http", "ws")}/api/events?commands=${feedLimit}`);
+  const connection = new WebSocket(`${location.origin.replace("http", "ws")}/api/events?commands=${feedLimit}&runs=${Number(feedRuns)}`);
   socket = connection;
   connection.addEventListener("open", () => {
     if (socket === connection && key) connection.send(key);
@@ -1765,6 +1795,8 @@ function replayPath(recording) {
 
 // Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
 function showInReplay(recording, ms, play = false, row = null, fresh = true) {
+  // A run has nothing to replay.
+  if (recording.startsWith("runs/")) return;
   // Asked to play, the replay comes out; only seeking to a command leaves it where it is.
   if (play && !replayDock.pinned && !replayDock.open) setReplay({ open: true });
   const state = replays.get(recording);
@@ -2177,7 +2209,10 @@ function setReplay(change = {}) {
   byId("replay-hide").hidden = pinned;
   // Its size is the viewer's to set only where it shares the page.
   for (const el of document.querySelectorAll(".replay-size")) el.hidden = !pinned;
-  toggle.hidden = pinned || open;
+  // A run has nothing to replay: with only runs open, the replay is not offered.
+  const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
+  toggle.hidden = pinned || open || bare;
+  pane.hidden = bare;
   toggle.setAttribute("aria-expanded", String(open));
   if (inside && pane.inert) toggle.focus({ preventScroll: true });
   fitReplay();
@@ -2486,6 +2521,16 @@ for (const select of document.querySelectorAll(".sort")) {
   });
 }
 setFeed(feedLimit);
+for (const toggle of document.querySelectorAll(".feed-runs")) {
+  toggle.setAttribute("aria-pressed", String(feedRuns));
+  toggle.addEventListener("click", () => {
+    feedRuns = !feedRuns;
+    try { localStorage.setItem("ttx-feed-runs", feedRuns ? "1" : "0"); } catch {}
+    toggle.setAttribute("aria-pressed", String(feedRuns));
+    connect();
+    refresh();
+  });
+}
 for (const button of document.querySelectorAll(".feed-size button")) {
   // The server sends that many from now on, over a new connection, and at once.
   button.addEventListener("click", () => { setFeed(Number(button.dataset.feed)); connect(); refresh(); });
