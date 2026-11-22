@@ -1,0 +1,276 @@
+//! What a recorded command wrote to the standard output or error it was started with
+//! (decision 33): one file per destination beside its run's segments,
+//! `<run>/<cid>-<slot>.out`, written by the daemon alone.
+//!
+//! The file is a run of records, each a 24-byte header and its bytes:
+//!
+//! ```text
+//! ts_unix_ns u64 | offset u64 | len u32 | kind u8 | 0 0 0 | len bytes
+//! ```
+//!
+//! all little-endian. `offset` is where the bytes fall in everything the command wrote
+//! there, so a jump past the end of the record before is bytes not kept. Data records come
+//! as the head was written, then the tail at the end; the last record is an end record,
+//! whose `offset` is every byte the command was seen to write. A file read before its end
+//! record is still being written, or its writer stopped (a torn record ends it).
+//!
+//! When retention takes a file past its user's cap, an `.expired` marker replaces it.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The extension of a destination's file.
+pub const EXT: &str = "out";
+/// Bytes of a record's header.
+pub const HEADER: usize = 24;
+
+/// What a record is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// Bytes the kernel saw written.
+    Data = 0,
+    /// Bytes read back from the file the command wrote to, at the end: there are writes the
+    /// kernel does not see (`copy_file_range`, `sendfile`), and the file has them all.
+    File = 1,
+    /// The command ended, and what is here is all that was kept of it.
+    End = 2,
+    /// The daemon stopped following it before it ended (it stopped, or lost track): the
+    /// last of what it wrote may be missing.
+    Cut = 3,
+}
+
+impl Kind {
+    fn from_u8(b: u8) -> Option<Kind> {
+        [Kind::Data, Kind::File, Kind::End, Kind::Cut]
+            .into_iter()
+            .find(|k| *k as u8 == b)
+    }
+
+    /// Whether a record of this kind is the last.
+    pub fn ends(self) -> bool {
+        matches!(self, Kind::End | Kind::Cut)
+    }
+}
+
+/// One record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub ts_unix_ns: u64,
+    pub offset: u64,
+    pub kind: Kind,
+    pub data: Vec<u8>,
+}
+
+impl Record {
+    /// The record as it is written.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER + self.data.len());
+        out.extend_from_slice(&self.ts_unix_ns.to_le_bytes());
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[self.kind as u8, 0, 0, 0]);
+        out.extend_from_slice(&self.data);
+        out
+    }
+}
+
+/// A kept record in stream order: it, its bytes not already given, and the bytes not kept
+/// before it.
+pub type Part<'a> = (&'a Record, &'a [u8], u64);
+
+/// A destination's file as read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Piped {
+    /// Data and file records, in the order written.
+    pub records: Vec<Record>,
+    /// The end record, once there is one.
+    pub end: Option<Record>,
+}
+
+impl Piped {
+    /// Bytes kept.
+    pub fn kept(&self) -> u64 {
+        self.records.iter().map(|r| r.data.len() as u64).sum()
+    }
+
+    /// Every byte the command was seen to write there, once it ended.
+    pub fn seen(&self) -> Option<u64> {
+        self.end.as_ref().map(|end| end.offset)
+    }
+
+    /// The kept bytes in stream order, each part as `(record, its bytes not already given)`,
+    /// with the bytes not kept before it: writers on two processors can send out of order,
+    /// and a tail can begin inside the head. Then the bytes not kept after the last.
+    pub fn parts(&self) -> (Vec<Part<'_>>, u64) {
+        let mut ordered: Vec<&Record> = self.records.iter().collect();
+        ordered.sort_by_key(|r| r.offset);
+        let mut at = 0u64;
+        let mut parts = Vec::with_capacity(ordered.len());
+        for r in ordered {
+            let gap = r.offset.saturating_sub(at);
+            let skip = at.saturating_sub(r.offset).min(r.data.len() as u64) as usize;
+            parts.push((r, &r.data[skip..], gap));
+            at = at.max(r.offset.saturating_add(r.data.len() as u64));
+        }
+        let after = self.seen().map_or(0, |seen| seen.saturating_sub(at));
+        (parts, after)
+    }
+
+    /// The bytes kept in order, with `gap(n)` standing for each run of `n` bytes not kept,
+    /// and for those past the last record kept.
+    pub fn text(&self, gap: impl Fn(u64) -> Vec<u8>) -> Vec<u8> {
+        let (parts, after) = self.parts();
+        let mut out = Vec::new();
+        for (_, bytes, missing) in parts {
+            if missing > 0 {
+                out.extend(gap(missing));
+            }
+            out.extend_from_slice(bytes);
+        }
+        if after > 0 {
+            out.extend(gap(after));
+        }
+        out
+    }
+}
+
+/// Decode a destination's file: every whole record, up to a torn one.
+pub fn decode(bytes: &[u8]) -> Piped {
+    let mut piped = Piped::default();
+    let mut rest = bytes;
+    while rest.len() >= HEADER && piped.end.is_none() {
+        let word = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().expect("8 bytes"));
+        let len = u32::from_le_bytes(rest[16..20].try_into().expect("4 bytes")) as usize;
+        let Some(kind) = Kind::from_u8(rest[20]) else {
+            break;
+        };
+        let Some(data) = rest.get(HEADER..HEADER + len) else {
+            break;
+        };
+        let record = Record {
+            ts_unix_ns: word(0),
+            offset: word(8),
+            kind,
+            data: data.to_vec(),
+        };
+        rest = &rest[HEADER + len..];
+        if kind.ends() {
+            piped.end = Some(record);
+        } else {
+            piped.records.push(record);
+        }
+    }
+    piped
+}
+
+/// Whether a destination's file has its end, read from its last record alone (which
+/// carries no bytes): finished, it changes no more.
+pub fn finished(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [0u8; HEADER];
+    fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::End(-(HEADER as i64)))?;
+            f.read_exact(&mut last)
+        })
+        .is_ok_and(|()| last[16..20] == [0; 4] && Kind::from_u8(last[20]).is_some_and(Kind::ends))
+}
+
+/// Read a destination's file.
+pub fn read(path: &Path) -> io::Result<Piped> {
+    fs::read(path).map(|bytes| decode(&bytes))
+}
+
+/// The file of a command's destination in its run: `slot` 0 is what was its standard output,
+/// 1 its standard error where that was another file.
+pub fn path(run: &Path, cid: u64, slot: u8) -> PathBuf {
+    run.join(format!("{cid}-{slot}.{EXT}"))
+}
+
+/// What a command's destination holds, as a reader finds it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Found {
+    Piped(Piped),
+    /// Retention took it, past its user's cap.
+    Expired,
+    /// Nothing was kept: not followed, or not yet written.
+    None,
+}
+
+/// Find a command's destination in its run.
+pub fn find(run: &Path, cid: u64, slot: u8) -> Found {
+    let file = path(run, cid, slot);
+    match read(&file) {
+        Ok(piped) => Found::Piped(piped),
+        Err(_) if crate::tombstone::expired_marker(&file).exists() => Found::Expired,
+        Err(_) => Found::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(offset: u64, bytes: &[u8]) -> Record {
+        Record {
+            ts_unix_ns: 7,
+            offset,
+            kind: Kind::Data,
+            data: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn records_read_back_with_their_gaps_and_a_torn_tail_is_left_off() {
+        let end = Record {
+            ts_unix_ns: 9,
+            offset: 20,
+            kind: Kind::End,
+            data: Vec::new(),
+        };
+        let mut bytes: Vec<u8> = [data(0, b"head"), data(10, b"tail"), end.clone()]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+        let whole = decode(&bytes);
+        assert_eq!(whole.records, [data(0, b"head"), data(10, b"tail")]);
+        assert_eq!(whole.end, Some(end));
+        assert_eq!((whole.kept(), whole.seen()), (8, Some(20)));
+        let gap = |n: u64| format!("[{n}]").into_bytes();
+        assert_eq!(whole.text(gap), b"head[6]tail[6]");
+        // Torn in the last record: what came before it stands, with no end.
+        bytes.truncate(bytes.len() - 3);
+        let torn = decode(&bytes);
+        assert_eq!((torn.records.len(), torn.end), (2, None));
+        // Out of order, it reads in order.
+        let swapped: Vec<u8> = [data(10, b"tail"), data(0, b"head")]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+        assert_eq!(decode(&swapped).text(gap), b"head[6]tail");
+        assert!(!finished(Path::new("/nonexistent")));
+        // A tail that began inside the head adds only what is new.
+        let overlap: Vec<u8> = [data(0, b"abcd"), data(2, b"cdef")]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+        let overlap = decode(&overlap);
+        assert_eq!(overlap.text(gap), b"abcdef");
+    }
+
+    #[test]
+    fn a_destination_is_found_kept_expired_or_not_at_all() {
+        let run = tempfile::tempdir().expect("tempdir");
+        assert_eq!(find(run.path(), 5, 0), Found::None);
+        fs::write(path(run.path(), 5, 0), data(0, b"x").encode()).expect("write");
+        assert!(matches!(find(run.path(), 5, 0), Found::Piped(p) if p.kept() == 1));
+        fs::write(
+            crate::tombstone::expired_marker(&path(run.path(), 6, 1)),
+            b"",
+        )
+        .expect("mark");
+        assert_eq!(find(run.path(), 6, 1), Found::Expired);
+    }
+}

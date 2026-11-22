@@ -32,12 +32,12 @@ use ttx_api::v1::{
     ExportCommandRequest, ExportStoreChunk, ExportStoreRequest, FinishPrivateRecordingReply,
     FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
     ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest, ListTerminalsReply,
-    ListTerminalsRequest, LiveOutput, LockReply, PreemptLockRequest, QueueOwnedSpoolReply,
-    QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply,
-    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest, SetTrackingReply,
-    SetTrackingRequest, StoreHit, StoreRecordings, WatchCommandsRequest, WatchHealthRequest,
-    WatchLiveRequest,
+    ListTerminalsRequest, LiveOutput, LockReply, MuteReply, MuteRequest, PreemptLockRequest,
+    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
+    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
+    SearchStoreRequest, SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest,
+    SetTrackingReply, SetTrackingRequest, StoreHit, StoreRecordings, WatchCommandsRequest,
+    WatchHealthRequest, WatchLiveRequest,
 };
 use ttx_api::v1::{GetStorageRequest, SetRetentionRequest, StorageStatus};
 
@@ -124,6 +124,8 @@ pub struct Tracking {
     pub private_watches: Arc<crate::owned::PrivateWatches>,
     /// The recordings the store may still write: never deleted.
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
+    /// Launchers not to record.
+    pub mutes: Arc<Mutex<crate::mute::Mutes>>,
     /// Capture-health notices.
     pub health: Arc<crate::health::Health>,
     /// The `ttx` binary searches run in, and the store; none, no search.
@@ -2671,6 +2673,133 @@ impl Ttxd for Service {
             });
         }
         Ok(Response::new(DeleteRecordingReply { removed }))
+    }
+
+    async fn mute(&self, request: Request<MuteRequest>) -> Result<Response<MuteReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let req = request.into_inner();
+        let tracking = self
+            .tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
+        let (mutes, deleter, open) = (
+            Arc::clone(&tracking.mutes),
+            Arc::clone(&tracking.deleter),
+            Arc::clone(&tracking.open),
+        );
+        let live = Arc::clone(&self.live);
+        let what = format!("{:?} {:?}", req.pid, req.program);
+        let reply = tokio::task::spawn_blocking(move || {
+            let listed = |mutes: &crate::mute::Mutes| -> Vec<String> {
+                mutes
+                    .list()
+                    .into_iter()
+                    .filter(|(owner, _)| uid == 0 || owner.is_none_or(|o| o == uid))
+                    .map(|(_, line)| line)
+                    .collect()
+            };
+            if req.list {
+                let mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
+                return Ok(MuteReply {
+                    muted: listed(&mutes),
+                    ..Default::default()
+                });
+            }
+            let program = req.program.as_deref().map(std::path::Path::new);
+            match (req.pid, program) {
+                (Some(_), None) | (None, Some(_)) => {}
+                _ => return Err(Status::invalid_argument("name one launcher: a process or a program")),
+            }
+            if program.is_some() && uid != 0 {
+                return Err(Status::permission_denied(
+                    "a program is muted for every user: root's to do",
+                ));
+            }
+            if let Some(target) = req.pid
+                && uid != 0
+                && crate::live::uid_of(target) != Some(uid)
+                && !(req.unmute && crate::live::uid_of(target).is_none())
+            {
+                return Err(Status::permission_denied(format!(
+                    "process {target} is not yours"
+                )));
+            }
+            // Less is recorded from here: only by the owner's own hand, or root, as a
+            // deletion is. An agent is not to switch its own recording off.
+            if uid != 0 {
+                typed_by_hand(&live, pid, "launchers are muted")?;
+            }
+            let mut notes = Vec::new();
+            let by = {
+                let mut mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
+                if req.unmute {
+                    let changed = mutes
+                        .unmute(req.pid, program)
+                        .map_err(Status::failed_precondition)?;
+                    notes.push(if changed {
+                        "unmuted: launchers started from here are recorded (processes already marked stay unrecorded until they exit)".to_owned()
+                    } else {
+                        "it was not muted".to_owned()
+                    });
+                    None
+                } else if let Some(target) = req.pid {
+                    let (name, start) = mutes
+                        .mute_process(target)
+                        .map_err(Status::failed_precondition)?;
+                    notes.push(format!("muted process {target} ({name}) for its life"));
+                    Some(crate::mute::Launched::Process(target, start))
+                } else {
+                    let path = mutes
+                        .mute_program(program.expect("one of the two"))
+                        .map_err(Status::failed_precondition)?;
+                    notes.push(format!("muted program {}", path.display()));
+                    Some(crate::mute::Launched::Program(path))
+                }
+            };
+            let mut deleted = Vec::new();
+            if req.delete
+                && let Some(by) = by
+            {
+                let owner = (uid != 0).then_some(uid);
+                for id in crate::mute::runs_of(deleter.data_dir(), owner, &by) {
+                    let id: String = id;
+                    let result = deleter.delete(&id, owner, uid, now_unix_ns(), &|t: &str| {
+                        let Ok(t) = t.parse::<ttx_id::Id>() else {
+                            return true;
+                        };
+                        open.lock().map_or(true, |o| o.contains(&t))
+                    });
+                    match result {
+                        Ok(removed) => deleted.extend(removed),
+                        Err(e) => notes.push(format!("{id} not deleted: {e}")),
+                    }
+                }
+            }
+            let muted = listed(&*mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?);
+            Ok(MuteReply {
+                muted,
+                deleted,
+                notes,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+        match &reply {
+            Ok(reply) if !reply.notes.is_empty() || !reply.deleted.is_empty() => {
+                self.audit(
+                    "muted",
+                    uid,
+                    &format!(
+                        "{what}: {} {}",
+                        reply.notes.join("; "),
+                        reply.deleted.join(" ")
+                    ),
+                );
+            }
+            Err(s) => self.audit("refused", uid, &format!("mute {what}: {}", s.message())),
+            _ => {}
+        }
+        reply.map(Response::new)
     }
 
     async fn set_label(

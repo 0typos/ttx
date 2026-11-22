@@ -189,8 +189,28 @@ what it was started with (its arguments), its user, the directory it ran
 in, and its exit, with which process launched it. It also notes where the
 command's standard output and standard error pointed as it started (a file
 and its path, a pipe, a socket, a device, or closed, and whether the two
-were one), which the dashboard shows as **Output went to**; nothing of what
-was written there is kept. These are kept per login
+were one), which the dashboard shows as **Output went to**.
+
+With `--record-command-output` as well, what each such command writes there
+is kept, when it is a file, a pipe or a socket: the first and last halves
+of `--output-max` bytes of each (default 256K), with a line where bytes in
+between were not kept, beside the run as `<cid>-<slot>.out`. A file on a
+local filesystem is read back at the command's end when the kernel did not
+see every write to it. Each user's kept output is capped by `--output-cap`
+(default 1G): past it the oldest goes first, and the command says so. Its
+text is searchable and names the command that wrote it; the dashboard shows
+it in the command's fold, and `ttx export --store <run> --command <id>`
+gives it as a cast. It is kept as written, secrets included: mute what should not be, or
+use `ttx private`. Standard input, other descriptors, terminals, and what a
+command's children write after it exits are not kept.
+
+`ttx mute <pid>` stops recording what a running launcher starts, for its
+life (yours, typed by hand in a `ttx shell`, or root's); `sudo ttx mute
+--program <name or path>` does it for every process running that program,
+now and later. `--delete` also deletes the runs it already left, `ttx mute
+--unmute ...` takes a mute off, and `ttx mute --list` shows them. A mute
+stops what is started after it: commands already running are recorded to
+their end. These are kept per login
 user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx dump` prints a run's
 segment; remove a run with `ttx delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with

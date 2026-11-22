@@ -61,9 +61,9 @@ pub fn spawn(
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
-                let (cap, text_cap) = {
+                let (cap, text_cap, output_cap) = {
                     let status = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (status.raw_cap_bytes, status.text_cap_bytes)
+                    (status.raw_cap_bytes, status.text_cap_bytes, status.output_cap_bytes)
                 };
                 let mut raw_bytes = None;
                 match evict(&data, cap, now, &open, Some(&health), owners.as_ref()) {
@@ -107,10 +107,28 @@ pub fn spawn(
                         None
                     }
                 };
+                // A cap of zero: no output is kept, and none is taken.
+                let output_bytes = (output_cap > 0).then(|| match evict_output(&data, output_cap, now) {
+                    Ok((n, held)) => {
+                        if n != 0 {
+                            health.emit(
+                                "retention-output",
+                                n as u64,
+                                &format!("{n} commands' kept output expired past a user's output cap"),
+                            );
+                        }
+                        Some(held)
+                    }
+                    Err(e) => {
+                        health.emit("retention-failed", 1, &format!("output retention failed: {e}"));
+                        None
+                    }
+                }).flatten();
                 let filesystem = filesystem_bytes(&data);
                 let mut status = storage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 status.raw_bytes = raw_bytes;
                 status.text_bytes = text_bytes;
+                status.output_bytes = output_bytes;
                 status.filesystem_available_bytes = filesystem.map(|(available, _)| available);
                 status.filesystem_total_bytes = filesystem.map(|(_, total)| total);
                 status.sampled_unix_ns = crate::health::unix_ns();
@@ -309,6 +327,68 @@ const RUN_CAP: u64 = 2 << 30;
 /// What a run segment is charged against that cap besides its bytes: a run of a few hundred
 /// bytes still costs a directory, a segment block, an index block and a marker on the disk.
 const RUN_FLOOR: u64 = 16 << 10;
+
+/// Expire the oldest kept output of each user past `cap` (decision 33): a destination's file
+/// gives way to an `.expired` marker saying when and why. Only a finished one goes: one still
+/// being written has its daemon's descriptor, and is at most its share of the cap. Returns
+/// how many went and the bytes still held.
+fn evict_output(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u64)> {
+    use ttx_log::piped;
+    let mut gone = 0;
+    let mut held = 0;
+    for user in fs::read_dir(data.join("runs"))?.flatten() {
+        if !user
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.parse::<u32>().is_ok())
+        {
+            continue;
+        }
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        for run in fs::read_dir(user.path())?.flatten() {
+            let Ok(entries) = fs::read_dir(run.path()) else {
+                continue;
+            };
+            files.extend(entries.flatten().filter_map(|e| {
+                let path = e.path();
+                let meta = e.metadata().ok()?;
+                (meta.is_file() && path.extension().is_some_and(|x| x == piped::EXT)).then(|| {
+                    (
+                        path,
+                        meta.len(),
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    )
+                })
+            }));
+        }
+        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        files.sort_by_key(|(_, _, mtime)| *mtime);
+        for (path, len, _) in files {
+            if total <= cap {
+                break;
+            }
+            // Finished, or left without an end by a daemon that stopped a day and more ago.
+            let abandoned = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| {
+                    at.elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
+                });
+            if !abandoned && !piped::read(&path).is_ok_and(|p| p.end.is_some()) {
+                continue;
+            }
+            fs::write(
+                tombstone::expired_marker(&path),
+                format!("retention at {now_ns}: over its user's cap for output of {cap} bytes\n"),
+            )?;
+            fs::remove_file(&path)?;
+            total -= len;
+            gone += 1;
+        }
+        held += total;
+    }
+    Ok((gone, held))
+}
 
 /// The login user a run directory (`<data>/runs/<uid>/<id>`) belongs to, or none for any
 /// other recording.
@@ -929,5 +1009,44 @@ mod tests {
         assert_eq!(evict_text(data.path(), 150, 7).expect("over"), (2, 100));
         assert!(t.join("t1.expired").exists() && t.join("t2.expired").exists());
         assert!(t.join("t3.seg").exists());
+    }
+
+    #[test]
+    fn a_users_oldest_finished_output_goes_past_their_cap_and_says_so() {
+        use ttx_log::piped::{self, Kind, Record};
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = data.path().join("runs/1000/01JRUN0000000000000000000A");
+        fs::create_dir_all(&run).expect("run");
+        let file = |cid: u64, end: bool| {
+            let mut bytes = Record {
+                ts_unix_ns: 1,
+                offset: 0,
+                kind: Kind::Data,
+                data: vec![b'x'; 100],
+            }
+            .encode();
+            if end {
+                bytes.extend(
+                    Record {
+                        ts_unix_ns: 2,
+                        offset: 100,
+                        kind: Kind::End,
+                        data: Vec::new(),
+                    }
+                    .encode(),
+                );
+            }
+            fs::write(piped::path(&run, cid, 0), bytes).expect("write");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // The oldest is still being written: the next oldest goes instead.
+        file(1, false);
+        file(2, true);
+        file(3, true);
+        let (gone, held) = evict_output(data.path(), 300, 7).expect("evict");
+        assert_eq!(gone, 1);
+        assert!(piped::path(&run, 1, 0).exists() && !piped::path(&run, 2, 0).exists());
+        assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
+        assert_eq!(held, 124 + 148);
     }
 }

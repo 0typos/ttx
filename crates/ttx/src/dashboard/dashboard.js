@@ -1237,7 +1237,9 @@ async function searchHistory(query) {
       const meta = Object.assign(document.createElement("span"), { className: "meta" });
       meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory, item.recording].filter(Boolean).join(" · ");
       const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
-      tools.append(button("Open session", () => openSession(item.recording)), button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
+      tools.append(button("Open session", () => openSession(item.recording)));
+      // What a command without a terminal wrote is in its own fold, not in a replay.
+      if (item.kind !== "piped") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
       row.append(match, meta, tools);
       return row;
     }));
@@ -1291,13 +1293,17 @@ async function refreshCommand(panel) {
     if (outputPanels.get(panel.fold) !== panel) return;
     panel.item = detail;
     panel.loaded = true;
-    // A command with no terminal has its line, its directory and its exit, and nothing it printed.
+    // A command with no terminal: what it wrote to its output and error, where that is kept,
+    // once it has ended. There is nothing to play.
     if (detail.method === "kernel-argv") {
-      status.textContent = "Ran without a terminal: what it printed is not recorded.";
-      // The line can still be copied and its session opened; there is nothing to show or play.
-      element.querySelector(".command-output").hidden = true;
       element.querySelector(".play-command").hidden = true;
-      panel.source = "None: it had no terminal";
+      panel.source = "What it wrote to its output and error, as the kernel saw it";
+      if (!detail.ended) {
+        status.textContent = "Ran without a terminal: what it writes is shown once it ends.";
+        element.querySelector(".command-output").hidden = true;
+      } else if (panel.full === undefined) {
+        loadPiped(panel);
+      }
       return showFacts(panel);
     }
     // The command is over: what was followed live gives way to the whole output.
@@ -1579,6 +1585,45 @@ function markedPrompt(events, command, start) {
     }
   }
   return text.slice(at, stop).replace(/[\r\n]+$/, "") + (command ?? "").trim().split("\n")[0];
+}
+
+// What a command with no terminal wrote, from its own export: kept bytes, and a line where some were not.
+async function loadPiped(panel) {
+  const { element, item, fold } = panel;
+  const status = element.querySelector(".command-status");
+  const current = () => outputPanels.get(fold) === panel;
+  panel.full = null;
+  try {
+    let found;
+    // The server streams two casts at a time, so a busy reply is worth waiting out.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        found = await castEvents(`${replayPath(item.recording)}?${new URLSearchParams({ command: item.id })}`);
+        break;
+      } catch (error) {
+        if (error.status !== 429 || attempt === 5 || !current() || !fold.open) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
+    if (!current()) return;
+    panel.raw = found.events.map(event => event[2]).join("").slice(0, outputLimit);
+    panel.full = plainText(panel.raw);
+    element.querySelector(".command-output").hidden = false;
+    showOutput(panel, panel.full);
+    status.textContent = panel.full.trim() ? "" : "It wrote nothing.";
+    // Ended, but its end not yet kept: asked again on the next refresh.
+    if (panel.raw.includes("is still being written]")) panel.full = undefined;
+  } catch (error) {
+    if (error.status === 429 || error.status === 401 || !error.status) panel.full = undefined;
+    if (!current()) return;
+    element.querySelector(".command-output").hidden = true;
+    status.textContent = error.status && error.status !== 429 && error.status !== 401
+      ? `Ran without a terminal, and nothing it wrote is kept: ${error.message}`
+      : `What it wrote is unavailable for now: ${error.message}`;
+    panel.source = "None kept";
+  } finally {
+    if (current()) showFacts(panel);
+  }
 }
 
 // Show everything the command printed, not the index's preview.

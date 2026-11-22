@@ -187,6 +187,8 @@ pub struct Command {
     /// For a run's command: where its standard output and error pointed as it started,
     /// in words (`stdout: file "/tmp/out" · stderr: same`).
     pub stdio: Option<String>,
+    /// For a run's command: which it was to the kernel, by which what it wrote is found.
+    pub cid: Option<u64>,
 }
 
 /// Feed one terminal's evidence in order; take the records at the end.
@@ -416,6 +418,7 @@ impl Deriver {
                     pid: None,
                     ppid: None,
                     stdio: None,
+                    cid: None,
                 });
             }
             Mark::Finished { exit } => {
@@ -478,6 +481,7 @@ impl Deriver {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         });
     }
 
@@ -491,7 +495,7 @@ impl Deriver {
         (tgid, ppid): (u32, u32),
         argv: &[String],
         cwd: &str,
-        stdio: Option<String>,
+        (stdio, cid): (Option<String>, u64),
     ) {
         if argv.is_empty() || self.running.contains_key(&tgid) {
             return;
@@ -512,6 +516,7 @@ impl Deriver {
             pid: Some(tgid),
             ppid: Some(ppid),
             stdio,
+            cid: (cid != 0).then_some(cid),
         });
     }
 
@@ -601,6 +606,7 @@ impl Deriver {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         });
     }
 
@@ -745,6 +751,7 @@ impl Deriver {
                     pid: None,
                     ppid: None,
                     stdio: None,
+                    cid: None,
                 };
                 let pos = self
                     .commands

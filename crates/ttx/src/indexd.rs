@@ -459,8 +459,27 @@ fn one(
     } else {
         ""
     };
+    // What a run's commands wrote, in files beside its segments: their changes are changes too.
+    let mut outputs: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".out") || (name.ends_with(".expired") && name.contains('-'))
+        })
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e.file_name().to_string_lossy(),
+                e.metadata().map_or(0, |m| m.len())
+            )
+        })
+        .collect();
+    outputs.sort();
     let source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, {}{closure}",
+        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}, {}{closure}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -542,6 +561,7 @@ fn index_one(
         let o = open.get_mut(dir).context("open terminal")?;
         o.seen = Instant::now();
         o.session.feed(segments, expired, facts)?;
+        o.session.piped(dir);
     }
     if ttx_log::tombstone::is_tombstoned(dir) {
         open.remove(dir);
@@ -613,11 +633,23 @@ fn index_one(
         fs::create_dir_all(text)?;
         write_atomic(&text.join(RENDERED), name.as_bytes())?;
     }
-    let chunks = if !expired.is_empty() {
+    let mut chunks = if !expired.is_empty() {
         log.text(derived.chunks, finals)
     } else {
         derived.chunks
     };
+    // What commands wrote outlives its files: what was logged and is not derived again stays.
+    let derived_piped: HashSet<_> = chunks
+        .iter()
+        .filter(|(seen, _)| seen.kind == ttx_index::PIPED)
+        .map(|(seen, _)| (seen.from, seen.to))
+        .collect();
+    let logged: Vec<_> = log
+        .piped()
+        .filter(|(seen, _)| !derived_piped.contains(&(seen.from, seen.to)))
+        .cloned()
+        .collect();
+    chunks.extend(logged);
     submissions.extend(derived.submissions);
     commands.extend(derived.commands);
     let all = ingest::asserted(
@@ -915,7 +947,14 @@ mod tests {
             ),
             // A shell and, while it runs, what it starts; then the shell execs once more.
             frame(2 * S, args(10, 5, &["bash", "-c", "cargo test && true"])),
-            frame(3 * S, args(11, 10, &["cargo", "test"])),
+            // What this one wrote to its output is kept beside the run.
+            frame(3 * S, {
+                let mut body = args(11, 10, &["cargo", "test"]);
+                if let Body::Args(a) = &mut body {
+                    a.cid = 77;
+                }
+                body
+            }),
             frame(4 * S, args(10, 5, &["true"])),
             frame(5 * S, exit(11, 101 << 8)),
             frame(6 * S, exit(10, 0)),
@@ -926,6 +965,34 @@ mod tests {
         }
         w.sync().expect("sync");
         fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
+        {
+            use ttx_log::piped::{Kind, Record};
+            let kept: Vec<u8> = [
+                Record {
+                    ts_unix_ns: 4 * S,
+                    offset: 0,
+                    kind: Kind::Data,
+                    data: b"\x1b[31mtest result: FAILED\x1b[0m pipedword\n".to_vec(),
+                },
+                Record {
+                    ts_unix_ns: 5 * S,
+                    offset: 39,
+                    kind: Kind::End,
+                    data: Vec::new(),
+                },
+            ]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+            fs::write(ttx_log::piped::path(&dir, 77, 0), kept).expect("kept output");
+        }
+        let piped_hit = |idx: &Index| {
+            idx.search("pipedword", 5)
+                .expect("search")
+                .into_iter()
+                .map(|hit| (hit.seen.kind, hit.command, hit.snippet))
+                .collect::<Vec<_>>()
+        };
         // The same frames in a user's own spool are that user's say-so, and no command.
         let spool = data.path().join("owned/1000").join(Id::now().to_string());
         fs::create_dir_all(&spool).expect("spool");
@@ -991,6 +1058,27 @@ mod tests {
             ),
         ];
         assert_eq!(rows(&idx), want);
+        // What it wrote is found, and names the command that wrote it.
+        let found = vec![(
+            "piped".to_owned(),
+            text("cargo test"),
+            "test result: FAILED [pipedword]".to_owned(),
+        )];
+        assert_eq!(piped_hit(&idx), found);
+        // Its file expires while the run's raw stays, and the index is rebuilt: the logged
+        // text still answers.
+        let kept_file = ttx_log::piped::path(&dir, 77, 0);
+        let kept_bytes = fs::read(&kept_file).expect("kept");
+        fs::write(ttx_log::tombstone::expired_marker(&kept_file), "retention").expect("mark");
+        fs::remove_file(&kept_file).expect("expire output");
+        drop(idx);
+        fs::remove_dir_all(data.path().join("index")).expect("drop the index");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert_eq!(piped_hit(&idx), found, "past its file");
+        fs::remove_file(ttx_log::tombstone::expired_marker(&kept_file)).expect("unmark");
+        fs::write(&kept_file, kept_bytes).expect("restore");
         assert!(
             idx.commands(10)
                 .expect("all")
@@ -1005,12 +1093,14 @@ mod tests {
         );
         fs::write(ttx_log::tombstone::expired_marker(&path), "retention").expect("expire");
         fs::remove_file(&path).expect("evict");
+        fs::remove_file(ttx_log::piped::path(&dir, 77, 0)).expect("evict output");
         drop(idx);
         fs::remove_dir_all(data.path().join("index")).expect("drop the index");
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
         let mut idx = ingest::open(&db).expect("index");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("rebuild");
         assert_eq!(rows(&idx), want, "frozen from the text log");
+        assert_eq!(piped_hit(&idx), found, "its output's text too");
         // Deleted, it is forgotten.
         ttx_log::tombstone::bury(&dir, "deleted\n").expect("bury");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("forget");

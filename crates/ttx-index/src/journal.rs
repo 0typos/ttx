@@ -416,6 +416,7 @@ mod tests {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         }
     }
 

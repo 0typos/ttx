@@ -16,8 +16,10 @@ mod health;
 mod indexer;
 mod labels;
 mod live;
+mod mute;
 mod observed;
 mod owned;
+mod piped;
 mod proxyctl;
 mod receipts;
 mod retention;
@@ -61,11 +63,12 @@ fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
          [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input] \
-         [--record-commands]",
+         [--record-commands [--record-command-output [--output-max 256K] [--output-cap 1G]]]",
     )?;
     let data_dir = opts.data_dir;
     // Before the kernel programs are attached: they are told at load whose commands to read.
     ttx_bpf::record_arguments(opts.record_commands);
+    ttx_bpf::loader::record_output(opts.record_output);
     prepare_store(&data_dir)?;
     // Every stream and connection is a descriptor: the soft limit (often
     // 1024) up to the hard one, so a crowd of clients meets the caps, not
@@ -102,6 +105,16 @@ fn main() -> anyhow::Result<()> {
         pin_dir: opts.pin_dir.as_ref().map(|path| path.display().to_string()),
         indexer: opts.indexer.as_ref().map(|path| path.display().to_string()),
         relay_commands: opts.relay_commands.clone(),
+        output_max_bytes: if opts.record_output {
+            opts.output_max
+        } else {
+            0
+        },
+        output_cap_bytes: if opts.record_output {
+            opts.output_cap
+        } else {
+            0
+        },
         ..Default::default()
     };
     retention_policy::load(&data_dir, &mut storage).context("read saved retention policy")?;
@@ -115,6 +128,13 @@ fn main() -> anyhow::Result<()> {
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     store.record_commands = opts.record_commands;
+    if opts.record_output {
+        store.runs.piped = Some(piped::Piped::new(opts.output_max));
+    }
+    let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
+    if opts.record_commands {
+        store.runs.mutes = Some(Arc::clone(&mutes));
+    }
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
     let clean_file = data_dir.join(CLEAN_STOP);
@@ -219,6 +239,7 @@ fn main() -> anyhow::Result<()> {
             open: store.open_ids(),
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
+            mutes: Arc::clone(&mutes),
         }),
         Arc::new(Mutex::new(grants::Grants::persisted(
             data_dir.join("grants.pb"),
@@ -674,6 +695,9 @@ fn main() -> anyhow::Result<()> {
         &mut byte_drops,
         &mut output_drops,
     )?;
+    if let Some(piped) = store.runs.piped.as_mut() {
+        piped.stop(health::unix_ns());
+    }
     stored(&mut store, Store::sync).context("final sync")?;
     // A stop in an outage is not clean: the next start must not trust a
     // replay whose gap and releases never reached the disk.
@@ -789,6 +813,16 @@ fn drain(
         store.publish_open();
         return Ok(true);
     }
+    // Where the output ring stands before the arguments are read.
+    if store.out_positions.is_none()
+        && let Some(ring) = cap.out()
+    {
+        store.out_positions = Some(receipts::RingPositions::map(ring.as_raw_fd())?);
+    }
+    let out_target = store
+        .out_positions
+        .as_ref()
+        .map(|positions| positions.producer.read());
     // What commands were started with, for their launchers' runs, in the order they came.
     let mut budget = DRAIN_BUDGET;
     while budget > 0
@@ -814,6 +848,48 @@ fn drain(
             // Read on a takeover, an event is minutes old.
             let fresh = monotonic_ns().saturating_sub(h.ts_ns) < 1_000_000_000;
             stored(store, |s| s.args(&h, &area, fresh, totals))?;
+        }
+    }
+    // What commands wrote, up to where the ring stood before their arguments were read: a
+    // chunk comes after its command's arguments, which are then read too. Not past arguments
+    // left unread.
+    if budget > 0
+        && let Some(target) = out_target
+    {
+        let mut budget = DRAIN_BUDGET;
+        let positions = store.out_positions.take().expect("output cursors");
+        while budget > 0
+            && positions.consumer.read() < target
+            && let Some(item) = cap.out().and_then(|ring| ring.next())
+        {
+            budget -= 1;
+            let Some(h) = decode::<ttx_bpf_event::OutHeader>(&item) else {
+                totals.skipped += 1;
+                continue;
+            };
+            if h.version != ttx_bpf_event::OUT_VERSION {
+                *bad_version += 1;
+                continue;
+            }
+            let start = size_of::<ttx_bpf_event::OutHeader>();
+            let Some(data) = item.get(start..start + h.len as usize) else {
+                totals.skipped += 1;
+                continue;
+            };
+            store.out(&h, data);
+        }
+        store.out_positions = Some(positions);
+    }
+    // Muted commands, and the processes muted, marked dark: what they start is not read.
+    if let Some(mutes) = &store.runs.mutes {
+        let dark = std::mem::take(
+            &mut mutes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .darken,
+        );
+        for tgid in dark {
+            let _ = cap.darken(tgid);
         }
     }
     live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
@@ -1687,6 +1763,12 @@ struct Options {
     allow_input: bool,
     /// Whether the commands launchers start without a terminal are recorded, as runs.
     record_commands: bool,
+    /// Whether what those commands write to their standard output and error is kept.
+    record_output: bool,
+    /// Bytes kept of each destination's output: half its start, half its end.
+    output_max: u64,
+    /// Bytes of kept output one user's runs may hold.
+    output_cap: u64,
 }
 
 impl Options {
@@ -1701,6 +1783,9 @@ impl Options {
             text_cap: None,
             allow_input: false,
             record_commands: false,
+            record_output: false,
+            output_max: 256 << 10,
+            output_cap: 1 << 30,
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -1721,6 +1806,22 @@ impl Options {
                 "--no-indexer" => opts.indexer = None,
                 "--allow-input" => opts.allow_input = true,
                 "--record-commands" => opts.record_commands = true,
+                "--record-command-output" => opts.record_output = true,
+                "--output-max" => {
+                    opts.output_max = args
+                        .next()
+                        .as_deref()
+                        .and_then(retention::parse_size)
+                        .filter(|max| *max >= 2)
+                        .context("--output-max takes a size: 256K, 4M, or bytes")?;
+                }
+                "--output-cap" => {
+                    opts.output_cap = args
+                        .next()
+                        .as_deref()
+                        .and_then(retention::parse_size)
+                        .context("--output-cap takes a size: 1G, 512M, or bytes")?;
+                }
                 "--text-cap" => {
                     opts.text_cap = Some(
                         args.next()
@@ -1748,6 +1849,10 @@ impl Options {
                 other => anyhow::bail!("unknown argument {other}"),
             }
         }
+        anyhow::ensure!(
+            opts.record_commands || !opts.record_output,
+            "--record-command-output keeps what recorded commands write: it needs --record-commands"
+        );
         Ok(opts)
     }
 }
@@ -1828,7 +1933,9 @@ fn capture(
     };
     // What the programs are, and what they were told at load: whose commands to read. A
     // pinned set loaded with another answer is replaced, as one from another build is.
-    let id = ttx_bpf::loader::object_id(object) ^ ttx_bpf::loader::user_slice_id().rotate_left(17);
+    let id = ttx_bpf::loader::object_id(object)
+        ^ ttx_bpf::loader::user_slice_id().rotate_left(17)
+        ^ u64::from(ttx_bpf::loader::output_recorded()).rotate_left(41);
     let id_file = data_dir.join(PINNED_OBJECT_ID);
     let recorded: Option<u64> = std::fs::read_to_string(&id_file)
         .ok()

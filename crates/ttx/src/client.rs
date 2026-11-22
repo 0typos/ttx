@@ -371,6 +371,73 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ttx mute`: stop recording what a launcher starts without a terminal.
+pub fn mute(args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: ttx mute [--delete] <pid> | [--delete] --program <name or path> \
+         | --unmute <pid> | --unmute --program <name or path> | --list";
+    let mut request = ttx_api::v1::MuteRequest::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--list" => request.list = true,
+            "--unmute" => request.unmute = true,
+            "--delete" => request.delete = true,
+            "--program" => {
+                let name = rest.next().context(USAGE)?;
+                request.program = Some(program_path(name)?);
+            }
+            pid => request.pid = Some(pid.parse().map_err(|_| anyhow::anyhow!("{USAGE}"))?),
+        }
+    }
+    anyhow::ensure!(
+        request.list || request.pid.is_some() != request.program.is_some(),
+        "{USAGE}"
+    );
+    let reply = with_daemon(async move |mut c| {
+        Ok(c.mute(request)
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .into_inner())
+    })?;
+    for note in &reply.notes {
+        println!("{note}");
+    }
+    if !reply.deleted.is_empty() {
+        // The store's indexer drops their text and commands at its next pass.
+        println!(
+            "deleted {} runs: {}",
+            reply.deleted.len(),
+            reply.deleted.join(" ")
+        );
+    }
+    if reply.muted.is_empty() {
+        println!("nothing is muted");
+    } else {
+        println!("muted:");
+        for line in &reply.muted {
+            println!("  {line}");
+        }
+    }
+    Ok(())
+}
+
+/// A program by its path, or by its name on the PATH.
+fn program_path(name: &str) -> anyhow::Result<String> {
+    // The daemon's working directory is not this one: a path goes whole.
+    if name.contains('/') {
+        return std::fs::canonicalize(name)
+            .map(|path| path.display().to_string())
+            .with_context(|| format!("no program at {name}"));
+    }
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .map(|found| found.display().to_string())
+        .with_context(|| format!("no program {name} on the PATH: give its path"))
+}
+
 /// `ttx delete <terminal id>`: delete a whole owned recording. The daemon
 /// removes its copies first (or nothing is removed); then this user's spool
 /// and default index, which only they can reach.

@@ -196,7 +196,9 @@ enum SearchReplay {
 
 impl From<Hit> for SearchResult {
     fn from(h: Hit) -> Self {
-        let replay = h.seen.from.map(|(start, offset)| {
+        // What a run's command wrote is not in the run's frames: its own export has it.
+        let from = h.seen.from.filter(|_| h.seen.kind != ttx_index::PIPED);
+        let replay = from.map(|(start, offset)| {
             let start = Id::from_bytes(start);
             let dir = format!("<dir>/{}", h.seen.terminal);
             let (command, segment) = if let Some(end) = h.replay_end {
@@ -238,7 +240,9 @@ impl From<StoreHit> for SearchResult {
                     .ok()
                     .map(|id| Id::from_bytes(id).to_string())
             });
-        let replay = if h.raw_expired {
+        let replay = if h.kind == ttx_index::PIPED {
+            None
+        } else if h.raw_expired {
             Some(SearchReplay::Expired)
         } else {
             h.offset.and_then(|offset| {
@@ -523,6 +527,7 @@ fn commands_store(args: &[String]) -> anyhow::Result<()> {
                 pid: c.pid,
                 ppid: c.ppid,
                 stdio: c.stdio,
+                cid: c.cid,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1154,6 +1159,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
                     pid: c.pid,
                     ppid: c.ppid,
                     stdio: c.stdio.map(cut),
+                    cid: c.cid,
                 })
             })
             .collect::<Result<_, ttx_index::Error>>()?,
@@ -1376,6 +1382,87 @@ pub(crate) struct Session {
     /// A run, which the daemon alone writes: only there is an argument frame a command.
     /// A proxy's spool is its user's to shape, and what it says the kernel saw is not taken.
     run: bool,
+    /// A run's commands whose output may be kept, waiting for its files to be finished.
+    piped: Vec<Waiting>,
+}
+
+/// A run's command whose output is kept in its run's directory (decision 33).
+#[derive(Clone)]
+struct Waiting {
+    cid: u64,
+    /// Its argument frame: where its command starts.
+    from: ([u8; 16], u64),
+    start_ns: u64,
+    /// Its destinations: 0 its standard output, 1 its error where that was another.
+    slots: Vec<u8>,
+}
+
+/// How long a command's output is waited for: its files are finished at its end.
+const PIPED_WAIT_NS: u64 = 24 * 3600 * 1_000_000_000;
+
+/// The text of what a command wrote: its kept bytes with a line for each run not kept,
+/// escapes and carriage returns taken out. None for what reads as binary.
+fn piped_text(p: &ttx_log::piped::Piped) -> Option<String> {
+    let (parts, after) = p.parts();
+    if parts.iter().any(|(_, bytes, _)| bytes.contains(&0)) {
+        return None;
+    }
+    let gap = |n: u64| format!("\n[… {n} bytes not kept …]\n");
+    let mut out = String::new();
+    let (mut chars, mut bad) = (0usize, 0usize);
+    // Each record on its own: a cut through an escape cannot swallow the line saying so.
+    for (_, bytes, missing) in parts {
+        if missing > 0 {
+            out.push_str(&gap(missing));
+        }
+        let text = String::from_utf8_lossy(bytes);
+        chars += text.chars().count();
+        bad += text.matches('\u{FFFD}').count();
+        out.push_str(&plain(&text));
+    }
+    if after > 0 {
+        out.push_str(&gap(after));
+    }
+    if bad * 20 > chars.max(1) {
+        return None;
+    }
+    out.truncate(out.trim_end().len());
+    Some(out)
+}
+
+/// Text with terminal escapes taken out (CSI, OSC and the like, and an escape's
+/// intermediates and final byte), a carriage return read as a line end, and other controls
+/// dropped.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: parameters and intermediates, then one final byte.
+                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+                // OSC and the like: up to BEL or ST.
+                Some(']' | 'P' | '_' | '^') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                // Intermediates (`ESC ( B`), then a final byte.
+                Some(' '..='/') => {
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => out.push('\n'),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Where a run's command sent its output, in words: `stdout: file "/tmp/out" (appending) ·
@@ -1432,6 +1519,7 @@ impl Session {
             last_segment: None,
             at: None,
             run: key.starts_with("runs/"),
+            piped: Vec::new(),
         })
     }
 
@@ -1504,6 +1592,51 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// What a run's commands wrote, from their destinations' files in the run's directory
+    /// `dir`: a chunk each, once a file is finished. One that expired, or never came, is let go.
+    pub(crate) fn piped(&mut self, dir: &Path) {
+        use ttx_log::piped::{self, Found};
+        if self.piped.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let mut waiting = std::mem::take(&mut self.piped);
+        for w in &mut waiting {
+            let chunks = &mut self.chunks;
+            // Read whole only once finished: until then its last record says it is not.
+            w.slots.retain(|slot| match piped::path(dir, w.cid, *slot) {
+                file if file.exists() && !piped::finished(&file) => {
+                    now.saturating_sub(w.start_ns) < PIPED_WAIT_NS
+                }
+                _ => true,
+            } && match piped::find(dir, w.cid, *slot) {
+                Found::Piped(p) if p.end.is_some() => {
+                    if let Some(text) = piped_text(&p).filter(|t| !t.trim().is_empty()) {
+                        chunks.out.push((
+                            Seen {
+                                terminal: chunks.terminal.clone(),
+                                kind: ttx_index::PIPED.into(),
+                                first_unix_ns: w.start_ns,
+                                last_unix_ns: p.end.as_ref().map_or(w.start_ns, |e| e.ts_unix_ns),
+                                from: Some(w.from),
+                                // One chunk per destination: told apart by this alone.
+                                to: Some((w.from.0, w.from.1 + u64::from(*slot))),
+                            },
+                            text,
+                        ));
+                    }
+                    false
+                }
+                Found::Expired => false,
+                _ => now.saturating_sub(w.start_ns) < PIPED_WAIT_NS,
+            });
+        }
+        waiting.retain(|w| !w.slots.is_empty());
+        self.piped = waiting;
     }
 
     /// End inference at a gap in the retained evidence.
@@ -1639,13 +1772,34 @@ impl Session {
             }
             // A run: a command started without a terminal, as the kernel saw it started.
             Some(Body::Args(a)) if self.run => {
+                // Its destinations the daemon follows: a file, a pipe or a socket, and its
+                // standard error only where that is another.
+                use v1::stdio::Kind as K;
+                let slots: Vec<u8> = a
+                    .stdio
+                    .iter()
+                    .filter(|one| matches!(one.kind(), K::File | K::Pipe | K::Socket))
+                    .filter_map(|one| match one.fd {
+                        1 => Some(0),
+                        2 if !one.same_as_fd1 => Some(1),
+                        _ => None,
+                    })
+                    .collect();
+                if a.cid != 0 && !slots.is_empty() && !self.piped.iter().any(|w| w.cid == a.cid) {
+                    self.piped.push(Waiting {
+                        cid: a.cid,
+                        from: (segment.to_bytes(), offset),
+                        start_ns: at,
+                        slots,
+                    });
+                }
                 deriver.launched(
                     coord(0),
                     at,
                     (a.tgid, a.ppid),
                     &a.argv,
                     &a.cwd,
-                    stdio_words(&a.stdio),
+                    (stdio_words(&a.stdio), a.cid),
                 );
             }
             Some(Body::Input(i)) => {

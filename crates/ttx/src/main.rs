@@ -186,6 +186,7 @@ fn main() -> anyhow::Result<()> {
         [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(client::Change::Untrack, rest),
         [cmd, rest @ ..] if cmd == "track" => client::set_tracking(client::Change::Track, rest),
         [cmd, rest @ ..] if cmd == "delete" => client::delete(rest),
+        [cmd, rest @ ..] if cmd == "mute" => client::mute(rest),
         [cmd, rest @ ..] if cmd == "label" => client::label(rest),
         [cmd, rest @ ..] if cmd == "send" => client::send(rest),
         [cmd, rest @ ..] if cmd == "watch-commands" => watch::run(rest),

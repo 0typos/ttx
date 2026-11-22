@@ -204,6 +204,8 @@ message DerivedCommand {
   optional uint32 ppid = 17;
   // A run's command: where its output pointed as it started, in words.
   optional string stdio = 18;
+  // A run's command: which it was to the kernel, by which what it wrote is found.
+  optional uint64 cid = 19;
 }
 
 // The task that made a driver write.

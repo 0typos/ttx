@@ -113,13 +113,22 @@ pub fn command_child(args: &[String]) -> anyhow::Result<()> {
         );
     };
     let index = ttx_index::Index::open_read(Path::new(db)).context("open history index")?;
-    let bounds = index
-        .command_output_bounds(recording, id.parse()?)?
-        .context("command output bounds are unavailable")?;
+    let id = id.parse()?;
+    let bounds = index.command_output_bounds(recording, id)?;
+    // A run's command has no bounds in a terminal's output: what it wrote, where kept, is
+    // in its own files.
+    let cid = match bounds {
+        Some(_) => None,
+        None => index.command_cid(recording, id)?,
+    };
     drop(index);
     let out = std::io::stdout();
     let mut out = io::BufWriter::new(out.lock());
-    cast_command(Path::new(dir), bounds, &mut out)?;
+    match (bounds, cid) {
+        (Some(bounds), _) => cast_command(Path::new(dir), bounds, &mut out)?,
+        (None, Some(cid)) => cast_piped(Path::new(dir), cid, &mut out)?,
+        (None, None) => anyhow::bail!("command output bounds are unavailable"),
+    }
     out.flush()?;
     Ok(())
 }
@@ -218,6 +227,80 @@ fn snapshot(
         .collect::<anyhow::Result<_>>()?;
     anyhow::ensure!(!is_tombstoned(dir), "recording is deleted");
     Ok(files)
+}
+
+/// What a run's command wrote to its standard output and error (decision 33), as a cast:
+/// each destination's kept bytes at the times they came, a line where bytes were not kept,
+/// and a last line where it was not followed to its end. A pipe's line feeds are a
+/// terminal's line ends here.
+fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> {
+    use ttx_log::piped::{self, Found, Kind};
+    let gap = |n: u64| format!("\r\n[… {n} bytes not kept …]\r\n").into_bytes();
+    let lines = |data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        for (i, &b) in data.iter().enumerate() {
+            if b == b'\n' && (i == 0 || data[i - 1] != b'\r') {
+                out.push(b'\r');
+            }
+            out.push(b);
+        }
+        out
+    };
+    let mut events: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut notes = Vec::new();
+    let mut kept = false;
+    for (slot, name) in [(0u8, "its output"), (1, "its error")] {
+        match piped::find(dir, cid, slot) {
+            Found::Piped(p) => {
+                kept = true;
+                let (parts, after) = p.parts();
+                for (r, bytes, missing) in parts {
+                    if missing > 0 {
+                        events.push((r.ts_unix_ns, gap(missing)));
+                    }
+                    events.push((r.ts_unix_ns, lines(bytes)));
+                }
+                match &p.end {
+                    Some(end) => {
+                        if after > 0 {
+                            events.push((end.ts_unix_ns, gap(after)));
+                        }
+                        if end.kind == Kind::Cut {
+                            notes.push(format!("{name} was not followed to its end"));
+                        }
+                    }
+                    None => notes.push(format!("{name} is still being written")),
+                }
+            }
+            Found::Expired => {
+                kept = true;
+                notes.push(format!(
+                    "{name} expired, past its user's cap for kept output"
+                ));
+            }
+            Found::None => {}
+        }
+    }
+    anyhow::ensure!(kept, "nothing it wrote is kept");
+    events.sort_by_key(|(at, _)| *at);
+    let last = events.last().map_or(0, |(at, _)| *at);
+    if !notes.is_empty() {
+        events.push((last, format!("\r\n[{}]\r\n", notes.join("; ")).into_bytes()));
+    }
+    let mut cast = Cast {
+        partial: Some("partial recording: what a command without a terminal wrote"),
+        ..Cast::default()
+    };
+    for (unix_ns, data) in events {
+        let at = cast.frame_time(Some(Time {
+            mono_ns: 0,
+            unix_ns,
+        }));
+        if !data.is_empty() {
+            cast.output(out, at, &data)?;
+        }
+    }
+    cast.finish(out)
 }
 
 /// Emit a strict clip. Offsets are frame boundaries and bytes are half-open
@@ -674,7 +757,7 @@ mod tests {
                 .skip(1)
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
                 .filter(|event| event[1] == "o")
-                .map(|event| event[2].as_str().expect("text").to_owned())
+                .map(|event| event[2].as_str().expect("data").to_owned())
                 .collect();
             assert_eq!(played, expected);
         }
@@ -1069,5 +1152,46 @@ mod tests {
                 "[1.500000, \"m\", \"gap: 3 events lost\"]",
             ]
         );
+    }
+
+    #[test]
+    fn a_run_commands_kept_output_is_a_cast_with_its_gaps_said() {
+        use ttx_log::piped::{self, Kind, Record};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = 1_700_000_000_000_000_000u64;
+        let records = [
+            Record {
+                ts_unix_ns: at,
+                offset: 0,
+                kind: Kind::Data,
+                data: b"one\n".to_vec(),
+            },
+            Record {
+                ts_unix_ns: at + 1_000_000_000,
+                offset: 100,
+                kind: Kind::Data,
+                data: b"two\n".to_vec(),
+            },
+            Record {
+                ts_unix_ns: at + 2_000_000_000,
+                offset: 104,
+                kind: Kind::End,
+                data: Vec::new(),
+            },
+        ];
+        let bytes: Vec<u8> = records.iter().flat_map(Record::encode).collect();
+        fs::write(piped::path(dir.path(), 9, 0), bytes).expect("write");
+        let mut out = Vec::new();
+        cast_piped(dir.path(), 9, &mut out).expect("cast");
+        let cast = String::from_utf8(out).expect("utf-8");
+        let text: String = cast
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event"))
+            .filter(|event| event[1] == "o")
+            .map(|event| event[2].as_str().expect("data").to_owned())
+            .collect();
+        assert_eq!(text, "one\r\n\r\n[… 96 bytes not kept …]\r\ntwo\r\n");
+        assert!(cast_piped(dir.path(), 10, &mut Vec::new()).is_err());
     }
 }

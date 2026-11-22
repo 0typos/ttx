@@ -33,7 +33,7 @@ pub enum Error {
     CommandCursorExpired,
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS commands (
     principal TEXT,
     pid INTEGER,
     ppid INTEGER,
-    stdio TEXT
+    stdio TEXT,
+    cid INTEGER
 );
 CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
 CREATE TABLE IF NOT EXISTS command_output_bounds (
@@ -158,6 +159,9 @@ pub struct Index {
 pub const DELETED: &str = "deleted";
 /// Newly visible lines bounded by a shell's explicit command markers.
 pub const COMMAND_SCREEN: &str = "command-screen";
+/// What a run's command wrote to one of its destinations (decision 33): `from` is its
+/// argument frame, which is where its command starts.
+pub const PIPED: &str = "piped";
 
 /// Choose the innermost/latest command whose interval contains a screen.
 const SCREEN_COMMAND: &str = "
@@ -194,6 +198,8 @@ pub struct CommandRow {
     pub ppid: Option<u32>,
     /// A run's command: where its output pointed, in words.
     pub stdio: Option<String>,
+    /// A run's command: which it was to the kernel.
+    pub cid: Option<u64>,
 }
 
 /// Metadata predicates applied together before limiting authorized commands.
@@ -310,8 +316,8 @@ impl Index {
             tx.execute(
                 "INSERT INTO commands(id, terminal, start_segment, start_offset,
                     start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
-                    rule_version, principal, pid, ppid, stdio)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    rule_version, principal, pid, ppid, stdio, cid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     c.id.to_bytes().as_slice(),
                     terminal,
@@ -330,6 +336,8 @@ impl Index {
                     c.pid,
                     c.ppid,
                     c.stdio,
+                    // A kernel time in nanoseconds: well inside a signed 64-bit integer.
+                    c.cid.map(|cid| cid as i64),
                 ],
             )?;
             if let Some(bounds) = c.output {
@@ -414,6 +422,20 @@ impl Index {
         )?;
         journal::after_replace(&tx, terminal, source == DELETED)?;
         Ok(tx.commit()?)
+    }
+
+    /// A run's command's kernel id (decision 33), by which what it wrote is found.
+    pub fn command_cid(&self, terminal: &str, id: Id) -> Result<Option<u64>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cid FROM commands WHERE terminal = ?1 AND id = ?2",
+                params![terminal, id.to_bytes().as_slice()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|cid| cid as u64))
     }
 
     /// Look up verified endpoints by both recording and command identity.
@@ -577,7 +599,7 @@ impl Index {
         };
         let sql = format!(
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal, pid, ppid,
-                    stdio
+                    stdio, cid
              FROM commands cmd
              WHERE (:text = '' OR instr(lower(text), lower(:text)) > 0)
                AND (:id IS NULL OR id = :id)
@@ -613,6 +635,7 @@ impl Index {
                     pid: r.get(9)?,
                     ppid: r.get(10)?,
                     stdio: r.get(11)?,
+                    cid: r.get::<_, Option<i64>>(12)?.map(|cid| cid as u64),
                 })
             },
         )?;
@@ -779,6 +802,11 @@ impl Index {
              JOIN chunk_refs r ON r.chunk = c.id
              LEFT JOIN commands cmd ON cmd.id = CASE r.kind
                 WHEN '{COMMAND_SCREEN}' THEN ({SCREEN_COMMAND})
+                WHEN '{PIPED}' THEN (
+                    SELECT cm.id FROM commands cm
+                     WHERE cm.terminal = r.terminal
+                       AND cm.start_segment = coalesce(r.from_segment, r.range_start)
+                       AND cm.start_offset = r.from_offset)
                 WHEN 'committed' THEN (
                     SELECT cm.id FROM commands cm
                      WHERE cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
@@ -786,7 +814,7 @@ impl Index {
                      ORDER BY cm.start_ns DESC LIMIT 1)
                 END
              WHERE text_fts MATCH :query {filter}
-               AND (NOT :exact OR r.kind = '{COMMAND_SCREEN}') {COMMAND_FILTERS}
+               AND (NOT :exact OR r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')) {COMMAND_FILTERS}
              ORDER BY r.last_unix_ns DESC
              LIMIT :limit"
         );
@@ -918,6 +946,7 @@ mod tests {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         };
         let d = Derived {
             chunks: vec![
@@ -1015,6 +1044,7 @@ mod tests {
                 pid: None,
                 ppid: None,
                 stdio: None,
+                cid: None,
             };
             idx.replace(
                 key,
@@ -1069,6 +1099,7 @@ mod tests {
                     pid: None,
                     ppid: None,
                     stdio: None,
+                    cid: None,
                 })
                 .collect();
             idx.replace(
@@ -1120,6 +1151,7 @@ mod tests {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         };
         let wanted = command(10, Some(0), "/src", "worker", Some(20));
         let wanted_id = wanted.id.to_bytes();
@@ -1196,6 +1228,7 @@ mod tests {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         };
         let snapshot = |at, text: &str| {
             (

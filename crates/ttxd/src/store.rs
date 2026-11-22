@@ -148,7 +148,7 @@ pub struct Store {
     clock: Clock,
     host: Segment,
     /// The commands launchers start without a terminal, a recording per launcher.
-    runs: crate::runs::Runs,
+    pub(crate) runs: crate::runs::Runs,
     /// Whether those are recorded at all (`--record-commands`): off, what the kernel still
     /// sends, from programs loaded with another setting, is dropped here.
     pub record_commands: bool,
@@ -185,6 +185,8 @@ pub struct Store {
     interrupted: HashSet<Id>,
     receipts: Option<Receipts>,
     pub meta_positions: Option<receipts::RingPositions>,
+    /// The output ring's cursors, mapped once.
+    pub out_positions: Option<receipts::RingPositions>,
     byte_map_id: u32,
     pending_crash: Option<v1::Frame>,
     storage_boundary_written: bool,
@@ -300,6 +302,7 @@ impl Store {
             interrupted: HashSet::new(),
             receipts: None,
             meta_positions: None,
+            out_positions: None,
             byte_map_id: 0,
             pending_crash: None,
             storage_boundary_written: false,
@@ -1019,6 +1022,18 @@ impl Store {
         let time = self.clock.time(h.ts_ns);
         w.frames += self.runs.args(time, h, area, fresh, launcher)?;
         Ok(())
+    }
+
+    /// What a recorded command wrote, or the end of it, as the kernel sent it.
+    pub fn out(&mut self, h: &ttx_bpf_event::OutHeader, data: &[u8]) {
+        if let Some(piped) = self.runs.piped.as_mut() {
+            let at = self.clock.time(h.ts_ns).unix_ns;
+            if h.flags & ttx_bpf_event::OUT_END != 0 {
+                piped.end(at, h.cid, h.slot, h.offset);
+            } else {
+                piped.data(at, h.cid, h.slot, h.offset, data);
+            }
+        }
     }
 
     /// Record a tracking change on the host segment and, when it is open,

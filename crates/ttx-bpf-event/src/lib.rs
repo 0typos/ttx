@@ -83,7 +83,14 @@ pub const STAT_LOST_OUTPUT_BYTES: u32 = 13;
 pub const STAT_ARGS_DROP: u32 = 14;
 /// Children of a private tree that could not be marked: the set was full.
 pub const STAT_PRIVATE_FULL: u32 = 15;
-pub const STAT_COUNT: u32 = 16;
+/// Chunks of a command's output not sent: the ring was full, or its memory could not be read.
+pub const STAT_OUT_DROP: u32 = 16;
+/// Bytes a command wrote that were not sent: past its rate or its ceiling, or in a chunk
+/// that was dropped.
+pub const STAT_OUT_LOST_BYTES: u32 = 17;
+/// Commands whose output could not be followed: the table of them was full.
+pub const STAT_OUT_UNFOLLOWED: u32 = 18;
+pub const STAT_COUNT: u32 = 19;
 
 pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "pty_write calls",
@@ -102,6 +109,9 @@ pub const STAT_NAMES: [&str; STAT_COUNT as usize] = [
     "output bytes lost before enqueue",
     "argument lists dropped",
     "private children unmarked",
+    "command output chunks dropped",
+    "command output bytes not sent",
+    "commands whose output was not followed",
 ];
 
 /// Header on every byte event; the payload follows in [`ByteEvent::data`].
@@ -274,4 +284,76 @@ pub fn decode<T: Copy>(item: &[u8]) -> Option<T> {
     // SAFETY: length checked; T is a repr(C) plain-data event and
     // read_unaligned tolerates any alignment.
     Some(unsafe { core::ptr::read_unaligned(item.as_ptr().cast::<T>()) })
+}
+
+/// The layout of [`OutHeader`], which is its ring's alone.
+pub const OUT_VERSION: u32 = 1;
+
+/// [`OutHeader::flags`]: the command's leader exited; `offset` is every byte the kernel saw
+/// written to this destination, and no data follows.
+pub const OUT_END: u8 = 1;
+
+/// What a command wrote to the standard output or error it was started with, in a chunk of
+/// payload class `N` ([`SMALL`], [`MID`], [`LARGE`]), or the end of it ([`OUT_END`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OutHeader {
+    /// [`OUT_VERSION`].
+    pub version: u32,
+    /// Bytes in [`OutEvent::data`].
+    pub len: u32,
+    pub ts_ns: u64,
+    /// The command: [`ArgsHeader::cid`] of its argument event.
+    pub cid: u64,
+    /// Where `data[0]` falls in all the command wrote there, as the kernel counted it: past
+    /// the previous chunk's end where bytes went unsent.
+    pub offset: u64,
+    /// The process that wrote: the command or one it started.
+    pub tgid: u32,
+    /// 0 for the open file that was its standard output, 1 for its standard error where
+    /// that was another.
+    pub slot: u8,
+    /// [`OUT_END`].
+    pub flags: u8,
+    /// Zero.
+    pub reserved: u16,
+}
+
+const _: () = assert!(size_of::<OutHeader>() == 40);
+
+/// An output event of payload class `N`.
+#[repr(C)]
+pub struct OutEvent<const N: usize> {
+    pub header: OutHeader,
+    pub data: [u8; N],
+}
+
+/// A command whose output is followed: what the kernel registered at its exec, by process.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutCmd {
+    pub cid: u64,
+    /// The open files of its standard output and error, 0 where not followed; the second
+    /// is 0 too where it is the first (`2>&1`).
+    pub files: [u64; 2],
+    /// Their inodes, checked again at each write: a freed file's address is reused.
+    pub inodes: [u64; 2],
+    /// The process that registered it: a child carries its parent's, and an exec in place
+    /// keeps the first registration.
+    pub owner: u32,
+    pub reserved: u32,
+}
+
+/// A destination's sending budget, by (cid, slot).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutBudget {
+    /// Bytes that may be sent now.
+    pub tokens: u64,
+    /// When `tokens` was last refilled.
+    pub last_ns: u64,
+    /// Bytes seen written.
+    pub seen: u64,
+    /// Bytes sent.
+    pub sent: u64,
 }

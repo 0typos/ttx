@@ -1,0 +1,631 @@
+//! What recorded commands write (decision 33): the kernel's chunks of each command's
+//! standard output and error, kept per destination as its head and its tail in a file of
+//! the command's run (`ttx_log::piped`).
+//!
+//! The head is written as it comes; the tail is held here until the command ends, then
+//! written. A destination that is a regular file on a local filesystem is held by name from
+//! the start, and read back at the end where the kernel missed any of it: some writes
+//! (`copy_file_range`, `sendfile`, `splice`) never pass the hooks.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use ttx_frame::v1;
+use ttx_log::piped::{self, Kind, Record};
+use ttx_log::tombstone;
+
+/// Tail bytes held in memory for every command at once: past it a tail keeps no more, and
+/// says where it lost bytes.
+const TAIL_HELD: u64 = 64 << 20;
+/// Commands followed at once: past it, a new one's output is not kept.
+const FOLLOWED: usize = 4096;
+/// How long a destination waits after its command's exit for the kernel's end of it.
+const END_WAIT: Duration = Duration::from_secs(10);
+/// A command is let go after this long whatever is known of it: its exit went unseen.
+const LONGEST: Duration = Duration::from_secs(24 * 3600);
+/// Filesystems whose files are read back: local ones, which answer without waiting on a
+/// server or a user's process (ext4, btrfs, xfs, tmpfs, overlay, f2fs, zfs).
+const LOCAL: [u32; 7] = [
+    0xEF53,
+    0x9123_683E,
+    0x5846_5342,
+    0x0102_1994,
+    0x794C_7630,
+    0xF2F5_2010,
+    0x2FC1_2FC1,
+];
+
+pub(crate) struct Piped {
+    /// Bytes kept per destination: half from its start, half from its end.
+    max: u64,
+    cmds: HashMap<u64, Cmd>,
+    tgids: HashMap<u32, u64>,
+    tail_held: u64,
+    /// Chunks that belonged to no command being followed.
+    pub(crate) strays: u64,
+    /// Destinations not kept for a failure of the disk.
+    pub(crate) failed: u64,
+}
+
+struct Cmd {
+    dir: PathBuf,
+    /// The login user whose run it is: a file is read back only if it is theirs.
+    uid: u32,
+    tgid: u32,
+    slots: [Option<Dest>; 2],
+    since: Instant,
+    exited: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Dest {
+    /// A local regular file the command wrote to, held by name, and where its writes began.
+    held: Option<(File, u64)>,
+    out: Option<File>,
+    /// Past the last byte received, and how many were.
+    next: u64,
+    received: u64,
+    /// Bytes were not sent, or not held.
+    gaps: bool,
+    /// Where the latest chunks began: one given a place already taken is put after the rest.
+    recent: VecDeque<u64>,
+    tail: VecDeque<Record>,
+    tail_len: u64,
+}
+
+/// A destination's file to hold, for reading back at the end: what `link` (a process's
+/// descriptor under `/proc`) leads to, if it is the regular file `ino` on a local
+/// filesystem. Held by name only, so opening it waits on nothing.
+pub(crate) fn hold(link: &str, stdio: &v1::Stdio) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if stdio.kind() != v1::stdio::Kind::File || !LOCAL.contains(&stdio.fs_magic) {
+        return None;
+    }
+    let held = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(link)
+        .ok()?;
+    // SAFETY: statx fills plain data, for a descriptor that is open and an empty path.
+    let same = unsafe {
+        let mut stat: libc::statx = std::mem::zeroed();
+        libc::statx(
+            held.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_TYPE | libc::STATX_INO,
+            &mut stat,
+        ) == 0
+            && u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG
+            && stat.stx_ino == stdio.ino
+    };
+    same.then_some(held)
+}
+
+impl Piped {
+    pub(crate) fn new(max: u64) -> Piped {
+        Piped {
+            max: max.max(2),
+            cmds: HashMap::new(),
+            tgids: HashMap::new(),
+            tail_held: 0,
+            strays: 0,
+            failed: 0,
+        }
+    }
+
+    /// Follow command `cid` (process `tgid`, recorded in the run at `dir`): each of its
+    /// destinations the kernel follows too, a file, a pipe or a socket, and its standard
+    /// error only where that is another than its output. `held` are those to read back.
+    pub(crate) fn follow(
+        &mut self,
+        cid: u64,
+        (tgid, uid): (u32, u32),
+        dir: PathBuf,
+        stdio: &[v1::Stdio],
+        mut held: [Option<File>; 2],
+    ) {
+        use v1::stdio::Kind as K;
+        if self.cmds.contains_key(&cid) || self.cmds.len() >= FOLLOWED {
+            return;
+        }
+        let mut slots: [Option<Dest>; 2] = [None, None];
+        for one in stdio {
+            let slot = match one.fd {
+                1 => 0,
+                2 if !one.same_as_fd1 => 1,
+                _ => continue,
+            };
+            if matches!(one.kind(), K::File | K::Pipe | K::Socket) {
+                slots[slot] = Some(Dest {
+                    held: held[slot].take().map(|file| (file, one.start)),
+                    ..Dest::default()
+                });
+            }
+        }
+        if slots.iter().any(Option::is_some) {
+            self.tgids.insert(tgid, cid);
+            self.cmds.insert(
+                cid,
+                Cmd {
+                    dir,
+                    uid,
+                    tgid,
+                    slots,
+                    since: Instant::now(),
+                    exited: None,
+                },
+            );
+        }
+    }
+
+    /// A chunk the kernel sent: kept in the head as it comes, or held for the tail.
+    pub(crate) fn data(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, offset: u64, bytes: &[u8]) {
+        let half = self.max / 2;
+        let Some(cmd) = self.cmds.get_mut(&cid) else {
+            self.strays += 1;
+            return;
+        };
+        let Some(dest) = cmd
+            .slots
+            .get_mut(usize::from(slot))
+            .and_then(Option::as_mut)
+        else {
+            self.strays += 1;
+            return;
+        };
+        let len = bytes.len() as u64;
+        // Two writers given one place in the stream: the second goes after what is known, so
+        // its bytes are kept, if not in their place.
+        let offset = if dest.recent.contains(&offset) {
+            dest.next
+        } else {
+            offset
+        };
+        if dest.recent.len() >= 256 {
+            dest.recent.pop_front();
+        }
+        dest.recent.push_back(offset);
+        if offset > dest.next {
+            dest.gaps = true;
+        }
+        dest.next = dest.next.max(offset + len);
+        dest.received += len;
+        let (mut at, mut rest) = (offset, bytes);
+        if at < half {
+            let n = (half - at).min(len) as usize;
+            let record = Record {
+                ts_unix_ns,
+                offset: at,
+                kind: Kind::Data,
+                data: rest[..n].to_vec(),
+            };
+            if write(dest, &cmd.dir, cid, slot, &[record]).is_err() {
+                self.failed += 1;
+                self.tail_held -= dest.tail_len;
+                cmd.slots[usize::from(slot)] = None;
+                return;
+            }
+            at += n as u64;
+            rest = &rest[n..];
+        }
+        if rest.is_empty() {
+            return;
+        }
+        // Past what every tail may hold, one that would grow keeps no more; one already at its
+        // half gives up as much as it takes.
+        if self.tail_held + rest.len() as u64 > TAIL_HELD && dest.tail_len < half {
+            dest.gaps = true;
+            return;
+        }
+        dest.tail.push_back(Record {
+            ts_unix_ns,
+            offset: at,
+            kind: Kind::Data,
+            data: rest.to_vec(),
+        });
+        dest.tail_len += rest.len() as u64;
+        self.tail_held += rest.len() as u64;
+        // Only the last half is kept: the front of the oldest goes first.
+        while dest.tail_len > half {
+            let over = dest.tail_len - half;
+            let front = dest
+                .tail
+                .front_mut()
+                .expect("a tail over its half has a record");
+            let cut = over.min(front.data.len() as u64);
+            front.data.drain(..cut as usize);
+            front.offset += cut;
+            if front.data.is_empty() {
+                dest.tail.pop_front();
+            }
+            dest.tail_len -= cut;
+            self.tail_held -= cut;
+        }
+    }
+
+    /// The kernel's end of a destination: its command ended, having written `seen` bytes there.
+    pub(crate) fn end(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, seen: u64) {
+        let Some(cmd) = self.cmds.get_mut(&cid) else {
+            self.strays += 1;
+            return;
+        };
+        let Some(dest) = cmd.slots.get_mut(usize::from(slot)).and_then(Option::take) else {
+            return;
+        };
+        let (dir, uid) = (cmd.dir.clone(), cmd.uid);
+        self.finish(
+            ts_unix_ns,
+            (&dir, uid),
+            cid,
+            slot,
+            dest,
+            Some(seen),
+            Kind::End,
+        );
+        self.forget_if_done(cid);
+    }
+
+    /// Process `tgid` has exited: its command's ends are due.
+    pub(crate) fn exited(&mut self, tgid: u32) {
+        if let Some(cid) = self.tgids.remove(&tgid)
+            && let Some(cmd) = self.cmds.get_mut(&cid)
+        {
+            cmd.exited.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Finish what is overdue: a destination whose command exited and whose end did not come,
+    /// one whose command is gone unseen, and every one in a run that was deleted.
+    pub(crate) fn sync(&mut self, now_unix_ns: u64) {
+        let due: Vec<u64> = self
+            .cmds
+            .iter()
+            .filter(|(_, cmd)| {
+                cmd.exited.is_some_and(|at| at.elapsed() >= END_WAIT)
+                    || cmd.since.elapsed() >= LONGEST
+                    || (cmd.exited.is_none()
+                        && !std::path::Path::new(&format!("/proc/{}", cmd.tgid)).exists())
+                    || tombstone::is_tombstoned(&cmd.dir)
+            })
+            .map(|(cid, _)| *cid)
+            .collect();
+        for cid in due {
+            let Some(cmd) = self.cmds.get_mut(&cid) else {
+                continue;
+            };
+            // Gone unseen: the end is given its time to come, from here.
+            if cmd.exited.is_none()
+                && cmd.since.elapsed() < LONGEST
+                && !tombstone::is_tombstoned(&cmd.dir)
+            {
+                cmd.exited = Some(Instant::now());
+                continue;
+            }
+            self.cut(cid, now_unix_ns);
+        }
+    }
+
+    /// The daemon stops: every destination is finished with what it has.
+    pub(crate) fn stop(&mut self, now_unix_ns: u64) {
+        let all: Vec<u64> = self.cmds.keys().copied().collect();
+        for cid in all {
+            self.cut(cid, now_unix_ns);
+        }
+    }
+
+    /// Stop following a command, finishing what it has unless its run was deleted.
+    fn cut(&mut self, cid: u64, now_unix_ns: u64) {
+        let Some(mut cmd) = self.cmds.remove(&cid) else {
+            return;
+        };
+        self.tgids.remove(&cmd.tgid);
+        let deleted = tombstone::is_tombstoned(&cmd.dir);
+        for slot in 0..2u8 {
+            if let Some(dest) = cmd.slots[usize::from(slot)].take() {
+                if deleted {
+                    self.tail_held -= dest.tail_len;
+                } else {
+                    self.finish(
+                        now_unix_ns,
+                        (&cmd.dir, cmd.uid),
+                        cid,
+                        slot,
+                        dest,
+                        None,
+                        Kind::Cut,
+                    );
+                }
+            }
+        }
+    }
+
+    fn forget_if_done(&mut self, cid: u64) {
+        if self
+            .cmds
+            .get(&cid)
+            .is_some_and(|cmd| cmd.slots.iter().all(Option::is_none))
+            && let Some(cmd) = self.cmds.remove(&cid)
+        {
+            self.tgids.remove(&cmd.tgid);
+        }
+    }
+
+    /// Write a destination's tail and its end; or, where it is a local file the kernel did not
+    /// see all of, what the file holds of it, read back.
+    #[expect(clippy::too_many_arguments, reason = "one destination's end")]
+    fn finish(
+        &mut self,
+        ts_unix_ns: u64,
+        (dir, uid): (&std::path::Path, u32),
+        cid: u64,
+        slot: u8,
+        mut dest: Dest,
+        seen: Option<u64>,
+        kind: Kind,
+    ) {
+        self.tail_held -= dest.tail_len;
+        // Chunks of two writers can come in either order.
+        dest.tail.make_contiguous().sort_by_key(|r| r.offset);
+        let half = self.max / 2;
+        let filled = dest
+            .held
+            .take()
+            .and_then(|(held, start)| read_back(&held, uid, start, half))
+            .filter(|(region, _)| dest.gaps || *region != dest.received);
+        let records: Vec<Record> = match filled {
+            Some((region, parts)) => {
+                // What the file has replaces what the kernel sent.
+                if let Some(out) = &dest.out
+                    && out.set_len(0).is_err()
+                {
+                    self.failed += 1;
+                    return;
+                }
+                parts
+                    .into_iter()
+                    .map(|(offset, data)| Record {
+                        ts_unix_ns,
+                        offset,
+                        kind: Kind::File,
+                        data,
+                    })
+                    .chain([Record {
+                        ts_unix_ns,
+                        offset: region,
+                        kind,
+                        data: Vec::new(),
+                    }])
+                    .collect()
+            }
+            None => std::mem::take(&mut dest.tail)
+                .into_iter()
+                .chain([Record {
+                    ts_unix_ns,
+                    offset: seen.unwrap_or(dest.next).max(dest.next),
+                    kind,
+                    data: Vec::new(),
+                }])
+                .collect(),
+        };
+        if write(&mut dest, dir, cid, slot, &records).is_err() {
+            self.failed += 1;
+        }
+    }
+}
+
+/// Append `records` to a destination's file, made on the first write. Nothing is written
+/// into a run that was deleted: a file made as it was is removed again.
+fn write(
+    dest: &mut Dest,
+    dir: &std::path::Path,
+    cid: u64,
+    slot: u8,
+    records: &[Record],
+) -> io::Result<()> {
+    if dest.out.is_none() {
+        if tombstone::is_tombstoned(dir) || !dir.is_dir() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let path = piped::path(dir, cid, slot);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Deleted between the look and the making: the deletion has already swept the
+        // directory, so this file is removed here or nowhere.
+        if tombstone::is_tombstoned(dir) {
+            let _ = fs::remove_file(&path);
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        dest.out = Some(file);
+    }
+    let bytes: Vec<u8> = records.iter().flat_map(Record::encode).collect();
+    dest.out.as_mut().expect("made above").write_all(&bytes)
+}
+
+/// Bytes at an offset.
+type Part = (u64, Vec<u8>);
+
+/// The bytes a command added to the file `held`, from `start` on: how many, and the first
+/// and last `half` of them by offset (one part where they all fit).
+fn read_back(held: &File, uid: u32, start: u64, half: u64) -> Option<(u64, Vec<Part>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut file = File::open(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
+    let meta = file.metadata().ok()?;
+    // Opened by root, so only a file of the run's own user: another's, which that user may
+    // write to but not read, keeps what the kernel saw written and no more.
+    if meta.uid() != uid {
+        return None;
+    }
+    let size = meta.len();
+    let region = size.checked_sub(start)?;
+    let mut read = |from: u64, n: u64| -> Option<Vec<u8>> {
+        file.seek(SeekFrom::Start(start + from)).ok()?;
+        let mut data = Vec::with_capacity(n as usize);
+        (&mut file).take(n).read_to_end(&mut data).ok()?;
+        Some(data)
+    };
+    let head = region.min(half);
+    let mut parts = vec![(0, read(0, head)?)];
+    if region > head {
+        let from = (region - half).max(head);
+        parts.push((from, read(from, region - from)?));
+    }
+    parts.retain(|(_, data)| !data.is_empty());
+    Some((region, parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttx_log::piped::Found;
+
+    fn own() -> u32 {
+        // SAFETY: getuid cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    fn stdio(fd: u32, kind: v1::stdio::Kind) -> v1::Stdio {
+        v1::Stdio {
+            fd,
+            kind: kind.into(),
+            ..Default::default()
+        }
+    }
+
+    fn kept(dir: &std::path::Path, cid: u64, slot: u8) -> ttx_log::piped::Piped {
+        match piped::find(dir, cid, slot) {
+            Found::Piped(p) => p,
+            other => panic!("not kept: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_output_keeps_its_head_and_its_tail_and_says_what_went() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(8);
+        let pipe = stdio(1, v1::stdio::Kind::Pipe);
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            std::slice::from_ref(&pipe),
+            [None, None],
+        );
+        piped.data(1, 5, 0, 0, b"abcdef");
+        // Bytes 6..10 were never sent.
+        piped.data(2, 5, 0, 10, b"klmnop");
+        piped.end(3, 5, 0, 16);
+        let p = kept(run.path(), 5, 0);
+        let gap = |n: u64| format!("[{n}]").into_bytes();
+        assert_eq!(p.text(gap), b"abcd[8]mnop");
+        assert_eq!((p.kept(), p.seen()), (8, Some(16)));
+        assert_eq!(piped.tail_held, 0);
+        // Two chunks given one place: both kept.
+        piped.follow(
+            8,
+            (80, own()),
+            run.path().into(),
+            std::slice::from_ref(&pipe),
+            [None, None],
+        );
+        piped.data(1, 8, 0, 0, b"aa");
+        piped.data(1, 8, 0, 0, b"bb");
+        piped.end(2, 8, 0, 2);
+        assert_eq!(kept(run.path(), 8, 0).text(gap), b"aabb");
+        // Its stderr was the same pipe, and is not followed apart.
+        let both = [
+            pipe,
+            v1::Stdio {
+                same_as_fd1: true,
+                ..stdio(2, v1::stdio::Kind::Pipe)
+            },
+        ];
+        piped.follow(6, (60, own()), run.path().into(), &both, [None, None]);
+        piped.data(1, 6, 1, 0, b"x");
+        assert_eq!(piped.strays, 1);
+        assert!(piped.cmds[&6].slots[1].is_none());
+    }
+
+    #[test]
+    fn a_local_file_is_read_back_where_the_kernel_missed_its_writes() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::NamedTempFile::new().expect("file");
+        fs::write(out.path(), b"before|0123456789").expect("write");
+        let held = OpenOptions::new()
+            .read(true)
+            .open(out.path())
+            .expect("hold");
+        let mut piped = Piped::new(6);
+        let file = v1::Stdio {
+            start: 7,
+            ..stdio(1, v1::stdio::Kind::File)
+        };
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            std::slice::from_ref(&file),
+            [Some(held), None],
+        );
+        // The kernel saw one write of four bytes; the file grew by ten.
+        piped.data(1, 5, 0, 0, b"0123");
+        piped.end(2, 5, 0, 4);
+        let p = kept(run.path(), 5, 0);
+        assert!(p.records.iter().all(|r| r.kind == Kind::File));
+        assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"012[4]789");
+        assert_eq!(p.seen(), Some(10));
+        // Another user's file is not read back: what the kernel saw is all that is kept.
+        let held = OpenOptions::new()
+            .read(true)
+            .open(out.path())
+            .expect("hold");
+        piped.follow(
+            7,
+            (70, own() + 1),
+            run.path().into(),
+            std::slice::from_ref(&file),
+            [Some(held), None],
+        );
+        piped.data(1, 7, 0, 0, b"0123");
+        piped.end(2, 7, 0, 4);
+        let p = kept(run.path(), 7, 0);
+        assert!(p.records.iter().all(|r| r.kind == Kind::Data));
+        assert_eq!(p.seen(), Some(4));
+    }
+
+    #[test]
+    fn nothing_is_written_into_a_deleted_run_and_an_unseen_exit_is_finished() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(64);
+        let pipe = stdio(1, v1::stdio::Kind::Pipe);
+        piped.follow(
+            5,
+            (u32::MAX, own()),
+            run.path().into(),
+            std::slice::from_ref(&pipe),
+            [None, None],
+        );
+        tombstone::bury(run.path(), "deleted\n").expect("bury");
+        piped.data(1, 5, 0, 0, b"secret");
+        assert!(!piped::path(run.path(), 5, 0).exists());
+        // A command whose process is gone is given its wait, then finished.
+        let other = tempfile::tempdir().expect("tempdir");
+        piped.follow(
+            6,
+            (u32::MAX, own()),
+            other.path().into(),
+            &[pipe],
+            [None, None],
+        );
+        piped.data(1, 6, 0, 0, b"hi");
+        piped.sync(9);
+        piped.cmds.get_mut(&6).expect("followed").exited = Some(Instant::now() - END_WAIT);
+        piped.sync(9);
+        let p = kept(other.path(), 6, 0);
+        assert_eq!(p.end.map(|e| e.kind), Some(Kind::Cut));
+        assert!(piped.cmds.is_empty());
+    }
+}

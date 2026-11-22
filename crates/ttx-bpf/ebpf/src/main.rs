@@ -9,6 +9,8 @@
 //!   - fentry `release_tty`          tty object freed; ends a terminal
 //!   - fentry `__proc_set_tty`       controlling tty acquired
 //!   - tracepoint sched exec/exit    process lifetime (E3)
+//!   - the write and writev exits     also what a recorded command writes to the standard
+//!                                    output and error it was started with
 //!
 //! Struct field offsets are resolved from the running kernel's BTF by
 //! userspace and patched into the globals below; Rust BPF objects carry no
@@ -24,16 +26,17 @@ use aya_ebpf::{
         bpf_probe_read_kernel_buf, bpf_probe_read_user, bpf_probe_read_user_buf, generated,
     },
     macros::{fentry, fexit, map, tracepoint},
-    maps::{HashMap, PerCpuArray, RingBuf},
+    maps::{HashMap, LruHashMap, PerCpuArray, RingBuf},
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
     ARGS_LARGE, ARGS_VERSION, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
-    KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent,
-    PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR,
-    STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS,
-    STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, STAT_PTY_CALLS,
-    STAT_RELEASE, STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
+    KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
+    OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL,
+    STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC,
+    STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES,
+    STAT_META_DROP, STAT_OUT_DROP, STAT_OUT_LOST_BYTES, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL,
+    STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -100,6 +103,11 @@ static OFF_MM_ARG_END: u32 = 0;
 /// daemon found none, and then no argument is read.
 #[unsafe(no_mangle)]
 static USER_SLICE: u64 = 0;
+/// Nonzero: what recorded commands write to their standard output and error is followed
+/// (`--record-command-output`).
+#[unsafe(no_mangle)]
+static CAPTURE_OUTPUT: u8 = 0;
+
 #[unsafe(no_mangle)]
 static OFF_TASK_SIGNAL: u32 = 0;
 #[unsafe(no_mangle)]
@@ -252,6 +260,34 @@ static DARK_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
 const PRIVATE: u8 = 2;
 
+/// What a recorded command writes, as it writes it, apart from the terminals' ring.
+#[map]
+static OUT: RingBuf = RingBuf::with_byte_size(16 << 20, 0);
+
+/// Processes whose writes may be a recorded command's output, by tgid: the command, and each
+/// process it starts, which inherits the entry as it is made. Full, a command's output is
+/// not followed (counted).
+#[map]
+static CMD_OF: HashMap<u32, OutCmd> = HashMap::with_max_entries(65536, 0);
+
+/// Each followed destination's budget, by (cid, slot). Least recently used goes first, so a
+/// budget whose command's end was never seen cannot fill it.
+#[map]
+static OUT_BUDGET: LruHashMap<[u64; 2], OutBudget> = LruHashMap::with_max_entries(16384, 0);
+
+/// Bytes a destination may send at once, and after that at a rate: about a MiB a second
+/// for a command's first ten minutes ([`RATE_SHIFT`]), then about 15 KiB a second.
+const OUT_BURST: u64 = 1 << 20;
+const RATE_SHIFT: u64 = 10;
+const SLOW_SHIFT: u64 = 16;
+const SLOW_AFTER_NS: u64 = 600_000_000_000;
+/// What one destination sends in all.
+const OUT_CEILING: u64 = 1 << 30;
+/// Chunks sent of one write.
+const OUT_CHUNKS: u32 = 4;
+/// Buffers of one writev looked at.
+const OUT_IOVECS: u64 = 8;
+
 fn private_tty(tty_ptr: u64) -> bool {
     unsafe { UNTRACKED.get(&tty_ptr) }.is_some_and(|value| *value == PRIVATE)
 }
@@ -293,9 +329,17 @@ pub fn on_ksys_write(ctx: FEntryContext) -> u32 {
     0
 }
 
+// ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
 #[fexit(function = "ksys_write")]
-pub fn on_ksys_write_ret(_ctx: FExitContext) -> u32 {
+pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
     drop_fd();
+    let ret: i64 = ctx.arg(3);
+    if ret > 0
+        && let Some(out) = followed(ctx.arg(0), ret as u64)
+    {
+        let buf: *const u8 = ctx.arg(1);
+        send_out(&out, buf, out.offset, out.n);
+    }
     0
 }
 
@@ -306,10 +350,311 @@ pub fn on_do_writev(ctx: FEntryContext) -> u32 {
     0
 }
 
+// ssize_t do_writev(unsigned long fd, const struct iovec __user *vec, unsigned long vlen,
+//                   rwf_t flags)
 #[fexit(function = "do_writev")]
-pub fn on_do_writev_ret(_ctx: FExitContext) -> u32 {
+pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
     drop_fd();
+    let ret: i64 = ctx.arg(4);
+    let fd: u64 = ctx.arg(0);
+    if ret > 0
+        && let Some(out) = followed(fd as u32, ret as u64)
+    {
+        let vec: u64 = ctx.arg(1);
+        let vlen: u64 = ctx.arg(2);
+        // The buffers' lengths add up to at least what was written (less where the write was
+        // short), or this is not the layout read here (a 32-bit caller's): then nothing of it
+        // is taken for its output.
+        let mut sum: u64 = 0;
+        for i in 0..OUT_IOVECS {
+            if i >= vlen {
+                break;
+            }
+            let iov = (vec + i * 16) as usize as *const u64;
+            sum = sum.saturating_add(
+                unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }.unwrap_or(u64::MAX),
+            );
+        }
+        let whole = ret as u64;
+        if vlen <= OUT_IOVECS && sum < whole {
+            add_stat(STAT_OUT_LOST_BYTES, out.n);
+            return 0;
+        }
+        // Each buffer's head, up to a chunk, at its place in the stream: the rest is a gap.
+        let (mut at, mut left) = (out.offset, out.n);
+        for i in 0..OUT_IOVECS {
+            if i >= vlen || left == 0 {
+                break;
+            }
+            let iov = (vec + i * 16) as usize as *const u64;
+            let base = unsafe { bpf_probe_read_user(iov) }.unwrap_or(0);
+            let len = unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }.unwrap_or(0);
+            let take = len.min(left).min(LARGE as u64);
+            if base != 0 && take > 0 {
+                send_one(&out, base as usize as *const u8, at, take as u32);
+            }
+            add_stat(STAT_OUT_LOST_BYTES, len.min(left) - take);
+            at += len;
+            left = left.saturating_sub(len.min(left));
+        }
+    }
     0
+}
+
+// ---- a recorded command's output ----
+
+/// A write to a followed destination: what of it may be sent, and where it falls.
+struct Out {
+    ts_ns: u64,
+    cid: u64,
+    tgid: u32,
+    slot: u8,
+    /// The write's place in all the command wrote there.
+    offset: u64,
+    /// Bytes of it to send.
+    n: u64,
+}
+
+/// Whether the current process's descriptor `fd`, just written `ret` bytes to, is the
+/// standard output or error a recorded command was started with: by the open file behind
+/// the descriptor now, so a `2>&1` or a descriptor it was copied to is the same, and a file
+/// opened since is not. Charges the write to that destination's budget.
+#[inline(always)]
+fn followed(fd: u32, ret: u64) -> Option<Out> {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let cmd = unsafe { CMD_OF.get(&tgid) }.copied()?;
+    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let files: *const u8 = kread(task, off(&OFF_TASK_FILES), 0u64) as usize as *const u8;
+    let fdt: *const u8 = kread(files, off(&OFF_FILES_FDT), 0u64) as usize as *const u8;
+    if fd >= kread(fdt, off(&OFF_FDT_MAX), 0u32) {
+        return None;
+    }
+    let table: *const u8 = kread(fdt, off(&OFF_FDT_FD), 0u64) as usize as *const u8;
+    let file: u64 = kread(table, fd as usize * 8, 0u64);
+    let slot: usize = if file != 0 && file == cmd.files[0] {
+        0
+    } else if file != 0 && file == cmd.files[1] {
+        1
+    } else {
+        return None;
+    };
+    // A freed file's address is another file's soon enough.
+    if kread(file as usize as *const u8, off(&OFF_FILE_INODE), 0u64) != cmd.inodes[slot] {
+        return None;
+    }
+    if private_task(tgid) || unsafe { DARK_TASKS.get(&tgid) }.is_some() {
+        return None;
+    }
+    let budget = OUT_BUDGET.get_ptr_mut(&[cmd.cid, slot as u64])?;
+    let now = unsafe { bpf_ktime_get_ns() };
+    // SAFETY: the map value is valid for this program's run; a racing writer can only
+    // make the counts a write or two off.
+    let (offset, n) = unsafe {
+        let b = &mut *budget;
+        // Not atomic (BPF here has no fetch-and-add): two writers at the same instant can be
+        // given one place, which the daemon sees and sets apart.
+        let offset = b.seen;
+        b.seen += ret;
+        let shift = if now.saturating_sub(cmd.cid) < SLOW_AFTER_NS {
+            RATE_SHIFT
+        } else {
+            SLOW_SHIFT
+        };
+        b.tokens = (b.tokens + (now.saturating_sub(b.last_ns) >> shift)).min(OUT_BURST);
+        b.last_ns = now;
+        let mut n = ret.min(b.tokens).min(OUT_CHUNKS as u64 * LARGE as u64);
+        if b.sent >= OUT_CEILING {
+            n = 0;
+        }
+        b.tokens -= n;
+        b.sent += n;
+        (offset, n)
+    };
+    if n < ret {
+        add_stat(STAT_OUT_LOST_BYTES, ret - n);
+    }
+    (n > 0).then_some(Out {
+        ts_ns: now,
+        cid: cmd.cid,
+        tgid,
+        slot: slot as u8,
+        offset,
+        n,
+    })
+}
+
+/// Send `n` bytes from `buf` as up to [`OUT_CHUNKS`] chunks, the first at `offset`.
+#[inline(always)]
+fn send_out(out: &Out, buf: *const u8, offset: u64, n: u64) {
+    let mut done: u64 = 0;
+    for _ in 0..OUT_CHUNKS {
+        if done >= n {
+            break;
+        }
+        let len = (n - done).min(LARGE as u64) as u32;
+        if !send_one(out, unsafe { buf.add(done as usize) }, offset + done, len) {
+            add_stat(STAT_OUT_LOST_BYTES, n - done);
+            return;
+        }
+        done += u64::from(len);
+    }
+}
+
+/// One chunk, in the smallest class that holds it.
+#[inline(always)]
+fn send_one(out: &Out, src: *const u8, offset: u64, len: u32) -> bool {
+    let sent = if len <= SMALL as u32 {
+        emit_out::<SMALL>(out, src, offset, len)
+    } else if len <= MID as u32 {
+        emit_out::<MID>(out, src, offset, len)
+    } else {
+        emit_out::<LARGE>(out, src, offset, len)
+    };
+    if !sent {
+        stat(STAT_OUT_DROP);
+    }
+    sent
+}
+
+/// Reserve an output event of class `N` and fill it from the writer's own memory; the
+/// length re-read and re-checked here, as [`emit`] does.
+#[inline(never)]
+fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32) -> bool {
+    let len = unsafe { read_volatile(&len) };
+    if len == 0 || len > N as u32 {
+        return false;
+    }
+    let Some(mut entry) = OUT.reserve::<OutEvent<N>>(0) else {
+        return false;
+    };
+    let slot: *mut OutEvent<N> = entry.as_mut_ptr();
+    unsafe {
+        out_header(&raw mut (*slot).header, out, offset, len, 0);
+        let data = (&raw mut (*slot).data).cast::<u8>();
+        let dst = core::slice::from_raw_parts_mut(data, len as usize);
+        if bpf_probe_read_user_buf(src, dst).is_err() {
+            entry.discard(0);
+            return false;
+        }
+    }
+    entry.submit(0);
+    true
+}
+
+/// Every field of an output event's header.
+#[inline(always)]
+unsafe fn out_header(h: *mut OutHeader, out: &Out, offset: u64, len: u32, flags: u8) {
+    unsafe {
+        (&raw mut (*h).version).write(OUT_VERSION);
+        (&raw mut (*h).len).write(len);
+        (&raw mut (*h).ts_ns).write(out.ts_ns);
+        (&raw mut (*h).cid).write(out.cid);
+        (&raw mut (*h).offset).write(offset);
+        (&raw mut (*h).tgid).write(out.tgid);
+        (&raw mut (*h).slot).write(out.slot);
+        (&raw mut (*h).flags).write(flags);
+        (&raw mut (*h).reserved).write(0);
+    }
+}
+
+/// A zero the compiler cannot see through: a run of known zeros in a value is lowered to a
+/// `memset`, which BPF has no call for.
+#[unsafe(no_mangle)]
+static ZERO: u64 = 0;
+
+/// The open file `file` as a destination to follow, if it is a regular file, a pipe or a
+/// socket (not a terminal or any other device): it and its inode, else zeros.
+#[inline(always)]
+fn destination(file: u64) -> (u64, u64) {
+    const S_IFMT: u32 = 0o170000;
+    let zero = unsafe { read_volatile(&ZERO) };
+    if file == 0 {
+        return (zero, zero);
+    }
+    let inode: u64 = kread(file as usize as *const u8, off(&OFF_FILE_INODE), 0u64);
+    let mode = u32::from(kread(
+        inode as usize as *const u8,
+        off(&OFF_INODE_MODE),
+        0u16,
+    )) & S_IFMT;
+    if mode == 0o100000 || mode == 0o010000 || mode == 0o140000 {
+        (file, inode)
+    } else {
+        (zero, zero)
+    }
+}
+
+/// Follow what the command just started as `tgid` writes to its standard output and error,
+/// where each is a file, a pipe or a socket; its error only where that is another file.
+#[inline(never)]
+fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
+    let zero = unsafe { read_volatile(&ZERO) };
+    let out = destination(stdio[0]);
+    let err = if stdio[1] == stdio[0] {
+        (zero, zero)
+    } else {
+        destination(stdio[1])
+    };
+    if out.0 == 0 && err.0 == 0 {
+        return;
+    }
+    let budget = OutBudget {
+        tokens: OUT_BURST,
+        last_ns: ts_ns,
+        seen: zero,
+        sent: zero,
+    };
+    let ok_out = out.0 != 0 && OUT_BUDGET.insert(&[cid, 0], &budget, 0).is_ok();
+    let ok_err = err.0 != 0 && OUT_BUDGET.insert(&[cid, 1], &budget, 0).is_ok();
+    let cmd = OutCmd {
+        cid,
+        files: [
+            if ok_out { out.0 } else { zero },
+            if ok_err { err.0 } else { zero },
+        ],
+        inodes: [out.1, err.1],
+        owner: tgid,
+        reserved: zero as u32,
+    };
+    if (ok_out || ok_err) && CMD_OF.insert(&tgid, &cmd, 0).is_err() {
+        stat(STAT_OUT_UNFOLLOWED);
+    }
+}
+
+/// The command `tgid` registered has ended: say how much each destination saw, and stop
+/// following them. What it started and left running writes on unfollowed.
+#[inline(never)]
+fn end_out(tgid: u32) {
+    let Some(cmd) = unsafe { CMD_OF.get(&tgid) }.copied() else {
+        return;
+    };
+    if cmd.owner != tgid {
+        return;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
+    for slot in 0..2u64 {
+        if cmd.files[slot as usize] == 0 {
+            continue;
+        }
+        let key = [cmd.cid, slot];
+        let seen = unsafe { OUT_BUDGET.get(&key) }.map_or(0, |b| b.seen);
+        let _ = OUT_BUDGET.remove(&key);
+        let out = Out {
+            ts_ns: now,
+            cid: cmd.cid,
+            tgid,
+            slot: slot as u8,
+            offset: seen,
+            n: 0,
+        };
+        match OUT.reserve::<OutHeader>(0) {
+            Some(mut entry) => {
+                unsafe { out_header(entry.as_mut_ptr(), &out, seen, 0, OUT_END) };
+                entry.submit(0);
+            }
+            None => stat(STAT_OUT_DROP),
+        }
+    }
 }
 
 // ---- TTY bytes: fentry and fexit on pty_write ----
@@ -626,8 +971,12 @@ fn arguments(ts_ns: u64) {
     if parent_tty != 0 && unsafe { UNTRACKED.get(&parent_tty) }.is_some() {
         return;
     }
+    let leader: *const u8 = kread(parent, off(&OFF_TASK_GROUP_LEADER), 0u64) as usize as *const u8;
+    // The launcher is a process, not whichever of its threads did the starting.
+    let parent_start_ns: u64 = kread(leader, off(&OFF_TASK_START_BOOTTIME), 0u64);
     // Where its output goes: the open files behind descriptors 1 and 2 as it starts.
-    let mut stdio = [0u64; 2];
+    let zero = unsafe { read_volatile(&ZERO) };
+    let mut stdio = [zero, zero];
     if off(&OFF_TASK_FILES) != 0 {
         let files: *const u8 = kread(task, off(&OFF_TASK_FILES), 0u64) as usize as *const u8;
         let fdt: *const u8 = kread(files, off(&OFF_FILES_FDT), 0u64) as usize as *const u8;
@@ -637,7 +986,13 @@ fn arguments(ts_ns: u64) {
         }
     }
     let total = (end - start).min(u64::from(u32::MAX)) as u32;
+    // Which command: an exec in place is the command it was, and keeps what it registered.
+    let (own, cid) = match unsafe { CMD_OF.get(&tgid) } {
+        Some(cmd) if cmd.owner == tgid => (true, cmd.cid),
+        _ => (false, ts_ns),
+    };
     let m = ArgsMeta {
+        cid,
         stdio,
         ts_ns,
         pid_tgid,
@@ -645,17 +1000,16 @@ fn arguments(ts_ns: u64) {
         ppid: info.ppid,
         pgid: info.pgid,
         sid: info.sid,
-        // The launcher is a process, not whichever of its threads did the starting.
-        parent_start_ns: kread(
-            kread(parent, off(&OFF_TASK_GROUP_LEADER), 0u64) as usize as *const u8,
-            off(&OFF_TASK_START_BOOTTIME),
-            0u64,
-        ),
+        parent_start_ns,
         parent_tty,
         session_slice: unsafe { generated::bpf_get_current_ancestor_cgroup_id(2) },
     };
     if !emit_args::<ARGS_LARGE>(&m, start as *const u8, total.min(ARGS_LARGE as u32)) {
         stat(STAT_ARGS_DROP);
+        return;
+    }
+    if !own && unsafe { read_volatile(&CAPTURE_OUTPUT) } != 0 {
+        follow(tgid, cid, &stdio, ts_ns);
     }
 }
 
@@ -685,6 +1039,7 @@ fn fill_fact(file: *const u8, out: *mut StdioFact) {
 
 /// What an argument event says besides the arguments.
 struct ArgsMeta {
+    cid: u64,
     stdio: [u64; 2],
     ts_ns: u64,
     pid_tgid: u64,
@@ -726,7 +1081,7 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
         (&raw mut (*h).parent_start_ns).write(m.parent_start_ns);
         (&raw mut (*h).parent_tty).write(m.parent_tty);
         (&raw mut (*h).session_slice).write(m.session_slice);
-        (&raw mut (*h).cid).write(m.ts_ns);
+        (&raw mut (*h).cid).write(m.cid);
         let facts = (&raw mut (*h).stdio).cast::<StdioFact>();
         fill_fact(m.stdio[0] as usize as *const u8, facts);
         fill_fact(m.stdio[1] as usize as *const u8, facts.add(1));
@@ -749,6 +1104,7 @@ pub fn on_exit(_ctx: TracePointContext) -> u32 {
         return 0;
     }
     stat(STAT_EXIT);
+    end_out((pid_tgid >> 32) as u32);
     if let Some((entry, _slot)) = meta_init!(META, KIND_EXIT) {
         entry.submit(0);
     }
@@ -767,6 +1123,7 @@ pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
     if tgid != 0 && kread(task, off(&OFF_TASK_PID), 0u32) == tgid {
         let _ = PRIVATE_TASKS.remove(&tgid);
         let _ = DARK_TASKS.remove(&tgid);
+        let _ = CMD_OF.remove(&tgid);
     }
     0
 }
@@ -803,6 +1160,19 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
         }
     } else if made != tgid {
         let _ = DARK_TASKS.remove(&made);
+    }
+    // What a followed command starts writes as that command, until it is a command itself.
+    if made != tgid {
+        match unsafe { CMD_OF.get(&tgid) }.copied() {
+            Some(cmd) => {
+                if CMD_OF.insert(&made, &cmd, 0).is_err() {
+                    stat(STAT_OUT_UNFOLLOWED);
+                }
+            }
+            None => {
+                let _ = CMD_OF.remove(&made);
+            }
+        }
     }
     0
 }

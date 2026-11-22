@@ -74,6 +74,10 @@ pub(crate) struct Runs {
     /// Where login users' session cgroups are, and the users found there by cgroup id.
     slices_root: PathBuf,
     slices: HashMap<u64, u32>,
+    /// What the commands write, where that is kept.
+    pub(crate) piped: Option<crate::piped::Piped>,
+    /// Launchers not to record.
+    pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
 }
 
 /// The terminal a launcher is on, where it has one: the tty object, and the recording bound
@@ -103,6 +107,8 @@ impl Runs {
             owed: Vec::new(),
             slices_root: PathBuf::from("/sys/fs/cgroup/user.slice"),
             slices: HashMap::new(),
+            piped: None,
+            mutes: None,
         })
     }
 
@@ -140,6 +146,15 @@ impl Runs {
         launcher: Launcher,
     ) -> io::Result<u64> {
         self.settle()?;
+        // A muted launcher's: nothing of it is written.
+        if let Some(mutes) = &self.mutes
+            && mutes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .muted(h)
+        {
+            return Ok(0);
+        }
         let uid = self.owner(h.session_slice, h.uid);
         let mut key = (uid, h.ppid, h.parent_start_ns);
         // Started by a command that is itself on record (the shell an agent ran, starting
@@ -226,7 +241,16 @@ impl Runs {
                 (pid, comm) => format!("{comm} {pid}"),
             };
             let on = terminal_id.map(|id: Id| id.to_string()).unwrap_or_default();
-            fs::write(dir.join(LAUNCHER), format!("{launcher}\n{on}\n"))?;
+            // And the program it ran, and which process it was: what a mute is matched on.
+            let exe = (fresh && key.1 != 0)
+                .then(|| fs::read_link(format!("/proc/{}/exe", key.1)).ok())
+                .flatten()
+                .map(|path| path.to_string_lossy().replace('\n', ""))
+                .unwrap_or_default();
+            fs::write(
+                dir.join(LAUNCHER),
+                format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
+            )?;
             self.owed.pop();
             self.open.insert(key, run);
         }
@@ -238,7 +262,16 @@ impl Runs {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let stdio = stdio(h, fresh);
+        // The files it writes to, to read back at its end, held while it is there to ask.
+        let held = [0, 1].map(|i| {
+            stdio
+                .get(i)
+                .filter(|_| fresh && self.piped.is_some())
+                .and_then(|one| crate::piped::hold(&format!("/proc/{}/fd/{}", h.tgid, one.fd), one))
+        });
+        let followed = stdio.clone();
         let run = self.open.get_mut(&key).expect("opened above");
+        let run_id = run.id;
         append(
             run,
             &v1::Frame {
@@ -262,6 +295,10 @@ impl Runs {
         )?;
         run.commands += 1;
         self.commands.insert(h.tgid, key);
+        let dir = self.dir(key.0, run_id);
+        if let Some(piped) = self.piped.as_mut() {
+            piped.follow(h.cid, (h.tgid, key.0), dir, &followed, held);
+        }
         Ok(frames + 1)
     }
 
@@ -275,6 +312,15 @@ impl Runs {
     ) -> io::Result<u64> {
         let mut frames = 0;
         self.settle()?;
+        if let Some(piped) = self.piped.as_mut() {
+            piped.exited(process.tgid);
+        }
+        if let Some(mutes) = &self.mutes {
+            mutes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exited(process.tgid);
+        }
         if let Some(key) = self.commands.remove(&process.tgid)
             && !self
                 .open
@@ -314,6 +360,15 @@ impl Runs {
     /// command and no launcher any more.
     pub(crate) fn gone(&mut self, tgid: u32) -> io::Result<()> {
         self.commands.remove(&tgid);
+        if let Some(piped) = self.piped.as_mut() {
+            piped.exited(tgid);
+        }
+        if let Some(mutes) = &self.mutes {
+            mutes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exited(tgid);
+        }
         let launched: Vec<Key> = self
             .open
             .keys()
@@ -373,6 +428,9 @@ impl Runs {
     /// Put what is written on disk, and seal the runs that have reached their age.
     pub(crate) fn sync(&mut self) -> io::Result<()> {
         self.settle()?;
+        if let Some(piped) = self.piped.as_mut() {
+            piped.sync(crate::health::unix_ns());
+        }
         self.opened.clear();
         // A launcher silent for a day after its seal loses only the link to its last run.
         let open = &self.open;
@@ -727,10 +785,11 @@ mod tests {
         let both = runs_of(root.path(), 1000, (5, 77));
         assert_eq!(both.len(), 2);
         assert!(both[0].join(CLOSED).is_file() && !both[1].join(CLOSED).exists());
-        // Not there to ask in a test, the launcher goes by its number; it had no terminal.
+        // Not there to ask in a test, the launcher goes by its number; it had no terminal, and
+        // its program is not known; then the boot and its start, for a mute to match on.
         assert_eq!(
             fs::read_to_string(both[0].join(LAUNCHER)).expect("launcher"),
-            "5\n\n"
+            "5\n\n\nboot 77\n"
         );
     }
 

@@ -13,6 +13,7 @@
 
 mod crc32c;
 mod index;
+pub mod piped;
 mod rotating;
 pub mod tombstone;
 

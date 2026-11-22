@@ -9,6 +9,9 @@ pub use prost::Message;
 /// Count of terminal output discarded because tty identity became uncertain.
 pub const OUTPUT_DISCARD_REASON: &str = "output discarded after process events were lost";
 
+// Generated: a frame is decoded and handed on once, so the size of its largest body is not
+// worth a box on every other.
+#[allow(clippy::large_enum_variant)]
 pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/ttx.frame.v1.rs"));
 }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
-use ttx_index::{COMMAND_SCREEN, Seen};
+use ttx_index::{COMMAND_SCREEN, PIPED, Seen};
 use ttx_log::{Reader, Rotating};
 use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
@@ -99,7 +99,7 @@ impl TextLog {
                     Some(Body::Chunk(c)) => {
                         let seen = seen_of(terminal, &c);
                         let (seg, off) = seen.to.unwrap_or(([0; 16], 0));
-                        if seen.kind == COMMAND_SCREEN {
+                        if seen.kind == COMMAND_SCREEN || seen.kind == PIPED {
                             log.command_screens.extend(seen.from.zip(seen.to));
                         } else if seen.kind == ALTERNATE_SCREEN
                             && let Some(at) = seen.to
@@ -143,7 +143,7 @@ impl TextLog {
             let command_screen = seen
                 .from
                 .zip(seen.to)
-                .filter(|_| seen.kind == COMMAND_SCREEN);
+                .filter(|_| seen.kind == COMMAND_SCREEN || seen.kind == PIPED);
             let alternate_screen = seen.to.filter(|_| seen.kind == ALTERNATE_SCREEN);
             let skip = if let Some(screen) = command_screen {
                 self.command_screens.contains(&screen)
@@ -238,6 +238,7 @@ impl TextLog {
                     pid: c.pid,
                     ppid: c.ppid,
                     stdio: c.stdio.clone(),
+                    cid: c.cid,
                 }))?;
                 self.commands
                     .insert(c.id, (c.clone(), ttx_model::RULE_VERSION));
@@ -263,6 +264,11 @@ impl TextLog {
 
     /// Preserve commands with an expired start or a witnessed output range
     /// whose raw now has a hole. The rest can still be derived from raw.
+    /// What commands wrote, as logged: kept here past their files (decision 33).
+    pub fn piped(&self) -> impl Iterator<Item = &(Seen, String)> {
+        self.chunks.iter().filter(|(seen, _)| seen.kind == PIPED)
+    }
+
     pub fn frozen(&self, expired: &[Id]) -> (Vec<Submission>, Vec<Command>) {
         if expired.is_empty() {
             return (Vec::new(), Vec::new());
@@ -382,6 +388,7 @@ fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
         pid: c.pid,
         ppid: c.ppid,
         stdio: c.stdio.clone(),
+        cid: c.cid,
     })
 }
 
@@ -430,6 +437,7 @@ mod tests {
             pid: None,
             ppid: None,
             stdio: None,
+            cid: None,
         }
     }
 

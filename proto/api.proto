@@ -35,6 +35,10 @@ service Ttxd {
   // observed recording of its pty), tombstoned. Its owner, attested as for
   // a grant, or root.
   rpc DeleteRecording(DeleteRecordingRequest) returns (DeleteRecordingReply);
+  // Mute a launcher (decision 33): what it starts without a terminal, and what that starts,
+  // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
+  // program by root alone. With `delete`, what its runs hold goes too.
+  rpc Mute(MuteRequest) returns (MuteReply);
   // Timed exclusive holds on a terminal's `x` (decision 11): taken and
   // renewed by a grant's holder, released by it, preempted by the
   // terminal's owner (keyboard-attested) or root. Never the keyboard.
@@ -109,6 +113,13 @@ message StorageStatus {
   optional string pin_dir = 9;
   optional string indexer = 10;
   repeated string relay_commands = 11;
+  // What recorded commands wrote: bytes kept of each destination (half its start, half its
+  // end), and what one user's runs may hold of it before the oldest goes. Zero when it is
+  // not kept.
+  uint64 output_max_bytes = 12;
+  uint64 output_cap_bytes = 13;
+  // Bytes of it held, every user's together.
+  optional uint64 output_bytes = 14;
 }
 
 message FinishPrivateRecordingRequest {
@@ -291,6 +302,8 @@ message StoreCommand {
   optional uint32 ppid = 12;
   // A run's command: where its output pointed as it started, in words.
   optional string stdio = 13;
+  // A run's command: which it was to the kernel, by which what it wrote is found.
+  optional uint64 cid = 14;
 }
 
 message ExportStoreRequest {
@@ -432,6 +445,28 @@ message LockReply {
 message DeleteRecordingRequest {
   // The owned terminal's id.
   string id = 1;
+}
+
+message MuteRequest {
+  // A running launcher, by its process id: muted for its life.
+  optional uint32 pid = 1;
+  // A program, by its path: every launcher running it, now and later.
+  optional string program = 2;
+  // Take the mute off instead.
+  bool unmute = 3;
+  // Delete the runs it launched, too.
+  bool delete = 4;
+  // Only list the mutes in force.
+  bool list = 5;
+}
+
+message MuteReply {
+  // The mutes in force, one a line (a user is shown only their own processes').
+  repeated string muted = 1;
+  // Runs deleted.
+  repeated string deleted = 2;
+  // What was said of it: what was muted, what could not be deleted.
+  repeated string notes = 3;
 }
 
 message DeleteRecordingReply {

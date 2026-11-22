@@ -129,6 +129,20 @@ const USER_SLICE: &str = "/sys/fs/cgroup/user.slice";
 /// to record commands. With no slice named, the kernel programs read none.
 static ARGUMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether what recorded commands write to their standard output and error is followed:
+/// off unless asked for. Fixed in the programs when they are loaded.
+static OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Have the programs attached from here on follow what recorded commands write.
+pub fn record_output(on: bool) {
+    OUTPUT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the programs attached from here on follow what recorded commands write.
+pub fn output_recorded() -> bool {
+    OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Have the programs attached from here on read what commands in login users' sessions are
 /// started with.
 pub fn record_arguments(on: bool) {
@@ -150,6 +164,8 @@ pub fn user_slice_id() -> u64 {
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// The processes begun under dark terminals: kept with it too.
 const DARK_TASKS_MAP: &str = "DARK_TASKS";
+/// What recorded commands write. Added after the core set.
+const OUT_MAP: &str = "OUT";
 /// Mark a private tree's new children, and unmark a process when it is reaped. Added after
 /// the core set, like the hooks below.
 const TASK_HOOKS: [(&str, &str); 2] = [
@@ -189,6 +205,8 @@ pub struct Capture {
     byte_map_id: u32,
     meta: RingBuf<MapData>,
     args: Option<RingBuf<MapData>>,
+    out: Option<RingBuf<MapData>>,
+    dark: Option<HashMap<MapData, u32, u8>>,
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
     owners: Option<PtyOwners>,
@@ -293,6 +311,8 @@ impl Capture {
         }
         let user_slice = user_slice_id();
         loader.override_global("USER_SLICE", &user_slice, true);
+        let output = u8::from(output_recorded() && user_slice != 0);
+        loader.override_global("CAPTURE_OUTPUT", &output, true);
         let pty_type = resolver.tty_driver_pty_type();
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
@@ -303,6 +323,7 @@ impl Capture {
                 PRIVATE_TASKS_MAP,
                 DARK_TASKS_MAP,
                 ARGS_MAP,
+                OUT_MAP,
             ]) {
                 loader.map_pin_path(name, dir.join(name));
             }
@@ -346,6 +367,9 @@ impl Capture {
         let (bytes, byte_map_id) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
         let meta = ring(&mut ebpf, "META")?;
         let args = ring(&mut ebpf, ARGS_MAP)?;
+        let out = ring(&mut ebpf, OUT_MAP)?;
+        let dark = HashMap::try_from(take_map(&mut ebpf, DARK_TASKS_MAP)?)
+            .map_err(|e| LoadError::Map(DARK_TASKS_MAP, e))?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
@@ -362,6 +386,8 @@ impl Capture {
             byte_map_id,
             meta,
             args: Some(args),
+            out: Some(out),
+            dark: Some(dark),
             stats,
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),
@@ -382,6 +408,10 @@ impl Capture {
             byte_map_id,
             meta,
             args: pinned_ring(pins, ARGS_MAP).ok(),
+            out: pinned_ring(pins, OUT_MAP).ok(),
+            dark: pinned_map(pins, DARK_TASKS_MAP)
+                .ok()
+                .and_then(|map| HashMap::try_from(map).ok()),
             stats,
             untracked: Capture::pinned_untracked(pins),
             owners: link_pin(pins, OWNER_HOOK.0)
@@ -410,6 +440,7 @@ impl Capture {
     pub fn current_pins(pins: &Path) -> bool {
         pins.join(OWNERS_MAP).exists()
             && pins.join(ARGS_MAP).exists()
+            && pins.join(OUT_MAP).exists()
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
     }
@@ -442,7 +473,7 @@ impl Capture {
     fn remove_pins(pins: &Path, keep_untracked: bool) -> Result<(), LoadError> {
         let mut paths: Vec<PathBuf> = MAPS
             .iter()
-            .chain([&OWNERS_MAP, &ARGS_MAP])
+            .chain([&OWNERS_MAP, &ARGS_MAP, &OUT_MAP])
             .map(|m| pins.join(m))
             .collect();
         if !keep_untracked {
@@ -504,6 +535,20 @@ impl Capture {
     /// The meta-event ring (exec, exit, handoff).
     pub fn meta(&mut self) -> &mut RingBuf<MapData> {
         &mut self.meta
+    }
+
+    /// The ring of what recorded commands write; none on a set pinned before there was one.
+    pub fn out(&mut self) -> Option<&mut RingBuf<MapData>> {
+        self.out.as_mut()
+    }
+
+    /// Mark a process dark, as one begun under a dark terminal is: nothing it or what it goes on
+    /// to start runs with is read, and nothing it writes is followed. Lasts its life.
+    pub fn darken(&mut self, tgid: u32) -> Result<(), aya::maps::MapError> {
+        match self.dark.as_mut() {
+            Some(dark) => dark.insert(tgid, 1, 0),
+            None => Err(aya::maps::MapError::KeyNotFound),
+        }
     }
 
     /// The ring of what programs were started with; none on a set pinned before there was one.
@@ -659,6 +704,9 @@ mod tests {
         for (hook, _) in TASK_HOOKS {
             fs::write(link_pin(dir.path(), hook), b"").expect("task hook");
         }
+        // Nor one from before commands' output was followed.
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(OUT_MAP), b"").expect("out");
         assert!(Capture::current_pins(dir.path()));
     }
 }
