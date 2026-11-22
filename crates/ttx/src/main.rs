@@ -333,6 +333,14 @@ fn describe(frame: &v1::Frame) -> String {
             text
         }
         Some(Body::Exec(e)) => format!("{} {}", process(e.process.as_ref()), tty(e.ctty.as_ref())),
+        Some(Body::Run(r)) => format!(
+            "uid {} launcher {} {}[{}] started {} ns after boot",
+            r.uid,
+            if r.launcher_pid == 0 { "(any)" } else { "" },
+            client::clean(&r.launcher_comm),
+            r.launcher_pid,
+            r.launcher_start_ns
+        ),
         Some(Body::Args(a)) => format!(
             "pid {}{} {:?}{}{}",
             a.tgid,

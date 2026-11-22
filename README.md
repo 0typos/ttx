@@ -181,20 +181,26 @@ A terminal whose session leader is not yet a shell when it first speaks (an
 ssh login that prints a banner, `su`, `sudo`) records none, and so do
 private shells and recordings begun before this was built.
 
-Held back in this build while its storage moves out of the host log into
-per-user recordings that expire and can be deleted (nothing new is
-written; what an earlier build wrote is still there until it is stripped):
-the daemon can record what each program in a login user's session was
-started with: its arguments, its user, and for a command started without a
-terminal (as a coding agent starts its commands) the directory it ran in.
-This is kept in the root-only host log, which retention does not expire,
-and `sudo ttx dump` prints it; nothing in the dashboard shows it yet.
-Programs of system services are recorded by name only, and nothing is
-recorded for a private terminal's processes or on a terminal that is
-paused or untracked. What reads as a secret on a command line is kept as
+Off unless the daemon is started with `--record-commands`: it then records
+the commands that are started without a terminal in a login user's session,
+as a coding agent starts its commands (a process with no controlling
+terminal that leads its session or its process group). For each it keeps
+what it was started with (its arguments), its user, the directory it ran
+in, and its exit, with which process launched it. These are kept per login
+user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
+most a day, and never in the host log. `sudo ttx dump` prints a run's
+segment; nothing in the dashboard shows runs yet, and they are not yet
+expired or counted against the storage targets.
+
+Nothing is recorded for a private terminal's processes, nor for anything
+begun under a terminal that was paused or untracked when it was made, at
+any remove; that mark lasts the process's life, past the terminal's being
+tracked again. What reads as a secret on a command line is kept as
 `(hidden)`: the value of an option, assignment or `-H` header whose name
 says secret, a URL carrying a password, and long random words. That is a
-guess, so treat the rest as you would the recording.
+guess, so treat the rest as you would a recording. Commands started by a
+user's service manager (`systemd --user` units) are recorded like any
+other, whoever asked for them.
 
 Sessions can be named. `ttx shell --label NAME` names a recording as it
 starts, `ttx label <recording> [text]` names or (with no text) unnames one

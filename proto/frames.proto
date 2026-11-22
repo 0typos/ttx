@@ -37,13 +37,38 @@ message Frame {
     DerivedCommand command = 16;
     Owner owner = 17;
     Args args = 18;
+    Run run = 19;
   }
 }
 
-// What a program was started with, read from the kernel as it was started, on the host
-// segment beside its exec. Only for processes in a login user's session, and never for one
-// of a private terminal's tree. The arguments are kept as `ttx_api::arguments` leaves them:
-// what reads as a secret is `(hidden)`.
+// The first frame of a run (DISCOVERY decision 32): one launcher's commands that have no
+// terminal, recorded under the login user whose session they ran in. The launcher is the
+// parent at each command's exec, told from another process of its number by its start.
+message Run {
+  bytes id = 1;
+  string boot_id = 2;
+  // The login user of the session, which a `sudo` inside it does not change.
+  uint32 uid = 3;
+  // Zero, with a zero start, for a user's catch-all run: commands whose launcher could not
+  // be told apart, or was one too many. Each argument frame still names its own.
+  uint32 launcher_pid = 4;
+  uint64 launcher_start_ns = 5;
+  // The launcher's name when the run opened and it was there to ask; empty otherwise.
+  string launcher_comm = 6;
+  // The terminal the launcher is on, where it has one, and the recording bound to it then.
+  TtyRef launcher_tty = 7;
+  bytes terminal = 8;
+  // The run this launcher had before, where this daemon sealed it (at a day, at its size,
+  // after lost events). Empty after a daemon start: the launcher's runs are joined by boot,
+  // pid and start.
+  bytes continues = 9;
+}
+
+// What a command was started with, read from the kernel as it was started, in its
+// launcher's run with a copy of its exit. Only for a process in a login user's session that
+// leads its session or its process group and has no terminal, never for one of a private
+// terminal's tree, and not when its launcher's terminal is dark. The arguments are kept as
+// `ttx_api::arguments` leaves them: what reads as a secret is `(hidden)`.
 message Args {
   uint32 pid = 1;
   uint32 tgid = 2;
@@ -58,6 +83,12 @@ message Args {
   bool leader = 6;
   // Whose it was: the process's real uid as it was started.
   uint32 uid = 7;
+  // Its launcher, the parent at the exec, and when that process itself was started
+  // (nanoseconds since boot): with the boot, which process launched it.
+  uint32 ppid = 8;
+  uint32 pgid = 9;
+  uint32 sid = 10;
+  uint64 parent_start_ns = 11;
 }
 
 // Who an observed terminal belonged to, written when its tty object is

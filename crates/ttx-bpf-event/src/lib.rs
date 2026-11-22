@@ -146,17 +146,21 @@ pub struct ByteEvent<const N: usize> {
     pub data: [u8; N],
 }
 
-/// Payload classes of an argument event: what most programs are started with, and room for
-/// the line an agent hands a shell.
-pub const ARGS_SMALL: usize = 256;
+/// The payload class of an argument event: room for the line an agent hands a shell.
 pub const ARGS_LARGE: usize = 4096;
 
-/// What a program was started with: the head of its argument area, the arguments as the
+/// The layout of [`ArgsHeader`], which is this ring's alone and changes apart from the rest.
+pub const ARGS_VERSION: u32 = 2;
+
+/// What a command was started with: the head of its argument area, the arguments as the
 /// kernel laid them out, each ended by a NUL. Sent beside the exec event of a process in a
-/// user's session and never for a private one.
+/// user's session that leads its session or its process group and has no terminal (a command
+/// something other than a person at a terminal started), never for a private one, and not
+/// when the process that launched it is on a terminal that is dark.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ArgsHeader {
+    /// [`ARGS_VERSION`].
     pub version: u32,
     /// Bytes of the argument area that follow.
     pub len: u32,
@@ -166,15 +170,25 @@ pub struct ArgsHeader {
     pub tgid: u32,
     /// The whole argument area's length: more than `len` where it was cut.
     pub total: u32,
-    /// 1 for a process that leads its session or its group and has no terminal.
-    pub leader: u32,
     /// The process's real uid as it was started.
     pub uid: u32,
+    /// Its launcher: the parent at the exec.
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
     /// Zero: the struct has no hole for the ring to carry unwritten.
     pub reserved: u32,
+    /// When the launcher itself was started, in nanoseconds since boot: with `ppid` and the
+    /// boot, which process it is (a pid is reused).
+    pub parent_start_ns: u64,
+    /// The launcher's controlling tty object, or 0: the terminal its commands belong under.
+    pub parent_tty: u64,
+    /// The cgroup two levels down (`user-<uid>.slice`): whose login session it ran in, which
+    /// a `sudo` inside it does not change.
+    pub session_slice: u64,
 }
 
-/// An argument event of payload class `N` (`ARGS_SMALL` or `ARGS_LARGE`).
+/// An argument event of payload class `N` ([`ARGS_LARGE`]).
 #[repr(C)]
 pub struct ArgsEvent<const N: usize> {
     pub header: ArgsHeader,

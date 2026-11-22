@@ -28,12 +28,12 @@ use aya_ebpf::{
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
-    ARGS_LARGE, ARGS_SMALL, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY, KIND_EXEC,
-    KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, PTY_TYPE_MASTER,
-    PTY_TYPE_SLAVE, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT,
-    STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF,
-    STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE,
-    STAT_UNTRACKED, TIOCGPGRP, TIOCSPGRP,
+    ARGS_LARGE, ARGS_VERSION, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
+    KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent,
+    PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR,
+    STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS,
+    STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, STAT_PTY_CALLS,
+    STAT_RELEASE, STAT_UNTRACKED, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -60,6 +60,10 @@ static OFF_TASK_REAL_PARENT: u32 = 0;
 static OFF_TASK_TGID: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_PID: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_START_BOOTTIME: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_GROUP_LEADER: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_MM: u32 = 0;
 #[unsafe(no_mangle)]
@@ -211,6 +215,14 @@ static PTY_OWNERS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(32768, 0);
 /// Pinned with [`UNTRACKED`]. Full, a new child is not marked: 65536 private processes at once.
 #[map]
 static PRIVATE_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
+
+/// Processes begun under a terminal that was dark (untracked, paused or private) when they
+/// were made, by tgid, and their descendants: what they are started with is not read, however
+/// far they have moved from the terminal by then. Unlike [`PRIVATE_TASKS`] their process
+/// events are kept. The mark lasts the process's life, past the terminal's being tracked
+/// again. Pinned with [`UNTRACKED`].
+#[map]
+static DARK_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
 const PRIVATE: u8 = 2;
 
@@ -564,28 +576,48 @@ fn arguments(ts_ns: u64) {
         return;
     }
     let info = current_task_info();
-    // On a terminal that is dark for any reason (untracked, paused, private, or outward of
-    // one that is), what was typed there is not to come back as what was run there.
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let tgid = (pid_tgid >> 32) as u32;
+    // Begun under a dark terminal, at any remove, or on one now: not read, and from here
+    // marked for what it goes on to start.
     if info.tty_ptr != 0 && unsafe { UNTRACKED.get(&info.tty_ptr) }.is_some() {
+        let _ = DARK_TASKS.insert(&tgid, &1, 0);
+        return;
+    }
+    if unsafe { DARK_TASKS.get(&tgid) }.is_some() {
+        return;
+    }
+    // Only a command something other than a person at a terminal started: it has no terminal
+    // and leads its session or its group. What a build starts beneath it is not read.
+    if info.tty_ptr != 0 || (info.sid != tgid && info.pgid != tgid) {
+        return;
+    }
+    // Launched from a terminal that is dark for any reason (untracked, paused, private, or
+    // outward of one that is), it is not recorded either.
+    let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
+    let parent_signal: *const u8 = kread(parent, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
+    if parent_tty != 0 && unsafe { UNTRACKED.get(&parent_tty) }.is_some() {
         return;
     }
     let total = (end - start).min(u64::from(u32::MAX)) as u32;
-    let pid_tgid = bpf_get_current_pid_tgid();
-    let tgid = (pid_tgid >> 32) as u32;
-    // The line itself, for a command an agent or a service started; its head, for the rest.
-    let leader = info.tty_ptr == 0 && (info.sid == tgid || info.pgid == tgid);
     let m = ArgsMeta {
         ts_ns,
         pid_tgid,
         total,
-        leader: u32::from(leader),
+        ppid: info.ppid,
+        pgid: info.pgid,
+        sid: info.sid,
+        // The launcher is a process, not whichever of its threads did the starting.
+        parent_start_ns: kread(
+            kread(parent, off(&OFF_TASK_GROUP_LEADER), 0u64) as usize as *const u8,
+            off(&OFF_TASK_START_BOOTTIME),
+            0u64,
+        ),
+        parent_tty,
+        session_slice: unsafe { generated::bpf_get_current_ancestor_cgroup_id(2) },
     };
-    let sent = if leader {
-        emit_args::<ARGS_LARGE>(&m, start as *const u8, total.min(ARGS_LARGE as u32))
-    } else {
-        emit_args::<ARGS_SMALL>(&m, start as *const u8, total.min(ARGS_SMALL as u32))
-    };
-    if !sent {
+    if !emit_args::<ARGS_LARGE>(&m, start as *const u8, total.min(ARGS_LARGE as u32)) {
         stat(STAT_ARGS_DROP);
     }
 }
@@ -595,7 +627,12 @@ struct ArgsMeta {
     ts_ns: u64,
     pid_tgid: u64,
     total: u32,
-    leader: u32,
+    ppid: u32,
+    pgid: u32,
+    sid: u32,
+    parent_start_ns: u64,
+    parent_tty: u64,
+    session_slice: u64,
 }
 
 /// Reserve an argument event of payload class `N` and fill it from the process's own memory.
@@ -613,15 +650,20 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
     let slot: *mut ArgsEvent<N> = entry.as_mut_ptr();
     unsafe {
         let h = &raw mut (*slot).header;
-        (&raw mut (*h).version).write(EVENT_VERSION);
+        (&raw mut (*h).version).write(ARGS_VERSION);
         (&raw mut (*h).len).write(len);
         (&raw mut (*h).ts_ns).write(m.ts_ns);
         (&raw mut (*h).pid).write(m.pid_tgid as u32);
         (&raw mut (*h).tgid).write((m.pid_tgid >> 32) as u32);
         (&raw mut (*h).total).write(m.total);
-        (&raw mut (*h).leader).write(m.leader);
         (&raw mut (*h).uid).write(bpf_get_current_uid_gid() as u32);
+        (&raw mut (*h).ppid).write(m.ppid);
+        (&raw mut (*h).pgid).write(m.pgid);
+        (&raw mut (*h).sid).write(m.sid);
         (&raw mut (*h).reserved).write(0);
+        (&raw mut (*h).parent_start_ns).write(m.parent_start_ns);
+        (&raw mut (*h).parent_tty).write(m.parent_tty);
+        (&raw mut (*h).session_slice).write(m.session_slice);
         let data = (&raw mut (*slot).data).cast::<u8>();
         let dst = core::slice::from_raw_parts_mut(data, len as usize);
         if bpf_probe_read_user_buf(src, dst).is_err() {
@@ -658,6 +700,7 @@ pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
     let tgid: u32 = kread(task, off(&OFF_TASK_TGID), 0u32);
     if tgid != 0 && kread(task, off(&OFF_TASK_PID), 0u32) == tgid {
         let _ = PRIVATE_TASKS.remove(&tgid);
+        let _ = DARK_TASKS.remove(&tgid);
     }
     0
 }
@@ -674,7 +717,8 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
     if made == 0 {
         return 0;
     }
-    if private_task(tgid) || private_tty(current_task_info().tty_ptr) {
+    let tty = current_task_info().tty_ptr;
+    if private_task(tgid) || private_tty(tty) {
         if PRIVATE_TASKS.insert(&made, &1, 0).is_err() {
             stat(STAT_PRIVATE_FULL);
         }
@@ -682,6 +726,17 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
         // A mark left by an earlier process of this number (its reaping went unseen while the
         // hooks were replaced) is not this one's.
         let _ = PRIVATE_TASKS.remove(&made);
+    }
+    // Dark is decided here, at the making, before the child can leave the terminal or lose
+    // its parent.
+    if unsafe { DARK_TASKS.get(&tgid) }.is_some()
+        || (tty != 0 && unsafe { UNTRACKED.get(&tty) }.is_some())
+    {
+        if DARK_TASKS.insert(&made, &1, 0).is_err() {
+            stat(STAT_PRIVATE_FULL);
+        }
+    } else if made != tgid {
+        let _ = DARK_TASKS.remove(&made);
     }
     0
 }

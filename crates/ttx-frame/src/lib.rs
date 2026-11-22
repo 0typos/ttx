@@ -53,6 +53,7 @@ pub fn kind(frame: &v1::Frame) -> &'static str {
         Some(Body::Command(_)) => "command",
         Some(Body::Owner(_)) => "owner",
         Some(Body::Args(_)) => "args",
+        Some(Body::Run(_)) => "run",
         None => "empty",
     }
 }

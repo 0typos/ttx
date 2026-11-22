@@ -1,0 +1,668 @@
+//! Runs (DISCOVERY decision 32): the commands a launcher starts without a terminal, as a
+//! coding agent starts its commands, recorded per user.
+//!
+//! ```text
+//! <root>/runs/<uid>/<run id>/<segment id>.seg (+ .idx)   run, args, exit
+//! <root>/runs/<uid>/<run id>/closed                      written when it is sealed
+//! ```
+//!
+//! A run is one launcher's commands: the launcher is the parent at each command's exec,
+//! told from another process of its number by when it was started. The daemon is the only
+//! writer. A run is sealed when its launcher exits, after a day, at its size, when process
+//! events were lost, and when the daemon starts; the launcher's next command then opens
+//! another, which names the last where the same daemon sealed it. Every
+//! argument frame carries its launcher, so which directory a frame is in decides only what
+//! is expired and deleted together, never how commands are grouped.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ttx_bpf_event::ArgsHeader;
+use ttx_frame::v1::{self, frame::Body};
+use ttx_id::Id;
+use ttx_log::{Rotating, tombstone};
+
+/// The marker a sealed run carries: nothing more is written to it.
+pub(crate) const CLOSED: &str = "closed";
+/// A run is sealed at this age, so the unit a user deletes to remove one line is a day.
+const RUN_AGE: Duration = Duration::from_secs(24 * 3600);
+/// And at this size: short of a segment's, so a run is one segment.
+const RUN_BYTES: u64 = 60 << 20;
+/// New runs a user may have opened between two syncs: each costs a directory and, sealed,
+/// four waits on the disk, on the thread that drains every terminal. Past it, a new launcher
+/// uses the catch-all until the next sync.
+const OPENED_PER_SYNC: usize = 8;
+/// Launchers with an open run, per user: past it, commands go to the user's catch-all run.
+const RUNS_PER_UID: usize = 64;
+
+/// Whose session, and which launcher: its pid and its start in nanoseconds since boot. The
+/// catch-all of a user is launcher `(0, 0)`.
+type Key = (u32, u32, u64);
+
+struct Run {
+    id: Id,
+    segment: Rotating,
+    opened: Instant,
+    bytes: u64,
+}
+
+pub(crate) struct Runs {
+    root: PathBuf,
+    boot_id: String,
+    open: HashMap<Key, Run>,
+    /// Commands still running, by tgid: where each one's exit is to be recorded.
+    commands: HashMap<u32, Key>,
+    /// The run each launcher last had sealed under it and when, for its next to name.
+    last: HashMap<Key, (Id, Instant)>,
+    /// Runs opened by each user since the last sync.
+    opened: HashMap<u32, usize>,
+    /// Process events were lost: an exit may have been, and a number may be another
+    /// process's by now. Before anything more is written, every open run is sealed.
+    interrupted: bool,
+    /// Run directories whose seal failed on the disk: owed their marker at the next sync.
+    owed: Vec<PathBuf>,
+    /// Where login users' session cgroups are, and the users found there by cgroup id.
+    slices_root: PathBuf,
+    slices: HashMap<u64, u32>,
+}
+
+/// The terminal a launcher is on, where it has one: the tty object, and the recording bound
+/// to it when one is.
+pub(crate) type Launcher = Option<(v1::TtyRef, Option<Id>)>;
+
+impl Runs {
+    /// Open the runs under `root`, sealing every one a previous daemon left open: its
+    /// launchers' next commands start others.
+    pub(crate) fn open(root: &Path, boot_id: String) -> io::Result<Runs> {
+        let root = root.join("runs");
+        for uid in directories(&root) {
+            for run in directories(&uid) {
+                if !tombstone::is_tombstoned(&run) && !run.join(CLOSED).exists() {
+                    close(&run)?;
+                }
+            }
+        }
+        Ok(Runs {
+            root,
+            boot_id,
+            open: HashMap::new(),
+            commands: HashMap::new(),
+            last: HashMap::new(),
+            opened: HashMap::new(),
+            interrupted: false,
+            owed: Vec::new(),
+            slices_root: PathBuf::from("/sys/fs/cgroup/user.slice"),
+            slices: HashMap::new(),
+        })
+    }
+
+    /// The login user a session cgroup belongs to (`user-<uid>.slice`, by its directory's
+    /// inode number), or `fallback` where it names none: the process's own uid.
+    fn owner(&mut self, slice: u64, fallback: u32) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = self.slices.get(&slice) {
+            return *uid;
+        }
+        let found = directories(&self.slices_root).into_iter().find_map(|dir| {
+            let uid = dir
+                .file_name()?
+                .to_str()?
+                .strip_prefix("user-")?
+                .strip_suffix(".slice")?
+                .parse()
+                .ok()?;
+            (fs::metadata(&dir).ok()?.ino() == slice).then_some(uid)
+        });
+        if let Some(uid) = found {
+            self.slices.insert(slice, uid);
+        }
+        found.unwrap_or(fallback)
+    }
+
+    /// Record what a command was started with, in its launcher's run, opening one if need be.
+    /// Returns the frames written.
+    pub(crate) fn args(
+        &mut self,
+        time: v1::Time,
+        h: &ArgsHeader,
+        area: &[u8],
+        fresh: bool,
+        launcher: Launcher,
+    ) -> io::Result<u64> {
+        self.settle()?;
+        let uid = self.owner(h.session_slice, h.uid);
+        let mut key = (uid, h.ppid, h.parent_start_ns);
+        // A launcher that cannot be told from another of its number, or one too many for
+        // this user, shares the user's catch-all: its frames still say whose commands they are.
+        let crowded = !self.open.contains_key(&key)
+            && (self.open.keys().filter(|k| k.0 == uid).count() >= RUNS_PER_UID
+                || self.opened.get(&uid).is_some_and(|n| *n >= OPENED_PER_SYNC));
+        if h.ppid == 0 || h.parent_start_ns == 0 || crowded {
+            key = (uid, 0, 0);
+        }
+        let mut frames = 0;
+        if self.open.get(&key).is_some_and(|run| {
+            run.bytes >= RUN_BYTES
+                || run.opened.elapsed() >= RUN_AGE
+                || tombstone::is_tombstoned(&self.dir(uid, run.id))
+        }) {
+            self.seal(key)?;
+        }
+        if !self.open.contains_key(&key) {
+            let id = Id::now();
+            let dir = self.dir(uid, id);
+            fs::create_dir_all(&dir)?;
+            *self.opened.entry(uid).or_default() += 1;
+            // From here the directory exists: if its first frame cannot be written, it is
+            // owed the marker that says nothing more will be.
+            self.owed.push(dir.clone());
+            let mut run = Run {
+                id,
+                segment: Rotating::open(&dir)?,
+                opened: Instant::now(),
+                bytes: 0,
+            };
+            // Who the launcher is, while it is there to ask and is still the same process.
+            let comm = (fresh && key.1 != 0)
+                .then(|| fs::read_to_string(format!("/proc/{}/comm", key.1)).ok())
+                .flatten()
+                .map(|comm| comm.trim().to_owned())
+                .unwrap_or_default();
+            let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
+            append(
+                &mut run,
+                &v1::Frame {
+                    time: Some(time),
+                    body: Some(Body::Run(v1::Run {
+                        id: id.to_bytes().to_vec(),
+                        boot_id: self.boot_id.clone(),
+                        uid,
+                        launcher_pid: key.1,
+                        launcher_start_ns: key.2,
+                        launcher_comm: comm,
+                        launcher_tty: tty,
+                        terminal: terminal
+                            .flatten()
+                            .map(|id| id.to_bytes().to_vec())
+                            .unwrap_or_default(),
+                        continues: self
+                            .last
+                            .get(&key)
+                            .map(|(id, _)| id.to_bytes().to_vec())
+                            .unwrap_or_default(),
+                    })),
+                },
+            )?;
+            frames += 1;
+            self.owed.pop();
+            self.open.insert(key, run);
+        }
+        // Where it runs, for a command just started: later, the number may be another
+        // process's.
+        let cwd = fresh
+            .then(|| fs::read_link(format!("/proc/{}/cwd", h.tgid)).ok())
+            .flatten()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let run = self.open.get_mut(&key).expect("opened above");
+        append(
+            run,
+            &v1::Frame {
+                time: Some(time),
+                body: Some(Body::Args(v1::Args {
+                    pid: h.pid,
+                    tgid: h.tgid,
+                    argv: ttx_api::arguments(area, h.total > h.len),
+                    cut: h.total > h.len,
+                    cwd,
+                    leader: true,
+                    uid: h.uid,
+                    ppid: h.ppid,
+                    pgid: h.pgid,
+                    sid: h.sid,
+                    parent_start_ns: h.parent_start_ns,
+                })),
+            },
+        )?;
+        self.commands.insert(h.tgid, key);
+        Ok(frames + 1)
+    }
+
+    /// A process has exited: a recorded command's exit goes beside its arguments, and a
+    /// launcher's own exit seals its run. Returns the frames written.
+    pub(crate) fn exit(
+        &mut self,
+        time: v1::Time,
+        process: &v1::Process,
+        exit_code: i32,
+    ) -> io::Result<u64> {
+        let mut frames = 0;
+        self.settle()?;
+        if let Some(key) = self.commands.remove(&process.tgid)
+            && !self
+                .open
+                .get(&key)
+                .is_some_and(|run| tombstone::is_tombstoned(&self.dir(key.0, run.id)))
+            && let Some(run) = self.open.get_mut(&key)
+        {
+            append(
+                run,
+                &v1::Frame {
+                    time: Some(time),
+                    body: Some(Body::Exit(v1::Exit {
+                        process: Some(process.clone()),
+                        ctty: None,
+                        exit_code,
+                    })),
+                },
+            )?;
+            frames += 1;
+        }
+        // An exit names no start: any open run this pid launched is its own. A reused
+        // number's run would only be sealed early, and its launcher's next command opens
+        // another.
+        let launched: Vec<Key> = self
+            .open
+            .keys()
+            .filter(|key| key.1 != 0 && key.1 == process.tgid)
+            .copied()
+            .collect();
+        for key in launched {
+            self.seal(key)?;
+        }
+        Ok(frames)
+    }
+
+    /// A process is gone with no exit to record (a private one's, say): its number names no
+    /// command and no launcher any more.
+    pub(crate) fn gone(&mut self, tgid: u32) -> io::Result<()> {
+        self.commands.remove(&tgid);
+        let launched: Vec<Key> = self
+            .open
+            .keys()
+            .filter(|key| key.1 != 0 && key.1 == tgid)
+            .copied()
+            .collect();
+        launched.into_iter().try_for_each(|key| self.seal(key))
+    }
+
+    /// Process events were lost. Nothing is written here (the disk may be why): the runs
+    /// are sealed before the next thing is.
+    pub(crate) fn interrupt(&mut self) {
+        self.commands.clear();
+        self.interrupted = true;
+    }
+
+    /// Seal every open run after an interruption, and give owed directories their marker.
+    fn settle(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.interrupted) {
+            let open: Vec<Key> = self.open.keys().copied().collect();
+            for key in open {
+                if let Err(error) = self.seal(key) {
+                    self.interrupted = true;
+                    return Err(error);
+                }
+            }
+        }
+        let owed = std::mem::take(&mut self.owed);
+        for dir in owed {
+            if !tombstone::is_tombstoned(&dir) && dir.is_dir() && close(&dir).is_err() {
+                self.owed.push(dir);
+            }
+        }
+        Ok(())
+    }
+
+    fn seal(&mut self, key: Key) -> io::Result<()> {
+        let Some(mut run) = self.open.remove(&key) else {
+            return Ok(());
+        };
+        self.commands.retain(|_, of| *of != key);
+        self.last.insert(key, (run.id, Instant::now()));
+        let dir = self.dir(key.0, run.id);
+        // A run deleted while open has its tombstone and nothing else.
+        if tombstone::is_tombstoned(&dir) {
+            return Ok(());
+        }
+        // Forgotten here whatever the disk says: a seal that fails is owed its marker.
+        let sealed = run.segment.sync().and_then(|()| close(&dir));
+        if sealed.is_err() {
+            self.owed.push(dir);
+        }
+        sealed
+    }
+
+    /// Put what is written on disk, and seal the runs that have reached their age.
+    pub(crate) fn sync(&mut self) -> io::Result<()> {
+        self.settle()?;
+        self.opened.clear();
+        // A launcher silent for a day after its seal loses only the link to its last run.
+        let open = &self.open;
+        self.last
+            .retain(|key, (_, at)| open.contains_key(key) || at.elapsed() < RUN_AGE);
+        let old: Vec<Key> = self
+            .open
+            .iter()
+            .filter(|(_, run)| run.opened.elapsed() >= RUN_AGE)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in old {
+            self.seal(key)?;
+        }
+        for run in self.open.values_mut() {
+            run.segment.sync()?;
+        }
+        Ok(())
+    }
+
+    fn dir(&self, uid: u32, id: Id) -> PathBuf {
+        self.root.join(uid.to_string()).join(id.to_string())
+    }
+}
+
+fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<()> {
+    let payload = ttx_frame::encode(frame);
+    run.segment
+        .append(frame.time.map(|t| t.unix_ns / 1_000_000), &payload)?;
+    run.bytes += payload.len() as u64;
+    Ok(())
+}
+
+/// Mark a run sealed, with the marker's name on disk before anything takes it as such.
+fn close(dir: &Path) -> io::Result<()> {
+    fs::File::create(dir.join(CLOSED))?.sync_all()?;
+    fs::File::open(dir)?.sync_all()
+}
+
+fn directories(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ttx_bpf_event::ARGS_VERSION;
+
+    fn header(tgid: u32, ppid: u32, parent_start_ns: u64) -> ArgsHeader {
+        ArgsHeader {
+            version: ARGS_VERSION,
+            len: 0,
+            ts_ns: 0,
+            pid: tgid,
+            tgid,
+            total: 0,
+            uid: 1000,
+            ppid,
+            pgid: tgid,
+            sid: tgid,
+            reserved: 0,
+            parent_start_ns,
+            parent_tty: 0,
+            session_slice: 0,
+        }
+    }
+
+    fn time(unix_ns: u64) -> v1::Time {
+        v1::Time {
+            mono_ns: unix_ns,
+            unix_ns,
+        }
+    }
+
+    fn process(tgid: u32) -> v1::Process {
+        v1::Process {
+            pid: tgid,
+            tgid,
+            ..Default::default()
+        }
+    }
+
+    /// The frames of a run directory, oldest segment first.
+    fn frames(dir: &Path) -> Vec<Body> {
+        let mut segments: Vec<PathBuf> = fs::read_dir(dir)
+            .expect("run directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "seg"))
+            .collect();
+        segments.sort();
+        segments
+            .iter()
+            .flat_map(|segment| ttx_log::Reader::open(segment).expect("segment"))
+            .filter_map(|payload| ttx_frame::decode(&payload.expect("frame")).ok()?.body)
+            .collect()
+    }
+
+    fn run_dirs(root: &Path, uid: u32) -> Vec<PathBuf> {
+        directories(&root.join("runs").join(uid.to_string()))
+    }
+
+    /// A user's runs of one launcher, those still holding their frames, oldest first by the
+    /// time on their run frame (ids minted in one millisecond do not sort by when).
+    fn runs_of(root: &Path, uid: u32, launcher: (u32, u64)) -> Vec<PathBuf> {
+        let mut found: Vec<(u64, PathBuf)> = run_dirs(root, uid)
+            .into_iter()
+            .filter(|dir| !tombstone::is_tombstoned(dir))
+            .filter_map(|dir| {
+                let segment = fs::read_dir(&dir)
+                    .ok()?
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| path.extension().is_some_and(|e| e == "seg"))?;
+                let first = ttx_log::Reader::open(&segment).ok()?.next()?.ok()?;
+                let frame = ttx_frame::decode(&first).ok()?;
+                match frame.body? {
+                    Body::Run(run) if (run.launcher_pid, run.launcher_start_ns) == launcher => {
+                        Some((frame.time?.unix_ns, dir))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, dir)| dir).collect()
+    }
+
+    #[test]
+    fn a_launchers_commands_share_a_run_that_its_exit_seals_and_its_next_command_continues() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let args = |runs: &mut Runs, tgid, ppid, start, area: &[u8]| {
+            let mut h = header(tgid, ppid, start);
+            h.len = area.len() as u32;
+            h.total = h.len;
+            runs.args(time(u64::from(tgid)), &h, area, false, None)
+                .expect("args")
+        };
+        // Two launchers, two runs; the first frame of each says which launcher it is.
+        assert_eq!(args(&mut runs, 10, 5, 77, b"cargo\0test\0"), 2);
+        assert_eq!(args(&mut runs, 11, 5, 77, b"git\0status\0"), 1);
+        assert_eq!(args(&mut runs, 20, 6, 88, b"ls\0"), 2);
+        // A number reused by another process is another launcher.
+        assert_eq!(args(&mut runs, 30, 5, 99, b"true\0"), 2);
+        assert_eq!(runs.exit(time(40), &process(10), 3 << 8).expect("exit"), 1);
+        // An exit nothing recorded is nothing here.
+        assert_eq!(runs.exit(time(41), &process(999), 0).expect("exit"), 0);
+        runs.sync().expect("sync");
+        assert_eq!(run_dirs(root.path(), 1000).len(), 3);
+        let of = |launcher| runs_of(root.path(), 1000, launcher)[0].clone();
+        let dirs = [of((5, 77)), of((6, 88)), of((5, 99))];
+        let first = frames(&dirs[0]);
+        let Body::Run(run) = &first[0] else {
+            panic!("a run opens with its run frame");
+        };
+        assert_eq!(
+            (
+                run.uid,
+                run.launcher_pid,
+                run.launcher_start_ns,
+                run.boot_id.as_str()
+            ),
+            (1000, 5, 77, "boot")
+        );
+        assert!(run.continues.is_empty() && run.terminal.is_empty());
+        let texts: Vec<Vec<String>> = first
+            .iter()
+            .filter_map(|body| match body {
+                Body::Args(a) => Some(a.argv.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, [vec!["cargo", "test"], vec!["git", "status"]]);
+        assert!(matches!(&first[3], Body::Exit(e) if e.exit_code == 3 << 8
+            && e.process.as_ref().is_some_and(|p| p.tgid == 10)));
+        assert!(dirs.iter().all(|dir| !dir.join(CLOSED).exists()));
+
+        // The launcher exits: its runs are sealed, both the processes of that number.
+        runs.exit(time(50), &process(5), 0).expect("exit");
+        assert!(dirs[0].join(CLOSED).is_file() && dirs[2].join(CLOSED).is_file());
+        assert!(!dirs[1].join(CLOSED).exists());
+        // A command of a sealed run that exits later is recorded nowhere.
+        assert_eq!(runs.exit(time(51), &process(11), 0).expect("exit"), 0);
+        // The same launcher again (it had not exited after all): another run, naming the last.
+        assert_eq!(args(&mut runs, 12, 5, 77, b"make\0"), 2);
+        runs.sync().expect("sync");
+        assert_eq!(run_dirs(root.path(), 1000).len(), 4);
+        let Body::Run(next) = &frames(&runs_of(root.path(), 1000, (5, 77))[1])[0] else {
+            panic!("run frame");
+        };
+        assert_eq!(next.continues, run.id);
+    }
+
+    #[test]
+    fn a_restart_seals_what_was_open_and_a_deleted_run_is_left_alone() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let h = header(10, 5, 77);
+        runs.args(time(1), &h, b"", false, None).expect("args");
+        runs.args(time(2), &header(20, 6, 88), b"", false, None)
+            .expect("args");
+        runs.sync().expect("sync");
+        let dirs = [
+            runs_of(root.path(), 1000, (5, 77))[0].clone(),
+            runs_of(root.path(), 1000, (6, 88))[0].clone(),
+        ];
+        tombstone::bury(&dirs[1], "deleted\n").expect("bury");
+        drop(runs);
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("reopen");
+        assert!(dirs[0].join(CLOSED).is_file());
+        assert!(
+            !dirs[1].join(CLOSED).exists(),
+            "a tombstone is all a deleted run has"
+        );
+        // Open again, deleted from under the daemon: the next command goes to a new run.
+        runs.args(time(3), &h, b"", false, None).expect("args");
+        runs.sync().expect("sync");
+        let open = runs_of(root.path(), 1000, (5, 77))[1].clone();
+        tombstone::bury(&open, "deleted\n").expect("bury");
+        runs.args(time(4), &h, b"", false, None).expect("args");
+        assert_eq!(run_dirs(root.path(), 1000).len(), 4);
+        assert!(!open.join(CLOSED).exists());
+    }
+
+    #[test]
+    fn lost_events_and_silent_exits_leave_no_number_pointing_at_a_run() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.args(time(1), &header(10, 5, 77), b"", false, None)
+            .expect("args");
+        runs.args(time(2), &header(20, 6, 88), b"", false, None)
+            .expect("args");
+        runs.sync().expect("sync");
+        // A launcher gone with no exit event to record seals its run all the same.
+        runs.gone(6).expect("gone");
+        let of = |launcher| runs_of(root.path(), 1000, launcher);
+        assert!(of((6, 88))[0].join(CLOSED).is_file());
+        // Events lost: nothing is written at once, and the next write seals what was open.
+        runs.interrupt();
+        assert!(!of((5, 77))[0].join(CLOSED).exists());
+        // The exit of a number that named a command before the loss is no command's now.
+        assert_eq!(runs.exit(time(3), &process(10), 0).expect("exit"), 0);
+        assert!(of((5, 77))[0].join(CLOSED).is_file());
+        // The launcher's next command opens another run, naming the one the loss sealed.
+        runs.args(time(4), &header(11, 5, 77), b"", false, None)
+            .expect("args");
+        runs.sync().expect("sync");
+        let both = of((5, 77));
+        let Body::Run(next) = &frames(&both[1])[0] else {
+            panic!("run frame");
+        };
+        let named = Id::from_bytes(next.continues.clone().try_into().expect("id"));
+        assert_eq!(
+            named.to_string(),
+            both[0].file_name().expect("name").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_burst_of_new_launchers_shares_the_catch_all_until_the_next_sync() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let launch = |runs: &mut Runs, n: u32| {
+            let h = header(1000 + n, 100 + n, 7);
+            runs.args(time(u64::from(n)), &h, b"", false, None)
+                .expect("args");
+        };
+        for n in 0..20 {
+            launch(&mut runs, n);
+        }
+        // Eight of their own, and the catch-all for the other twelve.
+        assert_eq!(run_dirs(root.path(), 1000).len(), OPENED_PER_SYNC + 1);
+        runs.sync().expect("sync");
+        launch(&mut runs, 50);
+        assert_eq!(run_dirs(root.path(), 1000).len(), OPENED_PER_SYNC + 2);
+    }
+
+    #[test]
+    fn a_run_belongs_to_the_login_user_of_its_session_and_a_crowd_shares_one() {
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let slices = root.path().join("slices");
+        let mine = slices.join("user-1234.slice");
+        fs::create_dir_all(&mine).expect("slice");
+        fs::create_dir_all(slices.join("other.slice")).expect("slice");
+        runs.slices_root = slices;
+        // A command run with sudo is root's process in the user's session: the user's run.
+        let mut h = header(10, 5, 77);
+        h.uid = 0;
+        h.session_slice = fs::metadata(&mine).expect("slice").ino();
+        runs.args(time(1), &h, b"", false, None).expect("args");
+        assert_eq!(run_dirs(root.path(), 1234).len(), 1);
+        // A session that names no user falls back to the process's own.
+        h.session_slice = 1;
+        runs.args(time(2), &h, b"", false, None).expect("args");
+        assert_eq!(run_dirs(root.path(), 0).len(), 1);
+        // Past the bound, and with no launcher to tell apart, one catch-all run takes the rest.
+        for launcher in 0..RUNS_PER_UID as u32 + 5 {
+            // A sync between them: the bound here is on open runs, not on a burst.
+            runs.sync().expect("sync");
+            runs.args(
+                time(3),
+                &header(1000 + launcher, 100 + launcher, 7),
+                b"",
+                false,
+                None,
+            )
+            .expect("args");
+        }
+        runs.args(time(4), &header(5000, 0, 0), b"", false, None)
+            .expect("args");
+        assert_eq!(run_dirs(root.path(), 1000).len(), RUNS_PER_UID + 1);
+        runs.sync().expect("sync");
+        let shared = runs.open.get(&(1000, 0, 0)).expect("catch-all").id;
+        let Body::Run(run) = &frames(&runs.dir(1000, shared))[0] else {
+            panic!("run frame");
+        };
+        assert_eq!((run.launcher_pid, run.launcher_start_ns), (0, 0));
+    }
+}

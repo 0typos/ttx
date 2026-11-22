@@ -54,7 +54,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 20] = [
+pub const OFFSETS: [(&str, &str, &str); 22] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -66,6 +66,8 @@ pub const OFFSETS: [(&str, &str, &str); 20] = [
     ("OFF_TASK_REAL_PARENT", "task_struct", "real_parent"),
     ("OFF_TASK_TGID", "task_struct", "tgid"),
     ("OFF_TASK_PID", "task_struct", "pid"),
+    ("OFF_TASK_START_BOOTTIME", "task_struct", "start_boottime"),
+    ("OFF_TASK_GROUP_LEADER", "task_struct", "group_leader"),
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_ARG_START", "mm_struct", "arg_start"),
     ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
@@ -106,12 +108,31 @@ const OWNERS_MAP: &str = "PTY_OWNERS";
 const ARGS_MAP: &str = "ARGS";
 /// The cgroup every login user's processes are under.
 const USER_SLICE: &str = "/sys/fs/cgroup/user.slice";
-/// Whether arguments are read at all. Off while their home is moved out of the host log,
-/// which is never expired, into per-user run recordings: with no slice named, the kernel
-/// programs read none.
-const ARGUMENTS: bool = false;
+/// Whether what commands are started with is read at all: off unless the daemon was asked
+/// to record commands. With no slice named, the kernel programs read none.
+static ARGUMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Have the programs attached from here on read what commands in login users' sessions are
+/// started with.
+pub fn record_arguments(on: bool) {
+    ARGUMENTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The cgroup id the programs are told to read arguments beneath: 0 when recording is off
+/// or there is no such slice. A cgroup's id is its directory's inode number. Fixed in the
+/// programs when they are loaded, so a daemon taking over a pinned set compares it with the
+/// one that set was loaded with.
+pub fn user_slice_id() -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(USER_SLICE)
+        .ok()
+        .filter(|_| ARGUMENTS.load(std::sync::atomic::Ordering::Relaxed))
+        .map_or(0, |meta| meta.ino())
+}
 /// The processes of private terminals' trees: kept wherever the untracked set is.
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
+/// The processes begun under dark terminals: kept with it too.
+const DARK_TASKS_MAP: &str = "DARK_TASKS";
 /// Mark a private tree's new children, and unmark a process when it is reaped. Added after
 /// the core set, like the hooks below.
 const TASK_HOOKS: [(&str, &str); 2] = [
@@ -245,24 +266,19 @@ impl Capture {
                 loader.override_global(global, off, true);
             }
         }
-        // A cgroup's id is its directory's inode number. With no such slice (no systemd, or
-        // cgroup v1) the id stays 0 and no arguments are read.
-        let user_slice = {
-            use std::os::unix::fs::MetadataExt;
-            fs::metadata(USER_SLICE)
-                .ok()
-                .filter(|_| ARGUMENTS)
-                .map_or(0u64, |meta| meta.ino())
-        };
+        let user_slice = user_slice_id();
         loader.override_global("USER_SLICE", &user_slice, true);
         let pty_type = resolver.tty_driver_pty_type();
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
         if let Some(dir) = pins {
             fs::create_dir_all(dir).map_err(|e| LoadError::PinDir(dir.to_path_buf(), e))?;
-            for name in
-                MAPS.into_iter()
-                    .chain([UNTRACKED_MAP, OWNERS_MAP, PRIVATE_TASKS_MAP, ARGS_MAP])
-            {
+            for name in MAPS.into_iter().chain([
+                UNTRACKED_MAP,
+                OWNERS_MAP,
+                PRIVATE_TASKS_MAP,
+                DARK_TASKS_MAP,
+                ARGS_MAP,
+            ]) {
                 loader.map_pin_path(name, dir.join(name));
             }
         }
@@ -407,6 +423,7 @@ impl Capture {
         if !keep_untracked {
             paths.push(pins.join(UNTRACKED_MAP));
             paths.push(pins.join(PRIVATE_TASKS_MAP));
+            paths.push(pins.join(DARK_TASKS_MAP));
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));

@@ -22,6 +22,7 @@ mod proxyctl;
 mod receipts;
 mod retention;
 mod retention_policy;
+mod runs;
 mod server;
 mod sockets;
 mod store;
@@ -59,9 +60,12 @@ const STORAGE_RETELL: Duration = Duration::from_secs(600);
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
-         [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input]",
+         [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input] \
+         [--record-commands]",
     )?;
     let data_dir = opts.data_dir;
+    // Before the kernel programs are attached: they are told at load whose commands to read.
+    ttx_bpf::record_arguments(opts.record_commands);
     prepare_store(&data_dir)?;
     // Every stream and connection is a descriptor: the soft limit (often
     // 1024) up to the hard one, so a crowd of clients meets the caps, not
@@ -110,6 +114,7 @@ fn main() -> anyhow::Result<()> {
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;
+    store.record_commands = opts.record_commands;
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
     let clean_file = data_dir.join(CLEAN_STOP);
@@ -252,9 +257,10 @@ fn main() -> anyhow::Result<()> {
         std::process::id()
     );
     // The kernel programs read arguments only beneath this cgroup, and found none to name.
-    if !std::path::Path::new("/sys/fs/cgroup/user.slice").is_dir() {
+    if opts.record_commands && !std::path::Path::new("/sys/fs/cgroup/user.slice").is_dir() {
         eprintln!(
-            "ttxd: no user.slice cgroup here: what programs are started with is not recorded"
+            "ttxd: --record-commands needs the user.slice cgroup, and there is none here: no \
+             commands are recorded"
         );
     }
 
@@ -778,7 +784,7 @@ fn drain(
         store.publish_open();
         return Ok(true);
     }
-    // What programs were started with: facts for the host log alone, in the order they came.
+    // What commands were started with, for their launchers' runs, in the order they came.
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && let Some(item) = cap.args().and_then(|ring| ring.next())
@@ -788,7 +794,7 @@ fn drain(
             totals.skipped += 1;
             continue;
         };
-        if h.version != EVENT_VERSION {
+        if h.version != ttx_bpf_event::ARGS_VERSION {
             *bad_version += 1;
             continue;
         }
@@ -1674,6 +1680,8 @@ struct Options {
     text_cap: Option<u64>,
     /// Whether administrators may have the daemon type into observed terminals.
     allow_input: bool,
+    /// Whether the commands launchers start without a terminal are recorded, as runs.
+    record_commands: bool,
 }
 
 impl Options {
@@ -1687,6 +1695,7 @@ impl Options {
             raw_cap: 20 << 30,
             text_cap: None,
             allow_input: false,
+            record_commands: false,
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -1706,6 +1715,7 @@ impl Options {
                 }
                 "--no-indexer" => opts.indexer = None,
                 "--allow-input" => opts.allow_input = true,
+                "--record-commands" => opts.record_commands = true,
                 "--text-cap" => {
                     opts.text_cap = Some(
                         args.next()
@@ -1811,7 +1821,9 @@ fn capture(
         let cap = Capture::attach(object, None).context("load eBPF object")?;
         return Ok((cap, false));
     };
-    let id = ttx_bpf::loader::object_id(object);
+    // What the programs are, and what they were told at load: whose commands to read. A
+    // pinned set loaded with another answer is replaced, as one from another build is.
+    let id = ttx_bpf::loader::object_id(object) ^ ttx_bpf::loader::user_slice_id().rotate_left(17);
     let id_file = data_dir.join(PINNED_OBJECT_ID);
     let recorded: Option<u64> = std::fs::read_to_string(&id_file)
         .ok()
@@ -1822,7 +1834,10 @@ fn capture(
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
         (true, _) => {
-            eprintln!("ttxd: pinned programs are from another build; draining and replacing");
+            eprintln!(
+                "ttxd: pinned programs are from another build or another setting; draining and \
+                 replacing"
+            );
             let mut old = Capture::open(dir).context("open old pinned maps")?;
             let mut totals = Written::default();
             if store.in_outage() {

@@ -147,6 +147,11 @@ pub struct Store {
     boot_id: String,
     clock: Clock,
     host: Segment,
+    /// The commands launchers start without a terminal, a recording per launcher.
+    runs: crate::runs::Runs,
+    /// Whether those are recorded at all (`--record-commands`): off, what the kernel still
+    /// sends, from programs loaded with another setting, is dropped here.
+    pub record_commands: bool,
     terminals: HashMap<u64, Terminal>,
     observed: HashMap<Id, crate::observed::Fanout>,
     observed_drops: (u64, u64),
@@ -270,7 +275,10 @@ impl Store {
         let host_dir = root.join("host").join(&boot_id);
         let known = bindings(&host_dir, &boot_id);
         let host = Segment::open(&host_dir)?;
+        let runs = crate::runs::Runs::open(root, boot_id.clone())?;
         Ok(Store {
+            runs,
+            record_commands: false,
             root: root.to_path_buf(),
             boot_id,
             clock,
@@ -307,6 +315,7 @@ impl Store {
     /// go unwritten), and nothing is written until it has room again.
     pub fn enter_outage(&mut self) {
         if self.outage.is_none() {
+            self.runs.interrupt();
             self.cut_all_observed("the store stopped recording");
             self.interrupted.extend(self.known.values().map(|k| k.id));
             for (_, mut t) in self.terminals.drain() {
@@ -845,6 +854,10 @@ impl Store {
             || (ev.kind == ttx_bpf_event::KIND_EXIT && ev.ret == 1)
             || self.private.contains(&ev.tty_ptr)
         {
+            // Its exit is not recorded, and its number is no command's or launcher's now.
+            if ev.kind == ttx_bpf_event::KIND_EXIT {
+                self.runs.gone(ev.tgid)?;
+            }
             w.skipped += 1;
             return Ok(());
         }
@@ -884,11 +897,20 @@ impl Store {
                 ctty: tty,
                 ..v1::Exec::default()
             }),
-            ttx_bpf_event::KIND_EXIT => Body::Exit(v1::Exit {
-                process,
-                ctty: tty,
-                exit_code: ev.exit_code,
-            }),
+            ttx_bpf_event::KIND_EXIT => {
+                // Beside its arguments, where it was a recorded command, and the end of its
+                // run, where it was a launcher.
+                if let Some(process) = &process {
+                    w.frames += self
+                        .runs
+                        .exit(self.clock.time(ev.ts_ns), process, ev.exit_code)?;
+                }
+                Body::Exit(v1::Exit {
+                    process,
+                    ctty: tty,
+                    exit_code: ev.exit_code,
+                })
+            }
             ttx_bpf_event::KIND_HANDOFF => Body::Handoff(v1::Handoff {
                 caller: process,
                 tty,
@@ -942,7 +964,7 @@ impl Store {
         Ok(())
     }
 
-    /// Record what a program was started with, on the host segment.
+    /// Record what a command was started with, in its launcher's run.
     pub fn args(
         &mut self,
         h: &ttx_bpf_event::ArgsHeader,
@@ -950,30 +972,27 @@ impl Store {
         fresh: bool,
         w: &mut Written,
     ) -> io::Result<()> {
-        if self.legacy_metadata {
+        if self.legacy_metadata || !self.record_commands {
             w.skipped += 1;
             return Ok(());
         }
-        // Where it runs, for a command leader just started: later, the number may be another
-        // process's. Not asked for every compiler a build starts.
-        let cwd = (h.leader == 1 && fresh)
-            .then(|| std::fs::read_link(format!("/proc/{}/cwd", h.tgid)).ok())
-            .flatten()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.host.append(&v1::Frame {
-            time: Some(self.clock.time(h.ts_ns)),
-            body: Some(Body::Args(v1::Args {
-                pid: h.pid,
-                tgid: h.tgid,
-                argv: ttx_api::arguments(area, h.total > h.len),
-                cut: h.total > h.len,
-                cwd,
-                leader: h.leader == 1,
-                uid: h.uid,
-            })),
-        })?;
-        w.frames += 1;
+        // The terminal its launcher is on, and the recording that terminal has, if any.
+        let launcher = (h.parent_tty != 0).then(|| {
+            let bound = self
+                .terminals
+                .get(&h.parent_tty)
+                .map(|t| (t.index, t.id))
+                .or_else(|| self.known.get(&h.parent_tty).map(|k| (k.index, k.id)));
+            (
+                v1::TtyRef {
+                    tty_ptr: h.parent_tty,
+                    index: bound.map_or(-1, |(index, _)| index),
+                },
+                bound.map(|(_, id)| id),
+            )
+        });
+        let time = self.clock.time(h.ts_ns);
+        w.frames += self.runs.args(time, h, area, fresh, launcher)?;
         Ok(())
     }
 
@@ -1055,6 +1074,8 @@ impl Store {
         self.uncertain_bindings
             .extend(self.known.iter().map(|(&ptr, t)| (ptr, t.id)));
         self.forget_all()?;
+        // A lost exit may have been a command's or a launcher's.
+        self.runs.interrupt();
         // A lost exec could have changed hands: whose they were is unknown.
         self.owners.clear();
         self.ownerless.clear();
@@ -1179,6 +1200,7 @@ impl Store {
 
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
+        self.runs.sync()?;
         self.observed.retain(|_, fanout| fanout.has_viewers());
         // A recording deleted while open is not written to again: its tty's
         // next bytes start another.
@@ -2169,33 +2191,84 @@ mod tests {
     }
 
     #[test]
-    fn what_a_program_was_started_with_goes_to_the_host_segment_scrubbed() {
+    fn what_a_command_was_started_with_goes_to_its_launchers_run_and_not_the_host_log() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
         let mut w = Written::default();
         let area = b"curl\0--token=abc\0https://example.test/";
         let header = ttx_bpf_event::ArgsHeader {
-            version: EVENT_VERSION,
+            version: ttx_bpf_event::ARGS_VERSION,
             len: area.len() as u32,
             ts_ns: 5,
             pid: 7,
             tgid: 7,
             // Longer than what was read: cut.
             total: 9000,
-            leader: 0,
             uid: 1000,
+            ppid: 3,
+            pgid: 7,
+            sid: 7,
             reserved: 0,
+            parent_start_ns: 99,
+            parent_tty: 0,
+            session_slice: 0,
         };
-        store.args(&header, area, true, &mut w).expect("args");
+        // Off, as it is unless asked for, nothing is kept of it.
+        store.args(&header, area, false, &mut w).expect("args");
+        assert!(!root.path().join("runs/1000").exists());
+        store.record_commands = true;
+        store.args(&header, area, false, &mut w).expect("args");
+        let exit = MetaEvent {
+            version: EVENT_VERSION,
+            kind: ttx_bpf_event::KIND_EXIT,
+            ts_ns: 6,
+            pid: 7,
+            tgid: 7,
+            ppid: 3,
+            pgid: 7,
+            sid: 7,
+            tty_index: -1,
+            target_pgrp: -1,
+            exit_code: 256,
+            ret: 0,
+            tty_ptr: 0,
+            comm: *b"curl\0\0\0\0\0\0\0\0\0\0\0\0",
+            uid: 1000,
+            gid: 1000,
+        };
+        store.meta(&exit, &mut w).expect("exit");
         store.sync().expect("sync");
+        // The host log has the exit, as of any process, and no word of what was run.
         let host = frames(&root.path().join("host").join("boot"));
-        let Some(Body::Args(args)) = &host[0].body else {
+        assert!(host.iter().all(|f| !matches!(f.body, Some(Body::Args(_)))));
+        assert!(matches!(host[0].body, Some(Body::Exit(_))));
+        let users = root.path().join("runs/1000");
+        let run = std::fs::read_dir(&users)
+            .expect("runs")
+            .flatten()
+            .next()
+            .expect("a run")
+            .path();
+        let kept = frames(&run);
+        assert!(
+            matches!(&kept[0].body, Some(Body::Run(r)) if r.launcher_pid == 3 && r.launcher_start_ns == 99)
+        );
+        let Some(Body::Args(args)) = &kept[1].body else {
             panic!("args frame");
         };
         // Cut, its last word may be half of anything, and is hidden with the token.
         assert_eq!(args.argv, ["curl", "--token=(hidden)", "(hidden)"]);
-        assert!(args.cut && !args.leader && args.cwd.is_empty());
-        assert_eq!((args.pid, args.tgid, args.uid), (7, 7, 1000));
+        assert!(args.cut && args.cwd.is_empty());
+        assert_eq!(
+            (args.tgid, args.uid, args.ppid, args.parent_start_ns),
+            (7, 1000, 3, 99)
+        );
+        assert!(matches!(&kept[2].body, Some(Body::Exit(e)) if e.exit_code == 256));
+        assert_eq!(
+            w.frames, 4,
+            "run, args, the exit's copy, and the host's exit"
+        );
+        assert_eq!(w.skipped, 1, "the one sent while recording was off");
     }
 
     #[test]
