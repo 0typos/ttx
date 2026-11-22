@@ -346,7 +346,13 @@ impl Capture {
         }
         let user_slice = user_slice_id();
         let output = u8::from(output_recorded() && user_slice != 0);
-        let splice = (output == 1).then(|| splice_globals(&resolver)).flatten();
+        let splice = (output == 1)
+            .then(|| {
+                splice_globals(&resolver)
+                    .inspect_err(|why| eprintln!("ttxd: what commands splice is not kept: {why}"))
+                    .ok()
+            })
+            .flatten();
         if let Some(g) = &splice {
             for ((global, _, _), off) in SPLICE_OFFSETS.iter().zip(&g.offsets) {
                 loader.override_global(global, off, true);
@@ -666,20 +672,21 @@ fn attach_fentry(
 /// [`SPLICE_OFFSETS`], then the sizes of a pipe buffer and a page's struct and where the
 /// kernel keeps the direct map's base and the page array's: x86-64 alone, where both are
 /// variables (`CONFIG_RANDOMIZE_MEMORY`) whose addresses root reads in `/proc/kallsyms`.
-fn splice_globals(btf: &Btf) -> Option<SpliceGlobals> {
+fn splice_globals(btf: &Btf) -> Result<SpliceGlobals, String> {
     if !cfg!(target_arch = "x86_64") {
-        return None;
+        return Err("not x86-64".into());
     }
     let mut offsets = [0u32; SPLICE_OFFSETS.len()];
     for (slot, (_, ty, field)) in offsets.iter_mut().zip(SPLICE_OFFSETS) {
-        *slot = btf.member_offset(ty, field).ok()?;
+        *slot = btf.member_offset(ty, field).map_err(|e| e.to_string())?;
     }
-    let syms = fs::read_to_string("/proc/kallsyms").ok()?;
-    let (direct_at, vmemmap_at) = kallsyms(&syms)?;
-    Some(SpliceGlobals {
+    let syms = fs::read_to_string("/proc/kallsyms").map_err(|e| format!("/proc/kallsyms: {e}"))?;
+    let (direct_at, vmemmap_at) =
+        kallsyms(&syms).ok_or("/proc/kallsyms does not show page_offset_base and vmemmap_base")?;
+    Ok(SpliceGlobals {
         offsets,
-        pipe_buffer: btf.struct_size("pipe_buffer").ok()?,
-        page: u64::from(btf.struct_size("page").ok()?),
+        pipe_buffer: btf.struct_size("pipe_buffer").map_err(|e| e.to_string())?,
+        page: u64::from(btf.struct_size("page").map_err(|e| e.to_string())?),
         direct_at,
         vmemmap_at,
     })
