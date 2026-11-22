@@ -49,6 +49,8 @@ pub struct Btf {
     structs: HashMap<String, u32>,
     /// (struct or union type id) -> [(member name, byte offset, member type id)].
     members: HashMap<u32, Vec<(String, u32, u32)>>,
+    /// (struct type id) -> its size in bytes.
+    sizes: HashMap<u32, u32>,
     tty_driver_pty_type: u16,
 }
 
@@ -99,6 +101,15 @@ impl Btf {
             .ok_or_else(|| BtfError::NoMember(struct_name.to_owned(), member.to_owned()))
     }
 
+    /// Bytes of `struct_name`.
+    pub fn struct_size(&self, struct_name: &str) -> Result<u32, BtfError> {
+        self.structs
+            .get(struct_name)
+            .and_then(|id| self.sizes.get(id))
+            .copied()
+            .ok_or_else(|| BtfError::NoStruct(struct_name.to_owned()))
+    }
+
     /// A member by name, looked for through the unnamed structs and unions the kernel wraps
     /// fields in (`mm_struct` keeps nearly all of its own in one).
     fn member_in(&self, id: u32, member: &str, depth: u8) -> Option<u32> {
@@ -132,6 +143,7 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
     let mut btf = Btf {
         structs: HashMap::new(),
         members: HashMap::new(),
+        sizes: HashMap::new(),
         // Before tty_driver_type became an enum, PTY was the macro 0x0004.
         tty_driver_pty_type: 4,
     };
@@ -172,6 +184,7 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
             if kind == KIND_STRUCT && name_off != 0 {
                 btf.structs
                     .insert(string_at(strings, name_off).to_owned(), id);
+                btf.sizes.insert(id, u32_at(types, at - 4)?);
             }
             btf.members.insert(id, members);
         } else if kind == KIND_ENUM && string_at(strings, name_off) == "tty_driver_type" {
@@ -250,6 +263,7 @@ mod tests {
         let btf = Btf::parse(&synthetic_btf()).unwrap();
         assert_eq!(btf.member_offset("myst", "index").unwrap(), 4);
         assert_eq!(btf.member_offset("myst", "driver").unwrap(), 16);
+        assert_eq!(btf.struct_size("myst").unwrap(), 24);
         assert_eq!(btf.tty_driver_pty_type(), 4);
     }
 

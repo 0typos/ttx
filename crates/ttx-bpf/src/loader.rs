@@ -95,6 +95,19 @@ const STDIO_OFFSETS: [(&str, &str, &str); 12] = [
     ("OFF_SB_MAGIC", "super_block", "s_magic"),
 ];
 
+/// What a splice leaves in a pipe: optional as a set, with the sizes and kernel addresses
+/// [`splice_globals`] adds.
+const SPLICE_OFFSETS: [(&str, &str, &str); 8] = [
+    ("OFF_FILE_PRIVATE", "file", "private_data"),
+    ("OFF_TASK_SPLICE_PIPE", "task_struct", "splice_pipe"),
+    ("OFF_PIPE_HEAD", "pipe_inode_info", "head"),
+    ("OFF_PIPE_RING", "pipe_inode_info", "ring_size"),
+    ("OFF_PIPE_BUFS", "pipe_inode_info", "bufs"),
+    ("OFF_PBUF_PAGE", "pipe_buffer", "page"),
+    ("OFF_PBUF_OFFSET", "pipe_buffer", "offset"),
+    ("OFF_PBUF_LEN", "pipe_buffer", "len"),
+];
+
 const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
     ("OFF_INODE_UID", "inode", "i_uid"),
@@ -173,6 +186,23 @@ const TASK_HOOKS: [(&str, &str); 2] = [
     ("on_task_reaped", "release_task"),
 ];
 const OWNER_HOOK: (&str, &str) = ("on_pty_owner", "devpts_pty_new");
+/// What recorded commands splice, `sendfile` or `copy_file_range` to their output: attached
+/// when output is recorded and the kernel has them, else those bytes are not kept.
+/// Each an entry and its exit, the exit attached first: an entry without its exit would
+/// leave its mark behind.
+const SPLICE_HOOKS: [(&str, &str, &str); 3] = [
+    ("on_splice_read_entry", "on_splice_read", "do_splice_read"),
+    (
+        "on_splice_direct",
+        "on_splice_direct_ret",
+        "do_splice_direct",
+    ),
+    (
+        "on_splice_range",
+        "on_splice_range_ret",
+        "splice_file_range",
+    ),
+];
 const OUTPUT_HOOK: (&str, &str) = ("on_pty_output", "pty_write");
 
 /// Every program name, for link pins.
@@ -310,8 +340,18 @@ impl Capture {
             }
         }
         let user_slice = user_slice_id();
-        loader.override_global("USER_SLICE", &user_slice, true);
         let output = u8::from(output_recorded() && user_slice != 0);
+        let splice = (output == 1).then(|| splice_globals(&resolver)).flatten();
+        if let Some(g) = &splice {
+            for ((global, _, _), off) in SPLICE_OFFSETS.iter().zip(&g.offsets) {
+                loader.override_global(global, off, true);
+            }
+            loader.override_global("PBUF_SIZE", &g.pipe_buffer, true);
+            loader.override_global("PAGE_STRUCT_SIZE", &g.page, true);
+            loader.override_global("PAGE_OFFSET_BASE_AT", &g.direct_at, true);
+            loader.override_global("VMEMMAP_BASE_AT", &g.vmemmap_at, true);
+        }
+        loader.override_global("USER_SLICE", &user_slice, true);
         loader.override_global("CAPTURE_OUTPUT", &output, true);
         let pty_type = resolver.tty_driver_pty_type();
         loader.override_global("TTY_DRIVER_TYPE_PTY", &pty_type, true);
@@ -345,23 +385,21 @@ impl Capture {
                 pin_link(link, &link_pin(dir, prog))?;
             }
         }
-        for (prog, func) in FENTRIES.into_iter().chain(TASK_HOOKS) {
-            let f: &mut FEntry = program(&mut ebpf, prog)?;
-            f.load(func, &kbtf)
-                .map_err(|e| LoadError::Program(prog, e))?;
-            let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
-            if let Some(dir) = pins {
-                let link: FdLink = f
-                    .take_link(id)
-                    .map_err(|e| LoadError::Program(prog, e))?
-                    .into();
-                pin_link(link, &link_pin(dir, prog))?;
-            }
+        for hook in FENTRIES.into_iter().chain(TASK_HOOKS) {
+            attach_fentry(&mut ebpf, &kbtf, pins, hook)?;
         }
         for hook in FEXITS {
             attach_fexit(&mut ebpf, &kbtf, pins, hook)?;
         }
         attach_fexit(&mut ebpf, &kbtf, pins, OUTPUT_HOOK)?;
+        if splice.is_some() {
+            // Best effort: without them spliced bytes are not kept, and nothing else changes.
+            for (entry, exit, func) in SPLICE_HOOKS {
+                if attach_fexit(&mut ebpf, &kbtf, pins, (exit, func)).is_ok() {
+                    let _ = attach_fentry(&mut ebpf, &kbtf, pins, (entry, func));
+                }
+            }
+        }
         let owner_available = owner_offsets.into_iter().all(|off| off.is_ok())
             && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
         let (bytes, byte_map_id) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
@@ -485,6 +523,9 @@ impl Capture {
         paths.extend(programs().map(|p| link_pin(pins, p)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
         paths.push(link_pin(pins, OUTPUT_HOOK.0));
+        for (entry, exit, _) in SPLICE_HOOKS {
+            paths.extend([link_pin(pins, entry), link_pin(pins, exit)]);
+        }
         for path in paths {
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -595,6 +636,69 @@ where
     prog.try_into().map_err(|e| LoadError::Program(name, e))
 }
 
+/// Load, attach, and optionally pin one entry trampoline.
+fn attach_fentry(
+    ebpf: &mut Ebpf,
+    btf: &AyaBtf,
+    pins: Option<&Path>,
+    (prog, func): (&'static str, &str),
+) -> Result<(), LoadError> {
+    let f: &mut FEntry = program(ebpf, prog)?;
+    f.load(func, btf).map_err(|e| LoadError::Program(prog, e))?;
+    let id = f.attach().map_err(|e| LoadError::Program(prog, e))?;
+    if let Some(dir) = pins {
+        let link: FdLink = f
+            .take_link(id)
+            .map_err(|e| LoadError::Program(prog, e))?
+            .into();
+        pin_link(link, &link_pin(dir, prog))?;
+    }
+    Ok(())
+}
+
+/// [`SPLICE_OFFSETS`], then the sizes of a pipe buffer and a page's struct and where the
+/// kernel keeps the direct map's base and the page array's: x86-64 alone, where both are
+/// variables (`CONFIG_RANDOMIZE_MEMORY`) whose addresses root reads in `/proc/kallsyms`.
+fn splice_globals(btf: &Btf) -> Option<SpliceGlobals> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    let mut offsets = [0u32; SPLICE_OFFSETS.len()];
+    for (slot, (_, ty, field)) in offsets.iter_mut().zip(SPLICE_OFFSETS) {
+        *slot = btf.member_offset(ty, field).ok()?;
+    }
+    let syms = fs::read_to_string("/proc/kallsyms").ok()?;
+    let (direct_at, vmemmap_at) = kallsyms(&syms)?;
+    Some(SpliceGlobals {
+        offsets,
+        pipe_buffer: btf.struct_size("pipe_buffer").ok()?,
+        page: u64::from(btf.struct_size("page").ok()?),
+        direct_at,
+        vmemmap_at,
+    })
+}
+
+struct SpliceGlobals {
+    offsets: [u32; SPLICE_OFFSETS.len()],
+    pipe_buffer: u32,
+    page: u64,
+    direct_at: u64,
+    vmemmap_at: u64,
+}
+
+/// The addresses of `page_offset_base` and `vmemmap_base`, where both are given (a reader
+/// without the right to see addresses is shown zeros).
+fn kallsyms(text: &str) -> Option<(u64, u64)> {
+    let find = |name: &str| {
+        text.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            let addr = u64::from_str_radix(words.next()?, 16).ok()?;
+            (words.nth(1)? == name && addr != 0).then_some(addr)
+        })
+    };
+    Some((find("page_offset_base")?, find("vmemmap_base")?))
+}
+
 /// Load, attach, and optionally pin one exit trampoline.
 fn attach_fexit(
     ebpf: &mut Ebpf,
@@ -654,6 +758,20 @@ fn pinned_ring(pins: &Path, name: &'static str) -> Result<RingBuf<MapData>, Load
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_addresses_are_read_only_where_shown() {
+        let shown = "ffffffff8a000000 T _text\nffffffff8c4b1a28 D page_offset_base\n\
+                     ffffffff8c4b1a18 D vmemmap_base\n";
+        assert_eq!(
+            kallsyms(shown),
+            Some((0xffff_ffff_8c4b_1a28, 0xffff_ffff_8c4b_1a18))
+        );
+        assert_eq!(
+            kallsyms("0000000000000000 D page_offset_base\n0000000000000000 D vmemmap_base\n"),
+            None
+        );
+    }
 
     #[test]
     fn object_id_distinguishes_objects_and_is_stable() {

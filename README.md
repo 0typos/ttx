@@ -197,8 +197,8 @@ of `--output-max` bytes of each (default 256K), with a line where bytes in
 between were not kept, beside the run as `<cid>-<slot>.out`. A file on a
 local filesystem is read back at the command's end when the kernel did not
 see every write to it, if the command was still running when the daemon took
-it up. Bytes `splice`d or `sendfile`d into a pipe or socket are not kept:
-GNU `cat` 9.x writes that way. Each user's kept output is capped by `--output-cap`
+it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
+(GNU `cat` 9.x does) are kept too, on x86-64. Each user's kept output is capped by `--output-cap`
 (default 1G): past it the oldest goes first, and the command says so. Its
 text is searchable and names the command that wrote it; the dashboard shows
 it in the command's fold, and `ttx export --store <run> --command <id>`

@@ -151,6 +151,35 @@ static TTY_DRIVER_TYPE_PTY: u16 = 4;
 
 #[unsafe(no_mangle)]
 static OFF_DENTRY_INODE: u32 = 0;
+
+// What a splice leaves in a pipe: page-cache pages, read through the kernel's direct map.
+// Optional as a set: with `PAGE_OFFSET_BASE_AT` left at 0, spliced bytes are counted, not read.
+#[unsafe(no_mangle)]
+static OFF_FILE_PRIVATE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_SPLICE_PIPE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PIPE_HEAD: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PIPE_RING: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PIPE_BUFS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PBUF_PAGE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PBUF_OFFSET: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_PBUF_LEN: u32 = 0;
+#[unsafe(no_mangle)]
+static PBUF_SIZE: u32 = 40;
+#[unsafe(no_mangle)]
+static PAGE_STRUCT_SIZE: u64 = 64;
+/// Where the kernel keeps the direct map's base and the page array's (x86-64, randomised at
+/// boot), from `/proc/kallsyms`.
+#[unsafe(no_mangle)]
+static PAGE_OFFSET_BASE_AT: u64 = 0;
+#[unsafe(no_mangle)]
+static VMEMMAP_BASE_AT: u64 = 0;
 #[unsafe(no_mangle)]
 static OFF_INODE_UID: u32 = 0;
 
@@ -269,6 +298,20 @@ static OUT: RingBuf = RingBuf::with_byte_size(16 << 20, 0);
 /// not followed (counted).
 #[map]
 static CMD_OF: HashMap<u32, OutCmd> = HashMap::with_max_entries(65536, 0);
+
+/// pid_tgid -> the file a `sendfile` or `copy_file_range` in flight copies to, by way of the
+/// task's own pipe: what is spliced into that pipe is bound for it.
+#[map]
+static SPLICE_TO: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
+
+/// pid_tgid -> [depth, pipe head] of the `do_splice_read` in flight: one can run inside
+/// another on the same pipe (overlayfs, FUSE passthrough), and only the outermost is taken,
+/// as the buffers added since its start.
+#[map]
+static SPLICE_AT: HashMap<u64, [u32; 2]> = HashMap::with_max_entries(4096, 0);
+
+/// Buffers of one splice looked at.
+const SPLICE_BUFS: u32 = 16;
 
 /// Each followed destination's budget, by (cid, slot). Least recently used goes first, so a
 /// budget whose command's end was never seen cannot fill it.
@@ -391,7 +434,7 @@ pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
             let len = unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }.unwrap_or(0);
             let take = len.min(left).min(LARGE as u64);
             if base != 0 && take > 0 {
-                send_one(&out, base as usize as *const u8, at, take as u32);
+                send_one(&out, base as usize as *const u8, at, take as u32, true);
             }
             add_stat(STAT_OUT_LOST_BYTES, len.min(left) - take);
             at += len;
@@ -431,6 +474,12 @@ fn followed(fd: u32, ret: u64) -> Option<Out> {
     }
     let table: *const u8 = kread(fdt, off(&OFF_FDT_FD), 0u64) as usize as *const u8;
     let file: u64 = kread(table, fd as usize * 8, 0u64);
+    followed_file(tgid, &cmd, file, ret)
+}
+
+/// [`followed`], for the open file written.
+#[inline(always)]
+fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
     let slot: usize = if file != 0 && file == cmd.files[0] {
         0
     } else if file != 0 && file == cmd.files[1] {
@@ -492,7 +541,13 @@ fn send_out(out: &Out, buf: *const u8, offset: u64, n: u64) {
             break;
         }
         let len = (n - done).min(LARGE as u64) as u32;
-        if !send_one(out, unsafe { buf.add(done as usize) }, offset + done, len) {
+        if !send_one(
+            out,
+            unsafe { buf.add(done as usize) },
+            offset + done,
+            len,
+            true,
+        ) {
             add_stat(STAT_OUT_LOST_BYTES, n - done);
             return;
         }
@@ -502,13 +557,13 @@ fn send_out(out: &Out, buf: *const u8, offset: u64, n: u64) {
 
 /// One chunk, in the smallest class that holds it.
 #[inline(always)]
-fn send_one(out: &Out, src: *const u8, offset: u64, len: u32) -> bool {
+fn send_one(out: &Out, src: *const u8, offset: u64, len: u32, user: bool) -> bool {
     let sent = if len <= SMALL as u32 {
-        emit_out::<SMALL>(out, src, offset, len)
+        emit_out::<SMALL>(out, src, offset, len, user)
     } else if len <= MID as u32 {
-        emit_out::<MID>(out, src, offset, len)
+        emit_out::<MID>(out, src, offset, len, user)
     } else {
-        emit_out::<LARGE>(out, src, offset, len)
+        emit_out::<LARGE>(out, src, offset, len, user)
     };
     if !sent {
         stat(STAT_OUT_DROP);
@@ -519,7 +574,7 @@ fn send_one(out: &Out, src: *const u8, offset: u64, len: u32) -> bool {
 /// Reserve an output event of class `N` and fill it from the writer's own memory; the
 /// length re-read and re-checked here, as [`emit`] does.
 #[inline(never)]
-fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32) -> bool {
+fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32, user: bool) -> bool {
     let len = unsafe { read_volatile(&len) };
     if len == 0 || len > N as u32 {
         return false;
@@ -532,7 +587,12 @@ fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32) ->
         out_header(&raw mut (*slot).header, out, offset, len, 0);
         let data = (&raw mut (*slot).data).cast::<u8>();
         let dst = core::slice::from_raw_parts_mut(data, len as usize);
-        if bpf_probe_read_user_buf(src, dst).is_err() {
+        let read = if user {
+            bpf_probe_read_user_buf(src, dst)
+        } else {
+            bpf_probe_read_kernel_buf(src, dst)
+        };
+        if read.is_err() {
             entry.discard(0);
             return false;
         }
@@ -582,6 +642,164 @@ fn destination(file: u64) -> (u64, u64) {
     } else {
         (zero, zero)
     }
+}
+
+// ssize_t do_splice_read(struct file *in, loff_t *ppos, struct pipe_inode_info *pipe,
+//                        size_t len, unsigned int flags)
+// Every splice into a pipe fills it here, with the pipe locked: `splice` and `sendfile` into
+// a followed pipe, and the task's own pipe on the way to the file a `sendfile` or
+// `copy_file_range` writes ([`SPLICE_TO`]). Writes never see these bytes.
+#[fentry(function = "do_splice_read")]
+pub fn on_splice_read_entry(ctx: FEntryContext) -> u32 {
+    if unsafe { read_volatile(&CAPTURE_OUTPUT) } == 0 {
+        return 0;
+    }
+    let pid_tgid = bpf_get_current_pid_tgid();
+    if unsafe { CMD_OF.get(&((pid_tgid >> 32) as u32)) }.is_none() {
+        return 0;
+    }
+    let at = match unsafe { SPLICE_AT.get(&pid_tgid) } {
+        Some(at) => [at[0] + 1, at[1]],
+        None => {
+            let pipe: *const u8 = ctx.arg(2);
+            [1, kread(pipe, off(&OFF_PIPE_HEAD), 0u32)]
+        }
+    };
+    let _ = SPLICE_AT.insert(&pid_tgid, &at, 0);
+    0
+}
+
+#[fexit(function = "do_splice_read")]
+pub fn on_splice_read(ctx: FExitContext) -> u32 {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let Some(at) = (unsafe { SPLICE_AT.get(&pid_tgid) }.copied()) else {
+        return 0;
+    };
+    if at[0] > 1 {
+        let _ = SPLICE_AT.insert(&pid_tgid, &[at[0] - 1, at[1]], 0);
+        return 0;
+    }
+    let _ = SPLICE_AT.remove(&pid_tgid);
+    let ret: i64 = ctx.arg(5);
+    if ret <= 0 {
+        return 0;
+    }
+    let tgid = (pid_tgid >> 32) as u32;
+    let Some(cmd) = (unsafe { CMD_OF.get(&tgid) }.copied()) else {
+        return 0;
+    };
+    let pipe: *const u8 = ctx.arg(2);
+    let into = |file: u64| {
+        file != 0 && kread(file as usize as *const u8, off(&OFF_FILE_PRIVATE), 0u64) == pipe as u64
+    };
+    let file = match unsafe { SPLICE_TO.get(&pid_tgid) } {
+        // Only the task's own pipe is bound for that file: an entry left behind says
+        // nothing of a plain splice into another.
+        Some(file) => {
+            let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+            if kread(task, off(&OFF_TASK_SPLICE_PIPE), 0u64) != pipe as u64 {
+                return 0;
+            }
+            *file
+        }
+        None if into(cmd.files[0]) => cmd.files[0],
+        None if into(cmd.files[1]) => cmd.files[1],
+        None => return 0,
+    };
+    // shortcut: bytes are charged as they are read into the task's pipe on the way to a file,
+    // not as the file takes them; a short write there and a retry puts them in twice. Charge
+    // at do_splice_direct's exit if that shows up.
+    if let Some(out) = followed_file(tgid, &cmd, file, ret as u64) {
+        send_spliced(&out, pipe, at[1]);
+    }
+    0
+}
+
+/// Send what the buffers `pipe` gained since its head was `from` hold, up to `out.n` bytes:
+/// [`SPLICE_BUFS`] buffers at most, each a page or less, read through the direct map.
+#[inline(always)]
+fn send_spliced(out: &Out, pipe: *const u8, from: u32) {
+    let base = unsafe { read_volatile(&PAGE_OFFSET_BASE_AT) } as usize as *const u8;
+    let vmemmap_at = unsafe { read_volatile(&VMEMMAP_BASE_AT) } as usize as *const u8;
+    let direct: u64 = kread(base, 0, 0u64);
+    let vmemmap: u64 = kread(vmemmap_at, 0, 0u64);
+    let page_size = unsafe { read_volatile(&PAGE_STRUCT_SIZE) };
+    if direct == 0 || vmemmap == 0 || page_size == 0 {
+        add_stat(STAT_OUT_LOST_BYTES, out.n);
+        return;
+    }
+    let head: u32 = kread(pipe, off(&OFF_PIPE_HEAD), 0u32);
+    let mask = kread(pipe, off(&OFF_PIPE_RING), 0u32).wrapping_sub(1);
+    let bufs: *const u8 = kread(pipe, off(&OFF_PIPE_BUFS), 0u64) as usize as *const u8;
+    let size = unsafe { read_volatile(&PBUF_SIZE) } as usize;
+    let end = out.offset + out.n;
+    let (mut at, mut sent, mut i) = (out.offset, 0u64, from);
+    for _ in 0..SPLICE_BUFS {
+        if i == head || at >= end {
+            break;
+        }
+        let b = unsafe { bufs.add((i & mask) as usize * size) };
+        i = i.wrapping_add(1);
+        let len = u64::from(kread(b, off(&OFF_PBUF_LEN), 0u32));
+        let page: u64 = kread(b, off(&OFF_PBUF_PAGE), 0u64);
+        let within: u32 = kread(b, off(&OFF_PBUF_OFFSET), 0u32);
+        let take = len.min(end - at).min(LARGE as u64);
+        if take > 0 && page >= vmemmap {
+            let addr = direct + (page - vmemmap) / page_size * 4096 + u64::from(within);
+            if send_one(out, addr as usize as *const u8, at, take as u32, false) {
+                sent += take;
+            }
+        }
+        at += len;
+    }
+    if sent < out.n {
+        add_stat(STAT_OUT_LOST_BYTES, out.n - sent);
+    }
+}
+
+/// The file a `sendfile` (`do_splice_direct`) or `copy_file_range` (`splice_file_range`) in
+/// flight writes, for [`on_splice_read`], when its task is a recorded command's.
+#[inline(always)]
+fn splice_to(out: u64) {
+    if unsafe { read_volatile(&CAPTURE_OUTPUT) } == 0 {
+        return;
+    }
+    let pid_tgid = bpf_get_current_pid_tgid();
+    if unsafe { CMD_OF.get(&((pid_tgid >> 32) as u32)) }.is_some() {
+        let _ = SPLICE_TO.insert(&pid_tgid, &out, 0);
+    }
+}
+
+fn splice_done() {
+    let _ = SPLICE_TO.remove(&bpf_get_current_pid_tgid());
+}
+
+// ssize_t do_splice_direct(struct file *in, loff_t *ppos, struct file *out, loff_t *opos,
+//                          size_t len, unsigned int flags)
+#[fentry(function = "do_splice_direct")]
+pub fn on_splice_direct(ctx: FEntryContext) -> u32 {
+    splice_to(ctx.arg(2));
+    0
+}
+
+#[fexit(function = "do_splice_direct")]
+pub fn on_splice_direct_ret(_ctx: FExitContext) -> u32 {
+    splice_done();
+    0
+}
+
+// ssize_t splice_file_range(struct file *in, loff_t *ppos, struct file *out, loff_t *opos,
+//                           size_t len)
+#[fentry(function = "splice_file_range")]
+pub fn on_splice_range(ctx: FEntryContext) -> u32 {
+    splice_to(ctx.arg(2));
+    0
+}
+
+#[fexit(function = "splice_file_range")]
+pub fn on_splice_range_ret(_ctx: FExitContext) -> u32 {
+    splice_done();
+    0
 }
 
 /// Follow what the command just started as `tgid` writes to its standard output and error,
