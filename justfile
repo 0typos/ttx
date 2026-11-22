@@ -71,6 +71,10 @@ root-smoke:
     setsid sh -c 'echo SMOKE-PIPED-42; true SMOKE-PIPE-CMD' </dev/null 2>/dev/null | cat >/dev/null
     sleep 5
     check "what a command wrote to a pipe is kept" "sudo grep -rqa --include='*.out' SMOKE-PIPED-42 '$run/store/runs/$(id -u)'"
+    { echo SMOKE-SPLICED-42; seq 1 3000; } >"$run/spliced.src"
+    setsid cat "$run/spliced.src" </dev/null 2>/dev/null | cat >/dev/null
+    sleep 5
+    check "what a command spliced into a pipe is kept" "sudo grep -rqa --include='*.out' SMOKE-SPLICED-42 '$run/store/runs/$(id -u)'"
     check "owner record names you" "sudo sh -c '\"\$1\" dump \"\$2\"/host/*/*.seg' sh '$bin/ttx' '$run/store' | grep 'uids \[$(id -u)\]'"
     uid="$(id -u)"
     owned_id="$(sudo find "$run/store/owned/$uid" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' -quit || true)"
