@@ -104,6 +104,12 @@ sudo systemctl start ttxd.service
 ttx list
 ```
 
+From a committed checkout, `just deploy` does this in one step: it builds both
+binaries, installs them with `sudo`, restarts the daemon with the flags it ran
+with (`TTXD_EXTRA` adds more) and a `ttx-dashboard-*` unit on its own port,
+and puts the old binaries back if either does not come up. The old ones are
+kept under `/usr/local/libexec/ttx/<commit>-<time>/`.
+
 Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search
 features.

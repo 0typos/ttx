@@ -30,6 +30,18 @@ check-spikes:
 # own socket and store, with no pinned hooks; a running ttxd is left alone) under
 # sudo, then capture, ownership, the indexer's sandbox, and search checked.
 # Prints PASS/FAIL lines and exits unsuccessfully if any check fails.
+# The daemon keeps its flags (TTXD_EXTRA adds more, e.g. --record-command-output), the
+# dashboard its port; either is put back if it does not come up.
+# Build ttx and ttxd from this commit and install them over the running ones (sudo).
+deploy:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -z "$(git status --porcelain --untracked-files=no)" || { echo "commit first: a deploy is labelled by its commit" >&2; exit 1; }
+    # One package at a time, as each is checked: built together, their features unify.
+    cargo build --release --locked -p ttx
+    cargo build --release --locked -p ttxd
+    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" bash scripts/deploy.sh "$PWD/target/release" "$(git rev-parse --short=12 HEAD)"
+
 root-smoke:
     #!/usr/bin/env bash
     set -euo pipefail
