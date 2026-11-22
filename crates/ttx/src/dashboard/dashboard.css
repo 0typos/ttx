@@ -115,7 +115,7 @@ details#quiet-box { margin: .5rem 0 0; padding: 0; border: 0; color: inherit; }
 /* How many of the latest commands to show: a row of sizes, one pressed. */
 .feed-size { display: inline-flex; align-items: center; gap: .2rem; font-size: .78rem; color: var(--muted); }
 .feed-size button { min-height: 1.7rem; padding: .1rem .45rem; font: .74rem var(--mono); }
-.feed-size button[aria-pressed=true] { color: var(--cyan); border-color: var(--cyan); }
+.feed-size button[aria-pressed=true], .feed-runs[aria-pressed=true] { color: var(--cyan); border-color: var(--cyan); }
 /* The keys, on `?`. */
 #help { max-inline-size: min(30rem, 92vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
 #help::backdrop { background: rgb(0 0 0 / .55); }
@@ -124,6 +124,14 @@ details#quiet-box { margin: .5rem 0 0; padding: 0; border: 0; color: inherit; }
 .help-keys dt, .help-keys dd { margin: 0; }
 details.bucket, details.day { margin: 0; padding: 0; border: 0; color: inherit; background: none; }
 details.day > summary { padding: .2rem .1rem; font: 650 .78rem var(--mono); color: var(--ink); border-block-start: 1px solid var(--stroke); }
+/* A command sits in from the one that started it, a step a level. */
+.command-entry[data-depth="1"] .command-name { padding-inline-start: 1.1rem; }
+.command-entry[data-depth="2"] .command-name { padding-inline-start: 2.2rem; }
+.command-entry[data-depth="3"] .command-name { padding-inline-start: 3.3rem; }
+.command-entry[data-depth="4"] .command-name { padding-inline-start: 4.4rem; }
+.command-entry[data-depth="5"] .command-name { padding-inline-start: 5.5rem; }
+.command-entry[data-depth="6"] .command-name { padding-inline-start: 6.6rem; }
+.command-entry[data-depth] .command-name::before { content: "↳ "; color: var(--muted); }
 details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 .session-list { margin: 0 0 .3rem; padding: 0; list-style: none; }
 /* In a window too narrow for the columns, the recorded table scrolls sideways within the cabinet. */

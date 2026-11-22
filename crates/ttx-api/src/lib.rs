@@ -129,6 +129,33 @@ fn random(value: &str) -> bool {
         && value.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+/// A token by its shape, whatever it is named and however short: the prefixes the common
+/// issuers put on theirs, and a signed web token's three dotted parts.
+fn token(word: &str) -> bool {
+    const PREFIXES: [&str; 11] = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "sk-",
+        "AKIA",
+    ];
+    let jwt = word.starts_with("eyJ")
+        && word.split('.').count() == 3
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    jwt || PREFIXES.iter().any(|prefix| {
+        word.strip_prefix(prefix)
+            .is_some_and(|rest| rest.len() >= 12)
+    })
+}
+
 /// What is kept of the arguments a program was started with, from the kernel's argument area
 /// (each argument ended by a NUL). A command line is where a token gets pasted, so what reads
 /// as one is kept as `(hidden)`:
@@ -137,7 +164,12 @@ fn random(value: &str) -> bool {
 ///   (`--token=…`, `API_KEY=…`, `user=bob&password=…`), and the word after such an option
 ///   (`--password …`);
 /// - a header's value after `-H` or `--header` where its name says secret (`Authorization: …`);
-/// - a URL carrying a password, and any long random word.
+/// - what stands before the `@` in a URL (a password, or a token used as the user), a
+///   token by its issuer's prefix or a signed web token's shape, the value of a JSON member
+///   whose name says secret, and any long random word.
+///
+/// Kept as typed, and so to be kept off a command line: `-u user:password`, a secret under a
+/// plain name, and anything handed to the program on its standard input.
 ///
 /// A script handed to `sh -c` is one argument: its words are looked at one by one and its
 /// spacing is kept. Where the area was `cut`, the last word may be half of a secret and is
@@ -155,18 +187,47 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
             && !value.is_empty()
             && !value.bytes().all(|b| b.is_ascii_digit())
     };
-    // One word standing alone: an assignment to a secret name is cut at its `=`.
+    // The name a value is given under, read back from where the value starts.
+    let named = |before: &str| -> String {
+        before
+            .trim_end_matches(['\\', '"', '\''])
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c)))
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('-')
+            .to_owned()
+    };
+    // Whatever stands before the `@` of a URL's host is a credential or may be one: it goes,
+    // from every URL in the word, and where each points is kept. A host ends at its first
+    // `/` and at nothing else, so a password holding `?` or `#` goes whole.
+    let userinfo = |word: &str| -> String {
+        let (mut clean, mut rest) = (String::with_capacity(word.len()), word);
+        while let Some(at) = rest.find("://") {
+            let (head, tail) = rest.split_at(at + 3);
+            clean.push_str(head);
+            let end = tail.find('/').unwrap_or(tail.len());
+            rest = match tail[..end].rfind('@') {
+                Some(sign) => {
+                    clean.push_str(HIDDEN);
+                    &tail[sign..]
+                }
+                None => tail,
+            };
+        }
+        clean + rest
+    };
+    // One word standing alone: an assignment to a secret name is cut at its `=`, and a JSON
+    // member's at its colon (`"password":"…"`, quoted either way, escaped or not).
     let alone = |word: &str| -> String {
-        for (at, _) in word.match_indices('=') {
-            let name = word[..at]
-                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c)))
-                .next()
-                .unwrap_or("");
-            if secret(name.trim_start_matches('-'), &word[at + 1..]) {
-                return format!("{}={HIDDEN}", &word[..at]);
+        let word = &userinfo(word);
+        for (at, sign) in word.match_indices(['=', ':']) {
+            let json = sign == ":" && word[..at].ends_with(['"', '\'']);
+            if (sign == "=" || json) && secret(&named(&word[..at]), &word[at + 1..]) {
+                return format!("{}{sign}{HIDDEN}", &word[..at]);
             }
         }
-        if in_url(word) || random(word.trim_matches(|c| quote(c) || ",;".contains(c))) {
+        let bare = word.trim_matches(|c| quote(c) || ",;".contains(c));
+        if random(bare) || bare.split(['=', ':', ',']).any(token) {
             return HIDDEN.into();
         }
         word.to_owned()
@@ -206,6 +267,17 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
                 }
                 continue;
             }
+            // `--header=Name: value` is `--header` and then the header.
+            let (text, header) = match text
+                .strip_prefix("--header=")
+                .or_else(|| text.strip_prefix("-H="))
+            {
+                Some(rest) => {
+                    kept.push_str(&text[..text.len() - rest.len()]);
+                    (rest, true)
+                }
+                None => (text, header),
+            };
             let name = text.trim_start_matches(quote);
             if header
                 && let Some((name, rest)) = name.split_once(':')
@@ -226,7 +298,12 @@ pub fn arguments(raw: &[u8], cut: bool) -> Vec<String> {
                 kept.push_str(HIDDEN);
             } else {
                 kept.push_str(&alone(text));
-                value_next = text.starts_with('-') && !text.contains('=') && secret(text, "x");
+                // An option whose name says secret, or a JSON member's name with its value
+                // after a space.
+                value_next = (text.starts_with('-') && !text.contains('=') && secret(text, "x"))
+                    || text
+                        .strip_suffix(':')
+                        .is_some_and(|name| name.ends_with(quote) && secret(&named(name), "x"));
                 header_next = text == "-H" || text == "--header";
             }
             kept.push_str(space);
@@ -408,9 +485,68 @@ mod label_tests {
             ["curl", "-H", "Authorization:(hidden)"]
         );
         assert_eq!(
-            kept(&["curl", "https://me:pw@host/x"]),
-            ["curl", "(hidden)"]
+            kept(&["curl", "https://me:pw@host/x", "https://tok@host/y?a=1"]),
+            [
+                "curl",
+                "https://(hidden)@host/x",
+                "https://(hidden)@host/y?a=1"
+            ]
         );
+        // A token by its shape, built here in parts so this file holds none.
+        let issued = ["gh", "p_", "0123456789abcdefABCDEF"].concat();
+        let signed = ["ey", "J0eXAi.", "eyJzdWIi.", "c2lnbmF0dXJl"].concat();
+        assert_eq!(
+            kept(&["x", &issued, &signed, "eyJ.not.a-token!", "sk-short"]),
+            ["x", "(hidden)", "(hidden)", "eyJ.not.a-token!", "sk-short"]
+        );
+        assert_eq!(
+            kept(&[
+                "curl",
+                "--header=Authorization: Bearer abc",
+                "-d",
+                r#"{"user":"bob","password":"hunter2"}"#
+            ]),
+            [
+                "curl",
+                "--header=Authorization: (hidden)",
+                "-d",
+                r#"{"user":"bob","password":(hidden)"#
+            ]
+        );
+        assert_eq!(
+            kept(&[
+                "x",
+                r#"{"password": "hunter2"}"#,
+                r#"{\"api_key\":\"v\"}"#,
+                "{'token':'v'}"
+            ]),
+            [
+                "x",
+                r#"{"password": (hidden)"#,
+                r#"{\"api_key\":(hidden)"#,
+                "{'token':(hidden)"
+            ]
+        );
+        // Whatever else a word holds, what stood before a host's `@` is not in what is kept.
+        for word in [
+            "https://me:SEKRET@host/x",
+            "--proxy=http://proxy:8080,https://me:SEKRET@host/x",
+            "http://a/redirect?u=https://me:SEKRET@host/x",
+            "postgres://app:SEK#RET@db/prod",
+            "postgres://app:SEK?RET@db/prod",
+            r#"{"url":"https://u:SEKRET@h/x","token":"abc"}"#,
+            "https://me:SEKRET@host/x?token=abc",
+            "'https://SEKRET@host'",
+        ] {
+            let kept = kept(&["x", word]).join(" ");
+            assert!(
+                !kept.contains("SEK") && !kept.contains("RET"),
+                "{word}: {kept}"
+            );
+            assert!(kept.contains("(hidden)@"), "{word}: {kept}");
+        }
+        let issued = ["Bearer:gh", "p_", "0123456789abcdefABCDEF"].concat();
+        assert_eq!(kept(&["x", &issued]), ["x", "(hidden)"]);
         // A script is one argument: its words are looked at, its spacing kept.
         assert_eq!(
             kept(&[
@@ -421,7 +557,7 @@ mod label_tests {
             [
                 "bash",
                 "-c",
-                "export TOKEN=(hidden)\n  curl -H 'Cookie: (hidden)'  https://h/ && git push (hidden)  main"
+                "export TOKEN=(hidden)\n  curl -H 'Cookie: (hidden)'  https://h/ && git push https://(hidden)@h/r  main"
             ]
         );
         assert_eq!(

@@ -189,12 +189,14 @@ what it was started with (its arguments), its user, the directory it ran
 in, and its exit, with which process launched it. These are kept per login
 user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
 most a day, and never in the host log. `sudo ttx dump` prints a run's
-segment. Each becomes a command in the index (found by `kernel-argv`, with
+segment; remove a run with `ttx delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
 its line, directory, exit and duration, and nothing of what it printed), so
 `ttx commands`, search and the dashboard have them; a run of 2,000 commands
 is continued in another. In the dashboard a run is a row under **No
-terminal** in the cabinet, named by the program that launched its commands,
-and its commands join the latest-commands feed when **No terminal** there
+terminal** in the cabinet, folded under the program that launched its
+commands (`claude`, `codex`, `make`), and a run's commands are listed as the
+tree they were started in (**By process** in Sort: a command sits under the
+one that started it, by process id). Its commands join the latest-commands feed when **No terminal** there
 is switched on (off by default: an agent at work starts many a minute). Runs count against the
 raw target like any recording, and a user's runs have a 2 GiB cap of their
 own: past it that user's oldest sealed runs expire first, so a storm of
@@ -319,9 +321,8 @@ Open it in a browser session you trust.
 250, by the buttons above them) beside a cabinet on the left. The cabinet
 has three folding sections: the sessions you are following, live terminals,
 and recorded sessions. Recorded sessions fold by day under shared column
-headings; a click on a heading orders the table by that column, and a
-second click turns the order round (ordered by anything but the start,
-the days give way to one list). The headings are: label or short id, kind, user, start, duration, commands, and the
+headings; a click on a heading orders the sessions within each day by that
+column, and a second click turns the order round. The headings are: label or short id, kind, user, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
 whether commands were found; how a terminal was launched is not recorded.
@@ -367,7 +368,7 @@ of a command starting in an observed terminal, and a second or two for a
 and to the millisecond where neighbours share a second; those that started
 within a millisecond of each other are marked `≈`, since their order
 cannot be told. **Sort** reorders the loaded commands by start, end,
-duration, failure or session. **Follow live** opens the newest command
+duration, failure, session or process. **Follow live** opens the newest command
 still running, in a session or across the system, and shows what it writes
 as it writes it, one command at a time; output from before it was noticed
 appears when the command ends. **Live** in the replay pane follows a running session as

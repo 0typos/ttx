@@ -100,7 +100,41 @@ const sorts = {
   longest: (a, b) => lasted(b) - lasted(a) || started(a, b),
   failed: (a, b) => ["fail", "open", "unknown", "ok"].indexOf(state(a)) - ["fail", "open", "unknown", "ok"].indexOf(state(b)) || started(a, b),
   session: (a, b) => a.recording.localeCompare(b.recording) || started(a, b),
+  // Listed by `byProcess`, not by comparing two rows.
+  process: started,
 };
+
+// Commands under the command that started them: what one source program ran, directly or
+// through a shell it started. Told by each command's process and its parent's, where the
+// record has them (a run's commands); the rest stand alone. Newest first at each level but
+// the first below a parent, which reads in the order it ran.
+const processDepth = new WeakMap();
+function byProcess(commands) {
+  const of = (item, pid) => pid == null ? null : `${item.recording}\n${pid}`;
+  // A process number comes round again: a command's parent is the newest holder of the number started before it.
+  const made = new Map();
+  for (const item of commands.toSorted((a, b) => started(b, a))) if (item.pid != null) made.set(of(item, item.pid), [...made.get(of(item, item.pid)) ?? [], item]);
+  const kids = new Map();
+  const roots = [];
+  for (const item of commands.toSorted((a, b) => started(b, a))) {
+    const parent = made.get(of(item, item.ppid))?.findLast(other => other !== item && started(other, item) >= 0);
+    if (parent) kids.set(parent, [...kids.get(parent) ?? [], item]);
+    else roots.push(item);
+  }
+  const out = [];
+  const walk = (item, depth) => {
+    // A number reused within what is loaded could make a loop: each row is listed once.
+    if (processDepth.get(item) === out) return;
+    out.push(item);
+    processDepth.set(item, out);
+    item.depth = depth;
+    for (const kid of kids.get(item) ?? []) walk(kid, depth + 1);
+  };
+  for (const root of roots.reverse()) walk(root, 0);
+  // Anything a loop kept out of the roots still has its row.
+  for (const item of commands) if (processDepth.get(item) !== out) walk(item, 0);
+  return out;
+}
 let sortBy = "newest";
 try { sortBy = sorts[localStorage.getItem("ttx-sort")] ? localStorage.getItem("ttx-sort") : "newest"; } catch {}
 // Follow: the newest running command opens itself and shows its output as it is written.
@@ -343,7 +377,7 @@ function renderFollowing() {
   const focused = document.activeElement;
   list.replaceChildren(...rows.map(({ terminal: [id, recording, title], live, named, listed }) => live ? liveRow(live)
     : sessionRow(recording ?? id, named ?? listed?.launcher ?? (listed ? "" : title), listed?.commands == null ? "" : count(listed.commands, "command"),
-      "Ended", false, false, undefined, listed ? ran(listed.created_ms, listed.ended_ms) : null)));
+      listed && isRun(listed) ? "" : "Ended", false, false, undefined, listed ? ran(listed.created_ms, listed.ended_ms) : null)));
   refocus(list, focused);
 }
 
@@ -535,6 +569,8 @@ function sessionKind(item) {
 
 // Which of the cabinet's days are folded open, as the viewer left them.
 const dayFolds = new Map();
+// And which launching programs, under No terminal.
+const programFolds = new Map();
 
 function renderRecordings() {
   const found = recordingFilter !== null;
@@ -571,15 +607,16 @@ function renderRecordings() {
   const row = item => found
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
-      activeRecording(item.recording) ? "Live" : "Ended", false, false, undefined, ran(item.last_ms))
+      activeRecording(item.recording) ? "Live" : isRun(item) ? "" : "Ended", false, false, undefined, ran(item.last_ms))
     : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", "", false, false, undefined, null, [
       [sessionKind(item)], [item.by ?? "—"], [dated && !isRun(item) ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
       [item.bytes == null ? "—" : size(item.bytes), true],
     ]);
-  // Days fold where the order is by start; ranked by anything else, a session's day is in its row.
-  const dated = !found && order === "started";
+  // Recorded sessions fold by the day they started, whatever they are ordered by: the order
+  // is within each day, and the days run newest first unless the oldest starts are asked for.
+  const dated = !found;
   const listing = () => Object.assign(document.createElement("ul"), { className: "session-list" });
   const busy = rows.filter(item => !quiet.includes(item) && (found || !isRun(item)));
   byId("session-cols").hidden = found || !rows.length;
@@ -592,7 +629,7 @@ function renderRecordings() {
     // A fold a day, newest first unless the oldest were asked for; the first starts open, and
     // each stays as the viewer left it.
     const days = Map.groupBy(busy, item => new Date(item.created_ms).toDateString());
-    const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (down ? 1 : -1));
+    const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (order === "started" && !down ? -1 : 1));
     list.replaceChildren(...byDay.map(([day, items], index) => {
       const fold = Object.assign(document.createElement("details"), { className: "day" });
       fold.dataset.day = day;
@@ -610,7 +647,22 @@ function renderRecordings() {
   }
   byId("quiet").replaceChildren(...quiet.map(row));
   refocus(list, focused);
-  byId("runs").replaceChildren(...runs.map(row));
+  // Runs under the program that launched them: what one source program started, together.
+  const programs = Map.groupBy(runs, sessionKind);
+  byId("runs").replaceChildren(...[...programs].map(([program, items]) => {
+    const fold = Object.assign(document.createElement("details"), { className: "day program" });
+    fold.dataset.program = program;
+    fold.open = programFolds.get(program) ?? true;
+    const summary = document.createElement("summary");
+    summary.textContent = program;
+    summary.addEventListener("click", () => programFolds.set(program, !fold.open));
+    const commands = items.reduce((sum, item) => sum + (item.commands ?? 0), 0);
+    summary.append(Object.assign(document.createElement("span"), { className: "meta", textContent: ` ${count(items.length, "launch", "es")} · ${count(commands, "command")}` }));
+    const all = listing();
+    all.append(...items.map(row));
+    fold.append(summary, all);
+    return fold;
+  }));
   refocus(byId("quiet"), focused);
   refocus(byId("runs"), focused);
   markRows();
@@ -688,9 +740,12 @@ function commandEntries(id, commands, keepExpanded = false) {
   const focused = document.activeElement;
   const hadFocus = list.contains(focused);
   let position = list.firstElementChild;
-  const shown = sortBy === "newest" ? commands : commands.toSorted(sorts[sortBy]);
+  // Commands that had no terminal read best under what started them: listed so unless the
+  // viewer chose another order.
+  const order = sortBy === "newest" && list.id === "terminal-commands" && commands.length && commands.every(item => item.method === "kernel-argv") ? "process" : sortBy;
+  const shown = order === "process" ? byProcess(commands) : order === "newest" ? commands : commands.toSorted(sorts[order]);
   // By start time, neighbours within a millisecond are one moment, and within a second need its fraction.
-  const within = (a, b, ns) => a && b && (sortBy === "newest" || sortBy === "oldest")
+  const within = (a, b, ns) => a && b && (order === "newest" || order === "oldest")
     && (BigInt(a.started_ns) - BigInt(b.started_ns)) ** 2n < ns * ns;
   for (const [index, item] of shown.entries()) {
     const key = invocation(item);
@@ -729,6 +784,9 @@ function commandEntries(id, commands, keepExpanded = false) {
     }
     row.removeAttribute("data-rotated");
     row.dataset.state = state(item);
+    // How far below the command that started it, where the list is by process.
+    if (order === "process" && item.depth) row.dataset.depth = Math.min(item.depth, 6);
+    else delete row.dataset.depth;
     row.querySelector(".command-name").textContent = item.command ?? "Command text unavailable";
     const when = row.querySelector(".command-when");
     const fraction = neighbours.some(other => within(item, other, 1000000000n))
@@ -915,6 +973,9 @@ function heading() {
     if (tab) tab.textContent = name(terminal);
   }
   showControl();
+  // Commands without a terminal have no output to follow and no prompt to show.
+  const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
+  for (const dead of document.querySelectorAll(".tape-tools:not(:has(.feed-runs)) :is(.follow, .prompts)")) dead.hidden = bare;
   // Any signed-in viewer may name a session; the form is for one session at a time.
   const form = byId("label-form");
   const editable = watched.length === 1;
@@ -1430,8 +1491,9 @@ function showFacts(panel) {
     ["Session", item.recording],
     ["Command id", item.id],
     ["Found by", item.method],
+    ["Process", item.pid == null ? null : `pid ${item.pid}${item.ppid == null ? "" : `, started by pid ${item.ppid}`}`],
     ["Output", panel.source],
-    ["Environment", env === undefined ? "Shown once this session's replay has loaded"
+    ["Environment", item.method === "kernel-argv" ? null : env === undefined ? "Shown once this session's replay has loaded"
       : names.length ? `${count(names.length, "variable")} the shell started with` : "Not recorded for this session"],
   ].filter(([, value]) => value != null && value !== "");
   const pair = (name, value, kind = "") => [

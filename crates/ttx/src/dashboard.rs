@@ -986,6 +986,7 @@ fn command_json(command: &StoreCommand) -> Value {
         "started_ns": command.start_ns.to_string(),
         "ended_ms": command.end_ns.map(|ns| ns / 1_000_000),
         "ended": command.end_ns.is_some(), "method": command.method, "output": command.output,
+        "pid": command.pid, "ppid": command.ppid,
     })
 }
 

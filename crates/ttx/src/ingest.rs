@@ -520,6 +520,8 @@ fn commands_store(args: &[String]) -> anyhow::Result<()> {
                 cwd: c.cwd,
                 method: c.method,
                 principal: c.principal,
+                pid: c.pid,
+                ppid: c.ppid,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1148,6 +1150,8 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
                     method: cut(c.method),
                     principal: c.principal.map(cut),
                     output,
+                    pid: c.pid,
+                    ppid: c.ppid,
                 })
             })
             .collect::<Result<_, ttx_index::Error>>()?,
@@ -1604,7 +1608,7 @@ impl Session {
             }
             // A run: a command started without a terminal, as the kernel saw it started.
             Some(Body::Args(a)) if self.run => {
-                deriver.launched(coord(0), at, a.tgid, &a.argv, &a.cwd);
+                deriver.launched(coord(0), at, (a.tgid, a.ppid), &a.argv, &a.cwd);
             }
             Some(Body::Input(i)) => {
                 // Typed for someone by a proxy's queue or by the daemon: theirs, not the keyboard's.

@@ -235,6 +235,8 @@ impl TextLog {
                     output_last_witness: c
                         .output
                         .map_or_else(Vec::new, |range| range.last_witness.to_bytes().to_vec()),
+                    pid: c.pid,
+                    ppid: c.ppid,
                 }))?;
                 self.commands
                     .insert(c.id, (c.clone(), ttx_model::RULE_VERSION));
@@ -376,6 +378,8 @@ fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
         method: Method::from_name(&c.method)?,
         submission: c.submission.as_deref().and_then(id_of),
         principal: c.principal.clone(),
+        pid: c.pid,
+        ppid: c.ppid,
     })
 }
 
@@ -421,6 +425,8 @@ mod tests {
             method: Method::Osc133,
             submission: None,
             principal: None,
+            pid: None,
+            ppid: None,
         }
     }
 

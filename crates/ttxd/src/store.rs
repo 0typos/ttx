@@ -152,6 +152,9 @@ pub struct Store {
     /// Whether those are recorded at all (`--record-commands`): off, what the kernel still
     /// sends, from programs loaded with another setting, is dropped here.
     pub record_commands: bool,
+    /// The kernel's counts, as last read, of commands its queue had no room for and of
+    /// private processes it had no room to mark.
+    args_lost: Option<[u64; 2]>,
     terminals: HashMap<u64, Terminal>,
     observed: HashMap<Id, crate::observed::Fanout>,
     observed_drops: (u64, u64),
@@ -279,6 +282,7 @@ impl Store {
         Ok(Store {
             runs,
             record_commands: false,
+            args_lost: None,
             root: root.to_path_buf(),
             boot_id,
             clock,
@@ -308,6 +312,27 @@ impl Store {
             fresh: Vec::new(),
             known,
         })
+    }
+
+    /// The kernel's counts of what it could not hand over for commands without a terminal.
+    /// A lost command's exit would be read as another's, so open runs end here; a private
+    /// process that went unmarked may have what it starts recorded, and that is said loudly.
+    pub fn args_lost(&mut self, lost: [u64; 2]) {
+        // Pinned counts outlive a daemon: the first reading is where this one starts from.
+        let seen = self.args_lost.replace(lost).unwrap_or(lost);
+        if lost[0] > seen[0] {
+            eprintln!(
+                "ttxd: {} commands without a terminal went unrecorded: the kernel's queue was full",
+                lost[0] - seen[0]
+            );
+            self.runs.interrupt();
+        }
+        if lost[1] > seen[1] {
+            eprintln!(
+                "ttxd: WARNING: {} private processes could not be marked: what they start without a terminal may be recorded",
+                lost[1] - seen[1]
+            );
+        }
     }
 
     /// Storage failed a write: every terminal ends here, as when process

@@ -413,6 +413,8 @@ mod tests {
             method: Method::Osc133,
             submission: None,
             principal: None,
+            pid: None,
+            ppid: None,
         }
     }
 

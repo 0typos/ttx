@@ -169,6 +169,9 @@ message DerivedCommand {
   // Marker evidence can span segments outside the clipped payload.
   bytes output_first_witness = 14;
   bytes output_last_witness = 15;
+  // A run's command: the process it was and the one that started it.
+  optional uint32 pid = 16;
+  optional uint32 ppid = 17;
 }
 
 // The task that made a driver write.

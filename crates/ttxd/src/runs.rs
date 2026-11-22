@@ -181,10 +181,17 @@ impl Runs {
                 commands: 0,
             };
             // Who the launcher is, while it is there to ask and is still the same process.
-            let comm = (fresh && key.1 != 0)
+            let comm: String = (fresh && key.1 != 0)
                 .then(|| fs::read_to_string(format!("/proc/{}/comm", key.1)).ok())
                 .flatten()
-                .map(|comm| comm.trim().to_owned())
+                // A name is its process's to set: nothing in it that a reader cannot see, or
+                // that would break the line it is noted on.
+                .map(|comm| {
+                    comm.trim()
+                        .chars()
+                        .filter(|c| !ttx_api::hidden(*c))
+                        .collect()
+                })
                 .unwrap_or_default();
             let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
             let terminal_id = terminal.flatten();
@@ -347,8 +354,9 @@ impl Runs {
         self.commands.retain(|_, of| *of != key);
         self.last.insert(key, (run.id, Instant::now()));
         let dir = self.dir(key.0, run.id);
-        // A run deleted while open has its tombstone and nothing else.
-        if tombstone::is_tombstoned(&dir) {
+        // A run deleted while open has its tombstone and nothing else; one removed by hand
+        // has not even that, and is not a reason to stop recording terminals.
+        if tombstone::is_tombstoned(&dir) || !dir.is_dir() {
             return Ok(());
         }
         // Forgotten here whatever the disk says: a seal that fails is owed its marker.
@@ -649,6 +657,21 @@ mod tests {
             fs::read_to_string(both[0].join(LAUNCHER)).expect("launcher"),
             "5\n\n"
         );
+    }
+
+    #[test]
+    fn a_run_directory_removed_by_hand_does_not_stop_the_writer() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let h = header(10, 5, 77);
+        runs.args(time(1), &h, b"", false, None).expect("args");
+        runs.sync().expect("sync");
+        fs::remove_dir_all(&runs_of(root.path(), 1000, (5, 77))[0]).expect("rm");
+        // Sealed at its launcher's exit with its directory gone, and written to again after.
+        runs.exit(time(2), &process(5), 0).expect("exit");
+        runs.args(time(3), &h, b"", false, None).expect("args");
+        runs.sync().expect("sync");
+        assert_eq!(runs_of(root.path(), 1000, (5, 77)).len(), 1);
     }
 
     #[test]

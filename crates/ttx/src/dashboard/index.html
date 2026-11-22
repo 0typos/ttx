@@ -64,7 +64,7 @@
           <details id="runs-box" class="bucket" open hidden>
             <summary class="rail-heading">No terminal <span id="runs-count"></span></summary>
             <p class="meta">Commands started without a terminal, as a coding agent starts them: a row for each program that launched them. What they printed is not recorded.</p>
-            <ul id="runs" class="session-list"></ul>
+            <div id="runs"></div>
           </details>
           <details id="quiet-box" hidden>
             <summary class="rail-heading">No commands <span id="quiet-count"></span></summary>
@@ -116,6 +116,7 @@
                       <option value="longest">Longest running</option>
                       <option value="failed">Failed first</option>
                       <option value="session">By session</option>
+                      <option value="process">By process</option>
                     </select></label>
                     <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                     <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Prompt</button>
@@ -171,6 +172,7 @@
                       <option value="longest">Longest running</option>
                       <option value="failed">Failed first</option>
                       <option value="session">By session</option>
+                      <option value="process">By process</option>
                     </select></label>
                     <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                     <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Prompt</button>

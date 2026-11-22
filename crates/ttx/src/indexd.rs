@@ -934,6 +934,7 @@ mod tests {
                         c.end_ns.map(|ns| ns / S),
                         c.cwd,
                         c.method,
+                        (c.pid, c.ppid),
                     )
                 })
                 .collect();
@@ -951,6 +952,7 @@ mod tests {
                 Some(6),
                 text("/work"),
                 "kernel-argv".to_owned(),
+                (Some(10), Some(5)),
             ),
             (
                 3,
@@ -959,6 +961,7 @@ mod tests {
                 Some(5),
                 text("/work"),
                 "kernel-argv".to_owned(),
+                (Some(11), Some(10)),
             ),
             (
                 7,
@@ -967,6 +970,7 @@ mod tests {
                 None,
                 text("/work"),
                 "kernel-argv".to_owned(),
+                (Some(12), Some(5)),
             ),
         ];
         assert_eq!(rows(&idx), want);

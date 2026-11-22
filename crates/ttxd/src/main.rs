@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use ttx_bpf::Capture;
 use ttx_bpf_event::{
-    ByteHeader, EVENT_VERSION, MetaEvent, STAT_BYTE_DROP, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
-    decode,
+    ByteHeader, EVENT_VERSION, MetaEvent, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_LOST_OUTPUT_BYTES,
+    STAT_META_DROP, STAT_PRIVATE_FULL, decode,
 };
 
 use live::Live;
@@ -745,6 +745,11 @@ fn drain(
         }
         *meta_drops = meta;
     }
+    store.args_lost([
+        cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
+        cap.stat(STAT_PRIVATE_FULL)
+            .context("read private mark counter")?,
+    ]);
     if store.meta_positions.is_none() {
         store.meta_positions = Some(receipts::RingPositions::map(cap.meta().as_raw_fd())?);
     }

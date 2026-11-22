@@ -43,7 +43,7 @@ root-smoke:
     unset TTX_SPOOL TTX_GRANT
     sudo sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$run/ttxd.pid" \
         env TTX_SOCKET="$TTX_SOCKET" "$bin/ttxd" --data-dir "$run/store" \
-        --no-pin --raw-cap 64M >"$run/ttxd.log" 2>&1 &
+        --no-pin --record-commands --raw-cap 64M >"$run/ttxd.log" 2>&1 &
     daemon=$!
     trap 'sudo kill -TERM "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; echo "log: $run/ttxd.log"' EXIT
     for _ in $(seq 100); do [ -S "$TTX_SOCKET" ] && break; sleep 0.2; done
@@ -61,6 +61,13 @@ root-smoke:
     wait "$observed"
     sleep 3
     check "observed bytes in the store" "sudo grep -rqa SMOKE-OBSERVED-42 '$run/store/terminals'"
+    setsid sh -c 'true SMOKE-RUN-42; sleep 1' </dev/null >/dev/null 2>&1
+    sleep 3
+    check "a command without a terminal is in your runs" "sudo grep -rqa SMOKE-RUN-42 '$run/store/runs/$(id -u)'"
+    SHELL=/bin/sh script -qec "'$bin/ttx' private setsid sh -c 'true SMOKE-PRIVATE-42; touch $run/private.ran; sleep 1'" /dev/null </dev/null >/dev/null 2>&1 || true
+    sleep 3
+    check "the private command ran" "[ -e '$run/private.ran' ]"
+    check "what a private terminal starts is in no run" "! sudo grep -rqa SMOKE-PRIVATE-42 '$run/store'"
     check "owner record names you" "sudo sh -c '\"\$1\" dump \"\$2\"/host/*/*.seg' sh '$bin/ttx' '$run/store' | grep 'uids \[$(id -u)\]'"
     uid="$(id -u)"
     owned_id="$(sudo find "$run/store/owned/$uid" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' -quit || true)"

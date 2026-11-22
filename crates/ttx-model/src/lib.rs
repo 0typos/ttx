@@ -180,6 +180,10 @@ pub struct Command {
     pub submission: Option<Id>,
     /// Who submitted it, where the record says (decision 25c).
     pub principal: Option<String>,
+    /// For a run's command: the process it was, and the process that started it. What one
+    /// source program started, directly or through a shell it ran, is told by these.
+    pub pid: Option<u32>,
+    pub ppid: Option<u32>,
 }
 
 /// Feed one terminal's evidence in order; take the records at the end.
@@ -406,6 +410,8 @@ impl Deriver {
                     method: Method::Osc133,
                     submission: sub.map(|s| s.id),
                     principal: sub.and_then(|s| s.principal.clone()),
+                    pid: None,
+                    ppid: None,
                 });
             }
             Mark::Finished { exit } => {
@@ -465,13 +471,22 @@ impl Deriver {
             method: Method::ExecArgv,
             submission: None,
             principal: self.queued_by.take(),
+            pid: None,
+            ppid: None,
         });
     }
 
     /// A run's argument frame: a launcher started `argv` in `cwd` as process `tgid`. A
     /// command, exact from its start, that may run beside others: each is told by its
     /// process, and a process that goes on to exec another program is still that command.
-    pub fn launched(&mut self, at: Coord, unix_ns: u64, tgid: u32, argv: &[String], cwd: &str) {
+    pub fn launched(
+        &mut self,
+        at: Coord,
+        unix_ns: u64,
+        (tgid, ppid): (u32, u32),
+        argv: &[String],
+        cwd: &str,
+    ) {
         if argv.is_empty() || self.running.contains_key(&tgid) {
             return;
         }
@@ -488,6 +503,8 @@ impl Deriver {
             method: Method::KernelArgv,
             submission: None,
             principal: None,
+            pid: Some(tgid),
+            ppid: Some(ppid),
         });
     }
 
@@ -574,6 +591,8 @@ impl Deriver {
             method,
             submission: Some(self.submissions[i].id),
             principal: self.submissions[i].principal.clone(),
+            pid: None,
+            ppid: None,
         });
     }
 
@@ -715,6 +734,8 @@ impl Deriver {
                     method: Method::Asserted,
                     submission: Some(sub.id),
                     principal: sub.principal.clone(),
+                    pid: None,
+                    ppid: None,
                 };
                 let pos = self
                     .commands

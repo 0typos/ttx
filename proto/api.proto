@@ -286,6 +286,9 @@ message StoreCommand {
   string method = 8;
   optional string principal = 9;
   optional string output = 10;
+  // A run's command: the process it was and the one that started it.
+  optional uint32 pid = 11;
+  optional uint32 ppid = 12;
 }
 
 message ExportStoreRequest {
