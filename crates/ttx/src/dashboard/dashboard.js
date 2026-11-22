@@ -214,10 +214,11 @@ function setFeed(limit) {
   for (const button of document.querySelectorAll(".feed-size button")) button.setAttribute("aria-pressed", String(Number(button.dataset.feed) === limit));
 }
 
-// Whether that feed includes commands that had no terminal (an agent's): shown unless the
-// viewer turns them off, which is kept in this browser.
-let feedRuns = true;
-try { feedRuns = localStorage.getItem("ttx-feed-runs") !== "0"; } catch {}
+// Whether that feed includes commands that had no terminal (an agent's). Left out unless the
+// viewer turns them on, which is kept in this browser: an agent at work starts many a minute,
+// and they have a section of their own in the cabinet.
+let feedRuns = false;
+try { feedRuns = localStorage.getItem("ttx-feed-runs") === "1"; } catch {}
 
 function render(report) {
   if (report.storage) renderStorage(report.storage);
