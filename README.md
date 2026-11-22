@@ -193,9 +193,14 @@ segment; nothing in the dashboard shows runs yet. Runs count against the
 raw target like any recording, and a user's runs have a 2 GiB cap of their
 own: past it that user's oldest sealed runs expire first, so a storm of
 commands cannot crowd out terminal history. `ttx delete <run id>` removes
-a run, open or sealed, for its user or root; that is how a command line
-that carried a secret is taken out, at the cost of at most that launcher's
-day.
+a run, open or sealed: as root, or as its user typed by hand in a
+`ttx shell`, as for any recording (an agent cannot delete the record of
+what it ran). That is how a command line that carried a secret is taken
+out, at the cost of at most that launcher's day. A shell an agent starts
+and what that shell starts are one run, the agent's. A run belongs to the
+login user of the session it ran in, so a command run through `sudo` stays
+with its user, while one run through `pkexec` or a system service, which
+get a session of their own, is filed under root.
 
 Nothing is recorded for a private terminal's processes, nor for anything
 begun under a terminal that was paused or untracked when it was made, at
