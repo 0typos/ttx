@@ -400,8 +400,10 @@ impl Capture {
         if splice.is_some() {
             // Best effort: without them spliced bytes are not kept, and nothing else changes.
             for (entry, exit, func) in SPLICE_HOOKS {
-                if attach_fexit(&mut ebpf, &kbtf, pins, (exit, func)).is_ok() {
-                    let _ = attach_fentry(&mut ebpf, &kbtf, pins, (entry, func));
+                let attached = attach_fexit(&mut ebpf, &kbtf, pins, (exit, func))
+                    .and_then(|()| attach_fentry(&mut ebpf, &kbtf, pins, (entry, func)));
+                if let Err(e) = attached {
+                    eprintln!("ttxd: what commands splice through {func} is not kept: {e}");
                 }
             }
         }
