@@ -1346,6 +1346,38 @@ mod tests {
         let runs = |v: &str| feed_runs(&HashMap::from([("runs".to_owned(), v.to_owned())]));
         assert!(feed_runs(&HashMap::new()) && runs("1") && !runs("0"));
     }
+
+    #[test]
+    fn dashboard_ids_have_one_wire_spelling_and_require_sixteen_bytes() {
+        const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let bytes = ID.parse::<Id>().unwrap().to_bytes();
+        assert_eq!(id_string(&bytes).as_deref(), Some(ID));
+        assert_eq!(id_string(&bytes[..15]), None);
+        assert_eq!(parse_id(ID).unwrap(), bytes);
+        for invalid in [ID.to_ascii_lowercase(), ID.replacen('0', "O", 1)] {
+            assert_eq!(parse_id(&invalid).unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn dashboard_commands_keep_precise_timestamps_and_open_state() {
+        let start_ns = 1_762_345_678_901_234_567;
+        let mut command = StoreCommand {
+            start_ns,
+            ..Default::default()
+        };
+        let running = command_json(&command);
+        assert_eq!(running["started_ns"], "1762345678901234567");
+        assert_eq!(running["started_ms"], 1_762_345_678_901u64);
+        assert_eq!(running["ended"], false);
+        assert!(running["ended_ms"].is_null());
+
+        command.end_ns = Some(start_ns + 1_000_000);
+        let finished = command_json(&command);
+        assert_eq!(finished["ended"], true);
+        assert_eq!(finished["ended_ms"], 1_762_345_678_902u64);
+    }
+
     use axum::body::Body;
     use tower::ServiceExt;
 
@@ -1365,6 +1397,7 @@ mod tests {
             &["--origin", "https://A.example", "--port", "9"],
             &["--origin", "https://a.example:443", "--port", "9"],
             &["--origin", "https://a.example.", "--port", "9"],
+            &["--origin", "https://a.example", "--port", "0"],
             &["--origin", "https://a.example"],
             &["--port", "x"],
             &["--port"],
