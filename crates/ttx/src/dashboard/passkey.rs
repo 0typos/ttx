@@ -455,7 +455,10 @@ impl Store {
         let created: u64 = field("created ")?.parse().ok()?;
         let last_seen = u64::try_from(meta.mtime()).ok()?.max(created);
         // Begun in a future this clock has not reached is as good as expired.
-        if now >= created + LONGEST || now >= last_seen + IDLE || created > now + 300 {
+        if now.saturating_sub(created) >= LONGEST
+            || now.saturating_sub(last_seen) >= IDLE
+            || created.saturating_sub(now) > 300
+        {
             // Its time is up: nothing may come of it again.
             let _ = fs::remove_file(path);
             return None;
@@ -695,6 +698,19 @@ mod tests {
         // Another dashboard, or this one after a restart, did not issue it.
         let restarted = Verifier::new(ORIGIN).expect("verifier");
         assert_eq!(restarted.signed_in(&passkey, &said, &data, &signed), None);
+    }
+
+    #[test]
+    fn a_session_with_an_invalid_future_timestamp_expires() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("session");
+        fs::write(
+            &path,
+            format!("hash test\nscope read\ncreated {}\n", u64::MAX),
+        )
+        .expect("session");
+        assert!(Store::read(&path, 1_000).is_none());
+        assert!(!path.exists());
     }
 
     #[test]
