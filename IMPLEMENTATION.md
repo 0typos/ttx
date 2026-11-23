@@ -121,7 +121,8 @@ The fleet phase and deferred features remain tracked below and in
 root operator approves a browser challenge over a private Unix socket.
 Approved viewers can browse and label sessions, inspect command output,
 watch activity, and replay recordings. Passkeys are available under a
-configured origin. Retention management and time-limited control of a
+configured origin. Retention management, deleting a whole session or run
+(`--delete`, recorded with the sign-in), and time-limited control of a
 specific terminal require separate approval. The dashboard displays capture
 notices, effective startup options, and the last retention sample. The
 daemon compares retention targets before applying a change, requires

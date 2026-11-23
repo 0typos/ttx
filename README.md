@@ -334,6 +334,15 @@ for an ordinary terminal that includes its dangers: a browser with this
 leave types as the terminal's user, and with a recent `sudo` there can
 become root. Give it for terminals you would hand your keyboard to.
 
+The dashboard can also delete: approve the sign-in with
+`sudo ttx approve CODE --delete`, which also gives what
+`--manage-retention` does (retention, the recording level, typing allowed). A **Delete for
+good** box then shows on the open session or run; typing the last six
+characters of its id deletes it as `sudo ttx delete <id>` would, and it
+does not come back. Each deletion is recorded with the sign-in's code and
+the login user who approved it. The leave lasts as long as the sign-in,
+ends with a restart of the dashboard, and is never given by a key.
+
 A dashboard served under one public name (`--origin`) can be signed in to
 with a security key, and keeps its sessions across a restart. Register a
 key once from a browser signed in by code: approve it with

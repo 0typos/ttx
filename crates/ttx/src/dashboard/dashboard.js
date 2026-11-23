@@ -22,6 +22,8 @@ let socket = null;
 let reconnect = null;
 let socketDelay = 1000;
 let manageRetention = false;
+// This sign-in was approved with `--delete`.
+let mayDelete = false;
 // Leave to type into one terminal: its id, the seconds left, and the next send's number.
 let control = null;
 let sending = false;
@@ -304,6 +306,22 @@ function showControl() {
   if (!here) return;
   const left = control.seconds;
   label("send-left", `Leave to type ends in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
+}
+
+// The id a session is deleted by: the last part of its key.
+const deletionId = recording => recording?.split("/").pop() ?? "";
+
+// Deleting shows on one session at a time, for a sign-in approved to delete.
+function showDelete() {
+  const form = byId("delete-form");
+  const id = watched.length === 1 ? deletionId(watched[0].recording) : "";
+  const shown = mayDelete && id.length > 6;
+  if (form.hidden === !shown && form.dataset.id === id) return;
+  form.hidden = !shown;
+  form.dataset.id = id;
+  byId("delete-end").textContent = id.slice(-6);
+  byId("delete-confirm").value = "";
+  label("delete-status", "");
 }
 
 // Take in what a listing says of a session's label: a string names it, null says it has none.
@@ -974,6 +992,7 @@ function heading() {
     if (tab) tab.textContent = name(terminal);
   }
   showControl();
+  showDelete();
   // Commands without a terminal have no output to follow and no prompt to show.
   const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
   for (const dead of document.querySelectorAll(".tape-tools:not(:has(.feed-runs)) :is(.follow, .prompts)")) dead.hidden = bare;
@@ -1793,6 +1812,7 @@ async function refreshDetails(force = false) {
 function lock(message = "") {
   key = "";
   manageRetention = false;
+  mayDelete = false;
   control = null;
   stopTail();
   latest = baseline = null;
@@ -1848,13 +1868,15 @@ function connect() {
   });
   connection.addEventListener("message", ({ data }) => {
     if (socket !== connection || !key) return;
-    const { manage, report, error, control: leave, enrol } = JSON.parse(data);
+    const { manage, report, error, control: leave, enrol, delete: deleting } = JSON.parse(data);
     // Leave to register a security key, under the name the approval gave it.
     byId("enrol").hidden = !enrol;
     if (enrol) byId("enrol-button").textContent = `Register security key “${enrol}”`;
     socketDelay = 1000;
     manageRetention = manage;
     control = leave ?? null;
+    mayDelete = deleting === true;
+    showDelete();
     // This report carries the number the next send must name.
     if (!sending) byId("send-button").disabled = false;
     showControl();
@@ -2602,6 +2624,32 @@ byId("clear-search").addEventListener("click", () => {
   byId("search-query").value = "";
   searchHistory("");
   byId("search-query").focus();
+});
+byId("delete-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const terminal = watched[0];
+  const id = byId("delete-form").dataset.id;
+  if (!terminal || watched.length !== 1 || deletionId(terminal.recording) !== id) return;
+  const typed = byId("delete-confirm").value.trim();
+  if (typed !== id.slice(-6)) return label("delete-status", `Type ${id.slice(-6)} to delete.`);
+  const button = byId("delete-button");
+  button.disabled = true;
+  try {
+    const { removed } = await api("/api/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, confirm: typed }),
+    });
+    closeSession(terminal);
+    label("delete-status", removed?.length ? `Deleted ${removed.join(", ")}.` : "Already deleted.");
+    byId("sessions").dataset.snapshot = "";
+    refreshRecordings(true);
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("delete-status", error.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 byId("label-form").addEventListener("submit", async event => {
   event.preventDefault();

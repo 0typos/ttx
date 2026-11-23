@@ -2634,9 +2634,14 @@ impl Ttxd for Service {
         request: Request<DeleteRecordingRequest>,
     ) -> Result<Response<DeleteRecordingReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let request = request.into_inner();
+        let by = signed_in(
+            request.dashboard_login.as_deref(),
+            request.approver_login_uid,
+            uid == 0,
+        )?;
         // Canonical, so it names one directory and never a path.
         let id = request
-            .into_inner()
             .id
             .parse::<ttx_id::Id>()
             .map_err(|_| Status::invalid_argument("not a terminal id"))?
@@ -2679,12 +2684,16 @@ impl Ttxd for Service {
         let removed = match result {
             Ok(removed) => removed,
             Err(s) => {
-                self.audit("refused", uid, &format!("delete {asked}: {}", s.message()));
+                self.audit(
+                    "refused",
+                    uid,
+                    &format!("delete {asked}{by}: {}", s.message()),
+                );
                 return Err(s);
             }
         };
         if !removed.is_empty() {
-            self.audit("deleted", uid, &removed.join(" "));
+            self.audit("deleted", uid, &format!("{}{by}", removed.join(" ")));
             let (labels, gone) = (Arc::clone(&self.labels), removed.clone());
             tokio::task::spawn_blocking(move || {
                 if let Ok(mut labels) = labels.lock() {
@@ -3005,25 +3014,7 @@ impl Ttxd for Service {
             // Uid 0 alone could be a container's root, which could not type there itself.
             let able = administrator(pid);
             let mut who = sender(pid);
-            // A dashboard names the browser sign-in it types for. Only in the
-            // shape a sign-in code has, so it can pass for nobody else.
-            if let Some(login) = &req.dashboard_login {
-                let (port, nonce) = login.split_once('-').unwrap_or_default();
-                let shaped = (1..=5).contains(&port.len())
-                    && port.bytes().all(|b| b.is_ascii_digit())
-                    && nonce.len() == 12
-                    && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                if !shaped {
-                    return Err(Status::invalid_argument("not a dashboard sign-in code"));
-                }
-                // Said either way, so the dashboard's own login is not read as the approver's.
-                let approver = req
-                    .approver_login_uid
-                    .map_or_else(|| "an unknown login".to_owned(), |uid| format!("login uid {uid}"));
-                who.push_str(&format!(" for dashboard sign-in {login} approved by {approver}"));
-            } else if req.approver_login_uid.is_some() {
-                return Err(Status::invalid_argument("an approver without a dashboard sign-in"));
-            }
+            who.push_str(&signed_in(req.dashboard_login.as_deref(), req.approver_login_uid, able)?);
             require_live_peer(&peer)?;
             if !able {
                 note("input-refused", format!("{id}: {who} lacks administrative capability"));
@@ -3400,6 +3391,47 @@ impl Service {
     }
 }
 
+/// What a dashboard says of the browser sign-in it acts for, for the record: nothing when it
+/// names none. Only from a `privileged` caller (the dashboard is root), and only in the shape a
+/// sign-in code has, so it can pass for nobody else.
+fn signed_in(
+    login: Option<&str>,
+    approver: Option<u32>,
+    privileged: bool,
+) -> Result<String, Status> {
+    if (login.is_some() || approver.is_some()) && !privileged {
+        return Err(Status::permission_denied(
+            "only the dashboard names a sign-in",
+        ));
+    }
+    let Some(login) = login else {
+        return match approver {
+            Some(_) => Err(Status::invalid_argument(
+                "an approver without a dashboard sign-in",
+            )),
+            None => Ok(String::new()),
+        };
+    };
+    let (port, nonce) = login.split_once('-').unwrap_or_default();
+    let shaped = (1..=5).contains(&port.len())
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && nonce.len() == 12
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !shaped {
+        return Err(Status::invalid_argument("not a dashboard sign-in code"));
+    }
+    // Said either way, so the dashboard's own login is not read as the approver's.
+    let approver = approver.map_or_else(
+        || "an unknown login".to_owned(),
+        |uid| format!("login uid {uid}"),
+    );
+    Ok(format!(
+        " for dashboard sign-in {login} approved by {approver}"
+    ))
+}
+
 /// Connection credentials and the original peer's kernel process handle.
 #[derive(Clone)]
 struct Peer {
@@ -3733,6 +3765,20 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_dashboard_names_a_sign_in_and_only_in_its_shape() {
+        use super::signed_in;
+        assert_eq!(signed_in(None, None, false).unwrap(), "");
+        assert_eq!(
+            signed_in(Some("3000-0123456789ab"), Some(1000), true).unwrap(),
+            " for dashboard sign-in 3000-0123456789ab approved by login uid 1000"
+        );
+        assert!(signed_in(Some("3000-0123456789ab"), None, false).is_err());
+        assert!(signed_in(None, Some(0), false).is_err());
+        assert!(signed_in(None, Some(0), true).is_err());
+        assert!(signed_in(Some("3000-xyz"), None, true).is_err());
+    }
+
     #[test]
     fn a_listing_keeps_the_newest_with_commands_and_the_newest_without() {
         let counted = [("d", 1), ("b", 2), ("a", 3)]

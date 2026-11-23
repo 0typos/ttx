@@ -507,7 +507,10 @@ pub fn delete(args: &[String]) -> anyhow::Result<()> {
     let request = id.clone();
     let removed = with_daemon(async move |mut c| {
         let r = c
-            .delete_recording(ttx_api::v1::DeleteRecordingRequest { id: request })
+            .delete_recording(ttx_api::v1::DeleteRecordingRequest {
+                id: request,
+                ..Default::default()
+            })
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(r.into_inner().removed)

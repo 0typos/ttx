@@ -453,6 +453,10 @@ message LockReply {
 message DeleteRecordingRequest {
   // The owned terminal's id.
   string id = 1;
+  // From the dashboard only: the browser sign-in it deletes for, and the
+  // login uid of whoever approved it. Both go on record beside the caller.
+  optional string dashboard_login = 2;
+  optional uint32 approver_login_uid = 3;
 }
 
 message MuteRequest {

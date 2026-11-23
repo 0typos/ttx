@@ -47,7 +47,7 @@ struct Dashboard {
 
 /// Approve a browser session through its root-only local socket.
 pub fn approve(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>] [--enroll KEY-NAME]";
+    const USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]";
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
@@ -58,12 +58,18 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
         anyhow::bail!(USAGE);
     };
     let mut options = rest;
-    let (mut scope, mut control, mut enrol) = (login::Scope::Monitor, None, None);
+    let (mut scope, mut control, mut enrol, mut delete) =
+        (login::Scope::Monitor, None, None, false);
     loop {
         match options {
             [] => break,
             [option, rest @ ..] if option == "--manage-retention" => {
                 scope = login::Scope::Manage;
+                options = rest;
+            }
+            // Leave to delete recordings, for this sign-in: it manages too.
+            [option, rest @ ..] if option == "--delete" => {
+                (scope, delete) = (login::Scope::Manage, true);
                 options = rest;
             }
             // Leave to type is for one terminal, named here by whoever approves.
@@ -95,10 +101,13 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
             scope,
             control.map(|(_, id)| id),
             enrol,
+            delete,
         ))?;
     println!(
         "Approved dashboard login {code} for {}{}.",
-        if scope == login::Scope::Manage {
+        if delete {
+            "monitoring, managing (retention, what is recorded, typing allowed) and deleting recordings"
+        } else if scope == login::Scope::Manage {
             "monitoring and retention changes"
         } else {
             "read-only monitoring"
@@ -215,7 +224,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         }
         [help] if help == "--help" => {
             println!(
-                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME] | sudo ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>] [--enroll KEY-NAME]"
+                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME] | sudo ttx approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]"
             );
             return Ok(());
         }
@@ -333,6 +342,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/level", post(level))
         .route("/api/label", post(label))
         .route("/api/send", post(send))
+        .route("/api/delete", post(delete))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(Arc::clone(&state), authorize))
         .layer(middleware::map_response_with_state(Arc::clone(&state), |State(state): State<Arc<Dashboard>>, mut response: Response| async move {
@@ -391,6 +401,13 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
     // Typing into a terminal is its own leave, which neither scope implies.
     if scope.is_some() && path == "/api/send" {
         return match state.controlling(access(headers)) {
+            Some(_) => next.run(request).await,
+            None => StatusCode::FORBIDDEN.into_response(),
+        };
+    }
+    // So does deleting: the dashboard is root, and what it deletes does not come back.
+    if scope.is_some() && path == "/api/delete" {
+        return match state.deleting(access(headers)) {
             Some(_) => next.run(request).await,
             None => StatusCode::FORBIDDEN.into_response(),
         };
@@ -626,6 +643,11 @@ impl Dashboard {
         self.logins.lock().ok()?.controlling(secret, Instant::now())
     }
 
+    /// The sign-in code and approver of this session, if it may delete recordings now.
+    fn deleting(&self, secret: &[u8]) -> Option<(String, Option<u32>)> {
+        self.logins.lock().ok()?.deleting(secret, Instant::now())
+    }
+
     /// The name this session may register a security key under now, if any.
     fn enrolling(&self, secret: &[u8]) -> Option<(String, login::Scope)> {
         self.logins.lock().ok()?.enrolling(secret, Instant::now())
@@ -717,6 +739,7 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
         // The terminal this session may type into, how long for, and its next send's number.
         let mut report = report;
         report["enrol"] = json!(state.enrolling(secret.as_bytes()).map(|(name, _)| name));
+        report["delete"] = json!(state.deleting(secret.as_bytes()).is_some());
         report["control"] = state
             .controlling(secret.as_bytes())
             .map_or(Value::Null, |leave| {
@@ -1209,6 +1232,60 @@ async fn send(
     }
 }
 
+/// Delete a whole recording, a session or a run, as `ttx delete` does, once whoever confirms
+/// has typed the end of its id.
+async fn delete(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
+    let id = form["id"]
+        .as_str()
+        .filter(|id| id.len() > 6 && form["confirm"].as_str() == id.get(id.len() - 6..))
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "type the last 6 characters of the id to confirm".to_owned(),
+            )
+        })?;
+    let (login, approver) = state.deleting(access(&headers)).ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "leave to delete has ended".to_owned(),
+        )
+    })?;
+    let request = ttx_api::v1::DeleteRecordingRequest {
+        id: id.to_owned(),
+        dashboard_login: Some(login),
+        approver_login_uid: approver,
+    };
+    // Longer than other calls: a deletion the page gave up on would go on regardless.
+    let reply = tokio::time::timeout(Duration::from_secs(60), async {
+        crate::client::connect()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+            .delete_recording(request)
+            .await
+            .map_err(|e| {
+                let status = match e.code() {
+                    tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                    // The store, not the request, is why not: the page shows the reason.
+                    tonic::Code::FailedPrecondition | tonic::Code::NotFound => StatusCode::CONFLICT,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                (status, e.message().to_owned())
+            })
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "ttxd has not answered: it may still be deleting; refresh to see".to_owned(),
+        )
+    })??;
+    Ok(Json(json!({ "removed": reply.into_inner().removed })))
+}
+
 /// Name a session, or with an empty label take its name away.
 async fn label(Json(form): Json<Value>) -> Reply {
     let text = |name: &str| {
@@ -1283,6 +1360,9 @@ mod tests {
         assert!(logins.approve(&managing, login::Scope::Manage, None, now));
         let (typing, typist) = logins.begin(3000, now).unwrap();
         assert!(logins.approve(&typing, login::Scope::Monitor, Some(([7; 16], None)), now));
+        let (deleting, deleter) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&deleting, login::Scope::Manage, None, now));
+        logins.note(&deleting, None, None, true, now);
         let app = router(Arc::new(Dashboard {
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
@@ -1431,6 +1511,21 @@ mod tests {
                 Some("http://127.0.0.1:3000"),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
+            // Deleting takes its own leave, which managing alone does not give.
+            (
+                "127.0.0.1:3000",
+                "/api/delete",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/delete",
+                &deleter,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
             // Ending its own session is open to a monitoring viewer too.
             (
                 "127.0.0.1:3000",
@@ -1519,7 +1614,7 @@ mod tests {
         let mut logins = login::Logins::default();
         let (code, by_code) = logins.begin(3000, now).unwrap();
         assert!(logins.approve(&code, login::Scope::Monitor, None, now));
-        logins.note(&code, Some(1000), Some("yubikey".into()), now);
+        logins.note(&code, Some(1000), Some("yubikey".into()), false, now);
         let state = Arc::new(Dashboard {
             host: "ttx.example.net".into(),
             origin: ORIGIN.into(),

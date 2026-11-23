@@ -57,6 +57,8 @@ struct Login {
     kept: bool,
     /// Leave to register one security key under this name, until then.
     enrol: Option<(String, Instant)>,
+    /// Leave to delete recordings, for as long as the sign-in lasts.
+    delete: bool,
 }
 
 /// Leave to type into one terminal, for a while.
@@ -106,6 +108,7 @@ impl Logins {
                 approver: None,
                 kept: false,
                 enrol: None,
+                delete: false,
             },
         );
         Ok((code, secret))
@@ -137,12 +140,29 @@ impl Logins {
         true
     }
 
-    /// Note who approved a login just approved, and any leave to register a key.
-    pub fn note(&mut self, code: &str, approver: Option<u32>, enrol: Option<String>, now: Instant) {
+    /// Note who approved a login just approved, any leave to register a key, and leave to delete.
+    pub fn note(
+        &mut self,
+        code: &str,
+        approver: Option<u32>,
+        enrol: Option<String>,
+        delete: bool,
+        now: Instant,
+    ) {
         if let Some(login) = self.0.get_mut(code) {
             login.approver = approver;
             login.enrol = enrol.map(|name| (name, now + ENROL));
+            login.delete = delete;
         }
+    }
+
+    /// The sign-in code and approver of a session that may delete recordings now, if it may.
+    pub fn deleting(&self, presented: &[u8], now: Instant) -> Option<(String, Option<u32>)> {
+        self.0.iter().find_map(|(code, login)| {
+            login.scope?;
+            (login.delete && login.expires > now && matches_secret(&login.secret, presented))
+                .then(|| (code.clone(), login.approver))
+        })
     }
 
     /// The scope and approver of an approved login whose session on disk has
@@ -307,14 +327,20 @@ fn split_code(code: &str) -> anyhow::Result<(u16, &str)> {
 }
 
 /// Send an explicit scope over the private socket of the browser's launcher,
-/// with `control` the terminal the session may type into, and with `enrol`
-/// the name it may register a security key under.
+/// with `control` the terminal the session may type into, `enrol` the name it
+/// may register a security key under, and `delete` whether it may delete
+/// recordings (which needs [`Scope::Manage`]).
 pub async fn confirm(
     code: &str,
     scope: Scope,
     control: Option<[u8; 16]>,
     enrol: Option<&str>,
+    delete: bool,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !delete || scope == Scope::Manage,
+        "leave to delete is given with managing"
+    );
     let (port, nonce) = split_code(code)?;
     tokio::time::timeout(IO_LIMIT, async {
         let mut stream = UnixStream::connect(socket_dir(port).join("approve.sock"))
@@ -325,19 +351,7 @@ pub async fn confirm(
             "dashboard approval listener is not root"
         );
         let mut request = [0; CODE_BYTES + 1];
-        // `e` and `m` are `r` and `w` with a key's name at the end. A capital
-        // letter says a terminal's id follows the code.
-        let letter = match (scope, enrol.is_some()) {
-            (Scope::Monitor, false) => b'r',
-            (Scope::Manage, false) => b'w',
-            (Scope::Monitor, true) => b'e',
-            (Scope::Manage, true) => b'm',
-        };
-        request[0] = if control.is_some() {
-            letter.to_ascii_uppercase()
-        } else {
-            letter
-        };
+        request[0] = letter(scope, control.is_some(), enrol.is_some(), delete);
         request[1..].copy_from_slice(nonce.as_bytes());
         stream.write_all(&request).await?;
         if let Some(terminal) = control {
@@ -364,6 +378,40 @@ pub async fn confirm(
     .context("dashboard approval timed out")?
 }
 
+// `e` and `m` are `r` and `w` with a key's name at the end; `d` and `k` are `w` and `m` with
+// leave to delete. A capital letter says a terminal's id follows the code.
+const LETTERS: [(u8, Scope, bool, bool); 6] = [
+    (b'r', Scope::Monitor, false, false),
+    (b'w', Scope::Manage, false, false),
+    (b'e', Scope::Monitor, true, false),
+    (b'm', Scope::Manage, true, false),
+    (b'd', Scope::Manage, false, true),
+    (b'k', Scope::Manage, true, true),
+];
+
+/// The first byte of an approval: its scope, and whether a terminal, a key's name and leave
+/// to delete come with it. Leave to delete is only given with managing.
+fn letter(scope: Scope, control: bool, enrol: bool, delete: bool) -> u8 {
+    let delete = delete && scope == Scope::Manage;
+    let (letter, ..) = LETTERS
+        .iter()
+        .find(|row| (row.1, row.2, row.3) == (scope, enrol, delete))
+        .expect("every scope, key and leave has a letter");
+    if control {
+        letter.to_ascii_uppercase()
+    } else {
+        *letter
+    }
+}
+
+/// What [`letter`] put in an approval's first byte, for any byte it can make.
+fn read_letter(byte: u8) -> Option<(Scope, bool, bool, bool)> {
+    let (_, scope, enrol, delete) = LETTERS
+        .iter()
+        .find(|row| row.0 == byte.to_ascii_lowercase())?;
+    Some((*scope, byte.is_ascii_uppercase(), *enrol, *delete))
+}
+
 /// Accept bounded approval messages from local root credentials only.
 pub async fn serve(
     listener: UnixListener,
@@ -377,10 +425,8 @@ pub async fn serve(
         let _ = tokio::time::timeout(IO_LIMIT, async {
             let mut message = [0; CODE_BYTES + 1];
             stream.read_exact(&mut message).await?;
-            let scope = match message[0].to_ascii_lowercase() {
-                b'r' | b'e' => Scope::Monitor,
-                b'w' | b'm' => Scope::Manage,
-                _ => return Ok(()),
+            let Some((scope, control, enrol, delete)) = read_letter(message[0]) else {
+                return Ok(());
             };
             // Who ran the approval: the user who logged in, whatever they became since.
             let approver = stream
@@ -390,14 +436,14 @@ pub async fn serve(
                 .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/loginuid")).ok())
                 .and_then(|uid| uid.trim().parse::<u32>().ok())
                 .filter(|uid| *uid != u32::MAX);
-            let control = if message[0].is_ascii_uppercase() {
+            let control = if control {
                 let mut terminal = [0; 16];
                 stream.read_exact(&mut terminal).await?;
                 Some((terminal, approver))
             } else {
                 None
             };
-            let enrol = if matches!(message[0].to_ascii_lowercase(), b'e' | b'm') {
+            let enrol = if enrol {
                 let mut length = [0];
                 stream.read_exact(&mut length).await?;
                 let mut name = vec![0; usize::from(length[0])];
@@ -417,7 +463,7 @@ pub async fn serve(
                     logins.lock().ok().is_some_and(|mut logins| {
                         let approved = logins.approve(&code, scope, control, now);
                         if approved {
-                            logins.note(&code, approver, enrol, now);
+                            logins.note(&code, approver, enrol, delete, now);
                         }
                         approved
                     })
@@ -431,6 +477,21 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_approval_letter_reads_back_as_it_was_written() {
+        for scope in [Scope::Monitor, Scope::Manage] {
+            for bits in 0..8u8 {
+                let (control, enrol, delete) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let delete_given = delete && scope == Scope::Manage;
+                assert_eq!(
+                    read_letter(letter(scope, control, enrol, delete)),
+                    Some((scope, control, enrol, delete_given))
+                );
+            }
+        }
+        assert_eq!(read_letter(b'x'), None);
+    }
 
     #[test]
     fn approvals_are_single_use_scoped_and_bound_to_the_initiating_secret() {
@@ -495,7 +556,7 @@ mod tests {
         assert_eq!(logins.controlling(leaving.as_bytes(), now), None);
 
         // A session kept on disk is begun once, by the browser that holds the secret.
-        logins.note(&third, Some(1000), Some("yubikey".into()), now);
+        logins.note(&third, Some(1000), Some("yubikey".into()), false, now);
         assert_eq!(logins.keep(&third, typing.as_bytes(), now), None);
         // (`third` signed out above, so it has nothing to keep; the typist does.)
         assert_eq!(
@@ -509,12 +570,26 @@ mod tests {
         let (fourth, enrolling) = logins.begin(3000, now).unwrap();
         assert!(logins.approve(&fourth, Scope::Manage, None, now));
         assert_eq!(logins.enrolling(enrolling.as_bytes(), now), None);
-        logins.note(&fourth, Some(1000), Some("yubikey".into()), now);
+        logins.note(&fourth, Some(1000), Some("yubikey".into()), false, now);
         assert_eq!(logins.enrolling(typing.as_bytes(), now), None);
         assert_eq!(logins.enrolling(enrolling.as_bytes(), now + ENROL), None);
         let leave = Some(("yubikey".to_owned(), Scope::Manage));
         assert_eq!(logins.take_enrol(enrolling.as_bytes(), now), leave);
         assert_eq!(logins.take_enrol(enrolling.as_bytes(), now), None);
+
+        // Leave to delete is only what the approval said, for this sign-in, and ends with it.
+        assert_eq!(logins.deleting(enrolling.as_bytes(), now), None);
+        let (fifth, deleting) = logins.begin(3000, now).unwrap();
+        assert!(logins.approve(&fifth, Scope::Manage, None, now));
+        logins.note(&fifth, Some(1000), None, true, now);
+        assert_eq!(
+            logins.deleting(deleting.as_bytes(), now),
+            Some((fifth.clone(), Some(1000)))
+        );
+        assert_eq!(logins.deleting(enrolling.as_bytes(), now), None);
+        assert_eq!(logins.deleting(deleting.as_bytes(), now + SESSION), None);
+        logins.end(deleting.as_bytes());
+        assert_eq!(logins.deleting(deleting.as_bytes(), now), None);
 
         // Those waiting to be approved cannot crowd out those who were.
         for _ in 0..MAX_LOGINS {

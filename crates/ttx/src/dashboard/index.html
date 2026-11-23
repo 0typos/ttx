@@ -143,6 +143,12 @@
                   <button class="secondary" type="submit">Save label</button>
                   <span id="label-status" class="meta" role="status"></span>
                 </form>
+                <form id="delete-form" class="label-form" hidden>
+                  <label for="delete-confirm">Delete for good: type <code id="delete-end"></code></label>
+                  <input id="delete-confirm" type="text" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false">
+                  <button id="delete-button" class="secondary" type="submit">Delete</button>
+                  <span id="delete-status" class="meta" role="status"></span>
+                </form>
                 <form id="send-form" class="label-form" hidden>
                   <label for="send-keys">Type into this terminal</label>
                   <input id="send-keys" type="text" maxlength="1000" autocomplete="off" autocapitalize="off" spellcheck="false">
