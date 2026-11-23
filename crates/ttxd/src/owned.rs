@@ -101,6 +101,8 @@ impl Mirrored {
 /// belong to `uid`, copying at most `budget` bytes this pass (the rest
 /// follows on later passes) and nothing once `dst` holds `cap` bytes.
 fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Result<Mirrored> {
+    const BLOCK: u64 = 4096;
+
     let mut done = Mirrored::default();
     if uid == 0 {
         done.refuse("root's spools are not taken in".into());
@@ -179,14 +181,20 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
                 done.refuse(format!("uid {uid} is at its file cap"));
                 return Ok(done);
             }
+            let data_room = if new {
+                // Leave room for the file charge and round down to whole blocks.
+                room.saturating_sub(PER_FILE) / BLOCK * BLOCK
+            } else {
+                room
+            };
             let opened = open_at(&dir, Path::new(fname), rustix::fs::OFlags::NONBLOCK);
-            match opened.and_then(|f| append_growth(f, &to, uid, budget.min(room))) {
+            match opened.and_then(|f| append_growth(f, &to, uid, budget.min(data_room))) {
                 Ok(n) => {
                     done.bytes += n;
                     budget -= n.min(budget);
                     let cost = if new && n > 0 {
                         files_left -= 1;
-                        PER_FILE + n.div_ceil(4096) * 4096
+                        PER_FILE + n.div_ceil(BLOCK) * BLOCK
                     } else {
                         n
                     };
@@ -220,6 +228,9 @@ fn append_growth(mut src: File, to: &Path, uid: u32, budget: u64) -> io::Result<
     }
     if len == have {
         return Ok(0);
+    }
+    if budget == 0 {
+        return Err(io::ErrorKind::QuotaExceeded.into());
     }
     if have > 0 && !same_tail(&mut src, to, have)? {
         return Err(io::Error::other("changed in the spool"));
@@ -1454,16 +1465,23 @@ mod tests {
     #[test]
     fn many_small_files_stop_at_the_cap_within_one_pass() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let src = tmp.path().join("spool");
         let t = Id::now().to_string();
         fs::create_dir_all(src.join(&t)).expect("mkdir");
         for i in 0..50 {
             fs::write(src.join(&t).join(format!("{i}.seg")), b"x").expect("write");
         }
-        // Room for two small files, by their disk cost, not their bytes.
-        let cap = 2 * (PER_FILE + 4096);
-        let out = mirror(&src, &dst, me(), u64::MAX, cap).expect("mirror");
-        assert_eq!(out.bytes, 2, "{out:?}");
+        let two_files = 2 * (PER_FILE + 4096);
+        for (cap, kept) in [(two_files, 2), (two_files - 1, 1)] {
+            let dst = tmp.path().join(format!("store-{cap}"));
+            let out = mirror(&src, &dst, me(), u64::MAX, cap).expect("mirror");
+            assert_eq!(out.bytes, kept, "{out:?}");
+            assert_eq!(out.retry, kept == 1, "{out:?}");
+            if out.retry {
+                let retried = mirror(&src, &dst, me(), u64::MAX, two_files).expect("retry");
+                assert_eq!(retried.bytes, 1, "{retried:?}");
+            }
+        }
     }
 
     #[test]
