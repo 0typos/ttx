@@ -431,19 +431,12 @@ fn finish(
     paused: bool,
     resume_output: &mut ResumeOutput,
 ) {
-    // Bounded: a writer that outlived the command and still holds the pty
-    // must not hold the exit back.
-    for _ in 0..64 {
-        match read(master, buf) {
-            Ok(n) if n > 0 => {
-                out(&buf[..n]);
-                if resume_output.accepts(paused, master) {
-                    record_output(spool, control, &buf[..n]);
-                }
-            }
-            _ => break,
+    drain_command_output(master, buf, |data| {
+        out(data);
+        if resume_output.accepts(paused, master) {
+            record_output(spool, control, data);
         }
-    }
+    });
     spool.record(frame(Body::Exit(v1::Exit {
         process: Some(v1::Process {
             pid: r.pid,
@@ -462,6 +455,16 @@ fn finish(
             exit_code: exit_code(status),
         },
     );
+}
+
+/// Take the output already waiting at exit, with a bound for continuing writers.
+fn drain_command_output(master: RawFd, buf: &mut [u8], mut emit: impl FnMut(&[u8])) {
+    for _ in 0..64 {
+        match read(master, buf) {
+            Ok(n) if n > 0 => emit(&buf[..n]),
+            _ => break,
+        }
+    }
 }
 
 fn record_output(spool: &Spool, control: &Control, data: &[u8]) {
@@ -720,5 +723,26 @@ mod tests {
         assert_eq!(poll_timeout(false, false), -1);
         assert_eq!(poll_timeout(true, false), 50);
         assert_eq!(poll_timeout(false, true), 50);
+    }
+
+    #[test]
+    fn command_exit_drains_buffered_output_up_to_its_budget() {
+        let (reader, mut writer) = UnixStream::pair().expect("socket pair");
+        writer.write_all(&[b'x'; 65]).expect("buffer output");
+        drop(writer);
+
+        let mut seen = Vec::new();
+        let mut buf = [0; 1];
+        drain_command_output(reader.as_raw_fd(), &mut buf, |part| {
+            assert_eq!(part, b"x");
+            seen.extend_from_slice(part);
+        });
+        assert_eq!(seen, [b'x'; 64]);
+
+        drain_command_output(reader.as_raw_fd(), &mut buf, |part| {
+            assert_eq!(part, b"x");
+            seen.extend_from_slice(part);
+        });
+        assert_eq!(seen, [b'x'; 65]);
     }
 }
