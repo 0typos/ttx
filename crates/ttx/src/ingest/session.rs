@@ -434,9 +434,9 @@ impl Session {
                     r.feed(&part[fed..], texts)?;
                     match end {
                         Some(lf) => {
-                            if let Some(line) = r.cursor_line()? {
-                                deriver.submitted_line(&line);
-                            }
+                            // The alternate screen has no command line to attribute.
+                            let line = r.cursor_line()?;
+                            deriver.submitted_line(line.as_deref().unwrap_or_default());
                             from = lf;
                         }
                         None => break,
@@ -814,6 +814,44 @@ mod tests {
                 .iter()
                 .any(|(_, text)| text == "after resize")
         );
+    }
+
+    #[test]
+    fn entering_the_alternate_screen_leaves_the_pending_submission_text_unknown() {
+        let recording = Id::from_u128(1);
+        let segment = Id::from_u128(2);
+        let mut session = Session::new(&recording.to_string()).expect("session");
+        let enter = Body::Input(v1::Input {
+            enters: 1,
+            ..v1::Input::default()
+        });
+        let output = |data: &[u8]| {
+            Body::Output(v1::Output {
+                data: data.to_vec(),
+                ..v1::Output::default()
+            })
+        };
+        for (offset, body) in [
+            (1, enter.clone()),
+            (2, output(b"\x1b[?1049halternate screen\r\n")),
+            (3, output(b"\x1b[?1049l")),
+            (4, enter),
+            (5, output(b"next command\r\n")),
+        ] {
+            let frame = v1::Frame {
+                time: Some(v1::Time {
+                    unix_ns: offset,
+                    mono_ns: offset,
+                }),
+                body: Some(body),
+            };
+            session.frame(segment, offset, frame, &[]).expect("frame");
+        }
+
+        let derived = session.finish(&[]).expect("complete rendering");
+        assert_eq!(derived.submissions.len(), 2);
+        assert_eq!(derived.submissions[0].text, None);
+        assert_eq!(derived.submissions[1].text.as_deref(), Some("next command"));
     }
 
     #[test]
