@@ -19,6 +19,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 | What happens when one history directory is a symbolic link? | Skip the linked directory and continue checking each remaining recording group independently. |
 | What counts toward a recording's size and modification time? | Count regular segment files. Ignore marker files, symbolic links, and directories. |
 | What happens when the agent cannot write an issued grant token? | Remove the reserved token file and request revocation of the exact grant, using the same cleanup as normal proxy shutdown. Preserve the original write error. |
+| Should agent environment merging use a hash table? | Keep the ordered vector for requests capped at 4 KiB. A synthetic hash-based merge was slower at 16 overrides and faster at 256. Revisit if the request cap or measured workload changes. |
 | How should a published hardware-key claim be worded? | Describe the actual backup-eligibility check and browser request for an external authenticator. Preserve approval, access scopes, and existing key enrollment. |
 | Which files get the first function-review pass? | Start with production function bodies in Rust files changed on this branch, as the fn-review skill defaults to the diff from trunk when no file scope is named. Exclude tests, generated files, and vendored code. |
 

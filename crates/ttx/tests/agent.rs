@@ -7,8 +7,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hyper_util::rt::TokioIo;
+use tonic::transport::Endpoint;
+use ttx_api::v1::{Grant, ListGrantsRequest, ttxd_client::TtxdClient};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
@@ -101,6 +104,37 @@ fn run_in(
         .expect("ttx run")
 }
 
+fn listed_grant(daemon: &common::Daemon, name: &str) -> Grant {
+    let path = daemon.socket.clone();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(async {
+            let channel = Endpoint::from_static("http://ttxd")
+                .timeout(Duration::from_secs(3))
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let path = path.clone();
+                    async move {
+                        tokio::net::UnixStream::connect(path)
+                            .await
+                            .map(TokioIo::new)
+                    }
+                }))
+                .await
+                .expect("connect to the test daemon");
+            TtxdClient::new(channel)
+                .list_grants(ListGrantsRequest {})
+                .await
+                .expect("list grants")
+                .into_inner()
+                .grants
+                .into_iter()
+                .find(|grant| grant.principal == common::principal(name))
+                .expect("issued grant")
+        })
+}
+
 #[test]
 #[ignore = "uses mapped root in an isolated user and PID namespace to issue grants"]
 fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
@@ -140,18 +174,7 @@ fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
         String::from_utf8_lossy(&failure.stderr)
     );
 
-    let listed = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .arg("grants")
-        .env("TTX_SOCKET", &daemon.socket)
-        .output()
-        .expect("list grants");
-    assert!(listed.status.success());
-    let output = String::from_utf8(listed.stdout).expect("list output");
-    let grant = output
-        .lines()
-        .find(|line| line.contains("write-failure"))
-        .expect("issued grant");
-    assert!(grant.contains(" revoked "), "{grant}");
+    assert!(listed_grant(&daemon, "write-failure").revoked);
     assert!(
         std::fs::read_dir(runtime.join("ttx"))
             .expect("queue directory")
@@ -167,6 +190,13 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     let daemon = common::daemon(tmp.path(), "preissued");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
     command.args(["shell", "--agent", "--grant", "proxy-lifetime"]);
+    let now_ns = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    };
+    let before = now_ns();
     let (child, id) = launch_agent(
         command,
         &tmp.path().join("spool"),
@@ -189,6 +219,14 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     assert_eq!(
         file.metadata().expect("token file").permissions().mode() & 0o777,
         0o600
+    );
+    let issued = listed_grant(&daemon, "proxy-lifetime");
+    assert!(!issued.revoked);
+    assert_eq!(issued.proxy_pid, child.0.id());
+    assert_eq!(issued.bits, "x");
+    let lifetime = Duration::from_secs(86_400).as_nanos();
+    assert!(
+        (before + lifetime..=now_ns() + lifetime).contains(&u128::from(issued.expires_unix_ns))
     );
     let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["run", &id, "--", "/bin/true"])
@@ -217,18 +255,9 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     };
     assert!(status.success(), "agent exited with {status}");
     assert!(!file.exists());
-    let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .arg("grants")
-        .env("TTX_SOCKET", &daemon.socket)
-        .output()
-        .expect("list grants");
-    assert!(output.status.success());
-    let output = String::from_utf8(output.stdout).expect("grant list");
-    assert!(
-        output
-            .lines()
-            .any(|line| line.contains("proxy-lifetime") && line.contains(" revoked "))
-    );
+    let revoked = listed_grant(&daemon, "proxy-lifetime");
+    assert!(revoked.revoked);
+    assert_eq!(revoked.id, issued.id);
 }
 
 #[test]
