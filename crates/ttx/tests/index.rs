@@ -44,6 +44,39 @@ fn ttx(args: &[&str]) -> String {
 }
 
 #[test]
+fn index_reports_unchanged_and_failed_recordings_separately() {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = tempfile::tempdir().expect("fixture");
+    let source = fixture.path().join("recordings");
+    let db = fixture.path().join("index.sqlite");
+    fs::create_dir_all(source.join(Id::from_u128(1).to_string())).expect("valid recording");
+    fs::create_dir(source.join(OsStr::from_bytes(b"invalid-\xff")))
+        .expect("invalid recording name");
+
+    for expected in [
+        "indexed 1 terminals, 0 unchanged",
+        "indexed 0 terminals, 1 unchanged",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .args(["index", "--db"])
+            .arg(&db)
+            .arg(&source)
+            .output()
+            .expect("run index");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("{expected}, 1 failed")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("terminal directory name"), "{stderr}");
+    }
+}
+
+#[test]
 fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
     use std::fs;
 

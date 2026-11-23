@@ -1648,6 +1648,42 @@ pub(crate) fn host_facts(host: &Path) -> Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_retries_an_owed_scrub_for_an_already_deleted_recording() {
+        const CHILD: &str = "TTX_TEST_FORGET_INDEX_CHILD";
+        const TERMINAL: &str = "synthetic";
+        if std::env::var_os(CHILD).is_none() {
+            let state = tempfile::tempdir().expect("state directory");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "ingest::tests::forget_retries_an_owed_scrub_for_an_already_deleted_recording",
+                ])
+                .env(CHILD, "1")
+                .env("XDG_STATE_HOME", state.path())
+                .output()
+                .expect("run forget with isolated state");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        assert!(!forget(TERMINAL).expect("default index is absent"));
+        let db = default_db().expect("default index path");
+        let mut idx = open(&db).expect("default index");
+        assert!(forget(TERMINAL).expect("first deletion"));
+        assert!(!idx.scrub_pending().expect("first deletion was scrubbed"));
+        assert!(
+            idx.forget("owed")
+                .expect("deletion before a previous scrub failed")
+        );
+        assert!(!forget("owed").expect("repeat deletion still scrubs"));
+        assert!(!idx.scrub_pending().expect("previous deletion was scrubbed"));
+    }
     use ttx_index::COMMAND_SCREEN;
 
     #[test]
