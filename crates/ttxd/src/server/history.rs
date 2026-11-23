@@ -361,11 +361,7 @@ pub(super) fn live_recording_keys(data: &Path) -> Vec<String> {
         .into_iter()
         .map(|id| id.to_string())
         .collect();
-    let owned = data.join("owned");
-    if !no_links(data, &owned) {
-        return keys;
-    }
-    for (kind, root) in [("owned", owned), ("runs", data.join("runs"))] {
+    for (kind, root) in [("owned", data.join("owned")), ("runs", data.join("runs"))] {
         if !no_links(data, &root) {
             continue;
         }
@@ -1199,5 +1195,18 @@ exec /bin/cat "$index/reply"
             assert!(!result.hits[0].replay_requires_root);
             assert_eq!(result.hits[1].recording, other);
         });
+    }
+
+    #[test]
+    fn a_linked_owned_directory_does_not_hide_real_runs() {
+        let root = tempfile::tempdir().expect("temporary store");
+        let data = root.path().join("store");
+        let id = Id::from_u128(1);
+        let run = format!("runs/1000/{id}");
+        std::fs::create_dir_all(data.join(&run)).expect("real run");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join(format!("1000/{id}"))).expect("external directory");
+        std::os::unix::fs::symlink(&elsewhere, data.join("owned")).expect("owned link");
+        assert_eq!(live_recording_keys(&data), [run]);
     }
 }
