@@ -153,9 +153,9 @@ impl Reader {
     }
 
     /// Opens a segment and begins reading at `offset`, which must be a frame
-    /// boundary from an [`Index`] checkpoint. An offset that lands mid-frame
-    /// surfaces as a checksum or truncation error on the next frame, never as
-    /// a wrong read. Offsets below the header are clamped to the first frame.
+    /// boundary from an [`Index`] checkpoint. Frame checksums do not establish
+    /// whether an arbitrary offset is a frame boundary. Offsets below the
+    /// header are clamped to the first frame.
     pub fn open_at(path: &Path, offset: u64) -> Result<Reader, ReadError> {
         Self::open_bounded_at(path, offset, u64::MAX)
     }
@@ -309,6 +309,67 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    #[test]
+    fn descriptor_writer_rejects_an_existing_segment_without_changing_it() {
+        let mut file = tempfile::tempfile().expect("segment file");
+        file.write_all(b"original contents").expect("seed file");
+        let err = Writer::from_file(file.try_clone().expect("clone"), Id::now())
+            .expect_err("reject a nonempty file");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        file.rewind().expect("rewind");
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).expect("contents");
+        assert_eq!(contents, b"original contents");
+    }
+
+    #[test]
+    fn the_frame_limit_is_inclusive_and_an_oversized_append_keeps_position() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("oversized-append.seg");
+        let mut writer = Writer::create(&path, Id::now()).expect("segment");
+        let oversize = vec![0; MAX_FRAME_LEN as usize + 1];
+        let err = writer
+            .append(&oversize)
+            .expect_err("reject oversized frame");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(writer.position(), HEADER_LEN);
+        let max_size = &oversize[..MAX_FRAME_LEN as usize];
+        writer.append(max_size).expect("append the largest frame");
+        writer.flush().expect("flush");
+        let mut reader = Reader::open(&path).expect("segment");
+        let frame = reader.next().expect("frame").expect("valid frame");
+        assert!(frame == max_size, "the largest frame must round-trip");
+        assert!(reader.next().is_none());
+    }
+
+    #[test]
+    fn partial_reads_retry_interruptions_and_preserve_permanent_errors() {
+        struct ScriptedReads<'a>(&'a mut dyn Iterator<Item = Result<&'static [u8], io::ErrorKind>>);
+
+        impl Read for ScriptedReads<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let bytes = self.0.next().unwrap_or(Ok(b""))?;
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+
+        let mut reads = [
+            Err(io::ErrorKind::Interrupted),
+            Ok(b"a".as_slice()),
+            Ok(b"b".as_slice()),
+            Err(io::ErrorKind::PermissionDenied),
+        ]
+        .into_iter();
+        let mut reader = ScriptedReads(&mut reads);
+        let mut buf = [0; 2];
+        assert_eq!(read_fully(&mut reader, &mut buf).expect("complete read"), 2);
+        assert_eq!(&buf, b"ab");
+        let err = read_fully(&mut reader, &mut buf).expect_err("permanent error");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(matches!(truncated(err, 0), ReadError::Io(_)));
+    }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ttx-log-test-{}", std::process::id()));
@@ -527,6 +588,33 @@ mod tests {
         let path = temp_path("foreign.seg");
         fs::write(&path, b"not a segment at all").unwrap();
         assert!(matches!(Reader::open(&path), Err(ReadError::BadMagic)));
+    }
+
+    #[test]
+    fn header_validation_distinguishes_short_magic_and_io_errors() {
+        assert!(matches!(
+            read_header(&mut &b"TTX"[..]),
+            Err(ReadError::BadMagic)
+        ));
+        let mut unreadable = FailingReader(io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            read_header(&mut unreadable),
+            Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let mut header = Writer::header(Id::from_u128(1));
+        header[6..8].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        assert!(matches!(
+            read_header(&mut header.as_slice()),
+            Err(ReadError::UnsupportedVersion(version)) if version == VERSION + 1
+        ));
+    }
+
+    struct FailingReader(io::ErrorKind);
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
     }
 
     #[test]
