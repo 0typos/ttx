@@ -1336,6 +1336,40 @@ mod tests {
     }
 
     #[test]
+    fn mirroring_leaves_a_private_recording_to_its_owner() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let spool = temp.path().join("spool");
+        let id = Id::now().to_string();
+        let source = spool.join(&id);
+        fs::create_dir_all(&source).expect("source directory");
+        fs::write(source.join("a.seg"), b"recorded").expect("segment");
+        for marker in [PRIVATE_OWNER, PRIVATE_OWNER_TEMP] {
+            let store = temp.path().join(marker);
+            let target = store.join(&id);
+            fs::create_dir_all(&target).expect("destination directory");
+            fs::write(target.join(marker), b"").expect("owner marker");
+            let out = mirror(&spool, &store, me(), u64::MAX, u64::MAX).expect("mirror");
+            assert_eq!(out.bytes, 0, "{marker}");
+            assert!(!target.join("a.seg").exists());
+        }
+    }
+
+    #[test]
+    fn an_append_checks_source_ownership_and_length_before_copying() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::write(&source, b"prefix").expect("source");
+        fs::write(&destination, b"prefix").expect("destination");
+        let append =
+            |uid| append_growth(File::open(&source).expect("source"), &destination, uid, 64);
+        assert!(append(me() + 1).is_err());
+        assert_eq!(append(me()).expect("already copied"), 0);
+        fs::write(&destination, b"prefix and tail").expect("longer destination");
+        assert_eq!(append(me()).unwrap_err().to_string(), "shrank in the spool");
+    }
+
+    #[test]
     fn a_live_proxys_spool_is_mirrored_from_its_root() {
         use std::process::{Command, Stdio};
 
