@@ -485,6 +485,7 @@ mod tests {
         for _ in 0..2 {
             let mut log = TextLog::open(dir.path(), "t");
             log.chunks(&replay, true).expect("backfill");
+            log.chunks(&replay, true).expect("resume the same backfill");
             log.sync().expect("sync");
         }
         let expired = TextLog::open(dir.path(), "t");
@@ -510,6 +511,23 @@ mod tests {
         log.chunks(&chunks, false).expect("its whole list, later");
         log.sync().expect("sync");
         assert_eq!(TextLog::open(dir.path(), "t").chunks, chunks, "each once");
+        let archive = fs::read_dir(dir.path())
+            .expect("archive directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "seg"))
+            .expect("archive segment");
+        let ordinals: Vec<_> = Reader::open(&archive)
+            .expect("read archive")
+            .map(|payload| {
+                let frame = ttx_frame::decode(&payload.expect("chunk frame")).expect("chunk");
+                let Some(Body::Chunk(chunk)) = frame.body else {
+                    panic!("archive frame must be a chunk");
+                };
+                chunk.ordinal
+            })
+            .collect();
+        assert_eq!(ordinals, [0, 1, 2, 0, 1]);
 
         // A replay after a restart: frame 1 is before the last logged cut
         // frame and is skipped; frame 2 is the seam, logged again.
@@ -573,15 +591,35 @@ mod tests {
     fn frozen_records_are_the_last_logged_of_expired_segments() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (old, kept) = (Id::from_u128(1), Id::from_u128(2));
+        let submission = |segment, offset, text: &str| Submission {
+            id: Id::from_u128(u128::from(offset)),
+            at: Coord {
+                segment,
+                offset,
+                byte: 3,
+            },
+            unix_ns: offset + 1,
+            text: Some(text.into()),
+            principal: Some("builder".into()),
+        };
+        let submitted = submission(old, 21, "make");
+        let updated = submission(old, 21, "make all");
         let mut log = TextLog::open(dir.path(), "t");
-        log.records(&[], &[command(old, 1, "make"), command(kept, 5, "ls")])
-            .expect("records");
+        log.records(
+            &[submitted, submission(kept, 42, "ls")],
+            &[command(old, 1, "make"), command(kept, 5, "ls")],
+        )
+        .expect("records");
         // Changed: logged again, and the last one holds.
-        log.records(&[], &[command(old, 1, "make all")])
-            .expect("again");
+        log.records(
+            std::slice::from_ref(&updated),
+            &[command(old, 1, "make all")],
+        )
+        .expect("again");
         log.sync().expect("sync");
         let log = TextLog::open(dir.path(), "t");
-        let (_, cmds) = log.frozen(&[old]);
+        let (submissions, cmds) = log.frozen(&[old]);
+        assert_eq!(submissions, [updated]);
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].text.as_deref(), Some("make all"));
     }
