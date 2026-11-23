@@ -54,19 +54,26 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        let high = usize::from(byte >> 4);
+        let low = usize::from(byte & 0xf);
+        text.push(char::from(DIGITS[high]));
+        text.push(char::from(DIGITS[low]));
+    }
+    text
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    text.len()
-        .is_multiple_of(2)
-        .then(|| {
-            (0..text.len())
-                .step_by(2)
-                .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
-                .collect()
-        })
-        .flatten()
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
 }
 
 /// A registered security key.
@@ -604,6 +611,37 @@ mod tests {
     const ORIGIN: &str = "https://ttx.example.net";
 
     #[test]
+    fn hexadecimal_storage_uses_two_lowercase_digits_per_byte() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let stored = hex(&bytes);
+        assert_eq!(
+            stored,
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(unhex(&stored), Some(bytes));
+        assert_eq!(unhex("0"), None);
+        assert_eq!(unhex("é"), None);
+    }
+
+    #[test]
+    fn passkey_names_allow_digits_and_nonleading_dashes() {
+        assert!(named("key-2"));
+        assert!(named("2"));
+        assert!(!named("-key2"));
+    }
+
+    #[test]
+    fn ceremony_clock_uses_elapsed_time_since_start() {
+        let mut site = Verifier::new(ORIGIN).expect("verifier");
+        let elapsed = Duration::from_secs(750);
+        site.started = std::time::Instant::now() - elapsed;
+        assert!(site.clock() >= elapsed.as_secs());
+    }
+
+    #[test]
     fn a_key_enrols_and_signs_in_only_for_this_site_and_a_fresh_challenge_of_the_right_kind() {
         let site = Verifier::new(ORIGIN).expect("verifier");
         let key = Key::new();
@@ -619,6 +657,29 @@ mod tests {
         let passkey = enrol(&made, ORIGIN, site.host(), UP | AT).expect("enrolled");
         assert_eq!(passkey.id, key.id);
         assert_eq!(passkey.key, key.point());
+
+        let said = client("webauthn.create", &made, ORIGIN);
+        let whole = key.created(site.host(), UP | AT);
+        let cose = whole.len() - 77;
+        for at in [cose, cose + 42] {
+            let mut malformed = whole.clone();
+            malformed[at] ^= 1;
+            assert!(
+                site.enrolled("yubikey", Scope::Manage, &said, &malformed)
+                    .is_none()
+            );
+        }
+        let mut extended = whole;
+        extended.push(0xa0); // An empty extension map.
+        assert!(
+            site.enrolled("yubikey", Scope::Manage, &said, &extended)
+                .is_none()
+        );
+        extended[32] |= ED;
+        assert!(
+            site.enrolled("yubikey", Scope::Manage, &said, &extended)
+                .is_some()
+        );
 
         // Another site's page, another site's key data, a challenge for signing in, no
         // user present, a key that syncs elsewhere, and a name that is no file name.
@@ -687,6 +748,19 @@ mod tests {
         assert_eq!(site.signed_in(&passkey, &said, &tampered, &signed), None);
         let stranger = Key::new().sign(&data, &said);
         assert_eq!(site.signed_in(&passkey, &said, &data, &stranger), None);
+        let mut extended = key.data(site.host(), UP);
+        extended.push(0xa0);
+        assert_eq!(
+            site.signed_in(&passkey, &said, &extended, &key.sign(&extended, &said)),
+            None
+        );
+        extended[32] |= ED;
+        let extended_client = client("webauthn.get", &fresh(), ORIGIN);
+        let extended_signature = key.sign(&extended, &extended_client);
+        assert_eq!(
+            site.signed_in(&passkey, &extended_client, &extended, &extended_signature),
+            Some(false)
+        );
         let later = site.clock() + CHALLENGE;
         assert_eq!(
             site.signed_in_at(&passkey, &said, &data, &signed, later),
@@ -698,6 +772,28 @@ mod tests {
         // Another dashboard, or this one after a restart, did not issue it.
         let restarted = Verifier::new(ORIGIN).expect("verifier");
         assert_eq!(restarted.signed_in(&passkey, &said, &data, &signed), None);
+    }
+
+    #[test]
+    fn successful_sign_in_discards_spent_challenges_at_expiration() {
+        let site = Verifier::new(ORIGIN).expect("verifier");
+        let key = Key::new();
+        let passkey = Passkey {
+            name: "key".into(),
+            id: key.id.clone(),
+            key: key.point().to_vec(),
+            scope: Scope::Monitor,
+            created: 0,
+        };
+        let sign_at = |at| {
+            let challenge = site.challenge_at(For::SigningIn, at).expect("challenge");
+            let said = client("webauthn.get", &challenge, ORIGIN);
+            let auth = key.data(site.host(), UP);
+            site.signed_in_at(&passkey, &said, &auth, &key.sign(&auth, &said), at)
+        };
+        assert_eq!(sign_at(0), Some(false));
+        assert_eq!(sign_at(CHALLENGE), Some(false));
+        assert_eq!(site.used.lock().expect("spent challenges").len(), 1);
     }
 
     #[test]
@@ -719,6 +815,86 @@ mod tests {
             assert_eq!(Store::read(&path, now).is_some(), valid, "{created}");
             assert_eq!(path.exists(), valid, "{created}");
         }
+    }
+
+    #[test]
+    fn a_store_requires_directories_owned_and_writable_only_by_the_daemon() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().expect("state");
+        let host = state.path().join("unsafe");
+        fs::write(&host, "existing file").expect("file in place of host directory");
+        assert!(Store::open(state.path(), "unsafe").is_err());
+        fs::remove_file(&host).expect("remove file");
+        fs::create_dir(&host).expect("host directory");
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o770)).expect("permissions");
+        assert!(Store::open(state.path(), "unsafe").is_err());
+    }
+
+    #[test]
+    fn a_store_rejects_a_directory_owned_by_another_uid() {
+        let proc = Path::new("/proc");
+        let owner = proc.metadata().expect("proc directory").uid();
+        // SAFETY: geteuid has no preconditions.
+        if owner != unsafe { libc::geteuid() } {
+            let error = Store::open(proc, "self").err().expect("foreign owner");
+            assert_eq!(error.to_string(), "/proc is not a directory of ours");
+        }
+    }
+
+    #[test]
+    fn beginning_an_existing_session_preserves_its_scope_and_label() {
+        let state = tempfile::tempdir().expect("state");
+        let store = Store::open(state.path(), "site").expect("store");
+        let label = format!("name\n{}", "é".repeat(80));
+        store
+            .begin(b"token", Scope::Monitor, &label)
+            .expect("begin");
+        store
+            .begin(b"token", Scope::Manage, "new label")
+            .expect("repeat begin");
+        let session = store.sessions_now().pop().expect("session");
+        assert_eq!(session.scope, Scope::Monitor);
+        assert_eq!(session.how, format!("name{}", "é".repeat(76)));
+
+        store.end(b"token");
+        fs::remove_dir(store.sessions()).expect("remove session directory");
+        let error = store
+            .begin(b"other", Scope::Monitor, "new label")
+            .expect_err("missing session directory");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn session_use_updates_last_seen_after_a_minute() {
+        let state = tempfile::tempdir().expect("state");
+        let store = Store::open(state.path(), "site").expect("store");
+        let (path, hash) = store.file(b"token");
+        let at = now();
+        let file = File::create(&path).expect("session");
+        writeln!(&file, "hash {hash}\nscope monitor\ncreated {}", at - 120).expect("write session");
+        let recent = UNIX_EPOCH + Duration::from_secs(at - 10);
+        file.set_modified(recent)
+            .expect("set fresh modification time");
+        assert_eq!(store.scope(b"token"), Some(Scope::Monitor));
+        assert_eq!(
+            file.metadata()
+                .expect("session")
+                .modified()
+                .expect("modified"),
+            recent
+        );
+
+        let old = UNIX_EPOCH + Duration::from_secs(at - 90);
+        file.set_modified(old).expect("set old modification time");
+        assert_eq!(store.scope(b"token"), Some(Scope::Monitor));
+        assert!(
+            file.metadata()
+                .expect("session")
+                .modified()
+                .expect("modified")
+                >= UNIX_EPOCH + Duration::from_secs(at)
+        );
     }
 
     #[test]
