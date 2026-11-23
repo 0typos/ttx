@@ -2114,8 +2114,10 @@ impl Drop for PinsLock {
 /// Take a lock outside bpffs, which holds only BPF objects.
 fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<PinsLock> {
     std::fs::create_dir_all(lock_dir).with_context(|| format!("create {}", lock_dir.display()))?;
-    // `/sys/fs/bpf/ttx` and `/sys/fs/bpf/ttx/` are one directory.
-    let pins: PathBuf = pins.components().collect();
+    std::fs::create_dir_all(pins).with_context(|| format!("create {}", pins.display()))?;
+    let pins = pins
+        .canonicalize()
+        .with_context(|| format!("resolve {}", pins.display()))?;
     let key = ttx_bpf::loader::object_id(pins.as_os_str().as_encoded_bytes());
     let path = lock_dir.join(format!("pins-{key:016x}.lock"));
     // Root's alone: anyone able to open it could hold the lock and keep the
@@ -2249,19 +2251,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_stop_reads_both_counter_formats() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(CLEAN_STOP);
+        assert_eq!(read_counters(&path), None);
+        for (text, expected) in [
+            ("7 11\n", Some((7, 11, 0))),
+            ("13\t17 19\n", Some((13, 17, 19))),
+            ("7", None),
+            ("7 11 broken", None),
+            ("7 11 19 extra", None),
+        ] {
+            fs::write(&path, text).expect("write counters");
+            assert_eq!(read_counters(&path), expected);
+        }
+    }
+
+    #[test]
+    fn ring_readiness_distinguishes_bytes_from_a_closed_writer() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, mut writer) = UnixStream::pair().expect("socket pair");
+        let fd = reader.as_raw_fd();
+        assert!(!ring_pending(fd).expect("empty descriptor"));
+        writer.write_all(b"x").expect("write");
+        assert!(ring_pending(fd).expect("readable descriptor"));
+        reader.read_exact(&mut [0]).expect("read");
+        drop(writer);
+        let error = ring_pending(fd).expect_err("closed writer");
+        assert_eq!(error.to_string(), "capture ring poll failed");
+    }
+
+    #[test]
     fn a_second_daemon_on_the_same_pin_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+
         let tmp = tempfile::tempdir().expect("tempdir");
-        let pins = Path::new("/sys/fs/bpf/ttx");
-        let first = lock_pins(tmp.path(), pins).expect("first");
-        let err = lock_pins(tmp.path(), pins).expect_err("second");
+        let locks = tmp.path().join("locks");
+        let pins = tmp.path().join("pins");
+        fs::create_dir(&pins).expect("pin directory");
+        let first = lock_pins(&locks, &pins).expect("first");
+        let err = lock_pins(&locks, &pins).expect_err("second");
         assert!(format!("{err:#}").contains("another ttxd"));
         // Another pin directory is another lock.
-        lock_pins(tmp.path(), Path::new("/sys/fs/bpf/other")).expect("other");
-        // The same directory spelled with a trailing slash is the same lock.
-        assert!(lock_pins(tmp.path(), Path::new("/sys/fs/bpf/ttx/")).is_err());
+        lock_pins(&locks, &tmp.path().join("other")).expect("other");
+        assert!(lock_pins(&locks, &pins.join("")).is_err());
+        let alias = tmp.path().join("alias");
+        symlink(&pins, &alias).expect("alias");
+        let err = lock_pins(&locks, &alias).expect_err("same directory through an alias");
+        assert!(format!("{err:#}").contains("another ttxd"));
         let inherited = first.0.try_clone().expect("child's descriptor");
         drop(first);
-        lock_pins(tmp.path(), pins).expect("free again");
+        lock_pins(&locks, &alias).expect("free again");
         drop(inherited);
     }
 }
