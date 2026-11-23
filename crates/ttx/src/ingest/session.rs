@@ -241,9 +241,9 @@ impl Session {
             }
             self.torn = false;
             self.last_segment = Some(segment);
+            self.at = Some((seg.clone(), reader.offset()));
             loop {
                 let frame_at = reader.offset();
-                self.at = Some((seg.clone(), frame_at));
                 let Some(payload) = reader.next() else { break };
                 // A torn tail (a writer still running, or a crash) ends this
                 // segment's usable frames, not the run; what follows starts
@@ -258,7 +258,8 @@ impl Session {
                         break;
                     }
                 };
-                self.at = Some((seg.clone(), reader.offset()));
+                let (_, next_offset) = self.at.as_mut().expect("the segment cursor is set");
+                *next_offset = reader.offset();
                 let Ok(frame) = ttx_frame::decode(&payload) else {
                     self.evidence_gap();
                     continue;
