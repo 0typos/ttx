@@ -847,6 +847,7 @@ mod tests {
         };
         assert_eq!(status, 7 << 8);
         assert_eq!(reap(pid), None);
+        assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     }
 
     #[test]
