@@ -25,7 +25,7 @@ use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_NOEXIST},
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
-        bpf_probe_read_kernel_buf, bpf_probe_read_user, bpf_probe_read_user_buf, generated,
+        bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
     },
     macros::{fentry, fexit, map, tracepoint},
     maps::{Array, HashMap, PerCpuArray, RingBuf},
@@ -185,7 +185,9 @@ fn kread<T: Copy>(base: *const u8, offset: usize, default: T) -> T {
     if base.is_null() {
         return default;
     }
-    unsafe { bpf_probe_read_kernel(base.add(offset).cast::<T>()) }.unwrap_or(default)
+    // The probe helper checks the kernel address before reading it.
+    let address = base.wrapping_add(offset).cast::<T>();
+    unsafe { bpf_probe_read_kernel(address) }.unwrap_or(default)
 }
 
 /// Init-namespace number of `signal_struct.pids[which]`: the `struct pid`
@@ -660,7 +662,7 @@ fn send_out(out: &Out, buf: *const u8, offset: u64, n: u64) {
         let len = (n - done).min(LARGE as u64) as u32;
         if !send_one(
             out,
-            unsafe { buf.add(done as usize) },
+            buf.wrapping_add(done as usize),
             offset + done,
             len,
             true,
@@ -700,22 +702,23 @@ fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32, us
         return false;
     };
     let slot: *mut OutEvent<N> = entry.as_mut_ptr();
-    unsafe {
+    let read = unsafe {
         out_header(&raw mut (*slot).header, out, offset, len, 0);
-        let data = (&raw mut (*slot).data).cast::<u8>();
-        let dst = core::slice::from_raw_parts_mut(data, len as usize);
-        let read = if user {
-            bpf_probe_read_user_buf(src, dst)
+        // The helper initializes the reserved bytes. Their storage is still raw.
+        let dst = (&raw mut (*slot).data).cast();
+        if user {
+            generated::bpf_probe_read_user(dst, len, src.cast())
         } else {
-            bpf_probe_read_kernel_buf(src, dst)
-        };
-        if read.is_err() {
-            entry.discard(0);
-            return false;
+            generated::bpf_probe_read_kernel(dst, len, src.cast())
         }
+    };
+    if read == 0 {
+        entry.submit(0);
+        true
+    } else {
+        entry.discard(0);
+        false
     }
-    entry.submit(0);
-    true
 }
 
 /// Every field of an output event's header.
@@ -872,7 +875,7 @@ fn send_spliced(out: &Out, pipe: *const u8, from: u32) {
         if i == head || at >= end {
             break;
         }
-        let b = unsafe { bufs.add((i & mask) as usize * size) };
+        let b = bufs.wrapping_add((i & mask) as usize * size);
         i = i.wrapping_add(1);
         let len = u64::from(kread(b, off(&OFF_PBUF_LEN), 0u32));
         let page: u64 = kread(b, off(&OFF_PBUF_PAGE), 0u64);
@@ -1078,9 +1081,8 @@ fn emit<const N: usize>(m: &Meta, src: *const u8, seq: u32, len: u32) -> bool {
         (&raw mut (*h).cols).write(m.cols);
         generated::bpf_get_current_comm((&raw mut (*h).comm).cast(), 16);
 
-        let data = (&raw mut (*slot).data).cast::<u8>();
-        let dst = core::slice::from_raw_parts_mut(data, len as usize);
-        if bpf_probe_read_kernel_buf(src, dst).is_err() {
+        let dst = (&raw mut (*slot).data).cast();
+        if generated::bpf_probe_read_kernel(dst, len, src.cast()) != 0 {
             stat(STAT_BYTE_READ_ERR);
             entry.discard(0);
             return false;
@@ -1206,7 +1208,7 @@ fn capture_write(m: Meta, buf: *const u8, total: u64) {
         } else {
             remaining
         };
-        let src = unsafe { buf.add(offset as usize) };
+        let src = buf.wrapping_add(offset as usize);
         let ok = if len <= SMALL as u32 {
             emit::<SMALL>(&m, src, seq, len)
         } else if len <= MID as u32 {
@@ -1484,9 +1486,8 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
         let facts = (&raw mut (*h).stdio).cast::<StdioFact>();
         fill_fact(m.stdio[0] as usize as *const u8, facts);
         fill_fact(m.stdio[1] as usize as *const u8, facts.add(1));
-        let data = (&raw mut (*slot).data).cast::<u8>();
-        let dst = core::slice::from_raw_parts_mut(data, len as usize);
-        if bpf_probe_read_user_buf(src, dst).is_err() {
+        let dst = (&raw mut (*slot).data).cast();
+        if generated::bpf_probe_read_user(dst, len, src.cast()) != 0 {
             entry.discard(0);
             return false;
         }
