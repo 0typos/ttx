@@ -1059,13 +1059,9 @@ fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {
 }
 
 fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
-    let data = MapData::from_pin(pins.join(name)).map_err(|e| LoadError::Map(name, e))?;
-    Ok(match name {
-        "STATS" => Map::PerCpuArray(data),
-        SETTINGS_MAP | PRIVACY_STOP_MAP => Map::Array(data),
-        UNTRACKED_MAP | OWNERS_MAP | DARK_TASKS_MAP | PRIVATE_TASKS_MAP => Map::HashMap(data),
-        _ => Map::RingBuf(data),
-    })
+    MapData::from_pin(pins.join(name))
+        .and_then(Map::from_map_data)
+        .map_err(|error| LoadError::Map(name, error))
 }
 
 fn pinned_ring(pins: &Path, name: &'static str) -> Result<RingBuf<MapData>, LoadError> {
@@ -1075,6 +1071,20 @@ fn pinned_ring(pins: &Path, name: &'static str) -> Result<RingBuf<MapData>, Load
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_levels_use_the_configured_names() {
+        for (name, level) in [
+            ("shells", Level::Shells),
+            ("ptys", Level::Ptys),
+            ("pipes", Level::Pipes),
+        ] {
+            assert_eq!(level.name(), name);
+            assert_eq!(Level::parse(name), Some(level));
+        }
+        assert_eq!(Level::parse("PTYs"), None);
+        assert_eq!(Level::parse(""), None);
+    }
 
     #[test]
     fn every_recording_hook_can_be_attached_again() {
@@ -1110,13 +1120,35 @@ mod tests {
             kallsyms("0000000000000000 D page_offset_base\n0000000000000000 D vmemmap_base\n"),
             None
         );
+        assert_eq!(kallsyms("100 D page_offset_base\n"), None);
+        assert_eq!(
+            kallsyms(
+                "bad-address D page_offset_base\n0 D page_offset_base\n\
+                      100 D page_offset_base\n200 D page_offset_base\n300 D vmemmap_base\n"
+            ),
+            Some((0x100, 0x300))
+        );
     }
 
     #[test]
     fn object_id_distinguishes_objects_and_is_stable() {
-        assert_eq!(object_id(b"abc"), object_id(b"abc"));
-        assert_ne!(object_id(b"abc"), object_id(b"abd"));
-        assert_ne!(object_id(b""), object_id(b"\0"));
+        assert_eq!(object_id(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(object_id(b"abc"), 0xe71f_a219_0541_574b);
+    }
+
+    #[test]
+    #[ignore = "requires permission to create and pin BPF maps in /sys/fs/bpf"]
+    fn a_pinned_array_is_rejected_before_opening_the_byte_ring() {
+        let pins = tempfile::Builder::new()
+            .prefix("ttx_test_")
+            .tempdir_in("/sys/fs/bpf")
+            .expect("test pin directory");
+        let array = Array::<MapData, u64>::create(1, 0).expect("fixture array");
+        array.pin(pins.path().join("BYTES")).expect("pin array");
+        assert!(matches!(
+            Capture::open(pins.path()),
+            Err(LoadError::WrongMapType("BYTES"))
+        ));
     }
 
     #[test]
@@ -1170,5 +1202,21 @@ mod tests {
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(PRIVACY_STOP_MAP), b"").expect("privacy stop");
         assert!(Capture::current_pins(dir.path()));
+        for path in [
+            OWNERS_MAP,
+            ARGS_MAP,
+            OUT_MAP,
+            SETTINGS_MAP,
+            PRIVACY_STOP_MAP,
+        ]
+        .map(|name| dir.path().join(name))
+        .into_iter()
+        .chain([link_pin(dir.path(), OUTPUT_HOOK.0)])
+        .chain(TASK_HOOKS.map(|(hook, _)| link_pin(dir.path(), hook)))
+        {
+            fs::remove_file(&path).expect("remove a current pin");
+            assert!(!Capture::current_pins(dir.path()), "missing {path:?}");
+            fs::write(path, b"").expect("restore pin");
+        }
     }
 }
