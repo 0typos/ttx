@@ -1087,6 +1087,16 @@ mod tests {
     }
 
     #[test]
+    fn capture_starts_at_the_requested_level() {
+        let original = starts_at();
+        for level in [Level::Shells, Level::Ptys, Level::Pipes] {
+            start_at(level);
+            assert_eq!(starts_at(), level);
+        }
+        start_at(original);
+    }
+
+    #[test]
     fn every_recording_hook_can_be_attached_again() {
         let known: Vec<&str> = TRACEPOINTS
             .iter()
@@ -1105,6 +1115,16 @@ mod tests {
         assert!(
             !RECORDING.contains(&"on_exec"),
             "exec marks private processes at every level"
+        );
+        let expected: Vec<_> = TRACEPOINTS
+            .iter()
+            .map(|(name, _, _)| *name)
+            .chain(FENTRIES.iter().chain(&FEXITS).map(|(name, _)| *name))
+            .collect();
+        assert_eq!(programs().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            link_pin(Path::new("/pins"), "on_exec"),
+            Path::new("/pins/link-on_exec")
         );
     }
 
@@ -1156,23 +1176,53 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(!Capture::pins_complete(dir.path()));
         fs::write(dir.path().join("BYTES"), b"").expect("touch");
-        let untracked = dir.path().join(UNTRACKED_MAP);
-        fs::write(&untracked, b"private").expect("untracked state");
-        // The private processes are kept with the private terminals; their hooks are not.
-        let tasks = dir.path().join(PRIVATE_TASKS_MAP);
-        fs::write(&tasks, b"tree").expect("private tasks");
-        let hooks = TASK_HOOKS.map(|(p, _)| link_pin(dir.path(), p));
+        // Replacement keeps privacy state while removing the old hooks.
+        let privacy = [
+            UNTRACKED_MAP,
+            PRIVATE_TASKS_MAP,
+            DARK_TASKS_MAP,
+            PRIVACY_STOP_MAP,
+        ];
+        for name in privacy {
+            fs::write(dir.path().join(name), name).expect("privacy state");
+        }
+        let hooks: Vec<_> = TASK_HOOKS
+            .map(|(name, _)| name)
+            .into_iter()
+            .chain(
+                SPLICE_HOOKS
+                    .into_iter()
+                    .flat_map(|(entry, exit, _)| [entry, exit]),
+            )
+            .map(|name| link_pin(dir.path(), name))
+            .collect();
         for hook in &hooks {
             fs::write(hook, b"").expect("task hook");
         }
         assert!(!Capture::pins_complete(dir.path()));
         Capture::remove_pins(dir.path(), true).expect("prepare replacement");
         assert!(!dir.path().join("BYTES").exists());
-        assert_eq!(fs::read(&untracked).expect("untracked pin"), b"private");
-        assert_eq!(fs::read(&tasks).expect("private tasks pin"), b"tree");
+        for name in privacy {
+            assert_eq!(
+                fs::read(dir.path().join(name)).expect("privacy pin"),
+                name.as_bytes()
+            );
+        }
         assert!(hooks.iter().all(|hook| !hook.exists()));
         Capture::unload(dir.path()).expect("unload");
-        assert!(!untracked.exists() && !tasks.exists());
+        assert!(privacy.iter().all(|name| !dir.path().join(name).exists()));
+    }
+
+    #[test]
+    fn unloading_reports_the_first_pin_it_cannot_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = dir.path().join("BYTES");
+        fs::create_dir(&bytes).expect("invalid pin");
+        assert!(matches!(
+            Capture::unload(dir.path()),
+            Err(LoadError::PinDir(path, error))
+                if path == bytes && error.kind() == io::ErrorKind::IsADirectory
+        ));
     }
 
     #[test]
@@ -1185,6 +1235,10 @@ mod tests {
             fs::write(link_pin(dir.path(), p), b"").expect("touch link");
         }
         assert!(Capture::pins_complete(dir.path()));
+        let link = link_pin(dir.path(), "on_exec");
+        fs::remove_file(&link).expect("remove link");
+        assert!(!Capture::pins_complete(dir.path()));
+        fs::write(link, b"").expect("restore link");
         // A set from before private processes were marked is complete, and not current.
         fs::write(dir.path().join(OWNERS_MAP), b"").expect("owners");
         fs::write(dir.path().join(ARGS_MAP), b"").expect("args");
