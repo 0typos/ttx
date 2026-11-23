@@ -22,7 +22,7 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -301,16 +301,17 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The bytes the store's recordings and host facts hold: cheap to read
-/// beside a pass, and different whenever a terminal has spoken, a process
-/// fact has landed, or a segment has gone.
+/// The stored byte count used to notice growth between full sweeps.
 fn written(data: &Path) -> u64 {
     let mut dirs = recordings(data);
-    dirs.push(data.join("host"));
+    let host = data.join("host");
+    dirs.extend(subdirs(&host));
+    dirs.push(host);
     dirs.iter()
         .filter_map(|dir| fs::read_dir(dir).ok())
         .flatten()
         .filter_map(|entry| entry.ok()?.metadata().ok())
+        .filter(|metadata| metadata.is_file())
         .map(|file| file.len())
         .sum()
 }
@@ -379,7 +380,11 @@ fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
 /// Where a recording's derived text lives: by its directory under the
 /// store, not its id (a spool names its own ids, and may name another's).
 pub fn text_dir(data: &Path, dir: &Path) -> Option<PathBuf> {
-    Some(data.join("text").join(dir.strip_prefix(data).ok()?))
+    let relative = dir.strip_prefix(data).ok()?;
+    relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        .then(|| data.join("text").join(relative))
 }
 
 /// Index one recording.
@@ -469,21 +474,16 @@ fn one(
         ""
     };
     // What a run's commands wrote, in files beside its segments: their changes are changes too.
-    let mut outputs: Vec<String> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            name.ends_with(".out") || (name.ends_with(".expired") && name.contains('-'))
-        })
-        .map(|e| {
-            format!(
-                "{}:{}",
-                e.file_name().to_string_lossy(),
-                e.metadata().map_or(0, |m| m.len())
-            )
+    let mut outputs: Vec<String> = entries
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy();
+            let is_output =
+                name.ends_with(".out") || (name.ends_with(".expired") && name.contains('-'));
+            is_output.then(|| {
+                let size = fs::symlink_metadata(path).map_or(0, |metadata| metadata.len());
+                format!("{name}:{size}")
+            })
         })
         .collect();
     outputs.sort();
@@ -805,6 +805,46 @@ mod tests {
     }
 
     #[test]
+    fn polling_detects_an_append_to_an_existing_host_boot_segment() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let boot = data.path().join("host").join("boot");
+        fs::create_dir_all(&boot).expect("host boot directory");
+        let facts = boot.join("facts.seg");
+        fs::write(&facts, b"initial fact").expect("host segment");
+        let before = written(data.path());
+        let appended = b"new fact";
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&facts)
+            .expect("host segment")
+            .write_all(appended)
+            .expect("append host fact");
+        assert_eq!(written(data.path()), before + appended.len() as u64);
+    }
+
+    #[test]
+    fn derived_text_stays_under_the_store() {
+        let root = Path::new("/store");
+        assert_eq!(
+            text_dir(root, Path::new("/store/owned/1000/recording")),
+            Some(root.join("text/owned/1000/recording"))
+        );
+        assert_eq!(
+            text_dir(root, Path::new("/other/terminals/recording")),
+            None
+        );
+        assert_eq!(
+            text_dir(root, Path::new("/store/../../other/recording")),
+            None
+        );
+        assert_eq!(
+            text_dir(Path::new("store"), Path::new("store/terminals/recording")),
+            Some(PathBuf::from("store/text/terminals/recording"))
+        );
+        assert_eq!(text_dir(Path::new(""), Path::new("/other/recording")), None);
+    }
+
+    #[test]
     fn a_waiting_indexer_is_told_which_recordings_grew_and_not_of_its_own_pass() {
         let data = tempfile::tempdir().expect("tempdir");
         let observed = data.path().join("terminals").join(Id::now().to_string());
@@ -912,6 +952,7 @@ mod tests {
     #[test]
     fn a_runs_commands_are_indexed_overlap_and_survive_its_raw_and_the_index() {
         use ttx_frame::v1::{self, frame::Body};
+        use ttx_log::piped::{Kind, Record};
         // Where every command here sent its output, as the index words it.
         const TO: &str = "stdout: file \"/work/out\" (appending) · stderr: same";
         let data = tempfile::tempdir().expect("tempdir");
@@ -997,28 +1038,14 @@ mod tests {
             w.append(&payload).expect("append");
         }
         w.sync().expect("sync");
-        fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
-        {
-            use ttx_log::piped::{Kind, Record};
-            let kept: Vec<u8> = [
-                Record {
-                    ts_unix_ns: 4 * S,
-                    offset: 0,
-                    kind: Kind::Data,
-                    data: b"\x1b[31mtest result: FAILED\x1b[0m pipedword\n".to_vec(),
-                },
-                Record {
-                    ts_unix_ns: 5 * S,
-                    offset: 39,
-                    kind: Kind::End,
-                    data: Vec::new(),
-                },
-            ]
-            .iter()
-            .flat_map(Record::encode)
-            .collect();
-            fs::write(ttx_log::piped::path(&dir, 77, 0), kept).expect("kept output");
-        }
+        let kept_file = ttx_log::piped::path(&dir, 77, 0);
+        let kept = Record {
+            ts_unix_ns: 4 * S,
+            offset: 0,
+            kind: Kind::Data,
+            data: b"\x1b[31mtest result: FAILED\x1b[0m pipedword\n".to_vec(),
+        };
+        fs::write(&kept_file, kept.encode()).expect("unfinished output");
         let piped_hit = |idx: &Index| {
             idx.search("pipedword", 5)
                 .expect("search")
@@ -1091,16 +1118,30 @@ mod tests {
             ),
         ];
         assert_eq!(rows(&idx), want);
-        // What it wrote is found, and names the command that wrote it.
+        assert!(piped_hit(&idx).is_empty());
+        let end = Record {
+            ts_unix_ns: 5 * S,
+            offset: kept.data.len() as u64,
+            kind: Kind::End,
+            data: Vec::new(),
+        };
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&kept_file)
+            .expect("open output")
+            .write_all(&end.encode())
+            .expect("finish output");
+        // Only the output file changed. The existing index must pick up its ending.
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         let found = vec![(
             "piped".to_owned(),
             text("cargo test"),
             "test result: FAILED [pipedword]".to_owned(),
         )];
         assert_eq!(piped_hit(&idx), found);
+        fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
         // Its file expires while the run's raw stays, and the index is rebuilt: the logged
         // text still answers.
-        let kept_file = ttx_log::piped::path(&dir, 77, 0);
         let kept_bytes = fs::read(&kept_file).expect("kept");
         fs::write(ttx_log::tombstone::expired_marker(&kept_file), "retention").expect("mark");
         fs::remove_file(&kept_file).expect("expire output");
