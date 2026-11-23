@@ -3277,6 +3277,75 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn private_writes_require_credentials_and_a_live_peer_handle() {
+        let mut request = Request::new(());
+        assert_eq!(
+            private_peer(&request).unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        let (server, _client) = UnixStream::pair().expect("peer socket");
+        let cred = server.peer_cred().expect("socket credentials");
+        request.extensions_mut().insert(Peer {
+            cred: Some(cred),
+            pid: None,
+        });
+        let self_pid = std::process::id();
+        assert_eq!(caller(&request).unwrap(), (cred.uid(), self_pid));
+        assert_eq!(
+            private_peer(&request).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let pidfd = |pid: u32| {
+            // SAFETY: pidfd_open takes a process ID and flags.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+            assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
+            // SAFETY: a successful pidfd_open returns a fresh descriptor.
+            unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).unwrap()) }
+        };
+        let handle = Arc::new(pidfd(self_pid));
+        request.extensions_mut().insert(Peer {
+            cred: Some(cred),
+            pid: Some(Arc::clone(&handle)),
+        });
+        let (uid, pid, claimed) = private_peer(&request).expect("original peer");
+        assert_eq!((uid, pid), (cred.uid(), self_pid));
+        assert!(Arc::ptr_eq(&claimed, &handle));
+        require_live_peer(&claimed).expect("peer still alive");
+
+        let mut child = std::process::Command::new("/bin/true")
+            .spawn()
+            .expect("peer process");
+        let retired = pidfd(child.id());
+        assert!(child.wait().expect("reap peer").success());
+        assert_eq!(
+            require_live_peer(&retired).unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn private_spool_errors_have_distinct_statuses() {
+        for (kind, code) in [
+            (
+                io::ErrorKind::PermissionDenied,
+                tonic::Code::PermissionDenied,
+            ),
+            (io::ErrorKind::InvalidInput, tonic::Code::InvalidArgument),
+            (io::ErrorKind::NotFound, tonic::Code::InvalidArgument),
+            (io::ErrorKind::QuotaExceeded, tonic::Code::ResourceExhausted),
+            (io::ErrorKind::StorageFull, tonic::Code::ResourceExhausted),
+            (io::ErrorKind::Other, tonic::Code::Unavailable),
+        ] {
+            let status = private_spool_status(io::Error::new(kind, "synthetic error detail"));
+            assert_eq!(status.code(), code, "{kind:?}");
+            if kind == io::ErrorKind::PermissionDenied {
+                assert_eq!(status.message(), "private spool access refused");
+            }
+        }
+    }
+
     #[test]
     fn user_slots_enforce_both_limits_and_return_capacity_on_drop() {
         use super::UserSlot;
