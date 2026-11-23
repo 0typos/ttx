@@ -768,6 +768,7 @@ mod tests {
             "path\tvalue\nleft\nright\nUnicode: é終"
         );
         assert_eq!(plain("value: é\x1b]0;title\x07\n"), "value: é\n");
+        assert_eq!(plain("\x1b]title\\hidden\x1b\\text\x1b(B\n"), "text\n");
     }
 
     #[test]
