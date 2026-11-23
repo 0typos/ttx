@@ -69,12 +69,13 @@ pub struct Btf {
     tty_driver_pty_type: u16,
 }
 
-fn u32_at(b: &[u8], at: usize) -> Result<u32, BtfError> {
-    let bytes = b
-        .get(at..)
+/// Read one little-endian word at a checked byte offset.
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, BtfError> {
+    let word = bytes
+        .get(offset..)
         .and_then(|rest| rest.first_chunk())
-        .ok_or(BtfError::Truncated(at))?;
-    Ok(u32::from_le_bytes(*bytes))
+        .ok_or(BtfError::Truncated(offset))?;
+    Ok(u32::from_le_bytes(*word))
 }
 
 /// Slice a section using the offset and length relative to the header's end.
@@ -365,18 +366,76 @@ mod tests {
             btf.member_offset("outer", "c"),
             Err(BtfError::NoMember(_, _))
         ));
+        assert!(matches!(btf.struct_size(""), Err(BtfError::NoStruct(_))));
+    }
+
+    #[test]
+    fn member_search_stops_at_the_anonymous_nesting_limit() {
+        let strings = b"\0outer\0field\0";
+        let mut types = Vec::new();
+        for id in 1u32..=6 {
+            let last = id == 6;
+            let words = [
+                u32::from(id == 1),
+                (KIND_STRUCT << 24) | 1,
+                16,
+                if last { 7 } else { 0 },
+                if last { 0 } else { id + 1 },
+                0,
+            ];
+            types.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        }
+        let btf = index_types(&types, strings).expect("nested types");
+        assert!(matches!(
+            btf.member_offset("outer", "field"),
+            Err(BtfError::NoMember(_, _))
+        ));
+    }
+
+    #[test]
+    fn only_a_flagged_member_offset_contains_a_bitfield_width() {
+        let strings = b"\0bits\0large\0field\0";
+        let words: [u32; 12] = [
+            1,
+            (1 << 31) | (KIND_STRUCT << 24) | 1,
+            16,
+            12,
+            0,
+            (5 << 24) | 48,
+            6,
+            (KIND_STRUCT << 24) | 1,
+            (1 << 21) + 4,
+            12,
+            0,
+            1 << 24,
+        ];
+        let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let btf = index_types(&types, strings).expect("member offsets");
+        assert_eq!(btf.member_offset("bits", "field").expect("bit offset"), 6);
+        assert_eq!(
+            btf.member_offset("large", "field").expect("large offset"),
+            1 << 21
+        );
     }
 
     #[test]
     fn the_kernel_enum_supplies_the_pty_driver_type() {
-        let strings = b"\0tty_driver_type\0TTY_DRIVER_TYPE_PTY\0";
-        let words: [u32; 5] = [1, (KIND_ENUM << 24) | 1, 4, 17, 3];
+        let strings = b"\0tty_driver_type\0TTY_DRIVER_TYPE_PTY\0other\0first\0";
+        let mut words: [u32; 9] = [1, (KIND_ENUM << 24) | 3, 4, 43, 2, 37, 7, 17, 3];
         let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         assert_eq!(
             index_types(&types, strings)
                 .expect("enum")
                 .tty_driver_pty_type(),
             3
+        );
+        words[0] = 37;
+        let types: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(
+            index_types(&types, strings)
+                .expect("unrelated enum")
+                .tty_driver_pty_type(),
+            4
         );
     }
 
