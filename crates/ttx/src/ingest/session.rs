@@ -815,6 +815,135 @@ mod tests {
     }
 
     #[test]
+    fn stdio_words_describes_an_unnamed_file_and_a_shared_destination() {
+        let output = v1::Stdio {
+            fd: 1,
+            kind: v1::stdio::Kind::File.into(),
+            append: true,
+            ..v1::Stdio::default()
+        };
+        let error = v1::Stdio {
+            fd: 2,
+            same_as_fd1: true,
+            ..output.clone()
+        };
+        assert_eq!(
+            stdio_words(&[output, error]).as_deref(),
+            Some("stdout: file (appending) · stderr: same")
+        );
+    }
+
+    #[test]
+    fn a_missing_resume_segment_does_not_replay_retained_older_bytes() {
+        let root = tempfile::tempdir().expect("recording directory");
+        let segment = |id, bytes: &[u8]| {
+            let path = root.path().join(format!("{id}.seg"));
+            let mut writer = ttx_log::Writer::create(&path, Id::from_u128(id)).expect("segment");
+            let output = v1::Frame {
+                body: Some(Body::Output(v1::Output {
+                    data: bytes.to_vec(),
+                    ..v1::Output::default()
+                })),
+                ..v1::Frame::default()
+            };
+            writer.append(&ttx_frame::encode(&output)).expect("output");
+            writer.sync().expect("sync");
+            path
+        };
+        let first = segment(1, b"earlier\r\n");
+        let expired = segment(2, b"expiring\r\n");
+        let next = segment(3, b"newer\r\n");
+        let mut session = Session::new(&Id::from_u128(1).to_string()).expect("session");
+        session
+            .feed(&[first.clone(), expired.clone()], &[], &[])
+            .expect("first pass");
+        fs::remove_file(expired).expect("expire the last read segment");
+        session
+            .feed(&[first, next], &[Id::from_u128(2)], &[])
+            .expect("expired resume point");
+
+        let text = session.finish(&[]).expect("finish").chunks;
+        for word in ["earlier", "newer"] {
+            let count: usize = text
+                .iter()
+                .map(|(_, text)| text.matches(word).count())
+                .sum();
+            assert_eq!(count, 1, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_run_indexes_each_destination_once_it_has_ended() {
+        use std::io::Write;
+        use ttx_log::piped::{self, Kind, Record};
+
+        let run = tempfile::tempdir().expect("run directory");
+        let id = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let mut session = Session::keyed(&format!("runs/{id}"), &id).expect("run session");
+        let at = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .expect("time")
+            .as_nanos() as u64;
+        let stdio = [1, 2]
+            .into_iter()
+            .map(|fd| v1::Stdio {
+                fd,
+                kind: v1::stdio::Kind::Pipe.into(),
+                ..v1::Stdio::default()
+            })
+            .collect();
+        let args = v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 0,
+                unix_ns: at,
+            }),
+            body: Some(Body::Args(v1::Args {
+                cid: 3,
+                argv: vec!["example".into()],
+                stdio,
+                ..v1::Args::default()
+            })),
+        };
+        session.frame(segment, 48, args, &[]).expect("arguments");
+        let streams = [(0, b"stdout"), (1, b"stderr")];
+        for (slot, bytes) in streams {
+            let data = Record {
+                ts_unix_ns: at + 1,
+                offset: 0,
+                kind: Kind::Data,
+                data: bytes.to_vec(),
+            };
+            fs::write(piped::path(run.path(), 3, slot), data.encode()).expect("output");
+        }
+        session.piped(run.path());
+        assert!(session.final_chunks().is_empty());
+
+        for (slot, bytes) in streams {
+            let end = Record {
+                ts_unix_ns: at + 2,
+                offset: bytes.len() as u64,
+                kind: Kind::End,
+                data: Vec::new(),
+            };
+            fs::OpenOptions::new()
+                .append(true)
+                .open(piped::path(run.path(), 3, slot))
+                .expect("destination")
+                .write_all(&end.encode())
+                .expect("end");
+        }
+        session.piped(run.path());
+        session.piped(run.path());
+        let [(out, stdout), (err, stderr)] = session.final_chunks() else {
+            panic!("exactly two indexed destinations");
+        };
+        assert_eq!((stdout.as_str(), stderr.as_str()), ("stdout", "stderr"));
+        assert_eq!(out.to, Some((segment.to_bytes(), 48)));
+        assert_eq!(err.to, Some((segment.to_bytes(), 49)));
+    }
+
+    #[test]
     fn plain_output_keeps_tabs_newlines_and_unicode_and_removes_controls() {
         assert_eq!(plain("path\tvalue\n"), "path\tvalue\n");
         assert_eq!(
@@ -843,6 +972,12 @@ mod tests {
             .frame(segment, 24, resize(u32::MAX, u32::MAX), &[])
             .expect("oversized state");
         assert_eq!(session.size, (80, 24));
+        for (cols, rows) in [(0, 40), (100, 0)] {
+            session
+                .frame(segment, 36, resize(cols, rows), &[])
+                .expect("incomplete state");
+            assert_eq!(session.size, (80, 24));
+        }
         session
             .frame(segment, 60, resize(100, 40), &[])
             .expect("valid state");
@@ -906,6 +1041,56 @@ mod tests {
         assert_eq!(derived.submissions.len(), 2);
         assert_eq!(derived.submissions[0].text, None);
         assert_eq!(derived.submissions[1].text.as_deref(), Some("next command"));
+    }
+
+    #[test]
+    fn capture_gaps_and_pause_markers_end_pending_attribution() {
+        let recording = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let marker = |kind: &str| {
+            Body::Marker(v1::Marker {
+                kind: kind.into(),
+                ..v1::Marker::default()
+            })
+        };
+        for (boundary, expected) in [
+            (Body::Gap(v1::Gap::default()), None),
+            (marker("paused"), None),
+            (marker("label"), Some("unrelated output")),
+        ] {
+            let mut session = Session::new(&recording).expect("session");
+            let timeline = [
+                Body::Input(v1::Input {
+                    enters: 1,
+                    ..Default::default()
+                }),
+                boundary,
+                Body::Output(v1::Output {
+                    data: b"unrelated output\r\n".to_vec(),
+                    ..Default::default()
+                }),
+            ];
+            for (offset, body) in (1..).zip(timeline) {
+                let frame = v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: offset,
+                        unix_ns: offset,
+                    }),
+                    body: Some(body),
+                };
+                session.frame(segment, offset, frame, &[]).expect("frame");
+            }
+
+            let derived = session.finish(&[]).expect("finish");
+            assert_eq!(derived.submissions.len(), 1);
+            assert_eq!(derived.submissions[0].text.as_deref(), expected);
+            assert!(
+                derived
+                    .chunks
+                    .iter()
+                    .any(|(_, text)| text.contains("unrelated output"))
+            );
+        }
     }
 
     #[test]
