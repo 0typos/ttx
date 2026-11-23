@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use tonic::Status;
 use ttx_api::v1::{
@@ -542,11 +543,14 @@ pub(super) fn segments_held(dir: &Path) -> Option<(u64, u64)> {
         if entry.path().extension().is_none_or(|e| e != "seg") {
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        bytes += meta.len();
-        newest = newest.max(meta.modified().ok());
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            bytes += meta.len();
+            newest = newest.max(meta.modified().ok());
+        }
     }
-    let since = newest?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let since = newest?.duration_since(UNIX_EPOCH).ok()?;
     Some((u64::try_from(since.as_millis()).ok()?, bytes))
 }
 
@@ -1208,5 +1212,17 @@ exec /bin/cat "$index/reply"
         std::fs::create_dir_all(elsewhere.join(format!("1000/{id}"))).expect("external directory");
         std::os::unix::fs::symlink(&elsewhere, data.join("owned")).expect("owned link");
         assert_eq!(live_recording_keys(&data), [run]);
+    }
+
+    #[test]
+    fn recording_size_counts_regular_segments() {
+        let dir = tempfile::tempdir().expect("recording");
+        let segment = dir.path().join("evidence.seg");
+        std::fs::write(&segment, b"recorded bytes").expect("segment");
+        std::fs::write(dir.path().join("closed"), b"closed").expect("marker");
+        std::fs::create_dir(dir.path().join("directory.seg")).expect("directory");
+        std::os::unix::fs::symlink(&segment, dir.path().join("link.seg")).expect("segment link");
+        let (_, bytes) = segments_held(dir.path()).expect("recording size");
+        assert_eq!(bytes, b"recorded bytes".len() as u64);
     }
 }
