@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tonic::Status;
 use ttx_api::v1::{
@@ -502,15 +502,8 @@ pub(super) fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<Strin
     {
         return known;
     }
-    let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "seg"))
-        .collect();
-    segments.sort();
     let mut read = 0;
-    let found = ttx_log::Reader::open(segments.first()?)
+    let found = ttx_log::Reader::open(&earliest_segment(dir)?)
         .ok()?
         .take(FRAMES)
         .map_while(Result::ok)
@@ -522,9 +515,7 @@ pub(super) fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<Strin
             }
             _ => None,
         });
-    let quiet = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .is_ok_and(|now| now.as_millis() > u128::from(written_ms) + 3_600_000);
+    let quiet = recording_is_quiet(SystemTime::now(), written_ms);
     if (found.is_some() || read == FRAMES || quiet)
         && let Ok(mut seen) = SEEN.lock()
     {
@@ -536,6 +527,13 @@ pub(super) fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<Strin
         seen.insert(key.to_owned(), found.clone());
     }
     found
+}
+
+/// Whether the wall clock is more than an hour past the recording's last write.
+fn recording_is_quiet(now: SystemTime, written_ms: u64) -> bool {
+    const QUIET_FOR: Duration = Duration::from_secs(3_600);
+    now.duration_since(UNIX_EPOCH)
+        .is_ok_and(|now| now.as_millis() > u128::from(written_ms) + QUIET_FOR.as_millis())
 }
 
 /// When a recording's newest segment was last written, in Unix milliseconds, and the bytes
@@ -1283,5 +1281,62 @@ exec /bin/cat "$index/reply"
         assert_eq!(run_seen(&second, run.path()), expected);
         std::fs::remove_file(note).expect("remove note");
         assert_eq!(run_seen(&first, run.path()), expected);
+    }
+
+    #[test]
+    fn no_shell_is_cached_only_after_the_scan_is_complete_or_the_recording_is_quiet() {
+        let output = |comm: &str| {
+            Body::Output(v1::Output {
+                writer: Some(v1::Writer {
+                    comm: comm.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let unknown = ttx_frame::encode(&v1::Frame {
+            time: None,
+            body: Some(output("application")),
+        });
+        for (written_ms, frames, first, later) in [
+            (u64::MAX, 1, None, Some("fish")),
+            (1, 1, None, None),
+            (u64::MAX, 400, None, None),
+            (u64::MAX, 399, Some("bash"), Some("bash")),
+        ] {
+            let recording = tempfile::tempdir().expect("recording");
+            let segment = Id::from_u128(2);
+            let path = recording.path().join(format!("{segment}.seg"));
+            let mut writer = ttx_log::Writer::create(&path, segment).expect("segment");
+            for _ in 0..frames {
+                writer.append(&unknown).expect("early frame");
+            }
+            if let Some(shell) = first {
+                let known = ttx_frame::encode(&v1::Frame {
+                    time: None,
+                    body: Some(output(shell)),
+                });
+                writer.append(&known).expect("shell on frame 400");
+            }
+            writer.flush().expect("publish frames");
+            let key = Id::now().to_string();
+            assert_eq!(
+                shell_seen(&key, recording.path(), written_ms).as_deref(),
+                first
+            );
+            write_segment(recording.path(), Id::from_u128(1), output("fish"));
+            assert_eq!(
+                shell_seen(&key, recording.path(), written_ms).as_deref(),
+                later
+            );
+        }
+    }
+
+    #[test]
+    fn a_recording_becomes_quiet_after_a_full_hour() {
+        let now = UNIX_EPOCH + Duration::from_millis(3_600_100);
+        assert!(!recording_is_quiet(now, 100));
+        assert!(recording_is_quiet(now + Duration::from_millis(1), 100));
+        assert!(!recording_is_quiet(UNIX_EPOCH - Duration::from_secs(1), 0));
     }
 }
