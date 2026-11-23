@@ -808,7 +808,7 @@ fn splice_read_entry(pipe: *const u8) -> u32 {
 #[inline(always)]
 fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
     let pid_tgid = bpf_get_current_pid_tgid();
-    let Some(at) = (unsafe { SPLICE_AT.get(&pid_tgid) }.copied()) else {
+    let Some(at) = unsafe { SPLICE_AT.get(&pid_tgid) }.copied() else {
         return 0;
     };
     if at[0] > 1 {
@@ -820,7 +820,7 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
         return 0;
     }
     let tgid = (pid_tgid >> 32) as u32;
-    let Some(cmd) = (unsafe { CMD_OF.get(&tgid) }.copied()) else {
+    let Some(cmd) = unsafe { CMD_OF.get(&tgid) }.copied() else {
         return 0;
     };
     let into = |file: u64| {
