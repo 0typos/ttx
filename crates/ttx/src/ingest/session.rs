@@ -1155,6 +1155,13 @@ mod tests {
 
         let derived = session.finish(&[]).expect("complete rendering");
         assert_eq!(derived.submissions.len(), 2);
+        assert_eq!(
+            (
+                derived.submissions[0].at.offset,
+                derived.submissions[1].at.offset
+            ),
+            (1, 5)
+        );
         assert_eq!(derived.submissions[0].text, None);
         assert_eq!(derived.submissions[1].text.as_deref(), Some("next command"));
     }
