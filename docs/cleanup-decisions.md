@@ -25,6 +25,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 - An isolated guest workload timed 8,192 one-byte pipe writes. The p99 was about 1.2 µs with no daemon and 3.8 µs under pipes capture for a followed destination. Terminal input latency and shared-lock contention under mixed load remain unverified.
 - Rust 1.89.0 rejected a conditional match guard in the terminal browser. Rewrote that branch with a conditional inside the arm to preserve the declared minimum.
 - A release-build SQLite comparison ran 20 single-chunk updates over 10,000 existing chunks on each path. Median update time was 52.5 ms for the full-replacement path and 0.26 ms for the tail path. Process writes fell from 22.1 MB to 4.8 MB. This measures the index API on synthetic text; end-to-end indexing still includes rendering and command metadata work.
+- The offline bnb 0.11.0 pilot decoded every fixed header in the installed kernel's BTF and matched all 160,830 records field for field. One release run measured median scans of 687 µs with checked native reads and 852 µs with bnb. Native reads also keep the decoder dependency-free.
 
 ## Deferred questions
 
