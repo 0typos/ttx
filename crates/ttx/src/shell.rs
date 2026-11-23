@@ -823,6 +823,30 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn the_proxy_disables_dumping() {
+        const CHILD: &str = "TTX_TEST_PROXY_DUMPABLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "shell::tests::the_proxy_disables_dumping"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated protection test");
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            return;
+        }
+
+        // SAFETY: PR_GET_DUMPABLE queries only this isolated child.
+        let dumpable = || unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+        assert_eq!(dumpable(), 1);
+        protect_proxy().expect("disable dumping");
+        assert_eq!(dumpable(), 0);
+    }
+
+    #[test]
     fn resumed_capture_waits_until_the_already_queued_blocks_have_drained() {
         let (mut writer, mut master) = UnixStream::pair().expect("output pair");
         writer
