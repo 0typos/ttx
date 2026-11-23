@@ -789,17 +789,30 @@ async fn live(
         .on_upgrade(move |mut socket| async move {
             let _slot = slot;
             let reason = stream_live(&state, &mut socket, id).await;
-            // A close reason holds 123 bytes at most.
-            let reason: String = reason.chars().take(100).collect();
             let _ = send_event(
                 &mut socket,
                 Message::Close(Some(CloseFrame {
                     code: close_code::NORMAL,
-                    reason: reason.into(),
+                    reason: live_close_reason(reason).into(),
                 })),
             )
             .await;
         })
+}
+
+fn live_close_reason(mut reason: String) -> String {
+    // RFC 6455 §§5.5 and 5.5.1 leave 123 bytes after the status code.
+    const MAX_REASON_BYTES: usize = 125 - 2;
+    let mut end = reason
+        .char_indices()
+        .nth(100)
+        .map_or(reason.len(), |(byte, _)| byte)
+        .min(MAX_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason.truncate(end);
+    reason
 }
 
 /// Pass the daemon's live output to the browser until either side ends. The
@@ -1310,6 +1323,16 @@ async fn label(Json(form): Json<Value>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_close_reason_respects_the_wire_limit_and_character_boundary() {
+        assert_eq!(live_close_reason("x".repeat(150)), "x".repeat(100));
+        let prefix = "🦀".repeat(30);
+        let exact = format!("{prefix}abc");
+        assert_eq!(live_close_reason(exact.clone()), exact);
+        let valid = format!("{prefix}é");
+        assert_eq!(live_close_reason(format!("{valid}🦀")), valid);
+    }
 
     #[test]
     fn the_feed_is_25_commands_unless_asked_and_250_at_most() {
