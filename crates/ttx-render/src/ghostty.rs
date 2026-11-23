@@ -149,8 +149,12 @@ impl Ghostty {
             while !self.carry.is_char_boundary(boundary) {
                 boundary -= 1;
             }
-            push(out, Kind::Committed, &self.carry[..boundary]);
-            self.carry.drain(..boundary);
+            // These are interior bytes of a logical line, so retain spaces
+            // at the cut. Completed lines still use the normal trimming.
+            out.push(Text {
+                kind: Kind::Committed,
+                text: self.carry.drain(..boundary).collect(),
+            });
         }
         Ok(())
     }
@@ -393,12 +397,16 @@ mod tests {
     #[test]
     fn an_over_budget_grid_is_refused_before_ffi() {
         assert!(matches!(
-            Ghostty::new(u16::MAX, u16::MAX),
+            grid_size(u16::MAX, u16::MAX),
+            Err(Error::GridLimit { .. })
+        ));
+        assert!(matches!(
+            Ghostty::new(1025, 1024),
             Err(Error::GridLimit { .. })
         ));
         let mut renderer = Ghostty::new(80, 24).expect("terminal");
         assert!(matches!(
-            renderer.resize(u16::MAX, u16::MAX),
+            renderer.resize(1025, 1024),
             Err(Error::GridLimit { .. })
         ));
         renderer
@@ -407,21 +415,192 @@ mod tests {
     }
 
     #[test]
+    fn grid_size_clamps_each_zero_dimension_and_accepts_the_limit() {
+        assert_eq!(grid_size(0, 80).expect("one column"), (1, 80));
+        assert_eq!(grid_size(24, 0).expect("one row"), (24, 1));
+        assert_eq!(grid_size(1024, 1024).expect("grid at limit"), (1024, 1024));
+    }
+
+    #[test]
+    fn ghostty_error_codes_keep_the_call_and_result() {
+        let code = ffi::GHOSTTY_INVALID_VALUE;
+        assert!(matches!(
+            check("formatter", code),
+            Err(Error::Ghostty { call: "formatter", code: result }) if result == code
+        ));
+    }
+
+    #[test]
+    fn dropping_a_terminal_releases_its_ffi_allocations() {
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::cell::Cell;
+        use std::ffi::c_void;
+
+        unsafe extern "C" fn allocate(
+            context: *mut c_void,
+            bytes: usize,
+            alignment_log2: u8,
+            _return_address: usize,
+        ) -> *mut c_void {
+            // The linked Ghostty Zig allocator adapter passes the alignment exponent.
+            let layout = Layout::from_size_align(bytes, 1 << alignment_log2).expect("FFI layout");
+            // SAFETY: Ghostty supplies a nonzero allocation and the live test counter.
+            let ptr = unsafe { alloc(layout) };
+            if !ptr.is_null() {
+                let live = unsafe { &*context.cast::<Cell<usize>>() };
+                live.set(live.get() + 1);
+            }
+            ptr.cast()
+        }
+
+        unsafe extern "C" fn release(
+            context: *mut c_void,
+            memory: *mut c_void,
+            bytes: usize,
+            alignment_log2: u8,
+            _return_address: usize,
+        ) {
+            let layout = Layout::from_size_align(bytes, 1 << alignment_log2).expect("FFI layout");
+            // SAFETY: Ghostty returns the original memory and layout for deallocation.
+            let live = unsafe { &*context.cast::<Cell<usize>>() };
+            live.set(live.get() - 1);
+            unsafe { dealloc(memory.cast(), layout) };
+        }
+
+        extern "C" fn cannot_resize(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: usize,
+            _: u8,
+            _: usize,
+            _: usize,
+        ) -> bool {
+            false
+        }
+
+        extern "C" fn cannot_remap(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: usize,
+            _: u8,
+            _: usize,
+            _: usize,
+        ) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
+        let mut live = Cell::new(0usize);
+        let vtable = ffi::GhosttyAllocatorVtable {
+            alloc: Some(allocate),
+            resize: Some(cannot_resize),
+            remap: Some(cannot_remap),
+            free: Some(release),
+        };
+        let allocator = ffi::GhosttyAllocator {
+            ctx: (&raw mut live).cast(),
+            vtable: &raw const vtable,
+        };
+        let mut term = std::ptr::null_mut();
+        // SAFETY: the allocator, callbacks, and counter outlive this terminal.
+        let result = unsafe { ffi::ghostty_terminal_new(&allocator, &mut term, 1, 1) };
+        assert_eq!(result, ffi::GHOSTTY_SUCCESS);
+        assert!(live.get() > 0);
+        drop(Ghostty {
+            term,
+            cols: 1,
+            carry: String::new(),
+            alt_tail: Vec::new(),
+        });
+        assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn the_cursor_on_an_empty_first_row_has_no_text() {
+        let renderer = Ghostty::new(1, 1).expect("terminal");
+        assert_eq!(
+            renderer.cursor_line().expect("first row"),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn a_wrapped_line_at_the_carry_limit_is_not_committed_early() {
+        let mut renderer = Ghostty::new(64, 2).expect("terminal");
+        let mut text = Vec::new();
+        renderer
+            .feed(&vec![b'x'; MAX_CARRY + 65], &mut text)
+            .expect("carry exactly at the limit");
+        assert!(text.is_empty());
+        assert_eq!(renderer.carry.len(), MAX_CARRY);
+    }
+
+    #[test]
     fn a_wrapped_line_keeps_its_text_with_bounded_uncommitted_carry() {
         let mut renderer = Ghostty::new(80, 4).expect("terminal");
-        let line = "x".repeat(MAX_CARRY * 2 + 100);
+        let mut line = "x".repeat(MAX_CARRY - 1);
+        line.push_str("  ");
+        line.push_str(&"x".repeat(MAX_CARRY - 2));
+        line.push('é');
+        line.push_str(&"x".repeat(SLICE));
         let mut text = Vec::new();
         renderer
             .feed(line.as_bytes(), &mut text)
             .expect("write long line");
         assert!(renderer.carry.len() <= MAX_CARRY);
+        assert!(text.len() >= 2);
+        assert!(text.iter().all(|fragment| fragment.text.len() <= MAX_CARRY));
         renderer.finish(&mut text).expect("finish long line");
-        assert_eq!(
-            text.into_iter()
-                .map(|record| record.text)
-                .collect::<String>(),
-            line
-        );
+        let rendered = text
+            .into_iter()
+            .map(|record| record.text)
+            .collect::<String>();
+        assert_eq!(rendered.get(MAX_CARRY - 2..MAX_CARRY + 2), Some("x  x"));
+        assert!(rendered == line, "wrapped line must be preserved");
+    }
+
+    #[test]
+    fn alternate_screen_leave_is_published_during_the_feed_that_completes_it() {
+        let mut renderer = Ghostty::new(40, 2).expect("terminal");
+        let mut out = Vec::new();
+        renderer
+            .feed(b"\x1b[?1049hfirst editor contents\x1b[?", &mut out)
+            .expect("begin split leave");
+        assert!(out.is_empty());
+        renderer.feed(b"1049l", &mut out).expect("complete leave");
+        assert_eq!(all(&out, Kind::AlternateScreen), "first editor contents");
+
+        out.clear();
+        renderer
+            .feed(b"\x1b[?47h\x1b[2J\x1b[Hsecond editor", &mut out)
+            .expect("enter alternate");
+        renderer.feed(b"\x1b[?47l", &mut out).expect("short leave");
+        assert_eq!(all(&out, Kind::AlternateScreen), "second editor");
+    }
+
+    #[test]
+    fn alternate_screen_leave_can_straddle_an_internal_write_boundary() {
+        let mut renderer = Ghostty::new(40, 2).expect("terminal");
+        let mut out = Vec::new();
+        renderer
+            .feed(b"\x1b[?1049heditor", &mut out)
+            .expect("enter alternate");
+        let mut input = vec![b'\x07'; SLICE - 4];
+        input.extend_from_slice(b"\x1b[?1049l");
+        renderer.feed(&input, &mut out).expect("leave");
+        assert_eq!(all(&out, Kind::AlternateScreen), "editor");
+    }
+
+    #[test]
+    fn completed_escapes_apply_immediately_and_finish_consumes_a_partial_leave() {
+        let mut renderer = Ghostty::new(40, 2).expect("terminal");
+        let mut out = Vec::new();
+        renderer.feed(b"text", &mut out).expect("add text");
+        renderer.feed(b"\x1b[2J", &mut out).expect("clear");
+        assert!(renderer.peek(&mut out).expect("empty screen").is_empty());
+        renderer.feed(b"\x1b[?", &mut out).expect("partial leave");
+        assert!(!renderer.alt_tail.is_empty());
+        renderer.finish(&mut out).expect("finish");
+        assert!(renderer.alt_tail.is_empty());
     }
 
     fn render(cols: u16, rows: u16, bytes: &[u8]) -> Vec<Text> {

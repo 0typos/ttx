@@ -18,7 +18,7 @@ pub use ghostty::Ghostty;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Lines that scrolled off the primary screen.
+    /// Lines that scrolled off the primary screen, including fragments of overlong lines.
     Committed,
     /// The alternate screen just before a program left it.
     AlternateScreen,
@@ -30,6 +30,7 @@ pub enum Kind {
 pub struct Text {
     pub kind: Kind,
     /// Lines joined by `\n`, soft wraps unwrapped, trailing blanks trimmed.
+    /// A fragment of an overlong line retains its whitespace at the split.
     pub text: String,
 }
 
