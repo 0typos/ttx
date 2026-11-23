@@ -315,6 +315,9 @@ mod tests {
         let header = decode::<ByteHeader>(&item[1..]).expect("header with a trailing byte");
         assert_eq!(header.version, EVENT_VERSION);
         assert_eq!(header.pid, 123);
+        let end = 1 + size_of::<ByteHeader>();
+        let exact = decode::<ByteHeader>(&item[1..end]).expect("exact header");
+        assert_eq!(exact.pid, header.pid);
         assert!(decode::<ByteHeader>(&item[1..size_of::<ByteHeader>()]).is_none());
     }
 }
