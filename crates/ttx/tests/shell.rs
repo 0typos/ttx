@@ -1,7 +1,7 @@
 //! `ttx shell` end to end with a piped stdin: the command runs on a fresh
 //! pty, its exit code comes back, and the spool holds the recording.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,40 @@ fn the_end_of_a_piped_stdin_ends_the_commands_input() {
     assert_eq!(out.status.code(), Some(0));
     // The pty echoes the line and cat prints it.
     assert_eq!(out.stdout, b"one\r\none\r\n");
+}
+
+#[test]
+fn a_slow_raw_terminal_receives_large_piped_input_in_order() {
+    let spool = tempfile::tempdir().expect("spool");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args([
+            "shell",
+            "/bin/sh",
+            "-c",
+            "stty raw -echo && printf 'ready\\n' && sleep 0.1 && timeout 5 head -c 131072",
+        ])
+        .env("TTX_SPOOL", spool.path())
+        .env("TTX_SOCKET", spool.path().join("absent.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start proxy");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).expect("read readiness");
+    assert_eq!(ready, "ready\n");
+
+    let expected: Vec<u8> = (0..=255).cycle().take(131_072).collect();
+    let payload = expected.clone();
+    let mut stdin = child.stdin.take().expect("stdin");
+    let writer = std::thread::spawn(move || stdin.write_all(&payload));
+    let mut output = Vec::new();
+    stdout
+        .read_to_end(&mut output)
+        .expect("read relayed output");
+    writer.join().expect("input writer").expect("write input");
+    assert!(child.wait().expect("wait for proxy").success());
+    assert_eq!(output, expected);
 }
 
 #[test]
