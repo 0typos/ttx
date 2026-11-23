@@ -171,7 +171,6 @@ impl Runs {
         if h.ppid == 0 || h.parent_start_ns == 0 || crowded {
             key = (uid, 0, 0);
         }
-        let mut frames = 0;
         if self.open.get(&key).is_some_and(|run| {
             run.bytes >= RUN_BYTES
                 || run.commands >= RUN_COMMANDS
@@ -180,80 +179,12 @@ impl Runs {
         }) {
             self.seal(key)?;
         }
-        if !self.open.contains_key(&key) {
-            let id = Id::try_now()?;
-            let dir = self.dir(uid, id);
-            fs::create_dir_all(&dir)?;
-            *self.opened.entry(uid).or_default() += 1;
-            // From here the directory exists: if its first frame cannot be written, it is
-            // owed the marker that says nothing more will be.
-            self.owed.push(dir.clone());
-            let mut run = Run {
-                id,
-                segment: Rotating::open(&dir)?,
-                opened: Instant::now(),
-                bytes: 0,
-                commands: 0,
-            };
-            // Who the launcher is, while it is there to ask and is still the same process.
-            let comm: String = (fresh && key.1 != 0)
-                .then(|| fs::read_to_string(format!("/proc/{}/comm", key.1)).ok())
-                .flatten()
-                // A name is its process's to set: nothing in it that a reader cannot see, or
-                // that would break the line it is noted on.
-                .map(|comm| {
-                    comm.trim()
-                        .chars()
-                        .filter(|c| !ttx_api::hidden(*c))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
-            let terminal_id = terminal.flatten();
-            append(
-                &mut run,
-                &v1::Frame {
-                    time: Some(time),
-                    body: Some(Body::Run(v1::Run {
-                        id: id.to_bytes().to_vec(),
-                        boot_id: self.boot_id.clone(),
-                        uid,
-                        launcher_pid: key.1,
-                        launcher_start_ns: key.2,
-                        launcher_comm: comm.clone(),
-                        launcher_tty: tty,
-                        terminal: terminal_id
-                            .map(|id| id.to_bytes().to_vec())
-                            .unwrap_or_default(),
-                        continues: self
-                            .last
-                            .get(&key)
-                            .map(|(id, _)| id.to_bytes().to_vec())
-                            .unwrap_or_default(),
-                    })),
-                },
-            )?;
-            frames += 1;
-            // Who launched it, for listings, once retention has taken the frame that says so.
-            let launcher = match (key.1, comm.as_str()) {
-                (0, _) => String::new(),
-                (pid, "") => pid.to_string(),
-                (pid, comm) => format!("{comm} {pid}"),
-            };
-            let on = terminal_id.map(|id: Id| id.to_string()).unwrap_or_default();
-            // And the program it ran, and which process it was: what a mute is matched on.
-            let exe = (fresh && key.1 != 0)
-                .then(|| fs::read_link(format!("/proc/{}/exe", key.1)).ok())
-                .flatten()
-                .map(|path| path.to_string_lossy().replace('\n', ""))
-                .unwrap_or_default();
-            fs::write(
-                dir.join(LAUNCHER),
-                format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
-            )?;
-            self.owed.pop();
-            self.open.insert(key, run);
-        }
+        let frames = if self.open.contains_key(&key) {
+            0
+        } else {
+            self.start_run(key, time, fresh, launcher)?;
+            1
+        };
         // Where it runs, for a command just started: later, the number may be another
         // process's.
         let cwd = fresh
@@ -298,6 +229,90 @@ impl Runs {
             piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
         }
         Ok(frames + 1)
+    }
+
+    /// Begin a run and publish its launcher note before accepting command frames.
+    fn start_run(
+        &mut self,
+        key: Key,
+        time: v1::Time,
+        fresh: bool,
+        launcher: Launcher,
+    ) -> io::Result<()> {
+        let uid = key.0;
+        let fresh_launcher = fresh && key.1 != 0;
+        let id = Id::try_now()?;
+        let dir = self.dir(uid, id);
+        fs::create_dir_all(&dir)?;
+        *self.opened.entry(uid).or_default() += 1;
+        // From here the directory exists: if its first frame cannot be written, it is
+        // owed the marker that says nothing more will be.
+        self.owed.push(dir.clone());
+        let mut run = Run {
+            id,
+            segment: Rotating::open(&dir)?,
+            opened: Instant::now(),
+            bytes: 0,
+            commands: 0,
+        };
+        // Read the launcher's description only for a recent event.
+        let comm: String = fresh_launcher
+            .then(|| fs::read_to_string(format!("/proc/{}/comm", key.1)).ok())
+            .flatten()
+            // A name is its process's to set: nothing in it that a reader cannot see, or
+            // that would break the line it is noted on.
+            .map(|comm| {
+                comm.trim()
+                    .chars()
+                    .filter(|c| !ttx_api::hidden(*c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
+        let terminal_id = terminal.flatten();
+        append(
+            &mut run,
+            &v1::Frame {
+                time: Some(time),
+                body: Some(Body::Run(v1::Run {
+                    id: id.to_bytes().to_vec(),
+                    boot_id: self.boot_id.clone(),
+                    uid,
+                    launcher_pid: key.1,
+                    launcher_start_ns: key.2,
+                    launcher_comm: comm.clone(),
+                    launcher_tty: tty,
+                    terminal: terminal_id
+                        .map(|id| id.to_bytes().to_vec())
+                        .unwrap_or_default(),
+                    continues: self
+                        .last
+                        .get(&key)
+                        .map(|(id, _)| id.to_bytes().to_vec())
+                        .unwrap_or_default(),
+                })),
+            },
+        )?;
+        // Who launched it, for listings, once retention has taken the frame that says so.
+        let launcher = match (key.1, comm.as_str()) {
+            (0, _) => String::new(),
+            (pid, "") => pid.to_string(),
+            (pid, comm) => format!("{comm} {pid}"),
+        };
+        let on = terminal_id.map(|id: Id| id.to_string()).unwrap_or_default();
+        // And the program it ran, and which process it was: what a mute is matched on.
+        let exe = fresh_launcher
+            .then(|| fs::read_link(format!("/proc/{}/exe", key.1)).ok())
+            .flatten()
+            .map(|path| path.to_string_lossy().replace('\n', ""))
+            .unwrap_or_default();
+        fs::write(
+            dir.join(LAUNCHER),
+            format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
+        )?;
+        self.owed.pop();
+        self.open.insert(key, run);
+        Ok(())
     }
 
     /// A process has exited: a recorded command's exit goes beside its arguments, and a
@@ -433,7 +448,7 @@ impl Runs {
         // A launcher silent for a day after its seal loses only the link to its last run.
         let open = &self.open;
         self.last
-            .retain(|key, (_, at)| open.contains_key(key) || at.elapsed() < RUN_AGE);
+            .retain(|key, (_, at)| open.contains_key(key) || recent_run(at.elapsed()));
         let old: Vec<Key> = self
             .open
             .iter()
@@ -452,6 +467,11 @@ impl Runs {
     fn dir(&self, uid: u32, id: Id) -> PathBuf {
         self.root.join(uid.to_string()).join(id.to_string())
     }
+}
+
+/// Whether a closed run is still recent enough to link from its successor.
+fn recent_run(age: Duration) -> bool {
+    age < RUN_AGE
 }
 
 /// The path of the regular file with inode number `ino` that `link` (a descriptor's entry
@@ -754,6 +774,89 @@ mod tests {
     }
 
     #[test]
+    fn launch_metadata_respects_freshness_and_requires_a_launcher_identity() {
+        let pid = std::process::id();
+        let comm: String = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .expect("command name")
+            .trim()
+            .chars()
+            .filter(|ch| !ttx_api::hidden(*ch))
+            .collect();
+        let cwd = fs::read_link(format!("/proc/{pid}/cwd")).expect("working directory");
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).expect("executable");
+        let terminal = Id::from_u128(5);
+        for (parent, start, fresh) in [
+            (pid, 7, true),
+            (pid, 7, false),
+            (pid, 0, true),
+            (0, 7, true),
+        ] {
+            let root = tempfile::tempdir().expect("store");
+            let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+            let mut h = header(pid, parent, start);
+            let argv = b"example\0";
+            h.len = argv.len() as u32;
+            h.total = h.len;
+            runs.args(
+                time(1),
+                &h,
+                argv,
+                fresh,
+                Some((
+                    v1::TtyRef {
+                        tty_ptr: 2,
+                        index: 3,
+                    },
+                    Some(terminal),
+                )),
+            )
+            .expect("record command");
+            runs.sync().expect("publish run");
+            let dirs = run_dirs(root.path(), 1000);
+            let dir = &dirs[0];
+            let frames = frames(dir);
+            let [Body::Run(run), Body::Args(args)] = frames.as_slice() else {
+                panic!("expected run and argument frames");
+            };
+            let identified = parent != 0 && start != 0;
+            assert_eq!(run.launcher_pid, if identified { parent } else { 0 });
+            assert_eq!(run.launcher_start_ns, if identified { start } else { 0 });
+            assert_eq!(run.launcher_tty.is_some(), identified);
+            assert_eq!(
+                run.terminal,
+                if identified {
+                    terminal.to_bytes().to_vec()
+                } else {
+                    Vec::new()
+                }
+            );
+            assert_eq!(
+                run.launcher_comm,
+                if identified && fresh { &comm } else { "" }
+            );
+            let note = fs::read_to_string(dir.join(LAUNCHER)).expect("launcher note");
+            assert_eq!(
+                note.lines().nth(2),
+                Some(if identified && fresh {
+                    exe.to_str().expect("executable path")
+                } else {
+                    ""
+                })
+            );
+            assert_eq!(
+                args.cwd,
+                if fresh {
+                    cwd.to_str().expect("working directory path")
+                } else {
+                    ""
+                }
+            );
+            assert_eq!(args.argv, ["example"]);
+            assert!(!args.cut);
+        }
+    }
+
+    #[test]
     fn a_runs_command_registers_its_pipe_for_output_capture() {
         use ttx_log::piped::{Found, find};
 
@@ -782,6 +885,49 @@ mod tests {
         assert_eq!(kept.kept(), 6);
         assert_eq!(kept.seen(), Some(6));
         assert_eq!(kept.text(|_| panic!("unexpected gap")), b"stdout");
+    }
+
+    #[test]
+    fn only_a_fresh_command_keeps_a_file_descriptor_for_output_recovery() {
+        use std::os::unix::fs::MetadataExt;
+        use ttx_log::piped::{Found, find};
+
+        for fresh in [false, true] {
+            let root = tempfile::tempdir().expect("store");
+            let out = tempfile::NamedTempFile::new().expect("output");
+            fs::write(out.path(), b"output").expect("output bytes");
+            let metadata = out.as_file().metadata().expect("output metadata");
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("5")
+                .stdout(out.as_file().try_clone().expect("output descriptor"))
+                .spawn()
+                .expect("command holding the file");
+            let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+            runs.piped = Some(crate::piped::Piped::new(256));
+            let mut command = header(child.id(), 5, 77);
+            command.uid = metadata.uid();
+            command.cid = 89;
+            command.stdio[0] = StdioFact {
+                file: 1,
+                ino: metadata.ino(),
+                magic: 0xef53,
+                mode: libc::S_IFREG as u16,
+                ..StdioFact::default()
+            };
+            let archived = runs.args(time(1), &command, b"", fresh, None);
+            child.kill().expect("stop fixture");
+            child.wait().expect("reap fixture");
+            archived.expect("record command");
+
+            let output = runs.piped.as_mut().expect("pipe capture");
+            output.end(3, command.cid, 0, 6);
+            let recordings = run_dirs(root.path(), command.uid);
+            let Found::Piped(kept) = find(&recordings[0], command.cid, 0) else {
+                panic!("missing command output");
+            };
+            assert_eq!(kept.seen(), Some(6));
+            assert_eq!(kept.kept(), if fresh { 6 } else { 0 });
+        }
     }
 
     #[test]
@@ -862,6 +1008,7 @@ mod tests {
         let told = stdio(&h, false);
         assert_eq!(told.len(), 2);
         assert_eq!((told[0].fd, told[0].kind()), (1, v1::stdio::Kind::Pipe));
+        assert!(!told[0].same_as_fd1);
         assert!(told[1].same_as_fd1 && told[0].append && told[0].start == 7);
         // A closed descriptor is said to be closed; no fact at all says nothing.
         h.stdio = [StdioFact::default(); 2];
@@ -875,13 +1022,76 @@ mod tests {
         // A path is kept only for the file the kernel named: this process's descriptor 1 is
         // not `out`, so asking by that inode keeps none.
         h.stdio = [fact(libc::S_IFREG, meta.ino()), StdioFact::default()];
-        assert_eq!(stdio(&h, true)[0].path, "");
+        let told = stdio(&h, true);
+        assert_eq!(told[0].kind(), v1::stdio::Kind::File);
+        assert!(told[0].path.is_empty());
+        h.stdio[0].mode = libc::S_IFCHR as u16;
+        h.stdio[0].flags = STDIO_APPEND << 1;
+        let told = stdio(&h, true);
+        assert_eq!(told[0].kind(), v1::stdio::Kind::Char);
+        assert!(!told[0].append);
+        assert!(told[0].path.is_empty());
+        h.stdio[0].file = 0;
+        assert!(!stdio(&h, false)[1].same_as_fd1);
+
+        // A running command's regular stdout can supply the named path.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .stdout(out.as_file().try_clone().expect("output descriptor"))
+            .spawn()
+            .expect("command holding the file");
+        h.tgid = child.id();
+        h.stdio[0] = fact(libc::S_IFREG, meta.ino());
+        let stale = stdio(&h, false);
+        let fresh = stdio(&h, true);
+        child.kill().expect("stop fixture");
+        child.wait().expect("reap fixture");
+        assert!(stale[0].path.is_empty());
+        assert_eq!(fresh[0].path, out.path().to_string_lossy());
         // Asked through the descriptor that is the file, its path is kept; by another
         // number, as when the descriptor was since pointed elsewhere, it is not.
         use std::os::fd::AsRawFd;
         let link = format!("/proc/self/fd/{}", out.as_file().as_raw_fd());
         assert_eq!(named(&link, meta.ino()).as_deref(), out.path().to_str());
         assert_eq!(named(&link, meta.ino() + 1), None);
+    }
+
+    #[test]
+    fn appending_accounts_for_payload_bytes_and_millisecond_checkpoints() {
+        let dir = tempfile::tempdir().expect("run");
+        let mut run = Run {
+            id: Id::from_u128(1),
+            segment: Rotating::open(dir.path()).expect("segments"),
+            opened: Instant::now(),
+            bytes: 0,
+            commands: 0,
+        };
+        let mut bytes = 0;
+        for (unix_ns, text) in [
+            (10_000_000, "x".repeat(1 << 20)),
+            (20_000_000, "last".into()),
+        ] {
+            let frame = v1::Frame {
+                time: Some(time(unix_ns)),
+                body: Some(Body::Args(v1::Args {
+                    argv: vec![text],
+                    ..Default::default()
+                })),
+            };
+            bytes += ttx_frame::encode(&frame).len() as u64;
+            append(&mut run, &frame).expect("append");
+        }
+        assert_eq!(run.bytes, bytes);
+        run.segment.sync().expect("sync");
+        let index = fs::read_dir(dir.path())
+            .expect("run directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+            .expect("run index");
+        let index = ttx_log::Index::open(&index).expect("read index");
+        assert_eq!(index.len(), 2);
+        assert!(index.seek_offset(19) < index.seek_offset(20));
     }
 
     #[test]
@@ -931,6 +1141,83 @@ mod tests {
             named.to_string(),
             both[0].file_name().expect("name").to_string_lossy()
         );
+    }
+
+    #[test]
+    fn settling_retries_only_existing_runs_that_still_need_a_marker() {
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let pending = root.path().join("pending");
+        let removed = root.path().join("removed");
+        let deleted = root.path().join("deleted");
+        let ready = root.path().join("ready");
+        fs::create_dir_all(pending.join(CLOSED)).expect("block marker creation");
+        fs::create_dir(&deleted).expect("deleted directory");
+        tombstone::bury(&deleted, "deleted").expect("tombstone");
+        fs::create_dir(&ready).expect("ready directory");
+        runs.owed = vec![
+            pending.clone(),
+            removed.clone(),
+            deleted.clone(),
+            ready.clone(),
+        ];
+
+        runs.settle().expect("settle owed markers");
+        assert_eq!(runs.owed.as_slice(), std::slice::from_ref(&pending));
+        assert!(!removed.exists());
+        assert!(!deleted.join(CLOSED).exists());
+        assert!(ready.join(CLOSED).is_file());
+        fs::remove_dir(pending.join(CLOSED)).expect("unblock marker");
+        runs.settle().expect("retry owed marker");
+        assert!(runs.owed.is_empty());
+        assert!(pending.join(CLOSED).is_file());
+    }
+
+    #[test]
+    fn sealing_one_run_keeps_the_exit_route_for_other_runs() {
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        for (command, launcher) in [(10, 5), (11, 6)] {
+            runs.args(time(1), &header(command, launcher, 77), b"", false, None)
+                .expect("record command");
+        }
+        assert_eq!(
+            runs.exit(time(2), &process(5), 0).expect("seal first run"),
+            0
+        );
+        assert_eq!(
+            runs.exit(time(3), &process(10), 0)
+                .expect("old command exit"),
+            0
+        );
+        assert_eq!(
+            runs.exit(time(4), &process(11), 0)
+                .expect("other command exit"),
+            1
+        );
+    }
+
+    #[test]
+    fn sync_keeps_the_last_run_for_live_and_recent_launchers() {
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let active = (1000, 5, 77);
+        let recent = (1000, 6, 77);
+        let silent = (1000, 7, 77);
+        runs.args(time(1), &header(10, 5, 77), b"", false, None)
+            .expect("active run");
+        let now = Instant::now();
+        let old = now - RUN_AGE - Duration::from_secs(1);
+        for (key, at) in [(active, old), (recent, now), (silent, old)] {
+            runs.last.insert(key, (Id::from_u128(1), at));
+        }
+        runs.sync().expect("sync");
+        assert!(runs.last.contains_key(&active));
+        assert!(runs.last.contains_key(&recent));
+        assert!(!runs.last.contains_key(&silent));
+
+        assert!(recent_run(RUN_AGE - Duration::from_nanos(1)));
+        assert!(!recent_run(RUN_AGE));
     }
 
     #[test]
