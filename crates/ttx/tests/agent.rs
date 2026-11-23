@@ -14,6 +14,31 @@ use ttx_log::Reader;
 
 mod common;
 
+struct Reap(Child);
+
+impl Reap {
+    fn wait_before(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait().expect("child status") {
+                return status;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "child did not exit within {timeout:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Start `ttx shell --agent` and wait for its socket; returns it with its id.
 fn agent(spool: &Path, runtime: &Path, d: &common::Daemon, stdout: Stdio) -> (Child, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
@@ -137,14 +162,6 @@ fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
 #[test]
 #[ignore = "uses mapped root in an isolated user and PID namespace to issue grants"]
 fn an_agent_grant_is_usable_until_the_proxy_exits() {
-    struct Reap(Child);
-    impl Drop for Reap {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let tmp = tempfile::tempdir().expect("agent fixture");
     let runtime = tmp.path().join("runtime");
     let daemon = common::daemon(tmp.path(), "preissued");
@@ -474,6 +491,96 @@ fn a_run_that_goes_away_cancels_its_command() {
     let kinds = exits_and_execs(&spool.join(&id));
     // sleep ended by the hangup (wait status 1 = SIGHUP).
     assert!(kinds.contains(&"exit sleep 0x1".to_owned()), "{kinds:?}");
+}
+
+#[test]
+fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("runtime");
+    let ready = tmp.path().join("ready");
+    let daemon = common::daemon(tmp.path(), "cancellation");
+    let (proxy, id) = agent(&spool, &runtime, &daemon, Stdio::null());
+    let mut proxy = Reap(proxy);
+    let run = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .args(["run", "--wait", "5", &id, "--"])
+            .env("TTX_SOCKET", &daemon.socket)
+            .env("TTX_GRANT", &daemon.token)
+            .env("XDG_RUNTIME_DIR", &runtime);
+        command
+    };
+    let client = run()
+        .args([
+            "/bin/sh",
+            "-c",
+            r#"trap '' HUP; : > "$1"; exec /bin/sleep 10"#,
+            "sh",
+        ])
+        .arg(&ready)
+        .spawn()
+        .expect("run a hangup-resistant command");
+    let client = Reap(client);
+    let started = Instant::now();
+    while !ready.is_file() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "command did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(client);
+    let mut next = Reap(run().arg("/bin/true").spawn().expect("next command"));
+    assert!(next.wait_before(Duration::from_secs(8)).success());
+
+    // SAFETY: signal only the proxy started by this test.
+    assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(proxy.wait_before(Duration::from_secs(5)).success());
+    let kinds = exits_and_execs(&spool.join(id));
+    assert!(
+        kinds.contains(&format!("exit sh {:#x}", libc::SIGKILL)),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn headless_recording_keeps_output_when_nobody_reads_its_stdout() {
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("runtime");
+    let daemon = common::daemon(tmp.path(), "unread-stdout");
+    let (proxy, id) = agent(&spool, &runtime, &daemon, Stdio::piped());
+    let mut proxy = Reap(proxy);
+    let client = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["run", &id, "--", "head", "-c", "262144", "/dev/zero"])
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_GRANT", &daemon.token)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .spawn()
+        .expect("run output producer");
+    let mut client = Reap(client);
+    assert!(client.wait_before(Duration::from_secs(5)).success());
+
+    // SAFETY: signal only the proxy started by this test.
+    assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(proxy.wait_before(Duration::from_secs(5)).success());
+    let mut captured = 0;
+    for entry in std::fs::read_dir(spool.join(id)).expect("recording directory") {
+        let path = entry.expect("recording entry").path();
+        if path.extension() != Some("seg".as_ref()) {
+            continue;
+        }
+        for payload in Reader::open(&path).expect("recording") {
+            let frame = ttx_frame::decode(&payload.expect("frame")).expect("decode");
+            if let Some(Body::Output(output)) = frame.body {
+                assert_eq!(output.total as usize, output.data.len());
+                assert!(output.data.iter().all(|&byte| byte == 0));
+                captured += output.data.len();
+            }
+        }
+    }
+    assert_eq!(captured, 262_144);
 }
 
 /// "exec <comm>" and "exit <comm> <status>" for every exec and exit frame.

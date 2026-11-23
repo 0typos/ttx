@@ -197,7 +197,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                     r.cancelled = Some(std::time::Instant::now());
                 }
                 // A command that ignores the hangup is made to stop.
-                Some(at) if at.elapsed() > std::time::Duration::from_secs(2) => {
+                Some(at) if cancellation_expired(at.elapsed()) => {
                     // SAFETY: as above.
                     unsafe { libc::kill(group, libc::SIGKILL) };
                 }
@@ -402,6 +402,11 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     }
     finished?;
     Ok(0)
+}
+
+/// Give a cancelled command two seconds to handle its hangup.
+fn cancellation_expired(elapsed: Duration) -> bool {
+    elapsed > Duration::from_secs(2)
 }
 
 /// A command ended: what it printed last, its exit, and the answer.
@@ -690,4 +695,18 @@ fn finish_agent_grant(path: &Path, id: Vec<u8>) {
             .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_escalates_after_the_grace_period() {
+        let grace = Duration::from_secs(2);
+        let tick = Duration::from_nanos(1);
+        assert!(!cancellation_expired(grace - tick));
+        assert!(!cancellation_expired(grace));
+        assert!(cancellation_expired(grace + tick));
+    }
 }
