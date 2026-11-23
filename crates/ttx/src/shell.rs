@@ -20,14 +20,16 @@
 //! The daemon saves recordings from anonymous files. An explicit `TTX_SPOOL`
 //! writes local files in that directory instead.
 
+use std::cell::RefCell;
 use std::ffi::{CString, OsString};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::Context;
+use signal_hook::iterator::{backend::SignalDelivery, exfiltrator::SignalOnly};
 use ttx_api::proxy::PRIVATE_INTERVAL;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -810,7 +812,6 @@ fn master_empty(master: RawFd) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
 
     #[test]
     fn resumed_capture_waits_until_the_already_queued_blocks_have_drained() {
@@ -829,6 +830,42 @@ mod tests {
         writer.write_all(b"new").expect("new output");
         master.read_exact(&mut block).expect("read new bytes");
         assert!(gate.accepts(false, master.as_raw_fd()));
+    }
+
+    #[test]
+    fn termination_survives_a_full_signal_channel() {
+        const CHILD: &str = "TTX_TEST_WAKE_FLOOD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "shell::tests::termination_survives_a_full_signal_channel",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated signal test");
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            return;
+        }
+        let wake = Wake::install().expect("signal delivery");
+        // SAFETY: query the capacity of the live descriptor. Sockets report EINVAL.
+        let pipe_capacity = unsafe { libc::fcntl(wake.read_fd(), libc::F_GETPIPE_SZ) };
+        let signals = usize::try_from(pipe_capacity).unwrap_or(0).max(4_096);
+        for _ in 0..signals {
+            signal_hook::low_level::raise(libc::SIGWINCH).expect("resize");
+        }
+        signal_hook::low_level::raise(libc::SIGTERM).expect("terminate");
+        let woke = wake.take();
+        assert!(woke.winch);
+        assert!(
+            woke.hangup,
+            "termination was lost after resize notifications"
+        );
+        assert!(!woke.interrupted);
     }
 }
 
@@ -1106,80 +1143,52 @@ impl Drop for RawMode {
     }
 }
 
-/// SIGWINCH, SIGCHLD, and the signals that stop the proxy turned into
-/// readable bytes on a pipe.
+/// Pending signals for the relay. The socket wakes poll even when several
+/// signals have already arrived, and the library tracks each kind separately.
 pub(crate) struct Wake {
-    read: OwnedFd,
-    _write: OwnedFd,
-}
-
-static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_signal(sig: libc::c_int) {
-    let b: u8 = match sig {
-        libc::SIGWINCH => b'w',
-        libc::SIGCHLD => b'c',
-        libc::SIGINT => b'i',
-        _ => b'h',
-    };
-    let fd = WAKE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        // SAFETY: write(2) is async-signal-safe; a full pipe just drops the
-        // byte, and one pending byte of each kind is enough.
-        unsafe { libc::write(fd, (&raw const b).cast(), 1) };
-    }
+    delivery: RefCell<SignalDelivery<UnixStream, SignalOnly>>,
 }
 
 impl Wake {
     pub(crate) fn install() -> anyhow::Result<Wake> {
-        let mut fds = [0; 2];
-        // SAFETY: fds is a valid two-element array.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error()).context("pipe");
-        }
-        // SAFETY: pipe2 returned two fresh descriptors.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        WAKE_FD.store(write.as_raw_fd(), Ordering::Relaxed);
-        for sig in [
-            libc::SIGWINCH,
-            libc::SIGCHLD,
-            libc::SIGTERM,
-            libc::SIGHUP,
-            libc::SIGINT,
-            libc::SIGQUIT,
-        ] {
-            // SAFETY: installing a handler that only calls write(2).
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-                sa.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(sig, &sa, std::ptr::null_mut());
-            }
-        }
-        Ok(Wake {
+        let (read, write) = UnixStream::pair().context("create signal socket pair")?;
+        let delivery = SignalDelivery::with_pipe(
             read,
-            _write: write,
+            write,
+            SignalOnly,
+            [
+                libc::SIGWINCH,
+                libc::SIGCHLD,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+            ],
+        )
+        .context("register terminal signals")?;
+        Ok(Wake {
+            delivery: RefCell::new(delivery),
         })
     }
 
     pub(crate) fn read_fd(&self) -> RawFd {
-        self.read.as_raw_fd()
+        self.delivery.borrow().get_read().as_raw_fd()
     }
 
     /// Which signals arrived since the last call.
     pub(crate) fn take(&self) -> Woke {
-        let mut buf = [0u8; 64];
         let mut woke = Woke::default();
-        while let Ok(n) = read(self.read.as_raw_fd(), &mut buf) {
-            if n == 0 {
-                break;
+        for signal in self.delivery.borrow_mut().pending() {
+            match signal {
+                libc::SIGWINCH => woke.winch = true,
+                libc::SIGCHLD => woke.chld = true,
+                libc::SIGINT => {
+                    woke.interrupted = true;
+                    woke.hangup = true;
+                }
+                libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT => woke.hangup = true,
+                _ => {}
             }
-            woke.winch |= buf[..n].contains(&b'w');
-            woke.chld |= buf[..n].contains(&b'c');
-            let interrupted = buf[..n].contains(&b'i');
-            woke.interrupted |= interrupted;
-            woke.hangup |= interrupted || buf[..n].contains(&b'h');
         }
         woke
     }
