@@ -823,6 +823,30 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn nonblocking_setup_is_idempotent_and_keeps_read_errors() {
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        let fd = reader.as_raw_fd();
+        for _ in 0..2 {
+            set_nonblocking(fd).expect("set nonblocking");
+            // SAFETY: this test owns the live pipe descriptor.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_eq!(flags, libc::O_NONBLOCK);
+        }
+        let mut buffer = [0; 3];
+        assert_eq!(
+            read(fd, &mut buffer).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.write_all(b"abc").expect("send bytes");
+        assert_eq!(read(fd, &mut buffer).expect("receive bytes"), 3);
+        assert_eq!(&buffer, b"abc");
+        assert_eq!(
+            set_nonblocking(-1).unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    }
+
+    #[test]
     fn a_tracking_marker_keeps_its_reason_and_clock_values() {
         let realtime = || {
             std::time::UNIX_EPOCH
