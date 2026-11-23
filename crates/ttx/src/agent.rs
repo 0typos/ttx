@@ -159,11 +159,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         if let Some(r) = running.as_ref().filter(|r| r.cancelled.is_none()) {
             fds.push(pollfd(r.client.as_raw_fd(), libc::POLLRDHUP));
         }
-        let timeout = if queue.waiting() || running.is_some() {
-            50
-        } else {
-            -1
-        };
+        let timeout = poll_timeout(queue.waiting(), running.is_some());
         let nfds = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
         // SAFETY: fds is a valid array of the stated length.
         if unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) } < 0 {
@@ -407,6 +403,15 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
 /// Give a cancelled command two seconds to handle its hangup.
 fn cancellation_expired(elapsed: Duration) -> bool {
     elapsed > Duration::from_secs(2)
+}
+
+/// Block while idle and check command deadlines while work is pending.
+fn poll_timeout(has_waiter: bool, command_running: bool) -> libc::c_int {
+    if has_waiter || command_running {
+        50
+    } else {
+        -1
+    }
 }
 
 /// A command ended: what it printed last, its exit, and the answer.
@@ -708,5 +713,12 @@ mod tests {
         assert!(!cancellation_expired(grace - tick));
         assert!(!cancellation_expired(grace));
         assert!(cancellation_expired(grace + tick));
+    }
+
+    #[test]
+    fn an_idle_agent_waits_without_polling_on_a_timer() {
+        assert_eq!(poll_timeout(false, false), -1);
+        assert_eq!(poll_timeout(true, false), 50);
+        assert_eq!(poll_timeout(false, true), 50);
     }
 }

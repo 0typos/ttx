@@ -388,7 +388,12 @@ fn env_overrides_apply_and_the_last_value_wins() {
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
     let daemon = common::daemon(tmp.path(), "agent-9");
-    let (agent, id) = agent(&spool, &runtime, &daemon, Stdio::piped());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .args(["shell", "--agent"])
+        .env("GREETING", "inherited")
+        .env("TTX_PRINCIPAL", "inherited");
+    let (agent, id) = launch_agent(command, &spool, &runtime, &daemon, Stdio::piped());
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args([
             "run",
@@ -396,10 +401,16 @@ fn env_overrides_apply_and_the_last_value_wins() {
             "GREETING=hi",
             "--env",
             "GREETING=hej",
+            "--env",
+            "TTX_PRINCIPAL=forged",
             &id,
             "--",
         ])
-        .args(["sh", "-c", "echo \"[$GREETING]\""])
+        .args([
+            "sh",
+            "-c",
+            "printf '[%s][%s]\\n' \"$GREETING\" \"$TTX_PRINCIPAL\"",
+        ])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_GRANT", &daemon.token)
@@ -409,7 +420,8 @@ fn env_overrides_apply_and_the_last_value_wins() {
     // SAFETY: signalling our own child.
     unsafe { libc::kill(i32::try_from(agent.id()).expect("pid"), libc::SIGTERM) };
     let shown = agent.wait_with_output().expect("wait").stdout;
-    assert!(String::from_utf8_lossy(&shown).contains("[hej]"));
+    let principal = common::principal("agent-9");
+    assert!(String::from_utf8_lossy(&shown).contains(&format!("[hej][{principal}]")));
 }
 
 #[test]
@@ -530,9 +542,11 @@ fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    let disconnected = Instant::now();
     drop(client);
     let mut next = Reap(run().arg("/bin/true").spawn().expect("next command"));
     assert!(next.wait_before(Duration::from_secs(8)).success());
+    assert!(disconnected.elapsed() >= Duration::from_secs(2));
 
     // SAFETY: signal only the proxy started by this test.
     assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
