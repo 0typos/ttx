@@ -762,6 +762,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn piped_text_reports_each_missing_range_and_keeps_the_surrounding_text() {
+        use ttx_log::piped::{Kind, Piped, Record};
+
+        let piped = Piped {
+            records: vec![
+                Record {
+                    ts_unix_ns: 0,
+                    kind: Kind::Data,
+                    offset: 0,
+                    data: b"x".to_vec(),
+                },
+                Record {
+                    ts_unix_ns: 1,
+                    kind: Kind::Data,
+                    offset: 3,
+                    data: b"line\r\n".to_vec(),
+                },
+            ],
+            end: Some(Record {
+                ts_unix_ns: 2,
+                kind: Kind::End,
+                offset: 12,
+                data: Vec::new(),
+            }),
+        };
+        assert_eq!(
+            piped_text(&piped).as_deref(),
+            Some("x\n[… 2 bytes not kept …]\nline\n\n[… 3 bytes not kept …]")
+        );
+    }
+
+    #[test]
+    fn piped_text_rejects_nuls_and_more_than_five_percent_invalid_characters() {
+        use ttx_log::piped::{Kind, Piped, Record};
+
+        let data = |offset, bytes: &[u8]| Record {
+            ts_unix_ns: 0,
+            kind: Kind::Data,
+            offset,
+            data: bytes.to_vec(),
+        };
+        let mut piped = Piped {
+            records: vec![data(0, b"\xff"), data(1, &[b'a'; 19])],
+            end: None,
+        };
+        assert_eq!(piped_text(&piped), Some(format!("�{}", "a".repeat(19))));
+        piped.records[1].data.pop();
+        assert_eq!(piped_text(&piped), None);
+        piped.records[0].data[0] = b'\0';
+        assert_eq!(piped_text(&piped), None);
+    }
+
+    #[test]
     fn plain_output_keeps_tabs_newlines_and_unicode_and_removes_controls() {
         assert_eq!(plain("path\tvalue\n"), "path\tvalue\n");
         assert_eq!(
