@@ -348,11 +348,22 @@ impl Session {
                     u16::try_from(s.cols).unwrap_or(u16::MAX),
                     u16::try_from(s.rows).unwrap_or(u16::MAX),
                 );
+                match r.resize(size.0, size.1) {
+                    Ok(()) => {}
+                    Err(ttx_render::Error::GridLimit { .. }) => {
+                        // The raw state is still available for replay. Keep the last workable
+                        // grid for search and drop any command boundary crossing this resize.
+                        *screen_start = None;
+                        scanner.reset();
+                        deriver.gap(at);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
                 if size != self.size {
                     *screen_start = None;
                     self.size = size;
                 }
-                r.resize(size.0, size.1)?;
             }
             Some(Body::Output(o)) => {
                 self.last = at;
@@ -739,6 +750,51 @@ impl Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_resize_keeps_the_last_grid_and_later_output_searchable() {
+        let recording = Id::from_u128(1);
+        let segment = Id::from_u128(2);
+        let mut session =
+            Session::keyed(&recording.to_string(), &recording.to_string()).expect("render session");
+        let resize = |cols, rows| v1::Frame {
+            body: Some(Body::State(v1::State {
+                cols,
+                rows,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        session
+            .frame(segment, 24, resize(u32::MAX, u32::MAX), &[])
+            .expect("oversized state");
+        assert_eq!(session.size, (80, 24));
+        session
+            .frame(segment, 60, resize(100, 40), &[])
+            .expect("valid state");
+        assert_eq!(session.size, (100, 40));
+        session
+            .frame(
+                segment,
+                90,
+                v1::Frame {
+                    body: Some(Body::Output(v1::Output {
+                        data: b"after resize".to_vec(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .expect("later output");
+        let derived = session.finish(&[]).expect("derived text");
+        assert!(
+            derived
+                .chunks
+                .iter()
+                .any(|(_, text)| text == "after resize")
+        );
+    }
 
     #[test]
     fn committed_lines_fill_chunks_across_harvests_and_snapshots_stand_alone() {

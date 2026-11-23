@@ -56,7 +56,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 22] = [
+pub const OFFSETS: [(&str, &str, &str); 28] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -75,6 +75,12 @@ pub const OFFSETS: [(&str, &str, &str); 22] = [
     ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
     ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
+    ("OFF_TASK_COMM", "task_struct", "comm"),
+    ("OFF_TASK_REAL_CRED", "task_struct", "real_cred"),
+    ("OFF_CRED_UID", "cred", "uid"),
+    ("OFF_CRED_GID", "cred", "gid"),
+    ("OFF_SIG_FLAGS", "signal_struct", "flags"),
+    ("OFF_SIG_EXIT_CODE", "signal_struct", "group_exit_code"),
     ("OFF_SIG_PIDS", "signal_struct", "pids"),
     ("OFF_SIG_TTY", "signal_struct", "tty"),
     ("OFF_PID_NUMBERS", "pid", "numbers"),

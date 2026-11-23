@@ -146,6 +146,18 @@ fn privacy_mark_failed() {
 static OFF_TASK_SIGNAL: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_EXIT_CODE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_COMM: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_REAL_CRED: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_CRED_UID: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_CRED_GID: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SIG_FLAGS: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SIG_EXIT_CODE: u32 = 0;
 /// Zero on kernels whose scheduler exit tracepoint has no group-dead flag.
 #[unsafe(no_mangle)]
 static OFF_EXIT_GROUP_DEAD: u32 = 0;
@@ -1497,19 +1509,43 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
         return 0;
     }
     if let Some((entry, slot)) = meta_init!(META, KIND_EXIT) {
-        if !leader_exiting {
-            let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
-            let leader: u64 = kread(task, off(&OFF_TASK_GROUP_LEADER), 0);
-            let code = kread(leader as usize as *const u8, off(&OFF_TASK_EXIT_CODE), 0);
-            // SAFETY: these fields are in the reserved event and belong to the group leader.
-            unsafe {
-                (&raw mut (*slot).pid).write(tgid);
-                (&raw mut (*slot).exit_code).write(code);
-            }
-        }
+        // SAFETY: meta_init initialized the reserved event and the probe owns it.
+        unsafe { fill_group_exit(slot, tgid, leader_exiting) };
         entry.submit(0);
     }
     0
+}
+
+/// Describe the process that a waiter reaps, using the group status when present.
+#[inline(always)]
+unsafe fn fill_group_exit(slot: *mut MetaEvent, tgid: u32, leader_exiting: bool) {
+    // linux/sched/signal.h
+    const SIGNAL_GROUP_EXIT: u32 = 0x04;
+    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let leader = if leader_exiting {
+        task
+    } else {
+        kread(task, off(&OFF_TASK_GROUP_LEADER), 0u64) as usize as *const u8
+    };
+    let signal = kread(task, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let flags = kread(signal, off(&OFF_SIG_FLAGS), 0u32);
+    let status = if flags & SIGNAL_GROUP_EXIT != 0 {
+        kread(signal, off(&OFF_SIG_EXIT_CODE), 0)
+    } else {
+        kread(leader, off(&OFF_TASK_EXIT_CODE), 0)
+    };
+    // SAFETY: the caller owns the initialized ring slot. Probe helpers check kernel addresses.
+    unsafe {
+        (*slot).pid = tgid;
+        (*slot).exit_code = status;
+        if !leader_exiting && (*slot).ret == 0 {
+            let comm = leader.wrapping_add(off(&OFF_TASK_COMM));
+            let _ = bpf_probe_read_kernel_buf(comm, &mut (*slot).comm);
+            let cred = kread(leader, off(&OFF_TASK_REAL_CRED), 0u64) as usize as *const u8;
+            (*slot).uid = kread(cred, off(&OFF_CRED_UID), u32::MAX);
+            (*slot).gid = kread(cred, off(&OFF_CRED_GID), u32::MAX);
+        }
+    }
 }
 
 /// Determine group completion once, even if old kernels expose only a per-thread event.
