@@ -34,7 +34,12 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["shell", "sh", "-c", "tty; read x; echo got $x; exit 3"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
         .env("TTX_SPOOL", spool.path())
+        .env("TTX_SOCKET", spool.path().join("absent.sock"))
+        .env("TTX_REVIEW_SETTING", "synthetic setting")
+        .env("TTX_REVIEW_TOKEN", "synthetic secret")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -56,6 +61,26 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
         panic!("terminal frame first: {:?}", frames[0]);
     };
     assert!(t.proxy_pid != 0);
+    let environment = frames
+        .iter()
+        .find_map(|frame| match &frame.body {
+            Some(Body::Marker(marker)) if marker.kind == ttx_api::ENVIRONMENT => {
+                Some(&marker.reason)
+            }
+            _ => None,
+        })
+        .expect("starting environment");
+    assert!(
+        environment
+            .lines()
+            .any(|line| line == "TTX_REVIEW_SETTING=synthetic setting")
+    );
+    assert!(
+        environment
+            .lines()
+            .any(|line| line == "TTX_REVIEW_TOKEN=(hidden)")
+    );
+    assert!(!environment.contains("synthetic secret"));
     let input: Vec<&v1::Input> = frames
         .iter()
         .filter_map(|f| match &f.body {
@@ -80,6 +105,10 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
         panic!("exit frame last");
     };
     assert_eq!(e.exit_code, 0x300);
+    let process = e.process.as_ref().expect("exit process");
+    assert_ne!(process.pid, 0);
+    assert_eq!(process.pid, process.tgid);
+    assert_eq!(process.comm, "sh");
 }
 
 #[test]
