@@ -2234,6 +2234,7 @@ mod tests {
 
         let first = boot.join(format!("{}.seg", Id::from_u128(10)));
         let mut writer = ttx_log::Writer::create(&first, Id::now()).expect("host segment");
+        writer.append(&frame(0, exec(17))).expect("new boot fact");
         writer.append(&frame(1, terminal(one, 17))).expect("frame");
         writer.append(&frame(9, exec(17))).expect("frame");
         // Waits for the terminal frame that binds its tty.
@@ -2244,7 +2245,8 @@ mod tests {
             said(reader.read(host.path()).0),
             said(&host_facts(host.path()))
         );
-        assert_eq!(reader.host.facts[&one.to_string()].len(), 1);
+        assert_eq!(reader.host.facts[&one.to_string()].len(), 2);
+        assert_eq!(reader.host.facts[&zero.to_string()].len(), 1);
 
         // An earlier fact arrives late, the orphan is bound, and a frame is caught half written.
         writer.append(&frame(4, exec(17))).expect("frame");
@@ -2270,7 +2272,7 @@ mod tests {
             said(reader.read(host.path()).0),
             said(&host_facts(host.path()))
         );
-        assert_eq!(reader.host.facts[&one.to_string()].len(), 2);
+        assert_eq!(reader.host.facts[&one.to_string()].len(), 3);
         assert_eq!(reader.host.facts[&zero.to_string()].len(), 1);
         assert!(reader.host.released.contains(&one.to_string()));
 
@@ -2280,12 +2282,26 @@ mod tests {
         let (_, spoken) = reader.read(host.path());
         assert_eq!(spoken, HashSet::from([two.to_string()]));
 
-        // A segment that goes away is not something the daemon does: start again.
-        fs::remove_file(&first).expect("remove");
+        // Losing the newest segment also loses its release witness.
+        fs::remove_file(&second).expect("remove newest segment");
+        let _ = reader.read(host.path());
+        assert!(!reader.host.released.contains(&one.to_string()));
+        assert_eq!(reader.host.facts[&two.to_string()].len(), 2);
+
+        // A segment with a new name must be replayed even when it is longer.
+        let replacement = boot.join(format!("{}.seg", Id::from_u128(12)));
+        fs::rename(&first, &replacement).expect("move segment");
+        writer.append(&frame(10, exec(17))).expect("new frame");
+        writer.sync().expect("sync moved segment");
+        let _ = reader.read(host.path());
+        assert_eq!(reader.host.facts[&one.to_string()].len(), 4);
+
+        fs::remove_file(&replacement).expect("remove remaining segment");
         assert_eq!(
             said(reader.read(host.path()).0),
             said(&host_facts(host.path()))
         );
+        assert!(!reader.host.facts.contains_key(&one.to_string()));
     }
 
     #[test]
