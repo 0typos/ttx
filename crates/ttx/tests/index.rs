@@ -44,6 +44,65 @@ fn ttx(args: &[&str]) -> String {
 }
 
 #[test]
+fn the_running_indexer_indexes_a_recording_created_after_startup() {
+    use std::fs;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    struct Indexer(Child);
+    impl Drop for Indexer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::tempdir().expect("tempdir");
+    for directory in ["terminals", "owned", "runs", "host"] {
+        fs::create_dir(root.path().join(directory)).expect("store directory");
+    }
+    let indexer = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg("__indexd")
+        .arg(root.path())
+        .spawn()
+        .expect("start indexer");
+    let mut indexer = Indexer(indexer);
+    let index = root.path().join("index");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !index.join("commands-head").exists() {
+        assert!(indexer.0.try_wait().expect("check indexer").is_none());
+        assert!(Instant::now() < deadline, "indexer never completed startup");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let id = Id::now().to_string();
+    let recording = root.path().join("terminals").join(&id);
+    fs::create_dir(&recording).expect("recording");
+    let segment = Id::now();
+    let mut writer =
+        Writer::create(&recording.join(format!("{segment}.seg")), segment).expect("create segment");
+    for n in 1..=30 {
+        writer
+            .append(&output(n, b"newrecordingword\r\n"))
+            .expect("append");
+    }
+    writer.sync().expect("sync");
+
+    let db = index.join("index.sqlite");
+    let db = db.to_str().expect("UTF-8 test path");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = ttx(&["search", "--db", db, "newrecordingword"]);
+        if found.contains(&id) {
+            break;
+        }
+        assert!(indexer.0.try_wait().expect("check indexer").is_none());
+        assert!(Instant::now() < deadline, "new recording was not indexed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn a_marked_command_is_derived_and_its_output_names_it() {
     let root = tempfile::tempdir().expect("tempdir");
     let terminal = Id::now().to_string();

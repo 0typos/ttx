@@ -259,12 +259,11 @@ impl Watch {
                 let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
                 let made = mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0;
                 let watch = field(0) as i32;
+                // Removed watches and queue overflow (wd -1) both need a full pass.
                 if mask & libc::IN_IGNORED != 0 {
                     self.watched.remove(&watch);
                 }
                 match self.watched.get(&watch) {
-                    // A watch the kernel dropped, or a queue that overflowed.
-                    _ if mask & (libc::IN_IGNORED | libc::IN_Q_OVERFLOW) != 0 => all = true,
                     Some((dir, Kind::Recording)) => {
                         dirs.insert(dir.clone());
                     }
@@ -342,7 +341,7 @@ fn pass(
     };
     let owed = db.with_extension("scrub-owed");
     if dirs.is_empty() {
-        return scrub_if_owed(idx, &owed);
+        return finish_pass(open, idx, &owed, Instant::now());
     }
     let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
     let uids: Vec<PathBuf> = subdirs(&data.join("owned"));
@@ -362,9 +361,21 @@ fn pass(
             }
         }
     }
-    open.retain(|_, o| o.seen.elapsed() < IDLE);
+    finish_pass(open, idx, &owed, Instant::now())
+}
+
+/// Release idle renderer state and finish any pending index scrub.
+fn finish_pass(
+    open: &mut HashMap<PathBuf, Open>,
+    idx: &mut Index,
+    owed: &Path,
+    now: Instant,
+) -> anyhow::Result<()> {
+    if let Some(cutoff) = now.checked_sub(IDLE) {
+        open.retain(|_, recording| recording.seen > cutoff);
+    }
     idx.prune_live_prefixes();
-    scrub_if_owed(idx, &owed)
+    scrub_if_owed(idx, owed)
 }
 
 /// Retry an interrupted privacy scrub even when no recording directories remain.
@@ -800,8 +811,18 @@ mod tests {
         // What a pass writes must not bring on the next pass.
         let db = data.path().join("index.sqlite");
         let mut idx = ingest::open(&db).expect("index");
-        let _ = pass(data.path(), &db, &mut idx, &mut HashMap::new());
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let observed_key = observed.file_name().unwrap().to_str().unwrap();
+        let owned_key = format!("owned/1000/{}", owned.file_name().unwrap().display());
+        let source = idx.ingested(&owned_key).unwrap().expect("owned recording");
+        assert!(idx.ingested(observed_key).unwrap().is_some());
         assert_eq!(written(data.path()), three);
+        fs::write(owned.join("unrelated-file"), b"note").expect("unrelated file");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert_eq!(
+            idx.ingested(&owned_key).unwrap().as_deref(),
+            Some(source.as_str())
+        );
     }
 
     #[test]
@@ -904,13 +925,14 @@ mod tests {
         let db = data.path().join("index").join("index.sqlite");
         let mut idx = ingest::open(&db).expect("index");
         let mut host = ingest::HostReader::default();
+        let mut open = HashMap::new();
         let only = HashSet::from([observed.clone()]);
         let head = idx.command_head().expect("journal head");
         super::pass(
             data.path(),
             &db,
             &mut idx,
-            &mut HashMap::new(),
+            &mut open,
             &mut host,
             Some(&only),
         )
@@ -919,11 +941,199 @@ mod tests {
         assert_eq!(idx.command_head().expect("journal head"), head);
         assert!(hits(&idx, "first") > 0);
         assert_eq!(hits(&idx, "quiet"), 0);
+        let now = Instant::now();
+        let cutoff = now - IDLE;
+        let owed = db.with_extension("scrub-owed");
+        open.get_mut(&observed).expect("observed session").seen = cutoff + Duration::from_nanos(1);
+        finish_pass(&mut open, &mut idx, &owed, now).expect("before idle limit");
+        assert!(open.contains_key(&observed));
+        open.get_mut(&observed).expect("observed session").seen = cutoff;
+        finish_pass(&mut open, &mut idx, &owed, now).expect("at idle limit");
+        assert!(!open.contains_key(&observed));
         assert_eq!(
             watch.wait(Duration::ZERO),
             None,
             "a pass must not bring on the next"
         );
+    }
+
+    #[test]
+    fn watching_falls_back_when_any_directory_cannot_be_watched() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let mut watch = Watch::new().expect("inotify");
+        assert!(watch.add(&data.path().join("not-created"), Kind::Recording));
+        std::os::unix::fs::symlink("host", data.path().join("host")).expect("unwatchable host");
+        assert!(!watch.cover(data.path()));
+    }
+
+    #[test]
+    fn deleting_a_watched_recording_requests_a_full_pass() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let recording = data.path().join("recording");
+        fs::create_dir(&recording).expect("recording");
+        let mut watch = Watch::new().expect("inotify");
+        assert!(watch.add(data.path(), Kind::Parent));
+        fs::remove_dir(&recording).expect("remove recording");
+        assert_eq!(watch.wait(Duration::from_secs(1)), Some(Changed::All));
+
+        fs::create_dir(&recording).expect("recreate recording");
+        assert_eq!(
+            watch.wait(Duration::from_secs(1)),
+            Some(Changed::Some(HashSet::from([recording.clone()])))
+        );
+        drop(watch);
+        let mut watch = Watch::new().expect("recording watch");
+        assert!(watch.add(&recording, Kind::Recording));
+        fs::remove_dir(&recording).expect("remove recording");
+        assert_eq!(watch.wait(Duration::from_secs(1)), Some(Changed::All));
+        assert!(watch.watched.is_empty());
+    }
+
+    #[test]
+    fn an_empty_store_prunes_idle_sessions_and_finishes_an_owed_scrub() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let recording = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&recording).expect("recording");
+        segment(&recording, 1, "retired");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
+        open.get_mut(&recording).expect("cached recording").seen =
+            Instant::now() - IDLE - Duration::from_secs(1);
+        fs::rename(&recording, data.path().join("retired")).expect("retire raw directory");
+
+        let owed = db.with_extension("scrub-owed");
+        fs::write(&owed, b"").expect("owe a scrub");
+        pass(data.path(), &db, &mut idx, &mut open).expect("empty pass");
+        assert!(!owed.exists());
+        assert!(open.is_empty());
+    }
+
+    #[test]
+    fn host_facts_include_their_terminal_in_a_scoped_pass() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let id = Id::now();
+        let missing_id = Id::now();
+        let missing_key = missing_id.to_string();
+        let recording = data.path().join("terminals").join(id.to_string());
+        let missing = data.path().join("terminals").join(&missing_key);
+        let boot = data.path().join("host/boot");
+        fs::create_dir_all(&recording).expect("recording");
+        fs::create_dir_all(&boot).expect("host boot");
+        segment(&recording, 1, "hostnamedword");
+        let id_segment = Id::from_u128(2);
+        let mut log = ttx_log::Writer::create(&boot.join(format!("{id_segment}.seg")), id_segment)
+            .expect("host segment");
+        for terminal in [id, missing_id] {
+            log.append(&ttx_frame::encode(&v1::Frame {
+                body: Some(Body::Terminal(v1::Terminal {
+                    id: terminal.to_bytes().to_vec(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }))
+            .expect("binding");
+        }
+        log.sync().expect("sync");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::from([(
+            missing.clone(),
+            Open {
+                session: Session::keyed(&missing_key, &missing_key).expect("cached session"),
+                log: TextLog::open(&text_dir(data.path(), &missing).unwrap(), &missing_key),
+                seen: Instant::now(),
+                text_expired: 0,
+                indexed_prefix: None,
+            },
+        )]);
+        super::pass(
+            data.path(),
+            &db,
+            &mut idx,
+            &mut open,
+            &mut ingest::HostReader::default(),
+            Some(&HashSet::new()),
+        )
+        .expect("host-directed pass");
+        assert!(hits(&idx, "hostnamedword") > 0);
+        assert!(
+            open.contains_key(&missing),
+            "missing directories are skipped"
+        );
+    }
+
+    #[test]
+    fn a_new_deletion_owes_one_scrub_and_a_nondirectory_text_path_is_reported() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let id = Id::now().to_string();
+        let recording = data.path().join("terminals").join(&id);
+        fs::create_dir_all(&recording).expect("recording");
+        let text = text_dir(data.path(), &recording).unwrap();
+        fs::create_dir_all(text.parent().unwrap()).expect("text parent");
+        fs::write(&text, b"not a directory").expect("malformed text path");
+        let db = data.path().join("index.sqlite");
+        let owed = db.with_extension("scrub-owed");
+        let mut idx = ingest::open(&db).expect("index");
+        let record = |idx: &mut Index| {
+            one(
+                data.path(),
+                &recording,
+                &ingest::Host::default(),
+                &HashSet::new(),
+                &ingest::Assertions::default(),
+                &owed,
+                idx,
+                &mut HashMap::new(),
+            )
+        };
+        let error = record(&mut idx).expect_err("invalid text path");
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotADirectory)
+        );
+        fs::remove_file(text).expect("remove malformed text path");
+        ttx_log::tombstone::bury(&recording, "deleted").expect("tombstone");
+        record(&mut idx).expect("forget recording");
+        assert!(owed.is_file());
+        assert_eq!(
+            idx.ingested(&id).unwrap().as_deref(),
+            Some(ttx_index::DELETED)
+        );
+        scrub_if_owed(&mut idx, &owed).expect("scrub");
+        record(&mut idx).expect("revisit tombstone");
+        assert!(!owed.exists());
+    }
+
+    #[test]
+    fn an_indexed_live_prefix_keeps_the_old_and_new_output() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let recording = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&recording).expect("recording");
+        segment(&recording, 1, "prefixword");
+        segment(&recording, 2, "prefixword");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
+        let prefix = open[&recording]
+            .indexed_prefix
+            .as_ref()
+            .expect("live prefix");
+        assert!(prefix.committed() > 0);
+        let key = recording.file_name().unwrap().to_str().unwrap();
+        let source = idx.ingested(key).unwrap();
+        assert!(idx.prefix_is_current(prefix, source.as_deref()).unwrap());
+
+        segment(&recording, 3, "appendedword");
+        pass(data.path(), &db, &mut idx, &mut open).expect("append pass");
+        assert!(hits(&idx, "prefixword") > 0);
+        assert!(hits(&idx, "appendedword") > 0);
+        let recording = &open[&recording];
+        let prefix = recording.indexed_prefix.as_ref().expect("updated prefix");
+        assert_eq!(prefix.committed(), recording.session.final_chunks().len());
     }
 
     #[test]
@@ -1407,9 +1617,11 @@ mod tests {
         let mut idx = ingest::open(&db).expect("index");
         let mut open = HashMap::new();
         pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
+        assert!(open[&dir].indexed_prefix.is_some());
         fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("mark raw");
         fs::remove_file(old).expect("evict raw");
         pass(data.path(), &db, &mut idx, &mut open).expect("raw expiry pass");
+        assert!(open[&dir].indexed_prefix.is_none());
         assert!(hits(&idx, "oldword") > 0, "search retained derived text");
 
         let text = text_dir(data.path(), &dir).expect("text directory");
