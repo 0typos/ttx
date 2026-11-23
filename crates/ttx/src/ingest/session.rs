@@ -1124,6 +1124,11 @@ mod tests {
             enters: 1,
             ..v1::Input::default()
         });
+        let withheld = Body::Input(v1::Input {
+            enters: 1,
+            withheld: true,
+            ..v1::Input::default()
+        });
         let output = |data: &[u8]| {
             Body::Output(v1::Output {
                 data: data.to_vec(),
@@ -1134,8 +1139,9 @@ mod tests {
             (1, enter.clone()),
             (2, output(b"\x1b[?1049halternate screen\r\n")),
             (3, output(b"\x1b[?1049l")),
-            (4, enter),
-            (5, output(b"next command\r\n")),
+            (4, withheld),
+            (5, enter),
+            (6, output(b"next command\r\n")),
         ] {
             let frame = v1::Frame {
                 time: Some(v1::Time {
@@ -1151,6 +1157,47 @@ mod tests {
         assert_eq!(derived.submissions.len(), 2);
         assert_eq!(derived.submissions[0].text, None);
         assert_eq!(derived.submissions[1].text.as_deref(), Some("next command"));
+    }
+
+    #[test]
+    fn a_nested_execution_or_new_prompt_invalidates_the_pending_command_screen() {
+        let recording = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let boundaries: [&[u8]; 4] = [
+            b"",
+            b"\x1b]133;C;cmdline=nested\x07",
+            b"\x1b]133;C\x07",
+            b"\x1b]133;A\x07",
+        ];
+        for boundary in boundaries {
+            let mut session = Session::new(&recording).expect("session");
+            let timeline = [
+                b"\x1b]133;C;cmdline=first\x07".as_slice(),
+                boundary,
+                b"new terminal row\r\n",
+                b"\x1b]133;D;0\x07",
+            ];
+            for (at, data) in (1..).zip(timeline) {
+                let frame = v1::Frame {
+                    time: Some(v1::Time {
+                        unix_ns: at,
+                        mono_ns: at,
+                    }),
+                    body: Some(Body::Output(v1::Output {
+                        data: data.to_vec(),
+                        ..Default::default()
+                    })),
+                };
+                session.frame(segment, at, frame, &[]).expect("frame");
+            }
+            let derived = session.finish(&[]).expect("derive command screens");
+            let screen = derived
+                .chunks
+                .iter()
+                .find(|(seen, _)| seen.kind == COMMAND_SCREEN)
+                .map(|(_, text)| text.as_str());
+            assert_eq!(screen, boundary.is_empty().then_some("new terminal row"));
+        }
     }
 
     #[test]
