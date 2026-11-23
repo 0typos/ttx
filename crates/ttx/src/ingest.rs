@@ -1748,6 +1748,64 @@ mod tests {
     }
 
     #[test]
+    fn store_search_replay_selects_a_valid_segment_and_can_use_a_local_path() {
+        let segment = Id::from_u128(42);
+        let hit = StoreHit {
+            recording: "user's terminal".into(),
+            segment: segment.to_bytes().to_vec(),
+            segment_range: Some("invalid".into()),
+            offset: Some(7),
+            replay_via_store: true,
+            replay_path: "/tmp/user's directory/recording.seg".into(),
+            replay_requires_root: true,
+            ..StoreHit::default()
+        };
+        let remote = SearchResult::from(hit.clone());
+        assert_eq!(
+            remote.replay_hint(),
+            Some(format!("ttx export --store 'user'\\''s terminal' --segment {segment} --from 7 > recording.cast").as_str())
+        );
+        assert_eq!(remote.json()["replay"]["segment"], segment.to_string());
+
+        let local = SearchResult::from(StoreHit {
+            segment: vec![1],
+            ..hit.clone()
+        });
+        assert_eq!(
+            local.replay_hint(),
+            Some("sudo ttx cat --from 7 '/tmp/user'\\''s directory/recording.seg'")
+        );
+        assert!(local.json()["replay"]["segment"].is_null());
+        assert!(
+            SearchResult::from(StoreHit {
+                replay_requires_root: false,
+                replay_via_store: false,
+                ..hit.clone()
+            })
+            .replay_hint()
+            .unwrap()
+            .starts_with("ttx cat")
+        );
+        assert!(
+            SearchResult::from(StoreHit {
+                kind: ttx_index::PIPED.into(),
+                raw_expired: true,
+                ..hit.clone()
+            })
+            .replay_hint()
+            .is_none()
+        );
+        assert!(
+            SearchResult::from(StoreHit {
+                offset: None,
+                ..hit
+            })
+            .replay_hint()
+            .is_none()
+        );
+    }
+
+    #[test]
     fn assertions_use_the_terminal_id_from_a_managed_recording_key() {
         let id = Id::from_u128(1);
         assert_eq!(assertion_terminal(&id.to_string()), Some(id));
