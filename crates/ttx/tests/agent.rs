@@ -373,7 +373,9 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).expect("executable");
     let refused = run_in(&runtime, &daemon, &work, &id, &["./invalid-executable"]);
     assert_eq!(refused.status.code(), Some(125));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("could not start"));
+    let refused = String::from_utf8_lossy(&refused.stderr);
+    assert!(refused.contains("could not start"));
+    assert!(refused.contains(&format!("(os error {})", libc::ENOEXEC)));
     let privacy = run(&["ttx", "untrack"]);
     assert_eq!(privacy.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&privacy.stderr).contains("privacy"));

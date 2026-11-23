@@ -717,6 +717,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn environment_overrides_keep_only_the_last_value_and_the_attested_principal() {
+        let (master, slave) = openpty(
+            None,
+            &libc::winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .expect("test terminal");
+        let inherited = ["KEEP=ambient", "OVERRIDE=ambient", "TTX_PRINCIPAL=ambient"]
+            .map(|entry| CString::new(entry).unwrap());
+        let request = Submit {
+            argv: vec!["/bin/env".into()],
+            env: [
+                "OVERRIDE=first",
+                "NEW=fresh",
+                "OVERRIDE=last",
+                "TTX_PRINCIPAL=forged",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            principal: "fixture/attested".into(),
+            ..Default::default()
+        };
+        let started =
+            start(&request, slave.as_raw_fd(), master.as_raw_fd(), &inherited).expect("start env");
+        assert_eq!(crate::shell::wait(started.pid), 0);
+        drop(slave);
+        let mut output = Vec::new();
+        let result = std::io::Read::read_to_end(&mut fs::File::from(master), &mut output);
+        if let Err(error) = result {
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        }
+        assert_eq!(
+            String::from_utf8(output)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "KEEP=ambient",
+                "NEW=fresh",
+                "OVERRIDE=last",
+                "TTX_PRINCIPAL=fixture/attested"
+            ],
+        );
+    }
+
+    #[test]
     fn cancellation_escalates_after_the_grace_period() {
         let grace = Duration::from_secs(2);
         let tick = Duration::from_nanos(1);
