@@ -185,6 +185,8 @@ pub struct Store {
     interrupted: HashSet<Id>,
     receipts: Option<Receipts>,
     pub meta_positions: Option<receipts::RingPositions>,
+    /// Producer and consumer cursors for the argument ring.
+    pub args_positions: Option<receipts::RingPositions>,
     /// The output ring's cursors, mapped once.
     pub out_positions: Option<receipts::RingPositions>,
     byte_map_id: u32,
@@ -302,6 +304,7 @@ impl Store {
             interrupted: HashSet::new(),
             receipts: None,
             meta_positions: None,
+            args_positions: None,
             out_positions: None,
             byte_map_id: 0,
             pending_crash: None,
@@ -1239,7 +1242,6 @@ impl Store {
 
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
-        self.runs.sync()?;
         self.observed.retain(|_, fanout| fanout.has_viewers());
         // A recording deleted while open is not written to again: its tty's
         // next bytes start another.
@@ -1290,7 +1292,9 @@ impl Store {
         if let Some(receipts) = self.receipts.as_mut() {
             receipts.checkpoint()?;
         }
-        Ok(())
+        // Terminal evidence and its replay checkpoint are durable before
+        // flushing run metadata and pipe output.
+        self.runs.sync()
     }
 
     fn persist_discards(&mut self) -> io::Result<()> {

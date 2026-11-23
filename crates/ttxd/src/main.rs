@@ -721,16 +721,31 @@ fn main() -> anyhow::Result<()> {
         }
     }
     store.cut_all_observed("the capture daemon stopped");
-    // The rings are not pinned yet, so empty them completely before exit.
-    while drain(
-        &mut cap,
-        &mut store,
-        &live,
-        &mut totals,
-        &mut bad_version,
-        &mut meta_drops,
-        untracked.as_ref(),
-    )? {}
+    let mut pipe_tail = None;
+    while pipe_tail.is_none_or(|(_, deadline)| Instant::now() < deadline) {
+        if drain(
+            &mut cap,
+            &mut store,
+            &live,
+            &mut totals,
+            &mut bad_version,
+            &mut meta_drops,
+            untracked.as_ref(),
+        )? {
+            continue;
+        }
+        let Some(positions) = store.out_positions.as_ref() else {
+            break;
+        };
+        // Give queued pipe ends a bounded chance to clear busy argument
+        // reservations. Pinned hooks may keep producing after this snapshot.
+        let (target, _) = *pipe_tail
+            .get_or_insert_with(|| (positions.producer.read(), Instant::now() + FLUSH_EVERY));
+        if positions.consumer.read() >= target {
+            break;
+        }
+        std::thread::yield_now();
+    }
     account_drops(
         &cap,
         &mut store,
@@ -785,10 +800,9 @@ fn prepare_store(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One bounded pass over both rings into the store. Returns whether a
-/// budget ran out, i.e. a ring may still hold items. The budget is checked
-/// before an item is taken: a ring item is consumed when it is dropped, so
-/// stopping after `next()` would discard it unrecorded.
+/// Service the capture rings once. Returns whether terminal bytes or
+/// lifecycle metadata need another pass. Each budget is checked before
+/// taking an item, whose drop acknowledges it to the kernel.
 fn drain(
     cap: &mut Capture,
     store: &mut Store,
@@ -866,9 +880,19 @@ fn drain(
         .out_positions
         .as_ref()
         .map(|positions| positions.producer.read());
+    if store.args_positions.is_none()
+        && let Some(ring) = cap.args()
+    {
+        store.args_positions = Some(receipts::RingPositions::map(ring.as_raw_fd())?);
+    }
+    let args_positions = store.args_positions.take();
+    let args_target = args_positions
+        .as_ref()
+        .map(|positions| (positions, positions.producer.read()));
     // What commands were started with, for their launchers' runs, in the order they came.
     let mut budget = DRAIN_BUDGET;
     while budget > 0
+        && args_target.is_some_and(|(positions, target)| positions.consumer.read() < target)
         && let Some(item) = cap.args().and_then(|ring| ring.next())
     {
         budget -= 1;
@@ -893,36 +917,10 @@ fn drain(
             stored(store, |s| s.args(&h, &area, fresh, totals))?;
         }
     }
-    // What commands wrote, up to where the ring stood before their arguments were read: a
-    // chunk comes after its command's arguments, which are then read too. Not past arguments
-    // left unread.
-    if budget > 0
-        && let Some(target) = out_target
-    {
-        let mut budget = DRAIN_BUDGET;
-        let positions = store.out_positions.take().expect("output cursors");
-        while budget > 0
-            && positions.consumer.read() < target
-            && let Some(item) = cap.out().and_then(|ring| ring.next())
-        {
-            budget -= 1;
-            let Some(h) = decode::<ttx_bpf_event::OutHeader>(&item) else {
-                totals.skipped += 1;
-                continue;
-            };
-            if h.version != ttx_bpf_event::OUT_VERSION {
-                *bad_version += 1;
-                continue;
-            }
-            let start = size_of::<ttx_bpf_event::OutHeader>();
-            let Some(data) = item.get(start..start + h.len as usize) else {
-                totals.skipped += 1;
-                continue;
-            };
-            store.out(&h, data);
-        }
-        store.out_positions = Some(positions);
-    }
+    // A busy reservation can stop iteration before its producer frontier.
+    let args_caught_up =
+        args_target.is_none_or(|(positions, target)| positions.consumer.read() >= target);
+    store.args_positions = args_positions;
     // Muted commands, and the processes muted, marked dark: what they start is not read.
     if let Some(mutes) = &store.runs.mutes {
         let dark = std::mem::take(
@@ -1014,6 +1012,34 @@ fn drain(
         } else {
             store.publish_observed();
         }
+    }
+    // Service terminal writes before pipe output. Keep the bounded pipe pass
+    // so queued end records can report their exact trailing gaps.
+    // The snapshot and argument budget keep output behind its command metadata.
+    if args_caught_up && let Some(target) = out_target {
+        let mut budget = DRAIN_BUDGET;
+        let positions = store.out_positions.take().expect("output cursors");
+        while budget > 0
+            && positions.consumer.read() < target
+            && let Some(item) = cap.out().and_then(|ring| ring.next())
+        {
+            budget -= 1;
+            let Some(h) = decode::<ttx_bpf_event::OutHeader>(&item) else {
+                totals.skipped += 1;
+                continue;
+            };
+            if h.version != ttx_bpf_event::OUT_VERSION {
+                *bad_version += 1;
+                continue;
+            }
+            let start = size_of::<ttx_bpf_event::OutHeader>();
+            let Some(data) = item.get(start..start + h.len as usize) else {
+                totals.skipped += 1;
+                continue;
+            };
+            store.out(&h, data);
+        }
+        store.out_positions = Some(positions);
     }
     Ok(bytes_pending || !live.held.is_empty())
 }
@@ -2045,6 +2071,8 @@ fn capture(
             }
             store.set_legacy_metadata(false);
             store.meta_positions = None;
+            store.args_positions = None;
+            store.out_positions = None;
             store
                 .sync()
                 .context("flush old rings before replacing them")?;
