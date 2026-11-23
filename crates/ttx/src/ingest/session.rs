@@ -905,7 +905,9 @@ mod tests {
                 ..v1::Args::default()
             })),
         };
-        session.frame(segment, 48, args, &[]).expect("arguments");
+        session
+            .frame(segment, 48, args.clone(), &[])
+            .expect("arguments");
         let streams = [(0, b"stdout"), (1, b"stderr")];
         for (slot, bytes) in streams {
             let data = Record {
@@ -941,6 +943,18 @@ mod tests {
         assert_eq!((stdout.as_str(), stderr.as_str()), ("stdout", "stderr"));
         assert_eq!(out.to, Some((segment.to_bytes(), 48)));
         assert_eq!(err.to, Some((segment.to_bytes(), 49)));
+
+        let stdout_path = piped::path(run.path(), 3, 0);
+        fs::write(ttx_log::tombstone::expired_marker(&stdout_path), b"").expect("expiry marker");
+        fs::remove_file(stdout_path).expect("expire stdout");
+        let mut rebuilt = Session::keyed(&format!("runs/{id}"), &id).expect("rebuild the run");
+        rebuilt.frame(segment, 48, args, &[]).expect("arguments");
+        rebuilt.piped(run.path());
+        let [(_, text)] = rebuilt.final_chunks() else {
+            panic!("one destination remains after expiry");
+        };
+        assert_eq!(text, "stderr");
+        assert!(rebuilt.piped.is_empty());
     }
 
     #[test]
