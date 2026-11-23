@@ -97,8 +97,9 @@ impl FromStr for Id {
     type Err = ParseIdError;
 
     fn from_str(s: &str) -> Result<Id, ParseIdError> {
-        if s.chars().count() != TEXT_LEN {
-            return Err(ParseIdError::Length(s.chars().count()));
+        let length = s.chars().count();
+        if length != TEXT_LEN {
+            return Err(ParseIdError::Length(length));
         }
         let mut value: u128 = 0;
         for (index, c) in s.chars().enumerate() {
@@ -173,6 +174,18 @@ mod tests {
     }
 
     #[test]
+    fn an_id_preserves_its_raw_integer() {
+        let raw = 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef;
+        assert_eq!(Id::from_u128(raw).as_u128(), raw);
+    }
+
+    #[test]
+    fn debug_shows_the_canonical_id() {
+        let id: Id = SAMPLE_ULID.parse().expect("sample id");
+        assert_eq!(format!("{id:?}"), format!("Id({SAMPLE_ULID})"));
+    }
+
+    #[test]
     fn later_millisecond_sorts_after_any_random_in_earlier_millisecond() {
         let earlier = Id::from_parts(1000, RANDOM_MASK);
         let later = Id::from_parts(1001, 0);
@@ -190,6 +203,12 @@ mod tests {
     fn extremes_encode_to_documented_strings() {
         assert_eq!(Id(0).to_string(), "00000000000000000000000000");
         assert_eq!(Id(u128::MAX).to_string(), "7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+    }
+
+    #[test]
+    fn the_largest_ulid_is_accepted() {
+        let id: Id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".parse().expect("largest ULID");
+        assert_eq!(id.as_u128(), u128::MAX);
     }
 
     #[test]
