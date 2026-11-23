@@ -2289,6 +2289,98 @@ mod tests {
     }
 
     #[test]
+    fn host_replay_tracks_terminal_handoffs_and_stops_at_crash_boundaries() {
+        let dir = tempfile::tempdir().expect("host log");
+        let id = Id::from_u128(1);
+        let path = dir.path().join(format!("{id}.seg"));
+        let mut segment = ttx_log::Writer::create(&path, id).expect("host segment");
+        let tty = Some(v1::TtyRef {
+            tty_ptr: 17,
+            index: 3,
+        });
+        let handoff = |target_pgrp, ret| {
+            Body::Handoff(v1::Handoff {
+                tty,
+                target_pgrp,
+                ret,
+                ..Default::default()
+            })
+        };
+        for (unix_ns, body) in [
+            (
+                1,
+                Body::Ctty(v1::Ctty {
+                    tty,
+                    process: Some(v1::Process {
+                        tgid: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            ),
+            (
+                2,
+                Body::Terminal(v1::Terminal {
+                    id: id.to_bytes().to_vec(),
+                    tty,
+                    ..Default::default()
+                }),
+            ),
+            (
+                3,
+                Body::Gap(v1::Gap {
+                    reason: "ordinary gap".into(),
+                    ..Default::default()
+                }),
+            ),
+            (
+                4,
+                Body::Gap(v1::Gap {
+                    reason: ttx_frame::OUTPUT_DISCARD_REASON.into(),
+                    crash_window: vec![1],
+                    ..Default::default()
+                }),
+            ),
+            (5, handoff(51, 0)),
+            (6, handoff(52, -1)),
+            (7, handoff(0, 0)),
+            (8, handoff(-53, 0)),
+            (
+                9,
+                Body::Gap(v1::Gap {
+                    reason: "interrupted write".into(),
+                    crash_window: vec![2],
+                    ..Default::default()
+                }),
+            ),
+            (10, handoff(54, 0)),
+        ] {
+            segment
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: unix_ns,
+                        unix_ns,
+                    }),
+                    body: Some(body),
+                }))
+                .expect("append host fact");
+        }
+        segment.sync().expect("sync host segment");
+        let host = host_facts(dir.path());
+        let key = id.to_string();
+        assert!(matches!(
+            host.facts[&key].as_slice(),
+            [
+                (1, Fact::Exec { pid: 42, .. }),
+                (3, Fact::Gap),
+                (5, Fact::Handoff { pgrp: 51 }),
+                (9, Fact::Gap)
+            ]
+        ));
+        assert!(host.released.contains(&key));
+    }
+
+    #[test]
     fn a_frame_caught_half_written_is_read_whole_on_the_next_pass() {
         let dir = tempfile::tempdir().expect("tempdir");
         let terminal = Id::now().to_string();
