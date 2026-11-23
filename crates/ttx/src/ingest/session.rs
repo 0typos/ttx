@@ -273,46 +273,54 @@ impl Session {
     /// What a run's commands wrote, from their destinations' files in the run's directory
     /// `dir`: a chunk each, once a file is finished. One that expired, or never came, is let go.
     pub(crate) fn piped(&mut self, dir: &Path) {
-        use ttx_log::piped::{self, Found};
         if self.piped.is_empty() {
             return;
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
-        let mut waiting = std::mem::take(&mut self.piped);
-        for w in &mut waiting {
-            let chunks = &mut self.chunks;
-            // Read whole only once finished: until then its last record says it is not.
-            w.slots.retain(|slot| match piped::path(dir, w.cid, *slot) {
-                file if file.exists() && !piped::finished(&file) => {
-                    now.saturating_sub(w.start_ns) < PIPED_WAIT_NS
+        self.piped_at(dir, now);
+    }
+
+    /// Index finished destinations and discard waits whose deadline has elapsed.
+    fn piped_at(&mut self, dir: &Path, now: u64) {
+        use ttx_log::piped::{self, Found};
+        let chunks = &mut self.chunks;
+        self.piped.retain_mut(|command| {
+            let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;
+            command.slots.retain(|&slot| {
+                let file = piped::path(dir, command.cid, slot);
+                // A concurrent end can arrive after the tail check. Before the
+                // deadline the full read still has a chance to see it.
+                if file.exists() && !piped::finished(&file) && !still_waiting {
+                    return false;
                 }
-                _ => true,
-            } && match piped::find(dir, w.cid, *slot) {
-                Found::Piped(p) if p.end.is_some() => {
-                    if let Some(text) = piped_text(&p).filter(|t| !t.trim().is_empty()) {
-                        chunks.out.push((
-                            Seen {
-                                terminal: chunks.terminal.clone(),
-                                kind: ttx_index::PIPED.into(),
-                                first_unix_ns: w.start_ns,
-                                last_unix_ns: p.end.as_ref().map_or(w.start_ns, |e| e.ts_unix_ns),
-                                from: Some(w.from),
-                                // One chunk per destination: told apart by this alone.
-                                to: Some((w.from.0, w.from.1 + u64::from(*slot))),
-                            },
-                            text,
-                        ));
-                    }
-                    false
+                let output = match piped::find(dir, command.cid, slot) {
+                    Found::Piped(output) => output,
+                    Found::Expired => return false,
+                    Found::None => return still_waiting,
+                };
+                let Some(end) = &output.end else {
+                    return still_waiting;
+                };
+                if let Some(text) = piped_text(&output).filter(|t| !t.trim().is_empty()) {
+                    chunks.out.push((
+                        Seen {
+                            terminal: chunks.terminal.clone(),
+                            kind: ttx_index::PIPED.into(),
+                            first_unix_ns: command.start_ns,
+                            last_unix_ns: end.ts_unix_ns,
+                            from: Some(command.from),
+                            // One coordinate per destination.
+                            to: Some((command.from.0, command.from.1 + u64::from(slot))),
+                        },
+                        text,
+                    ));
                 }
-                Found::Expired => false,
-                _ => now.saturating_sub(w.start_ns) < PIPED_WAIT_NS,
+                false
             });
-        }
-        waiting.retain(|w| !w.slots.is_empty());
-        self.piped = waiting;
+            !command.slots.is_empty()
+        });
     }
 
     /// End inference at a gap in the retained evidence.
@@ -966,6 +974,67 @@ mod tests {
         };
         assert_eq!(text, "stderr");
         assert!(rebuilt.piped.is_empty());
+    }
+
+    #[test]
+    fn missing_and_unfinished_destinations_stop_waiting_at_the_deadline() {
+        use ttx_log::piped::{self, Kind, Record};
+
+        let run = tempfile::tempdir().expect("run directory");
+        let id = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2).to_bytes();
+        let mut session = Session::keyed(&format!("runs/{id}"), &id).expect("run session");
+        let start_ns = 100;
+        session.piped = vec![
+            Waiting {
+                cid: 3,
+                from: (segment, 48),
+                start_ns,
+                slots: vec![0, 1],
+            },
+            Waiting {
+                cid: 4,
+                from: (segment, 96),
+                start_ns,
+                slots: vec![0],
+            },
+        ];
+        let data = Record {
+            ts_unix_ns: start_ns + 1,
+            offset: 0,
+            kind: Kind::Data,
+            data: b"kept output".to_vec(),
+        };
+        let end = Record {
+            ts_unix_ns: start_ns + 2,
+            offset: data.data.len() as u64,
+            kind: Kind::End,
+            data: Vec::new(),
+        };
+        fs::write(piped::path(run.path(), 3, 0), data.encode()).expect("unfinished destination");
+        // Slot 1 has no file. The second command finishes after the first pass.
+        let deadline = start_ns + PIPED_WAIT_NS;
+        session.piped_at(run.path(), deadline - 1);
+        assert_eq!(session.piped[0].slots, [0, 1]);
+        assert_eq!(session.piped[1].slots, [0]);
+        assert!(session.final_chunks().is_empty());
+
+        // A premature end followed by data does not finish the first destination.
+        let malformed: Vec<u8> = [&data, &end, &data]
+            .into_iter()
+            .flat_map(Record::encode)
+            .collect();
+        fs::write(piped::path(run.path(), 3, 0), malformed).expect("unfinished destination");
+        let complete: Vec<u8> = [data, end].iter().flat_map(Record::encode).collect();
+        fs::write(piped::path(run.path(), 4, 0), complete).expect("finished destination");
+        session.piped_at(run.path(), deadline);
+        assert!(session.piped.is_empty());
+        let [(seen, output)] = session.final_chunks() else {
+            panic!("only the finished destination is indexed");
+        };
+        assert_eq!(output, "kept output");
+        assert_eq!(seen.from, Some((segment, 96)));
+        assert_eq!(seen.last_unix_ns, start_ns + 2);
     }
 
     #[test]
