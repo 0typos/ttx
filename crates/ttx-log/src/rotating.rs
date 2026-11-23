@@ -214,10 +214,11 @@ impl Rotating {
         Ok(())
     }
 
-    /// Append one payload; `key` (wall-clock milliseconds) dates a seek
-    /// checkpoint when one is due, `None` for a payload with no time. `Ok`
-    /// means the payload is in a readable segment, though maybe not yet on
-    /// disk; an error means it is not.
+    /// Append one payload. When a checkpoint is due, `key` supplies its
+    /// wall-clock time in milliseconds. `None` skips the checkpoint.
+    /// After success, use [`flush`](Self::flush) for visibility and
+    /// [`sync`](Self::sync) for durability. Sync during rotation can fail
+    /// after writing the frame.
     pub fn append(&mut self, key: Option<u64>, payload: &[u8]) -> io::Result<()> {
         self.append_with(key, payload, |_, _| Ok(()))
     }
@@ -333,6 +334,148 @@ mod tests {
     }
 
     #[test]
+    fn retained_span_is_ordered_and_reports_expiry_in_the_middle() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let [first, middle, last] = [1, 2, 3].map(Id::from_u128);
+        let segment = |id| dir.path().join(format!("{id}.seg"));
+        for id in [last, first, middle] {
+            fs::write(segment(id), b"recording").expect("raw segment");
+        }
+        let selection = first..=last;
+        assert_eq!(
+            retained_segments(dir.path(), &selection).expect("retained span"),
+            Some([first, middle, last].map(segment).to_vec())
+        );
+        fs::write(segment(middle).with_extension("expired"), b"").expect("expiry marker");
+        fs::remove_file(segment(middle)).expect("expire middle segment");
+        assert_eq!(
+            retained_segments(dir.path(), &selection).expect("expired span"),
+            None
+        );
+    }
+
+    #[test]
+    fn retained_range_requires_both_endpoints_and_nonempty_segments() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let [first, last] = [1, 2].map(Id::from_u128);
+        let first_path = dir.path().join(format!("{first}.seg"));
+        fs::write(dir.path().join(format!("{last}.seg")), b"last").expect("last segment");
+        let span = first..=last;
+        assert_eq!(
+            retained_segments(dir.path(), &span)
+                .expect_err("missing first")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(&first_path, b"").expect("empty first segment");
+        assert_eq!(
+            retained_segments(dir.path(), &span)
+                .expect_err("empty segment")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            retained_segments(dir.path(), &(first..=first)).expect("single live segment"),
+            Some(vec![first_path])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_expiry_path_preserves_the_metadata_error() {
+        let file = tempfile::NamedTempFile::new().expect("regular file");
+        let error = is_expired_file(&file.path().join("marker")).expect_err("path through file");
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_span_rejects_a_symbolic_link_for_data_or_expiry() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("segment directory");
+        let id = Id::from_u128(1);
+        let raw = dir.path().join(format!("{id}.seg"));
+        let foreign = dir.path().join("other");
+        fs::write(&foreign, b"foreign records").expect("write target");
+        let selection = id..=id;
+        symlink(&foreign, &raw).expect("raw link");
+        assert_eq!(
+            retained_segments(dir.path(), &selection)
+                .expect_err("reject linked data")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        fs::remove_file(&raw).expect("remove raw link");
+        fs::write(&raw, b"recording").expect("write segment");
+        symlink(&foreign, raw.with_extension("expired")).expect("expiry link");
+        assert_eq!(
+            retained_segments(dir.path(), &selection)
+                .expect_err("reject linked expiry")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn refused_prewrite_keeps_the_position_for_the_next_append() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let mut log = Rotating::open(dir.path()).expect("open");
+        let segment = log.last_id.expect("open segment");
+        assert!(log.is_fresh());
+        let refusal = log
+            .append_with(Some(1), b"refused", |id, offset| {
+                assert_eq!(id, segment);
+                assert_eq!(offset, crate::HEADER_LEN);
+                Err(io::ErrorKind::PermissionDenied.into())
+            })
+            .expect_err("refuse a write");
+        assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied);
+        assert!(log.is_fresh());
+        log.append_with(Some(2), b"kept", |id, offset| {
+            assert_eq!(id, segment);
+            assert_eq!(offset, crate::HEADER_LEN);
+            Ok(())
+        })
+        .expect("keep the next frame");
+        assert!(!log.is_fresh());
+        log.flush().expect("make frame readable");
+        let frames = crate::Reader::open(&dir.path().join(format!("{segment}.seg")))
+            .expect("segment")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("frames");
+        assert_eq!(frames, [b"kept"]);
+    }
+
+    #[test]
+    fn rotation_reports_both_synced_lengths_before_opening_the_successor() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().expect("segment directory");
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let mut log = Rotating::open(dir.path()).expect("open");
+        let first = log.last_id.expect("first segment");
+        let observe = Arc::clone(&reports);
+        let path = dir.path().to_owned();
+        log.on_sync(move |id, data_len, index_len| {
+            for (ext, len) in [("seg", data_len), ("idx", index_len)] {
+                let file = fs::metadata(path.join(format!("{id}.{ext}"))).expect("synced file");
+                assert_eq!(file.len(), len);
+            }
+            let index = crate::Index::open(&path.join(format!("{id}.idx"))).expect("synced index");
+            assert_eq!(index.len(), 1);
+            assert_eq!(index.seek_offset(1), crate::HEADER_LEN);
+            assert_eq!(fs::read_dir(&path).expect("files").count(), 2);
+            observe.lock().expect("reports").push(id);
+        });
+        log.append(Some(1), b"payload").expect("append");
+        log.rotate().expect("rotate");
+        assert_eq!(*reports.lock().expect("reports"), [first]);
+        assert!(log.is_fresh());
+    }
+
+    #[test]
     fn rotating_keeps_its_thread_and_unwind_traits() {
         fn require_traits<T: Send + Sync + UnwindSafe + RefUnwindSafe + Unpin>() {}
         require_traits::<Rotating>();
@@ -347,6 +490,34 @@ mod tests {
         seg.last_checkpoint = 0;
         seg.append(Some(2), b"b").expect("append");
         assert_eq!(seg.last_key, 5);
+    }
+
+    #[test]
+    fn checkpoints_are_written_at_the_byte_stride() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let mut log = Rotating::open(dir.path()).expect("open");
+        let segment = log.last_id.expect("open segment");
+        // The first two complete frames occupy exactly one stride.
+        let first_len = CHECKPOINT_STRIDE as usize - 2 * crate::FRAME_PREFIX_LEN - 1;
+        log.append(Some(1), &vec![0; first_len])
+            .expect("first frame");
+        log.append(Some(2), b"x").expect("just below the stride");
+        log.append(Some(3), b"y").expect("at the stride");
+        log.sync().expect("sync");
+        let index = crate::Index::open(&dir.path().join(format!("{segment}.idx"))).expect("index");
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.seek_offset(2), crate::HEADER_LEN);
+        assert_eq!(index.seek_offset(3), crate::HEADER_LEN + CHECKPOINT_STRIDE);
+    }
+
+    #[test]
+    fn the_current_clock_is_used_when_it_is_ahead_of_the_last_segment() {
+        let dir = tempfile::tempdir().expect("segment directory");
+        let old = Id::from_u128(1);
+        fs::write(dir.path().join(format!("{old}.seg")), b"").expect("old segment");
+        let log = Rotating::open(dir.path()).expect("open");
+        let next_after_old = Id::from_u128(old.as_u128() + 1);
+        assert!(log.last_id.expect("open segment") > next_after_old);
     }
 
     #[test]
