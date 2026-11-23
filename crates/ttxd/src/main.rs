@@ -1013,6 +1013,9 @@ fn drain(
             store.publish_observed();
         }
     }
+    let terminal_work_pending = bytes_pending || !live.held.is_empty();
+    // Let API readers see the completed terminal model while pipe writes run.
+    drop(live);
     // Service terminal writes before pipe output. Keep the bounded pipe pass
     // so queued end records can report their exact trailing gaps.
     // The snapshot and argument budget keep output behind its command metadata.
@@ -1041,7 +1044,7 @@ fn drain(
         }
         store.out_positions = Some(positions);
     }
-    Ok(bytes_pending || !live.held.is_empty())
+    Ok(terminal_work_pending)
 }
 
 fn ring_pending(fd: std::os::fd::RawFd) -> anyhow::Result<bool> {
