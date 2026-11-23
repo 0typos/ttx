@@ -291,6 +291,12 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     let missing = run(&["no-such-program-xyz"]);
     assert_eq!(missing.status.code(), Some(127));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("not found"));
+    let bad = work.join("invalid-executable");
+    std::fs::write(&bad, b"invalid executable image").expect("failed exec fixture");
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).expect("executable");
+    let refused = run_in(&runtime, &daemon, &work, &id, &["./invalid-executable"]);
+    assert_eq!(refused.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("could not start"));
     let privacy = run(&["ttx", "untrack"]);
     assert_eq!(privacy.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&privacy.stderr).contains("privacy"));
@@ -327,15 +333,31 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
             for f in Reader::open(&p).expect("open").map_while(Result::ok) {
                 match ttx_frame::decode(&f).expect("frame").body {
                     Some(Body::Input(i)) if i.source == i32::from(v1::Source::Queue) => {
+                        assert_eq!(i.len, i.total);
+                        assert_eq!(i.len as usize, i.admitted.len());
+                        assert!(!i.admitted.is_empty());
                         kinds.push(format!("submit {}", i.principal));
                     }
                     Some(Body::Exec(e)) => {
+                        let process = e.process.as_ref().expect("exec process");
+                        assert_ne!(process.pid, 0);
+                        assert_eq!(process.tgid, process.pid);
+                        assert_eq!(process.pgid, process.pid);
+                        assert_eq!(process.sid, process.pid);
+                        assert!(e.ctty.as_ref().is_some_and(|tty| tty.index >= 0));
+                        assert!(Path::new(&e.path).is_absolute());
+                        assert!(Path::new(&e.cwd).is_absolute());
                         kinds.push(format!("exec {:?}", e.argv));
                     }
                     Some(Body::Output(o)) if String::from_utf8_lossy(&o.data).contains("arg=") => {
                         kinds.push("output arg=".into());
                     }
-                    Some(Body::Exit(e)) => kinds.push(format!("exit {:#x}", e.exit_code)),
+                    Some(Body::Exit(e)) => {
+                        let process = e.process.as_ref().expect("exit process");
+                        assert_ne!(process.pid, 0);
+                        assert_eq!(process.tgid, process.pid);
+                        kinds.push(format!("exit {:#x}", e.exit_code));
+                    }
                     _ => {}
                 }
             }
