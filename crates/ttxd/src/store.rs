@@ -621,27 +621,11 @@ impl Store {
             .terminals
             .get_mut(&h.tty_ptr)
             .expect("terminal was opened");
-        let writer = Some(v1::Writer {
-            pid: h.pid,
-            tgid: h.tgid,
-            fd: h.fd,
-            comm: comm(&h.comm),
-        });
         // One marker for the whole read: a frame per keystroke would give
         // away the length and the typing rhythm.
         let withheld = h.lflag & ICANON != 0 && h.lflag & ECHO == 0;
         let repeat = withheld && terminal.withholding && h.subtype == PTY_TYPE_MASTER;
         terminal.withholding = withheld && (terminal.withholding || h.subtype == PTY_TYPE_MASTER);
-        let body = if h.subtype == PTY_TYPE_SLAVE {
-            Body::Output(v1::Output {
-                writer,
-                data: data.to_vec(),
-                seq: u32::from(h.seq),
-                total: h.total,
-            })
-        } else {
-            Body::Input(input(h, data, writer, withheld))
-        };
         let id = terminal.id;
         let state = v1::State {
             lflag: h.lflag,
@@ -661,6 +645,23 @@ impl Store {
         if repeat {
             return Ok(Some(id));
         }
+
+        let writer = Some(v1::Writer {
+            pid: h.pid,
+            tgid: h.tgid,
+            fd: h.fd,
+            comm: comm(&h.comm),
+        });
+        let body = if h.subtype == PTY_TYPE_SLAVE {
+            Body::Output(v1::Output {
+                writer,
+                data: data.to_vec(),
+                seq: u32::from(h.seq),
+                total: h.total,
+            })
+        } else {
+            Body::Input(input(h, data, writer, withheld))
+        };
         let frame = v1::Frame {
             time: Some(time),
             body: Some(body),
@@ -1929,7 +1930,10 @@ mod tests {
         let mut w = Written::default();
         let mut h = header(0xabc, 3, PTY_TYPE_MASTER, 1, 7);
         h.lflag = ICANON;
-        for key in [b"s", b"e", b"c", b"\r"] {
+        for (index, key) in [b"s", b"e", b"c", b"\r"].into_iter().enumerate() {
+            if index == 2 {
+                h.cols = 100;
+            }
             store.bytes(&h, key, &mut w).expect("password");
         }
         // A line editor also runs without echo, but not in canonical mode.
@@ -1937,7 +1941,8 @@ mod tests {
         store.bytes(&h, b"ls\r", &mut w).expect("readline");
         store.sync().expect("sync");
 
-        let got = frames(&terminal_dirs(root.path())[0]);
+        let terminals = terminal_dirs(root.path());
+        let got = frames(&terminals[0]);
         let Some(Body::Input(password)) = &got[0].body else {
             panic!("input frame");
         };
@@ -1945,6 +1950,14 @@ mod tests {
         assert_eq!((password.len, password.enters, password.total), (0, 0, 0));
         assert!(matches!(&got[1].body, Some(Body::Input(i)) if !i.withheld && i.enters == 1));
         assert_eq!(got.len(), 2, "one marker for the whole password");
+        let states: Vec<_> = all_frames(&terminals[0])
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::State(state)) => Some((state.lflag, state.cols)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(states, [(ICANON, 80), (ICANON, 100), (0, 100)]);
     }
 
     #[test]
