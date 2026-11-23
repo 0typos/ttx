@@ -107,4 +107,24 @@ mod tests {
         let disabled = Settings::disabled(data.path());
         assert_eq!((disabled.level, disabled.input), (Level::Shells, false));
     }
+
+    #[test]
+    fn an_existing_unreadable_settings_file_does_not_use_startup_flags() {
+        let data = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(data.path().join(FILE)).expect("replace file with a directory");
+        assert!(matches!(
+            Settings::load(data.path(), Level::Pipes, true),
+            Err(error) if error.kind() == io::ErrorKind::IsADirectory
+        ));
+    }
+
+    #[test]
+    fn a_saved_disabled_input_overrides_an_enabled_startup_flag() {
+        let data = tempfile::tempdir().expect("tempdir");
+        Settings::disabled(data.path())
+            .save()
+            .expect("save disabled settings");
+        let saved = Settings::load(data.path(), Level::Pipes, true).expect("read settings");
+        assert_eq!((saved.level, saved.input), (Level::Shells, false));
+    }
 }
