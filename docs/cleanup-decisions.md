@@ -40,7 +40,8 @@ This log records decisions made on the cleanup branch and questions deferred dur
 ## Validation
 
 - Isolated KVM guests running Linux 7.2.13 and 7.3.3 persisted observed PTY output and kept a worker's output after its leader exited. The stored exit used the leader's name and the group status. Injecting the privacy stop flag suppressed publication across pinned restart.
-- A scratch Linux 7.3.3 build forced the fallback to the live-thread count. It kept the late worker output and recorded the exit under the leader's name with status 7. A kernel whose tracepoint lacks the group-dead field and a marking-helper failure still need verification.
+- A scratch Linux 7.3.3 build forced the fallback to the live-thread count. It kept the late worker output and recorded the exit under the leader's name with status 7. A kernel whose tracepoint lacks the group-dead field still needs verification.
+- Separate Linux 7.3.3 guests filled the private and dark task maps to 65,536 entries and the untracked terminal map to 4,096 entries. The five cases covered private and dark task creation, private and dark exec, and private terminal acquisition. In each run the actual kernel marking failure raised the latch before the child wrote. The observed store omitted its marker, a managed shell still recorded, the daemon reported typing off and refused to restore PTY capture, and the latch survived a pinned restart.
 - An isolated Linux 7.3.3 guest upgraded from `b3f07b0` through a pinned replacement, then rolled back with the privacy latch clear. All three runs persisted their bytes in the same store.
 - On Linux 7.3.3, an array pinned as `BYTES` reached `mmap` before the loader change. The revised loader returned `WrongMapType("BYTES")`. The opt-in regression passed and the loader reopened a real capture set.
 - Linux 7.3.3 refused a second daemon that pointed through a symlink to the running daemon's pin directory.
@@ -119,7 +120,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 
 ## Follow-up sequence
 
-1. Extend kernel acceptance with a privacy-marking failure, a kernel without the group-dead field, and an upgrade with live pipe followers. Check that privacy survives restart and retained recordings keep their identities.
+1. Preserve the marking-failure acceptance cases for task creation, exec and terminal acquisition. Add a kernel without the group-dead field and an upgrade with live pipe followers. Check that privacy survives restart and retained recordings keep their identities.
 2. Test sustained device contention in addition to injected writer stalls and ring-reader stalls. Record loss by class, terminal write latency, and time spent waiting on the store. Move pipe writes off the terminal drain path if the measured stalls show contention there.
 3. Add bounded source accounting before per-source priorities and caps. Test two equally busy peers within each class, then repeat with one favored peer and one capped peer. Check that gaps still account for the dropped bytes and that the processes keep running.
 4. Bind procfs enrichment to verified process lifetimes and authenticate the terminal or spool against the same evidence. Verify that a missing lifetime leaves optional metadata empty.
