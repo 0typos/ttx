@@ -471,8 +471,20 @@ impl Capture {
         if splice.is_some() {
             // Best effort: without them spliced bytes are not kept, and nothing else changes.
             for (entry, exit, func) in SPLICE_HOOKS {
-                let attached = attach_fexit(&mut ebpf, &kbtf, pins, (exit, func))
-                    .and_then(|()| attach_fentry(&mut ebpf, &kbtf, pins, (entry, func)));
+                let attached = match attach_fexit(&mut ebpf, &kbtf, pins, (exit, func)) {
+                    Ok(()) => {
+                        let attached = attach_fentry(&mut ebpf, &kbtf, pins, (entry, func));
+                        if attached.is_err() {
+                            detach(&mut ebpf, pins, exit)?;
+                            detach(&mut ebpf, None, entry)?;
+                        }
+                        attached
+                    }
+                    Err(error) => {
+                        detach(&mut ebpf, None, exit)?;
+                        Err(error)
+                    }
+                };
                 match attached {
                     Ok(()) => spliced.push((entry, exit, func)),
                     Err(e) => {
@@ -560,20 +572,7 @@ impl Capture {
         // exits first on the way up.
         let result = if level == Level::Shells {
             set(Level::Shells)?;
-            hooks.iter().try_for_each(|&name| {
-                if let Some(dir) = pins {
-                    match fs::remove_file(link_pin(dir, name)) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                            return Err(LoadError::PinDir(link_pin(dir, name), e));
-                        }
-                        _ => {}
-                    }
-                }
-                if loaded(ebpf, name) {
-                    unload(ebpf, name)?;
-                }
-                Ok(())
-            })
+            hooks.iter().try_for_each(|&name| detach(ebpf, pins, name))
         } else if hooks.iter().all(|&name| loaded(ebpf, name)) {
             Ok(())
         } else {
@@ -682,7 +681,7 @@ impl Capture {
         MAPS.iter().all(|m| pins.join(m).exists()) && programs().all(|p| link_pin(pins, p).exists())
     }
 
-    /// Pins added after the core set, needed to take over the current build.
+    /// Pins added after the core set, with optional splice hooks installed in pairs.
     pub fn current_pins(pins: &Path) -> bool {
         pins.join(OWNERS_MAP).exists()
             && pins.join(ARGS_MAP).exists()
@@ -691,6 +690,9 @@ impl Capture {
             && pins.join(PRIVACY_STOP_MAP).exists()
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
+            && SPLICE_HOOKS.iter().all(|(entry, exit, _)| {
+                link_pin(pins, entry).exists() == link_pin(pins, exit).exists()
+            })
     }
 
     /// Removes every pin under `pins`, detaching the programs once no
@@ -914,6 +916,23 @@ fn clear_keys(ebpf: &mut Ebpf, (name, value): (&str, usize)) {
 
 fn loaded(ebpf: &Ebpf, name: &str) -> bool {
     ebpf.program(name).is_some_and(|p| p.fd().is_ok())
+}
+
+/// Release one program. Pass the pin directory only when this attachment owns the link pin.
+fn detach(ebpf: &mut Ebpf, pins: Option<&Path>, name: &'static str) -> Result<(), LoadError> {
+    if let Some(dir) = pins {
+        let path = link_pin(dir, name);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(LoadError::PinDir(path, error));
+            }
+            _ => {}
+        }
+    }
+    if loaded(ebpf, name) {
+        unload(ebpf, name)?;
+    }
+    Ok(())
 }
 
 /// Detach and unload one program, which stays in the object to be loaded again.
@@ -1222,6 +1241,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a privileged splice-capable kernel and TTX_TEST_BPF_OBJECT"]
+    fn an_optional_splice_pair_is_released_when_either_pin_fails() {
+        let object = std::env::var_os("TTX_TEST_BPF_OBJECT").expect("path to the BPF object");
+        let object = fs::read(object).expect("read BPF object");
+        let (entry, exit, _) = SPLICE_HOOKS[0];
+        for blocked in [None, Some(entry), Some(exit)] {
+            let pins = tempfile::Builder::new()
+                .prefix("ttx_test_")
+                .tempdir_in("/sys/fs/bpf")
+                .expect("test pin directory");
+            if let Some(program) = blocked {
+                fs::create_dir(link_pin(pins.path(), program)).expect("block the link pin");
+            }
+            let mut capture =
+                Capture::attach(&object, Some(pins.path())).expect("other hooks attach");
+            assert_eq!(
+                capture.spliced.iter().any(|pair| pair.0 == entry),
+                blocked.is_none(),
+            );
+            if let Some(blocked) = blocked {
+                assert!(capture.spliced.iter().any(|pair| pair.0 != entry));
+                assert!(link_pin(pins.path(), blocked).is_dir());
+                for program in [entry, exit] {
+                    assert!(!loaded(capture._ebpf.as_ref().unwrap(), program));
+                    if program != blocked {
+                        assert!(!link_pin(pins.path(), program).exists());
+                    }
+                }
+            }
+            assert!(
+                capture
+                    .set_level(Level::Shells)
+                    .expect("detach other hooks")
+            );
+        }
+    }
+
+    #[test]
     fn an_incomplete_pin_set_is_not_complete_and_unloads_cleanly() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(!Capture::pins_complete(dir.path()));
@@ -1306,6 +1363,18 @@ mod tests {
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(PRIVACY_STOP_MAP), b"").expect("privacy stop");
         assert!(Capture::current_pins(dir.path()));
+        for (entry, exit, _) in SPLICE_HOOKS {
+            let entry = link_pin(dir.path(), entry);
+            let exit = link_pin(dir.path(), exit);
+            fs::write(&exit, b"").expect("exit pin alone");
+            assert!(!Capture::current_pins(dir.path()));
+            fs::write(&entry, b"").expect("complete pair");
+            assert!(Capture::current_pins(dir.path()));
+            fs::remove_file(&exit).expect("leave entry pin alone");
+            assert!(!Capture::current_pins(dir.path()));
+            fs::remove_file(&entry).expect("remove optional pair");
+            assert!(Capture::current_pins(dir.path()));
+        }
         for path in [
             OWNERS_MAP,
             ARGS_MAP,
