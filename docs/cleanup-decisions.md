@@ -33,7 +33,8 @@ This log records decisions made on the cleanup branch and questions deferred dur
 
 ## Validation
 
-- Isolated KVM guests running Linux 7.2.13 and 7.3.3 persisted observed PTY output and kept a worker's output after its leader exited. The stored exit used the leader's name and the group status. Injecting the privacy stop flag suppressed publication across pinned restart. Marking-helper fault injection and the compatibility path for tracepoints without a group-dead flag remain unverified.
+- Isolated KVM guests running Linux 7.2.13 and 7.3.3 persisted observed PTY output and kept a worker's output after its leader exited. The stored exit used the leader's name and the group status. Injecting the privacy stop flag suppressed publication across pinned restart.
+- A scratch Linux 7.3.3 build forced the fallback to the live-thread count. It kept the late worker output and recorded the exit under the leader's name with status 7. A kernel whose tracepoint lacks the group-dead field and a marking-helper failure still need verification.
 - An isolated Linux 7.3.3 guest upgraded from `b3f07b0` through a pinned replacement, then rolled back with the privacy latch clear. All three runs persisted their bytes in the same store.
 - On Linux 7.3.3, an array pinned as `BYTES` reached `mmap` before the loader change. The revised loader returned `WrongMapType("BYTES")`. The opt-in regression passed and the loader reopened a real capture set.
 - Linux 7.3.3 refused a second daemon that pointed through a symlink to the running daemon's pin directory.
