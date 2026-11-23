@@ -57,35 +57,13 @@ fn spool_of(pid: u32) -> Option<File> {
 /// Open the directory `path` as seen from `root`: `..` stops at `root` and
 /// absolute symlinks resolve against it (`openat2(RESOLVE_IN_ROOT)`).
 fn open_in_root(root: &File, path: &Path) -> Option<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // struct open_how (linux/openat2.h); libc's is non-exhaustive.
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS,
-    };
-    // SAFETY: openat2 with a valid dir fd, a NUL-terminated path, and an
-    // open_how of the stated size.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            path.as_ptr(),
-            &raw const how,
-            size_of::<OpenHow>(),
-        )
-    };
-    let fd = i32::try_from(fd).ok().filter(|&fd| fd >= 0)?;
-    // SAFETY: a fresh descriptor openat2 returned.
-    Some(unsafe { File::from_raw_fd(fd) })
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let resolve = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
+    openat2(root, path, flags, Mode::empty(), resolve)
+        .ok()
+        .map(File::from)
 }
 
 /// Most refusals named per pass; the rest are counted.
@@ -1505,13 +1483,21 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let spool = open_in_root(&r, Path::new("/home/u/spool")).expect("spool");
+        assert!(
+            rustix::io::fcntl_getfd(&spool)
+                .expect("descriptor flags")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
         assert_eq!(names(spool), vec!["inside"]);
+        assert!(open_in_root(&r, Path::new("/home/u/spool/inside")).is_none());
         // `..` past the root stays at the root.
         let up = open_in_root(&r, Path::new("/../../../home/u/spool")).expect("up");
         assert_eq!(names(up), vec!["inside"]);
         // The link resolves to the root's /etc (empty), not the host's.
         let etc = open_in_root(&r, Path::new("/home/u/link")).expect("etc");
         assert!(names(etc).is_empty());
+        let system_root = File::open("/").expect("system root");
+        assert!(open_in_root(&system_root, &fd_path(&r)).is_none());
     }
 
     #[test]
