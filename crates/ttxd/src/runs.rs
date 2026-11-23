@@ -540,13 +540,14 @@ fn close(dir: &Path) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
+/// List real child directories without following symbolic links.
 fn directories(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
         .collect()
 }
 
@@ -732,6 +733,26 @@ mod tests {
         runs.args(time(4), &h, b"", false, None).expect("args");
         assert_eq!(run_dirs(root.path(), 1000).len(), 4);
         assert!(!open.join(CLOSED).exists());
+    }
+
+    #[test]
+    fn restart_seals_real_runs_and_skips_linked_directories() {
+        let root = tempfile::tempdir().expect("store");
+        let owned_runs = root.path().join("runs/1000");
+        let real_run = owned_runs.join("real");
+        fs::create_dir_all(&real_run).expect("real run");
+
+        let external = tempfile::tempdir().expect("external store");
+        let external_run = external.path().join("elsewhere");
+        fs::create_dir(&external_run).expect("external run");
+        std::os::unix::fs::symlink(&external_run, owned_runs.join("linked")).expect("run link");
+        std::os::unix::fs::symlink(external.path(), root.path().join("runs/1001"))
+            .expect("owner link");
+
+        Runs::open(root.path(), "boot".into()).expect("reopen");
+
+        assert!(real_run.join(CLOSED).is_file());
+        assert!(!external_run.join(CLOSED).exists());
     }
 
     #[test]
