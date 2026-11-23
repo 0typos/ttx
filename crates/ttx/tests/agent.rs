@@ -2,6 +2,9 @@
 //! one at a time, and leaves with the command's exit code; the record links
 //! the submission, the exec (exact argv), the output, and the exit.
 
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,13 +15,24 @@ use ttx_log::Reader;
 mod common;
 
 /// Start `ttx shell --agent` and wait for its socket; returns it with its id.
+fn agent(spool: &Path, runtime: &Path, d: &common::Daemon, stdout: Stdio) -> (Child, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command.args(["shell", "--agent"]);
+    launch_agent(command, spool, runtime, d, stdout)
+}
+
 #[expect(
     clippy::zombie_processes,
-    reason = "returned to the caller, which waits on it"
+    reason = "the caller owns and waits on the proxy"
 )]
-fn agent(spool: &Path, runtime: &Path, d: &common::Daemon, stdout: Stdio) -> (Child, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["shell", "--agent"])
+fn launch_agent(
+    mut command: Command,
+    spool: &Path,
+    runtime: &Path,
+    d: &common::Daemon,
+    stdout: Stdio,
+) -> (Child, String) {
+    let mut child = command
         .env("TTX_SPOOL", spool)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("TTX_SOCKET", &d.socket)
@@ -60,6 +74,144 @@ fn run_in(
         .env("XDG_RUNTIME_DIR", runtime)
         .output()
         .expect("ttx run")
+}
+
+#[test]
+#[ignore = "uses mapped root in an isolated user and PID namespace to issue grants"]
+fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let runtime = tmp.path().join("runtime");
+    let daemon = common::daemon(tmp.path(), "preissued");
+    let mut proxy = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    proxy
+        .args(["shell", "--agent", "--grant", "write-failure"])
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_SPOOL", tmp.path().join("spool"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null());
+    // SAFETY: the child changes only its own signal disposition and file size limit.
+    unsafe {
+        proxy.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let failure = proxy
+        .output()
+        .expect("start agent with a zero file size limit");
+    assert!(!failure.status.success());
+    assert!(
+        String::from_utf8_lossy(&failure.stderr).contains("File too large"),
+        "{}",
+        String::from_utf8_lossy(&failure.stderr)
+    );
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg("grants")
+        .env("TTX_SOCKET", &daemon.socket)
+        .output()
+        .expect("list grants");
+    assert!(listed.status.success());
+    let output = String::from_utf8(listed.stdout).expect("list output");
+    let grant = output
+        .lines()
+        .find(|line| line.contains("write-failure"))
+        .expect("issued grant");
+    assert!(grant.contains(" revoked "), "{grant}");
+    assert!(
+        std::fs::read_dir(runtime.join("ttx"))
+            .expect("queue directory")
+            .all(|entry| entry.expect("queue entry").path().extension() != Some("grant".as_ref()))
+    );
+}
+
+#[test]
+#[ignore = "uses mapped root in an isolated user and PID namespace to issue grants"]
+fn an_agent_grant_is_usable_until_the_proxy_exits() {
+    struct Reap(Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let runtime = tmp.path().join("runtime");
+    let daemon = common::daemon(tmp.path(), "preissued");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command.args(["shell", "--agent", "--grant", "proxy-lifetime"]);
+    let (child, id) = launch_agent(
+        command,
+        &tmp.path().join("spool"),
+        &runtime,
+        &daemon,
+        Stdio::null(),
+    );
+    let mut child = Reap(child);
+    let file = runtime.join("ttx").join(format!("{id}.grant"));
+    let started = Instant::now();
+    let token = loop {
+        if let Ok(token) = std::fs::read_to_string(&file)
+            && token.ends_with('\n')
+        {
+            break token;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "no grant");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        file.metadata().expect("token file").permissions().mode() & 0o777,
+        0o600
+    );
+    let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["run", &id, "--", "/bin/true"])
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_GRANT", token.trim())
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .expect("submit under new grant");
+    assert!(
+        result.status.success(),
+        "the grant must authorize the command"
+    );
+
+    // SAFETY: signal only the proxy started by this test.
+    assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
+    let stopped = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("agent status") {
+            break status;
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(5),
+            "agent kept running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "agent exited with {status}");
+    assert!(!file.exists());
+    let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .arg("grants")
+        .env("TTX_SOCKET", &daemon.socket)
+        .output()
+        .expect("list grants");
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout).expect("grant list");
+    assert!(
+        output
+            .lines()
+            .any(|line| line.contains("proxy-lifetime") && line.contains(" revoked "))
+    );
 }
 
 #[test]

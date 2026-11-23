@@ -17,12 +17,15 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
+use ttx_api::v1::RevokeGrantRequest;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 
+use crate::client::daemon_call;
 use crate::shell::{
     RawMode, ResumeOutput, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd,
     protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr,
@@ -83,17 +86,8 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     struct Ended(Option<(PathBuf, Vec<u8>)>);
     impl Drop for Ended {
         fn drop(&mut self) {
-            if let Some((p, id)) = self.0.take() {
-                let _ = std::fs::remove_file(&p);
-                let _ = crate::client::daemon_call(
-                    Some(std::time::Duration::from_millis(250)),
-                    async move |mut c| {
-                        c.revoke_grant(ttx_api::v1::RevokeGrantRequest { id })
-                            .await
-                            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
-                        Ok(())
-                    },
-                );
+            if let Some((path, id)) = self.0.take() {
+                finish_agent_grant(&path, id);
             }
         }
     }
@@ -671,11 +665,27 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
             return Err(e.context("grant the agent terminal"));
         }
     };
-    writeln!(f, "{}", g.token)?;
-    eprintln!(
+    if let Err(error) = writeln!(f, "{}", g.token) {
+        finish_agent_grant(&path, g.id);
+        return Err(error.into());
+    }
+    let _ = writeln!(
+        io::stderr().lock(),
         "ttx: {} may run commands here: export TTX_GRANT=$(cat {})",
         g.principal,
         path.display()
     );
     Ok((path, g.id))
+}
+
+/// Remove the agent's token file and request revocation of its grant.
+fn finish_agent_grant(path: &Path, id: Vec<u8>) {
+    let _ = std::fs::remove_file(path);
+    let _ = daemon_call(Some(Duration::from_millis(250)), async move |mut client| {
+        client
+            .revoke_grant(RevokeGrantRequest { id })
+            .await
+            .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+        Ok(())
+    });
 }
