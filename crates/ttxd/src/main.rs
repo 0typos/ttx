@@ -2299,6 +2299,27 @@ mod tests {
     }
 
     #[test]
+    fn a_privacy_stop_disables_host_capture_and_typing() {
+        let root = tempfile::tempdir().expect("store");
+        let mut settings =
+            settings::Settings::load(root.path(), Level::Pipes, true).expect("settings");
+        let mut store = Store::open(root.path(), "boot".into(), store::Clock::now()).expect("open");
+        store.record_commands = true;
+        let health = health::Health::new("fixture".into());
+
+        stop_recording_for_privacy(&mut settings, &mut store, &health);
+
+        assert_eq!(settings.level, Level::Shells);
+        assert!(!settings.input);
+        assert!(!store.record_commands);
+        let (notices, _) = health.after(0);
+        let [notice] = notices.as_slice() else {
+            panic!("one privacy notice");
+        };
+        assert_eq!(notice.kind, "privacy-stop");
+    }
+
+    #[test]
     fn clean_stop_reads_both_counter_formats() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(CLEAN_STOP);
