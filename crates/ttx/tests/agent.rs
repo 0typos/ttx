@@ -904,6 +904,7 @@ fn without_a_valid_grant_nothing_runs_and_the_refusal_is_recorded() {
                     && m.kind == "refused"
                 {
                     assert_eq!(m.uid, uid, "the marker names the requesting uid");
+                    assert!(!m.reason.is_empty(), "the marker explains the refusal");
                     assert!(!m.reason.contains(&daemon.token), "the token stays secret");
                     refused += 1;
                 }

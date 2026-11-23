@@ -823,6 +823,26 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn a_tracking_marker_keeps_its_reason_and_clock_values() {
+        let realtime = || {
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .expect("wall clock")
+                .as_nanos()
+        };
+        let before = realtime();
+        let frame = tracking_marker(true, PRIVATE_INTERVAL);
+        let after = realtime();
+        let time = frame.time.expect("event timestamp");
+        assert!((before..=after).contains(&u128::from(time.unix_ns)));
+        assert!((1..time.unix_ns).contains(&time.mono_ns));
+        let Some(Body::Marker(marker)) = frame.body else {
+            panic!("tracking marker");
+        };
+        assert_eq!(marker.reason, "the daemon changed tracking");
+    }
+
+    #[test]
     fn the_proxy_disables_dumping() {
         const CHILD: &str = "TTX_TEST_PROXY_DUMPABLE_CHILD";
         if std::env::var_os(CHILD).is_none() {
