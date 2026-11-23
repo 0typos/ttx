@@ -266,8 +266,6 @@ impl TextLog {
         out
     }
 
-    /// Preserve commands with an expired start or a witnessed output range
-    /// whose raw now has a hole. The rest can still be derived from raw.
     /// What commands wrote, as logged: kept here past their files (decision 33).
     pub fn piped(&self) -> impl Iterator<Item = &(Seen, String)> {
         self.chunks.iter().filter(|(seen, _)| seen.kind == PIPED)
