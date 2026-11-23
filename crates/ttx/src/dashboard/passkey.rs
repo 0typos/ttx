@@ -701,16 +701,24 @@ mod tests {
     }
 
     #[test]
-    fn a_session_with_an_invalid_future_timestamp_expires() {
+    fn a_session_respects_absolute_age_and_future_skew() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("session");
-        fs::write(
-            &path,
-            format!("hash test\nscope read\ncreated {}\n", u64::MAX),
-        )
-        .expect("session");
-        assert!(Store::read(&path, 1_000).is_none());
-        assert!(!path.exists());
+        let now = LONGEST + 1_000;
+        for (created, valid) in [
+            (now - LONGEST, false),
+            (now - LONGEST + 1, true),
+            (now + 300, true),
+            (now + 301, false),
+            (u64::MAX, false),
+        ] {
+            let mut file = File::create(&path).expect("session");
+            writeln!(file, "hash test\nscope monitor\ncreated {created}").expect("write session");
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(now))
+                .expect("session mtime");
+            assert_eq!(Store::read(&path, now).is_some(), valid, "{created}");
+            assert_eq!(path.exists(), valid, "{created}");
+        }
     }
 
     #[test]
