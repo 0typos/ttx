@@ -1094,6 +1094,28 @@ mod tests {
     }
 
     #[test]
+    fn committed_scrolls_account_for_old_rows_in_order() {
+        let mut chunks = Chunks::new("terminal");
+        let mut start = Some(ScreenStart {
+            lines: ["first", "second"].map(str::to_owned).into(),
+            at: 1,
+            from: ([0; 16], 0),
+        });
+        let mut text = vec![Text {
+            kind: Kind::Committed,
+            text: "first\n\nsecond\nlater".into(),
+        }];
+        chunks.rendered(&mut text, &mut start, 2);
+        assert!(start.as_ref().expect("matching rows").lines.is_empty());
+        let mut snapshot = vec![Text {
+            kind: Kind::Screen,
+            text: "later".into(),
+        }];
+        chunks.rendered(&mut snapshot, &mut start, 3);
+        assert!(start.is_none());
+    }
+
+    #[test]
     fn committed_lines_fill_chunks_across_harvests_and_snapshots_stand_alone() {
         let mut c = Chunks::new("t");
         let line = |k, s: &str| Text {
