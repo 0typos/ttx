@@ -224,20 +224,19 @@ impl Ghostty {
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len: usize = 0;
         // SAFETY: valid formatter and out pointers.
-        let r =
+        let result =
             unsafe { ffi::ghostty_formatter_format_alloc(f, std::ptr::null(), &mut ptr, &mut len) };
-        let text = if r == ffi::GHOSTTY_SUCCESS && !ptr.is_null() {
+        let text = check("ghostty_formatter_format_alloc", result).map(|()| {
+            if ptr.is_null() {
+                return String::new();
+            }
             // SAFETY: the library returned a buffer of len bytes, freed with
             // the same (default) allocator.
-            let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+            let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
                 .into_owned();
             unsafe { ffi::ghostty_free(std::ptr::null(), ptr.cast(), len) };
-            Ok(s)
-        } else if r == ffi::GHOSTTY_SUCCESS {
-            Ok(String::new())
-        } else {
-            check("ghostty_formatter_format_alloc", r).map(|()| String::new())
-        };
+            text
+        });
         // SAFETY: f came from ghostty_formatter_terminal_new, freed once.
         unsafe { ffi::ghostty_formatter_free(f) };
         text
