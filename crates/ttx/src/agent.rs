@@ -131,8 +131,10 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
             let _ = write(1, data);
         }
     };
+    let mut fds = Vec::new();
     let poll_error = loop {
-        let mut fds = vec![
+        fds.clear();
+        fds.extend([
             pollfd(
                 master.as_raw_fd(),
                 if pending.is_empty() {
@@ -150,7 +152,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                 },
                 libc::POLLIN,
             ),
-        ];
+        ]);
         fds.extend(queue.fds().map(|(fd, ev)| pollfd(fd, ev)));
         let ci = fds.len();
         fds.push(pollfd(control.fd(), libc::POLLIN));
