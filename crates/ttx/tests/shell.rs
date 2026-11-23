@@ -33,13 +33,28 @@ fn spooled(dir: &std::path::Path) -> Vec<v1::Frame> {
 fn a_command_runs_on_its_own_pty_and_is_recorded() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["shell", "sh", "-c", "tty; read x; echo got $x; exit 3"])
+        .args([
+            "shell",
+            "sh",
+            "-c",
+            r#"
+                test -z "${TTX_GRANT+x}" || exit 8
+                test -n "$TTX_TERMINAL" && test "$TTX_TERMINAL" != stale || exit 9
+                printf 'terminal=%s\n' "$TTX_TERMINAL"
+                tty
+                read -r x
+                printf 'got %s\n' "$x"
+                exit 3
+            "#,
+        ])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("TTX_SPOOL", spool.path())
         .env("TTX_SOCKET", spool.path().join("absent.sock"))
         .env("TTX_REVIEW_SETTING", "synthetic setting")
         .env("TTX_REVIEW_TOKEN", "synthetic secret")
+        .env("TTX_GRANT", "synthetic-grant")
+        .env("TTX_TERMINAL", "stale")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -81,6 +96,15 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
             .any(|line| line == "TTX_REVIEW_TOKEN=(hidden)")
     );
     assert!(!environment.contains("synthetic secret"));
+    assert!(
+        !environment
+            .lines()
+            .any(|line| line.starts_with("TTX_GRANT="))
+    );
+    let id = ttx_id::Id::from_bytes(t.id.as_slice().try_into().unwrap());
+    let terminal_line = format!("terminal={id}");
+    assert!(shown.lines().any(|line| line == terminal_line));
+    assert!(!environment.lines().any(|line| line == "TTX_TERMINAL=stale"));
     let input: Vec<&v1::Input> = frames
         .iter()
         .filter_map(|f| match &f.body {
