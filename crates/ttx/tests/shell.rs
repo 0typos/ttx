@@ -191,6 +191,25 @@ fn a_label_is_validated_before_the_command_starts() {
 }
 
 #[test]
+fn a_spool_open_failure_prevents_the_command_from_starting() {
+    let fixture = tempfile::tempdir().expect("fixture directory");
+    let spool = fixture.path().join("spool");
+    std::fs::write(&spool, b"this is a file").expect("block the spool directory");
+    let marker = fixture.path().join("started");
+    let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["shell", "/bin/sh", "-c", ": > \"$1\"", "sh"])
+        .arg(&marker)
+        .env("TTX_SPOOL", &spool)
+        .env("TTX_SOCKET", fixture.path().join("absent.sock"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("start the proxy");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("open spool"));
+    assert!(!marker.exists());
+}
+
+#[test]
 fn a_command_can_reopen_its_terminal_and_keep_its_exit_status() {
     let spool = tempfile::tempdir().expect("spool");
     let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
