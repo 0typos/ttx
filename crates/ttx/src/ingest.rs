@@ -1762,6 +1762,8 @@ mod tests {
         })
         .json();
         assert_eq!(expired["replay"], json!({ "status": "expired" }));
+        assert!(expired["metadata"]["directory"].is_null());
+        assert!(expired["metadata"]["attribution"].is_null());
     }
 
     #[test]
@@ -1775,6 +1777,8 @@ mod tests {
             replay_via_store: true,
             replay_path: "/tmp/user's directory/recording.seg".into(),
             replay_requires_root: true,
+            cwd: "/srv/project".into(),
+            attribution: "osc133".into(),
             ..StoreHit::default()
         };
         let remote = SearchResult::from(hit.clone());
@@ -1783,6 +1787,8 @@ mod tests {
             Some(format!("ttx export --store 'user'\\''s terminal' --segment {segment} --from 7 > recording.cast").as_str())
         );
         assert_eq!(remote.json()["replay"]["segment"], segment.to_string());
+        assert_eq!(remote.directory.as_deref(), Some("/srv/project"));
+        assert_eq!(remote.attribution.as_deref(), Some("osc133"));
 
         let local = SearchResult::from(StoreHit {
             segment: vec![1],
@@ -1992,6 +1998,30 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn assertion_seek_keys_use_the_frames_unix_milliseconds() {
+        let log = tempfile::tempdir().expect("assertion log");
+        let id = Id::from_u128(1);
+        let assertion = v1::Assertion {
+            kind: v1::assertion::Kind::Reject.into(),
+            terminal: id.to_bytes().to_vec(),
+            ..Default::default()
+        };
+        append_assertion(log.path(), assertion, "reject", id).unwrap();
+        let segment = fs::read_dir(log.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "seg"))
+            .unwrap();
+        let payload = Reader::open(&segment).unwrap().next().unwrap().unwrap();
+        let time = ttx_frame::decode(&payload).unwrap().time.unwrap();
+        // TTXIDX v1 starts with an eight-byte header and writes the key first.
+        let index = fs::read(segment.with_extension("idx")).unwrap();
+        assert_eq!(&index[..8], b"TTXIDX\x01\x00");
+        let key = u64::from_le_bytes(index[8..16].try_into().unwrap());
+        assert_eq!(key, time.unix_ns / 1_000_000);
     }
 
     fn output(at: u64, data: &[u8]) -> Vec<u8> {
