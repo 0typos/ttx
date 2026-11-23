@@ -469,37 +469,84 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     );
 }
 
+const HANGUP_RESISTANT_COMMAND: &str =
+    r#"trap '' HUP; /bin/sleep 10 & child=$!; printf '%s\n' "$child" > "$1"; wait "$child""#;
+
+fn wait_for_descendant(ready: &Path) -> u32 {
+    let started = Instant::now();
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(ready)
+            && let Ok(pid) = pid.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "command did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_descendant_exited(descendant: u32) {
+    let stat = format!("/proc/{descendant}/stat");
+    let ended = Instant::now();
+    loop {
+        let exited = match std::fs::read_to_string(&stat) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, fields)| fields.split_whitespace().next() == Some("Z")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => panic!("read descendant status: {error}"),
+        };
+        if exited {
+            return;
+        }
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "command descendant kept running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_command_that_ignores_the_hangup_does_not_keep_the_terminal_open() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
+    let ready = tmp.path().join("ready");
     let daemon = common::daemon(tmp.path(), "agent-9");
-    let (mut agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
-    let mut client = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["run", &id, "--", "sh", "-c", "trap '' HUP; sleep 600"])
+    let (proxy, id) = agent(&spool, &runtime, &daemon, Stdio::null());
+    let mut proxy = Reap(proxy);
+    let client = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args([
+            "run",
+            &id,
+            "--",
+            "/bin/sh",
+            "-c",
+            HANGUP_RESISTANT_COMMAND,
+            "sh",
+        ])
+        .arg(&ready)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_GRANT", &daemon.token)
         .stdout(Stdio::null())
         .spawn()
         .expect("ttx run");
-    std::thread::sleep(Duration::from_millis(300));
-    // SAFETY: signalling our own child.
-    unsafe { libc::kill(i32::try_from(agent.id()).expect("pid"), libc::SIGTERM) };
-    let start = Instant::now();
-    while agent.try_wait().expect("try_wait").is_none() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "proxy hung on a HUP-proof command"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // The waiting client got its answer: killed by the proxy.
+    let mut client = Reap(client);
+    let descendant = wait_for_descendant(&ready);
+
+    // SAFETY: signal only the proxy started by this test.
+    assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(proxy.wait_before(Duration::from_secs(5)).success());
     assert_eq!(
-        client.wait().expect("client").code(),
+        client.wait_before(Duration::from_secs(5)).code(),
         Some(128 + libc::SIGKILL)
     );
+    assert_descendant_exited(descendant);
 }
 
 #[test]
@@ -644,53 +691,18 @@ fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
         command
     };
     let client = run()
-        .args([
-            "/bin/sh",
-            "-c",
-            r#"trap '' HUP; /bin/sleep 10 & child=$!; printf '%s\n' "$child" > "$1"; wait "$child""#,
-            "sh",
-        ])
+        .args(["/bin/sh", "-c", HANGUP_RESISTANT_COMMAND, "sh"])
         .arg(&ready)
         .spawn()
         .expect("run a hangup-resistant command");
     let client = Reap(client);
-    let started = Instant::now();
-    let descendant = loop {
-        if let Ok(pid) = std::fs::read_to_string(&ready)
-            && let Ok(pid) = pid.trim().parse::<u32>()
-        {
-            break pid;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "command did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let descendant = wait_for_descendant(&ready);
     let disconnected = Instant::now();
     drop(client);
     let mut next = Reap(run().arg("/bin/true").spawn().expect("next command"));
     assert!(next.wait_before(Duration::from_secs(8)).success());
     assert!(disconnected.elapsed() >= Duration::from_secs(2));
-    let stat = format!("/proc/{descendant}/stat");
-    let ended = Instant::now();
-    loop {
-        let exited = match std::fs::read_to_string(&stat) {
-            Ok(stat) => stat
-                .rsplit_once(')')
-                .is_some_and(|(_, fields)| fields.split_whitespace().next() == Some("Z")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(error) => panic!("read descendant status: {error}"),
-        };
-        if exited {
-            break;
-        }
-        assert!(
-            ended.elapsed() < Duration::from_secs(2),
-            "descendant survived cancellation"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_descendant_exited(descendant);
 
     // SAFETY: signal only the proxy started by this test.
     assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
