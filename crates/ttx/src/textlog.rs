@@ -271,6 +271,8 @@ impl TextLog {
         self.chunks.iter().filter(|(seen, _)| seen.kind == PIPED)
     }
 
+    /// Preserve commands with expired starts or gaps in their output evidence.
+    /// The expired segment IDs must be in ascending order.
     pub fn frozen(&self, expired: &[Id]) -> (Vec<Submission>, Vec<Command>) {
         if expired.is_empty() {
             return (Vec::new(), Vec::new());
@@ -278,12 +280,16 @@ impl TextLog {
         let interrupted: HashSet<_> = self
             .chunks
             .iter()
+            .filter(|(seen, _)| seen.kind == COMMAND_SCREEN)
             .filter_map(|(seen, _)| {
                 let ((first, offset), (last, _)) = seen.from.zip(seen.to)?;
-                let span = Id::from_bytes(first)..=Id::from_bytes(last);
-                let at = expired.partition_point(|id| id < span.start());
-                (seen.kind == COMMAND_SCREEN && expired.get(at).is_some_and(|id| span.contains(id)))
-                    .then_some((Id::from_bytes(first), offset))
+                let first = Id::from_bytes(first);
+                let span = first..=Id::from_bytes(last);
+                let at = expired.partition_point(|id| *id < first);
+                expired
+                    .get(at)
+                    .is_some_and(|id| span.contains(id))
+                    .then_some((first, offset))
             })
             .collect();
         let mut subs: Vec<Submission> = self
@@ -533,6 +539,34 @@ mod tests {
                 std::slice::from_ref(&entry)
             );
         }
+    }
+
+    #[test]
+    fn only_a_command_screen_preserves_a_command_across_expired_output() {
+        let dir = tempfile::tempdir().expect("archive");
+        let [before, start, middle, end, after] = [1, 2, 3, 4, 5].map(Id::from_u128);
+        let screen = command(start, 10, "build");
+        let ordinary = command(start, 11, "list");
+        let chunk = |at, kind: &str| {
+            (
+                Seen {
+                    kind: kind.into(),
+                    to: Some((end.to_bytes(), 48)),
+                    ..seen(at, start.to_bytes())
+                },
+                "archived text".into(),
+            )
+        };
+        let mut log = TextLog::open(dir.path(), "t");
+        log.records(&[], &[screen.clone(), ordinary])
+            .expect("commands");
+        log.chunks(&[chunk(10, COMMAND_SCREEN), chunk(11, "committed")], false)
+            .expect("archived output");
+        log.sync().expect("sync");
+        let log = TextLog::open(dir.path(), "t");
+
+        assert_eq!(log.frozen(&[before, middle]).1, [screen]);
+        assert!(log.frozen(&[before, after]).1.is_empty());
     }
 
     #[test]
