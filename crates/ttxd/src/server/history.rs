@@ -11,6 +11,8 @@ use ttx_api::v1::{
 use ttx_id::Id;
 use ttx_log::tombstone::{is_tombstoned, no_links};
 
+use crate::labels::Labels;
+
 use super::{
     RecordingKey, allowed_keys, canonical_id, canonical_uid, history_child, owners_cached,
     resolve_store_hit,
@@ -148,126 +150,9 @@ pub(super) fn commands_child(
     }
     let limit = req.limit.clamp(1, 250);
     if req.recordings_only {
-        let query = req.query.to_uppercase();
-        // A copy, so the lock is not held while the store is walked.
-        let labels = labels
-            .lock()
-            .map_err(|_| Status::internal("labels poisoned"))?
-            .clone();
-        // A recording is found by its key or by the name it was given.
-        keys.retain(|key| {
-            (key.to_ascii_uppercase().contains(&query)
-                || labels
-                    .get(key)
-                    .is_some_and(|label| label.to_uppercase().contains(&query)))
-                && RecordingKey::parse(key)
-                    .is_some_and(|key| recording_available(data, &key.dir(data)))
-        });
-        // All key forms end in a 26-character time-ordered ID.
-        keys.sort_unstable_by(|a, b| {
-            b[b.len() - 26..]
-                .cmp(&a[a.len() - 26..])
-                .then_with(|| a.cmp(b))
-        });
-        // The index counts each one's commands. A list is still a list without them: the
-        // index may not be built yet, or the installed ttx may predate the question.
-        let counted = (req.facts && !keys.is_empty())
-            .then(|| {
-                let request = ttx_api::v1::SearchChildRequest {
-                    keys: keys.clone(),
-                    counts: true,
-                    ..Default::default()
-                };
-                history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
-                    .inspect_err(|status| {
-                        if status.code() != tonic::Code::Unavailable {
-                            eprintln!("ttxd: counting commands: {}", status.message());
-                        }
-                    })
-                    .ok()?
-                    .recordings
-                    .map(|counted| counted.facts)
-            })
-            .flatten();
-        // Runs and terminals are cut to their newest apart: neither crowds out the other.
-        let (mut runs, mut rest): (Vec<String>, Vec<String>) =
-            keys.drain(..).partition(|key| key.starts_with("runs/"));
-        newest_of_each(&mut rest, counted.as_ref(), limit as usize);
-        newest_of_each(&mut runs, counted.as_ref(), limit as usize);
-        keys = rest;
-        keys.append(&mut runs);
-        // One list again, newest first, as its readers take it.
-        keys.sort_unstable_by(|a, b| {
-            b[b.len() - 26..]
-                .cmp(&a[a.len() - 26..])
-                .then_with(|| a.cmp(b))
-        });
-        let labels = keys
-            .iter()
-            .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
-            .collect();
-        // Whose each terminal was, by the store's own records of it.
-        let owners = if req.facts {
-            owners_cached(data)
-        } else {
-            Arc::default()
-        };
-        let facts = keys
-            .iter()
-            .filter(|_| req.facts)
-            .map(|key| {
-                let parsed = RecordingKey::parse(key);
-                let (written_ms, bytes) = parsed
-                    .as_ref()
-                    .and_then(|key| segments_held(&key.dir(data)))
-                    .unwrap_or_default();
-                let run = match &parsed {
-                    Some(run @ RecordingKey::Run(..)) => run_seen(key, &run.dir(data)),
-                    _ => None,
-                };
-                let uid = match &parsed {
-                    Some(RecordingKey::Owned(uid, _) | RecordingKey::Run(uid, _)) => Some(*uid),
-                    _ => owners.get(key).and_then(|records| {
-                        let first = *records.first()?.uids.first()?;
-                        records
-                            .iter()
-                            .all(|o| crate::delete::sole(o, first))
-                            .then_some(first)
-                    }),
-                };
-                let facts = ttx_api::v1::RecordingFacts {
-                    commands: counted.as_ref().map(|counted| {
-                        counted
-                            .get(key)
-                            .and_then(|facts| facts.commands)
-                            .unwrap_or(0)
-                    }),
-                    written_ms,
-                    bytes,
-                    uid,
-                    // Only the daemon's own recordings: a spool's frames are its user's to shape.
-                    shell: match &parsed {
-                        Some(observed @ RecordingKey::Observed(_)) => {
-                            shell_seen(key, &observed.dir(data), written_ms)
-                        }
-                        _ => None,
-                    }
-                    .unwrap_or_default(),
-                    launcher: run
-                        .clone()
-                        .map(|(launcher, _)| launcher)
-                        .unwrap_or_default(),
-                    terminal: run.map(|(_, terminal)| terminal).unwrap_or_default(),
-                };
-                (key.clone(), facts)
-            })
-            .collect();
+        let recordings = list_recordings(binary, data, req, keys, limit as usize, labels)?;
         return Ok(ListStoreCommandsReply {
-            recordings: Some(StoreRecordings {
-                keys,
-                labels,
-                facts,
-            }),
+            recordings: Some(recordings),
             ..Default::default()
         });
     }
@@ -334,6 +219,140 @@ pub(super) fn commands_child(
         page_applied: req.page_before.is_some(),
         next_page_before,
     })
+}
+
+/// List the eligible recordings, optionally with stored size and command counts.
+fn list_recordings(
+    binary: &Path,
+    data: &Path,
+    req: &ListStoreCommandsRequest,
+    mut keys: Vec<String>,
+    limit: usize,
+    labels: &Mutex<Labels>,
+) -> Result<StoreRecordings, Status> {
+    let query = req.query.to_uppercase();
+    // A copy, so the lock is not held while the store is walked.
+    let labels = labels
+        .lock()
+        .map_err(|_| Status::internal("labels poisoned"))?
+        .clone();
+    // A recording is found by its key or by the name it was given.
+    keys.retain(|key| {
+        (key.to_ascii_uppercase().contains(&query)
+            || labels
+                .get(key)
+                .is_some_and(|label| label.to_uppercase().contains(&query)))
+            && RecordingKey::parse(key).is_some_and(|key| recording_available(data, &key.dir(data)))
+    });
+    // All key forms end in a 26-character time-ordered ID.
+    newest_recordings_first(&mut keys);
+    // The index counts each one's commands. A list is still a list without them: the
+    // index may not be built yet, or the installed ttx may predate the question.
+    let counted = (req.facts && !keys.is_empty())
+        .then(|| {
+            let request = ttx_api::v1::SearchChildRequest {
+                keys: keys.clone(),
+                counts: true,
+                ..Default::default()
+            };
+            history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
+                .inspect_err(|status| {
+                    if let Some(message) = count_failure_message(status) {
+                        eprintln!("ttxd: counting commands: {message}");
+                    }
+                })
+                .ok()?
+                .recordings
+                .map(|counted| counted.facts)
+        })
+        .flatten();
+    // Runs and terminals are cut to their newest apart: neither crowds out the other.
+    let (mut runs, mut terminals): (Vec<_>, Vec<_>) =
+        keys.into_iter().partition(|key| key.starts_with("runs/"));
+    newest_of_each(&mut terminals, counted.as_ref(), limit);
+    newest_of_each(&mut runs, counted.as_ref(), limit);
+    let mut keys = terminals;
+    keys.append(&mut runs);
+    // One list again, newest first, as its readers take it.
+    newest_recordings_first(&mut keys);
+    let labels = keys
+        .iter()
+        .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
+        .collect();
+    // Whose each terminal was, by the store's own records of it.
+    let owners = if req.facts {
+        owners_cached(data)
+    } else {
+        Arc::default()
+    };
+    let facts = keys
+        .iter()
+        .filter(|_| req.facts)
+        .map(|key| {
+            let parsed = RecordingKey::parse(key);
+            let (written_ms, bytes) = parsed
+                .as_ref()
+                .and_then(|key| segments_held(&key.dir(data)))
+                .unwrap_or_default();
+            let (launcher, terminal) = match &parsed {
+                Some(run @ RecordingKey::Run(..)) => {
+                    run_seen(key, &run.dir(data)).unwrap_or_default()
+                }
+                _ => (String::new(), String::new()),
+            };
+            let uid = match &parsed {
+                Some(RecordingKey::Owned(uid, _) | RecordingKey::Run(uid, _)) => Some(*uid),
+                _ => owners.get(key).and_then(|records| {
+                    let first = *records.first()?.uids.first()?;
+                    records
+                        .iter()
+                        .all(|o| crate::delete::sole(o, first))
+                        .then_some(first)
+                }),
+            };
+            let facts = ttx_api::v1::RecordingFacts {
+                commands: counted.as_ref().map(|counted| {
+                    counted
+                        .get(key)
+                        .and_then(|facts| facts.commands)
+                        .unwrap_or(0)
+                }),
+                written_ms,
+                bytes,
+                uid,
+                // Only the daemon's own recordings: a spool's frames are its user's to shape.
+                shell: match &parsed {
+                    Some(observed @ RecordingKey::Observed(_)) => {
+                        shell_seen(key, &observed.dir(data), written_ms)
+                    }
+                    _ => None,
+                }
+                .unwrap_or_default(),
+                launcher,
+                terminal,
+            };
+            (key.clone(), facts)
+        })
+        .collect();
+    Ok(StoreRecordings {
+        keys,
+        labels,
+        facts,
+    })
+}
+
+/// Report a count failure unless its status is Unavailable.
+fn count_failure_message(status: &Status) -> Option<&str> {
+    (status.code() != tonic::Code::Unavailable).then(|| status.message())
+}
+
+/// Sort all recording key forms by their shared time-ordered ID suffix.
+fn newest_recordings_first(keys: &mut [String]) {
+    keys.sort_unstable_by(|left, right| {
+        right[right.len() - 26..]
+            .cmp(&left[left.len() - 26..])
+            .then_with(|| left.cmp(right))
+    });
 }
 
 /// Root's command query includes retained directories regardless of owner.
@@ -538,4 +557,647 @@ pub(super) fn segments_held(dir: &Path) -> Option<(u64, u64)> {
 /// Whether a recording can still be read through the store.
 pub(super) fn recording_available(data: &Path, dir: &Path) -> bool {
     no_links(data, dir) && dir.is_dir() && !is_tombstoned(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    use ttx_api::v1::{
+        CommandFilters, CommandPageBefore, RecordingFacts, SearchChildRequest, StoreCommand,
+        StoreHit,
+    };
+    use ttx_frame::{Message, v1, v1::frame::Body};
+
+    fn write_segment(dir: &Path, id: Id, body: Body) {
+        let path = dir.join(format!("{id}.seg"));
+        let mut writer = ttx_log::Writer::create(&path, id).expect("segment");
+        writer
+            .append(&ttx_frame::encode(&v1::Frame {
+                time: None,
+                body: Some(body),
+            }))
+            .expect("frame");
+        writer.flush().expect("publish frame");
+    }
+
+    /// Supply a scripted reply through the real sandbox after checking the request bytes.
+    fn history_worker(
+        data: &Path,
+        operation: &str,
+        request: &SearchChildRequest,
+        reply: &impl Message,
+    ) -> PathBuf {
+        let index = data.join("index");
+        std::fs::create_dir_all(&index).expect("index directory");
+        std::fs::write(index.join("expected-operation"), operation).expect("expected operation");
+        std::fs::write(index.join("expected-request"), request.encode_to_vec())
+            .expect("expected request");
+        std::fs::write(index.join("reply"), reply.encode_to_vec()).expect("reply");
+        let worker = data.join("worker");
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+set -eu
+index=${2%/*}
+[ "$1" = "$(/bin/cat "$index/expected-operation")" ]
+/bin/cmp -s "$index/expected-request" -
+exec /bin/cat "$index/reply"
+"#,
+        )
+        .expect("worker");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))
+            .expect("executable worker");
+        worker
+    }
+
+    /// Drive the runtime while the blocking history entry point waits on its child.
+    fn with_history_runtime(test: impl FnOnce() + Send + 'static) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("history runtime")
+            .block_on(async {
+                tokio::task::spawn_blocking(test)
+                    .await
+                    .expect("history test");
+            });
+    }
+
+    #[test]
+    fn owner_and_grant_scopes_name_only_the_recordings_they_authorize() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let id = Id::from_u128(1);
+        let own = format!("owned/1000/{id}");
+        let run = format!("runs/1000/{id}");
+        let other = format!("owned/1001/{id}");
+        for recording in [&own, &run, &other] {
+            std::fs::create_dir_all(data.join(recording)).expect("recording");
+        }
+        assert_eq!(HistoryScope::All.keys(data), None);
+        assert_eq!(
+            HistoryScope::Owner(1000).keys(data),
+            Some(vec![own.clone(), run])
+        );
+        assert_eq!(
+            HistoryScope::OwnedRecording { uid: 1000, id }.keys(data),
+            Some(vec![own])
+        );
+    }
+
+    #[test]
+    fn a_recording_filter_can_only_narrow_the_existing_scope() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let first = format!("owned/1000/{}", Id::from_u128(1));
+        let second = format!("owned/1000/{}", Id::from_u128(2));
+        std::fs::create_dir_all(data.join(&first)).expect("retained recording");
+
+        let mut keys = Some(vec![first.clone(), second.clone()]);
+        restrict_recording(data, &mut keys, None).expect("unfiltered");
+        assert_eq!(keys, Some(vec![first.clone(), second.clone()]));
+        restrict_recording(data, &mut keys, Some(first.clone())).expect("intersect");
+        assert_eq!(keys.as_deref(), Some(std::slice::from_ref(&first)));
+        restrict_recording(data, &mut keys, Some(second.clone())).expect("disjoint");
+        assert_eq!(keys, Some(Vec::new()));
+
+        for (recording, expected) in [(&first, vec![first.clone()]), (&second, Vec::new())] {
+            let mut keys = None;
+            restrict_recording(data, &mut keys, Some(recording.clone())).expect("restrict root");
+            assert_eq!(keys, Some(expected));
+        }
+        assert_eq!(
+            restrict_recording(data, &mut None, Some("../invalid".into()))
+                .expect_err("invalid recording")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn search_validates_a_query_even_when_the_scope_is_empty() {
+        let store = tempfile::tempdir().expect("store");
+        let search = |query, filters| {
+            search_child(
+                Path::new("/unused"),
+                store.path(),
+                HistoryScope::Owner(1000),
+                query,
+                1,
+                None,
+                Some(filters),
+            )
+        };
+        let filter = CommandFilters {
+            exit: Some(0),
+            ..Default::default()
+        };
+        let at_limit = search("é".repeat(2048), filter.clone()).expect("4 KiB query");
+        assert!(at_limit.hits.is_empty());
+        assert!(at_limit.filters_applied);
+        assert_eq!(
+            search("x".repeat(4097), filter).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let invalid = CommandFilters {
+            directory: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            search("query".into(), invalid).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn command_requests_validate_filters_and_cursors_before_querying() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let labels = Mutex::new(Labels::load(data));
+        let query = |request: &ListStoreCommandsRequest| {
+            commands_child(
+                Path::new("/unused"),
+                data,
+                HistoryScope::Owner(1000),
+                request,
+                &labels,
+            )
+        };
+        let page = CommandPageBefore {
+            id: vec![0; 16],
+            start_ns: 1,
+        };
+        let valid = ListStoreCommandsRequest {
+            query: "é".repeat(2048),
+            page_before: Some(page.clone()),
+            filters: Some(CommandFilters {
+                exit: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reply = query(&valid).expect("valid filtered empty scope");
+        assert!(reply.commands.is_empty());
+        assert!(reply.filters_applied);
+        assert!(reply.page_applied);
+        let invalid = [
+            ListStoreCommandsRequest {
+                query: "x".repeat(4097),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                command_id: Some(vec![0; 15]),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                page_before: Some(CommandPageBefore {
+                    id: vec![0; 15],
+                    ..page.clone()
+                }),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                page_before: Some(CommandPageBefore {
+                    start_ns: u64::MAX,
+                    ..page.clone()
+                }),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                page_before: Some(page.clone()),
+                recordings_only: true,
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                page_before: Some(page),
+                command_id: Some(vec![0; 16]),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                recordings_only: true,
+                filters: valid.filters,
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                filters: Some(CommandFilters {
+                    directory: Some(String::new()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        for request in invalid {
+            assert_eq!(
+                query(&request).expect_err("invalid request").code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+    }
+
+    #[test]
+    fn recording_list_matches_names_and_keys_and_respects_terminal_scope() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let own = format!("owned/1000/{}", Id::from_u128(7));
+        let run = format!("runs/1000/{}", Id::from_u128(1 << 125));
+        let observed = Id::from_u128(5).to_string();
+        for key in [&own, &run] {
+            std::fs::create_dir_all(data.join(key)).expect("recording");
+        }
+        std::fs::create_dir_all(data.join("terminals").join(&observed))
+            .expect("observed recording");
+        let mut labels = Labels::load(data);
+        labels.set(&observed, "Daily Build", false).expect("label");
+        let labels = Mutex::new(labels);
+        let list = |scope, recording, query: &str, terminals_only| {
+            commands_child(
+                Path::new("/unused"),
+                data,
+                scope,
+                &ListStoreCommandsRequest {
+                    recording,
+                    query: query.into(),
+                    terminals_only,
+                    recordings_only: true,
+                    limit: 3,
+                    ..Default::default()
+                },
+                &labels,
+            )
+            .expect("recording list")
+            .recordings
+            .expect("recordings")
+        };
+        let all = list(HistoryScope::All, None, "", false);
+        assert_eq!(all.keys, [run.as_str(), own.as_str(), observed.as_str()]);
+        assert_eq!(all.labels[&observed], "Daily Build");
+        assert!(all.facts.is_empty());
+        assert_eq!(
+            list(HistoryScope::All, None, "", true).keys,
+            [own.as_str(), observed.as_str()]
+        );
+        assert_eq!(
+            list(HistoryScope::All, Some(run.clone()), "", true).keys,
+            [run.as_str()]
+        );
+        assert_eq!(
+            list(HistoryScope::All, None, "build", false).keys,
+            [observed.as_str()]
+        );
+        assert_eq!(
+            list(HistoryScope::All, None, "owned/", false).keys,
+            [own.as_str()]
+        );
+        ttx_log::tombstone::bury(&data.join(&own), "deleted").expect("tombstone");
+        assert!(
+            list(
+                HistoryScope::OwnedRecording {
+                    uid: 1000,
+                    id: Id::from_u128(7),
+                },
+                None,
+                "",
+                false
+            )
+            .keys
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn count_diagnostics_suppress_unavailable_status() {
+        assert_eq!(
+            count_failure_message(&Status::unavailable("no worker")),
+            None
+        );
+        assert_eq!(
+            count_failure_message(&Status::internal("could not decode counts")),
+            Some("could not decode counts")
+        );
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_recording_facts_keep_runs_and_terminals_in_their_own_limits() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().expect("store");
+            let data = store.path();
+            let own = format!("owned/1000/{}", Id::from_u128(7));
+            let run = format!("runs/1000/{}", Id::from_u128(1 << 125));
+            let observed_id = Id::from_u128(5);
+            let observed = observed_id.to_string();
+            let terminal = data.join("terminals").join(&observed);
+            for recording in [data.join(&own), data.join(&run), terminal.clone()] {
+                std::fs::create_dir_all(recording).expect("recording");
+            }
+            write_segment(
+                &data.join(&run),
+                Id::from_u128(1),
+                Body::Run(v1::Run {
+                    launcher_pid: 42,
+                    launcher_comm: "launcher".into(),
+                    terminal: observed_id.to_bytes().to_vec(),
+                    ..Default::default()
+                }),
+            );
+            write_segment(
+                &terminal,
+                Id::from_u128(1),
+                Body::Output(v1::Output {
+                    writer: Some(v1::Writer {
+                        comm: "fish".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            );
+            let order = [run, own, observed];
+            let counts = order
+                .iter()
+                .cloned()
+                .zip([3, 0, 2])
+                .map(|(key, commands)| {
+                    (
+                        key,
+                        RecordingFacts {
+                            commands: Some(commands),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let worker = history_worker(
+                data,
+                "__commands",
+                &SearchChildRequest {
+                    keys: order.to_vec(),
+                    counts: true,
+                    ..Default::default()
+                },
+                &ListStoreCommandsReply {
+                    recordings: Some(StoreRecordings {
+                        facts: counts,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let labels = Mutex::new(Labels::load(data));
+            let list = |facts| {
+                commands_child(
+                    &worker,
+                    data,
+                    HistoryScope::All,
+                    &ListStoreCommandsRequest {
+                        facts,
+                        recordings_only: true,
+                        limit: 1,
+                        ..Default::default()
+                    },
+                    &labels,
+                )
+                .expect("recording list")
+                .recordings
+                .expect("recordings")
+            };
+            let result = list(true);
+            assert_eq!(result.keys, order);
+            let [run, own, observed] = order;
+            assert_eq!(result.facts[&run].commands, Some(3));
+            assert_eq!(result.facts[&run].uid, Some(1000));
+            assert_eq!(result.facts[&run].launcher, "launcher 42");
+            assert_eq!(result.facts[&run].terminal, observed);
+            assert_eq!(result.facts[&own].commands, Some(0));
+            assert_eq!(result.facts[&own].uid, Some(1000));
+            assert_eq!(result.facts[&observed].shell, "fish");
+            let retained = std::fs::metadata(terminal.join(format!("{}.seg", Id::from_u128(1))))
+                .expect("retained segment");
+            assert_eq!(result.facts[&observed].bytes, retained.len());
+
+            let plain = list(false);
+            assert_eq!(plain.keys, [run, own]);
+            assert!(plain.facts.is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_command_replies_enforce_scope_and_exclusive_pages() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().expect("store");
+            let data = store.path();
+            let id = Id::from_u128(1);
+            let own = format!("owned/1000/{id}");
+            let other = format!("owned/1001/{id}");
+            std::fs::create_dir_all(data.join(&own)).expect("owned recording");
+            std::fs::create_dir_all(data.join(&other)).expect("other recording");
+            let labels = Mutex::new(Labels::load(data));
+            let row = |recording: &str, id: u8, start_ns| StoreCommand {
+                recording: recording.into(),
+                id: vec![id; 16],
+                start_ns,
+                output: Some("preview".into()),
+                ..Default::default()
+            };
+            let requested_page = CommandPageBefore {
+                start_ns: 20,
+                id: vec![3; 16],
+            };
+            let mut request = ListStoreCommandsRequest {
+                query: "match".into(),
+                limit: 2,
+                filters: Some(CommandFilters {
+                    exit: Some(0),
+                    ..Default::default()
+                }),
+                page_before: Some(requested_page.clone()),
+                ..Default::default()
+            };
+            let mut child_request = SearchChildRequest {
+                query: "match".into(),
+                keys: vec![own.clone()],
+                limit: 2,
+                filters: request.filters.clone(),
+                page_before: Some(requested_page),
+                ..Default::default()
+            };
+            let missing_id = StoreCommand {
+                id: vec![1; 15],
+                ..row(&own, 1, 19)
+            };
+            let kept = [row(&own, 2, 20), row(&own, 1, 19)];
+            let mut reply = ListStoreCommandsReply {
+                commands: vec![
+                    row(&own, 1, 21),
+                    row(&own, 4, 20),
+                    row(&own, 3, 20),
+                    kept[0].clone(),
+                    row(&other, 1, 19),
+                    row(&own, 1, u64::MAX),
+                    missing_id,
+                    kept[1].clone(),
+                ],
+                filters_applied: true,
+                page_applied: true,
+                ..Default::default()
+            };
+            let worker = history_worker(data, "__commands", &child_request, &reply);
+            let query = |scope, request: &ListStoreCommandsRequest| {
+                commands_child(&worker, data, scope, request, &labels)
+            };
+            let listed = query(HistoryScope::Owner(1000), &request).expect("command page");
+            assert!(listed.filters_applied && listed.page_applied);
+            assert_eq!(
+                listed.commands,
+                kept.clone().map(|row| StoreCommand {
+                    output: None,
+                    ..row
+                })
+            );
+            assert_eq!(
+                listed.next_page_before,
+                Some(CommandPageBefore {
+                    start_ns: 19,
+                    id: vec![1; 16],
+                })
+            );
+
+            for (filters, page) in [(false, true), (true, false)] {
+                reply.filters_applied = filters;
+                reply.page_applied = page;
+                history_worker(data, "__commands", &child_request, &reply);
+                assert_eq!(
+                    query(HistoryScope::Owner(1000), &request)
+                        .expect_err("unsupported worker")
+                        .code(),
+                    tonic::Code::FailedPrecondition
+                );
+            }
+
+            request.command_id = Some(kept[1].id.clone());
+            request.filters = None;
+            request.page_before = None;
+            request.limit = 1;
+            child_request.command_id = request.command_id.clone();
+            child_request.filters = None;
+            child_request.page_before = None;
+            child_request.limit = 1;
+            reply.commands = kept.to_vec();
+            history_worker(data, "__commands", &child_request, &reply);
+            let detail = query(HistoryScope::Owner(1000), &request).expect("command detail");
+            assert_eq!(detail.commands, [kept[1].clone()]);
+            assert!(!detail.filters_applied && !detail.page_applied);
+            assert_eq!(detail.next_page_before, None);
+
+            std::fs::remove_dir(data.join(&own)).expect("expire recording");
+            request.command_id = None;
+            child_request.command_id = None;
+            reply.commands = vec![kept[1].clone()];
+            history_worker(data, "__commands", &child_request, &reply);
+            let expired = query(HistoryScope::OwnedRecording { uid: 1000, id }, &request)
+                .expect("page with an expired recording");
+            assert!(expired.commands.is_empty());
+            assert_eq!(
+                expired.next_page_before,
+                Some(CommandPageBefore {
+                    start_ns: 19,
+                    id: vec![1; 16],
+                })
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "runs the production history sandbox inside a disposable user namespace"]
+    fn sandboxed_search_checks_scope_filters_and_raw_replay() {
+        with_history_runtime(|| {
+            let store = tempfile::tempdir().expect("store");
+            let data = store.path();
+            let id = Id::from_u128(1);
+            let segment = Id::from_u128(2);
+            let own = format!("owned/1000/{id}");
+            let other = format!("owned/1001/{id}");
+            std::fs::create_dir_all(data.join(&own)).expect("owned recording");
+            std::fs::create_dir_all(data.join(&other)).expect("other recording");
+            std::fs::write(data.join(&own).join(format!("{segment}.seg")), [0; 48])
+                .expect("raw segment");
+            let filters = CommandFilters {
+                exit: Some(3),
+                ..Default::default()
+            };
+            let mut request = SearchChildRequest {
+                query: "match".into(),
+                keys: vec![own.clone()],
+                limit: 250,
+                filters: Some(filters.clone()),
+                ..Default::default()
+            };
+            let mut reply = SearchStoreReply {
+                hits: vec![
+                    StoreHit {
+                        recording: own.clone(),
+                        segment: segment.to_bytes().to_vec(),
+                        offset: Some(24),
+                        ..Default::default()
+                    },
+                    StoreHit {
+                        recording: other.clone(),
+                        ..Default::default()
+                    },
+                    StoreHit {
+                        recording: "../invalid".into(),
+                        ..Default::default()
+                    },
+                ],
+                filters_applied: true,
+            };
+            let worker = history_worker(data, "__search", &request, &reply);
+            let scoped = || {
+                search_child(
+                    &worker,
+                    data,
+                    HistoryScope::Owner(1000),
+                    "match".into(),
+                    500,
+                    Some(own.clone()),
+                    Some(filters.clone()),
+                )
+            };
+            let result = scoped().expect("scoped search");
+            assert!(result.filters_applied);
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(result.hits[0].recording, own);
+            assert!(result.hits[0].replay_requires_root);
+
+            reply.filters_applied = false;
+            history_worker(data, "__search", &request, &reply);
+            assert_eq!(
+                scoped().unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+
+            request.keys.clear();
+            request.all = true;
+            request.limit = 1;
+            request.filters = None;
+            reply.filters_applied = true;
+            history_worker(data, "__search", &request, &reply);
+            let result = search_child(
+                &worker,
+                data,
+                HistoryScope::All,
+                "match".into(),
+                0,
+                None,
+                None,
+            )
+            .expect("unrestricted search");
+            assert!(!result.filters_applied);
+            assert_eq!(result.hits.len(), 2);
+            assert!(!result.hits[0].replay_requires_root);
+            assert_eq!(result.hits[1].recording, other);
+        });
+    }
 }
