@@ -843,6 +843,22 @@ mod tests {
     }
 
     #[test]
+    fn a_store_reports_failure_to_create_its_host_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let state = tempfile::tempdir().expect("state");
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let error = Store::open(state.path(), "blocked")
+            .err()
+            .expect("parent denies writes");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
     fn beginning_an_existing_session_preserves_its_scope_and_label() {
         let state = tempfile::tempdir().expect("state");
         let store = Store::open(state.path(), "site").expect("store");
