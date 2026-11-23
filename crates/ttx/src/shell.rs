@@ -131,8 +131,13 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
     let pid = fork_shell(master.as_raw_fd(), slave.as_raw_fd(), &argv, &env)?;
     let (spool, delivery) = match recording {
         Some((segment, mut delivery)) => {
-            let spool = start_writer(segment).context("start spool writer")?;
-            delivery.start().context("start spool delivery")?;
+            let spool = start_writer(segment)
+                .context("start spool writer")
+                .inspect_err(|_| stop_failed_shell(pid))?;
+            delivery
+                .start()
+                .context("start spool delivery")
+                .inspect_err(|_| stop_failed_shell(pid))?;
             if let Some(label) = label {
                 // SAFETY: geteuid has no preconditions.
                 let uid = unsafe { libc::geteuid() };
@@ -1082,16 +1087,24 @@ fn fork_shell(
         return Err(error).context("fork");
     }
     if restored != 0 {
-        // SAFETY: pid identifies our unreaped child. Its group may already exist.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::kill(-pid, libc::SIGKILL);
-        }
-        wait(pid as u32);
+        stop_failed_shell(pid as u32);
         return Err(io::Error::from_raw_os_error(restored))
             .context("restore signals after shell fork");
     }
     Ok(pid as u32)
+}
+
+/// Stop a shell and its process group when proxy startup fails.
+fn stop_failed_shell(pid: u32) {
+    let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|&raw| raw > 0) else {
+        return;
+    };
+    // SAFETY: both callers hold a positive PID for their own unreaped child.
+    unsafe {
+        libc::kill(raw, libc::SIGKILL);
+        libc::kill(-raw, libc::SIGKILL);
+    }
+    wait(pid);
 }
 
 /// The child side of the fork: become a session leader on the slave and
