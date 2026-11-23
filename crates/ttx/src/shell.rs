@@ -128,24 +128,7 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
     };
     let wake = Wake::install()?;
 
-    // Everything the child needs is allocated before the fork: between fork
-    // and exec it may only make async-signal-safe calls.
-    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
-    argv_ptrs.push(std::ptr::null());
-    let mut env_ptrs: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).collect();
-    env_ptrs.push(std::ptr::null());
-
-    // SAFETY: the process is single-threaded here (the spool starts after),
-    // and the child only calls async-signal-safe functions before exec.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(io::Error::last_os_error()).context("fork");
-    }
-    if pid == 0 {
-        // SAFETY: child side, async-signal-safe calls only.
-        unsafe { child(master.as_raw_fd(), slave.as_raw_fd(), &argv_ptrs, &env_ptrs) }
-    }
-    let pid = u32::try_from(pid).unwrap_or(0);
+    let pid = fork_shell(master.as_raw_fd(), slave.as_raw_fd(), &argv, &env)?;
     let (spool, delivery) = match recording {
         Some((segment, mut delivery)) => {
             let spool = start_writer(segment).context("start spool writer")?;
@@ -1045,6 +1028,72 @@ mod tests {
     }
 }
 
+/// Start the shell with relay signals blocked until the child resets its handlers.
+fn fork_shell(
+    master: RawFd,
+    slave: RawFd,
+    argv: &[CString],
+    env: &[CString],
+) -> anyhow::Result<u32> {
+    anyhow::ensure!(!argv.is_empty(), "the shell command has no program");
+    // Prepare the argument vectors before the child can run.
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|arg| arg.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let mut env_ptrs: Vec<*const libc::c_char> = env.iter().map(|entry| entry.as_ptr()).collect();
+    env_ptrs.push(std::ptr::null());
+
+    // SAFETY: both sets are filled by libc before they are used.
+    let (mut blocked, mut previous) = unsafe {
+        (
+            std::mem::zeroed::<libc::sigset_t>(),
+            std::mem::zeroed::<libc::sigset_t>(),
+        )
+    };
+    if unsafe { libc::sigfillset(&mut blocked) } < 0 {
+        return Err(io::Error::last_os_error()).context("prepare shell signal mask");
+    }
+    let mask = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous) };
+    if mask != 0 {
+        return Err(io::Error::from_raw_os_error(mask)).context("block signals before shell fork");
+    }
+
+    // SAFETY: the spool worker starts after the fork. The child only calls
+    // async-signal-safe functions before exec.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            for signal in WAKE_SIGNALS {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    libc::_exit(126);
+                }
+            }
+            if libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) != 0 {
+                libc::_exit(126);
+            }
+            child(master, slave, &argv_ptrs, &env_ptrs);
+        }
+    }
+
+    let fork_error = (pid < 0).then(io::Error::last_os_error);
+    // SAFETY: previous holds the calling thread's original mask.
+    let restored =
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+    if let Some(error) = fork_error {
+        return Err(error).context("fork");
+    }
+    if restored != 0 {
+        // SAFETY: pid identifies our unreaped child. Its group may already exist.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        wait(pid as u32);
+        return Err(io::Error::from_raw_os_error(restored))
+            .context("restore signals after shell fork");
+    }
+    Ok(pid as u32)
+}
+
 /// The child side of the fork: become a session leader on the slave and
 /// exec. Never returns.
 ///
@@ -1322,6 +1371,15 @@ impl Drop for RawMode {
     }
 }
 
+const WAKE_SIGNALS: [libc::c_int; 6] = [
+    libc::SIGWINCH,
+    libc::SIGCHLD,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+];
+
 /// Pending signals for the relay. The socket wakes poll even when several
 /// signals have already arrived, and the library tracks each kind separately.
 pub(crate) struct Wake {
@@ -1331,20 +1389,8 @@ pub(crate) struct Wake {
 impl Wake {
     pub(crate) fn install() -> anyhow::Result<Wake> {
         let (read, write) = UnixStream::pair().context("create signal socket pair")?;
-        let delivery = SignalDelivery::with_pipe(
-            read,
-            write,
-            SignalOnly,
-            [
-                libc::SIGWINCH,
-                libc::SIGCHLD,
-                libc::SIGTERM,
-                libc::SIGHUP,
-                libc::SIGINT,
-                libc::SIGQUIT,
-            ],
-        )
-        .context("register terminal signals")?;
+        let delivery = SignalDelivery::with_pipe(read, write, SignalOnly, WAKE_SIGNALS)
+            .context("register terminal signals")?;
         Ok(Wake {
             delivery: RefCell::new(delivery),
         })
