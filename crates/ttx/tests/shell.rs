@@ -32,6 +32,11 @@ fn spooled(dir: &std::path::Path) -> Vec<v1::Frame> {
 #[test]
 fn a_command_runs_on_its_own_pty_and_is_recorded() {
     let spool = tempfile::tempdir().expect("tempdir");
+    // Keep the lowest two available PTY indices in use for the fixture.
+    let _reserved_ptys = [
+        std::fs::File::open("/dev/ptmx").expect("reserve a PTY index"),
+        std::fs::File::open("/dev/ptmx").expect("reserve another PTY index"),
+    ];
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args([
             "shell",
@@ -59,6 +64,15 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn");
+    let proxy_pid = child.id();
+    let stat = std::fs::read_to_string(format!("/proc/{proxy_pid}/stat")).expect("proxy status");
+    let (_, fields) = stat.rsplit_once(") ").expect("process name and fields");
+    let proxy_started: u64 = fields
+        .split_ascii_whitespace()
+        .nth(19)
+        .expect("start ticks")
+        .parse()
+        .expect("start tick count");
     child
         .stdin
         .take()
@@ -68,14 +82,21 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
     let out = child.wait_with_output().expect("wait");
     assert_eq!(out.status.code(), Some(3));
     let shown = String::from_utf8_lossy(&out.stdout);
-    assert!(shown.contains("/dev/pts/"), "{shown}");
+    let pts_index: i32 = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("/dev/pts/"))
+        .expect("child TTY")
+        .parse()
+        .expect("child PTY index");
     assert!(shown.contains("got ls"), "{shown}");
 
     let frames = spooled(spool.path());
     let Some(Body::Terminal(t)) = &frames[0].body else {
         panic!("terminal frame first: {:?}", frames[0]);
     };
-    assert!(t.proxy_pid != 0);
+    assert_eq!(t.proxy_pid, proxy_pid);
+    assert_eq!(t.proxy_start, proxy_started);
+    assert_eq!(t.tty.as_ref().expect("terminal reference").index, pts_index);
     let environment = frames
         .iter()
         .find_map(|frame| match &frame.body {
