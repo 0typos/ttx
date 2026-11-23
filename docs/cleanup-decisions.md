@@ -21,6 +21,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 ## Validation
 
 - An isolated KVM guest using Linux 7.3.3 loaded the probes and persisted observed PTY output. A second boot persisted output from a worker after its group leader exited. Direct injection of the privacy stop flag suppressed publication and survived pinned restart. The tests did not inject a failure into the kernel's marking helpers.
+- Rust 1.89.0 rejected a conditional match guard in the terminal browser. Rewrote that branch with a conditional inside the arm to preserve the declared minimum.
 - A release-build SQLite comparison ran 20 single-chunk updates over 10,000 existing chunks on each path. Median update time was 52.5 ms for the full-replacement path and 0.26 ms for the tail path. Process writes fell from 22.1 MB to 4.8 MB. This measures the index API on synthetic text; end-to-end indexing still includes rendering and command metadata work.
 
 ## Deferred questions

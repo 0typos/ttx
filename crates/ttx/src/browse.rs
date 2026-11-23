@@ -51,9 +51,11 @@ pub fn run() -> anyhow::Result<()> {
                     Ok(true) => {}
                 }
             }
-            Event::Paste(text) if let Some(query) = &mut app.edit => {
-                for c in text.chars().filter(|c| !c.is_control()) {
-                    extend_query(query, c);
+            Event::Paste(text) => {
+                if let Some(query) = &mut app.edit {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        extend_query(query, c);
+                    }
                 }
             }
             _ => {}
