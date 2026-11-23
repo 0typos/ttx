@@ -1461,15 +1461,13 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         // Deciding asks a proxy and reads /proc: off the async thread.
-        let (proxy, issuer) =
+        let (proxy, owner, issuer) =
             tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, req.proxy_pid))
                 .await
                 .map_err(|e| Status::internal(e.to_string()))??;
         let now = now_unix_ns();
         // The grant belongs to the user whose proxy it is for (root may
         // issue one for a user's terminal; the user checks and revokes it).
-        let owner = crate::live::uid_of(proxy.pid)
-            .ok_or_else(|| Status::not_found("the proxy has gone"))?;
         let (g, token) = self
             .grants()?
             .issue(
@@ -2089,15 +2087,8 @@ impl Ttxd for Service {
         let proxy = tokio::task::spawn_blocking(move || {
             if uid != 0 {
                 typed_by_hand(&live, pid, "locks are preempted")?;
-                let is_proxy = std::fs::read_to_string(format!("/proc/{target}/comm"))
-                    .is_ok_and(|c| c.trim() == "ttx");
-                if !is_proxy || crate::live::uid_of(target) != Some(uid) {
-                    return Err(Status::permission_denied(format!(
-                        "{target} is not a ttx proxy of yours"
-                    )));
-                }
+                return grant_target(Path::new("/proc"), target, Some(uid)).map(|(proxy, _)| proxy);
             }
-            // Read after the uid, so both describe one process.
             Ok(crate::grants::Proxy {
                 pid: target,
                 start: crate::live::start_ticks(target)
@@ -3150,6 +3141,34 @@ fn require_configured_proxy(proxy: crate::grants::Proxy, binary: &Path) -> Resul
     Ok(())
 }
 
+/// Read the target's owner and lifetime through one process directory.
+fn grant_target(
+    proc_root: &Path,
+    pid: u32,
+    expected_owner: Option<u32>,
+) -> Result<(crate::grants::Proxy, u32), Status> {
+    let missing = || Status::not_found(format!("no process {pid}"));
+    let denied = || Status::permission_denied(format!("{pid} is not a ttx proxy of yours"));
+    let dir = std::fs::File::open(proc_root.join(pid.to_string())).map_err(|_| {
+        if expected_owner.is_some() {
+            denied()
+        } else {
+            missing()
+        }
+    })?;
+    let entry = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let owner = crate::live::read_uid(&entry.join("status"));
+    if let Some(expected) = expected_owner {
+        let is_proxy = std::fs::read_to_string(entry.join("comm")).is_ok_and(|c| c.trim() == "ttx");
+        if !is_proxy || owner != Some(expected) {
+            return Err(denied());
+        }
+    }
+    let start = crate::live::read_start_ticks(&entry.join("stat")).ok_or_else(missing)?;
+    let owner = owner.ok_or_else(|| Status::not_found("the proxy has gone"))?;
+    Ok((crate::grants::Proxy { pid, start }, owner))
+}
+
 /// Who may issue a grant, and for which proxy. Root names any proxy. Anyone
 /// else issues only from an owned terminal whose proxy attests, strictly,
 /// that the issuing command was typed at its keyboard as a command of its
@@ -3160,12 +3179,7 @@ fn issuer_of(
     uid: u32,
     pid: u32,
     wanted: u32,
-) -> Result<(crate::grants::Proxy, String), Status> {
-    let proxy = |pid: u32| {
-        crate::live::start_ticks(pid)
-            .map(|start| crate::grants::Proxy { pid, start })
-            .ok_or_else(|| Status::not_found(format!("no process {pid}")))
-    };
+) -> Result<(crate::grants::Proxy, u32, String), Status> {
     if uid == 0 {
         let own_proxy = {
             let live = live
@@ -3181,18 +3195,13 @@ fn issuer_of(
         if target == 0 {
             return Err(Status::invalid_argument("name the proxy (--proxy PID)"));
         }
-        return Ok((proxy(target)?, "root".into()));
+        let (proxy, owner) = grant_target(Path::new("/proc"), target, None)?;
+        return Ok((proxy, owner, "root".into()));
     }
     let (own, index) = typed_by_hand(live, pid, "grants are issued")?;
     let target = if wanted != 0 { wanted } else { own };
-    let is_proxy =
-        std::fs::read_to_string(format!("/proc/{target}/comm")).is_ok_and(|c| c.trim() == "ttx");
-    if !is_proxy || crate::live::uid_of(target) != Some(uid) {
-        return Err(Status::permission_denied(format!(
-            "{target} is not a ttx proxy of yours"
-        )));
-    }
-    Ok((proxy(target)?, format!("uid {uid} on pts{index}")))
+    let (proxy, owner) = grant_target(Path::new("/proc"), target, Some(uid))?;
+    Ok((proxy, owner, format!("uid {uid} on pts{index}")))
 }
 
 /// A non-root caller's terminal proxy, and its pts, once that proxy
@@ -3533,6 +3542,40 @@ mod tests {
             tonic::Code::FailedPrecondition
         );
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn a_grant_target_requires_the_owner_and_start_time_from_proc() {
+        let proc = tempfile::tempdir().expect("proc fixture");
+        let entry = proc.path().join("42");
+        std::fs::create_dir(&entry).expect("process directory");
+        std::fs::write(entry.join("comm"), "ttx\n").expect("command name");
+        std::fs::write(entry.join("status"), "Uid: 1000 1001 1001 1001\n").expect("status");
+        let stat = entry.join("stat");
+        std::fs::write(&stat, format!("42 (ttx) S {}99\n", "0 ".repeat(18))).expect("stat");
+
+        let (proxy, owner) = grant_target(proc.path(), 42, Some(1000)).expect("owned proxy");
+        assert_eq!(proxy, crate::grants::Proxy { pid: 42, start: 99 });
+        assert_eq!(owner, 1000);
+        assert_eq!(
+            grant_target(proc.path(), 42, Some(1001))
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        std::fs::write(entry.join("comm"), "other\n").expect("other command name");
+        assert_eq!(
+            grant_target(proc.path(), 42, Some(1000))
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(grant_target(proc.path(), 42, None).unwrap(), (proxy, owner));
+        std::fs::remove_file(stat).expect("process lifetime no longer available");
+        assert_eq!(
+            grant_target(proc.path(), 42, None).unwrap_err().code(),
+            tonic::Code::NotFound
+        );
     }
 
     #[test]
