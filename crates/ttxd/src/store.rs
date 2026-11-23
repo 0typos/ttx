@@ -1782,9 +1782,11 @@ mod tests {
             .may_type(10, id, None, &mut written)
             .unwrap()
             .expect("may type");
+        let before = written.frames;
         store
             .typed(10, b"make\r", "root pid 7 (ttx)", time, &mut written)
             .unwrap();
+        assert_eq!(written.frames, before + 1);
         let typed: Vec<_> = frames(&dir)
             .into_iter()
             .filter_map(|frame| match frame.body {
@@ -1798,7 +1800,14 @@ mod tests {
         assert_eq!(input.source, i32::from(v1::Source::Api));
         assert_eq!(input.admitted, b"make\r");
         assert_eq!(input.principal, "root pid 7 (ttx)");
-        assert_eq!((input.len, input.enters, input.raw), (5, 1, true));
+        assert_eq!(
+            (input.len, input.total, input.enters, input.raw),
+            (5, 5, 1, true)
+        );
+        let writer = input.writer.as_ref().expect("writer identity");
+        let daemon = std::process::id();
+        assert_eq!((writer.pid, writer.tgid, writer.fd), (daemon, daemon, 0));
+        assert_eq!(writer.comm, "ttxd");
         // The same recording, not a new one for the same terminal.
         assert_eq!(
             std::fs::read_dir(root.path().join("terminals"))
@@ -1817,7 +1826,9 @@ mod tests {
             .bytes(&header(10, 1, PTY_TYPE_SLAVE, 1, 1), b"a", &mut written)
             .unwrap()
             .unwrap();
-        let mut viewer = store.subscribe_observed(id, None, None, (0, 0)).unwrap();
+        assert_eq!(store.observed_drop_cursor(), None);
+        let mut viewer = store.subscribe_observed(id, None, None, (4, 11)).unwrap();
+        assert_eq!(store.observed_drop_cursor(), Some((4, 11)));
         let at = crate::monotonic_ns();
         for (ptr, index, subtype, byte) in [
             (10, 1, PTY_TYPE_MASTER, b"b"),
@@ -1829,14 +1840,18 @@ mod tests {
                 .unwrap();
         }
         store.publish_observed();
-        assert_eq!(viewer.next().await.unwrap().unwrap().data, b"d");
+        let next = tokio::time::timeout(Duration::from_secs(2), viewer.next())
+            .await
+            .expect("staged output was published");
+        assert_eq!(next.unwrap().unwrap().data, b"d");
         store
             .bytes(&header(10, 3, PTY_TYPE_SLAVE, at, 1), b"e", &mut written)
             .unwrap();
-        assert_eq!(
-            viewer.next().await.unwrap_err().code(),
-            tonic::Code::DataLoss
-        );
+        let closed = tokio::time::timeout(Duration::from_secs(2), viewer.next())
+            .await
+            .expect("replacement closed the viewer");
+        assert_eq!(closed.unwrap_err().code(), tonic::Code::DataLoss);
+        assert_eq!(store.observed_drop_cursor(), None);
     }
 
     /// A directory's frames without the state frames, which every terminal
@@ -1877,17 +1892,27 @@ mod tests {
         store
             .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 100, 5), b"hello", &mut w)
             .expect("output");
-        store
-            .bytes(&header(0xabc, 3, PTY_TYPE_MASTER, 200, 1), b"\r", &mut w)
-            .expect("input");
-        store.sync().expect("sync");
+        let mut input = header(0xabc, 3, PTY_TYPE_MASTER, 200, 1);
+        input.seq = 1;
+        input.total = 4_097;
+        store.bytes(&input, b"\r", &mut w).expect("input");
+        store.flush().expect("make frames visible before syncing");
 
         let dirs = terminal_dirs(root.path());
         assert_eq!(dirs.len(), 1);
         let got = frames(&dirs[0]);
         assert_eq!(got.len(), 2);
         assert!(matches!(&got[0].body, Some(Body::Output(o)) if o.data == b"hello"));
-        assert!(matches!(&got[1].body, Some(Body::Input(i)) if i.len == 1 && i.enters == 1));
+        let Some(Body::Input(input)) = &got[1].body else {
+            panic!("input frame");
+        };
+        assert_eq!(
+            (input.len, input.enters, input.seq, input.total),
+            (1, 1, 1, 4_097)
+        );
+        let writer = input.writer.as_ref().expect("pty writer");
+        assert_eq!((writer.pid, writer.tgid, writer.fd), (10, 10, 1));
+        assert_eq!(writer.comm, "cat");
         assert_eq!(got[0].time.as_ref().map(|t| t.mono_ns), Some(100));
 
         let host = frames(&root.path().join("host").join("boot"));
@@ -1902,6 +1927,7 @@ mod tests {
                 skipped: 0
             }
         );
+        store.sync().expect("sync");
     }
 
     #[test]
@@ -1924,13 +1950,49 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_open_set_includes_resumable_recordings_until_release() {
+        let root = tempfile::tempdir().expect("store");
+        let open = || Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut store = open();
+        let mut written = Written::default();
+        let id = store
+            .bytes(&header(1, 1, PTY_TYPE_SLAVE, 1, 1), b"a", &mut written)
+            .expect("record")
+            .expect("id");
+        assert_eq!(store.take_fresh(), [1]);
+        assert!(store.take_fresh().is_empty());
+        store.sync().expect("sync");
+        drop(store);
+
+        let mut store = open();
+        let shared = store.open_ids();
+        store.publish_open();
+        assert_eq!(*shared.lock().expect("open IDs"), HashSet::from([id]));
+        store.meta(&release(1, 1), &mut written).expect("release");
+        store.publish_open();
+        assert!(shared.lock().expect("open IDs").is_empty());
+    }
+
+    #[test]
     fn input_at_a_no_echo_canonical_prompt_is_withheld() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
         let mut w = Written::default();
-        let mut h = header(0xabc, 3, PTY_TYPE_MASTER, 1, 7);
+        let mut h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
         h.lflag = ICANON;
+        store.bytes(&h, b"?", &mut w).expect("password prompt");
+        h.subtype = PTY_TYPE_MASTER;
+        h.seq = 3;
+        h.len = 7;
+        h.total = 7;
         for (index, key) in [b"s", b"e", b"c", b"\r"].into_iter().enumerate() {
+            if index == 1 {
+                let mut output = h;
+                output.subtype = PTY_TYPE_SLAVE;
+                output.len = 1;
+                output.total = 1;
+                store.bytes(&output, b"!", &mut w).expect("output");
+            }
             if index == 2 {
                 h.cols = 100;
             }
@@ -1938,18 +2000,31 @@ mod tests {
         }
         // A line editor also runs without echo, but not in canonical mode.
         h.lflag = 0;
+        h.len = 3;
+        h.total = 3;
         store.bytes(&h, b"ls\r", &mut w).expect("readline");
+        h.lflag = ICANON | ECHO;
+        store.bytes(&h, b"cd\n", &mut w).expect("echo on");
+        h.lflag = ICANON;
+        store.bytes(&h, b"123", &mut w).expect("next password");
         store.sync().expect("sync");
 
         let terminals = terminal_dirs(root.path());
         let got = frames(&terminals[0]);
-        let Some(Body::Input(password)) = &got[0].body else {
-            panic!("input frame");
-        };
-        assert!(password.withheld);
-        assert_eq!((password.len, password.enters, password.total), (0, 0, 0));
-        assert!(matches!(&got[1].body, Some(Body::Input(i)) if !i.withheld && i.enters == 1));
-        assert_eq!(got.len(), 2, "one marker for the whole password");
+        assert_eq!(got.len(), 6, "one marker per password");
+        assert!(matches!(&got[0].body, Some(Body::Output(o)) if o.data == b"?"));
+        assert!(matches!(&got[2].body, Some(Body::Output(o)) if o.data == b"!"));
+        for i in [1, 5] {
+            assert!(
+                matches!(&got[i].body, Some(Body::Input(password)) if password.withheld
+                && (password.len, password.enters, password.total, password.seq) == (0, 0, 0, 0)
+                && password.admitted.is_empty())
+            );
+        }
+        for frame in &got[3..5] {
+            assert!(matches!(&frame.body, Some(Body::Input(i))
+                if !i.withheld && i.len == 3 && i.enters == 1));
+        }
         let states: Vec<_> = all_frames(&terminals[0])
             .into_iter()
             .filter_map(|frame| match frame.body {
@@ -1957,7 +2032,80 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(states, [(ICANON, 80), (ICANON, 100), (0, 100)]);
+        assert_eq!(
+            states,
+            [
+                (ICANON, 80),
+                (ICANON, 100),
+                (0, 100),
+                (ICANON | ECHO, 100),
+                (ICANON, 100),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_output_gets_a_receipt_and_its_seek_key_is_in_milliseconds() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store =
+            Store::open(root.path(), "boot".into(), Clock { offset_ns: 0 }).expect("open");
+        let cursor_file = tempfile::tempfile().expect("cursor backing file");
+        cursor_file
+            .set_len(size_of::<usize>() as u64)
+            .expect("cursor size");
+        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let receipts =
+            Receipts::start(&root.path().join("receipts"), 7, cursor, 0).expect("receipts");
+        store.set_receipts(receipts, 7);
+        let mut written = Written::default();
+        let at = 2_300_123_456;
+        assert_eq!(store.time(at).unix_ns, at);
+        store
+            .bytes(
+                &header(1, 1, PTY_TYPE_MASTER, 1_000_000_000, 1),
+                b"x",
+                &mut written,
+            )
+            .expect("input");
+        assert!(!store.output_has_receipt());
+
+        // One synthetic frame spans the distance between seek checkpoints.
+        let large = vec![b'a'; 1 << 20];
+        let first = header(1, 1, PTY_TYPE_SLAVE, 1_500_000_000, 1 << 20);
+        store
+            .bytes(&first, &large, &mut written)
+            .expect("large output");
+        assert!(store.output_has_receipt());
+        cursor_file
+            .write_all_at(&8usize.to_ne_bytes(), 0)
+            .expect("advance the consumer cursor");
+        assert!(!store.output_has_receipt());
+        store
+            .bytes(&header(1, 1, PTY_TYPE_SLAVE, at, 1), b"b", &mut written)
+            .expect("output at the next checkpoint");
+        assert!(store.output_has_receipt());
+        store.sync().expect("sync");
+
+        let recording = terminal_dirs(root.path()).remove(0);
+        let index = fs::read_dir(&recording)
+            .expect("recording directory")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .expect("seek index");
+        let segment = index.with_extension("seg");
+        let index = Index::open(&index).expect("index");
+        let checkpoint = index.seek_offset(2_300);
+        assert!(checkpoint > index.seek_offset(2_299));
+        let frame = Reader::open_at(&segment, checkpoint)
+            .expect("seek")
+            .next()
+            .expect("frame")
+            .expect("valid payload");
+        assert!(matches!(ttx_frame::decode(&frame).expect("decode").body,
+            Some(Body::Output(output)) if output.data == b"b"));
     }
 
     #[test]
@@ -2355,12 +2503,42 @@ mod tests {
 
     #[test]
     fn clock_projection_is_monotonic_plus_offset() {
+        use std::time::SystemTime;
+
+        let realtime = || {
+            let elapsed = SystemTime::UNIX_EPOCH.elapsed().expect("realtime");
+            i128::try_from(elapsed.as_nanos()).expect("realtime fits")
+        };
+        let mono_before = i128::from(crate::monotonic_ns());
+        let real_before = realtime();
         let clock = Clock::now();
+        let real_after = realtime();
+        let mono_after = i128::from(crate::monotonic_ns());
+        let earliest = real_before.min(real_after) - mono_after;
+        let latest = real_before.max(real_after) - mono_before;
+        assert!((earliest..=latest).contains(&clock.offset_ns));
+
         let t = clock.time(1_000);
         assert_eq!(t.mono_ns, 1_000);
+        let before = crate::monotonic_ns();
         let now = clock.current();
-        assert!(now.unix_ns > 1_600_000_000_000_000_000);
-        assert!(now.mono_ns < now.unix_ns);
+        let after = crate::monotonic_ns();
+        assert!((before..=after).contains(&now.mono_ns));
+        assert_eq!(
+            i128::from(now.unix_ns),
+            i128::from(now.mono_ns) + clock.offset_ns
+        );
+    }
+
+    #[test]
+    fn storage_outages_distinguish_disk_errors_from_bad_requests() {
+        for error in [libc::ENOSPC, libc::EDQUOT, libc::EIO, libc::EROFS] {
+            assert!(storage_trouble(&io::Error::from_raw_os_error(error)));
+        }
+        assert!(storage_trouble(&io::ErrorKind::StorageFull.into()));
+        assert!(!storage_trouble(&io::Error::from_raw_os_error(
+            libc::EINVAL
+        )));
     }
 
     #[test]
@@ -2378,6 +2556,16 @@ mod tests {
         store.set_private(0xdef, true);
         store.set_private(0xdef, false);
         store.meta(&exec(10, 0xdef, 4), &mut w).expect("lit again");
+        store.set_private(0xdef, true);
+        store.note_inherited(0xdef);
+        assert_eq!(store.take_inherited(), [0xdef]);
+        store.note_inherited(0xdef);
+        store.reconcile_dark(vec![0xabc]);
+        assert!(store.take_inherited().is_empty());
+        store.meta(&exec(11, 0xabc, 3), &mut w).expect("still dark");
+        store
+            .meta(&exec(12, 0xdef, 4), &mut w)
+            .expect("stale private address");
         store.sync().expect("sync");
         let host = frames(&root.path().join("host").join("boot"));
         let execs: Vec<u32> = host
@@ -2387,7 +2575,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(execs, vec![8, 9, 10]);
+        assert_eq!(execs, [8, 9, 10, 12]);
         assert!(
             host.iter()
                 .any(|f| matches!(f.body, Some(Body::Release(_))))
@@ -2472,6 +2660,26 @@ mod tests {
             .expect("leader exec");
         store.meta_gap(5, 2, &mut w).expect("gap");
         store.meta(&release(0xabc, 3), &mut w).expect("release");
+        store.sync().expect("sync");
+        assert!(owners(root.path()).is_empty());
+    }
+
+    #[test]
+    fn a_leader_seen_only_at_exec_does_not_establish_terminal_ownership() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut written = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut written)
+            .expect("bytes");
+        let leader = MetaEvent {
+            uid: 1000,
+            ..exec(1, 0xabc, 3)
+        };
+        store.meta(&leader, &mut written).expect("leader exec");
+        store
+            .meta(&release(0xabc, 3), &mut written)
+            .expect("release");
         store.sync().expect("sync");
         assert!(owners(root.path()).is_empty());
     }
