@@ -206,6 +206,7 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
         keys: vec!["mine".into()],
         limit: 10,
         all: false,
+        filters: Some(ttx_api::v1::CommandFilters::default()),
         ..Default::default()
     };
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
@@ -223,6 +224,7 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
     let out = child.wait_with_output().expect("reply");
     assert!(out.status.success());
     let reply = ttx_api::v1::SearchStoreReply::decode(out.stdout.as_slice()).expect("decode");
+    assert!(reply.filters_applied);
     assert_eq!(reply.hits.len(), 2);
     for hit in &reply.hits {
         assert_eq!(hit.recording, "mine");
