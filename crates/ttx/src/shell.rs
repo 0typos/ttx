@@ -843,6 +843,49 @@ mod tests {
     }
 
     #[test]
+    fn raw_mode_restores_the_outer_terminal_settings() {
+        const CHILD: &str = "TTX_TEST_PROXY_RAW_MODE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let size = libc::winsize {
+                ws_row: 41,
+                ws_col: 104,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let (_master, slave) = openpty(None, &size).expect("outer terminal");
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "shell::tests::raw_mode_restores_the_outer_terminal_settings",
+                ])
+                .env(CHILD, "1")
+                .stdin(std::process::Stdio::from(slave))
+                .output()
+                .expect("run isolated terminal test");
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            return;
+        }
+
+        let size = winsize(0).expect("read outer terminal size");
+        assert_eq!((size.ws_row, size.ws_col), (41, 104));
+        let saved = tcgetattr(0).expect("outer terminal modes");
+        assert_ne!(saved.c_lflag & (ICANON | ECHO), 0);
+        {
+            let _raw = RawMode::enter(&saved).expect("enter raw mode");
+            let raw = tcgetattr(0).expect("read raw mode");
+            assert_eq!(raw.c_lflag & (ICANON | ECHO), 0);
+        }
+        let restored = tcgetattr(0).expect("read restored modes");
+        let flags = |t: &libc::termios| (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag);
+        assert_eq!(flags(&restored), flags(&saved));
+        assert_eq!(restored.c_cc, saved.c_cc);
+    }
+
+    #[test]
     fn the_proxy_disables_dumping() {
         const CHILD: &str = "TTX_TEST_PROXY_DUMPABLE_CHILD";
         if std::env::var_os(CHILD).is_none() {
