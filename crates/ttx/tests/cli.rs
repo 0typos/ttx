@@ -156,17 +156,23 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("index.sqlite");
     let mut idx = ttx_index::Index::open(&db).expect("index");
-    let seen = |t: &str| ttx_index::Seen {
+    let start = ttx_id::Id::from_u128(1);
+    let end = ttx_id::Id::from_u128(2);
+    let seen = |t: &str, last| ttx_index::Seen {
         terminal: t.into(),
         kind: "committed".into(),
         first_unix_ns: 1,
         last_unix_ns: 2,
-        from: None,
-        to: None,
+        from: Some((start.to_bytes(), 42)),
+        to: Some((last, 84)),
     };
     for key in ["mine", "theirs"] {
+        let mut chunks = vec![(seen(key, end.to_bytes()), format!("needle in {key}"))];
+        if key == "mine" {
+            chunks.push((seen(key, start.to_bytes()), "needle on one segment".into()));
+        }
         let d = ttx_index::Derived {
-            chunks: vec![(seen(key), format!("needle in {key}"))],
+            chunks,
             ..Default::default()
         };
         idx.replace(key, "s", &d).expect("replace");
@@ -194,8 +200,30 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
     let out = child.wait_with_output().expect("reply");
     assert!(out.status.success());
     let reply = ttx_api::v1::SearchStoreReply::decode(out.stdout.as_slice()).expect("decode");
-    let keys: Vec<&str> = reply.hits.iter().map(|h| h.recording.as_str()).collect();
-    assert_eq!(keys, ["mine"]);
+    assert_eq!(reply.hits.len(), 2);
+    for hit in &reply.hits {
+        assert_eq!(hit.recording, "mine");
+        assert_eq!(hit.kind, "committed");
+        assert_eq!(hit.last_unix_ns, 2);
+        assert_eq!(hit.offset, Some(42));
+    }
+    let ranged = reply
+        .hits
+        .iter()
+        .find(|hit| hit.snippet == "[needle] in mine")
+        .unwrap();
+    assert_eq!(
+        ranged.segment_range.as_deref(),
+        Some(format!("{start}..{end}").as_str())
+    );
+    assert!(ranged.segment.is_empty());
+    let single = reply
+        .hits
+        .iter()
+        .find(|hit| hit.snippet == "[needle] on one segment")
+        .unwrap();
+    assert_eq!(single.segment, start.to_bytes());
+    assert_eq!(single.segment_range, None);
 }
 
 #[test]
