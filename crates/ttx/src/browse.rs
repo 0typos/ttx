@@ -771,7 +771,7 @@ mod tests {
         assert!(browser.handle_event(key(
             KeyCode::Char('c'),
             KeyModifiers::NONE,
-            KeyEventKind::Press
+            KeyEventKind::Repeat
         )));
         assert!(browser.handle_event(key(
             KeyCode::Char('q'),
@@ -820,12 +820,18 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(browser.key(key(KeyCode::Char('s'))).unwrap());
         assert_eq!(browser.screen.query, "initial");
+        assert!(
+            browser
+                .preview()
+                .contains(&(METADATA, "Managed recording".into()))
+        );
 
         browser.details = true;
         browser.scroll = 4;
         assert!(browser.key(key(KeyCode::Char('3'))).unwrap());
         assert!(browser.screen.view == View::Output);
         assert_eq!(browser.screen.recording.as_deref(), Some(recording));
+        assert_eq!(browser.edit.as_deref(), Some(""));
         assert_eq!(
             browser.screen.empty(),
             "Press / to search recorded terminal output."
@@ -841,6 +847,11 @@ mod tests {
         assert!(browser.screen.query.is_empty());
         assert!(browser.key(key(KeyCode::Enter)).unwrap());
         assert!(!browser.details);
+        browser.details = true;
+        browser.scroll = 4;
+        assert!(browser.key(key(KeyCode::Char('r'))).unwrap());
+        assert!(!browser.details);
+        assert_eq!(browser.scroll, 0);
 
         assert!(browser.key(key(KeyCode::Esc)).unwrap());
         assert_eq!(browser.screen.query, "saved");
@@ -979,6 +990,28 @@ mod tests {
             assert!(browser.handle_event(key(KeyCode::Char('1'))));
             assert!(browser.screen.view == View::Output);
             browser.draw(&mut terminal).expect("draw request error");
+
+            let recording = "owned/1000/session";
+            browser.screen.recording = Some(recording.into());
+            browser.screen.rows = Rows::Output(vec![
+                StoreHit {
+                    recording: recording.into(),
+                    ..Default::default()
+                }
+                .into(),
+            ]);
+            assert!(browser.handle_event(key(KeyCode::Char('s'))));
+            assert!(browser.status.contains("connect to ttxd at"));
+
+            browser.screen.view = View::Commands;
+            browser.screen.rows = Rows::Commands(vec![StoreCommand {
+                recording: recording.into(),
+                ..Default::default()
+            }]);
+            browser.details = true;
+            assert!(browser.handle_event(key(KeyCode::Enter)));
+            assert!(browser.status.is_empty());
+            assert!(browser.handle_event(key(KeyCode::Esc)));
             assert!(!browser.handle_event(key(KeyCode::Char('q'))));
             drop(terminal);
             assert!(!terminal::is_raw_mode_enabled().unwrap());
