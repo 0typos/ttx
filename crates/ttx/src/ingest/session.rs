@@ -927,6 +927,22 @@ mod tests {
         session
             .frame(segment, 48, args.clone(), &[])
             .expect("arguments");
+        session
+            .frame(segment, 48, args.clone(), &[])
+            .expect("repeated arguments");
+        assert_eq!(session.piped.len(), 1);
+
+        let mut shared = args.clone();
+        let Some(Body::Args(shared_args)) = shared.body.as_mut() else {
+            panic!("arguments frame");
+        };
+        shared_args.stdio[1].same_as_fd1 = true;
+        let mut shared_session = Session::keyed(&format!("runs/{id}"), &id).expect("shared run");
+        shared_session
+            .frame(segment, 48, shared, &[])
+            .expect("shared destination");
+        assert_eq!(shared_session.piped[0].slots, [0]);
+
         let streams = [(0, b"stdout"), (1, b"stderr")];
         for (slot, bytes) in streams {
             let data = Record {
@@ -1198,7 +1214,7 @@ mod tests {
             ..v1::Input::default()
         });
         let output = Body::Output(v1::Output {
-            data: b"output after process evidence was lost\r\n".to_vec(),
+            data: b"\x1b]133;A\x1b\\output after process evidence was lost\r\n".to_vec(),
             ..v1::Output::default()
         });
         for (at, body) in [(1, enter), (2, output)] {
