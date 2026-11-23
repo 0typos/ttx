@@ -2763,6 +2763,29 @@ mod tests {
     }
 
     #[test]
+    fn crash_recovery_leaves_missing_and_deleted_recordings_alone() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let absent = Id::from_u128(1);
+        let deleted = Id::from_u128(2);
+        let terminals = root.path().join("terminals");
+        let tombstone = terminals.join(deleted.to_string());
+        fs::create_dir_all(&tombstone).expect("recording directory");
+        ttx_log::tombstone::bury(&tombstone, "deleted\n").expect("tombstone");
+
+        store
+            .end_unclean(receipts::Loss {
+                terminals: HashSet::from([absent, deleted]),
+                ..receipts::Loss::default()
+            })
+            .expect("recover");
+
+        assert!(!terminals.join(absent.to_string()).exists());
+        assert!(ttx_log::tombstone::is_tombstoned(&tombstone));
+        assert!(all_frames(&tombstone).is_empty());
+    }
+
+    #[test]
     fn crash_count_retries_when_the_disk_is_full_and_excludes_already_reported_kernel_loss() {
         let root = tempfile::tempdir().expect("store");
         let open = || Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
