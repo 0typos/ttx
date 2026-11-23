@@ -654,11 +654,15 @@ enum RecordingKey {
 impl RecordingKey {
     /// Accept the same keys emitted by store search.
     fn parse(key: &str) -> Option<Self> {
-        let fields: Vec<_> = key.splitn(4, '/').collect();
-        match fields.as_slice() {
-            [id] => Some(Self::Observed(canonical_id(id)?)),
-            ["owned", uid, id] => Some(Self::Owned(canonical_uid(uid)?, canonical_id(id)?)),
-            ["runs", uid, id] => Some(Self::Run(canonical_uid(uid)?, canonical_id(id)?)),
+        let mut fields = key.splitn(4, '/');
+        match [fields.next(), fields.next(), fields.next(), fields.next()] {
+            [Some(id), None, None, None] => Some(Self::Observed(canonical_id(id)?)),
+            [Some("owned"), Some(uid), Some(id), None] => {
+                Some(Self::Owned(canonical_uid(uid)?, canonical_id(id)?))
+            }
+            [Some("runs"), Some(uid), Some(id), None] => {
+                Some(Self::Run(canonical_uid(uid)?, canonical_id(id)?))
+            }
             _ => None,
         }
     }
@@ -3273,6 +3277,51 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_slots_enforce_both_limits_and_return_capacity_on_drop() {
+        use super::UserSlot;
+        use std::collections::HashMap;
+        use std::sync::{LazyLock, Mutex};
+
+        static COUNTS: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+        let first = UserSlot::take(&COUNTS, 1000, 2, 3).unwrap();
+        let second = UserSlot::take(&COUNTS, 1000, 2, 3).unwrap();
+        assert!(UserSlot::take(&COUNTS, 1000, 2, 3).is_none());
+        let third = UserSlot::take(&COUNTS, 1001, 2, 3).unwrap();
+        assert!(UserSlot::take(&COUNTS, 1002, 2, 3).is_none());
+
+        drop(second);
+        let replacement = UserSlot::take(&COUNTS, 1000, 2, 3).unwrap();
+        assert!(UserSlot::take(&COUNTS, 1001, 2, 3).is_none());
+        drop((first, third, replacement));
+        assert!(COUNTS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recording_keys_only_accept_the_exact_store_spelling() {
+        let id = Id::from_u128(u128::MAX);
+        assert!(RecordingKey::parse(&id.to_string()) == Some(RecordingKey::Observed(id)));
+        assert!(RecordingKey::parse(&format!("owned/0/{id}")) == Some(RecordingKey::Owned(0, id)));
+        assert!(
+            RecordingKey::parse(&format!("runs/{}/{id}", u32::MAX))
+                == Some(RecordingKey::Run(u32::MAX, id))
+        );
+        for invalid in [
+            id.to_string().to_ascii_lowercase(),
+            format!("/{id}"),
+            format!("owned/+1/{id}"),
+            format!("owned/4294967296/{id}"),
+            format!("owned/1/{id}/"),
+            format!("owned//{id}"),
+            format!("terminals/1/{id}"),
+        ] {
+            assert!(
+                RecordingKey::parse(&invalid).is_none(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
     #[test]
     fn only_the_dashboard_names_a_sign_in_and_only_in_its_shape() {
         use super::signed_in;
