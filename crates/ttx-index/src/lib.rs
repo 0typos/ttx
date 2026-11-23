@@ -1625,6 +1625,9 @@ mod tests {
         let busy = Connection::open(&db).expect("busy reader");
         busy.execute_batch("BEGIN; SELECT count(*) FROM text_chunks;")
             .expect("hold a snapshot");
+        idx.conn
+            .busy_timeout(Duration::ZERO)
+            .expect("report the fixture's conflict immediately");
         assert!(matches!(idx.scrub(), Err(Error::Busy)));
         drop(busy);
         idx.scrub().expect("scrub");
