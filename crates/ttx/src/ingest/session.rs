@@ -94,8 +94,17 @@ fn piped_text(p: &ttx_log::piped::Piped) -> Option<String> {
 /// intermediates and final byte), a carriage return read as a line end, and other controls
 /// dropped.
 fn plain(text: &str) -> String {
+    let Some(prefix_end) = text
+        .bytes()
+        .position(|b| !matches!(b, b'\t' | b'\n' | b' '..=b'~'))
+    else {
+        return text.to_owned();
+    };
+    // The prefix is ASCII, so its end is a UTF-8 character boundary.
+    let (prefix, rest) = text.split_at(prefix_end);
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    out.push_str(prefix);
+    let mut chars = rest.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
@@ -750,6 +759,16 @@ impl Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_output_keeps_tabs_newlines_and_unicode_and_removes_controls() {
+        assert_eq!(plain("path\tvalue\n"), "path\tvalue\n");
+        assert_eq!(
+            plain("path\t\x1b[1mvalue\x1b[0m\r\nleft\rright\x7f\nUnicode: é終"),
+            "path\tvalue\nleft\nright\nUnicode: é終"
+        );
+        assert_eq!(plain("value: é\x1b]0;title\x07\n"), "value: é\n");
+    }
 
     #[test]
     fn an_oversized_resize_keeps_the_last_grid_and_later_output_searchable() {
