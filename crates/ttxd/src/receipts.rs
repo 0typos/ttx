@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ttx_frame::v1::frame::Body;
 use ttx_id::Id;
+use ttx_log::ReadError;
 use ttx_log::tombstone::{expired_marker, is_tombstoned};
 
 const MAGIC: &[u8; 8] = b"TTXRCPT1";
@@ -131,7 +132,7 @@ impl Receipt {
         }
         let mut reader = match ttx_log::Reader::open_at(&path, self.offset) {
             Ok(reader) => reader,
-            Err(ttx_log::ReadError::Io(error)) if error.kind() != io::ErrorKind::NotFound => {
+            Err(ReadError::Io(error)) if error.kind() != io::ErrorKind::NotFound => {
                 return Err(error);
             }
             Err(_) => return Ok(false),
@@ -139,14 +140,19 @@ impl Receipt {
         if reader.stream() != self.segment || reader.offset() != self.offset {
             return Ok(false);
         }
-        let output = match reader.next() {
-            Some(Ok(payload)) => ttx_frame::decode(&payload).ok(),
-            Some(Err(ttx_log::ReadError::Io(error))) => return Err(error),
-            _ => None,
-        };
-        Ok(matches!(output.and_then(|f| f.body),
-            Some(Body::Output(output)) if output.data.len() as u64 == self.len))
+        output_is_retained(reader.next(), self.len)
     }
+}
+
+/// Check a frame at the receipt's verified location, propagating storage failures.
+fn output_is_retained(frame: Option<Result<Vec<u8>, ReadError>>, len: u64) -> io::Result<bool> {
+    let output = match frame {
+        Some(Ok(payload)) => ttx_frame::decode(&payload).ok(),
+        Some(Err(ReadError::Io(error))) => return Err(error),
+        _ => None,
+    };
+    Ok(matches!(output.and_then(|frame| frame.body),
+        Some(Body::Output(output)) if output.data.len() as u64 == len))
 }
 
 #[derive(Debug, Default)]
@@ -294,7 +300,72 @@ fn read_loss(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use ttx_frame::v1;
+
+    #[test]
+    fn a_checkpoint_resets_the_receipt_window_and_keeps_both_cursors_distinct() {
+        let root = tempfile::tempdir().expect("store");
+        let map = tempfile::NamedTempFile::new_in(root.path()).expect("fake ring");
+        // SAFETY: sysconf only queries the page size.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(page > 0);
+        map.as_file()
+            .set_len(2 * page as u64)
+            .expect("cursor pages");
+        let write_consumer = |position: usize| {
+            map.as_file()
+                .write_all_at(&position.to_ne_bytes(), 0)
+                .expect("set consumer position");
+        };
+        write_consumer(48);
+        map.as_file()
+            .write_all_at(&96usize.to_ne_bytes(), page as u64)
+            .expect("set producer position");
+        let positions = RingPositions::map(map.as_file().as_raw_fd()).expect("map cursors");
+        assert_eq!(positions.consumer.read(), 48);
+        assert_eq!(positions.producer.read(), 96);
+
+        let path = root.path().join("receipts");
+        let terminal = Id::from_u128(1);
+        let discard = Id::from_u128(0);
+        let mut receipts = Receipts::start(&path, 17, positions.consumer, 5).expect("start");
+        let first_window = receipts.window();
+        receipts.record(terminal, discard, 0, 7).expect("record");
+        assert!(receipts.current_is_recorded());
+        assert!(receipts.record(terminal, discard, 0, 7).is_err());
+        write_consumer(96);
+        assert!(!receipts.current_is_recorded());
+        let loss = receipts
+            .pending_loss(root.path())
+            .expect("count acknowledged discard");
+        assert_eq!(loss.bytes, 7);
+        assert_eq!(loss.window, Some(first_window));
+
+        receipts.checkpoint().expect("checkpoint");
+        let second_window = receipts.window();
+        assert_ne!(second_window, first_window);
+        assert_eq!(
+            std::fs::metadata(&path).expect("receipt header").len(),
+            HEADER
+        );
+        receipts
+            .record(terminal, discard, 0, 11)
+            .expect("record after checkpoint");
+        let recovered = recover(&path, root.path(), 17, 120).expect("restore latest window");
+        assert_eq!(recovered.window, Some(second_window));
+        assert_eq!(recovered.bytes, 11);
+
+        let mapped = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .expect("memory mappings")
+                .contains(map.path().to_string_lossy().as_ref())
+        };
+        assert!(mapped());
+        drop(receipts);
+        drop(positions.producer);
+        assert!(!mapped());
+    }
 
     #[test]
     fn a_discard_receipt_counts_only_after_the_ring_acknowledges_it() {
@@ -347,6 +418,32 @@ mod tests {
         let missing = writer.position();
         writer.sync().expect("flush");
 
+        let receipt = Receipt {
+            cursor: 0,
+            terminal,
+            segment,
+            offset: first,
+            len: 4,
+        };
+        assert!(
+            !Receipt {
+                offset: 0,
+                ..receipt
+            }
+            .retained(root.path())
+            .unwrap()
+        );
+        let wrong_stream = dir.join(format!("{}.seg", Id::from_u128(9)));
+        std::fs::copy(&path, &wrong_stream).expect("copy segment under another ID");
+        assert!(
+            !Receipt {
+                segment: Id::from_u128(9),
+                ..receipt
+            }
+            .retained(root.path())
+            .expect("wrong stream")
+        );
+
         let mut journal = MAGIC.to_vec();
         journal.extend(11_u32.to_le_bytes());
         journal.extend(window.to_bytes());
@@ -393,5 +490,75 @@ mod tests {
             Some(160),
             "intentional removal must stay removed"
         );
+    }
+
+    #[test]
+    fn recovery_distinguishes_missing_files_from_io_failures() {
+        let root = tempfile::tempdir().expect("store");
+        let receipt = Receipt {
+            cursor: 0,
+            terminal: Id::from_u128(1),
+            segment: Id::from_u128(2),
+            offset: 0,
+            len: 4,
+        };
+        let path = root.path().join("terminals");
+        let journal = path.join("receipts");
+        assert!(!receipt.retained(root.path()).expect("missing segment"));
+        assert_eq!(recover(&journal, root.path(), 1, 0).unwrap().window, None);
+
+        std::fs::write(&path, b"not a directory").expect("block path traversal");
+        assert_eq!(
+            receipt.retained(root.path()).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            recover(&journal, root.path(), 1, 0).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+    }
+
+    #[test]
+    fn recovery_propagates_journal_and_frame_read_failures() {
+        struct FaultAfter(io::Cursor<Vec<u8>>);
+
+        impl Read for FaultAfter {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.position() == self.0.get_ref().len() as u64 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                self.0.read(buf)
+            }
+        }
+
+        impl Seek for FaultAfter {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+
+        let root = tempfile::tempdir().expect("store");
+        let truncated = io::Cursor::new(MAGIC);
+        assert_eq!(
+            read_loss(truncated, root.path(), 0, None).unwrap().window,
+            None
+        );
+
+        let mut header = vec![0; HEADER as usize];
+        header[..8].copy_from_slice(MAGIC);
+        for prefix in [Vec::new(), header] {
+            let file = FaultAfter(io::Cursor::new(prefix));
+            assert_eq!(
+                read_loss(file, root.path(), 0, None).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        let frame = Err(ReadError::Io(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(
+            output_is_retained(Some(frame), 4).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let truncated = Err(ReadError::Truncated { offset: 24 });
+        assert!(!output_is_retained(Some(truncated), 4).expect("a partial frame is absent"));
     }
 }
