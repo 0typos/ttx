@@ -514,6 +514,51 @@ mod tests {
     }
 
     #[test]
+    fn an_exactly_full_scoped_page_advances_past_hidden_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        let scope = b"test owner:a";
+        let keys = ["a".to_owned()];
+        let initial = index.command_changes(None, None, 2).expect("initial head");
+        let initial_token = index
+            .scoped_command_changes(None, scope, Some(&keys), 2)
+            .expect("initial scoped head");
+        let first = command(1, 10, "first");
+        let second = command(2, 20, "second");
+        let visible = [first.id, second.id];
+        replace(&mut index, "a", vec![first, second]);
+        replace(&mut index, "peer", vec![command(3, 30, "hidden")]);
+
+        let head = index.command_changes(None, None, 2).expect("updated head");
+        let page = index
+            .command_changes(Some(initial.cursor), Some(&keys), 2)
+            .expect("exactly full page");
+        assert_eq!(page.cursor, head.cursor);
+        assert_eq!(
+            page.changes
+                .iter()
+                .map(|item| item.command)
+                .collect::<Vec<_>>(),
+            visible
+        );
+
+        let page = index
+            .scoped_command_changes(Some(&initial_token.cursor), scope, Some(&keys), 2)
+            .expect("scoped page with per-change tokens");
+        let after_first = index
+            .scoped_command_changes(Some(&page.changes[0].0), scope, Some(&keys), 2)
+            .expect("resume from the first change token");
+        assert_eq!(
+            after_first
+                .changes
+                .iter()
+                .map(|(_, item)| item.command)
+                .collect::<Vec<_>>(),
+            [visible[1]]
+        );
+    }
+
+    #[test]
     fn command_journal_rejects_cursors_after_legacy_writes_or_recording_deletion() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("i.sqlite");
