@@ -1094,6 +1094,46 @@ mod tests {
     }
 
     #[test]
+    fn admitted_argv_carries_its_queue_principal_into_the_command() {
+        let recording = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        for (source, raw, principal) in [
+            (v1::Source::Queue, false, Some("agent")),
+            (v1::Source::Queue, true, None),
+            (v1::Source::Keyboard, false, None),
+        ] {
+            let mut session = Session::new(&recording).expect("session");
+            let timeline = [
+                Body::Input(v1::Input {
+                    source: source.into(),
+                    raw,
+                    principal: "agent".into(),
+                    ..v1::Input::default()
+                }),
+                Body::Exec(v1::Exec::default()),
+                Body::Exec(v1::Exec {
+                    argv: vec!["example".into()],
+                    ..v1::Exec::default()
+                }),
+            ];
+            for (offset, body) in (1..).zip(timeline) {
+                let frame = v1::Frame {
+                    time: Some(v1::Time {
+                        mono_ns: offset,
+                        unix_ns: offset,
+                    }),
+                    body: Some(body),
+                };
+                session.frame(segment, offset, frame, &[]).expect("frame");
+            }
+            let derived = session.finish(&[]).expect("finish");
+            assert!(derived.submissions.is_empty());
+            assert_eq!(derived.commands.len(), 1);
+            assert_eq!(derived.commands[0].principal.as_deref(), principal);
+        }
+    }
+
+    #[test]
     fn committed_scrolls_account_for_old_rows_in_order() {
         let mut chunks = Chunks::new("terminal");
         let mut start = Some(ScreenStart {
