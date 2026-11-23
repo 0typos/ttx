@@ -396,6 +396,7 @@ impl Index {
     }
 
     /// Replace everything recorded for `terminal` and reclaim its orphaned chunks atomically.
+    /// The supplied recording key also scopes the new text chunks.
     pub fn replace(&mut self, terminal: &str, source: &str, d: &Derived) -> Result<(), Error> {
         self.replace_from(terminal, source, d, None, 0)?;
         self.live_prefixes.remove(terminal);
