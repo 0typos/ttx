@@ -263,3 +263,32 @@ fn attach_dispatches_observed_and_granted_requests_to_the_daemon() {
     assert!(invoke(Some("--observed"), None).contains("absent.sock"));
     assert!(invoke(None, Some("grant")).contains("absent.sock"));
 }
+
+#[test]
+fn browse_requires_both_streams_to_be_terminals() {
+    use std::io::IsTerminal;
+    use std::process::Stdio;
+
+    let pty = std::fs::File::open("/dev/ptmx").expect("open test PTY");
+    assert!(pty.is_terminal());
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (stdin, stdout) in [
+        (Stdio::null(), Stdio::piped()),
+        (Stdio::from(pty.try_clone().unwrap()), Stdio::piped()),
+        (Stdio::null(), Stdio::from(pty)),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .arg("browse")
+            .env("TTX_SOCKET", dir.path().join("absent.sock"))
+            .env_remove("TTX_GRANT")
+            .stdin(stdin)
+            .stdout(stdout)
+            .output()
+            .expect("run browse without an interactive terminal");
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("ttx browse needs an interactive terminal")
+        );
+    }
+}

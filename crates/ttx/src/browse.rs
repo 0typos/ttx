@@ -40,25 +40,8 @@ pub fn run() -> anyhow::Result<()> {
         if stopped.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    return Ok(());
-                }
-                match app.key(key) {
-                    Ok(false) => return Ok(()),
-                    Err(error) => app.status = format!("{error:#}"),
-                    Ok(true) => {}
-                }
-            }
-            Event::Paste(text) => {
-                if let Some(query) = &mut app.edit {
-                    for c in text.chars().filter(|c| !c.is_control()) {
-                        extend_query(query, c);
-                    }
-                }
-            }
-            _ => {}
+        if !app.handle_event(event::read()?) {
+            return Ok(());
         }
     }
 }
@@ -85,7 +68,7 @@ impl Terminal {
             self.out,
             MoveTo(x, y),
             SetForegroundColor(if self.color { color } else { Color::Reset }),
-            Print(wrap(text, width).into_iter().next().unwrap_or_default())
+            Print(first_line(text, width))
         )
     }
 }
@@ -277,6 +260,31 @@ impl Browser {
             edit: None,
             status: String::new(),
         }
+    }
+
+    /// Apply an input event and report whether the browser should keep running.
+    fn handle_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    return false;
+                }
+                match self.key(key) {
+                    Ok(false) => return false,
+                    Err(error) => self.status = format!("{error:#}"),
+                    Ok(true) => {}
+                }
+            }
+            Event::Paste(text) => {
+                if let Some(query) = &mut self.edit {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        extend_query(query, c);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Keep the last result on RPC errors so that another query can be tried.
@@ -641,6 +649,38 @@ fn extend_query(query: &mut String, c: char) {
     }
 }
 
+/// Fit one display row without scanning text after the first wrap.
+fn first_line(text: &str, width: u16) -> String {
+    let width = usize::from(width).max(1);
+    let mut line = String::new();
+    let mut columns = 0;
+    for c in text
+        .chars()
+        .take_while(|&c| c != '\n')
+        .map(visible_character)
+    {
+        let cells = c.width().unwrap_or(0).min(width);
+        if columns + cells > width {
+            break;
+        }
+        line.push(c);
+        columns += cells;
+    }
+    line
+}
+
+/// Replace stored terminal controls before measuring or displaying the character.
+#[inline]
+fn visible_character(c: char) -> char {
+    if c == '\t' {
+        ' '
+    } else if c.is_control() {
+        '?'
+    } else {
+        c
+    }
+}
+
 /// Wrap at terminal-cell boundaries and keep stored control bytes out of the UI.
 fn wrap(text: &str, width: u16) -> Vec<String> {
     let width = usize::from(width).max(1);
@@ -653,13 +693,7 @@ fn wrap(text: &str, width: u16) -> Vec<String> {
             columns = 0;
             continue;
         }
-        let c = if c == '\t' {
-            ' '
-        } else if c.is_control() {
-            '?'
-        } else {
-            c
-        };
+        let c = visible_character(c);
         let cells = c.width().unwrap_or(0).min(width);
         if columns + cells > width {
             lines.push(std::mem::take(&mut line));
@@ -674,7 +708,8 @@ fn wrap(text: &str, width: u16) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap;
+    use super::*;
+    use ttx_api::v1::StoreHit;
 
     #[test]
     fn stored_text_cannot_emit_terminal_controls() {
@@ -682,5 +717,328 @@ mod tests {
             wrap("界界!\n\x1b]52;\u{9c}", 4),
             ["界界", "!", "?]52", ";?"]
         );
+    }
+
+    #[test]
+    fn wrapping_keeps_combining_marks_and_the_last_empty_row() {
+        assert_eq!(wrap("", 0), [""]);
+        assert_eq!(wrap("\t界e\u{301}\n", 2), [" ", "界", "e\u{301}", ""]);
+        assert_eq!(wrap("界!", 1), ["界", "!"]);
+    }
+
+    #[test]
+    fn fitting_one_row_matches_the_first_wrapped_row() {
+        for text in [
+            "",
+            "\nnot visible",
+            "\t界e\u{301}\n",
+            "\x1b]52;\u{9c}",
+            "e\u{301}界",
+        ] {
+            for width in [0, 1, 2, 4, 80] {
+                assert_eq!(first_line(text, width), wrap(text, width)[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn browsing_applies_paste_only_to_edit_mode_and_ignores_released_keys() {
+        let screen = Screen::load(View::Output, None, String::new()).expect("empty output view");
+        let mut browser = Browser::new(screen);
+        let key =
+            |code, modifiers, kind| Event::Key(KeyEvent::new_with_kind(code, modifiers, kind));
+        assert!(browser.handle_event(Event::Paste("ignored".into())));
+        assert!(browser.edit.is_none());
+        assert!(browser.handle_event(key(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press
+        )));
+        assert!(browser.handle_event(Event::Paste("a\t\nb\x1b界".into())));
+        assert!(browser.handle_event(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release
+        )));
+        assert!(browser.handle_event(key(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release
+        )));
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            assert!(browser.handle_event(key(KeyCode::Char('x'), modifiers, KeyEventKind::Press)));
+        }
+        assert!(browser.handle_event(key(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press
+        )));
+        assert!(browser.handle_event(key(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press
+        )));
+        assert_eq!(browser.edit.as_deref(), Some("ab界cq"));
+        assert!(!browser.handle_event(key(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press
+        )));
+    }
+
+    #[test]
+    fn search_editing_preserves_a_valid_utf8_prefix_at_its_byte_limit() {
+        let mut query = "x".repeat(2047);
+        extend_query(&mut query, '界');
+        assert_eq!(query.len(), 2047);
+        extend_query(&mut query, 'a');
+        extend_query(&mut query, 'b');
+        assert_eq!(query.len(), 2048);
+        assert!(query.ends_with('a'));
+    }
+
+    #[test]
+    fn browsing_scopes_search_and_navigates_back_to_the_saved_results() {
+        let recording = "owned/1000/session";
+        let mut browser = Browser::new(Screen {
+            view: View::Commands,
+            recording: Some(recording.into()),
+            query: "initial".into(),
+            rows: Rows::Commands(vec![StoreCommand {
+                recording: recording.into(),
+                ..Default::default()
+            }]),
+            selected: 0,
+        });
+        browser.back = Some(Screen {
+            view: View::Sessions,
+            recording: None,
+            query: "saved".into(),
+            rows: Rows::Sessions(vec!["runs/first".into(), recording.into()]),
+            selected: 1,
+        });
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(browser.key(key(KeyCode::Char('s'))).unwrap());
+        assert_eq!(browser.screen.query, "initial");
+
+        browser.details = true;
+        browser.scroll = 4;
+        assert!(browser.key(key(KeyCode::Char('3'))).unwrap());
+        assert!(browser.screen.view == View::Output);
+        assert_eq!(browser.screen.recording.as_deref(), Some(recording));
+        assert_eq!(
+            browser.screen.empty(),
+            "Press / to search recorded terminal output."
+        );
+        assert!(!browser.details);
+        assert_eq!(browser.scroll, 0);
+
+        assert!(browser.key(key(KeyCode::Char('界'))).unwrap());
+        assert!(browser.key(key(KeyCode::Backspace)).unwrap());
+        assert!(browser.key(key(KeyCode::Char(' '))).unwrap());
+        assert!(browser.key(key(KeyCode::Enter)).unwrap());
+        assert!(browser.edit.is_none());
+        assert!(browser.screen.query.is_empty());
+        assert!(browser.key(key(KeyCode::Enter)).unwrap());
+        assert!(!browser.details);
+
+        assert!(browser.key(key(KeyCode::Esc)).unwrap());
+        assert_eq!(browser.screen.query, "saved");
+        assert_eq!(browser.screen.selected_recording(), Some(recording));
+        assert!(!browser.key(key(KeyCode::Esc)).unwrap());
+    }
+
+    #[test]
+    fn browsing_clamps_selection_and_scrolls_details_separately() {
+        let mut browser = Browser::new(Screen {
+            view: View::Sessions,
+            recording: None,
+            query: String::new(),
+            rows: Rows::Sessions(vec!["one".into(), "two".into(), "three".into()]),
+            selected: 0,
+        });
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(browser.key(key(KeyCode::PageUp)).unwrap());
+        assert_eq!(browser.screen.selected, 0);
+        assert!(browser.key(key(KeyCode::Down)).unwrap());
+        assert_eq!(browser.screen.selected, 1);
+        assert!(browser.key(key(KeyCode::PageDown)).unwrap());
+        assert_eq!(browser.screen.selected, 2);
+        assert!(browser.key(key(KeyCode::Up)).unwrap());
+        assert_eq!(browser.screen.selected, 1);
+        browser.details = true;
+        assert!(browser.key(key(KeyCode::PageDown)).unwrap());
+        assert_eq!(browser.scroll, 10);
+        assert_eq!(browser.screen.selected, 1);
+        assert!(browser.key(key(KeyCode::PageUp)).unwrap());
+        assert_eq!(browser.scroll, 0);
+        assert!(browser.key(key(KeyCode::Esc)).unwrap());
+        assert!(!browser.details);
+        assert!(!browser.key(key(KeyCode::Char('q'))).unwrap());
+    }
+
+    #[test]
+    fn browsing_labels_commands_and_replaces_their_output_after_opening() {
+        let summary = StoreCommand {
+            id: vec![0; 16],
+            recording: "runs/example".into(),
+            start_ns: 5_000_000_000,
+            end_ns: Some(6_250_000_000),
+            text: Some("first\nsecond".into()),
+            exit: Some(7),
+            cwd: Some("/example".into()),
+            method: "observed".into(),
+            principal: Some("local".into()),
+            ..Default::default()
+        };
+        let mut browser = Browser::new(Screen {
+            view: View::Commands,
+            recording: None,
+            query: "first".into(),
+            rows: Rows::Commands(vec![summary.clone()]),
+            selected: 0,
+        });
+        assert_eq!(browser.screen.row_label(0), " 7  Run       first ⏎ second");
+        assert_eq!(browser.screen.selected_recording(), Some("runs/example"));
+        let lines = browser.preview();
+        assert!(lines.contains(&(TEXT, "Duration     1.250s".into())));
+        assert!(lines.contains(&(TEXT, "Exit status  7".into())));
+        assert!(lines.contains(&(TEXT, "Principal    local".into())));
+        assert!(lines.contains(&(TEXT, "Press Enter to load attributed output.".into())));
+
+        browser.command = Some(StoreCommand {
+            output: Some("actual output".into()),
+            ..summary
+        });
+        assert!(browser.preview().contains(&(TEXT, "actual output".into())));
+        browser.command.as_mut().unwrap().output = None;
+        assert!(
+            browser
+                .preview()
+                .contains(&(TEXT, "No output was attributed to this command.".into()))
+        );
+    }
+
+    #[test]
+    fn browsing_opens_an_output_result_and_labels_its_first_nonempty_line() {
+        let hit = StoreHit {
+            recording: "observed-example".into(),
+            kind: "screen".into(),
+            snippet: "\n \nmatch here\nsecond line".into(),
+            command: "first\nsecond".into(),
+            ..Default::default()
+        };
+        let mut browser = Browser::new(Screen {
+            view: View::Output,
+            recording: None,
+            query: "match".into(),
+            rows: Rows::Output(vec![hit.into()]),
+            selected: 0,
+        });
+        assert_eq!(
+            browser.screen.row_label(0),
+            "Observed  first ⏎ second  match here"
+        );
+        assert_eq!(
+            browser.screen.selected_recording(),
+            Some("observed-example")
+        );
+        assert_eq!(browser.screen.empty(), "No matching output.");
+        assert!(
+            browser
+                .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap()
+        );
+        assert!(browser.details);
+        assert!(
+            browser
+                .preview()
+                .contains(&(OUTPUT, "\nMatched output  ·  screen".into()))
+        );
+    }
+
+    #[test]
+    fn browsing_draws_and_restores_the_terminal() {
+        use std::fs::File;
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "TTX_TEST_BROWSE_PTY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let screen = Screen::load(View::Output, None, String::new()).unwrap();
+            let mut browser = Browser::new(screen);
+            let mut terminal = Terminal::enter().expect("enter browser terminal");
+            let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert!(terminal::is_raw_mode_enabled().unwrap());
+            browser.draw(&mut terminal).expect("draw empty browser");
+            assert!(browser.handle_event(key(KeyCode::Char('/'))));
+            assert!(browser.handle_event(Event::Paste("needle\x1b\n".into())));
+            browser.draw(&mut terminal).expect("draw search edit");
+            assert!(browser.handle_event(key(KeyCode::Esc)));
+            assert!(browser.handle_event(key(KeyCode::Char('1'))));
+            assert!(browser.screen.view == View::Output);
+            browser.draw(&mut terminal).expect("draw request error");
+            assert!(!browser.handle_event(key(KeyCode::Char('q'))));
+            drop(terminal);
+            assert!(!terminal::is_raw_mode_enabled().unwrap());
+            return;
+        }
+
+        let size = libc::winsize {
+            ws_row: 14,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (master, slave) = crate::shell::openpty(None, &size).expect("open test PTY");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "browse::tests::browsing_draws_and_restores_the_terminal",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("NO_COLOR", "1")
+            .env("TTX_SOCKET", dir.path().join("absent.sock"))
+            .env_remove("TTX_GRANT")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave));
+        // SAFETY: setsid is async-signal-safe and isolates crossterm's terminal lookup.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn test on PTY");
+        drop(command);
+        let mut output = Vec::new();
+        let result = File::from(master).read_to_end(&mut output);
+        assert!(child.wait().expect("wait for browser").success());
+        if let Err(error) = result {
+            assert_eq!(error.raw_os_error(), Some(libc::EIO), "{error}");
+        }
+        let output = String::from_utf8(output).expect("UTF-8 draw output");
+        for expected in [
+            "\x1b[?1049h",
+            "\x1b[?2004h",
+            "\x1b[?25l",
+            "ttx history  /  All authorized recordings",
+            "0 results",
+            "Press / to search recorded terminal output.",
+            "Enter Apply    Esc Cancel",
+            "/ needle▏",
+            "connect to ttxd at",
+            "\x1b[?2004l",
+            "\x1b[?25h",
+            "\x1b[?1049l",
+        ] {
+            assert!(output.contains(expected), "missing {expected:?}");
+        }
     }
 }
