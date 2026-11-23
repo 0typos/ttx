@@ -823,6 +823,20 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn a_child_does_not_exec_when_terminal_setup_fails() {
+        let argv = [c"/bin/true".as_ptr(), std::ptr::null()];
+        let env = [std::ptr::null()];
+        // SAFETY: the child uses the prepared arguments and calls only the launcher.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: child of the fork. The invalid slave forces terminal setup to fail.
+            unsafe { child(-1, -1, &argv, &env) }
+        }
+        let pid = u32::try_from(pid).expect("fork launch fixture");
+        assert_eq!(wait(pid), 126 << 8);
+    }
+
+    #[test]
     fn reaping_reports_only_the_status_of_a_finished_child() {
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "read -r line; exit 7"])
@@ -1044,11 +1058,14 @@ unsafe fn child(
 ) -> ! {
     unsafe {
         libc::close(master);
-        libc::setsid();
-        libc::ioctl(slave, libc::TIOCSCTTY, 0);
-        libc::dup2(slave, 0);
-        libc::dup2(slave, 1);
-        libc::dup2(slave, 2);
+        if libc::setsid() < 0
+            || libc::ioctl(slave, libc::TIOCSCTTY, 0) < 0
+            || libc::dup2(slave, 0) < 0
+            || libc::dup2(slave, 1) < 0
+            || libc::dup2(slave, 2) < 0
+        {
+            libc::_exit(126);
+        }
         if slave > 2 {
             libc::close(slave);
         }
