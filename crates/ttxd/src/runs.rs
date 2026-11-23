@@ -19,9 +19,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags, open, statx};
 use ttx_bpf_event::{ArgsHeader, STDIO_APPEND, StdioFact};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
@@ -479,32 +481,24 @@ fn recent_run(age: Duration) -> bool {
 /// its filesystem must answer: this runs where every terminal is drained, and the
 /// filesystem is of the recorded user's choosing.
 fn named(link: &str, ino: u64) -> Option<String> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-    let held = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(link)
-        .ok()?;
-    // SAFETY: statx fills plain data, for a descriptor that is open and an empty path.
-    let known = unsafe {
-        let mut stat: libc::statx = std::mem::zeroed();
-        libc::statx(
-            held.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-            libc::STATX_TYPE | libc::STATX_INO,
-            &mut stat,
-        ) == 0
-            && u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG
-            && stat.stx_ino == ino
-    };
+    let held = open(link, OFlags::PATH.union(OFlags::CLOEXEC), Mode::empty()).ok()?;
+    let fields = StatxFlags::TYPE.union(StatxFlags::INO);
+    let flags = AtFlags::EMPTY_PATH.union(AtFlags::STATX_DONT_SYNC);
+    let stat = statx(&held, c"", flags, fields).ok()?;
+    if !StatxFlags::from_bits_retain(stat.stx_mask).contains(fields) {
+        return None;
+    }
+    if FileType::from_raw_mode(stat.stx_mode.into()) != FileType::RegularFile || stat.stx_ino != ino
+    {
+        return None;
+    }
     let path = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
-    known.then(|| {
+    Some(
         path.to_string_lossy()
             .chars()
             .filter(|c| !ttx_api::hidden(*c))
-            .collect()
-    })
+            .collect(),
+    )
 }
 
 /// Where a command's standard output and error pointed, from the kernel's facts: none
@@ -1050,10 +1044,19 @@ mod tests {
         assert_eq!(fresh[0].path, out.path().to_string_lossy());
         // Asked through the descriptor that is the file, its path is kept; by another
         // number, as when the descriptor was since pointed elsewhere, it is not.
-        use std::os::fd::AsRawFd;
         let link = format!("/proc/self/fd/{}", out.as_file().as_raw_fd());
         assert_eq!(named(&link, meta.ino()).as_deref(), out.path().to_str());
         assert_eq!(named(&link, meta.ino() + 1), None);
+        let directory = tempfile::tempdir().expect("directory");
+        let inode = directory
+            .path()
+            .metadata()
+            .expect("directory metadata")
+            .ino();
+        assert_eq!(
+            named(directory.path().to_str().expect("directory path"), inode),
+            None
+        );
     }
 
     #[test]

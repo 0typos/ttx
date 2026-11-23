@@ -18,6 +18,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 | Which recording owns chunks in a full replacement? | Use the requested recording key for text, commands, and submissions. Keep the live-tail token checks. Rebuilding from raw evidence repairs any earlier misattribution. |
 | What happens when one history directory is a symbolic link? | Skip the linked directory and continue checking each remaining recording group independently. |
 | Which runs does restart seal? | Seal real run directories. Skip linked children in the restart walk and retain the trusted configured store path assumption. |
+| When is a run's stdout path usable? | Use rustix to read the descriptor's type and inode without requesting filesystem synchronization. Keep the path only when both fields were returned and identify the regular file named by the event. |
 | What counts toward a recording's size and modification time? | Count regular segment files. Ignore marker files, symbolic links, and directories. |
 | What happens when the agent cannot write an issued grant token? | Remove the reserved token file and request revocation of the exact grant, using the same cleanup as normal proxy shutdown. Preserve the original write error. |
 | Should agent environment merging use a hash table? | Keep the ordered vector for requests capped at 4 KiB. A synthetic hash-based merge was slower at 16 overrides and faster at 256. Revisit if the request cap or measured workload changes. |
