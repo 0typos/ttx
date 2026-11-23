@@ -168,11 +168,34 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
     };
     for key in ["mine", "theirs"] {
         let mut chunks = vec![(seen(key, end.to_bytes()), format!("needle in {key}"))];
+        let mut commands = Vec::new();
         if key == "mine" {
             chunks.push((seen(key, start.to_bytes()), "needle on one segment".into()));
+            commands.push(ttx_model::Command {
+                id: ttx_id::Id::from_u128(3),
+                start: ttx_model::Coord {
+                    segment: start,
+                    offset: 42,
+                    byte: 0,
+                },
+                start_ns: 1,
+                end_ns: Some(3),
+                output: None,
+                text: Some("make check".into()),
+                exit: Some(0),
+                cwd: Some("/srv/project".into()),
+                method: ttx_model::Method::Osc133,
+                submission: None,
+                principal: None,
+                pid: None,
+                ppid: None,
+                stdio: None,
+                cid: None,
+            });
         }
         let d = ttx_index::Derived {
             chunks,
+            commands,
             ..Default::default()
         };
         idx.replace(key, "s", &d).expect("replace");
@@ -206,6 +229,9 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
         assert_eq!(hit.kind, "committed");
         assert_eq!(hit.last_unix_ns, 2);
         assert_eq!(hit.offset, Some(42));
+        assert_eq!(hit.command, "make check");
+        assert_eq!(hit.cwd, "/srv/project");
+        assert_eq!(hit.attribution, "osc133");
     }
     let ranged = reply
         .hits
