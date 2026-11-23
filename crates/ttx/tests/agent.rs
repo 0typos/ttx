@@ -647,7 +647,7 @@ fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
         .args([
             "/bin/sh",
             "-c",
-            r#"trap '' HUP; : > "$1"; exec /bin/sleep 10"#,
+            r#"trap '' HUP; /bin/sleep 10 & child=$!; printf '%s\n' "$child" > "$1"; wait "$child""#,
             "sh",
         ])
         .arg(&ready)
@@ -655,18 +655,42 @@ fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
         .expect("run a hangup-resistant command");
     let client = Reap(client);
     let started = Instant::now();
-    while !ready.is_file() {
+    let descendant = loop {
+        if let Ok(pid) = std::fs::read_to_string(&ready)
+            && let Ok(pid) = pid.trim().parse::<u32>()
+        {
+            break pid;
+        }
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "command did not start"
         );
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     let disconnected = Instant::now();
     drop(client);
     let mut next = Reap(run().arg("/bin/true").spawn().expect("next command"));
     assert!(next.wait_before(Duration::from_secs(8)).success());
     assert!(disconnected.elapsed() >= Duration::from_secs(2));
+    let stat = format!("/proc/{descendant}/stat");
+    let ended = Instant::now();
+    loop {
+        let exited = match std::fs::read_to_string(&stat) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, fields)| fields.split_whitespace().next() == Some("Z")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => panic!("read descendant status: {error}"),
+        };
+        if exited {
+            break;
+        }
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "descendant survived cancellation"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // SAFETY: signal only the proxy started by this test.
     assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
