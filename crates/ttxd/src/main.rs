@@ -1094,7 +1094,7 @@ fn store_discard(
 /// which belongs to another user's session. None for a private shell.
 fn environment_of(pid: u32) -> Option<String> {
     use std::io::Read;
-    const MOST: u64 = 1 << 17;
+    const MAX_ENVIRONMENT_BYTES: u64 = 1 << 17;
     let shell = || {
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .ok()
@@ -1104,16 +1104,12 @@ fn environment_of(pid: u32) -> Option<String> {
     let mut raw = Vec::new();
     std::fs::File::open(format!("/proc/{pid}/environ"))
         .ok()?
-        .take(MOST)
+        .take(MAX_ENVIRONMENT_BYTES + 1)
         .read_to_end(&mut raw)
         .ok()?;
-    if shell()? != before {
+    // The private marker may be beyond the read limit.
+    if raw.len() as u64 > MAX_ENVIRONMENT_BYTES || shell()? != before {
         return None;
-    }
-    // Cut off at the limit, the last entry may be half a value: half a secret reads as none.
-    if raw.len() as u64 == MOST {
-        let whole = raw.iter().rposition(|byte| *byte == 0).unwrap_or(0);
-        raw.truncate(whole);
     }
     if raw
         .split(|byte| *byte == 0)
@@ -2252,6 +2248,55 @@ fn install_signals() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_environment_requires_a_complete_non_private_snapshot() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        const LIMIT: usize = 1 << 17;
+
+        fn pad(command: &mut Command, bytes: usize) {
+            let fixed = b"HOME=/fixture\0API_TOKEN=synthetic token\0Y_FIXTURE=\0Z_FIXTURE=\0".len();
+            let first = "a".repeat(65_000);
+            let second = "b".repeat(bytes - fixed - first.len());
+            command.env("Y_FIXTURE", first).env("Z_FIXTURE", second);
+        }
+
+        let read = |configure: fn(&mut Command)| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "printf 'ready\\n'; IFS= read -r line || :"])
+                .env_clear()
+                .env("HOME", "/fixture")
+                .env("API_TOKEN", "synthetic token")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            configure(&mut command);
+            let mut child = command.spawn().expect("start shell");
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().expect("shell output"))
+                .read_line(&mut ready)
+                .expect("shell readiness");
+            let environment = environment_of(child.id());
+            drop(child.stdin.take());
+            assert!(child.wait().expect("reap shell").success());
+            assert_eq!(ready, "ready\n");
+            environment
+        };
+
+        let retained = read(|_| {}).expect("complete shell environment");
+        assert!(retained.lines().any(|line| line == "HOME=/fixture"));
+        assert!(retained.lines().any(|line| line == "API_TOKEN=(hidden)"));
+        assert!(read(|command| pad(command, LIMIT)).is_some());
+        assert!(
+            read(|command| {
+                command.env("TTX_PRIVATE", "1");
+            })
+            .is_none()
+        );
+        assert!(read(|command| pad(command, LIMIT + 1)).is_none());
+    }
 
     #[test]
     fn clean_stop_reads_both_counter_formats() {
