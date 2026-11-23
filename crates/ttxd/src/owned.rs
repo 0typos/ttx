@@ -1172,6 +1172,13 @@ mod tests {
             fs::read(dir.join(PRIVATE_CLOSED)).expect("interruption"),
             PRIVATE_INTERRUPTED
         );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !watches.active.lock().expect("active").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the finished watch releases its slot");
     }
 
     #[test]
@@ -1227,6 +1234,18 @@ mod tests {
             );
         }
         assert!(open(BUDGET + 5, 5).is_err());
+        let stale = Proxy {
+            start: owner.proxy.start + 1,
+            ..owner.proxy
+        };
+        for (uid, proxy) in [(me() + 1, owner.proxy), (me(), stale)] {
+            let refused =
+                PrivateSegment::open(&procfs, uid, proxy, segment, (data_fd, 1), (index_fd, 0));
+            assert_eq!(
+                refused.err().map(|e| e.kind()),
+                Some(io::ErrorKind::PermissionDenied)
+            );
+        }
 
         let commit = |source| commit_private(tmp.path(), me(), &owner, recording, source);
         let dir = store_dir(tmp.path(), me()).join(recording.to_string());
@@ -1603,5 +1622,529 @@ mod tests {
         let out = mirror(&src, &dst, me(), u64::MAX, u64::MAX).expect("mirror");
         assert_eq!(out.bytes, 0);
         assert!(!dst.join(&t).exists());
+    }
+
+    const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
+    const QUOTA: io::ErrorKind = io::ErrorKind::QuotaExceeded;
+
+    fn owner_of(pid: u32, start: u64, boot: &str) -> PrivateOwner {
+        PrivateOwner {
+            boot: boot.into(),
+            proxy: Proxy { pid, start },
+        }
+    }
+
+    fn watches_of(data: &Path, boot: &str) -> Arc<PrivateWatches> {
+        Arc::new(PrivateWatches::new(
+            Arc::new(Deleter::new(data.to_owned())),
+            Arc::new(Health::new("test".into())),
+            boot.into(),
+        ))
+    }
+
+    /// A process that lives until its input closes.
+    fn producer() -> (std::process::Child, u32, u64) {
+        let child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("live producer");
+        let pid = child.id();
+        (child, pid, live::start_ticks(pid).expect("start time"))
+    }
+
+    /// This process's unlinked data and index files, as a proxy hands them over.
+    struct Source {
+        data: File,
+        index: File,
+        procfs: File,
+        proxy: Proxy,
+    }
+
+    impl Source {
+        fn new(dir: &Path) -> Source {
+            let anon = || {
+                OpenOptions::new()
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_TMPFILE)
+                    .open(dir)
+                    .expect("anonymous file")
+            };
+            let pid = std::process::id();
+            let source = Source {
+                data: anon(),
+                index: anon(),
+                procfs: File::open(format!("/proc/{pid}")).expect("process directory"),
+                proxy: Proxy {
+                    pid,
+                    start: live::start_ticks(pid).expect("process start"),
+                },
+            };
+            (&source.data).write_all(&[b'd'; 32]).expect("data");
+            (&source.index).write_all(&[b'i'; 32]).expect("index");
+            source
+        }
+
+        fn owner(&self) -> PrivateOwner {
+            owner_of(self.proxy.pid, self.proxy.start, "test-boot")
+        }
+
+        fn commit(
+            &self,
+            store: &Path,
+            recording: Id,
+            segment: Id,
+            (data, index): (u64, u64),
+        ) -> io::Result<(u64, u64)> {
+            let opened = PrivateSegment::open(
+                &self.procfs,
+                me(),
+                self.proxy,
+                segment,
+                (self.data.as_raw_fd() as u32, data),
+                (self.index.as_raw_fd() as u32, index),
+            )?;
+            commit_private(store, me(), &self.owner(), recording, opened)
+                .map(|reply| (reply.segment_bytes, reply.index_bytes))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_resumes_live_watches_and_closes_ended_recordings() {
+        let tmp = tempfile::tempdir().expect("store");
+        let (mut child, pid, start) = producer();
+        let user = store_dir(tmp.path(), me());
+        let ids: Vec<Id> = (10..16).map(Id::from_u128).collect();
+        let [ended, earlier, live, buried, finished, misspelled] = ids[..] else {
+            unreachable!()
+        };
+        let lowercase = misspelled.to_string().to_lowercase();
+        assert_ne!(lowercase, misspelled.to_string());
+        let dir = |id: Id| user.join(id.to_string());
+        bind_private(&dir(ended), &owner_of(pid, start + 1, "boot")).expect("bound");
+        bind_private(&dir(earlier), &owner_of(pid, start, "earlier")).expect("bound");
+        for id in [live, buried, finished] {
+            bind_private(&dir(id), &owner_of(pid, start, "boot")).expect("bound");
+        }
+        bind_private(&user.join(lowercase), &owner_of(pid, start, "boot")).expect("bound");
+        fs::write(dir(buried).join(ttx_log::tombstone::TOMBSTONE), b"").expect("tombstone");
+        fs::write(dir(finished).join(PRIVATE_CLOSED), b"").expect("completion");
+
+        let watches = watches_of(tmp.path(), "boot");
+        watches.restore();
+        let closed = |id| fs::read(dir(id).join(PRIVATE_CLOSED)).ok();
+        let interrupted = Some(PRIVATE_INTERRUPTED.to_vec());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let active = watches.active.lock().expect("active").clone();
+                if closed(ended) == interrupted
+                    && closed(earlier) == interrupted
+                    && active.contains(&(me(), live))
+                    && Arc::strong_count(&watches) == 1 + active.len()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("restored");
+        let active = watches.active.lock().expect("active").clone();
+        assert_eq!(active, HashSet::from([(me(), live)]));
+        assert_eq!(closed(live), None);
+        assert_eq!(closed(buried), None);
+        assert_eq!(closed(finished), Some(Vec::new()));
+        drop(child.stdin.take());
+        child.wait().expect("reap");
+    }
+
+    #[tokio::test]
+    async fn watches_are_bounded_per_user_and_single_per_recording() {
+        let tmp = tempfile::tempdir().expect("store");
+        let (mut child, pid, start) = producer();
+        let watches = watches_of(tmp.path(), "boot");
+        let fd = open_producer(&Proxy { pid, start }).expect("pidfd");
+        let watch =
+            |n: u128| watches.watch(me(), Id::from_u128(n), owner_of(pid, start, "boot"), &fd);
+        watch(0);
+        watch(0);
+        assert_eq!(Arc::strong_count(&watches), 2);
+        (1..=64).for_each(watch);
+        assert_eq!(watches.active.lock().expect("active").len(), 64);
+        assert_eq!(Arc::strong_count(&watches), 65);
+        drop(child.stdin.take());
+        child.wait().expect("reap");
+    }
+
+    #[test]
+    fn an_interruption_leaves_buried_and_finished_recordings_alone() {
+        let tmp = tempfile::tempdir().expect("store");
+        let watches = watches_of(tmp.path(), "boot");
+        let owner = owner_of(7, 1, "boot");
+        let dir = |n: u128| store_dir(tmp.path(), me()).join(Id::from_u128(n).to_string());
+        for n in 1..=3 {
+            bind_private(&dir(n), &owner).expect("bound");
+        }
+        fs::write(dir(1).join(ttx_log::tombstone::TOMBSTONE), b"").expect("tombstone");
+        fs::write(dir(2).join(PRIVATE_CLOSED), b"").expect("completion");
+        for n in 1..=3 {
+            watches.interrupt(me(), Id::from_u128(n), &owner);
+        }
+        assert!(!dir(1).join(PRIVATE_CLOSED).exists());
+        assert_eq!(fs::read(dir(2).join(PRIVATE_CLOSED)).expect("marker"), b"");
+        assert_eq!(
+            fs::read(dir(3).join(PRIVATE_CLOSED)).expect("marker"),
+            PRIVATE_INTERRUPTED
+        );
+    }
+
+    #[test]
+    fn a_binding_admits_only_its_owner_while_the_recording_is_open() {
+        let tmp = tempfile::tempdir().expect("store");
+        let (owner, other) = (owner_of(7, 1, "boot"), owner_of(7, 2, "boot"));
+        let id = Id::from_u128(1);
+        let dir = store_dir(tmp.path(), me()).join(id.to_string());
+        let bound = |who| private_bound(tmp.path(), me(), id, who);
+        assert!(!bound(&owner).expect("unbound"));
+        bind_private(&dir, &owner).expect("bound");
+        assert!(bound(&owner).expect("bound"));
+        assert_eq!(bound(&other).expect_err("foreign").kind(), DENIED);
+        fs::write(dir.join(ttx_log::tombstone::TOMBSTONE), b"").expect("tombstone");
+        assert_eq!(bound(&owner).expect_err("buried").kind(), DENIED);
+    }
+
+    #[test]
+    fn private_commits_refuse_buried_foreign_and_occupied_recordings() {
+        let tmp = tempfile::tempdir().expect("store");
+        let source = Source::new(tmp.path());
+        let segment = Id::from_u128(100);
+        let dir = |n: u128| store_dir(tmp.path(), me()).join(Id::from_u128(n).to_string());
+        let commit = |n: u128, lens| source.commit(tmp.path(), Id::from_u128(n), segment, lens);
+
+        bind_private(&dir(1), &source.owner()).expect("bound");
+        fs::write(dir(1).join(ttx_log::tombstone::TOMBSTONE), b"").expect("tombstone");
+        assert_eq!(commit(1, (4, 4)).expect_err("buried").kind(), DENIED);
+
+        bind_private(&dir(2), &owner_of(source.proxy.pid, 0, "test-boot")).expect("bound");
+        assert_eq!(commit(2, (4, 4)).expect_err("foreign").kind(), DENIED);
+
+        fs::create_dir_all(dir(3)).expect("recording");
+        // The same bytes as the source, so only its kind can refuse it as a destination below.
+        fs::write(dir(3).join("a.seg"), [b'd'; 32]).expect("segment");
+        assert_eq!(commit(3, (4, 4)).expect_err("occupied").kind(), DENIED);
+
+        fs::create_dir_all(dir(4)).expect("recording");
+        fs::write(dir(4).join(PRIVATE_OWNER_TEMP), b"").expect("crashed bind");
+        assert_eq!(commit(4, (4, 4)).expect("claimed"), (4, 4));
+
+        // A second segment of the bound recording, whose destination is a link.
+        let linked = dir(4).join(format!("{}.seg", Id::from_u128(101)));
+        std::os::unix::fs::symlink(dir(3).join("a.seg"), &linked).expect("link");
+        let refused = source.commit(tmp.path(), Id::from_u128(4), Id::from_u128(101), (4, 4));
+        assert_eq!(
+            refused.expect_err("link").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(target_len(&dir(3).join("a.seg").join("below")).is_err());
+        fs::remove_file(linked).expect("unlink");
+        assert_eq!(
+            source
+                .commit(tmp.path(), Id::from_u128(4), Id::from_u128(101), (4, 4))
+                .expect("second segment"),
+            (4, 4)
+        );
+
+        (&source.data).seek(SeekFrom::Start(0)).expect("seek");
+        (&source.data)
+            .write_all(b"XXXX")
+            .expect("rewrite the committed prefix");
+        assert_eq!(
+            commit(4, (8, 4)).expect_err("changed").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let stored = dir(4).join(format!("{segment}.seg"));
+        assert_eq!(fs::read(stored).expect("stored"), b"dddd");
+    }
+
+    #[test]
+    fn a_private_commit_spends_one_budget_across_the_segment_and_its_index() {
+        let tmp = tempfile::tempdir().expect("store");
+        let source = Source::new(tmp.path());
+        source.data.set_len(BUDGET - 2).expect("sparse segment");
+        let reply = source.commit(
+            tmp.path(),
+            Id::from_u128(1),
+            Id::from_u128(2),
+            (BUDGET - 2, 5),
+        );
+        assert_eq!(reply.expect("commit"), (BUDGET - 2, 2));
+    }
+
+    #[test]
+    fn a_private_commit_charges_new_files_and_stops_at_the_cap() {
+        let tmp = tempfile::tempdir().expect("store");
+        let source = Source::new(tmp.path());
+        let user = store_dir(tmp.path(), me());
+        fs::create_dir_all(user.join("filler")).expect("filler");
+        let filler = File::create(user.join("filler/fill.seg")).expect("filler");
+        // Leave exactly `room` bytes below the cap.
+        let leave = |room: u64| {
+            filler.set_len(0).expect("reset");
+            let (held, _) = spool_usage(&user, |m| m.len().max(m.blocks().saturating_mul(512)));
+            filler.set_len(CAP - held - room).expect("fill");
+        };
+        let file = PER_FILE + 4096;
+        let segment = Id::from_u128(100);
+        let commit = |n: u128, lens| source.commit(tmp.path(), Id::from_u128(n), segment, lens);
+
+        // A binding, a segment and an index are three new files.
+        leave(3 * file + 8192 + 10);
+        assert_eq!(commit(1, (20, 4)).expect("partial"), (10, 0));
+        // An empty segment or index is not created, so it is not charged.
+        leave(2 * file + 8192 + 10);
+        assert_eq!(commit(2, (0, 20)).expect("index only"), (0, 10));
+        leave(2 * file + 8192 + 10);
+        assert_eq!(commit(3, (20, 0)).expect("segment only"), (10, 0));
+        // Growth of files the store already holds is charged by its bytes.
+        leave(CAP / 2);
+        assert_eq!(commit(4, (4, 4)).expect("first"), (4, 4));
+        leave(8192 + 10);
+        assert_eq!(commit(4, (24, 4)).expect("segment growth"), (14, 4));
+        leave(8192 + 10);
+        assert_eq!(commit(4, (14, 14)).expect("index growth"), (14, 14));
+
+        // With no budget left, anything new is refused and a plain retry is not.
+        leave(file + 8192);
+        assert_eq!(commit(5, (0, 0)).expect_err("binding").kind(), QUOTA);
+        assert!(!user.join(Id::from_u128(5).to_string()).exists());
+        leave(8192);
+        assert_eq!(commit(4, (24, 14)).expect_err("segment").kind(), QUOTA);
+        assert_eq!(commit(4, (14, 20)).expect_err("index").kind(), QUOTA);
+        assert_eq!(commit(4, (14, 14)).expect("retry"), (14, 14));
+    }
+
+    #[test]
+    fn a_users_file_count_is_capped_for_commits_and_mirroring() {
+        let tmp = tempfile::tempdir().expect("store");
+        let source = Source::new(tmp.path());
+        let user = store_dir(tmp.path(), me());
+        let bulk = user.join("bulk");
+        fs::create_dir_all(&bulk).expect("bulk");
+        for n in 0..MAX_FILES - 3 {
+            File::create(bulk.join(n.to_string())).expect("file");
+        }
+        let commit =
+            |n: u128| source.commit(tmp.path(), Id::from_u128(n), Id::from_u128(100), (1, 1));
+        assert_eq!(commit(1).expect("the last three files"), (1, 1));
+        assert_eq!(commit(2).expect_err("over the cap").kind(), QUOTA);
+
+        for n in 0..4 {
+            fs::remove_file(bulk.join(n.to_string())).expect("make room for four");
+        }
+        let spool = tmp.path().join("spool");
+        let terminal = spool.join(Id::from_u128(3).to_string());
+        fs::create_dir_all(&terminal).expect("terminal");
+        for n in 0..5 {
+            fs::write(terminal.join(format!("{n}.seg")), b"x").expect("segment");
+        }
+        let out = mirror(&spool, &user, me(), u64::MAX, u64::MAX).expect("mirror");
+        assert_eq!(out.bytes, 4, "{out:?}");
+        assert!(out.refused[0].contains("file cap"), "{out:?}");
+    }
+
+    #[test]
+    fn mirroring_charges_a_new_file_its_block_and_growth_its_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let terminal = src.join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&terminal).expect("mkdir");
+        for name in ["a.seg", "b.seg"] {
+            fs::write(terminal.join(name), b"x").expect("write");
+        }
+        let one_file = PER_FILE + 4096;
+        assert_eq!(
+            mirror(&src, &dst, me(), u64::MAX, one_file)
+                .expect("1")
+                .bytes,
+            1
+        );
+        let (held, _) = du(&dst);
+        let short = mirror(&src, &dst, me(), u64::MAX, held + one_file - 1).expect("short");
+        assert_eq!((short.bytes, short.retry), (0, true), "{short:?}");
+        assert_eq!(
+            mirror(&src, &dst, me(), u64::MAX, held + one_file)
+                .expect("2")
+                .bytes,
+            1
+        );
+
+        for name in ["a.seg", "b.seg"] {
+            fs::write(terminal.join(name), b"xy").expect("grow");
+        }
+        let (held, _) = du(&dst);
+        assert_eq!(
+            mirror(&src, &dst, me(), u64::MAX, held + 2)
+                .expect("growth")
+                .bytes,
+            2
+        );
+    }
+
+    #[test]
+    fn an_empty_spool_file_takes_no_room_from_a_real_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let terminal = src.join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&terminal).expect("mkdir");
+        // Listed in creation order or its reverse, an empty file precedes the real one.
+        for n in 0..16 {
+            if n == 8 {
+                fs::write(terminal.join("real.seg"), b"x").expect("write");
+            }
+            fs::write(terminal.join(format!("{n}.seg")), b"").expect("write");
+        }
+        let out = mirror(&src, &dst, me(), u64::MAX, PER_FILE + 4096).expect("mirror");
+        assert_eq!(out.bytes, 1, "{out:?}");
+    }
+
+    #[test]
+    fn a_spool_entry_is_opened_close_on_exec() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        fs::write(tmp.path().join("a.seg"), b"").expect("write");
+        let parent = File::open(tmp.path()).expect("directory");
+        let file = open_at(&parent, Path::new("a.seg"), rustix::fs::OFlags::empty()).expect("open");
+        assert!(
+            rustix::io::fcntl_getfd(&file)
+                .expect("descriptor flags")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+    }
+
+    /// Queue `n` fresh spool directories of this user, each holding `entries(i)`.
+    fn queue_spools(
+        root: &Path,
+        pending: &PendingSpools,
+        n: usize,
+        fill: impl Fn(usize, &Path),
+    ) -> io::Result<()> {
+        for i in 0..n {
+            let dir = tempfile::tempdir_in(root)?.keep();
+            fill(i, &dir);
+            let spool = File::open(dir)?;
+            pending.queue(me(), std::process::id(), spool.as_raw_fd() as u32)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_spools_are_bounded_per_user() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pending = PendingSpools::default();
+        queue_spools(tmp.path(), &pending, PENDING_PER_UID, |_, _| ()).expect("within the bound");
+        fs::create_dir(tmp.path().join("again")).expect("one more spool");
+        let again = File::open(tmp.path().join("again")).expect("one more spool");
+        let queue =
+            |spool: &File| pending.queue(me(), std::process::id(), spool.as_raw_fd() as u32);
+        assert_eq!(
+            queue(&again).expect_err("past the bound").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let (_, held) = pending.snapshot().pop_first().expect("queued");
+        queue(&held).expect("a queued spool may queue again at the bound");
+    }
+
+    #[test]
+    fn a_pass_serves_every_spool_and_another_goes_first_next_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user = store_dir(tmp.path(), me());
+        let pending = PendingSpools::default();
+        let mut logged = HashMap::new();
+        once(tmp.path(), &[], &pending, 5, &mut logged);
+
+        let small = |i: usize, dir: &Path| {
+            let terminal = dir.join(Id::from_u128(i as u128).to_string());
+            fs::create_dir(&terminal).expect("terminal");
+            fs::write(terminal.join("a.seg"), b"x").expect("segment");
+        };
+        queue_spools(tmp.path(), &pending, 2, small).expect("queued");
+        once(tmp.path(), &[], &pending, 5, &mut logged);
+        for i in 0..2u128 {
+            assert!(
+                user.join(Id::from_u128(i).to_string())
+                    .join("a.seg")
+                    .exists()
+            );
+        }
+        assert!(pending.snapshot().is_empty());
+        assert!(logged[&me()].is_empty(), "{logged:?}");
+
+        let large = |i: usize, dir: &Path| {
+            let terminal = dir.join(Id::from_u128(10 + i as u128).to_string());
+            fs::create_dir(&terminal).expect("terminal");
+            let segment = File::create(terminal.join("a.seg")).expect("segment");
+            segment.set_len(BUDGET + 4).expect("more than a pass");
+        };
+        queue_spools(tmp.path(), &pending, 2, large).expect("queued");
+        let copied = |i: u128| {
+            let segment = user.join(Id::from_u128(10 + i).to_string()).join("a.seg");
+            segment.metadata().map_or(0, |m| m.len())
+        };
+        once(tmp.path(), &[], &pending, 0, &mut logged);
+        assert_eq!(copied(0) + copied(1), BUDGET);
+        once(tmp.path(), &[], &pending, 1, &mut logged);
+        assert_eq!((copied(0), copied(1)), (BUDGET, BUDGET));
+    }
+
+    #[test]
+    fn each_refusal_is_logged_once_up_to_a_bound_per_user() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pending = PendingSpools::default();
+        let mut logged = HashMap::new();
+        // Files named like terminals: each is refused by name.
+        let junk = |count: usize| {
+            move |i: usize, dir: &Path| {
+                for n in 0..count {
+                    let name = Id::from_u128((i * 100 + n) as u128 + (count as u128) * 10_000);
+                    fs::write(dir.join(name.to_string()), b"").expect("junk");
+                }
+            }
+        };
+        queue_spools(tmp.path(), &pending, 1, junk(MAX_REFUSALS + 1)).expect("queued");
+        once(tmp.path(), &[], &pending, 0, &mut logged);
+        assert_eq!(logged[&me()].len(), MAX_REFUSALS + 1);
+        assert!(logged[&me()].contains("and 1 more refused"), "{logged:?}");
+        queue_spools(tmp.path(), &pending, 1, junk(MAX_REFUSALS)).expect("queued");
+        once(tmp.path(), &[], &pending, 0, &mut logged);
+        assert_eq!(logged[&me()].len(), 2 * MAX_REFUSALS + 1, "{logged:?}");
+        queue_spools(tmp.path(), &pending, 3, junk(MAX_REFUSALS - 1)).expect("queued");
+        once(tmp.path(), &[], &pending, 0, &mut logged);
+        assert_eq!(logged[&me()].len(), LOGGED_PER_UID);
+    }
+
+    #[test]
+    fn the_mirror_thread_waits_for_its_pass_unless_the_daemon_is_stopping() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::{TryRecvError, channel};
+        static STOPPING: AtomicBool = AtomicBool::new(true);
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let start = |stop| {
+            let (pass, passes) = channel();
+            let proxies = move || {
+                let _ = pass.send(());
+                Vec::new()
+            };
+            spawn(
+                tmp.path().to_owned(),
+                proxies,
+                Arc::default(),
+                Arc::default(),
+                stop,
+            )
+            .expect("thread");
+            passes
+        };
+        assert!(start(&STOPPING).recv().is_err());
+        assert_eq!(start(&RUNNING).try_recv(), Err(TryRecvError::Empty));
     }
 }
