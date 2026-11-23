@@ -1657,6 +1657,72 @@ mod tests {
     }
 
     #[test]
+    fn store_command_selectors_keep_metadata_and_exclusive_lookup_modes() {
+        let parse = |args: &[&str]| {
+            command_selectors(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>())
+        };
+        let (request, json) = parse(&[
+            "--recording",
+            "owned/1000/example",
+            "--match",
+            " make ",
+            "--json",
+            "--exit",
+            "-9",
+            "--directory",
+            "/srv/app",
+            "--principal",
+            "builder",
+            "--since",
+            "2",
+            "--before",
+            "3",
+            "--min-duration-ms",
+            "5",
+        ])
+        .unwrap();
+        assert!(json);
+        assert_eq!(request.recording.as_deref(), Some("owned/1000/example"));
+        assert_eq!(request.query, " make ");
+        assert_eq!(request.command_id, None);
+        assert_eq!(request.limit, 50);
+        let filters = request.filters.unwrap();
+        let indexed = index_filters(Some(&filters)).unwrap();
+        assert_eq!(indexed.exit, Some(-9));
+        assert_eq!(indexed.directory, Some("/srv/app"));
+        assert_eq!(indexed.principal, Some("builder"));
+        assert_eq!(indexed.since, Some(2_000_000_000));
+        assert_eq!(indexed.before, Some(3_000_000_000));
+        assert_eq!(indexed.min_duration, Some(5_000_000));
+
+        let id = Id::from_u128(42);
+        let (request, json) = parse(&["--id", &id.to_string()]).unwrap();
+        assert!(!json);
+        assert_eq!(
+            request.command_id.as_deref(),
+            Some(id.to_bytes().as_slice())
+        );
+        assert_eq!(request.filters, None);
+        assert_eq!(request.limit, 1);
+
+        for invalid in [
+            vec!["--match", " "],
+            vec!["--recording", "--json"],
+            vec!["--json", "--json"],
+            vec!["--exit", "1", "--exit", "2"],
+            vec!["--directory", ""],
+            vec!["--since", "3", "--before", "3"],
+            vec!["--since", "-1"],
+            vec!["--since", "18446744073709551615"],
+        ] {
+            assert!(parse(&invalid).is_err(), "accepted {invalid:?}");
+        }
+        let id = id.to_string();
+        assert!(parse(&["--id", &id, "--match", "ls"]).is_err());
+        assert!(parse(&["--match", "ls", "--id", &id]).is_err());
+    }
+
+    #[test]
     fn store_search_replay_keeps_ranges_and_expiry() {
         let first = Id::from_u128(1);
         let last = Id::from_u128(2);
