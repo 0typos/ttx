@@ -842,9 +842,10 @@ impl Capture {
 pub struct Counters<'a>(&'a PerCpuArray<MapData, u64>);
 
 impl Counters<'_> {
-    /// Sum of a kernel counter across CPUs.
+    /// Sum of a kernel counter across CPUs, capped at `u64::MAX`.
     pub fn stat(&self, index: u32) -> Result<u64, aya::maps::MapError> {
-        Ok(self.0.get(&index, 0)?.iter().sum())
+        let values = self.0.get(&index, 0)?;
+        Ok(values.iter().copied().fold(0, u64::saturating_add))
     }
 }
 
@@ -1169,6 +1170,28 @@ mod tests {
             Capture::open(pins.path()),
             Err(LoadError::WrongMapType("BYTES"))
         ));
+    }
+
+    #[test]
+    #[ignore = "requires permission to create BPF maps and at least two possible CPUs"]
+    fn per_cpu_counter_totals_saturate_instead_of_overflowing() {
+        let cpu_count = aya::util::nr_cpus().expect("possible CPUs");
+        assert!(cpu_count >= 2);
+        let mut stats = PerCpuArray::<MapData, u64>::create(1, 0).expect("counter map");
+        for (first, second, expected) in [(3, 4, 7), (u64::MAX, 1, u64::MAX)] {
+            let mut values = vec![0; cpu_count];
+            values[0] = first;
+            values[1] = second;
+            stats
+                .set(
+                    0,
+                    aya::maps::PerCpuValues::try_from(values).expect("one value per CPU"),
+                    0,
+                )
+                .expect("write counter entries");
+            assert_eq!(Counters(&stats).stat(0).expect("sum counter"), expected);
+        }
+        assert!(Counters(&stats).stat(1).is_err());
     }
 
     #[test]
