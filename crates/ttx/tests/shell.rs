@@ -105,6 +105,36 @@ fn the_end_of_a_piped_stdin_ends_the_commands_input() {
 }
 
 #[test]
+fn a_label_is_validated_before_the_command_starts() {
+    let spool = tempfile::tempdir().expect("spool");
+    let run = |label| {
+        Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .args([
+                "shell",
+                "--label",
+                label,
+                "/bin/sh",
+                "-c",
+                "printf 'labelled output\\n'; exit 7",
+            ])
+            .env("TTX_SPOOL", spool.path())
+            .env("TTX_SOCKET", spool.path().join("absent.sock"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run labelled shell")
+    };
+    let refused = run("--agent");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("usage: ttx shell --label"));
+    assert!(refused.stdout.is_empty());
+    assert!(std::fs::read_dir(spool.path()).unwrap().next().is_none());
+
+    let ran = run("test recording");
+    assert_eq!(ran.status.code(), Some(7));
+    assert_eq!(ran.stdout, b"labelled output\r\n");
+}
+
+#[test]
 fn a_command_can_reopen_its_terminal_and_keep_its_exit_status() {
     let spool = tempfile::tempdir().expect("spool");
     let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
