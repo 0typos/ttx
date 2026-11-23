@@ -1854,6 +1854,45 @@ mod tests {
         assert_eq!(store.observed_drop_cursor(), None);
     }
 
+    #[tokio::test]
+    async fn privacy_and_reported_loss_close_existing_viewers() {
+        let root = tempfile::tempdir().expect("store");
+        let open = || Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut store = open();
+        let mut written = Written::default();
+        let id = store
+            .bytes(&header(10, 1, PTY_TYPE_SLAVE, 1, 1), b"a", &mut written)
+            .expect("output")
+            .expect("id");
+        store.sync().expect("sync");
+        drop(store);
+
+        let mut store = open();
+        let mut viewer = store
+            .subscribe_observed(id, None, None, (0, 0))
+            .expect("watch a resumable recording");
+        store.set_private(10, true);
+        let closed = tokio::time::timeout(Duration::from_secs(2), viewer.next())
+            .await
+            .expect("privacy closed the viewer");
+        assert_eq!(closed.unwrap_err().code(), tonic::Code::FailedPrecondition);
+        let rejected = store.subscribe_observed(id, None, None, (0, 0));
+        assert_eq!(
+            rejected.err().expect("private recording").code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        store.set_private(10, false);
+        let mut viewer = store
+            .subscribe_observed(id, None, None, (0, 0))
+            .expect("watch after resuming");
+        store.byte_drops(1, None, 0, &mut written).expect("loss");
+        let closed = tokio::time::timeout(Duration::from_secs(2), viewer.next())
+            .await
+            .expect("loss closed the viewer");
+        assert_eq!(closed.unwrap_err().code(), tonic::Code::DataLoss);
+    }
+
     /// A directory's frames without the state frames, which every terminal
     /// segment opens with.
     fn frames(dir: &Path) -> Vec<v1::Frame> {
