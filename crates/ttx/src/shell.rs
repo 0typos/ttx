@@ -348,9 +348,11 @@ impl Relay {
         let mut stdin_open = true;
         let mut status: Option<i32> = None;
         let mut buf = vec![0u8; 64 * 1024];
+        let mut fds = Vec::new();
         self.note_state();
         loop {
-            let mut fds = vec![
+            fds.clear();
+            fds.extend([
                 pollfd(self.master(), {
                     let mut e = libc::POLLIN;
                     if !self.pending.is_empty() {
@@ -368,7 +370,7 @@ impl Relay {
                     },
                     libc::POLLIN,
                 ),
-            ];
+            ]);
             if let Some(q) = &self.queue {
                 fds.extend(q.fds().map(|(fd, ev)| pollfd(fd, ev)));
             }
