@@ -317,17 +317,17 @@ impl TextLog {
         (subs, cmds)
     }
 
+    /// Append a derived frame, opening the archive writer on its first write.
     fn append(&mut self, body: Body) -> io::Result<()> {
-        if self.w.is_none() {
-            self.w = Some(Rotating::open(&self.dir)?);
-        }
+        let writer = match self.w {
+            Some(ref mut writer) => writer,
+            None => self.w.insert(Rotating::open(&self.dir)?),
+        };
         let frame = v1::Frame {
             time: None,
             body: Some(body),
         };
-        self.w
-            .as_mut()
-            .map_or(Ok(()), |w| w.append(None, &ttx_frame::encode(&frame)))
+        writer.append(None, &ttx_frame::encode(&frame))
     }
 }
 
