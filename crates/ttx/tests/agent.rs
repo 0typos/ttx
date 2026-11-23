@@ -166,15 +166,23 @@ fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
             Ok(())
         });
     }
-    let failure = proxy
-        .output()
-        .expect("start agent with a zero file size limit");
-    assert!(!failure.status.success());
-    assert!(
-        String::from_utf8_lossy(&failure.stderr).contains("File too large"),
-        "{}",
-        String::from_utf8_lossy(&failure.stderr)
+    let mut child = Reap(
+        proxy
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start agent with a zero file size limit"),
     );
+    assert!(!child.wait_before(Duration::from_secs(5)).success());
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .expect("agent stderr")
+        .read_to_string(&mut stderr)
+        .expect("read startup error");
+    assert!(stderr.contains("File too large"), "{stderr}");
 
     assert!(listed_grant(&daemon, "write-failure").revoked);
     assert!(
