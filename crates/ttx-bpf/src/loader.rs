@@ -19,7 +19,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::{FEntry, FExit, Program, TracePoint};
 use aya::{Btf as AyaBtf, Ebpf, EbpfLoader};
@@ -351,9 +351,15 @@ impl Untracked {
         self.0.insert(tty_ptr, 2, 0)
     }
 
-    pub fn remove(&mut self, tty_ptr: u64) -> Result<(), aya::maps::MapError> {
+    /// Remove a terminal's untracked entry if it is present.
+    pub fn remove(&mut self, tty_ptr: u64) -> Result<(), MapError> {
         match self.0.remove(&tty_ptr) {
-            Err(aya::maps::MapError::KeyNotFound) => Ok(()),
+            Err(MapError::KeyNotFound) => Ok(()),
+            Err(MapError::SyscallError(error))
+                if error.io_error.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
             other => other,
         }
     }
@@ -1192,6 +1198,27 @@ mod tests {
             assert_eq!(Counters(&stats).stat(0).expect("sum counter"), expected);
         }
         assert!(Counters(&stats).stat(1).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires permission to create BPF maps"]
+    fn removing_an_untracked_terminal_is_idempotent() {
+        let mut set = Untracked(HashMap::create(1, 0).expect("untracked map"));
+        let terminal = 42;
+        set.insert_private(terminal).expect("mark the terminal");
+        assert!(set.contains(terminal));
+        set.remove(terminal).expect("remove the terminal");
+        assert!(!set.contains(terminal));
+        set.remove(terminal)
+            .expect("remove an already absent terminal");
+
+        const BPF_F_RDONLY: u32 = 1 << 3;
+        let mut readonly = Untracked(HashMap::create(1, BPF_F_RDONLY).expect("read-only map"));
+        assert!(matches!(
+            readonly.remove(terminal),
+            Err(MapError::SyscallError(error))
+                if error.io_error.kind() == io::ErrorKind::PermissionDenied
+        ));
     }
 
     #[test]
