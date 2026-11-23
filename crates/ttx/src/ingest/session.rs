@@ -727,8 +727,8 @@ impl Chunks {
     }
 
     fn flush(&mut self, n: usize) {
-        let part: Vec<String> = self.lines.drain(..n).collect();
-        let text = part.join("\n");
+        let text = self.lines[..n].join("\n");
+        self.lines.drain(..n);
         if text.trim().is_empty() {
             return;
         }
