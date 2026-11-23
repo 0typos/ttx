@@ -1381,13 +1381,12 @@ pub(crate) fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(Strin
         };
         for t in entries.filter_map(|e| e.ok().map(|e| e.path())) {
             let Ok(segs) = fs::read_dir(&t) else { continue };
-            let mut segs: Vec<PathBuf> = segs
+            let first = segs
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.extension().is_some_and(|e| e == "seg"))
-                .collect();
-            segs.sort();
-            let Some(first) = segs.first() else { continue };
-            let Some(Ok(payload)) = Reader::open(first).ok().and_then(|mut r| r.next()) else {
+                .min();
+            let Some(first) = first else { continue };
+            let Some(Ok(payload)) = Reader::open(&first).ok().and_then(|mut r| r.next()) else {
                 continue;
             };
             if let Ok(v1::Frame {
@@ -1802,6 +1801,37 @@ mod tests {
             })
             .replay_hint()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn owned_proxy_identity_comes_from_the_first_segment() {
+        let root = tempfile::tempdir().expect("recordings");
+        let recording = root.path().join("owned");
+        fs::create_dir(&recording).unwrap();
+        fs::write(recording.join("000-before-segments.txt"), b"unrelated").unwrap();
+
+        let expected = (String::from("boot-a"), 123);
+        for (number, boot, proxy) in [(2, "boot-b", 456), (1, &expected.0, expected.1)] {
+            let id = Id::from_u128(number);
+            let mut segment =
+                ttx_log::Writer::create(&recording.join(format!("{id}.seg")), id).unwrap();
+            let terminal = v1::Terminal {
+                boot_id: boot.to_owned(),
+                proxy_pid: proxy,
+                ..Default::default()
+            };
+            segment
+                .append(&ttx_frame::encode(&v1::Frame {
+                    body: Some(Body::Terminal(terminal)),
+                    ..Default::default()
+                }))
+                .unwrap();
+            segment.sync().unwrap();
+        }
+        assert_eq!(
+            owned_proxies(&[root.path().display().to_string()]),
+            HashSet::from([expected])
         );
     }
 
