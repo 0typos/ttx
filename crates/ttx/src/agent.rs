@@ -616,29 +616,34 @@ fn start(req: &Submit, slave: RawFd, master: RawFd, env: &[CString]) -> anyhow::
         unsafe { libc::close(pipe[0]) };
         return Err(io::Error::last_os_error()).context("fork");
     }
-    // EOF: the exec happened (the pipe closed on exec). Data: an errno.
+    // The pipe closes on exec. A setup failure sends one errno.
     let mut errno = [0u8; 4];
-    let n = loop {
-        let n = read(pipe[0], &mut errno);
-        match n {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => break other.unwrap_or(0),
-        }
-    };
+    let reported = read(pipe[0], &mut errno);
     // SAFETY: our read end.
     unsafe { libc::close(pipe[0]) };
-    let pid = u32::try_from(pid).unwrap_or(0);
-    if n > 0 {
-        crate::shell::wait(pid);
-        let e = io::Error::from_raw_os_error(i32::from_ne_bytes(errno));
-        anyhow::bail!("could not start {}: {e}", req.argv[0]);
-    }
-    Ok(Started {
-        pid,
-        comm,
-        path: program,
-        cwd,
-    })
+    let error = match reported {
+        Ok(0) => {
+            return Ok(Started {
+                pid: pid as u32,
+                comm,
+                path: program,
+                cwd,
+            });
+        }
+        Ok(n) if n == errno.len() => io::Error::from_raw_os_error(i32::from_ne_bytes(errno)),
+        incomplete => {
+            // SAFETY: pid is our unreaped child. Stop it and its group, if created.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            incomplete.err().unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete exec status")
+            })
+        }
+    };
+    crate::shell::wait(pid as u32);
+    Err(error).with_context(|| format!("could not start {}", req.argv[0]))
 }
 
 /// The program `name` runs from `cwd`, searched on PATH unless it has a
