@@ -145,7 +145,6 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         // SAFETY: child side, async-signal-safe calls only.
         unsafe { child(master.as_raw_fd(), slave.as_raw_fd(), &argv_ptrs, &env_ptrs) }
     }
-    drop(slave);
     let pid = u32::try_from(pid).unwrap_or(0);
     let (spool, delivery) = match recording {
         Some((segment, mut delivery)) => {
@@ -220,6 +219,7 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
             })
             .unwrap_or_default(),
         master: Some(master),
+        slave_guard: Some(slave),
         spool,
         interactive,
         state: None,
@@ -246,7 +246,8 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         Ok(_raw) => relay.run(pid, &wake),
         Err(e) => Err(e),
     };
-    // However the loop ended, the command is hung up before the wait.
+    // Release both sides before waiting on a command that has to be hung up.
+    relay.slave_guard = None;
     relay.master = None;
     relay.queue = None;
     let status = match status {
@@ -305,6 +306,9 @@ struct Relay {
     shell_comm: String,
     /// Closed (`None`) to hang the command up.
     master: Option<OwnedFd>,
+    /// Keeps a last slave close from hanging up a command before it can
+    /// exit or reopen the terminal.
+    slave_guard: Option<OwnedFd>,
     spool: Spool,
     interactive: bool,
     state: Option<v1::State>,
@@ -431,6 +435,9 @@ impl Relay {
                 }
                 if woke.chld && status.is_none() {
                     status = reap(pid);
+                    if status.is_some() {
+                        self.slave_guard = None;
+                    }
                 }
             }
 

@@ -104,6 +104,85 @@ fn the_end_of_a_piped_stdin_ends_the_commands_input() {
     assert_eq!(out.stdout, b"one\r\none\r\n");
 }
 
+#[test]
+fn a_command_can_reopen_its_terminal_and_keep_its_exit_status() {
+    let spool = tempfile::tempdir().expect("spool");
+    let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args([
+            "shell",
+            "/bin/sh",
+            "-c",
+            "exec 0<&- 1>&- 2>&-; sleep 0.1; printf 'reopened\\n' >/dev/tty || exit 8; exit 7",
+        ])
+        .env("TTX_SPOOL", spool.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run a command that closes its terminal");
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"reopened\r\n");
+    let frames = spooled(spool.path());
+    let recorded: Vec<u8> = frames
+        .iter()
+        .filter_map(|frame| match &frame.body {
+            Some(Body::Output(output)) => Some(output.data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(recorded, output.stdout);
+    let Some(Body::Exit(exit)) = &frames.last().expect("recording frames").body else {
+        panic!("exit frame last");
+    };
+    assert_eq!(exit.exit_code, 0x700);
+}
+
+#[test]
+fn the_proxy_can_still_hang_up_a_command_after_its_pty_closes() {
+    let spool = tempfile::tempdir().expect("spool");
+    let ready = tempfile::tempdir().expect("readiness directory");
+    let marker = ready.path().join("closed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args([
+            "shell",
+            "/bin/sh",
+            "-c",
+            "exec 0<&- 1>&- 2>&-; : > \"$1\"; exec /bin/sleep 300",
+            "sh",
+        ])
+        .arg(&marker)
+        .env("TTX_SPOOL", spool.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn proxy");
+    let start = Instant::now();
+    while !marker.exists() {
+        if start.elapsed() >= Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the command never closed its terminal");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: signaling the fixture's own live child.
+    let pid = i32::try_from(child.id()).expect("pid");
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll proxy") {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the proxy did not forward the hangup");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGHUP));
+}
+
 fn spool_bytes(dir: &std::path::Path) -> Vec<u8> {
     let mut all = Vec::new();
     for t in std::fs::read_dir(dir).expect("spool") {
