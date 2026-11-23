@@ -1015,13 +1015,15 @@ pub(crate) fn search_store(
 /// At most 2 KiB of a history field, at a character boundary: 250 rows fit
 /// the daemon's cap on a reply.
 fn cut(mut s: String) -> String {
-    if s.len() > 2048 {
-        let mut at = 2048;
+    const LIMIT: usize = 2 * 1024;
+    const MARKER: char = '…';
+    if s.len() > LIMIT {
+        let mut at = LIMIT - MARKER.len_utf8();
         while !s.is_char_boundary(at) {
             at -= 1;
         }
         s.truncate(at);
-        s.push('…');
+        s.push(MARKER);
     }
     s
 }
@@ -1643,6 +1645,16 @@ pub(crate) fn host_facts(host: &Path) -> Host {
 mod tests {
     use super::*;
     use ttx_index::COMMAND_SCREEN;
+
+    #[test]
+    fn history_fields_include_the_truncation_marker_within_the_byte_limit() {
+        let exact = "x".repeat(2048);
+        assert_eq!(cut(exact.clone()), exact);
+        assert_eq!(cut("x".repeat(2049)), format!("{}…", "x".repeat(2045)));
+
+        let prefix = "x".repeat(2044);
+        assert_eq!(cut(format!("{prefix}🦀z")), format!("{prefix}…"));
+    }
 
     #[test]
     fn store_search_replay_keeps_ranges_and_expiry() {
