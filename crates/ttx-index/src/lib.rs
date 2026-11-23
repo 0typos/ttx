@@ -568,7 +568,7 @@ impl Index {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     id,
-                    seen.terminal,
+                    terminal,
                     seen.kind,
                     sql_u64(seen.first_unix_ns),
                     sql_u64(seen.last_unix_ns),
@@ -1081,6 +1081,30 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_recording_keeps_text_in_its_own_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        let derived = chunks(&[(seen("other", 1), "distinctive output")]);
+        index
+            .replace("mine", "snapshot", &derived)
+            .expect("replace");
+
+        let mine = vec!["mine".to_owned()];
+        let other = vec!["other".to_owned()];
+        assert!(
+            index
+                .search_in("distinctive", &other, 10)
+                .expect("other recording")
+                .is_empty()
+        );
+        let hits = index.search_in("distinctive", &mine, 10).expect("mine");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seen.terminal, "mine");
+        index.forget("mine").expect("forget");
+        assert!(index.search("distinctive", 10).expect("search").is_empty());
+    }
+
+    #[test]
     fn replacing_a_terminal_drops_its_old_refs_and_vacuum_their_chunks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
@@ -1089,6 +1113,15 @@ mod tests {
         assert_eq!(idx.ingested("a").expect("ingested").as_deref(), Some("s1"));
         idx.replace("a", "s2", &chunks(&[(seen("a", 2), "new words")]))
             .expect("second");
+        let stored: Vec<String> = idx
+            .conn
+            .prepare("SELECT text FROM text_chunks")
+            .expect("chunk storage")
+            .query_map([], |row| row.get(0))
+            .expect("stored rows")
+            .collect::<Result<_, _>>()
+            .expect("stored text");
+        assert_eq!(stored, ["new words"]);
         assert!(idx.search("old", 10).expect("search").is_empty());
         assert_eq!(idx.search("new", 10).expect("search").len(), 1);
         idx.vacuum().expect("vacuum");
@@ -1097,11 +1130,89 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_names_the_command_it_was_printed_under() {
+    fn vacuum_reclaims_legacy_orphans_from_storage_and_full_text_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        index
+            .replace("a", "source", &chunks(&[(seen("a", 1), "orphan")]))
+            .expect("initial indexed text");
+        index
+            .conn
+            .execute("DELETE FROM chunk_refs", [])
+            .expect("legacy cleanup");
+        index.vacuum().expect("reclaim orphan");
+        let total: i64 = index
+            .conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM text_chunks)
+                    + (SELECT count(*) FROM text_fts WHERE text_fts MATCH 'orphan')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("stored and indexed text count");
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn search_preserves_the_start_offset_and_range_across_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        let start = Id::from_u128(1).to_bytes();
+        let end = Id::from_u128(2).to_bytes();
+        let mut located = Seen {
+            from: Some((start, 42)),
+            to: Some((end, 100)),
+            ..seen("a", 1)
+        };
+        index
+            .replace(
+                "a",
+                "source",
+                &chunks(&[(located.clone(), "recorded output")]),
+            )
+            .expect("index the recording");
+        let hits = index.search("recorded", 1).expect("hit");
+        assert_eq!(hits[0].seen.from, Some((start, 42)));
+        assert_eq!(hits[0].replay_end, Some(end));
+
+        located.to = Some((start, 100));
+        assert_eq!(located.replay_range(), None);
+        located.from = Some((end, 42));
+        assert_eq!(located.replay_range(), None);
+    }
+
+    #[test]
+    fn a_hit_names_its_command_and_resolves_its_evidence() {
         use ttx_id::Id;
         use ttx_model::{Coord, Method};
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
+        let submission = Submission {
+            id: Id::from_u128(4),
+            at: Coord {
+                segment: Id::from_u128(1),
+                offset: 18,
+                byte: 0,
+            },
+            unix_ns: 90,
+            text: Some("cargo build".into()),
+            principal: None,
+        };
+        let output = OutputBounds::new(
+            Coord {
+                segment: Id::from_u128(1),
+                offset: 40,
+                byte: 1,
+            },
+            Coord {
+                segment: Id::from_u128(2),
+                offset: 80,
+                byte: 4,
+            },
+            Id::from_u128(1),
+            Id::from_u128(2),
+        )
+        .expect("ordered output bounds");
         let cmd = Command {
             id: Id::from_u128(5),
             start: Coord {
@@ -1111,7 +1222,7 @@ mod tests {
             },
             start_ns: 100,
             end_ns: Some(200),
-            output: None,
+            output: Some(output),
             text: Some("cargo build".into()),
             exit: Some(101),
             cwd: Some("/src".into()),
@@ -1121,8 +1232,10 @@ mod tests {
             pid: None,
             ppid: None,
             stdio: None,
-            cid: None,
+            cid: Some(88),
         };
+        let command_id = cmd.id;
+        let start = cmd.start;
         let d = Derived {
             chunks: vec![
                 (seen("a", 150), "error: linker failed".into()),
@@ -1144,10 +1257,59 @@ mod tests {
                     "different opening frame".into(),
                 ),
             ],
-            submissions: Vec::new(),
+            submissions: vec![submission.clone()],
             commands: vec![cmd],
         };
+        let head = idx.command_head().expect("initial journal head");
         idx.replace("a", "s1", &d).expect("replace");
+        assert_ne!(idx.command_head().expect("updated journal head"), head);
+        assert_eq!(
+            idx.command_cid("a", command_id).expect("kernel id"),
+            Some(88)
+        );
+        assert_eq!(
+            idx.command_cid("peer", command_id).expect("peer scope"),
+            None
+        );
+        assert_eq!(
+            idx.command_output_bounds("a", command_id)
+                .expect("output bounds"),
+            Some(output)
+        );
+        assert_eq!(
+            idx.command_output_bounds("peer", command_id)
+                .expect("peer bounds"),
+            None
+        );
+        assert_eq!(
+            idx.command_start(&command_id.to_bytes())
+                .expect("command start"),
+            Some(At {
+                terminal: "a".into(),
+                segment: start.segment.to_bytes(),
+                offset: start.offset,
+                byte: start.byte,
+            })
+        );
+        assert_eq!(
+            idx.submission_at(&submission.id.to_bytes())
+                .expect("submission coordinate"),
+            Some(At {
+                terminal: "a".into(),
+                segment: submission.at.segment.to_bytes(),
+                offset: submission.at.offset,
+                byte: 0,
+            })
+        );
+        assert_eq!(
+            idx.submissions(1).expect("latest submission"),
+            [SubmissionRow {
+                id: submission.id.to_bytes(),
+                terminal: "a".into(),
+                unix_ns: submission.unix_ns,
+                text: submission.text,
+            }]
+        );
         let mut hits = idx.search("error", 10).expect("search");
         hits.sort_by_key(|h| h.seen.first_unix_ns);
         assert_eq!(hits[0].command.as_deref(), Some("cargo build"));
@@ -1580,6 +1742,81 @@ mod tests {
             index.replace_live("a", "next", &Derived::default(), Some(&prefix), 0),
             Err(Error::LivePrefixChanged)
         ));
+    }
+
+    #[test]
+    fn a_live_prefix_tracks_its_recording_source_and_database_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("i.sqlite");
+        let mut index = Index::open(&path).expect("index");
+        let empty = Derived::default();
+        index
+            .replace("b", "same source", &empty)
+            .expect("second recording");
+        let prefix = index
+            .replace_live("a", "same source", &empty, None, 0)
+            .expect("live prefix");
+        assert!(
+            index
+                .prefix_is_current(&prefix, Some("same source"))
+                .expect("same source")
+        );
+        assert!(
+            !index
+                .prefix_is_current(&prefix, Some("different source"))
+                .expect("different source")
+        );
+        assert!(matches!(
+            index.replace_live("b", "updated", &empty, Some(&prefix), 0),
+            Err(Error::LivePrefixChanged)
+        ));
+        index.prune_live_prefixes();
+        assert!(index.live_prefixes.contains_key("a"));
+
+        let external = Connection::open(&path).expect("second connection");
+        external
+            .execute(
+                "UPDATE ingested SET source = 'updated externally' WHERE terminal = 'b'",
+                [],
+            )
+            .expect("update another recording");
+        assert!(
+            !index
+                .prefix_is_current(&prefix, Some("same source"))
+                .expect("external write")
+        );
+        assert!(matches!(
+            index.replace_live("a", "updated", &empty, Some(&prefix), 0),
+            Err(Error::LivePrefixChanged)
+        ));
+        drop(prefix);
+        index.prune_live_prefixes();
+        assert!(index.live_prefixes.is_empty());
+    }
+
+    #[test]
+    fn opening_an_older_index_rebuilds_its_derived_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("i.sqlite");
+        let legacy = Connection::open(&path).expect("legacy index");
+        legacy
+            .execute_batch(
+                "CREATE TABLE ingested (legacy_marker TEXT); INSERT INTO ingested VALUES ('old');",
+            )
+            .expect("old derived table");
+        legacy
+            .pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .expect("old version");
+        drop(legacy);
+
+        let mut index = Index::open(&path).expect("rebuild");
+        index
+            .replace("a", "new", &Derived::default())
+            .expect("write rebuilt index");
+        assert_eq!(
+            index.ingested("a").expect("ingested source").as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 | How do older kernels signal thread-group exit? | Read the group's live-thread count after the scheduler exit event has decremented it, then claim one exit witness. Current kernels supply a group-dead flag directly. Reaping always frees any remaining owned budget. |
 | Which dependencies are justified? | Use existing lockfile versions of `rustix` for descriptor-relative opens and `getrandom` for fallible recording IDs. Keep the existing ID encoding and binary formats. |
 | What can the index retain between passes? | Keep confirmed text reference rows for active, unexpired terminal sessions. Rebuild after expiry, closure, a scrub, another writer, or loss of the in-memory cursor. Recompute command metadata against the existing assertion and journal rules. |
+| Which recording owns chunks in a full replacement? | Use the requested recording key for text, commands, and submissions. Keep the live-tail token checks. Rebuilding from raw evidence repairs any earlier misattribution. |
 | How should a published hardware-key claim be worded? | Describe the actual backup-eligibility check and browser request for an external authenticator. Preserve approval, access scopes, and existing key enrollment. |
 | Which files get the first function-review pass? | Start with production function bodies in Rust files changed on this branch, as the fn-review skill defaults to the diff from trunk when no file scope is named. Exclude tests, generated files, and vendored code. |
 
