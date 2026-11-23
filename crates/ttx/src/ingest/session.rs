@@ -762,6 +762,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_recordings_storage_key_is_separate_from_its_terminal_id() {
+        let id = Id::from_u128(1).to_string();
+        let key = format!("owned/1000/{id}");
+        let local = Session::new(&id).expect("local recording");
+        let managed = Session::keyed(&key, &id).expect("managed recording");
+        assert_eq!(local.chunks.terminal, id);
+        assert_eq!(managed.chunks.terminal, key);
+        assert!(Session::keyed(&key, "invalid").is_err());
+    }
+
+    #[test]
     fn piped_text_reports_each_missing_range_and_keeps_the_surrounding_text() {
         use ttx_log::piped::{Kind, Piped, Record};
 
