@@ -2,8 +2,10 @@
 //! one at a time, and leaves with the command's exit code; the record links
 //! the submission, the exec (exact argv), the output, and the exit.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -258,6 +260,73 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     let revoked = listed_grant(&daemon, "proxy-lifetime");
     assert!(revoked.revoked);
     assert_eq!(revoked.id, issued.id);
+}
+
+#[test]
+#[ignore = "runs daemon control as mapped root in an isolated user and network namespace"]
+fn agent_marks_only_changes_in_its_tracking_state() {
+    use ttx_api::proxy::{ATTEST, PAUSE, RESUME, name};
+
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let daemon_socket = tmp.path().join("test-daemon.sock");
+    let _daemon = UnixListener::bind(&daemon_socket).expect("bind test daemon identity");
+    let spool = tmp.path().join("spool");
+    let proxy = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["shell", "--agent"])
+        .env("TTX_SOCKET", &daemon_socket)
+        .env("TTX_SPOOL", &spool)
+        .env("XDG_RUNTIME_DIR", tmp.path().join("runtime"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start agent");
+    let mut proxy = Reap(proxy);
+    let control = SocketAddr::from_abstract_name(name(proxy.0.id())).expect("control address");
+    let started = Instant::now();
+    let send = |op, value: u32| {
+        let mut stream = loop {
+            if let Ok(stream) = UnixStream::connect_addr(&control) {
+                break stream;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "no control socket"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("control deadline");
+        let mut msg = [op; 5];
+        msg[1..].copy_from_slice(&value.to_le_bytes());
+        stream.write_all(&msg).expect("control request");
+        let mut reply = [0];
+        stream.read_exact(&mut reply).expect("control reply");
+        reply[0]
+    };
+    assert_eq!(send(ATTEST, 0), 0);
+    for request in [PAUSE, PAUSE, RESUME, RESUME] {
+        assert_eq!(send(request, 1), 1);
+    }
+    // SAFETY: signal only the proxy started by this test.
+    assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(proxy.wait_before(Duration::from_secs(5)).success());
+    let recording = std::fs::read_dir(&spool)
+        .expect("spool")
+        .next()
+        .expect("agent recording")
+        .expect("recording entry")
+        .path();
+    let changes: Vec<_> = recording_frames(&recording)
+        .into_iter()
+        .filter_map(|frame| match frame.body {
+            Some(Body::Marker(marker)) if matches!(marker.kind.as_str(), "paused" | "resumed") => {
+                Some(marker.kind)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, ["paused", "resumed"]);
 }
 
 #[test]
