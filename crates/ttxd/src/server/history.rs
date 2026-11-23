@@ -421,6 +421,17 @@ pub(super) fn newest_of_each(
     });
 }
 
+/// The first regular segment in the recording's filename order.
+fn earliest_segment(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
+        .min()
+}
+
 /// What a run's first frame says of it: its launcher (`name pid`, empty for a catch-all) and
 /// the recording of the terminal the launcher was on, if any. The daemon wrote the frame and
 /// it does not change: remembered once read.
@@ -448,14 +459,7 @@ fn run_seen(key: &str, dir: &Path) -> Option<(String, String)> {
     let found = match noted {
         Some(found) => found,
         None => {
-            let mut segments: Vec<PathBuf> = std::fs::read_dir(dir)
-                .ok()?
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|e| e == "seg"))
-                .collect();
-            segments.sort();
-            let first = ttx_log::Reader::open(segments.first()?)
+            let first = ttx_log::Reader::open(&earliest_segment(dir)?)
                 .ok()?
                 .next()?
                 .ok()?;
@@ -1224,5 +1228,60 @@ exec /bin/cat "$index/reply"
         std::os::unix::fs::symlink(&segment, dir.path().join("link.seg")).expect("segment link");
         let (_, bytes) = segments_held(dir.path()).expect("recording size");
         assert_eq!(bytes, b"recorded bytes".len() as u64);
+    }
+
+    #[test]
+    fn initial_shell_and_launcher_are_read_from_the_earliest_segment() {
+        let shell = tempfile::tempdir().expect("shell recording");
+        let run = tempfile::tempdir().expect("run");
+        for (order, comm, launcher) in [(2, "zsh", "second"), (1, "bash", "first")] {
+            write_segment(
+                shell.path(),
+                Id::from_u128(order),
+                Body::Output(v1::Output {
+                    writer: Some(v1::Writer {
+                        comm: comm.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            );
+            write_segment(
+                run.path(),
+                Id::from_u128(order),
+                Body::Run(v1::Run {
+                    launcher_pid: 42,
+                    launcher_comm: launcher.into(),
+                    ..Default::default()
+                }),
+            );
+        }
+        let empty = shell.path().join("0-unknown");
+        std::fs::write(&empty, []).expect("unrelated file");
+        std::os::unix::fs::symlink(&empty, run.path().join("0-linked.seg"))
+            .expect("unrelated segment link");
+        assert_eq!(
+            shell_seen(&Id::now().to_string(), shell.path(), 0).as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            run_seen(&Id::now().to_string(), run.path()),
+            Some(("first 42".into(), String::new()))
+        );
+    }
+
+    #[test]
+    fn a_launcher_note_is_cached_without_evicting_other_recent_launchers() {
+        let run = tempfile::tempdir().expect("run");
+        let note = run.path().join(ttx_log::tombstone::RUN_LAUNCHER);
+        let terminal = Id::from_u128(1);
+        std::fs::write(&note, format!("launcher 42\n{terminal}\n")).expect("launcher note");
+        let first = Id::now().to_string();
+        let second = Id::now().to_string();
+        let expected = Some(("launcher 42".into(), terminal.to_string()));
+        assert_eq!(run_seen(&first, run.path()), expected);
+        assert_eq!(run_seen(&second, run.path()), expected);
+        std::fs::remove_file(note).expect("remove note");
+        assert_eq!(run_seen(&first, run.path()), expected);
     }
 }
