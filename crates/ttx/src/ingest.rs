@@ -38,9 +38,15 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
     let asserts = read_assertions(&assertions_dir(&db));
     let owned = owned_proxies(&dirs);
     let (mut done, mut skipped, mut failed) = (0, 0, 0);
+    let mut scan_error = None;
     for dir in dirs {
-        let entries =
-            fs::read_dir(&dir).with_context(|| format!("read {}", Path::new(&dir).display()))?;
+        let entries = match fs::read_dir(&dir).with_context(|| format!("read {dir}")) {
+            Ok(entries) => entries,
+            Err(error) => {
+                scan_error = Some(error);
+                break;
+            }
+        };
         let mut terminals: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.is_dir())
@@ -65,7 +71,13 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
             }
         }
     }
-    idx.vacuum().context("vacuum index")?;
+    let scrubbed = idx.scrub_pending().context("scrub the index")?;
+    if let Some(error) = scan_error {
+        return Err(error);
+    }
+    if !scrubbed {
+        idx.vacuum().context("vacuum index")?;
+    }
     eprintln!(
         "ttx: indexed {done} terminals, {skipped} unchanged, {failed} failed, into {}",
         db.display()
@@ -1208,10 +1220,7 @@ pub fn forget(terminal: &str) -> anyhow::Result<bool> {
     }
     let mut idx = open(&db)?;
     let forgot = idx.forget(terminal).context("forget")?;
-    // Scrubbed again on every retry: one a busy reader stopped is not done.
-    if forgot || idx.ingested(terminal)?.as_deref() == Some(ttx_index::DELETED) {
-        idx.scrub().context("scrub the index")?;
-    }
+    idx.scrub_pending().context("scrub the index")?;
     Ok(forgot)
 }
 
@@ -1249,11 +1258,7 @@ fn ingest(
         .to_owned();
     // Deleted by its owner: nothing of it stays.
     if ttx_log::tombstone::is_tombstoned(dir) {
-        let forgot = idx.forget(&terminal)?;
-        if forgot {
-            idx.scrub()?;
-        }
-        return Ok(forgot);
+        return Ok(idx.forget(&terminal)?);
     }
     let facts = host.facts.get(&terminal).map_or(&[][..], Vec::as_slice);
     let asserts = assertions

@@ -380,10 +380,16 @@ fn finish_pass(
 
 /// Retry an interrupted privacy scrub even when no recording directories remain.
 fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
-    // Owed until it succeeds: a busy reader only puts it off.
+    // Older indexers record the obligation in this file.
     if owed.exists() {
         idx.scrub()?;
-        fs::remove_file(owed)?;
+        match fs::remove_file(owed) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        idx.scrub_pending()?;
     }
     Ok(())
 }
@@ -434,8 +440,7 @@ fn one(
         if text.exists() {
             fs::remove_dir_all(&text).with_context(|| format!("remove {}", text.display()))?;
         }
-        // Owed before the forget commits: a crash between them must not
-        // leave its text in the index's free pages.
+        // Record the obligation for older indexers before the forget commits.
         if idx.ingested(&key)?.as_deref() != Some(ttx_index::DELETED) {
             fs::write(owed, b"")?;
         }
@@ -1008,6 +1013,13 @@ mod tests {
         pass(data.path(), &db, &mut idx, &mut open).expect("empty pass");
         assert!(!owed.exists());
         assert!(open.is_empty());
+
+        assert!(
+            idx.forget("retired")
+                .expect("record a SQLite scrub obligation")
+        );
+        pass(data.path(), &db, &mut idx, &mut open).expect("empty pass with SQLite debt");
+        assert!(!idx.scrub_pending().expect("empty pass completed the scrub"));
     }
 
     #[test]

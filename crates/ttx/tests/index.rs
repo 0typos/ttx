@@ -44,6 +44,74 @@ fn ttx(args: &[&str]) -> String {
 }
 
 #[test]
+fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
+    use std::fs;
+
+    const TEXT: &str = "syntheticdeletionwitness";
+    for missing_root in [false, true] {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let db = fixture.path().join("index.sqlite");
+        let source = fixture.path().join("recordings");
+        let empty = fixture.path().join("empty");
+        let absent = fixture.path().join("absent");
+        let id = Id::from_u128(1).to_string();
+        let recording = source.join(&id);
+        fs::create_dir_all(&recording).expect("recording");
+        fs::create_dir(&empty).expect("empty source");
+        let segment = Id::from_u128(2);
+        let mut writer =
+            Writer::create(&recording.join(format!("{segment}.seg")), segment).expect("segment");
+        writer
+            .append(&output(1, format!("{TEXT}\r\n").as_bytes()))
+            .expect("recorded output");
+        writer.sync().expect("save recording");
+        drop(writer);
+        let db_arg = db.to_str().expect("database path");
+        ttx(&["index", "--db", db_arg, source.to_str().unwrap()]);
+        let mut idx = ttx_index::Index::open(&db).expect("keep the database open");
+
+        let has_text = || {
+            [db.clone(), fixture.path().join("index.sqlite-wal")]
+                .into_iter()
+                .filter(|path| path.exists())
+                .map(|path| fs::read(path).expect("read index file"))
+                .any(|bytes| {
+                    bytes
+                        .windows(TEXT.len())
+                        .any(|window| window == TEXT.as_bytes())
+                })
+        };
+        assert!(has_text(), "the index on disk contains the synthetic text");
+        if missing_root {
+            ttx_log::tombstone::bury(&recording, "test deletion").expect("tombstone");
+            let error = Command::new(env!("CARGO_BIN_EXE_ttx"))
+                .args(["index", "--db", db_arg])
+                .arg(&source)
+                .arg(&absent)
+                .output()
+                .expect("run index");
+            assert!(!error.status.success());
+            assert!(
+                String::from_utf8_lossy(&error.stderr)
+                    .contains(&format!("read {}", absent.display()))
+            );
+        } else {
+            assert!(idx.forget(&id).expect("queue deletion"));
+            assert!(
+                has_text(),
+                "the queued deletion still needs a physical scrub"
+            );
+            ttx(&["index", "--db", db_arg, empty.to_str().unwrap()]);
+        }
+        assert_eq!(
+            idx.ingested(&id).unwrap().as_deref(),
+            Some(ttx_index::DELETED)
+        );
+        assert!(!has_text(), "deleted text remains in an index file");
+    }
+}
+
+#[test]
 fn the_running_indexer_indexes_a_recording_created_after_startup() {
     use std::fs;
     use std::process::Child;

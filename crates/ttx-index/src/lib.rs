@@ -118,6 +118,25 @@ CREATE TABLE IF NOT EXISTS ingested (
     terminal TEXT PRIMARY KEY,
     source TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS scrub_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    owed INTEGER NOT NULL,
+    completed INTEGER NOT NULL
+);
+-- Older writers may have committed a tombstone without completing its scrub.
+INSERT INTO scrub_state
+    SELECT 1, EXISTS(SELECT 1 FROM ingested WHERE source = 'deleted'), 0
+    WHERE NOT EXISTS (SELECT 1 FROM scrub_state);
+CREATE TRIGGER IF NOT EXISTS owe_scrub_on_tombstone AFTER INSERT ON ingested
+WHEN NEW.source = 'deleted'
+BEGIN
+    UPDATE scrub_state SET owed = owed + 1 WHERE singleton = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS owe_scrub_on_new_tombstone AFTER UPDATE OF source ON ingested
+WHEN NEW.source = 'deleted' AND OLD.source != NEW.source
+BEGIN
+    UPDATE scrub_state SET owed = owed + 1 WHERE singleton = 1;
+END;
 ";
 
 /// Where and when a chunk was seen.
@@ -665,6 +684,33 @@ impl Index {
     /// so the text is in no page of the database or its log. An error when
     /// another connection keeps the log from being emptied.
     pub fn scrub(&mut self) -> Result<(), Error> {
+        let owed = self.pending_scrub()?;
+        self.scrub_through(owed)
+    }
+
+    /// Scrub if an unfinished deletion is recorded. Returns whether a scrub ran.
+    pub fn scrub_pending(&mut self) -> Result<bool, Error> {
+        let Some(owed) = self.pending_scrub()? else {
+            return Ok(false);
+        };
+        self.scrub_through(Some(owed))?;
+        Ok(true)
+    }
+
+    /// The latest deletion generation that still needs a scrub.
+    fn pending_scrub(&self) -> Result<Option<i64>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT owed FROM scrub_state WHERE singleton = 1 AND owed > completed",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Complete the captured generation while leaving later deletions pending.
+    fn scrub_through(&mut self, owed: Option<i64>) -> Result<(), Error> {
         self.live_prefixes.clear();
         self.vacuum()?;
         self.conn
@@ -676,6 +722,18 @@ impl Index {
         if busy != 0 {
             return Err(Error::Busy);
         }
+        if let Some(owed) = owed {
+            self.complete_scrub(owed)?;
+        }
+        Ok(())
+    }
+
+    /// Acknowledge a successful checkpoint without clearing a newer deletion.
+    fn complete_scrub(&self, generation: i64) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE scrub_state SET completed = ?1 WHERE singleton = 1 AND completed < ?1",
+            [generation],
+        )?;
         Ok(())
     }
 
@@ -1853,6 +1911,10 @@ mod tests {
         .expect("a");
         idx.replace("b", "s1", &chunks(&[(seen("b", 2), "kept words")]))
             .expect("b");
+        assert!(
+            !idx.scrub_pending()
+                .expect("ordinary indexing owes no scrub")
+        );
         assert!(idx.forget("a").expect("forget"));
         assert!(!idx.forget("a").expect("again"));
         // An idle reader does not keep the log, and stays open while the
@@ -1866,9 +1928,16 @@ mod tests {
         idx.conn
             .busy_timeout(Duration::ZERO)
             .expect("report the fixture's conflict immediately");
-        assert!(matches!(idx.scrub(), Err(Error::Busy)));
+        assert!(matches!(idx.scrub_pending(), Err(Error::Busy)));
+        drop(idx);
+        let mut idx = Index::open(&db).expect("reopen for retry");
+        idx.conn
+            .busy_timeout(Duration::ZERO)
+            .expect("report the fixture's conflict immediately");
+        assert!(matches!(idx.scrub_pending(), Err(Error::Busy)));
         drop(busy);
-        idx.scrub().expect("scrub");
+        assert!(idx.scrub_pending().expect("scrub"));
+        assert!(!idx.scrub_pending().expect("completed"));
         assert!(idx.search("xyzzy", 10).expect("search").is_empty());
         assert_eq!(idx.search("kept", 10).expect("search").len(), 1);
         assert_eq!(
@@ -1885,6 +1954,61 @@ mod tests {
             );
         }
         drop(reader);
+    }
+
+    #[test]
+    fn a_newer_deletion_survives_acknowledgment_of_an_earlier_scrub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("i.sqlite");
+        let mut idx = Index::open(&db).expect("open");
+        assert!(idx.forget("first").expect("first deletion"));
+        let first = idx.pending_scrub().expect("pending").expect("first scrub");
+        idx.scrub_through(None)
+            .expect("checkpoint the first deletion");
+
+        let mut writer = Index::open(&db).expect("other writer");
+        assert!(writer.forget("second").expect("second deletion"));
+        idx.complete_scrub(first).expect("acknowledge first");
+        assert!(
+            idx.pending_scrub()
+                .unwrap()
+                .is_some_and(|second| second > first)
+        );
+        assert!(idx.scrub_pending().expect("scrub second"));
+
+        idx.complete_scrub(first)
+            .expect("late earlier acknowledgement");
+        assert!(!idx.scrub_pending().expect("both complete"));
+    }
+
+    #[test]
+    fn opening_an_older_index_schedules_existing_tombstones_for_scrub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("i.sqlite");
+        let mut old = Index::open(&db).expect("open");
+        old.conn
+            .execute_batch(
+                "DROP TRIGGER owe_scrub_on_tombstone;
+                     DROP TRIGGER owe_scrub_on_new_tombstone;
+                     DROP TABLE scrub_state;",
+            )
+            .expect("simulate the earlier schema");
+        assert!(old.forget("deleted earlier").expect("legacy deletion"));
+        drop(old);
+
+        let mut idx = Index::open(&db).expect("reopen");
+        assert!(
+            idx.pending_scrub()
+                .expect("legacy deletion is pending")
+                .is_some()
+        );
+        idx.scrub().expect("scrub the legacy deletion");
+        drop(idx);
+        let mut idx = Index::open(&db).expect("reopen again");
+        assert!(
+            !idx.scrub_pending()
+                .expect("legacy deletion already scrubbed")
+        );
     }
 
     #[test]
