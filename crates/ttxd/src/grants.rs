@@ -691,8 +691,10 @@ mod tests {
             g.check("nope", 'x', P, 1000, NOW).err(),
             Some("no such grant")
         );
-        let later = NOW + 61_000_000_000;
-        assert_eq!(ok(&g, P, 1000, 'x', later), Err("the grant has expired"));
+        assert_eq!(
+            ok(&g, P, 1000, 'x', grant.expires_unix_ns),
+            Err("the grant has expired")
+        );
     }
 
     #[test]
@@ -710,10 +712,10 @@ mod tests {
     }
 
     #[test]
-    fn descendant_walk_visits_each_grant_id_once() {
+    fn grant_ancestry_is_bounded_when_a_snapshot_contains_duplicates_or_cycles() {
         let mut grants = Grants::default();
         let (parent, token) = issue(&mut grants, "parent", "x").expect("parent");
-        let (child, _) = grants
+        let (child, child_token) = grants
             .attenuate(&token, 1000, "child", "x", 30, NOW)
             .expect("child");
         let (_, duplicate) = grants
@@ -721,6 +723,13 @@ mod tests {
             .expect("duplicate");
         // A damaged snapshot can load the same ID under different token hashes.
         grants.by_hash.get_mut(&hash(&duplicate)).unwrap().id = child.id;
+        assert_eq!(grants.descendants(parent.id), [child.id]);
+        let stored = grants.by_hash.get_mut(&hash(&token)).unwrap();
+        stored.parent = Some(parent.id);
+        let error = grants
+            .attenuate(&child_token, 1000, "below-cycle", "x", 10, NOW)
+            .expect_err("cyclic ancestry cannot narrow again");
+        assert!(error.starts_with("grants narrow at most "));
         assert_eq!(grants.descendants(parent.id), [child.id]);
     }
 
@@ -738,6 +747,10 @@ mod tests {
         );
         assert!(issue(&mut g, "a", "").is_err());
         assert!(g.issue(1000, "a", "x", 0, P, String::new(), NOW).is_err());
+        assert!(
+            g.issue(1000, "a", "x", MAX_TTL_SECS, P, String::new(), NOW)
+                .is_ok()
+        );
         assert!(
             g.issue(1000, "a", "x", 90_000, P, String::new(), NOW)
                 .is_err(),
@@ -758,12 +771,14 @@ mod tests {
     #[test]
     fn listing_shows_a_users_own_grants_and_forgets_the_long_dead() {
         let mut g = Grants::default();
-        issue(&mut g, "a", "x").expect("a");
+        let (own, _) = issue(&mut g, "a", "x").expect("a");
         g.issue(1001, "b", "x", 60, P, String::new(), NOW)
             .expect("b");
-        assert_eq!(g.list(1000, NOW).len(), 1);
+        let forget_at = own.expires_unix_ns + 3_600_000_000_000;
+        assert_eq!(g.list(1000, NOW), [own]);
         assert_eq!(g.list(0, NOW).len(), 2);
-        assert!(g.list(0, NOW + 2 * 3_600_000_000_000).is_empty());
+        assert_eq!(g.list(0, forget_at - 1).len(), 2);
+        assert!(g.list(0, forget_at).is_empty());
     }
 
     #[test]
@@ -776,6 +791,18 @@ mod tests {
         assert!(
             g.issue(1001, "b", "x", 60, P, String::new(), NOW).is_ok(),
             "another uid's own cap"
+        );
+        assert!(
+            g.issue(
+                1000,
+                "renewed",
+                "x",
+                60,
+                P,
+                String::new(),
+                NOW + 60_000_000_000
+            )
+            .is_ok()
         );
     }
 
@@ -1016,17 +1043,57 @@ mod tests {
     }
 
     #[test]
-    fn a_revoked_descendant_does_not_receive_a_later_preemption() {
+    fn a_revoked_or_expired_descendant_does_not_receive_a_later_preemption() {
+        for revoked in [true, false] {
+            let mut g = Grants::default();
+            let (grant, token) = issue(&mut g, "holder", "x").expect("grant");
+            let (child, narrower) = g
+                .attenuate(&token, 1000, "child", "x", 10, NOW)
+                .expect("child");
+            let watcher = g.watch_preemption(&narrower, 1000, NOW).expect("watch");
+            let at = if revoked {
+                g.revoke(child.id, 1000).expect("revoke child");
+                NOW
+            } else {
+                child.expires_unix_ns
+            };
+            g.lock(&token, 1000, 60, NOW).expect("lock");
+            g.preempt(grant.proxy, at).expect("preempt");
+            assert!(!*watcher.borrow());
+        }
+    }
+
+    #[test]
+    fn a_new_watcher_prunes_disconnected_watchers() {
         let mut g = Grants::default();
-        let (grant, token) = issue(&mut g, "holder", "x").expect("grant");
-        let (child, narrower) = g
-            .attenuate(&token, 1000, "child", "x", 10, NOW)
-            .expect("child");
-        let watcher = g.watch_preemption(&narrower, 1000, NOW).expect("watch");
-        g.revoke(child.id, 1000).expect("revoke child");
-        g.lock(&token, 1000, 60, NOW).expect("lock");
-        g.preempt(grant.proxy, NOW).expect("preempt");
-        assert!(!*watcher.borrow());
+        let (ended, old_token) = issue(&mut g, "ended-watch", "x").expect("old grant");
+        let (active, new_token) = issue(&mut g, "active-watch", "x").expect("new grant");
+        drop(
+            g.watch_preemption(&old_token, 1000, NOW)
+                .expect("old watch"),
+        );
+        let _watch = g
+            .watch_preemption(&new_token, 1000, NOW)
+            .expect("new watch");
+        assert!(!g.preemption_watchers.contains_key(&ended.id));
+        assert!(g.preemption_watchers.contains_key(&active.id));
+    }
+
+    #[test]
+    fn a_lock_and_its_holders_grant_expire_at_their_deadlines() {
+        let mut g = Grants::default();
+        let (holder, token) = issue(&mut g, "holder", "x").expect("grant");
+        let (_, lock) = g.lock(&token, 1000, 1, NOW).expect("lock");
+        assert!(g.live_lock(P, lock.expires_unix_ns - 1).is_some());
+        assert!(g.live_lock(P, lock.expires_unix_ns).is_none());
+        g.prune(lock.expires_unix_ns);
+        assert!(!g.locks.contains_key(&P));
+
+        g.lock(&token, 1000, 60, lock.expires_unix_ns)
+            .expect("lock again");
+        // A restored lock may outlast its holder in an inconsistent snapshot.
+        g.locks.get_mut(&P).unwrap().expires_unix_ns = holder.expires_unix_ns + 1;
+        assert!(g.live_lock(P, holder.expires_unix_ns).is_none());
     }
 
     #[test]
