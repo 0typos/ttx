@@ -128,7 +128,9 @@ impl Index {
         if count == 0 {
             return Ok(HEADER_LEN);
         }
-        let offset_at = IDX_HEADER_LEN as u64 + count * RECORD_LEN as u64 - 8;
+        let last_record = IDX_HEADER_LEN as u64 + (count - 1) * RECORD_LEN as u64;
+        // The key is the first word. The segment offset is the second.
+        let offset_at = last_record + size_of::<u64>() as u64;
         file.seek(SeekFrom::Start(offset_at))?;
         let mut offset = [0; 8];
         file.read_exact(&mut offset)?;
@@ -183,6 +185,7 @@ mod tests {
         write_index(&path, &[(10, 100), (20, 200), (30, 300)]);
         let idx = Index::open(&path).unwrap();
         assert_eq!(idx.len(), 3);
+        assert!(!idx.is_empty());
         assert_eq!(
             idx.seek_offset(25),
             200,
@@ -191,6 +194,24 @@ mod tests {
         assert_eq!(idx.seek_offset(20), 200, "exact key picks that checkpoint");
         assert_eq!(idx.seek_offset(30), 300);
         assert_eq!(idx.seek_offset(999), 300, "past the end picks the last");
+    }
+
+    #[test]
+    fn synced_length_covers_the_header_and_visible_checkpoints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("active.idx");
+        let mut writer = IndexWriter::create(&path).expect("create index");
+        writer.sync().expect("sync header");
+        assert_eq!(
+            writer.synced_len().expect("header bytes"),
+            IDX_HEADER_LEN as u64
+        );
+        writer.push(1, 100).expect("write checkpoint");
+        writer.sync().expect("sync checkpoint");
+        assert_eq!(
+            writer.synced_len().expect("indexed bytes"),
+            (IDX_HEADER_LEN + RECORD_LEN) as u64
+        );
     }
 
     #[test]
@@ -208,6 +229,7 @@ mod tests {
         let idx = Index::open(&path).unwrap();
         assert!(idx.is_empty());
         assert_eq!(idx.seek_offset(1_000), HEADER_LEN);
+        assert_eq!(Index::last_offset(&path).expect("empty index"), HEADER_LEN);
     }
 
     #[test]
