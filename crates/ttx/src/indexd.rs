@@ -1023,6 +1023,24 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_scrub_marker_removal_error_is_returned() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let owed = db.with_extension("scrub-owed");
+        fs::create_dir(&owed).expect("directory in place of the marker");
+
+        let error = scrub_if_owed(&mut idx, &owed).expect_err("cannot unlink a directory");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::EISDIR),
+        );
+        assert!(owed.is_dir());
+    }
+
+    #[test]
     fn host_facts_include_their_terminal_in_a_scoped_pass() {
         let data = tempfile::tempdir().expect("tempdir");
         let id = Id::now();
