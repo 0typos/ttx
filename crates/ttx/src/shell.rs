@@ -823,6 +823,33 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn reaping_reports_only_the_status_of_a_finished_child() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r line; exit 7"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a child waiting for input");
+        let pid = child.id();
+        assert_eq!(reap(pid), None);
+        drop(child.stdin.take());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = reap(pid) {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child's exit was not reaped");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert_eq!(status, 7 << 8);
+        assert_eq!(reap(pid), None);
+    }
+
+    #[test]
     fn nonblocking_setup_is_idempotent_and_keeps_read_errors() {
         let (reader, mut writer) = io::pipe().expect("pipe");
         let fd = reader.as_raw_fd();
