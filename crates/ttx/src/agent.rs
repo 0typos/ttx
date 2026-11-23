@@ -11,10 +11,13 @@
 //! keyboard input counts as on any owned terminal. SIGTERM, SIGHUP,
 //! SIGINT, and SIGQUIT hang up the running command and close the record.
 
+use std::env::{split_paths, var_os};
 use std::ffi::CString;
+use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -627,21 +630,20 @@ fn start(req: &Submit, slave: RawFd, master: RawFd, env: &[CString]) -> anyhow::
 /// slash: done before the fork, where searching may allocate. Always
 /// absolute, so the child's chdir cannot change which file runs.
 fn resolve(name: &str, cwd: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let runnable = |p: &Path| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    let runnable = |candidate: PathBuf| {
+        let path = if candidate.is_absolute() {
+            candidate
+        } else {
+            cwd.join(candidate)
+        };
+        fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .then_some(path)
     };
-    let candidates: Vec<PathBuf> = if name.contains('/') {
-        vec![PathBuf::from(name)]
-    } else {
-        std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).map(|d| d.join(name)).collect())
-            .unwrap_or_default()
-    };
-    candidates
-        .into_iter()
-        .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
-        .find(|p| runnable(p))
+    if name.contains('/') {
+        return runnable(name.into());
+    }
+    split_paths(&var_os("PATH")?).find_map(|dir| runnable(dir.join(name)))
 }
 
 /// Issue a grant for this agent terminal (its own proxy) and leave the

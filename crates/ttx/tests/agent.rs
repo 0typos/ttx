@@ -396,6 +396,41 @@ fn env_overrides_apply_and_the_last_value_wins() {
 }
 
 #[test]
+fn path_lookup_skips_directories_and_nonexecutables_in_the_requested_directory() {
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let runtime = tmp.path().join("runtime");
+    let work = tmp.path().join("work");
+    let daemon = common::daemon(tmp.path(), "path-lookup");
+    for dir in ["directory/probe", "nonexecutable", "good", "later"] {
+        std::fs::create_dir_all(work.join(dir)).expect("PATH fixture");
+    }
+    std::fs::write(work.join("nonexecutable/probe"), b"#!/bin/sh\nexit 5\n")
+        .expect("nonexecutable candidate");
+    for (dir, code) in [("good", 7), ("later", 9)] {
+        let executable = work.join(dir).join("probe");
+        std::fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).expect("script");
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700))
+            .expect("make runnable");
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .args(["shell", "--agent"])
+        .env("PATH", "directory:nonexecutable:good:later");
+    let (mut child, id) = launch_agent(
+        command,
+        &tmp.path().join("spool"),
+        &runtime,
+        &daemon,
+        Stdio::null(),
+    );
+    let result = run_in(&runtime, &daemon, &work, &id, &["probe"]);
+    // SAFETY: signal only the proxy started by this test.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = child.wait();
+    assert_eq!(result.status.code(), Some(7));
+}
+
+#[test]
 fn a_run_that_goes_away_cancels_its_command() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
