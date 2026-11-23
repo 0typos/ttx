@@ -1072,6 +1072,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_descriptor_reporting_an_error_does_not_prove_the_producer_exited() {
+        let (reader, writer) = io::pipe().expect("pipe");
+        drop(reader);
+        assert!(producer_exited(&OwnedFd::from(writer)).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_binding_is_an_error_rather_than_an_unbound_recording() {
+        let tmp = tempfile::tempdir().expect("store");
+        assert!(private_owner(tmp.path()).expect("absent").is_none());
+        fs::write(tmp.path().join(PRIVATE_OWNER), [0xff]).expect("binding");
+        assert!(private_owner(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn a_tombstone_or_an_unreadable_marker_refuses_completion() {
+        let tmp = tempfile::tempdir().expect("store");
+        let owner = PrivateOwner {
+            boot: "boot".into(),
+            proxy: Proxy { pid: 7, start: 1 },
+        };
+        let buried_id = Id::from_u128(1);
+        let buried = store_dir(tmp.path(), me()).join(buried_id.to_string());
+        bind_private(&buried, &owner).expect("bound");
+        fs::write(buried.join(ttx_log::tombstone::TOMBSTONE), b"").expect("tombstone");
+        assert!(finish_private(tmp.path(), me(), buried_id, &owner).is_err());
+        assert!(!buried.join(PRIVATE_CLOSED).exists());
+
+        let looped_id = Id::from_u128(2);
+        let looped = store_dir(tmp.path(), me()).join(looped_id.to_string());
+        bind_private(&looped, &owner).expect("bound");
+        let marker = looped.join(PRIVATE_CLOSED);
+        std::os::unix::fs::symlink(PRIVATE_CLOSED, &marker).expect("self-referencing marker");
+        assert!(finish_private(tmp.path(), me(), looped_id, &owner).is_err());
+        assert!(marker.is_symlink());
+    }
+
     #[tokio::test]
     async fn a_pidfd_seals_a_recording_before_the_producer_is_reaped() {
         use std::process::{Command, Stdio};
