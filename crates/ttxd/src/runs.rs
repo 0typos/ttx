@@ -181,7 +181,7 @@ impl Runs {
             self.seal(key)?;
         }
         if !self.open.contains_key(&key) {
-            let id = Id::now();
+            let id = Id::try_now()?;
             let dir = self.dir(uid, id);
             fs::create_dir_all(&dir)?;
             *self.opened.entry(uid).or_default() += 1;

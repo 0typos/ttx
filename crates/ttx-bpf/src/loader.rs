@@ -42,6 +42,8 @@ pub enum LoadError {
     MissingMap(&'static str),
     #[error("map {0} has an unexpected type")]
     WrongMapType(&'static str),
+    #[error("invalid capture level in the kernel: {0}")]
+    InvalidLevel(u64),
     #[error("map {0}")]
     Map(&'static str, #[source] aya::maps::MapError),
     #[error("pinning {0}")]
@@ -215,6 +217,8 @@ const RECORDING: [&str; 7] = [
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// The processes begun under dark terminals: kept with it too.
 const DARK_TASKS_MAP: &str = "DARK_TASKS";
+/// A privacy mark failed. Preserve the stop across pinned replacements.
+const PRIVACY_STOP_MAP: &str = "PRIVACY_STOP";
 /// What recorded commands write. Added after the core set.
 const OUT_MAP: &str = "OUT";
 /// Mark a private tree's new children, and unmark a process when it is reaped. Added after
@@ -286,6 +290,7 @@ pub struct Capture {
     probe: Option<Probe>,
     /// The level the programs read.
     settings: Option<Array<MapData, u64>>,
+    privacy_stop: Option<Array<MapData, u32>>,
     pins: Option<PathBuf>,
     /// The splice hooks attached: (entry, exit, function).
     spliced: Vec<(&'static str, &'static str, &'static str)>,
@@ -375,6 +380,16 @@ impl Capture {
         for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
             loader.override_global(global, off, true);
         }
+        let exit_group_dead =
+            resolver.member_offset("trace_event_raw_sched_process_exit", "group_dead");
+        let signal_live;
+        if let Ok(offset) = &exit_group_dead {
+            loader.override_global("OFF_EXIT_GROUP_DEAD", offset, true);
+        } else {
+            // signal.live is an atomic_t with its integer counter at byte zero.
+            signal_live = resolver.member_offset("signal_struct", "live")?;
+            loader.override_global("OFF_SIGNAL_LIVE", &signal_live, true);
+        }
         let owner_offsets = OWNER_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
         for ((global, _, _), off) in OWNER_OFFSETS.iter().zip(&owner_offsets) {
             if let Ok(off) = off {
@@ -415,6 +430,7 @@ impl Capture {
                 ARGS_MAP,
                 OUT_MAP,
                 SETTINGS_MAP,
+                PRIVACY_STOP_MAP,
             ]) {
                 loader.map_pin_path(name, dir.join(name));
             }
@@ -422,6 +438,8 @@ impl Capture {
         let mut ebpf = loader.load(object)?;
         let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
             .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
+        let privacy_stop = Array::try_from(take_map(&mut ebpf, PRIVACY_STOP_MAP)?)
+            .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
         let level = starts_at();
         settings
             .set(0, level as u64, 0)
@@ -482,6 +500,7 @@ impl Capture {
             owners: owner_available.then_some(PtyOwners(owners)),
             probe: probe.map(Probe),
             settings: Some(settings),
+            privacy_stop: Some(privacy_stop),
             pins: pins.map(Path::to_path_buf),
             spliced,
             detached: false,
@@ -510,10 +529,13 @@ impl Capture {
             .settings
             .as_mut()
             .ok_or(LoadError::MissingMap(SETTINGS_MAP))?;
-        settings
-            .set(0, level as u64, 0)
-            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
+        let mut set = |level: Level| {
+            settings
+                .set(0, level as u64, 0)
+                .map_err(|error| LoadError::Map(SETTINGS_MAP, error))
+        };
         let Some(ebpf) = self._ebpf.as_mut() else {
+            set(level)?;
             return Ok(false);
         };
         let pins = self.pins.as_deref();
@@ -525,6 +547,7 @@ impl Capture {
         // part way is finished by asking again. Entries before their exits on the way down,
         // exits first on the way up.
         let result = if level == Level::Shells {
+            set(Level::Shells)?;
             hooks.iter().try_for_each(|&name| {
                 if let Some(dir) = pins {
                     match fs::remove_file(link_pin(dir, name)) {
@@ -542,6 +565,7 @@ impl Capture {
         } else if hooks.iter().all(|&name| loaded(ebpf, name)) {
             Ok(())
         } else {
+            set(Level::Shells)?;
             // A call under way as its exit went keeps its entry's mark: they go before the
             // exits can meet them.
             for name in STASHES {
@@ -564,14 +588,27 @@ impl Capture {
                 })
         };
         self.detached = !hooks.iter().any(|&name| loaded(ebpf, name));
-        if let Err(e) = result {
-            // A hook missing: what is attached reads the lowest level until it is asked again.
-            if !hooks.iter().all(|&name| loaded(ebpf, name)) {
-                let _ = settings.set(0, Level::Shells as u64, 0);
-            }
-            return Err(e);
+        result?;
+        if level != Level::Shells {
+            set(level)?;
         }
         Ok(self.detached)
+    }
+
+    /// Read the configured level after a partially completed hook transition.
+    pub fn configured_level(&self) -> Result<Level, LoadError> {
+        let level = self
+            .settings
+            .as_ref()
+            .ok_or(LoadError::MissingMap(SETTINGS_MAP))?
+            .get(&0, 0)
+            .map_err(|error| LoadError::Map(SETTINGS_MAP, error))?;
+        match level {
+            0 => Ok(Level::Shells),
+            1 => Ok(Level::Ptys),
+            2 => Ok(Level::Pipes),
+            _ => Err(LoadError::InvalidLevel(level)),
+        }
     }
 
     /// Takes over the maps of a set pinned by [`attach`](Self::attach). The
@@ -585,6 +622,18 @@ impl Capture {
             settings: pinned_map(pins, SETTINGS_MAP)
                 .ok()
                 .and_then(|map| Array::try_from(map).ok()),
+            privacy_stop: if pins
+                .join(PRIVACY_STOP_MAP)
+                .try_exists()
+                .map_err(|error| LoadError::PinDir(pins.join(PRIVACY_STOP_MAP), error))?
+            {
+                Some(
+                    Array::try_from(pinned_map(pins, PRIVACY_STOP_MAP)?)
+                        .map_err(|error| LoadError::Map(PRIVACY_STOP_MAP, error))?,
+                )
+            } else {
+                None
+            },
             pins: Some(pins.to_path_buf()),
             spliced: Vec::new(),
             detached: false,
@@ -627,6 +676,7 @@ impl Capture {
             && pins.join(ARGS_MAP).exists()
             && pins.join(OUT_MAP).exists()
             && pins.join(SETTINGS_MAP).exists()
+            && pins.join(PRIVACY_STOP_MAP).exists()
             && link_pin(pins, OUTPUT_HOOK.0).exists()
             && TASK_HOOKS.iter().all(|(p, _)| link_pin(pins, p).exists())
     }
@@ -666,6 +716,7 @@ impl Capture {
             paths.push(pins.join(UNTRACKED_MAP));
             paths.push(pins.join(PRIVATE_TASKS_MAP));
             paths.push(pins.join(DARK_TASKS_MAP));
+            paths.push(pins.join(PRIVACY_STOP_MAP));
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));
@@ -701,6 +752,24 @@ impl Capture {
 
     pub fn put_untracked(&mut self, set: Untracked) {
         self.untracked = Some(set);
+    }
+
+    /// Whether a privacy failure has stopped host capture for this set of pins.
+    pub fn privacy_stopped(&self) -> Result<bool, aya::maps::MapError> {
+        self.privacy_stop
+            .as_ref()
+            .map(|map| map.get(&0, 0).map(|value| value != 0))
+            .transpose()
+            .map(|stopped| stopped.unwrap_or(false))
+    }
+
+    /// Stop publishing host evidence if a userspace privacy mark failed.
+    pub fn stop_for_privacy(&mut self) -> Result<(), LoadError> {
+        self.privacy_stop
+            .as_mut()
+            .ok_or(LoadError::MissingMap(PRIVACY_STOP_MAP))?
+            .set(0, 1, 0)
+            .map_err(|error| LoadError::Map(PRIVACY_STOP_MAP, error))
     }
 
     /// The byte-event ring (pty_write output and input).
@@ -987,7 +1056,7 @@ fn pinned_map(pins: &Path, name: &'static str) -> Result<Map, LoadError> {
     let data = MapData::from_pin(pins.join(name)).map_err(|e| LoadError::Map(name, e))?;
     Ok(match name {
         "STATS" => Map::PerCpuArray(data),
-        SETTINGS_MAP => Map::Array(data),
+        SETTINGS_MAP | PRIVACY_STOP_MAP => Map::Array(data),
         UNTRACKED_MAP | OWNERS_MAP | DARK_TASKS_MAP | PRIVATE_TASKS_MAP => Map::HashMap(data),
         _ => Map::RingBuf(data),
     })
@@ -1092,6 +1161,8 @@ mod tests {
         // Nor one from before the level could change.
         assert!(!Capture::current_pins(dir.path()));
         fs::write(dir.path().join(SETTINGS_MAP), b"").expect("settings");
+        assert!(!Capture::current_pins(dir.path()));
+        fs::write(dir.path().join(PRIVACY_STOP_MAP), b"").expect("privacy stop");
         assert!(Capture::current_pins(dir.path()));
     }
 }

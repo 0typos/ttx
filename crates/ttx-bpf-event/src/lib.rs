@@ -274,22 +274,55 @@ pub struct MetaEvent {
 
 const _: () = assert!(size_of::<MetaEvent>() == 88);
 
+mod sealed {
+    pub trait RingRecord {}
+
+    impl RingRecord for super::ByteHeader {}
+    impl RingRecord for super::MetaEvent {}
+    impl RingRecord for super::ArgsHeader {}
+    impl RingRecord for super::OutHeader {}
+}
+
+/// A ring record whose integer fields accept every bit pattern.
+pub trait RingRecord: Copy + sealed::RingRecord {}
+
+impl RingRecord for ByteHeader {}
+impl RingRecord for MetaEvent {}
+impl RingRecord for ArgsHeader {}
+impl RingRecord for OutHeader {}
+
 /// Read a `repr(C)` event from the front of a ring item, if the item is long
 /// enough. Extra trailing bytes (the payload after a [`ByteHeader`]) are
 /// ignored. The caller checks `version`.
-pub fn decode<T: Copy>(item: &[u8]) -> Option<T> {
+pub fn decode<T: RingRecord>(item: &[u8]) -> Option<T> {
     if item.len() < size_of::<T>() {
         return None;
     }
-    // SAFETY: length checked; T is a repr(C) plain-data event and
-    // read_unaligned tolerates any alignment.
+    // SAFETY: length checked; the sealed record types accept every bit pattern,
+    // and read_unaligned tolerates any alignment.
     Some(unsafe { core::ptr::read_unaligned(item.as_ptr().cast::<T>()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_reads_an_unaligned_header_prefix_and_rejects_short_items() {
+        let mut item = [0; size_of::<ByteHeader>() + 2];
+        item[1..5].copy_from_slice(&EVENT_VERSION.to_ne_bytes());
+        item[5..9].copy_from_slice(&123u32.to_ne_bytes());
+        let header = decode::<ByteHeader>(&item[1..]).expect("header with a trailing byte");
+        assert_eq!(header.version, EVENT_VERSION);
+        assert_eq!(header.pid, 123);
+        assert!(decode::<ByteHeader>(&item[1..size_of::<ByteHeader>()]).is_none());
+    }
 }
 
 /// The layout of [`OutHeader`], which is its ring's alone.
 pub const OUT_VERSION: u32 = 1;
 
-/// [`OutHeader::flags`]: the command's leader exited; `offset` is every byte the kernel saw
+/// [`OutHeader::flags`]: the command's thread group exited; `offset` is every byte the kernel saw
 /// written to this destination, and no data follows.
 pub const OUT_END: u8 = 1;
 
@@ -348,6 +381,8 @@ pub struct OutCmd {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OutBudget {
+    /// Atomic guard for the rate limiter. A contending probe records a gap.
+    pub busy: u64,
     /// Bytes that may be sent now.
     pub tokens: u64,
     /// When `tokens` was last refilled.

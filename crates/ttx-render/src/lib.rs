@@ -34,10 +34,15 @@ pub struct Text {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{call} failed with {code}")]
-pub struct Error {
-    pub call: &'static str,
-    pub code: i32,
+pub enum Error {
+    #[error("{call} failed with {code}")]
+    Ghostty { call: &'static str, code: i32 },
+    #[error("terminal grid {cols} by {rows} exceeds the renderer's {max_cells}-cell limit")]
+    GridLimit {
+        cols: u16,
+        rows: u16,
+        max_cells: u32,
+    },
 }
 
 pub trait Render {

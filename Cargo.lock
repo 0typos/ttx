@@ -1788,6 +1788,7 @@ dependencies = [
 name = "ttx-id"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "thiserror",
 ]
 
@@ -1851,11 +1852,11 @@ dependencies = [
  "blake3",
  "futures-util",
  "libc",
+ "rustix",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",
- "ttx",
  "ttx-api",
  "ttx-bpf",
  "ttx-bpf-event",

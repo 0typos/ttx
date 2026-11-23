@@ -318,8 +318,7 @@ impl Store {
     }
 
     /// The kernel's counts of what it could not hand over for commands without a terminal.
-    /// A lost command's exit would be read as another's, so open runs end here; a private
-    /// process that went unmarked may have what it starts recorded, and that is said loudly.
+    /// A lost command's exit would be read as another's, so open runs end here.
     pub fn args_lost(&mut self, lost: [u64; 2]) {
         // Pinned counts outlive a daemon: the first reading is where this one starts from.
         let seen = self.args_lost.replace(lost).unwrap_or(lost);
@@ -332,7 +331,7 @@ impl Store {
         }
         if lost[1] > seen[1] {
             eprintln!(
-                "ttxd: WARNING: {} private processes could not be marked: what they start without a terminal may be recorded",
+                "ttxd: WARNING: {} kernel privacy marks failed",
                 lost[1] - seen[1]
             );
         }
@@ -1358,9 +1357,9 @@ impl Store {
                         if let Some(viewers) = self.observed.remove(&known.id) {
                             viewers.stop(Status::data_loss("the terminal was replaced"));
                         }
-                        (Id::now(), false)
+                        (Id::try_now()?, false)
                     }
-                    None => (Id::now(), false),
+                    None => (Id::try_now()?, false),
                 };
                 // Retention must see the id as writable before the directory appears.
                 self.open_ids

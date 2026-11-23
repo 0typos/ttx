@@ -25,33 +25,40 @@ pub fn daemon(dir: &Path, name: &str) -> Daemon {
 }
 
 pub fn daemon_for(dir: &Path, name: &str, ttl_secs: u32) -> Daemon {
-    let built = Command::new(env!("CARGO"))
-        .args(["build", "-p", "ttxd", "--bin", "ttxd-apitest", "--quiet"])
-        .status()
-        .expect("run cargo");
-    assert!(built.success());
-    let bin = Path::new(env!("CARGO_BIN_EXE_ttx")).with_file_name("ttxd-apitest");
+    let bin = std::env::var_os("TTX_TEST_DAEMON").map_or_else(
+        || Path::new(env!("CARGO_BIN_EXE_ttx")).with_file_name("ttxd-apitest"),
+        PathBuf::from,
+    );
     let socket = dir.join("ttxd.sock");
-    let mut child = Command::new(bin)
+    let child = Command::new(bin)
         .arg(&socket)
         .args(["--grant", name, "--ttl", &ttl_secs.to_string()])
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn ttxd-apitest");
-    let mut token = String::new();
-    std::io::BufReader::new(child.stdout.take().expect("stdout"))
-        .read_line(&mut token)
-        .expect("token");
+        .expect("spawn ttxd-apitest; build the workspace or set TTX_TEST_DAEMON");
+    let mut daemon = Daemon {
+        child,
+        socket,
+        token: String::new(),
+    };
     let start = Instant::now();
-    while !socket.exists() {
+    while !daemon.socket.exists() {
+        assert!(
+            daemon.child.try_wait().expect("check daemon").is_none(),
+            "daemon exited at startup"
+        );
         assert!(start.elapsed() < Duration::from_secs(5), "no daemon socket");
         std::thread::sleep(Duration::from_millis(20));
     }
-    Daemon {
-        child,
-        socket,
-        token: token.trim().to_owned(),
-    }
+    // The fixture prints a complete token before it creates the socket.
+    let stdout = daemon.child.stdout.take().expect("stdout");
+    let mut token = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut token)
+        .expect("token");
+    daemon.token = token.trim().to_owned();
+    assert!(!daemon.token.is_empty(), "daemon did not print a token");
+    daemon
 }
 
 /// The principal a test grant named `name` holds: the test server issues

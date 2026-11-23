@@ -14,7 +14,7 @@
 //! by the writer must be non-decreasing.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::{HEADER_LEN, ReadError, fresh_file};
@@ -23,6 +23,21 @@ const IDX_MAGIC: &[u8; 6] = b"TTXIDX";
 const IDX_VERSION: u16 = 1;
 const IDX_HEADER_LEN: usize = 6 + 2;
 const RECORD_LEN: usize = 16;
+
+/// Check the fixed sidecar header before interpreting any checkpoints.
+fn check_header(header: &[u8]) -> Result<(), ReadError> {
+    let header = header
+        .first_chunk::<IDX_HEADER_LEN>()
+        .ok_or(ReadError::BadMagic)?;
+    if &header[..IDX_MAGIC.len()] != IDX_MAGIC {
+        return Err(ReadError::BadMagic);
+    }
+    let version = u16::from_le_bytes([header[6], header[7]]);
+    if version != IDX_VERSION {
+        return Err(ReadError::UnsupportedVersion(version));
+    }
+    Ok(())
+}
 
 /// Appends checkpoints to a segment's sidecar index.
 #[derive(Debug)]
@@ -90,14 +105,7 @@ impl Index {
     pub fn open(path: &Path) -> Result<Index, ReadError> {
         let mut bytes = Vec::new();
         File::open(path)?.read_to_end(&mut bytes)?;
-        let head = bytes.get(0..IDX_HEADER_LEN).ok_or(ReadError::BadMagic)?;
-        if &head[0..6] != IDX_MAGIC {
-            return Err(ReadError::BadMagic);
-        }
-        let version = u16::from_le_bytes([head[6], head[7]]);
-        if version != IDX_VERSION {
-            return Err(ReadError::UnsupportedVersion(version));
-        }
+        check_header(&bytes)?;
         let mut checkpoints = Vec::new();
         let mut at = IDX_HEADER_LEN;
         while at + RECORD_LEN <= bytes.len() {
@@ -107,6 +115,24 @@ impl Index {
             at += RECORD_LEN;
         }
         Ok(Index { checkpoints })
+    }
+
+    /// Read the last complete checkpoint without loading the sidecar into memory.
+    pub fn last_offset(path: &Path) -> Result<u64, ReadError> {
+        let mut file = File::open(path)?;
+        let length = file.metadata()?.len();
+        let mut header = [0; IDX_HEADER_LEN];
+        file.read_exact(&mut header)?;
+        check_header(&header)?;
+        let count = length.saturating_sub(IDX_HEADER_LEN as u64) / RECORD_LEN as u64;
+        if count == 0 {
+            return Ok(HEADER_LEN);
+        }
+        let offset_at = IDX_HEADER_LEN as u64 + count * RECORD_LEN as u64 - 8;
+        file.seek(SeekFrom::Start(offset_at))?;
+        let mut offset = [0; 8];
+        file.read_exact(&mut offset)?;
+        Ok(u64::from_le_bytes(offset))
     }
 
     /// Segment byte offset to start reading from to reach frames at time
@@ -194,6 +220,7 @@ mod tests {
         let idx = Index::open(&path).unwrap();
         assert_eq!(idx.len(), 2, "the partial record is ignored");
         assert_eq!(idx.seek_offset(25), 200);
+        assert_eq!(Index::last_offset(&path).expect("complete tail"), 200);
     }
 
     #[test]

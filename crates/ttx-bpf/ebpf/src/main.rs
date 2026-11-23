@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 
 //! ttx observed-capture programs, merged from the phase-0 spikes:
 //!   - fentry/fexit `pty_write`     TTY input and accepted output (E2)
@@ -17,6 +18,7 @@
 //! CO-RE relocations. The syscall `sys_enter_*` tracepoints are deliberately
 //! not used: their BPF programs skip most calls on this kernel (E2).
 
+use core::arch::asm;
 use core::ptr::read_volatile;
 
 use aya_ebpf::{
@@ -26,7 +28,7 @@ use aya_ebpf::{
         bpf_probe_read_kernel_buf, bpf_probe_read_user, bpf_probe_read_user_buf, generated,
     },
     macros::{fentry, fexit, map, tracepoint},
-    maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
+    maps::{Array, HashMap, PerCpuArray, RingBuf},
     programs::{FEntryContext, FExitContext, TracePointContext},
 };
 use ttx_bpf_event::{
@@ -108,6 +110,9 @@ static USER_SLICE: u64 = 0;
 /// [`LEVEL_PIPES`]; 0, only `ttx shell` sessions, which the kernel takes no part in).
 #[map]
 static SETTINGS: Array<u64> = Array::with_max_entries(1, 0);
+/// Set once when a privacy mark fails. Pinned with the marks across upgrades.
+#[map]
+static PRIVACY_STOP: Array<u32> = Array::with_max_entries(1, 0);
 /// Every terminal's output.
 const LEVEL_PTYS: u64 = 1;
 /// That, and what commands without a terminal are started with and write.
@@ -115,13 +120,37 @@ const LEVEL_PIPES: u64 = 2;
 
 #[inline(always)]
 fn level() -> u64 {
+    if privacy_stopped() {
+        return 0;
+    }
     SETTINGS.get(0).copied().unwrap_or(0)
+}
+
+/// Whether publishing any host evidence would be unsafe.
+#[inline(always)]
+fn privacy_stopped() -> bool {
+    PRIVACY_STOP
+        .get_ptr(0)
+        .is_none_or(|flag| unsafe { read_volatile(flag) } != 0)
+}
+
+/// Stop host capture before the unmarked task or terminal can emit evidence.
+#[inline(always)]
+fn privacy_mark_failed() {
+    // Slot zero already exists in this preallocated array.
+    let _ = PRIVACY_STOP.set(0, 1, 0);
+    stat(STAT_PRIVATE_FULL);
 }
 
 #[unsafe(no_mangle)]
 static OFF_TASK_SIGNAL: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_TASK_EXIT_CODE: u32 = 0;
+/// Zero on kernels whose scheduler exit tracepoint has no group-dead flag.
+#[unsafe(no_mangle)]
+static OFF_EXIT_GROUP_DEAD: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SIGNAL_LIVE: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_SIG_PIDS: u32 = 0;
 #[unsafe(no_mangle)]
@@ -307,7 +336,7 @@ static OUT: RingBuf = RingBuf::with_byte_size(16 << 20, 0);
 /// process it starts, which inherits the entry as it is made. Full, a command's output is
 /// not followed (counted).
 #[map]
-static CMD_OF: HashMap<u32, OutCmd> = HashMap::with_max_entries(65536, 0);
+static CMD_OF: HashMap<u32, OutCmd> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
 /// pid_tgid -> the file a `sendfile` or `copy_file_range` in flight copies to, by way of the
 /// task's own pipe: what is spliced into that pipe is bound for it.
@@ -323,10 +352,14 @@ static SPLICE_AT: HashMap<u64, [u32; 2]> = HashMap::with_max_entries(4096, 0);
 /// Buffers of one splice looked at.
 const SPLICE_BUFS: u32 = 16;
 
-/// Each followed destination's budget, by (cid, slot). Least recently used goes first, so a
-/// budget whose command's end was never seen cannot fill it.
+/// Each live destination's budget, by (cid, slot). RCU keeps a value that
+/// a probe has looked up alive until that probe returns.
 #[map]
-static OUT_BUDGET: LruHashMap<[u64; 2], OutBudget> = LruHashMap::with_max_entries(16384, 0);
+static OUT_BUDGET: HashMap<[u64; 2], OutBudget> =
+    HashMap::with_max_entries(16384, BPF_F_NO_PREALLOC);
+/// A single exit witness per group on kernels without the tracepoint's group-dead flag.
+#[map]
+static EXITED_GROUPS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
 /// Bytes a destination may send at once, and after that at a rate: about a MiB a second
 /// for a command's first ten minutes ([`RATE_SHIFT`]), then about 15 KiB a second.
@@ -435,6 +468,7 @@ pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
         }
         // Each buffer's head, up to a chunk, at its place in the stream: the rest is a gap.
         let (mut at, mut left) = (out.offset, out.n);
+        let mut sent = 0;
         for i in 0..OUT_IOVECS {
             if i >= vlen || left == 0 {
                 break;
@@ -442,14 +476,18 @@ pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
             let iov = (vec + i * 16) as usize as *const u64;
             let base = unsafe { bpf_probe_read_user(iov) }.unwrap_or(0);
             let len = unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }.unwrap_or(0);
-            let take = len.min(left).min(LARGE as u64);
-            if base != 0 && take > 0 {
-                send_one(&out, base as usize as *const u8, at, take as u32, true);
+            let written = len.min(left);
+            let take = written.min(LARGE as u64);
+            if base != 0
+                && take > 0
+                && send_one(&out, base as usize as *const u8, at, take as u32, true)
+            {
+                sent += take;
             }
-            add_stat(STAT_OUT_LOST_BYTES, len.min(left) - take);
-            at += len;
-            left = left.saturating_sub(len.min(left));
+            at += written;
+            left -= written;
         }
+        add_stat(STAT_OUT_LOST_BYTES, out.n - sent);
     }
     0
 }
@@ -495,6 +533,9 @@ fn followed(fd: u32, ret: u64) -> Option<Out> {
 /// [`followed`], for the open file written.
 #[inline(always)]
 fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
+    if privacy_stopped() {
+        return None;
+    }
     let slot: usize = if file != 0 && file == cmd.files[0] {
         0
     } else if file != 0 && file == cmd.files[1] {
@@ -511,27 +552,30 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
     }
     let budget = OUT_BUDGET.get_ptr_mut(&[cmd.cid, slot as u64])?;
     let now = unsafe { bpf_ktime_get_ns() };
-    // SAFETY: the map value is valid for this program's run; a racing writer can only
-    // make the counts a write or two off.
+    // SAFETY: the map value lives for this probe. Both shared fields are accessed atomically.
     let (offset, n) = unsafe {
-        let b = &mut *budget;
-        // Not atomic (BPF here has no fetch-and-add): two writers at the same instant can be
-        // given one place, which the daemon sees and sets apart.
-        let offset = b.seen;
-        b.seen += ret;
-        let shift = if now.saturating_sub(cmd.cid) < SLOW_AFTER_NS {
-            RATE_SHIFT
+        let offset = fetch_add(&raw mut (*budget).seen, ret);
+        let busy = &raw mut (*budget).busy;
+        let n = if try_lock(busy) {
+            let shift = if now.saturating_sub(cmd.cid) < SLOW_AFTER_NS {
+                RATE_SHIFT
+            } else {
+                SLOW_SHIFT
+            };
+            let tokens = ((*budget).tokens + (now.saturating_sub((*budget).last_ns) >> shift))
+                .min(OUT_BURST);
+            let n = ret
+                .min(tokens)
+                .min(OUT_CHUNKS as u64 * LARGE as u64)
+                .min(OUT_CEILING.saturating_sub((*budget).sent));
+            (*budget).last_ns = now.max((*budget).last_ns);
+            (*budget).tokens = tokens - n;
+            (*budget).sent += n;
+            unlock(busy);
+            n
         } else {
-            SLOW_SHIFT
+            0
         };
-        b.tokens = (b.tokens + (now.saturating_sub(b.last_ns) >> shift)).min(OUT_BURST);
-        b.last_ns = now;
-        let mut n = ret.min(b.tokens).min(OUT_CHUNKS as u64 * LARGE as u64);
-        if b.sent >= OUT_CEILING {
-            n = 0;
-        }
-        b.tokens -= n;
-        b.sent += n;
         (offset, n)
     };
     if n < ret {
@@ -545,6 +589,52 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
         offset,
         n,
     })
+}
+
+/// Atomically reserve bytes on a live, aligned map value and return the old position.
+#[inline(always)]
+unsafe fn fetch_add(word: *mut u64, mut value: u64) -> u64 {
+    // SAFETY: the caller supplies a live, aligned u64 in a map value.
+    unsafe {
+        asm!(
+            "{value} = atomic_fetch_add((u64 *)({word} + 0), {value})",
+            word = in(reg) word,
+            value = inout(reg) value,
+            options(nostack),
+        );
+    }
+    value
+}
+
+/// Try once to acquire the budget guard. A probe never waits for another CPU.
+#[inline(always)]
+unsafe fn try_lock(word: *mut u64) -> bool {
+    let previous: u64;
+    // SAFETY: the caller supplies a live, aligned u64 in a map value.
+    unsafe {
+        asm!(
+            "r0 = cmpxchg_64({word} + 0, r0, {locked})",
+            word = in(reg) word,
+            locked = in(reg) 1u64,
+            inout("r0") 0u64 => previous,
+            options(nostack),
+        );
+    }
+    previous == 0
+}
+
+/// Release the budget guard, publishing the fields updated while holding it.
+#[inline(always)]
+unsafe fn unlock(word: *mut u64) {
+    // SAFETY: the caller owns this guard and supplies its live, aligned map word.
+    unsafe {
+        asm!(
+            "{unlocked} = xchg_64({word} + 0, {unlocked})",
+            word = in(reg) word,
+            unlocked = inout(reg) 0u64 => _,
+            options(nostack),
+        );
+    }
 }
 
 /// Send `n` bytes from `buf` as up to [`OUT_CHUNKS`] chunks, the first at `offset`.
@@ -849,6 +939,7 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
         return;
     }
     let budget = OutBudget {
+        busy: zero,
         tokens: OUT_BURST,
         last_ns: ts_ns,
         seen: zero,
@@ -856,6 +947,9 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
     };
     let ok_out = out.0 != 0 && OUT_BUDGET.insert(&[cid, 0], &budget, 0).is_ok();
     let ok_err = err.0 != 0 && OUT_BUDGET.insert(&[cid, 1], &budget, 0).is_ok();
+    if (out.0 != 0 && !ok_out) || (err.0 != 0 && !ok_err) {
+        stat(STAT_OUT_UNFOLLOWED);
+    }
     let cmd = OutCmd {
         cid,
         files: [
@@ -867,6 +961,12 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
         reserved: zero as u32,
     };
     if (ok_out || ok_err) && CMD_OF.insert(&tgid, &cmd, 0).is_err() {
+        if ok_out {
+            let _ = OUT_BUDGET.remove(&[cid, 0]);
+        }
+        if ok_err {
+            let _ = OUT_BUDGET.remove(&[cid, 1]);
+        }
         stat(STAT_OUT_UNFOLLOWED);
     }
 }
@@ -887,8 +987,14 @@ fn end_out(tgid: u32) {
             continue;
         }
         let key = [cmd.cid, slot];
-        let seen = unsafe { OUT_BUDGET.get(&key) }.map_or(0, |b| b.seen);
-        let _ = OUT_BUDGET.remove(&key);
+        let Some(budget) = OUT_BUDGET.get_ptr_mut(&key) else {
+            continue;
+        };
+        if OUT_BUDGET.remove(&key).is_err() || level() < LEVEL_PTYS {
+            continue;
+        }
+        // SAFETY: the non-preallocated map value lives for this probe.
+        let seen = unsafe { fetch_add(&raw mut (*budget).seen, 0) };
         let out = Out {
             ts_ns: now,
             cid: cmd.cid,
@@ -1020,7 +1126,9 @@ pub fn on_pty_output(ctx: FExitContext) -> u32 {
     };
     if OUTPUT_WRITES.remove(key).is_ok()
         && accepted > 0
+        && level() >= LEVEL_PTYS
         && UNTRACKED.get_ptr(&meta.tty_ptr).is_none()
+        && !private_task((meta.pid_tgid >> 32) as u32)
     {
         // Short writes can be retried. Record only what reached the master.
         let accepted = (accepted as u64).min(ctx.arg(2));
@@ -1039,14 +1147,15 @@ fn write_meta(tty: *const u8, total: u64, side: Pty) -> Option<Meta> {
 
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     // Untracked: neither direction leaves the kernel.
-    if unsafe { UNTRACKED.get(&(slave as u64)) }.is_some() {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    if unsafe { UNTRACKED.get(&(slave as u64)) }.is_some() || private_task((pid_tgid >> 32) as u32)
+    {
         stat(STAT_UNTRACKED);
         return None;
     }
     // struct winsize opens with ws_row, ws_col (uapi, fixed).
     let winsize: [u16; 2] = kread(slave, off(&OFF_TTY_WINSIZE), [0; 2]);
 
-    let pid_tgid = bpf_get_current_pid_tgid();
     let fd = match unsafe { FDS.get(&pid_tgid) } {
         Some(fd) => {
             stat(STAT_FD_HIT);
@@ -1126,10 +1235,7 @@ macro_rules! meta_init {
         let tainted = private_task(tgid);
         let private =
             matches!($kind, KIND_EXEC | KIND_EXIT) && (private_tty(info.tty_ptr) || tainted);
-        if $kind == KIND_EXEC && private {
-            // Private by its terminal alone until now (the tree's first process execs in
-            // place): by itself from here, for when the terminal hangs up under it.
-            let _ = PRIVATE_TASKS.insert(&tgid, &1, 0);
+        if privacy_stopped() || ($kind == KIND_EXEC && private) {
             None
         } else {
             match $map.reserve::<MetaEvent>(0) {
@@ -1175,13 +1281,9 @@ macro_rules! meta_init {
 
 #[tracepoint(category = "sched", name = "sched_process_exec")]
 pub fn on_exec(_ctx: TracePointContext) -> u32 {
-    // Attached at every level: what it marks is what keeps a level raised again right. At
-    // `pipes` reading the arguments marks the same.
-    let level = level();
-    if level < LEVEL_PIPES {
-        mark_at_exec();
-    }
-    if level < LEVEL_PTYS {
+    // Track privacy even if recording is disabled or the metadata ring is full.
+    mark_at_exec();
+    if level() < LEVEL_PTYS {
         return 0;
     }
     stat(STAT_EXEC);
@@ -1202,10 +1304,13 @@ fn mark_at_exec() {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let tty = current_task_info().tty_ptr;
     if private_tty(tty) && PRIVATE_TASKS.insert(&tgid, &1, 0).is_err() {
-        stat(STAT_PRIVATE_FULL);
+        privacy_mark_failed();
     }
-    if tty != 0 && unsafe { UNTRACKED.get(&tty) }.is_some() {
-        let _ = DARK_TASKS.insert(&tgid, &1, 0);
+    if tty != 0
+        && unsafe { UNTRACKED.get(&tty) }.is_some()
+        && DARK_TASKS.insert(&tgid, &1, 0).is_err()
+    {
+        privacy_mark_failed();
     }
 }
 
@@ -1232,7 +1337,9 @@ fn arguments(ts_ns: u64) {
     // Begun under a dark terminal, at any remove, or on one now: not read, and from here
     // marked for what it goes on to start.
     if info.tty_ptr != 0 && unsafe { UNTRACKED.get(&info.tty_ptr) }.is_some() {
-        let _ = DARK_TASKS.insert(&tgid, &1, 0);
+        if DARK_TASKS.insert(&tgid, &1, 0).is_err() {
+            privacy_mark_failed();
+        }
         return;
     }
     if unsafe { DARK_TASKS.get(&tgid) }.is_some() {
@@ -1377,21 +1484,59 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
 }
 
 #[tracepoint(category = "sched", name = "sched_process_exit")]
-pub fn on_exit(_ctx: TracePointContext) -> u32 {
-    // Fires per thread; only the group leader's exit ends the process.
+pub fn on_exit(ctx: TracePointContext) -> u32 {
     let pid_tgid = bpf_get_current_pid_tgid();
-    if pid_tgid as u32 != (pid_tgid >> 32) as u32 {
+    let tgid = (pid_tgid >> 32) as u32;
+    let leader_exiting = pid_tgid as u32 == tgid;
+    if !group_exited(&ctx, tgid) {
         return 0;
     }
+    end_out(tgid);
     stat(STAT_EXIT);
-    end_out((pid_tgid >> 32) as u32);
     if level() < LEVEL_PTYS {
         return 0;
     }
-    if let Some((entry, _slot)) = meta_init!(META, KIND_EXIT) {
+    if let Some((entry, slot)) = meta_init!(META, KIND_EXIT) {
+        if !leader_exiting {
+            let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+            let leader: u64 = kread(task, off(&OFF_TASK_GROUP_LEADER), 0);
+            let code = kread(leader as usize as *const u8, off(&OFF_TASK_EXIT_CODE), 0);
+            // SAFETY: these fields are in the reserved event and belong to the group leader.
+            unsafe {
+                (&raw mut (*slot).pid).write(tgid);
+                (&raw mut (*slot).exit_code).write(code);
+            }
+        }
         entry.submit(0);
     }
     0
+}
+
+/// Determine group completion once, even if old kernels expose only a per-thread event.
+#[inline(always)]
+fn group_exited(ctx: &TracePointContext, tgid: u32) -> bool {
+    let group_dead = off(&OFF_EXIT_GROUP_DEAD);
+    if group_dead != 0 {
+        // SAFETY: userspace resolved the flag's byte offset in this tracepoint's BTF.
+        return unsafe { ctx.read_at::<u8>(group_dead) }.is_ok_and(|value| value != 0);
+    }
+    // do_exit decrements signal.live before emitting sched_process_exit. More than
+    // one departing thread can observe zero, but only one can insert the witness.
+    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let signal: u64 = kread(task, off(&OFF_TASK_SIGNAL), 0);
+    if kread(signal as usize as *const u8, off(&OFF_SIGNAL_LIVE), 1i32) != 0 {
+        return false;
+    }
+    if EXITED_GROUPS
+        .insert(&tgid, &1, u64::from(BPF_NOEXIST))
+        .is_ok()
+    {
+        return true;
+    }
+    if EXITED_GROUPS.get_ptr(&tgid).is_none() {
+        stat(STAT_META_DROP);
+    }
+    false
 }
 
 // void release_task(struct task_struct *p)
@@ -1404,6 +1549,8 @@ pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
     let task: *const u8 = ctx.arg(0);
     let tgid: u32 = kread(task, off(&OFF_TASK_TGID), 0u32);
     if tgid != 0 && kread(task, off(&OFF_TASK_PID), 0u32) == tgid {
+        end_out(tgid);
+        let _ = EXITED_GROUPS.remove(&tgid);
         let _ = PRIVATE_TASKS.remove(&tgid);
         let _ = DARK_TASKS.remove(&tgid);
         let _ = CMD_OF.remove(&tgid);
@@ -1426,7 +1573,7 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
     let tty = current_task_info().tty_ptr;
     if private_task(tgid) || private_tty(tty) {
         if PRIVATE_TASKS.insert(&made, &1, 0).is_err() {
-            stat(STAT_PRIVATE_FULL);
+            privacy_mark_failed();
         }
     } else if made != tgid {
         // A mark left by an earlier process of this number (its reaping went unseen while the
@@ -1439,7 +1586,7 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
         || (tty != 0 && unsafe { UNTRACKED.get(&tty) }.is_some())
     {
         if DARK_TASKS.insert(&made, &1, 0).is_err() {
-            stat(STAT_PRIVATE_FULL);
+            privacy_mark_failed();
         }
     } else if made != tgid {
         let _ = DARK_TASKS.remove(&made);
@@ -1561,10 +1708,17 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
     let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
     // Told to the daemon in the event (`ret` 1), ordered with it: the
     // kernel's decision, not one the daemon remakes from its own model.
-    let is_private = private_tty(slave as u64)
-        || (((parent_tty != 0 && private_tty(parent_tty))
-            || private_task((bpf_get_current_pid_tgid() >> 32) as u32))
-            && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_ok());
+    let already_private = private_tty(slave as u64);
+    let inherits_privacy =
+        private_tty(parent_tty) || private_task((bpf_get_current_pid_tgid() >> 32) as u32);
+    if inherits_privacy
+        && !already_private
+        && UNTRACKED.insert(&(slave as u64), &PRIVATE, 0).is_err()
+    {
+        privacy_mark_failed();
+        return 0;
+    }
+    let is_private = already_private || inherits_privacy;
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     if let Some((entry, slot)) = meta_init!(META, KIND_CTTY) {
         unsafe {

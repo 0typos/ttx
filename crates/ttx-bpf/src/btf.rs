@@ -13,16 +13,27 @@ use std::collections::HashMap;
 use std::io;
 
 const MAGIC: u16 = 0xeb9f;
+const HEADER_LEN: usize = 24;
+const TYPE_LEN: usize = 12;
 
 const KIND_INT: u32 = 1;
+const KIND_PTR: u32 = 2;
 const KIND_ARRAY: u32 = 3;
 const KIND_STRUCT: u32 = 4;
 const KIND_UNION: u32 = 5;
 const KIND_ENUM: u32 = 6;
+const KIND_FWD: u32 = 7;
+const KIND_TYPEDEF: u32 = 8;
+const KIND_VOLATILE: u32 = 9;
+const KIND_CONST: u32 = 10;
+const KIND_RESTRICT: u32 = 11;
+const KIND_FUNC: u32 = 12;
 const KIND_FUNC_PROTO: u32 = 13;
 const KIND_VAR: u32 = 14;
 const KIND_DATASEC: u32 = 15;
+const KIND_FLOAT: u32 = 16;
 const KIND_DECL_TAG: u32 = 17;
+const KIND_TYPE_TAG: u32 = 18;
 const KIND_ENUM64: u32 = 19;
 
 /// Path to the kernel's own BTF, present when the kernel is built with
@@ -37,6 +48,10 @@ pub enum BtfError {
     BadMagic(u16),
     #[error("BTF truncated at byte {0}")]
     Truncated(usize),
+    #[error("BTF header has invalid length {0}")]
+    HeaderLength(usize),
+    #[error("unsupported BTF kind {kind} at type-section byte {offset}")]
+    UnsupportedKind { kind: u32, offset: usize },
     #[error("struct {0} not in BTF")]
     NoStruct(String),
     #[error("{0}.{1} not in BTF")]
@@ -55,8 +70,23 @@ pub struct Btf {
 }
 
 fn u32_at(b: &[u8], at: usize) -> Result<u32, BtfError> {
-    let s = b.get(at..at + 4).ok_or(BtfError::Truncated(at))?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let bytes = b
+        .get(at..)
+        .and_then(|rest| rest.first_chunk())
+        .ok_or(BtfError::Truncated(at))?;
+    Ok(u32::from_le_bytes(*bytes))
+}
+
+/// Slice a section using the offset and length relative to the header's end.
+fn section(raw: &[u8], header_end: usize, field: usize) -> Result<&[u8], BtfError> {
+    let offset = u32_at(raw, field)? as usize;
+    let len = u32_at(raw, field + 4)? as usize;
+    let start = header_end
+        .checked_add(offset)
+        .ok_or(BtfError::Truncated(header_end))?;
+    raw.get(start..)
+        .and_then(|rest| rest.get(..len))
+        .ok_or(BtfError::Truncated(start))
 }
 
 impl Btf {
@@ -73,16 +103,11 @@ impl Btf {
             return Err(BtfError::BadMagic(magic));
         }
         let hdr_len = u32_at(raw, 4)? as usize;
-        let type_off = u32_at(raw, 8)? as usize;
-        let type_len = u32_at(raw, 12)? as usize;
-        let str_off = u32_at(raw, 16)? as usize;
-        let str_len = u32_at(raw, 20)? as usize;
-        let types = raw
-            .get(hdr_len + type_off..hdr_len + type_off + type_len)
-            .ok_or(BtfError::Truncated(hdr_len + type_off))?;
-        let strings = raw
-            .get(hdr_len + str_off..hdr_len + str_off + str_len)
-            .ok_or(BtfError::Truncated(hdr_len + str_off))?;
+        if hdr_len < HEADER_LEN {
+            return Err(BtfError::HeaderLength(hdr_len));
+        }
+        let types = section(raw, hdr_len, 8)?;
+        let strings = section(raw, hdr_len, 16)?;
         index_types(types, strings)
     }
 
@@ -149,22 +174,34 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
     };
     // Type ids count from 1, in the order the types are laid out.
     let mut id = 0u32;
-    while at + 12 <= types.len() {
+    while at < types.len() {
+        let header = at;
         id += 1;
         let name_off = u32_at(types, at)?;
         let info = u32_at(types, at + 4)?;
-        let kind = (info >> 24) & 0x1f;
-        let vlen = (info & 0xffff) as usize;
+        let size = u32_at(types, at + 8)?;
+        let kind = (info >> 24) & 0x7f;
+        let vlen = (info & 0x00ff_ffff) as usize;
         let kind_flag = info >> 31 == 1;
-        at += 12;
+        at += TYPE_LEN;
         let extra = match kind {
             KIND_INT | KIND_VAR | KIND_DECL_TAG => 4,
             KIND_ARRAY => 12,
             KIND_STRUCT | KIND_UNION => 12 * vlen,
             KIND_ENUM | KIND_FUNC_PROTO => 8 * vlen,
             KIND_DATASEC | KIND_ENUM64 => 12 * vlen,
-            _ => 0,
+            KIND_PTR | KIND_FWD | KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT
+            | KIND_FUNC | KIND_FLOAT | KIND_TYPE_TAG => 0,
+            _ => {
+                return Err(BtfError::UnsupportedKind {
+                    kind,
+                    offset: header,
+                });
+            }
         };
+        if extra > types.len() - at {
+            return Err(BtfError::Truncated(at));
+        }
         if kind == KIND_STRUCT || kind == KIND_UNION {
             let mut members = Vec::with_capacity(vlen);
             for i in 0..vlen {
@@ -184,7 +221,7 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
             if kind == KIND_STRUCT && name_off != 0 {
                 btf.structs
                     .insert(string_at(strings, name_off).to_owned(), id);
-                btf.sizes.insert(id, u32_at(types, at - 4)?);
+                btf.sizes.insert(id, size);
             }
             btf.members.insert(id, members);
         } else if kind == KIND_ENUM && string_at(strings, name_off) == "tty_driver_type" {
@@ -205,6 +242,33 @@ fn index_types(types: &[u8], strings: &[u8]) -> Result<Btf, BtfError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_types_must_be_complete_and_have_a_known_kind() {
+        let mut header = [0; TYPE_LEN];
+        assert!(matches!(
+            index_types(&header[..TYPE_LEN - 1], &[]),
+            Err(BtfError::Truncated(_))
+        ));
+        header[4..8].copy_from_slice(&(KIND_INT << 24).to_le_bytes());
+        assert!(matches!(
+            index_types(&header, &[]),
+            Err(BtfError::Truncated(TYPE_LEN))
+        ));
+        header[4..8].copy_from_slice(&(0x21u32 << 24).to_le_bytes());
+        assert!(matches!(
+            index_types(&header, &[]),
+            Err(BtfError::UnsupportedKind {
+                kind: 0x21,
+                offset: 0
+            })
+        ));
+        header[4..8].copy_from_slice(&((KIND_STRUCT << 24) | 0x10000).to_le_bytes());
+        assert!(matches!(
+            index_types(&header, &[]),
+            Err(BtfError::Truncated(TYPE_LEN))
+        ));
+    }
 
     /// Assemble a one-struct BTF blob by hand so the parser is tested without
     /// a live kernel. `myst` has two u32 members: `index` at byte 4 and

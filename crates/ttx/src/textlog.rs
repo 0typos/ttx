@@ -30,6 +30,7 @@ pub struct TextLog {
     /// How many of this session's final chunks were handled already: the
     /// log opens with a session, and is fed its whole list each time.
     fed: usize,
+    fed_key: Option<ChunkKey>,
     chunks: Vec<(Seen, String)>,
     commands: HashMap<Id, (Command, u32)>,
     submissions: HashMap<Id, Submission>,
@@ -45,18 +46,18 @@ type ChunkKey = ([u8; 16], u64, u32);
 /// A command's opening and closing frame, independent of the text watermark.
 type CommandScreenKey = (([u8; 16], u64), ([u8; 16], u64));
 
-/// Each chunk's key, in order: the chunks cut in one frame are consecutive.
-fn keys(chunks: &[(Seen, String)]) -> Vec<ChunkKey> {
-    let mut out: Vec<ChunkKey> = Vec::with_capacity(chunks.len());
-    for (s, _) in chunks {
-        let (seg, off) = s.to.unwrap_or(([0; 16], 0));
-        let n = match out.last() {
-            Some(&(ps, po, pn)) if (ps, po) == (seg, off) => pn + 1,
-            _ => 0,
-        };
-        out.push((seg, off, n));
-    }
-    out
+/// Count this chunk within its rendering frame, continuing from the previous chunk.
+fn chunk_key(seen: &Seen, previous: Option<ChunkKey>) -> ChunkKey {
+    let (segment, offset) = seen.to.unwrap_or(([0; 16], 0));
+    let ordinal = match previous {
+        Some((prior_segment, prior_offset, prior_ordinal))
+            if (prior_segment, prior_offset) == (segment, offset) =>
+        {
+            prior_ordinal + 1
+        }
+        _ => 0,
+    };
+    (segment, offset, ordinal)
 }
 
 impl TextLog {
@@ -70,6 +71,7 @@ impl TextLog {
             command_screens: HashSet::new(),
             unmatched_alternate_screens: HashMap::new(),
             fed: 0,
+            fed_key: None,
             chunks: Vec::new(),
             commands: HashMap::new(),
             submissions: HashMap::new(),
@@ -138,8 +140,8 @@ impl TextLog {
     /// twice, never missing. Screen snapshots can also be added to older
     /// recordings that already logged their ordinary chunks.
     pub fn chunks(&mut self, chunks: &[(Seen, String)], backfill_only: bool) -> io::Result<()> {
-        let keys = keys(chunks);
-        for ((seen, text), key) in chunks.iter().zip(keys).skip(self.fed) {
+        for (seen, text) in chunks.iter().skip(self.fed) {
+            let key = chunk_key(seen, self.fed_key);
             let command_screen = seen
                 .from
                 .zip(seen.to)
@@ -166,6 +168,7 @@ impl TextLog {
             };
             if skip {
                 self.fed += 1;
+                self.fed_key = Some(key);
                 continue;
             }
             let (mut from_segment, from_offset) =
@@ -195,6 +198,7 @@ impl TextLog {
             }
             self.chunks.push((seen.clone(), text.clone()));
             self.fed += 1;
+            self.fed_key = Some(key);
         }
         Ok(())
     }

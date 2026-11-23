@@ -621,7 +621,9 @@ async fn enrol_finish(
         .zip(part("authenticator"))
         .and_then(|(client, authenticator)| site.enrolled(&name, scope, &client, &authenticator))
         .ok_or_else(|| {
-            refused("that key was not accepted: it must be a hardware key that does not sync")
+            refused(
+                "that credential was not accepted: it must be eligible for use on one device only",
+            )
         })?;
     store.enrol(&key).map_err(|error| {
         refused(if error.kind() == std::io::ErrorKind::AlreadyExists {

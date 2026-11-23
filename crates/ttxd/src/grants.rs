@@ -321,7 +321,7 @@ impl Grants {
         sorted.sort_unstable();
         sorted.dedup();
         let grant = Grant {
-            id: Id::now(),
+            id: Id::try_now().map_err(|e| format!("no randomness for the grant id: {e}"))?,
             principal: format!("uid{owner_uid}/{name}"),
             bits: sorted.into_iter().collect(),
             proxy,

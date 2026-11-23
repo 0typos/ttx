@@ -7,8 +7,7 @@
 //! with the host entity; nothing needs it yet.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
+use std::io;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,11 +39,18 @@ impl Id {
 
     /// A fresh id for the current wall-clock time.
     pub fn now() -> Id {
+        Self::try_now().expect("operating-system randomness for an id")
+    }
+
+    /// Generate an ID or return the entropy failure to the caller.
+    pub fn try_now() -> io::Result<Id> {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        Id::from_parts(millis, random_u128())
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+        Ok(Id::from_parts(millis, u128::from_be_bytes(bytes)))
     }
 
     pub fn unix_millis(self) -> u64 {
@@ -66,16 +72,6 @@ impl Id {
     pub fn from_bytes(bytes: [u8; 16]) -> Id {
         Id(u128::from_be_bytes(bytes))
     }
-}
-
-fn random_u128() -> u128 {
-    let mut bytes = [0u8; 16];
-    // /dev/urandom never blocks and is present on every Linux this runs on.
-    // A read failure degrades to a time-only id rather than a panic.
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut bytes);
-    }
-    u128::from_be_bytes(bytes)
 }
 
 impl fmt::Display for Id {

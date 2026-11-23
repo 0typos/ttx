@@ -54,6 +54,7 @@ struct Open {
     log: TextLog,
     seen: Instant,
     text_expired: usize,
+    indexed_prefix: Option<ttx_index::LivePrefix>,
 }
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
@@ -65,6 +66,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let db = data.join("index").join("index.sqlite");
     fs::create_dir_all(data.join("index"))?;
     let mut idx = ingest::open(&db)?;
+    // An older indexer may have left unreferenced chunks. New replacements
+    // reclaim displaced chunks transactionally.
+    idx.vacuum()?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
     let mut host = ingest::HostReader::default();
     let mut watch = Watch::new().ok();
@@ -335,8 +339,9 @@ fn pass(
         }
         None => recordings(data),
     };
+    let owed = db.with_extension("scrub-owed");
     if dirs.is_empty() {
-        return Ok(());
+        return scrub_if_owed(idx, &owed);
     }
     let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
     let uids: Vec<PathBuf> = subdirs(&data.join("owned"));
@@ -346,7 +351,6 @@ fn pass(
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>(),
     );
-    let owed = db.with_extension("scrub-owed");
     for dir in dirs {
         // One terminal must not stop the rest; it is retried next pass.
         match one(data, &dir, host, &owned, &assertions, &owed, idx, open) {
@@ -358,11 +362,16 @@ fn pass(
         }
     }
     open.retain(|_, o| o.seen.elapsed() < IDLE);
-    idx.vacuum()?;
+    idx.prune_live_prefixes();
+    scrub_if_owed(idx, &owed)
+}
+
+/// Retry an interrupted privacy scrub even when no recording directories remain.
+fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
     // Owed until it succeeds: a busy reader only puts it off.
     if owed.exists() {
         idx.scrub()?;
-        fs::remove_file(&owed)?;
+        fs::remove_file(owed)?;
     }
     Ok(())
 }
@@ -554,6 +563,7 @@ fn index_one(
                 log: TextLog::open(text, key),
                 seen: Instant::now(),
                 text_expired,
+                indexed_prefix: None,
             },
         );
     }
@@ -570,6 +580,10 @@ fn index_one(
     let mut ended_log;
     let mut pending = None;
     let finals;
+    let incremental =
+        !ended && expired.is_empty() && text_expired == 0 && !key.starts_with("runs/");
+    let mut prefix = None;
+    let mut indexed = 0;
     let (mut derived, log): (Derived, &mut TextLog) = if ended {
         let o = open.remove(dir).context("open terminal")?;
         let d = o.session.finish(facts)?;
@@ -588,7 +602,18 @@ fn index_one(
         (d, &mut ended_log)
     } else {
         let o = open.get_mut(dir).context("open terminal")?;
-        let d = o.session.snapshot(facts)?;
+        if incremental {
+            let ingested = idx.ingested(key)?;
+            if let Some(previous) = o.indexed_prefix.take()
+                && idx.prefix_is_current(&previous, ingested.as_deref())?
+            {
+                prefix = Some(previous);
+            }
+            indexed = prefix.as_ref().map_or(0, ttx_index::LivePrefix::committed);
+        } else {
+            o.indexed_prefix = None;
+        }
+        let d = o.session.snapshot(facts, indexed)?;
         o.log.chunks(o.session.final_chunks(), false)?;
         pending = o.session.pending_segment();
         finals = o.session.final_chunks().len();
@@ -639,17 +664,18 @@ fn index_one(
         derived.chunks
     };
     // What commands wrote outlives its files: what was logged and is not derived again stays.
-    let derived_piped: HashSet<_> = chunks
-        .iter()
-        .filter(|(seen, _)| seen.kind == ttx_index::PIPED)
-        .map(|(seen, _)| (seen.from, seen.to))
-        .collect();
-    let logged: Vec<_> = log
-        .piped()
-        .filter(|(seen, _)| !derived_piped.contains(&(seen.from, seen.to)))
-        .cloned()
-        .collect();
-    chunks.extend(logged);
+    if key.starts_with("runs/") {
+        let derived_piped: HashSet<_> = chunks
+            .iter()
+            .filter(|(seen, _)| seen.kind == ttx_index::PIPED)
+            .map(|(seen, _)| (seen.from, seen.to))
+            .collect();
+        chunks.extend(
+            log.piped()
+                .filter(|(seen, _)| !derived_piped.contains(&(seen.from, seen.to)))
+                .cloned(),
+        );
+    }
     submissions.extend(derived.submissions);
     commands.extend(derived.commands);
     let all = ingest::asserted(
@@ -661,8 +687,15 @@ fn index_one(
         },
         asserts,
     );
-    idx.replace(key, source, &all)
-        .with_context(|| format!("index terminal {key}"))?;
+    if incremental {
+        let next = idx
+            .replace_live(key, source, &all, prefix.as_ref(), finals - indexed)
+            .with_context(|| format!("index tail for terminal {key}"))?;
+        open.get_mut(dir).context("open terminal")?.indexed_prefix = Some(next);
+    } else {
+        idx.replace(key, source, &all)
+            .with_context(|| format!("index terminal {key}"))?;
+    }
     Ok(())
 }
 

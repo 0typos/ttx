@@ -165,7 +165,11 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
         {
             continue;
         }
-        let Ok(dir) = open_at(spool, Path::new(&entry.file_name()), libc::O_DIRECTORY) else {
+        let Ok(dir) = open_at(
+            spool,
+            Path::new(&entry.file_name()),
+            rustix::fs::OFlags::DIRECTORY,
+        ) else {
             done.refuse(format!("{terminal}: not a directory"));
             continue;
         };
@@ -197,7 +201,7 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
                 done.refuse(format!("uid {uid} is at its file cap"));
                 return Ok(done);
             }
-            let opened = open_at(&dir, Path::new(fname), libc::O_NONBLOCK);
+            let opened = open_at(&dir, Path::new(fname), rustix::fs::OFlags::NONBLOCK);
             match opened.and_then(|f| append_growth(f, &to, uid, budget.min(room))) {
                 Ok(n) => {
                     done.bytes += n;
@@ -254,23 +258,10 @@ fn append_growth(mut src: File, to: &Path, uid: u32, budget: u64) -> io::Result<
 
 /// Open `name` read-only, relative to `parent`, never following
 /// a symlink in its last component; `extra` adds flags (O_DIRECTORY).
-fn open_at(parent: &File, name: &Path, extra: i32) -> io::Result<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(name.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // SAFETY: openat with a valid dir fd and a C string.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | extra,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a fresh descriptor openat returned.
-    Ok(unsafe { File::from_raw_fd(fd) })
+fn open_at(parent: &File, name: &Path, extra: rustix::fs::OFlags) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | extra;
+    Ok(File::from(openat(parent, name, flags, Mode::empty())?))
 }
 
 /// The path naming an open file (`/proc/self/fd/N`): it resolves to that

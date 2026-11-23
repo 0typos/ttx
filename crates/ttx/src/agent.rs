@@ -65,7 +65,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     // each of them.
     let (master, slave) = openpty(outer.as_ref(), &size)?;
     let index = pts_index(&master)?;
-    let id = Id::now();
+    let id = Id::try_now()?;
     let env = env(id)?;
     let (segment, mut delivery) = open_spool(id)?;
     let wake = Wake::install()?;

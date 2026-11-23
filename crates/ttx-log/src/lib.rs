@@ -31,6 +31,8 @@ const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;
 pub(crate) const HEADER_LEN: u64 = 6 + 2 + 16;
 const FRAME_PREFIX_LEN: usize = 8;
+/// Maximum decoded size of a v1 frame. Segments normally rotate at this size.
+const MAX_FRAME_LEN: u32 = 64 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
@@ -44,6 +46,8 @@ pub enum ReadError {
     Truncated { offset: u64 },
     #[error("frame at byte {offset} failed its checksum")]
     Corrupt { offset: u64 },
+    #[error("frame at byte {offset} declares {length} bytes, past the {MAX_FRAME_LEN}-byte limit")]
+    Oversized { offset: u64, length: u32 },
 }
 
 #[derive(Debug)]
@@ -86,7 +90,11 @@ impl Writer {
 
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
         let len = u32::try_from(payload.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds u32 length"))?;
+            .ok()
+            .filter(|&len| len <= MAX_FRAME_LEN)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds size limit")
+            })?;
         self.file.write_all(&len.to_le_bytes())?;
         self.file.write_all(&crc32c(payload).to_le_bytes())?;
         self.file.write_all(payload)?;
@@ -141,15 +149,7 @@ impl Reader {
 
     /// Read only bytes below an earlier snapshot's end offset.
     pub fn open_bounded(path: &Path, end: u64) -> Result<Reader, ReadError> {
-        let mut file = BufReader::new(File::open(path)?);
-        let stream = read_header(&mut (&mut file).take(end))?;
-        Ok(Reader {
-            stream,
-            file,
-            offset: HEADER_LEN,
-            end,
-            done: false,
-        })
+        Self::open_bounded_at(path, HEADER_LEN, end)
     }
 
     /// Opens a segment and begins reading at `offset`, which must be a frame
@@ -157,15 +157,22 @@ impl Reader {
     /// surfaces as a checksum or truncation error on the next frame, never as
     /// a wrong read. Offsets below the header are clamped to the first frame.
     pub fn open_at(path: &Path, offset: u64) -> Result<Reader, ReadError> {
+        Self::open_bounded_at(path, offset, u64::MAX)
+    }
+
+    /// Read from a frame checkpoint up to an earlier snapshot's end.
+    pub fn open_bounded_at(path: &Path, offset: u64, end: u64) -> Result<Reader, ReadError> {
         let mut file = BufReader::new(File::open(path)?);
-        let stream = read_header(&mut file)?;
+        let stream = read_header(&mut (&mut file).take(end))?;
         let offset = offset.max(HEADER_LEN);
-        file.seek(SeekFrom::Start(offset))?;
+        if offset != HEADER_LEN {
+            file.seek(SeekFrom::Start(offset))?;
+        }
         Ok(Reader {
             stream,
             file,
             offset,
-            end: u64::MAX,
+            end,
             done: false,
         })
     }
@@ -197,9 +204,14 @@ impl Reader {
                 return self.stop(truncated(error, frame_start));
             }
         }
-        let len = u64::from(u32::from_le_bytes([
-            prefix[0], prefix[1], prefix[2], prefix[3],
-        ]));
+        let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+        if len > MAX_FRAME_LEN {
+            return self.stop(ReadError::Oversized {
+                offset: frame_start,
+                length: len,
+            });
+        }
+        let len = u64::from(len);
         let expected = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
         let mut payload = Vec::new();
         if let Err(error) = snapshot.take(len).read_to_end(&mut payload) {
@@ -333,6 +345,24 @@ mod tests {
             payloads,
             frames.iter().map(|f| f.to_vec()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn oversized_frames_are_rejected_before_reading_the_body() {
+        let dir = tempfile::tempdir().expect("temporary segment");
+        let path = dir.path().join("oversized.seg");
+        let mut segment = File::create(&path).expect("create segment");
+        segment
+            .write_all(&Writer::header(Id::from_u128(1)))
+            .expect("header");
+        segment
+            .write_all(&(MAX_FRAME_LEN + 1).to_le_bytes())
+            .expect("length");
+        segment.write_all(&0u32.to_le_bytes()).expect("checksum");
+        assert!(matches!(
+            Reader::open(&path).expect("open").next(),
+            Some(Err(ReadError::Oversized { offset: HEADER_LEN, length })) if length == MAX_FRAME_LEN + 1
+        ));
     }
 
     #[test]

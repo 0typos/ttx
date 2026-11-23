@@ -19,6 +19,9 @@ mod ffi {
 /// scrollback, and scrollback is harvested and cleared after every slice,
 /// so this bounds the emulator's memory.
 const SLICE: usize = 4096;
+/// The maximum emulator grid and the maximum uncommitted wrapped line.
+const MAX_CELLS: u32 = 1 << 20;
+const MAX_CARRY: usize = 64 << 10;
 /// Leaving the alternate screen: DECSET 1049, 1047, and 47 resets.
 const ALT_LEAVE: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
 /// CAN aborts any sequence in progress, so a stream cut mid-sequence can be
@@ -41,13 +44,26 @@ fn check(call: &'static str, code: ffi::GhosttyResult) -> Result<(), Error> {
     if code == ffi::GHOSTTY_SUCCESS {
         Ok(())
     } else {
-        Err(Error { call, code })
+        Err(Error::Ghostty { call, code })
     }
+}
+
+/// Check the screen allocation before creating or resizing the emulator.
+fn grid_size(cols: u16, rows: u16) -> Result<(u16, u16), Error> {
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    if u32::from(cols) * u32::from(rows) > MAX_CELLS {
+        return Err(Error::GridLimit {
+            cols,
+            rows,
+            max_cells: MAX_CELLS,
+        });
+    }
+    Ok((cols, rows))
 }
 
 impl Ghostty {
     pub fn new(cols: u16, rows: u16) -> Result<Ghostty, Error> {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = grid_size(cols, rows)?;
         let mut term: ffi::GhosttyTerminal = std::ptr::null_mut();
         // SAFETY: NULL selects the default allocator; term is a valid out
         // pointer.
@@ -126,6 +142,16 @@ impl Ghostty {
             self.carry = text.split_off(at);
         }
         push(out, Kind::Committed, &text);
+        // A single wrapped logical line can be longer than any screen. Commit it in
+        // fixed-size pieces while retaining the live tail for the next harvest.
+        while self.carry.len() > MAX_CARRY {
+            let mut boundary = MAX_CARRY;
+            while !self.carry.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            push(out, Kind::Committed, &self.carry[..boundary]);
+            self.carry.drain(..boundary);
+        }
         Ok(())
     }
 
@@ -291,7 +317,7 @@ impl Render for Ghostty {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = grid_size(cols, rows)?;
         // SAFETY: valid handle.
         check("ghostty_terminal_resize", unsafe {
             ffi::ghostty_terminal_resize(self.term, cols, rows, 1, 1)
@@ -363,6 +389,40 @@ impl Drop for Ghostty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_over_budget_grid_is_refused_before_ffi() {
+        assert!(matches!(
+            Ghostty::new(u16::MAX, u16::MAX),
+            Err(Error::GridLimit { .. })
+        ));
+        let mut renderer = Ghostty::new(80, 24).expect("terminal");
+        assert!(matches!(
+            renderer.resize(u16::MAX, u16::MAX),
+            Err(Error::GridLimit { .. })
+        ));
+        renderer
+            .feed(b"still usable", &mut Vec::new())
+            .expect("valid screen remains");
+    }
+
+    #[test]
+    fn a_wrapped_line_keeps_its_text_with_bounded_uncommitted_carry() {
+        let mut renderer = Ghostty::new(80, 4).expect("terminal");
+        let line = "x".repeat(MAX_CARRY * 2 + 100);
+        let mut text = Vec::new();
+        renderer
+            .feed(line.as_bytes(), &mut text)
+            .expect("write long line");
+        assert!(renderer.carry.len() <= MAX_CARRY);
+        renderer.finish(&mut text).expect("finish long line");
+        assert_eq!(
+            text.into_iter()
+                .map(|record| record.text)
+                .collect::<String>(),
+            line
+        );
+    }
 
     fn render(cols: u16, rows: u16, bytes: &[u8]) -> Vec<Text> {
         let mut g = Ghostty::new(cols, rows).expect("new");

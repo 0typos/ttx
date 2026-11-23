@@ -197,7 +197,7 @@ impl Rotating {
     }
 
     fn start(&mut self) -> io::Result<()> {
-        let now = Id::now();
+        let now = Id::try_now()?;
         let id = match self.last_id {
             Some(last) if now <= last => {
                 let next = last

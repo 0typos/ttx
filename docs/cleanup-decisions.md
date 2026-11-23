@@ -1,0 +1,31 @@
+# Cleanup decisions
+
+This log records decisions made on the cleanup branch and questions deferred during implementation.
+
+| Question | Decision |
+|---|---|
+| What happens when the saved capture settings cannot be read? | Start in shells-only mode with observed typing off and report a health notice. Only a missing settings file uses startup flags. Keep the unreadable file available for diagnosis. |
+| When may host capture resume after a failed privacy mark? | Keep a kernel stop flag alongside the pinned privacy maps. A daemon restart or replacement preserves it. A host restart clears it with the private process lifetimes. |
+| Which ring bytes are part of the contract? | Preserve existing record representations and versions. Restrict safe decoding to event types whose fields accept every bit pattern. |
+| Should the BTF reader use RawSocketLabs bitsandbytes? | Keep checked native reads. An independent dependency review found that the codec would replace a few fixed reads while leaving section bounds, traversal, and offset diagnostics in ttx. Preserve extended header offsets and reject unknown kinds explicitly. |
+| How should old oversized data be handled? | Bound each log frame to 64 MiB on read and write, using the existing rotation budget. Larger legacy frames report an explicit error. Leave the segment format and stored files intact. |
+| How much terminal state should the renderer retain? | Limit the grid to 1,048,576 cells. Commit long wrapped lines in UTF-8-safe pieces so at most 64 KiB remains in the uncommitted prefix. Raw replay remains independent of the renderer. |
+| What should a rollback do with a newer index? | Refuse to write it. Rebuild supported older derived schemas in a transaction, preserving same-version additive repair. |
+| How do concurrent writers reserve output offsets? | Use BPF atomic fetch-add for the offset and a nonblocking guard for the rate limiter. Report contended writes as gaps. Use a bounded non-preallocated map to preserve the lifetime of a value already held by a probe. |
+| How do older kernels signal thread-group exit? | Read the group's live-thread count after the scheduler exit event has decremented it, then claim one exit witness. Current kernels supply a group-dead flag directly. Reaping always frees any remaining owned budget. |
+| Which dependencies are justified? | Use existing lockfile versions of `rustix` for descriptor-relative opens and `getrandom` for fallible recording IDs. Keep the existing ID encoding and binary formats. |
+| What can the index retain between passes? | Keep confirmed text reference rows for active, unexpired terminal sessions. Rebuild after expiry, closure, a scrub, another writer, or loss of the in-memory cursor. Recompute command metadata against the existing assertion and journal rules. |
+| How should a published hardware-key claim be worded? | Describe the actual backup-eligibility check and browser request for an external authenticator. Preserve approval, access scopes, and existing key enrollment. |
+| Which files get the first function-review pass? | Start with production function bodies in Rust files changed on this branch, as the fn-review skill defaults to the diff from trunk when no file scope is named. Exclude tests, generated files, and vendored code. |
+
+## Validation
+
+- An isolated KVM guest using Linux 7.3.3 loaded the probes and persisted observed PTY output. A second boot persisted output from a worker after its group leader exited. Direct injection of the privacy stop flag suppressed publication and survived pinned restart. The tests did not inject a failure into the kernel's marking helpers.
+- A release-build SQLite comparison ran 20 single-chunk updates over 10,000 existing chunks on each path. Median update time was 52.5 ms for the full-replacement path and 0.26 ms for the tail path. Process writes fell from 22.1 MB to 4.8 MB. This measures the index API on synthetic text; end-to-end indexing still includes rendering and command metadata work.
+
+## Deferred questions
+
+- Which kernel versions and architectures must be in the privileged acceptance matrix? Use the installed kernel for development evidence and record each additional target actually tested.
+- Should unpinned capture persist failures across a daemon restart? Treat it as an isolated development mode. A restart discards its maps, including privacy state. Production uses pinned capture.
+- Which workloads and thresholds should gate release performance? Separate SQLite CPU and write amplification from privileged end-to-end capture latency and loss. Keep the drain and checksum changes behind measured evidence.
+- Is attested hardware provenance a dashboard requirement? Current enrollment checks credential properties. A policy and migration for existing keys require a separate decision.

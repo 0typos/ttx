@@ -8,11 +8,15 @@
 //! text, replaced per terminal with it, so a search hit can name the
 //! command it came from.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
+};
 use ttx_id::Id;
 use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
 
@@ -31,6 +35,10 @@ pub enum Error {
     CommandJournalUnavailable,
     #[error("command history changed or the cursor expired; resync before subscribing")]
     CommandCursorExpired,
+    #[error("index schema {found} is newer than the supported schema {supported}")]
+    NewerSchema { found: i64, supported: i64 },
+    #[error("the live recording's indexed prefix changed")]
+    LivePrefixChanged,
 }
 
 const SCHEMA_VERSION: i64 = 7;
@@ -153,6 +161,7 @@ pub struct Hit {
 
 pub struct Index {
     conn: Connection,
+    live_prefixes: HashMap<String, Weak<()>>,
 }
 
 /// The source of a terminal deleted by its owner.
@@ -247,11 +256,60 @@ fn sql_u64(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// Refuse to reset an index written by a newer binary.
+fn check_schema_version(version: i64) -> Result<(), Error> {
+    if version > SCHEMA_VERSION {
+        return Err(Error::NewerSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+/// Remove only the chunks displaced by this transaction that lost their last reference.
+fn reclaim_displaced(tx: &Transaction<'_>) -> Result<(), Error> {
+    const ORPHANS: &str = "SELECT chunk FROM temp.displaced_chunks AS displaced
+        WHERE NOT EXISTS (SELECT 1 FROM chunk_refs WHERE chunk = displaced.chunk)";
+    tx.execute(
+        &format!(
+            "INSERT INTO text_fts(text_fts, rowid, text)
+                  SELECT 'delete', id, text FROM text_chunks WHERE id IN ({ORPHANS})"
+        ),
+        [],
+    )?;
+    tx.execute(
+        &format!("DELETE FROM text_chunks WHERE id IN ({ORPHANS})"),
+        [],
+    )?;
+    tx.execute("DELETE FROM temp.displaced_chunks", [])?;
+    Ok(())
+}
+
+/// A committed text prefix from an earlier live index snapshot.
+pub struct LivePrefix {
+    terminal: String,
+    source: String,
+    last_ref: i64,
+    committed: usize,
+    revision: Arc<()>,
+    data_version: i64,
+}
+
+impl LivePrefix {
+    /// The number of text chunks that the index already holds.
+    pub fn committed(&self) -> usize {
+        self.committed
+    }
+}
+
 impl Index {
     pub fn open(path: &Path) -> Result<Index, Error> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Two indexers at once wait for each other instead of failing.
         conn.busy_timeout(Duration::from_secs(30))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        check_schema_version(version)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         // Deleted text is overwritten, not left in free pages.
@@ -260,9 +318,11 @@ impl Index {
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         // The index is derived: an older layout is dropped and rebuilt by
         // the next `ttx index`, never migrated.
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
-            conn.execute_batch(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        check_schema_version(version)?;
+        if version < SCHEMA_VERSION {
+            tx.execute_batch(
                 "DROP TABLE IF EXISTS text_fts; DROP TABLE IF EXISTS chunk_refs;
                  DROP TABLE IF EXISTS text_chunks; DROP TABLE IF EXISTS commands;
                  DROP TABLE IF EXISTS command_output_bounds;
@@ -270,11 +330,44 @@ impl Index {
                  DROP TABLE IF EXISTS command_cursor_key;
                  DROP TABLE IF EXISTS submissions; DROP TABLE IF EXISTS ingested;",
             )?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        conn.execute_batch(SCHEMA)?;
-        journal::open(&conn)?;
-        Ok(Index { conn })
+        tx.execute_batch(SCHEMA)?;
+        journal::open(&tx)?;
+        tx.execute_batch("CREATE TEMP TABLE displaced_chunks (chunk INTEGER PRIMARY KEY)")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(Index {
+            conn,
+            live_prefixes: HashMap::new(),
+        })
+    }
+
+    /// Check a prefix before deriving just its remaining text. A different
+    /// writer or a scrub can renumber the SQLite rowids behind the cursor.
+    pub fn prefix_is_current(
+        &self,
+        prefix: &LivePrefix,
+        source: Option<&str>,
+    ) -> Result<bool, Error> {
+        let version = self
+            .conn
+            .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+        Ok(self.knows_prefix(prefix)
+            && version == prefix.data_version
+            && source == Some(prefix.source.as_str()))
+    }
+
+    /// Forget cursors whose indexing sessions have ended or gone idle.
+    pub fn prune_live_prefixes(&mut self) {
+        self.live_prefixes
+            .retain(|_, revision| revision.strong_count() != 0);
+    }
+
+    /// Check that the token comes from the latest replacement on this connection.
+    fn knows_prefix(&self, prefix: &LivePrefix) -> bool {
+        self.live_prefixes
+            .get(&prefix.terminal)
+            .is_some_and(|revision| Weak::ptr_eq(revision, &Arc::downgrade(&prefix.revision)))
     }
 
     /// A word that differs whenever the command journal has moved: its
@@ -302,14 +395,87 @@ impl Index {
             .map_err(Error::from)
     }
 
-    /// Replace everything recorded for `terminal` atomically. Chunks no
-    /// reference points to any more stay until [`Index::vacuum`].
+    /// Replace everything recorded for `terminal` and reclaim its orphaned chunks atomically.
     pub fn replace(&mut self, terminal: &str, source: &str, d: &Derived) -> Result<(), Error> {
+        self.replace_from(terminal, source, d, None, 0)?;
+        self.live_prefixes.remove(terminal);
+        Ok(())
+    }
+
+    /// Replace a live text tail and keep its previously confirmed prefix. The first
+    /// `new_committed` text chunks in `d` become part of the confirmed prefix.
+    pub fn replace_live(
+        &mut self,
+        terminal: &str,
+        source: &str,
+        d: &Derived,
+        prefix: Option<&LivePrefix>,
+        new_committed: usize,
+    ) -> Result<LivePrefix, Error> {
+        if prefix.is_some_and(|prefix| !self.knows_prefix(prefix)) {
+            return Err(Error::LivePrefixChanged);
+        }
+        if d.chunks.iter().any(|(seen, _)| seen.terminal != terminal) {
+            return Err(Error::LivePrefixChanged);
+        }
+        let (last_ref, data_version) =
+            self.replace_from(terminal, source, d, prefix, new_committed)?;
+        let revision = Arc::new(());
+        self.live_prefixes
+            .insert(terminal.to_owned(), Arc::downgrade(&revision));
+        Ok(LivePrefix {
+            terminal: terminal.to_owned(),
+            source: source.to_owned(),
+            last_ref,
+            committed: prefix.map_or(0, LivePrefix::committed) + new_committed,
+            revision,
+            data_version,
+        })
+    }
+
+    /// Replace text after an optional live prefix, with complete command metadata.
+    fn replace_from(
+        &mut self,
+        terminal: &str,
+        source: &str,
+        d: &Derived,
+        prefix: Option<&LivePrefix>,
+        new_committed: usize,
+    ) -> Result<(i64, i64), Error> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let data_version =
+            tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+        if let Some(prefix) = prefix {
+            let stored = tx
+                .query_row(
+                    "SELECT source FROM ingested WHERE terminal = ?1",
+                    [terminal],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if prefix.terminal != terminal
+                || stored.as_deref() != Some(prefix.source.as_str())
+                || data_version != prefix.data_version
+            {
+                return Err(Error::LivePrefixChanged);
+            }
+        }
+        if new_committed > d.chunks.len() {
+            return Err(Error::LivePrefixChanged);
+        }
+        let last_ref = prefix.map_or(0, |prefix| prefix.last_ref);
         journal::before_replace(&tx, terminal, source == DELETED)?;
-        tx.execute("DELETE FROM chunk_refs WHERE terminal = ?1", [terminal])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO temp.displaced_chunks
+             SELECT chunk FROM chunk_refs WHERE terminal = ?1 AND rowid > ?2",
+            params![terminal, last_ref],
+        )?;
+        tx.execute(
+            "DELETE FROM chunk_refs WHERE terminal = ?1 AND rowid > ?2",
+            params![terminal, last_ref],
+        )?;
         tx.execute("DELETE FROM commands WHERE terminal = ?1", [terminal])?;
         tx.execute("DELETE FROM submissions WHERE terminal = ?1", [terminal])?;
         for c in &d.commands {
@@ -371,8 +537,8 @@ impl Index {
                 ],
             )?;
         }
-        let chunks = &d.chunks;
-        for (seen, text) in chunks {
+        let mut last_ref = last_ref;
+        for (position, (seen, text)) in d.chunks.iter().enumerate() {
             let hash = blake3::hash(text.as_bytes());
             let hash = hash.as_bytes().as_slice();
             let existing: Option<i64> = tx
@@ -414,6 +580,9 @@ impl Index {
                     range.map(|(_, end)| end.to_vec()),
                 ],
             )?;
+            if position < new_committed {
+                last_ref = tx.last_insert_rowid();
+            }
         }
         tx.execute(
             "INSERT INTO ingested(terminal, source) VALUES (?1, ?2)
@@ -421,7 +590,9 @@ impl Index {
             [terminal, source],
         )?;
         journal::after_replace(&tx, terminal, source == DELETED)?;
-        Ok(tx.commit()?)
+        reclaim_displaced(&tx)?;
+        tx.commit()?;
+        Ok((last_ref, data_version))
     }
 
     /// A run's command's kernel id (decision 33), by which what it wrote is found.
@@ -493,6 +664,7 @@ impl Index {
     /// so the text is in no page of the database or its log. An error when
     /// another connection keeps the log from being emptied.
     pub fn scrub(&mut self) -> Result<(), Error> {
+        self.live_prefixes.clear();
         self.vacuum()?;
         self.conn
             .execute("INSERT INTO text_fts(text_fts) VALUES ('optimize')", [])?;
@@ -733,7 +905,10 @@ impl Index {
         conn.busy_timeout(Duration::from_secs(2))?;
         // No temp files: a sandbox has nowhere to write them.
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        Ok(Index { conn })
+        Ok(Index {
+            conn,
+            live_prefixes: HashMap::new(),
+        })
     }
 
     /// Full-text search (FTS5 query syntax), newest sighting first.
@@ -1287,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn adding_output_bounds_preserves_existing_version_four_search_rows() {
+    fn adding_missing_output_bounds_preserves_same_version_search_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("index.sqlite");
         let mut idx = Index::open(&path).expect("index");
@@ -1303,7 +1478,7 @@ mod tests {
              DROP TRIGGER clear_command_bounds_on_insert;
              DROP TABLE command_output_bounds;",
             )
-            .expect("simulate version four before bounds");
+            .expect("remove optional bounds table");
         drop(idx);
         let old = Index::open_read(&path).expect("old read-only index");
         assert!(
@@ -1318,6 +1493,113 @@ mod tests {
             Some("expired")
         );
         assert_eq!(upgraded.search("archived", 1).expect("search").len(), 1);
+    }
+
+    #[test]
+    fn a_live_snapshot_keeps_committed_rows_and_matches_a_rebuild() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut live = Index::open(&dir.path().join("live.sqlite")).expect("live index");
+        let mut rebuilt = Index::open(&dir.path().join("rebuilt.sqlite")).expect("rebuilt index");
+        let prefix = live
+            .replace_live(
+                "a",
+                "first",
+                &chunks(&[
+                    (seen("a", 1), "alpha committed"),
+                    (seen("a", 2), "alpha provisional"),
+                ]),
+                None,
+                1,
+            )
+            .expect("first snapshot");
+        let row = prefix.last_ref;
+        let next = live
+            .replace_live(
+                "a",
+                "second",
+                &chunks(&[
+                    (seen("a", 2), "alpha final"),
+                    (seen("a", 3), "alpha screen"),
+                ]),
+                Some(&prefix),
+                1,
+            )
+            .expect("advance snapshot");
+        assert_eq!(next.committed(), 2);
+        assert_eq!(
+            live.conn
+                .query_row("SELECT min(rowid) FROM chunk_refs", [], |r| r
+                    .get::<_, i64>(0))
+                .expect("committed row"),
+            row,
+        );
+        rebuilt
+            .replace(
+                "a",
+                "second",
+                &chunks(&[
+                    (seen("a", 1), "alpha committed"),
+                    (seen("a", 2), "alpha final"),
+                    (seen("a", 3), "alpha screen"),
+                ]),
+            )
+            .expect("full snapshot");
+        assert_eq!(
+            live.search("alpha", 10).expect("live hits"),
+            rebuilt.search("alpha", 10).expect("rebuilt hits")
+        );
+        live.scrub().expect("scrub may move rowids");
+        assert!(
+            !live
+                .prefix_is_current(&next, Some("second"))
+                .expect("prefix guard")
+        );
+        assert!(matches!(
+            live.replace_live("a", "later", &Derived::default(), Some(&next), 0),
+            Err(Error::LivePrefixChanged)
+        ));
+    }
+
+    #[test]
+    fn a_same_source_rebuild_invalidates_its_old_live_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        let initial = chunks(&[(seen("a", 1), "alpha")]);
+        let prefix = index
+            .replace_live("a", "unchanged stamp", &initial, None, 1)
+            .expect("prefix");
+        index
+            .replace("a", "unchanged stamp", &Derived::default())
+            .expect("full rewrite");
+        assert!(
+            !index
+                .prefix_is_current(&prefix, Some("unchanged stamp"))
+                .expect("prefix guard")
+        );
+        assert!(matches!(
+            index.replace_live("a", "next", &Derived::default(), Some(&prefix), 0),
+            Err(Error::LivePrefixChanged)
+        ));
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_without_replacing_its_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("index.sqlite");
+        let conn = Connection::open(&path).expect("index");
+        conn.execute_batch(
+            "CREATE TABLE commands (future TEXT); INSERT INTO commands VALUES ('keep');",
+        )
+        .expect("future schema");
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .expect("version");
+        assert!(matches!(Index::open(&path), Err(Error::NewerSchema { .. })));
+        assert_eq!(
+            conn.query_row("SELECT future FROM commands", [], |row| row
+                .get::<_, String>(0))
+                .expect("future row"),
+            "keep"
+        );
     }
 
     #[test]

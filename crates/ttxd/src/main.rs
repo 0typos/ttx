@@ -68,11 +68,6 @@ fn main() -> anyhow::Result<()> {
     )?;
     let data_dir = opts.data_dir;
     prepare_store(&data_dir)?;
-    // What root set last outlasts a restart; the flags set only the first.
-    let mut settings = settings::Settings::load(&data_dir, opts.level, opts.allow_input);
-    let level = settings.level;
-    // Before the kernel programs are attached: they start at it.
-    ttx_bpf::loader::start_at(level);
     // Every stream and connection is a descriptor: the soft limit (often
     // 1024) up to the hard one, so a crowd of clients meets the caps, not
     // a lack of descriptors (which would stop the daemon).
@@ -101,6 +96,13 @@ fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    // What root set last outlasts a restart; the flags set only the first.
+    let loaded_settings = settings::Settings::load(&data_dir, opts.level, opts.allow_input);
+    let keep_pinned_evidence = loaded_settings.is_ok();
+    let settings_error = loaded_settings.as_ref().err().map(ToString::to_string);
+    let mut settings = loaded_settings.unwrap_or_else(|_| settings::Settings::disabled(&data_dir));
+    let level = settings.level;
+    ttx_bpf::loader::start_at(level);
     let mut storage = ttx_api::v1::StorageStatus {
         data_dir: data_dir.display().to_string(),
         raw_cap_bytes: opts.raw_cap,
@@ -110,8 +112,6 @@ fn main() -> anyhow::Result<()> {
         relay_commands: opts.relay_commands.clone(),
         output_max_bytes: opts.output_max,
         output_cap_bytes: opts.output_cap,
-        level: level.name().to_owned(),
-        input: settings.input,
         ..Default::default()
     };
     retention_policy::load(&data_dir, &mut storage).context("read saved retention policy")?;
@@ -120,6 +120,15 @@ fn main() -> anyhow::Result<()> {
         "{boot_id}/{}",
         health::unix_ns()
     )));
+    if let Some(error) = settings_error {
+        health.emit(
+            "capture-settings",
+            1,
+            &format!(
+                "saved capture settings are unusable: host capture and typing disabled: {error}"
+            ),
+        );
+    }
     delete::finish_all(&data_dir);
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
@@ -163,7 +172,12 @@ fn main() -> anyhow::Result<()> {
         &mut store,
         &live,
         &receipt_file,
+        keep_pinned_evidence,
     )?;
+    let mut privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
+    if privacy_stopped {
+        stop_recording_for_privacy(&mut settings, &mut store, &health);
+    }
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
     let mut untracked = cap.take_untracked();
@@ -180,9 +194,16 @@ fn main() -> anyhow::Result<()> {
         );
     }
     // Programs taken over from an earlier start were loaded at another level, perhaps.
-    match cap.set_level(level) {
+    match cap.set_level(settings.level) {
         Ok(detached) => settings.detached = detached,
-        Err(e) => eprintln!("ttxd: set the recording level: {e}"),
+        Err(error) => {
+            eprintln!("ttxd: set the recording level: {error}");
+            settings.level = cap
+                .configured_level()
+                .context("read effective kernel level")?;
+            settings.detached = cap.detached();
+            store.record_commands = settings.level == Level::Pipes;
+        }
     }
     let settings = Arc::new(Mutex::new(settings));
     let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
@@ -279,9 +300,12 @@ fn main() -> anyhow::Result<()> {
         data_dir.display(),
         std::process::id()
     );
-    eprintln!("ttxd: recording level {}", level.name());
+    let active_level = cap
+        .configured_level()
+        .context("read kernel recording level")?;
+    eprintln!("ttxd: recording level {}", active_level.name());
     // The kernel programs read arguments only beneath this cgroup, and found none to name.
-    if level == Level::Pipes && !std::path::Path::new("/sys/fs/cgroup/user.slice").is_dir() {
+    if active_level == Level::Pipes && !Path::new("/sys/fs/cgroup/user.slice").is_dir() {
         eprintln!(
             "ttxd: recording commands needs the user.slice cgroup, and there is none here: no \
              commands are recorded"
@@ -359,7 +383,7 @@ fn main() -> anyhow::Result<()> {
         }
         // Here, in order, so the kernel, the store and the saved settings agree.
         while let Ok(req) = levels.try_recv() {
-            let answer = apply_level(&req, &mut cap, &mut store, &live, &settings, &storage);
+            let answer = apply_level(&req, &mut cap, &mut store, &live, &settings);
             let _ = req.done.send(answer.map_err(|e| format!("{e:#}")));
         }
         while let Ok(req) = requests.try_recv() {
@@ -473,6 +497,13 @@ fn main() -> anyhow::Result<()> {
             &mut meta_drops,
             untracked.as_ref(),
         )?;
+        if !privacy_stopped && cap.privacy_stopped().context("read kernel privacy stop")? {
+            privacy_stopped = true;
+            let mut settings = settings
+                .lock()
+                .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
+            stop_recording_for_privacy(&mut settings, &mut store, &health);
+        }
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
         // before the next request is recorded.
@@ -492,7 +523,11 @@ fn main() -> anyhow::Result<()> {
                 passes += 1;
             }
             let unsure = lock(&live).map_or(true, |live| live.uncertain_through != 0);
-            let typed = if passes >= 64 {
+            let typed = if cap.privacy_stopped().context("read kernel privacy stop")? {
+                Err(server::TypeError::Refused(
+                    "host capture is stopped after a privacy mark failed".into(),
+                ))
+            } else if passes >= 64 {
                 Err(server::TypeError::Refused(
                     "capture is too busy to place the keys: nothing typed".into(),
                 ))
@@ -897,7 +932,12 @@ fn drain(
                 .darken,
         );
         for tgid in dark {
-            let _ = cap.darken(tgid);
+            if let Err(error) = cap.darken(tgid) {
+                eprintln!("ttxd: mark muted process: {error}");
+                cap.stop_for_privacy()
+                    .context("stop after a failed mute mark")?;
+                break;
+            }
         }
     }
     live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
@@ -1935,6 +1975,7 @@ fn capture(
     store: &mut Store,
     live: &SharedLive,
     receipt_file: &Path,
+    keep_pinned_evidence: bool,
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
     let Some(dir) = pin_dir else {
@@ -1959,7 +2000,7 @@ fn capture(
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
             return Ok((Capture::open(dir).context("open pinned maps")?, true));
         }
-        (true, _) => {
+        (true, _) if keep_pinned_evidence => {
             eprintln!(
                 "ttxd: pinned programs are from another build or another setting; draining and \
                  replacing"
@@ -2016,7 +2057,7 @@ fn capture(
                 totals.frames, bad_version
             );
         }
-        (false, _) => {}
+        _ => {}
     }
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
@@ -2069,6 +2110,27 @@ fn lock_pins(lock_dir: &Path, pins: &Path) -> anyhow::Result<PinsLock> {
     Ok(PinsLock(file))
 }
 
+/// Report the kernel's privacy stop and close streams that can no longer be recorded.
+fn stop_recording_for_privacy(
+    settings: &mut settings::Settings,
+    store: &mut Store,
+    health: &health::Health,
+) {
+    settings.level = Level::Shells;
+    settings.input = false;
+    store.record_commands = false;
+    store.cut_all_observed("host capture stopped after a privacy mark failed");
+    if let Some(piped) = store.runs.piped.as_mut() {
+        piped.stop(health::unix_ns());
+    }
+    store.runs.interrupt();
+    health.emit(
+        "privacy-stop",
+        1,
+        "host capture and typing stopped after a privacy mark failed",
+    );
+}
+
 /// Put a level, and whether terminals may be typed into, in force and save them.
 fn apply_level(
     req: &server::LevelRequest,
@@ -2076,8 +2138,10 @@ fn apply_level(
     store: &mut Store,
     live: &SharedLive,
     settings: &Mutex<settings::Settings>,
-    storage: &Mutex<ttx_api::v1::StorageStatus>,
 ) -> anyhow::Result<server::LevelState> {
+    if cap.privacy_stopped().context("read kernel privacy stop")? {
+        anyhow::bail!("host capture is stopped after a privacy mark failed");
+    }
     let was = settings
         .lock()
         .map_err(|_| anyhow::anyhow!("settings poisoned"))?
@@ -2093,16 +2157,21 @@ fn apply_level(
         .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
     if let Some((level, result, detached)) = moved {
         s.detached = detached;
-        result.context("set the level in the kernel")?;
+        let level = if result.is_ok() {
+            level
+        } else {
+            cap.configured_level()
+                .context("read effective kernel level")?
+        };
         store.record_commands = level == Level::Pipes;
-        if level == Level::Shells {
+        if level == Level::Shells && was != Level::Shells {
             // Nothing followed is heard from again, nor any exit: what each command has is
             // kept as cut, and the runs' processes are forgotten.
             if let Some(piped) = store.runs.piped.as_mut() {
                 piped.stop(health::unix_ns());
             }
             store.runs.interrupt();
-        } else if was == Level::Shells {
+        } else if level != Level::Shells && was == Level::Shells {
             // Processes came and went unseen meanwhile: what is running is read again.
             drop(s);
             {
@@ -2115,15 +2184,12 @@ fn apply_level(
                 .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
         }
         s.level = level;
+        result.context("set the level in the kernel")?;
     }
     if let Some(input) = req.input {
         s.input = input;
     }
     s.save().context("in force, but not saved past a restart")?;
-    if let Ok(mut status) = storage.lock() {
-        status.level = s.level.name().to_owned();
-        status.input = s.input;
-    }
     Ok(server::LevelState {
         level: s.level,
         input: s.input,

@@ -9,7 +9,7 @@ short tour.
 
 The build needs the pinned nightly toolchain with `rust-src`, `bpf-linker`
 with its matching LLVM runtime, and libghostty-vt for rendered text. Build
-a Ghostty checkout with
+Ghostty revision `0c2a290d3a3e2a599be3a43435d778a5896667ee` with
 `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`, its `zig-out` named by
 `GHOSTTY_OUT` (default `~/work/sandbox/ghostty/zig-out`).
 
@@ -18,8 +18,16 @@ just check          # workspace formatting, lint, tests, and eBPF formatting
 just check-spikes   # detached spike workspaces, also required by repo-guard
 ```
 
+Run integration tests from the workspace so Cargo builds both binaries in the
+same profile. For package-only runs, set `TTX_TEST_DAEMON` to the built
+`ttxd-apitest` for the CLI tests, or `TTX_TEST_CLI` to the built `ttx` for
+the daemon API test.
+
 Export an owned or observed recording directory while its raw segments are
 retained. The `.cast` file includes terminal resize events and gap markers.
+Individual evidence frames are limited to 64 MiB. Older recordings with a
+larger frame are reported as incomplete. The original segment is retained
+under the normal raw retention policy.
 
 ```sh
 ttx export /path/to/recording > recording.cast
@@ -262,6 +270,11 @@ guess, so treat the rest as you would a recording. Commands started by a
 user's service manager (`systemd --user` units) are recorded like any
 other, whoever asked for them.
 
+If the kernel cannot mark a private process or terminal, host capture and
+observed typing stop and the daemon reports a health notice. The stop stays
+with pinned capture across daemon restarts. Use `--no-pin` for isolated
+capture runs, where a daemon restart drops its kernel maps.
+
 Sessions can be named. `ttx shell --label NAME` names a recording as it
 starts, `ttx label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx label . text` names the `ttx shell` you are in. In the
@@ -342,8 +355,9 @@ key that may also manage), then press **Register security key** in the
 page within five minutes. After that **Sign in with security key** is a
 touch of the key. A touch alone monitors (reads, and names sessions); a key that also checked its PIN or
 fingerprint gets what it was registered for. Typing into a terminal is
-never given by a key, only by `--control`. Keys that report syncing
-between devices are refused. Under `--origin` every session, by key or by
+never given by a key, only by `--control`. Enrollment checks the credential's
+backup-eligibility flag and the browser requests an external authenticator.
+Authenticated hardware provenance would require attestation. Under `--origin` every session, by key or by
 code, lasts a week, or a day without use, and outlives the launcher;
 `sudo ttx dashboard sessions` lists them, `sudo ttx dashboard revoke
 <id | all>` ends them at their next request, and `sudo ttx dashboard

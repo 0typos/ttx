@@ -5,7 +5,7 @@
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes128Gcm, Nonce};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, params};
 use ttx_id::Id;
 
 use super::{Error, Index, SCHEMA_VERSION, sql_u64};
@@ -139,8 +139,7 @@ fn unseal(secret: [u8; 16], epoch: Id, scope: &[u8], token: &str) -> Result<Comm
 }
 
 /// Add the journal to a compatible index without touching its search rows.
-pub(super) fn open(conn: &Connection) -> Result<(), Error> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+pub(super) fn open(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(SCHEMA)?;
     let has_key: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM command_cursor_key)",
@@ -157,9 +156,8 @@ pub(super) fn open(conn: &Connection) -> Result<(), Error> {
             [secret.as_slice()],
         )?;
     }
-    reset_if_dirty(&tx)?;
-    tx.commit()?;
-    conn.execute_batch(&format!(
+    reset_if_dirty(tx)?;
+    tx.execute_batch(&format!(
         "CREATE TEMP TABLE IF NOT EXISTS previous_commands AS {STATE} WHERE 0"
     ))?;
     Ok(())
@@ -394,6 +392,7 @@ impl Index {
 mod tests {
     use super::*;
     use crate::Derived;
+    use rusqlite::Connection;
     use ttx_model::{Command, Coord, Method};
 
     fn command(id: u64, start_ns: u64, text: &str) -> Command {

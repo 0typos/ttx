@@ -168,6 +168,7 @@ pub struct Receipts {
 
 impl Receipts {
     pub fn start(path: &Path, map_id: u32, cursor: Cursor, kernel_base: u64) -> io::Result<Self> {
+        let window = Id::try_now()?;
         let mut file = File::options()
             .create(true)
             .truncate(true)
@@ -178,7 +179,6 @@ impl Receipts {
         let mut header = [0; HEADER as usize];
         header[..8].copy_from_slice(MAGIC);
         header[8..12].copy_from_slice(&map_id.to_le_bytes());
-        let window = Id::now();
         header[12..28].copy_from_slice(&window.to_bytes());
         header[28..].copy_from_slice(&kernel_base.to_le_bytes());
         file.write_all(&header)?;
@@ -218,8 +218,8 @@ impl Receipts {
     }
 
     pub fn checkpoint(&mut self) -> io::Result<()> {
+        let window = Id::try_now()?;
         self.file.set_len(HEADER)?;
-        let window = Id::now();
         self.file.write_all_at(&window.to_bytes(), 12)?;
         self.file.seek(SeekFrom::Start(HEADER))?;
         self.last_cursor = None;

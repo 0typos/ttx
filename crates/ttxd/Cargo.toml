@@ -19,13 +19,13 @@ anyhow = "1"
 blake3 = "1"
 futures-util = { version = "0.3", default-features = false }
 libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros", "process"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
-ttx = { path = "../ttx" }
 
 [[bin]]
 name = "ttxd"

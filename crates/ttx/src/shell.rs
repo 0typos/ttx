@@ -105,7 +105,7 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         boot.append(&mut argv);
         argv = boot;
     }
-    let id = Id::now();
+    let id = Id::try_now()?;
     let mut env = env(id)?;
     if private {
         env.push(CString::new("TTX_PRIVATE=1").context("env")?);
