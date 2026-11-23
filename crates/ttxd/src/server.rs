@@ -3706,6 +3706,8 @@ mod tests {
         let exe = std::env::current_exe().expect("test binary");
         require_configured_proxy(proxy, &exe).expect("matching binary");
         assert!(require_configured_proxy(proxy, exe.parent().expect("binary directory")).is_err());
+        assert!(same_exe(pid, pid));
+        assert!(!same_exe(pid, 0));
         let issue = |bits, proxy| {
             grants
                 .lock()
@@ -3724,13 +3726,21 @@ mod tests {
         let (grant, token) = issue("r", proxy);
         assert_eq!(read_grant(&grants, &token, uid).expect("own read"), proxy);
         assert!(read_grant(&grants, &token, uid + 1).is_err());
-        assert!(granted_proxy(&grants, &token, uid, 'l').is_err());
+        assert_eq!(
+            granted_proxy(&grants, &token, uid, 'l')
+                .unwrap_err()
+                .message(),
+            "the grant does not allow live observation"
+        );
         let (_, observer) = issue("l", proxy);
         assert_eq!(
             granted_proxy(&grants, &observer, uid, 'l').expect("live observer"),
             proxy
         );
-        assert!(read_grant(&grants, &observer, uid).is_err());
+        assert_eq!(
+            read_grant(&grants, &observer, uid).unwrap_err().message(),
+            "the grant does not identify readable history"
+        );
         let (_, write_only) = issue("x", proxy);
         assert!(read_grant(&grants, &write_only, uid).is_err());
         let (_, stale) = issue(
