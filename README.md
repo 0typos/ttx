@@ -1,667 +1,180 @@
-# ttx
+<p align="center">
+  <img src="assets/brand/ttx-mark.svg" width="168" alt="ttx: a terminal whose history is kept, with the playhead on the line being replayed">
+</p>
 
-Always-on memory for a host's terminals. A root daemon (`ttxd`) observes every
-PTY and process from the kernel with eBPF; a transparent proxy (`ttx shell`)
-records terminals it owns losslessly and lets agents act in them under a
-human's control. Bytes and kernel events are kept as evidence; commands and
-results are derived from that evidence with their provenance attached. History
-is searchable across every terminal, and any recording plays back through
-asciinema.
+<h1 align="center">ttx</h1>
 
-The single-host beta supports daily capture, search, live viewing, and
-asciinema replay. The automated E5 fidelity comparison and DW-1
-boundary-correction checks passed. The walkthroughs below are optional.
-See [deployment](#dogfood) to install it, [DISCOVERY.md](DISCOVERY.md) for
-verification results, and [IMPLEMENTATION.md](IMPLEMENTATION.md) for the
-roadmap. Add session discovery ideas to the
-[backlog](DISCOVERY.md#session-discovery-backlog).
+<p align="center">
+  <strong>Every terminal on the host, remembered.</strong><br>
+  eBPF capture, lossless proxy recording, searchable history and asciinema replay.
+</p>
 
-```sh
-just check          # workspace formatting, lint, tests, and eBPF formatting
-just check-spikes   # detached spike workspaces, also required by repo-guard
-```
+<p align="center">
+  <img src="https://img.shields.io/badge/capture-eBPF-FFB000?style=flat-square" alt="eBPF capture">
+  <img src="https://img.shields.io/badge/replay-asciinema-00CFE8?style=flat-square" alt="asciinema replay">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-FF1688?style=flat-square" alt="MIT license"></a>
+</p>
 
-Export an owned or observed recording directory while its raw segments are
-retained. The `.cast` file includes terminal resize events and gap markers.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#first-session">First session</a> ·
+  <a href="#choose-what-is-recorded">Levels</a> ·
+  <a href="#open-the-dashboard">Dashboard</a> ·
+  <a href="#documentation">Docs</a>
+</p>
 
-```sh
-ttx export /path/to/recording > recording.cast
-asciinema play recording.cast
-agg recording.cast recording.gif
-```
+> **The shell you closed still has its scrollback.**
+
+A root daemon, `ttxd`, watches every PTY and process on the host from the
+kernel with eBPF. A transparent proxy, `ttx shell`, records the terminals it
+runs losslessly and lets agents type into them under a human's control. Bytes
+and kernel events are kept as evidence; commands, exits and output are derived
+from that evidence with their provenance attached. History is searchable across
+every terminal, and any recording plays back through asciinema.
+
+It is a single-host beta that supports daily capture, search, live viewing
+and replay.
+
+## At a glance
+
+| 🛰️ Capture it | 🔎 Find it | ▶️ Replay it |
+|---|---|---|
+| Every PTY from the kernel, no shell config needed | Full-text search over commands and output, across terminals | Any recording as an asciinema cast, or one command alone |
+| Lossless `ttx shell` sessions for work that must be exact | Commands with exit, directory, duration and how they were found | Live follow of a running terminal, in the CLI or the browser |
+| Commands agents start without a terminal, with what they print | Retention caps you set, with the oldest expired first | A loopback dashboard approved by root, one sign-in at a time |
+
+## See it work
+
+<p align="center">
+  <img src="docs/images/dashboard-replay.png" width="820" alt="The ttx dashboard: a session's commands with their exit states on the left, and its asciinema replay on the right">
+</p>
+
+<p align="center">
+  <sub>A session's commands beside its replay, from the dashboard's test fixture. <a href="docs/operator.md#open-the-local-dashboard">Tour the dashboard</a>.</sub>
+</p>
+
+## Install
 
 The build needs the pinned nightly toolchain with `rust-src`, `bpf-linker`
-with its matching LLVM runtime, and libghostty-vt for rendered text. Build
-a Ghostty checkout with
-`zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`, its `zig-out` named by
-`GHOSTTY_OUT` (default `~/work/sandbox/ghostty/zig-out`).
-
-## Dogfood
-
-Run `just root-smoke` for a scratch daemon, managed and observed store replay,
-and the indexer checks. The recipe uses `sudo`, asciinema 2.4, and agg.
-
-Build both binaries together so the daemon finds its sibling indexer.
-The daemon observes host PTYs and keeps recordings in the root-only
-`/var/lib/ttx` store.
-
-For daily use, install the system service so capture starts at boot.
-Stop any foreground `ttxd` before starting the service.
+with its matching LLVM, and libghostty-vt
+([build notes](docs/operator.md#build)). Then install the daemon as a service:
 
 ```sh
 cargo build --release -p ttxd -p ttx
 sudo install -m 0755 target/release/ttx target/release/ttxd /usr/local/bin/
 sudo install -m 0644 crates/ttxd/systemd/ttxd.service /etc/systemd/system/
-```
-
-Before the first start, create the store below if it is absent. An existing
-store must already be trusted, root-owned and mode `0700`. The service uses
-systemd's boot-time bpffs and tracefs mounts.
-
-```sh
 sudo mkdir -m 0700 /var/lib/ttx
-```
-
-```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now ttxd.service
-```
-
-### What runs on the host
-
-Installation and upgrade currently use the manual commands on this page.
-Installing the binaries and unit places files on disk. Enabling and
-starting the unit runs host-wide capture. The daemon also starts an
-adjacent `ttx` as the indexer when available, unless started with
-`--no-indexer`. Managed recording begins when you invoke `ttx shell`.
-The dashboard starts separately with `ttx dashboard`. Typing into
-observed terminals requires `sudo ttx level --input on` (or `ttxd
---allow-input` at first start) and terminal-specific approval.
-
-### Choose what is recorded
-
-`ttx level` says what the daemon records, and `sudo ttx level <level>`
-changes it while it runs, as does the dashboard's Storage tab for a sign-in
-approved with `--manage-retention`:
-
-- `pipes`: every terminal, and the commands started without one with what
-  they write (below).
-- `ptys`: every terminal. The default.
-- `shells`: only `ttx shell` sessions, which record themselves. The kernel's
-  recording hooks are detached; the few that keep private and paused
-  terminals' processes marked stay, so a level raised again finds them right.
-
-`--input on|off` says whether terminals that are not a `ttx shell` may be
-typed into. What root sets outlasts a restart; `ttxd --level`,
-`--record-commands` (the same as `--level pipes`) and `--allow-input` set
-only the first. A terminal recorded across a time at `shells` has no mark
-where it was not; commands being followed when the level leaves `pipes`
-are kept to their end, and cut where it goes to `shells`.
-
-Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
-startup failures, and `sudo ttx storage` for retention status. If required
-eBPF setup fails, the daemon exits. Existing managed proxies can spool
-locally, and daemon history is unavailable until it starts successfully.
-The [operator tooling plan](IMPLEMENTATION.md#hardening-before-feature-expansion)
-covers preflight, status, rollback, and uninstall.
-
-### Upgrade an existing installation
-
-Build the replacement binaries in the checkout. While the installed daemon
-and binaries are still in place, exit active managed shells and agent
-terminals and let them finish saving. The daemon authenticates managed
-proxies against the installed `ttx` executable, so replacing it while an
-older proxy is running can prevent that proxy from finishing its recording.
-Ordinary shells can stay open.
-
-```sh
-cargo build --release -p ttxd -p ttx
-sudo systemctl stop ttxd.service
-sudo install -m 0755 target/release/ttx target/release/ttxd /usr/local/bin/
-sudo install -m 0644 crates/ttxd/systemd/ttxd.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl start ttxd.service
 ttx list
 ```
 
-From a committed checkout, `just deploy` does this in one step: it builds both
-binaries, installs them with `sudo`, restarts the daemon with the flags it ran
-with (`TTXD_EXTRA` adds more) and a `ttx-dashboard-*` unit on its own port,
-and puts the old binaries back if either does not come up. The old ones are
-kept under `/usr/local/libexec/ttx/<commit>-<time>/`.
+Recordings live in the root-only store at `/var/lib/ttx`. From a committed
+checkout, `just deploy` upgrades both binaries in one step and puts the old
+ones back if the daemon does not come up. Upgrading by hand, choosing a
+storage budget, and running a foreground daemon to try it first are in the
+[operator manual](docs/operator.md#install-and-run).
 
-Start new managed shells with the installed `ttx`. The indexer refreshes
-existing history in place. Allow one index pass before checking new search
-features.
+## First session
 
-### Choose a storage budget
+Ordinary terminals are recorded from the moment the daemon starts. For a
+session recorded byte for byte, start a managed shell:
 
-Run `sudo ttx storage` to see the effective retention targets, the last
-retention sweep's raw and derived-text totals, and free space on the store
-filesystem. The sweep runs about once a minute. Unavailable measurements
-are reported as `null`.
+```sh
+ttx shell --label release-night
+```
 
-| Daemon option | Default | What it controls |
-|---|---|---|
-| `--data-dir DIR` | `/var/lib/ttx` | Root-only recording store and index location |
-| `--raw-cap SIZE` | `20G` | Recorded terminal bytes and their segment indexes |
-| `--text-cap SIZE` | Four times the raw cap | Derived-text archive and its segment indexes |
-| `--pin-dir DIR` / `--no-pin` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
-| `--indexer TTX` / `--no-indexer` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
-| `--relay-commands A,B` | Built-in remote-client list | Commands considered possible relays to another terminal |
+Find something later, from any managed shell:
 
-Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes. With both
-defaults, plan for 100 GiB of retention targets plus headroom. Active
-segments, the SQLite index, host process logs, and recent writes can make
-actual disk usage higher. Above 125% of the raw target, the daemon can
-expire eligible raw segments before their text is indexed. Lowering a
-target may permanently remove old history or replay data.
+```console
+$ ttx search --store --pretty 'connection refused'
+$ ttx commands --store --exit 2 --directory /src --json
+$ ttx export --store "$key" --command "$command_id" > command.cast
+$ asciinema play command.cast
+```
 
-A `ttx shell` is held twice: its own recording and the daemon's observed
-copy of the same terminal. Once the shell has exited and the daemon has its
-final upload, the observed copy is the first raw to expire when the store is
-over its raw target. Under the target both are kept. A shell killed before
-that, or one still running when its own recording was thinned, keeps its
-observed copy to the hard limit. A shell that dropped output under load
-marks the gap in its recording; the observed copy is not kept to fill it.
+`ttx browse` explores the same store in a terminal UI, and
+`sudo ttx attach --observed <recording>` follows a terminal live. Every
+selector and output format is in [the CLI guide](docs/operator.md#inspect-a-recording-from-the-cli).
 
-If your disk can spare about 30 GiB plus headroom, one starting point is
-`--raw-cap 10G --text-cap 20G`. Measure usage after normal work before
-increasing either target. Larger raw limits retain more asciinema replay.
-Larger text limits retain more searchable history after raw data expires.
+## Choose what is recorded
 
-The SQLite search index stores each identical rendered text chunk once,
-with a reference for every occurrence. The raw recording segments and
-derived-text archive are currently uncompressed. There is no raw-output
-deduplication or compressed long-term archive tier yet.
+`sudo ttx level <level>` changes what the daemon records while it runs, with
+no restart:
 
-### Open the local dashboard
+| level | records |
+|---|---|
+| `pipes` | every terminal, and commands started without one (as coding agents start them) with their arguments and what they write |
+| `ptys` | every terminal (the default) |
+| `shells` | only `ttx shell` sessions; the kernel's recording hooks are detached |
 
-With matching versions of `ttx` and `ttxd` installed and the daemon
-running, start an operator session:
+`ttx private` runs a shell nothing records, `ttx pause` stops capture on a
+terminal for a while, and `ttx mute <pid>` stops recording what a noisy
+launcher starts. `ttx delete <id>` removes a recording for good, by its owner
+at the keyboard or by root.
+
+## Open the dashboard
 
 ```sh
 sudo ttx dashboard
 ```
 
-Open the printed loopback URL and click **Start sign-in**. Copy and run
-`sudo ttx approve CODE` from the dashboard. By default it grants monitoring:
-reading everything and naming sessions, which can replace or remove a name
-another viewer or `ttx label` gave. Add `--manage-retention` to allow
-retention changes.
-The code expires after two minutes. The browser stores the approved session
-for page reloads for up to eight hours (longer under `--origin`, below). Browser tab duplication or restore
-can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
-the launcher ends all its sessions.
+Open the loopback URL it prints, press **Start sign-in**, and approve the code
+from a terminal. Each approval gives only what it names:
 
-A recording opens with the environment its shell was started with: the
-daemon reads it for an ordinary terminal's session leader as the terminal
-first speaks, and a `ttx shell` records what it gave its command. It is
-the starting environment only; what the shell exports later is not seen.
-Variables whose names look like secrets (`TOKEN`, `SECRET`, `PASS`, `KEY`,
-`AUTH`, `GRANT`, and the like), URLs that carry a password, and long random
-values are kept by name with the value hidden; that is a guess, so treat
-the rest as you would the recording. The dashboard shows it under
-**Environment** on an open session; `ttx export` leaves it out of the cast.
-A terminal whose session leader is not yet a shell when it first speaks (an
-ssh login that prints a banner, `su`, `sudo`) records none, and so do
-private shells and recordings begun before this was built.
+| approval | the browser may |
+|---|---|
+| `sudo ttx approve CODE` | read everything, and name sessions |
+| `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into |
+| `… --delete` | also delete whole sessions and runs, each deletion on record with the sign-in |
+| `… --control pts7` | type into that one terminal for 15 minutes |
+| `… --enroll yubikey` | register a hardware security key for later sign-ins |
 
-At level `pipes` the daemon records
-the commands that are started without a terminal in a login user's session,
-as a coding agent starts its commands (a process with no controlling
-terminal that leads its session or its process group). For each it keeps
-what it was started with (its arguments), its user, the directory it ran
-in, and its exit, with which process launched it. It also notes where the
-command's standard output and standard error pointed as it started (a file
-and its path, a pipe, a socket, a device, or closed, and whether the two
-were one), which the dashboard shows as **Output went to**.
+Behind a TLS reverse proxy, `--origin https://ttx.example.net` serves it under
+one name and allows security-key sign-in. See
+[the dashboard guide](docs/operator.md#open-the-local-dashboard).
 
-What each such command writes there is kept as well, when it is a file, a pipe or a socket: the first and last halves
-of `--output-max` bytes of each (default 256K), with a line where bytes in
-between were not kept, beside the run as `<cid>-<slot>.out`. A file on a
-local filesystem is read back at the command's end when the kernel did not
-see every write to it, if the command was still running when the daemon took
-it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
-(GNU `cat` 9.x does) are kept too, on x86-64. Each user's kept output is capped by `--output-cap`
-(default 1G): past it the oldest goes first, and the command says so. Its
-text is searchable and names the command that wrote it; the dashboard shows
-it in the command's fold, and `ttx export --store <run> --command <id>`
-gives it as a cast. It is kept as written, secrets included: mute what should not be, or
-use `ttx private`. Standard input, other descriptors, terminals, and what a
-command's children write after it exits are not kept.
+## Hand a terminal to an agent
 
-`ttx mute <pid>` stops recording what a running launcher starts, for its
-life (yours, typed by hand in a `ttx shell`, or root's); `sudo ttx mute
---program <name or path>` does it for every process running that program,
-now and later. `--delete` also deletes the runs it already left, `ttx mute
---unmute ...` takes a mute off, and `ttx mute --list` shows them. A mute
-stops what is started after it: commands already running are recorded to
-their end. These are kept per login
-user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
-most a day, and never in the host log. `sudo ttx dump` prints a run's
-segment; remove a run with `ttx delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
-its line, directory, exit and duration, and nothing of what it printed), so
-`ttx commands`, search and the dashboard have them; a run of 2,000 commands
-is continued in another. In the dashboard a run is a row under **No
-terminal** in the cabinet, folded under the program that launched its
-commands (`claude`, `codex`, `make`), and a run's commands are listed as the
-tree they were started in (**By process** in Sort: a command sits under the
-one that started it, by process id). Its commands join the latest-commands feed when **No terminal** there
-is switched on (off by default: an agent at work starts many a minute). Runs count against the
-raw target like any recording, and a user's runs have a 2 GiB cap of their
-own: past it that user's oldest sealed runs expire first, so a storm of
-commands cannot crowd out terminal history. `ttx delete <run id>` removes
-a run, open or sealed: as root, or as its user typed by hand in a
-`ttx shell`, as for any recording (an agent cannot delete the record of
-what it ran). That is how a command line that carried a secret is taken
-out, at the cost of at most that launcher's day. A shell an agent starts
-and what that shell starts are one run, the agent's. A run belongs to the
-login user of the session it ran in, so a command run through `sudo` stays
-with its user, while one run through `pkexec` or a system service, which
-get a session of their own, is filed under root.
+Make it a `ttx shell` (`sudo ttx send --wrap pts7` starts one in a running
+terminal), issue a grant from inside it with `ttx grant <name>`, and the
+holder types through the shell's own rules with `ttx submit`. The shell waits
+for the keyboard to fall quiet, refuses while a password is being read, and
+records every line with who sent it. There is deliberately no grant for typing
+straight into an ordinary terminal.
 
-Nothing is recorded for a private terminal's processes, nor for anything
-begun under a terminal that was paused or untracked when it was made, at
-any remove; that mark lasts the process's life, past the terminal's being
-tracked again. What reads as a secret on a command line is kept as
-`(hidden)`: the value of an option, assignment or `-H` header whose name
-says secret, a URL carrying a password, and long random words. That is a
-guess, so treat the rest as you would a recording. Commands started by a
-user's service manager (`systemd --user` units) are recorded like any
-other, whoever asked for them.
+## Honest boundaries
 
-Sessions can be named. `ttx shell --label NAME` names a recording as it
-starts, `ttx label <recording> [text]` names or (with no text) unnames one
-afterwards, and `ttx label . text` names the `ttx shell` you are in. In the
-dashboard any signed-in viewer can name a session, from the **Label** box
-on an open session or the pencil beside it in the list; everyone sees the names, and the cabinet's search
-finds sessions by them. A label is at most 64 characters of plain text. A
-`ttx shell` has its own recording and the daemon's copy of it. They share
-one label from the first time a signed-in dashboard lists the running
-session; a shell that ran with no dashboard open keeps them apart.
+- Linux only, with a root daemon that loads eBPF programs (`CAP_SYS_ADMIN`
+  and a kernel with BTF). One host; there is no fleet view.
+- Only `ttx shell` sessions are lossless. Observed terminals are captured
+  from the kernel and mark any gap a burst caused.
+- Without shell integration (OSC 133), command boundaries are inferred, and
+  a command's output is cut from the session by its echoed line or by time.
+- Output that commands `splice`, `sendfile` or `copy_file_range` is kept on
+  x86-64 only.
+- What looks like a secret is hidden from command lines and environments by
+  a guess. Command output is kept as written: mute or `ttx private` what
+  should not be.
+- Raw segments are uncompressed and not deduplicated.
+- Typing into an ordinary terminal (`TIOCSTI`) can land in the middle of
+  what someone is typing; prefer a `ttx shell`.
 
-Root can type into a running `ttx shell` through the daemon:
-`sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,
-and `\e`, `\t`, `\xNN` work as in `ttx submit --raw`), one line at a
-time. The shell's own proxy does the typing, by its own rules: it waits
-for the keyboard to be quiet, refuses while the terminal reads a line
-without echo (a `sudo` password; programs that read keys raw, such as a
-curses passphrase box, are not recognised), refuses `ttx untrack`,
-`track`, `pause`, `resume` and `private`, refuses while the terminal is
-paused, and records the keys with the sending process and its login user.
-The keys are also in your command line, so in `sudo`'s log and your shell
-history: do not send secrets this way. The caller must be root with full
-administrative capability on the host, and the proxy takes such input
-only from the daemon's own process.
+## Documentation
 
-A terminal that is not a `ttx shell` is typed into by the daemon itself,
-and only while root allows it (`sudo ttx level --input on`). The daemon opens the
-terminal through a process that holds it, has the kernel confirm which
-terminal that is before a byte is sent, refuses while a line is read
-without echo or while earlier input is unread, and refuses a terminal
-whose capture is paused. It types only where a shell is in the terminal's
-foreground: not into an editor, `ssh`, a `tmux` or `screen` client, `sudo`
-or any other program, which would take the keys or pass them on, and not
-into a terminal a `ttx shell` runs in, was started from, or made. It hands
-the keys to the kernel (`TIOCSTI`) and records them with their sender in
-that terminal's recording before anything the terminal says in answer.
-That is blunt next to a `ttx shell`: the keys can land in the middle of
-what someone is typing, the kernel does not say whether a full line
-buffer dropped any, and a shell is known by its name. Typing is off, with
-a line in the daemon's log, when the daemon lacks `CAP_SYS_ADMIN`, when it
-took over kernel programs pinned by an earlier start, and from the moment
-it loses track of process events until it is restarted.
+| Operate | Use | Design |
+|---|---|---|
+| [Install and run](docs/operator.md#install-and-run)<br>[Storage budget](docs/operator.md#choose-a-storage-budget)<br>[Upgrade](docs/operator.md#upgrade-an-existing-installation) | [Dashboard](docs/operator.md#open-the-local-dashboard)<br>[Search and export](docs/operator.md#find-a-recorded-build)<br>[CLI selectors](docs/operator.md#inspect-a-recording-from-the-cli)<br>[Live output](docs/operator.md#follow-live-output) | [Decisions and evidence](DISCOVERY.md)<br>[Implementation status](IMPLEMENTATION.md)<br>[Acceptance baseline](DELIVERABLES.md) |
 
-To hand a terminal to an agent or another user, make it a `ttx shell`
-and grant that: `sudo ttx send --wrap pts7` starts one in the terminal's
-shell, and a grant issued for it (`ttx grant`, typed there, or by root
-with `--proxy`) lets its holder type through the shell's own rules with
-`ttx submit`. There is no grant for typing straight into an ordinary
-terminal: that would type blind into whatever was half typed, could ride
-a recent `sudo`, and could switch recording off.
+## Development
 
-The dashboard can type into one terminal for a quarter of an hour:
-approve the sign-in with `sudo ttx approve CODE --control pts7` (with or
-without `--manage-retention`, which does not imply it). A **Type into
-this terminal** box then shows on that terminal's session, and only
-there; the limit is the server's, not the page's. Return in the box does
-nothing: a line is sent with the button, with or without a return after
-it. Each send is recorded with the sign-in's code and the login user who
-approved it. When the time is up the session reads on, and typing again
-takes a new sign-in. Whatever applies to `ttx send` applies here, and
-for an ordinary terminal that includes its dangers: a browser with this
-leave types as the terminal's user, and with a recent `sudo` there can
-become root. Give it for terminals you would hand your keyboard to.
-
-The dashboard can also delete: approve the sign-in with
-`sudo ttx approve CODE --delete`, which also gives what
-`--manage-retention` does (retention, the recording level, typing allowed). A **Delete for
-good** box then shows on the open session or run; typing the last six
-characters of its id deletes it as `sudo ttx delete <id>` would, and it
-does not come back. Each deletion is recorded with the sign-in's code and
-the login user who approved it. The leave lasts as long as the sign-in,
-ends with a restart of the dashboard, and is never given by a key.
-
-A dashboard served under one public name (`--origin`) can be signed in to
-with a security key, and keeps its sessions across a restart. Register a
-key once from a browser signed in by code: approve it with
-`sudo ttx approve CODE --enroll yubikey` (add `--manage-retention` for a
-key that may also manage), then press **Register security key** in the
-page within five minutes. After that **Sign in with security key** is a
-touch of the key. A touch alone monitors (reads, and names sessions); a key that also checked its PIN or
-fingerprint gets what it was registered for. Typing into a terminal is
-never given by a key, only by `--control`. Keys that report syncing
-between devices are refused. Under `--origin` every session, by key or by
-code, lasts a week, or a day without use, and outlives the launcher;
-`sudo ttx dashboard sessions` lists them, `sudo ttx dashboard revoke
-<id | all>` ends them at their next request, and `sudo ttx dashboard
-passkeys [remove NAME]` lists and removes keys (revoke a lost key's
-sessions as well). All of it is kept under `/var/lib/ttx-dashboard`, one
-small root-only file each.
-
-To reach it from another device, put a TLS reverse proxy in front and name
-the address it serves: `sudo ttx dashboard --port 18792 --origin
-https://ttx.example.net`. The dashboard still listens only on loopback and
-then answers only requests that name that origin. Point the proxy at
-`127.0.0.1`, not `localhost`, and keep the dashboard running as a service:
-while it is stopped, any local user can take the port and be served under
-that name. Sign-in is unchanged, so reading anything still needs a code
-approved by root on this host. Anyone the proxy admits can, however, use up
-the sign-in and live-update slots and keep others out, so admit only
-networks you trust.
-
-The dashboard shows active terminals, recent indexed commands and capture
-notices, effective retention targets, and storage measurements. Open
-**Daemon startup options** to see the configured capture pins, indexer, and
-relay commands. An approved tab can view host-wide command metadata.
-Open it in a browser session you trust.
-
-**Sessions** opens with the latest 25 system commands (or 50, 100, 175 or
-250, by the buttons above them) beside a cabinet on the left. The cabinet
-has three folding sections: the sessions you are following, live terminals,
-and recorded sessions. Recorded sessions fold by day under shared column
-headings; a click on a heading orders the sessions within each day by that
-column, and a second click turns the order round. The headings are: label or short id, kind, user, start, duration, commands, and the
-raw output still held. Kind is the shell seen writing to the terminal
-(`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
-whether commands were found; how a terminal was launched is not recorded.
-The menu button, the **ttx** name or the backtick key folds the cabinet away
-to the left and brings it back, and the browser remembers which. **?** lists
-the keys. Narrow the list to a
-time window, or search for command text, output, or a session label.
-Search reads at most 600 matching commands, 200 output matches, and 200
-recordings for label matching. The dashboard flags some truncated searches.
-Label lookup applies the time window after selecting the newest matching
-recordings, so an older label match can be omitted without that indicator.
-
-Each session in the cabinet has a **+** button that watches it alongside
-the sessions already in view, and **−** takes it back out. Several
-sessions read as one stream in time order, each command tagged with its
-session, and each session gets its own replay tab. Expanding a command
-brings its session's replay to the front. **Play commands** plays the
-listed commands oldest first, switching tabs as it goes: each plays until
-that session's next command or a second past its own end. Where sessions
-are loaded to different depths, the stream stops at the shallowest until
-**Load older commands** brings the rest.
-
-Select a session to read its commands as a tape in the middle of the
-window, between the session cabinet on the left and its replay on the
-right (below it in a narrow window). Each line carries its exit state,
-duration, and start time, and expands to show captured output up to 4 MiB,
-including supported terminal colors. Use the prompt toggle to show the
-shell prompt when available. Show and hide rules filter the commands
-already loaded in the tape using regular expressions. A
-short indexed preview stands in while that loads, and for full-screen
-programs and commands still running. Commands found without shell
-integration cannot be exported alone, so their output is cut from the
-session recording after the command's echoed line. When that line is
-missing or repeated the cut is by time, and may include neighbouring
-commands. Multiple commands can stay open.
-The timeline above the tape draws one bar per loaded command, taller for
-longer runs and coloured by exit state. Click a bar to jump to its
-command, or filter the tape to failed or still-open commands. An open
-live session follows foreground activity over the WebSocket and refreshes
-history when the index commits new entries: within about half a second
-of a command starting in an observed terminal, and a second or two for a
-`ttx shell`. Commands are listed by when they started, to the second,
-and to the millisecond where neighbours share a second; those that started
-within a millisecond of each other are marked `≈`, since their order
-cannot be told. **Sort** reorders the loaded commands by start, end,
-duration, failure, session or process. **Follow live** opens the newest command
-still running, in a session or across the system, and shows what it writes
-as it writes it, one command at a time; output from before it was noticed
-appears when the command ends. **Live** in the replay pane follows a running session as
-it is written: it draws the recent output, then each byte as the daemon
-sees it. The terminal keeps the size it had when you joined, two
-sessions can be followed at once (fewer while `ttx attach --observed` is
-in use), and a session too large to replay in the browser cannot be
-joined. A
-reload reopens the session you were reading.
-
-Press `j` and `k` to move between commands, `Enter` to fold one, and `/`
-to search. **Search** matches commands and output across sessions and can
-open the session behind any match. **Storage** holds retention settings
-and capture notices. Its tab shows a count while notices exist.
-
-The replay takes the right third of an open session. Its **Size**
-slider and the − and + buttons give it more or less of the window, and the
-browser remembers the size. The whole terminal stays in view at any size. Expanding a command
-shows its output beneath it and moves the replay to just before that
-command ran, so the prompt and what came before stay in view. **Replay
-from here** plays from that point. Points on the replay bar are the
-commands the shell marked and those loaded when the replay opened, and
-the command the replay is on is highlighted in the list. The terminal is
-stretched sideways to span the pane, so a taller pane distorts it less. Where the shell reports command
-starts with OSC 133 the replay lands exactly on them. Otherwise it aims
-about two seconds early, and can miss after the host was suspended. Each expanded command can copy its
-text, its output, or the `ttx export` command for its cast. For
-recordings over 64 MiB, stream the cast using
-`ttx export --store RECORDING`.
-
-Changes made through the dashboard apply at the next sweep and persist
-across daemon restarts. Once saved, they override the startup
-`--raw-cap` and `--text-cap` defaults. The dashboard requires confirmation
-before lowering either target because older recordings may expire.
-To return to startup targets, stop the daemon, move its
-`retention-policy` file out of the store, and restart it.
-
-### Try a foreground daemon
-
-To try the daemon in a dedicated terminal first, use the release binaries
-directly:
-
-```sh
-cargo build --release -p ttxd -p ttx
-mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
-mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs tracefs /sys/kernel/tracing
-sudo "$PWD/target/release/ttxd"
+```console
+just check         # fmt, clippy -D warnings, tests, eBPF formatting
+just check-spikes  # the detached spike workspaces
+just root-smoke    # a scratch daemon under sudo: capture, replay and indexer checks
 ```
 
-### Review interactive fidelity
+ttx is licensed under the [MIT License](LICENSE).
 
-Open two Kitty tabs with the same Fish configuration and working directory.
-Run `fish` in one and `TTX_SPOOL=$(mktemp -d) ttx shell fish` in the other.
-Inside the proxied shell, print `$TTX_SPOOL` and save the path for the
-boundary-correction review below. Type the same input in both tabs.
-
-- Edit and submit a command with Unicode text, then resize and compare `stty size`.
-- Try Ctrl-Z, `fg`, and Ctrl-C on a foreground job.
-- Enter and leave Vim, less, htop, tmux, and Zellij. Check both the application
-  screen and the prompt after exit.
-- Compare the sudo password prompt and an SSH session to a test host.
-
-Record any difference in editing, screen output, exit status, or job control
-alongside the E5 results in `DISCOVERY.md`.
-
-### Find a recorded build
-
-Run a build in a regular Kitty shell with shell integration enabled, then close
-that shell so the daemon can record its owner. From the checkout, use
-`target/release/ttx list` to see your terminals and start
-`target/release/ttx shell`. Inside that shell, type
-`target/release/ttx search --store --pretty 'a phrase from the build error'`.
-The store index refreshes a fraction of a second after a terminal speaks, and at
-least once a minute. A busy store is indexed in larger passes, each
-followed by a rest ten times its length, so indexing stays near a tenth
-of one core. Use `target/release/ttx commands --store`
-for recent derived commands. With `TTX_GRANT` set, both use the grant's
-`r` permission and cover its owned recording.
-
-Search emits a JSON array by default for both `--store` and local indexes.
-Each result groups the annotated snippet under `match`, recording and command
-details under `metadata`, and replay information under `replay`. The hit timestamp
-is the last timestamp in the matched chunk, as a decimal string of Unix nanoseconds. Replay is `null` when unavailable and
-has status `expired` when raw bytes have expired. Use `--pretty` for labeled
-sections with color on terminals. Set `NO_COLOR` to disable color. A local
-replay command containing `<dir>` uses that placeholder for the spool directory.
-
-Use `ttx export --store <recording key> > recording.cast` to export
-the whole recording with the same permissions. Play either with
-`asciinema play recording.cast`.
-
-Type `ttx browse` from a managed shell to explore the daemon store with the
-same access rules as `ttx search --store`. Use `1` for sessions, `2` for command
-input, and `3` to search for a phrase in terminal output. Press `/` to filter, Enter to open a
-recording or load details, and `s` to open the recording from a result. Inside
-a recording, the command and output tabs search just that recording.
-Use `r` to refresh and Esc to go back. The command detail shows indexed
-output where a command-screen snapshot was attributed to that invocation.
-Use the replay instructions to inspect the retained terminal output.
-Rebuild `ttx` and `ttxd` together for the browser.
-
-### Inspect a recording from the CLI
-
-Use the recording key from search metadata or from the session view.
-The daemon applies the filter before limiting the result count.
-
-```sh
-ttx search --store --recording "$key" --pretty 'config unavailable'
-ttx commands --store --recording "$key"
-ttx commands --store --match 'make probe' --json
-ttx commands --store --id "$command_id" --json
-ttx commands --store --exit 2 --directory /src --min-duration-ms 100 --json
-ttx search --store --exit 2 --directory /src 'config unavailable'
-```
-
-Command listings keep the existing table format unless you pass `--json`.
-`--match` filters on a literal command input substring. `--id` selects one
-invocation and includes its indexed output preview when available. A missing
-preview does not imply the command produced no output. Use the search hit's
-replay command or export the recording to inspect its retained terminal bytes.
-Use an updated daemon for these selectors.
-
-To play one command's recorded output, take its recording key and command ID
-from the command list or detail view.
-
-```sh
-ttx export --store "$key" --command "$command_id" > command.cast &&
-  asciinema play command.cast
-```
-
-Command export needs retained raw output and recorded start and end bounds.
-Update both binaries and let the history index refresh after upgrading.
-
-Watch indexed command changes from a managed shell:
-
-```sh
-ttx watch-commands --recording "$key"
-ttx watch-commands --recording "$key" --after "$cursor"
-```
-
-The stream emits newline-delimited JSON. The first line is a checkpoint,
-followed by `changed` and `removed` records carrying a recording key, command
-ID, and cursor. Use `ttx commands --store --id ID --json` to fetch the current
-details of a changed command. Save each cursor after processing its line,
-and resume in the same scope. With no cursor the stream starts at the
-current head. If the cursor expires or your recording access changes,
-get a fresh checkpoint first, refresh your view from command history,
-then consume notices buffered since that checkpoint or resume from it.
-The stream follows index refreshes. Read grants limit it to the granted
-recording.
-
-Metadata filters combine with each other and with recording and input
-selectors. `--exit`, `--directory`, and `--principal` take exact values.
-`--since` (inclusive) and `--before` (exclusive) compare command start times
-in Unix seconds. `--min-duration-ms` matches completed commands that ran at
-least that many milliseconds. Filtered output search matches command-screen
-snapshots with command boundaries. It omits ordinary scrollback chunks,
-whose timestamps alone cannot reliably identify the command that wrote
-them. Unfiltered search still covers both. Put flags before the query and
-use `--` to search for text that starts with a filter flag.
-
-To reject a wrong boundary in the managed command history, take its command ID
-from `ttx commands --store`. Run the correction as root against the store
-index. The daemon applies it on its next index pass.
-
-```sh
-sudo "$PWD/target/release/ttx" assert --db /var/lib/ttx/index/index.sqlite reject COMMAND_ID
-```
-
-To undo it, use `retract ASSERTION_ID` with the same `--db` path and the
-assertion ID printed by `reject`.
-
-### Review boundary correction
-
-Exit the proxied shell so it finishes writing. Set `spool` to the path
-saved during the interactive comparison. Use a temporary directory for the
-index and its assertion log. Run these commands as your user.
-
-```sh
-spool=/path/to/saved/spool
-review=$(mktemp -d)
-ttx index --db "$review/original.sqlite" "$spool"
-ttx commands --db "$review/original.sqlite"
-```
-
-Pick a command boundary to reject and replace `COMMAND_ID` below. The first
-command prints the assertion ID. The fresh index should omit the rejected
-boundary.
-
-```sh
-ttx assert --db "$review/original.sqlite" reject COMMAND_ID 'beta review'
-ttx index --db "$review/rejected.sqlite" "$spool"
-ttx commands --db "$review/rejected.sqlite"
-```
-
-Use that assertion ID to undo the correction, then check that the original
-command ID returns in a fresh index.
-
-```sh
-ttx assert --db "$review/original.sqlite" retract ASSERTION_ID
-ttx index --db "$review/restored.sqlite" "$spool"
-ttx commands --db "$review/restored.sqlite"
-```
-
-Record whether finding, correcting, and undoing the boundary felt natural.
-
-### Follow live output
-
-A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
-Attach shows new terminal output as it arrives. Use export for an asciicast.
-
-For a shell opened in an ordinary terminal, run `sudo ttx tree` to find its
-recording ID. From a separate terminal, run `sudo ttx attach --observed
-RECORDING_ID`. The viewer shows new output from that recording and accepts
-no input. Terminal echo can appear in the output. Pausing capture or detecting
-kernel drops ends the stream with an error. After resuming, use `ttx tree`
-again before attaching. An observed recording can be followed live by root.
-
-By default `ttx shell`, `ttx exec`, and `ttx shell --agent` keep local spool
-files anonymous until the daemon saves them. If the daemon is down when a
-command ends, the proxy restores the terminal and waits to finish saving.
-During that wait, Ctrl-C discards the uncommitted data. To save ordinary
-files for daemonless use, set `TTX_SPOOL` to a directory. Those files are
-readable by processes running as your UID.
-Run matching versions of `ttx` and `ttxd` for managed spooling. An abrupt
-proxy kill can lose bytes that the daemon has yet to acknowledge. The daemon
-watches for proxy exit and checks unfinished recordings at startup. When a proxy
-exits before confirming completion, the daemon issues a health notice and
-whole-recording exports show an interruption marker. The retention sweep
-checks for exits when a watch is unavailable.
-
-Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
-also reports when preemption bars that grant from taking another lock.
-
-`ttxd` creates its store with mode `0700`. An existing `--data-dir` must be
-owned by root and accessible only to root before `ttxd` starts.
+Record only terminals you are entitled to record, and tell the people whose
+sessions a shared host keeps.

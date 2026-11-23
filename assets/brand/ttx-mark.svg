@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t">
+  <title id="t">ttx: a terminal whose history is kept, with the playhead on the line being replayed</title>
+  <rect width="512" height="512" rx="96" fill="#071526"/>
+  <rect x="72" y="104" width="368" height="304" rx="28" fill="none" stroke="#00CFE8" stroke-width="14"/>
+  <circle cx="400" cy="140" r="14" fill="#FF1688"/>
+  <g stroke-linecap="round" stroke-width="14">
+    <path d="M118 176h150" stroke="#1E4A66"/>
+    <path d="M118 218h206" stroke="#1E4A66"/>
+    <path d="M118 260h120" stroke="#1E4A66"/>
+    <path d="M118 332l34 26-34 26" fill="none" stroke="#00CFE8" stroke-linejoin="round"/>
+    <path d="M176 384h70" stroke="#00CFE8"/>
+    <path d="M296 164v112" stroke="#FFB000" stroke-width="12"/>
+  </g>
+  <path d="M280 146h32l-16 20z" fill="#FFB000"/>
+</svg>

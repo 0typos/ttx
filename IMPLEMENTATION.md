@@ -1,7 +1,7 @@
 # ttx / ttxd implementation status and roadmap
 
 The single-host beta follows the approved [requirements](DISCOVERY.md) and
-[acceptance baseline](DELIVERABLES.md). The [README](README.md#dogfood)
+[acceptance baseline](DELIVERABLES.md). The [operator manual](docs/operator.md#install-and-run)
 documents installation and use. The build history below records earlier
 implementation slices.
 
