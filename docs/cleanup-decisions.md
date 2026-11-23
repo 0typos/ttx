@@ -18,6 +18,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 | Which recording owns chunks in a full replacement? | Use the requested recording key for text, commands, and submissions. Keep the live-tail token checks. Rebuilding from raw evidence repairs any earlier misattribution. |
 | What happens when one history directory is a symbolic link? | Skip the linked directory and continue checking each remaining recording group independently. |
 | What counts toward a recording's size and modification time? | Count regular segment files. Ignore marker files, symbolic links, and directories. |
+| What happens when the agent cannot write an issued grant token? | Remove the reserved token file and request revocation of the exact grant, using the same cleanup as normal proxy shutdown. Preserve the original write error. |
 | How should a published hardware-key claim be worded? | Describe the actual backup-eligibility check and browser request for an external authenticator. Preserve approval, access scopes, and existing key enrollment. |
 | Which files get the first function-review pass? | Start with production function bodies in Rust files changed on this branch, as the fn-review skill defaults to the diff from trunk when no file scope is named. Exclude tests, generated files, and vendored code. |
 
@@ -37,6 +38,7 @@ This log records decisions made on the cleanup branch and questions deferred dur
 - Initial launcher and shell lookups scan regular segment files once. On a warm-cache directory with 10,000 synthetic segments, the release median went from 15.36 ms with sorting to 3.10 ms with a minimum scan.
 - History fixtures ran the production worker sandbox inside isolated user, mount, network, and IPC namespaces. They checked the encoded requests, scope and paging enforcement against deliberately faulty replies, and optional recording counts. The rest of the daemon suite ran as the invoking uid to exercise spool ownership as configured.
 - Archived command recovery checks expiry only for command-screen chunks. A synthetic release benchmark over 10,000 chunks, including 100 command screens, and 10,000 expiry markers measured a median witness scan of 233 µs before filtering and 13 µs after.
+- Agent PATH lookup constructs candidates up to the first executable. With a first-entry hit, a synthetic release benchmark measured 1.79 µs before and 1.24 µs after with eight entries, and 8.09 µs before and 1.22 µs after with 128 entries.
 - A release-build SQLite comparison ran 20 single-chunk updates over 10,000 existing chunks on each path. Median update time was 52.5 ms for the full-replacement path and 0.26 ms for the tail path. Process writes fell from 22.1 MB to 4.8 MB. This measures the index API on synthetic text; end-to-end indexing still includes rendering and command metadata work.
 - The offline bnb 0.11.0 pilot decoded every fixed header in the installed kernel's BTF and matched all 160,830 records field for field. One release run measured median scans of 687 µs with checked native reads and 852 µs with bnb. Native reads also keep the decoder dependency-free.
 
