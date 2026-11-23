@@ -119,7 +119,10 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
     let output: Vec<u8> = frames
         .iter()
         .filter_map(|f| match &f.body {
-            Some(Body::Output(o)) => Some(o.data.clone()),
+            Some(Body::Output(o)) => {
+                assert_eq!(usize::try_from(o.total).unwrap(), o.data.len());
+                Some(o.data.clone())
+            }
             _ => None,
         })
         .flatten()
