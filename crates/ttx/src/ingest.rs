@@ -1706,9 +1706,11 @@ mod tests {
 
         for invalid in [
             vec!["--match", " "],
+            vec!["--match", "make", "--match", "check"],
             vec!["--recording", "--json"],
+            vec!["--recording", "one", "--recording", "two"],
             vec!["--json", "--json"],
-            vec!["--exit", "1", "--exit", "2"],
+            vec!["--unknown", "value"],
             vec!["--directory", ""],
             vec!["--since", "3", "--before", "3"],
             vec!["--since", "-1"],
@@ -1719,6 +1721,22 @@ mod tests {
         let id = id.to_string();
         assert!(parse(&["--id", &id, "--match", "ls"]).is_err());
         assert!(parse(&["--match", "ls", "--id", &id]).is_err());
+        assert!(parse(&["--id", &id, "--id", &id]).is_err());
+
+        for (flag, value) in [
+            ("--exit", "1"),
+            ("--directory", "/srv/app"),
+            ("--principal", "builder"),
+            ("--since", "2"),
+            ("--before", "3"),
+            ("--min-duration-ms", "5"),
+        ] {
+            let error = parse(&[flag, value, flag, value]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("duplicate history filter {flag}")
+            );
+        }
     }
 
     #[test]
