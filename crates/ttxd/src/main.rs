@@ -2250,6 +2250,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_recording_store_requires_a_private_root_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().expect("store parent");
+        let fresh = root.path().join("fresh");
+        let _ = prepare_store(&fresh);
+        assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o077, 0);
+
+        let store = root.path().join("store");
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!(
+            prepare_store(&store).is_ok(),
+            unsafe { libc::geteuid() } == 0
+        );
+
+        let alias = root.path().join("alias");
+        symlink(&store, &alias).unwrap();
+        assert!(prepare_store(&alias).is_err());
+
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_store(&store).is_err());
+    }
+
+    #[test]
+    fn records_lost_to_storage_are_counted_until_the_mirror_releases_its_lock() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = Store::open(root.path(), "boot".into(), store::Clock::now()).expect("open");
+        let deleter = delete::Deleter::new(root.path().to_path_buf());
+        let mut written = Written::default();
+
+        let error = stored(&mut store, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        })
+        .expect_err("non-storage error");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert!(!store.in_outage());
+
+        stored(&mut store, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .expect("storage failure enters outage");
+        assert!(store.in_outage());
+        stored(&mut store, |_| {
+            panic!("do not attempt writes during an outage")
+        })
+        .unwrap();
+        let mirror = deleter.mirror.lock().unwrap();
+        assert_eq!(
+            recover_store(&mut store, &mut written, &deleter).unwrap(),
+            None
+        );
+        assert!(store.in_outage());
+        drop(mirror);
+
+        assert_eq!(
+            recover_store(&mut store, &mut written, &deleter).unwrap(),
+            Some(2)
+        );
+        assert!(!store.in_outage());
+        assert_eq!(
+            recover_store(&mut store, &mut written, &deleter).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn both_daemon_shutdown_signals_set_the_stop_flag() {
+        const CHILD: &str = "TTX_TEST_DAEMON_STOP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::both_daemon_shutdown_signals_set_the_stop_flag",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("isolated signal test");
+            assert!(
+                child.status.success(),
+                "{:?}: {}",
+                child.status,
+                String::from_utf8_lossy(&child.stdout)
+            );
+            return;
+        }
+
+        install_signals();
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            STOP.store(false, Ordering::SeqCst);
+            // SAFETY: the child installed the daemon's handler for these signals.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            assert!(STOP.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
     fn shell_environment_requires_a_complete_non_private_snapshot() {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
