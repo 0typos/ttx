@@ -10,15 +10,15 @@
 //! proxy pid, the process that will check it: it holds for that owned
 //! terminal and no other.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 
 use tokio::sync::watch;
 use ttx_id::Id;
 
-/// Bits a grant may hold now: `r`, `w` (raw input, enforced by the
-/// proxy's queue), `x`, and live observation (`l`).
+/// Bits a grant may hold in canonical order. The proxy queue enforces
+/// raw input (`w`). Live observation uses `l`.
 const BITS: &str = "lrwx";
 /// The longest a grant lives, and how many live grants one uid may hold:
 /// the table is a root daemon's memory.
@@ -317,13 +317,11 @@ impl Grants {
             ));
         }
         let token = random_token().map_err(|e| format!("no randomness: {e}"))?;
-        let mut sorted: Vec<char> = bits.chars().collect();
-        sorted.sort_unstable();
-        sorted.dedup();
+        let bits = BITS.chars().filter(|&bit| bits.contains(bit)).collect();
         let grant = Grant {
             id: Id::try_now().map_err(|e| format!("no randomness for the grant id: {e}"))?,
             principal: format!("uid{owner_uid}/{name}"),
-            bits: sorted.into_iter().collect(),
+            bits,
             proxy,
             any_proxy,
             expires_unix_ns: now_unix_ns.saturating_add(u64::from(ttl_secs) * 1_000_000_000),
@@ -431,6 +429,7 @@ impl Grants {
 
     /// Ids of every grant narrowed, at any depth, from `id`.
     fn descendants(&self, id: Id) -> Vec<Id> {
+        let mut visited = HashSet::from([id]);
         let mut out = vec![id];
         let mut next = 0;
         while next < out.len() {
@@ -439,7 +438,7 @@ impl Grants {
             out.extend(
                 self.by_hash
                     .values()
-                    .filter(|g| g.parent == Some(at))
+                    .filter(|g| g.parent == Some(at) && visited.insert(g.id))
                     .map(|g| g.id),
             );
         }
@@ -662,7 +661,7 @@ mod tests {
     #[test]
     fn a_grant_checks_for_its_proxy_and_bit_until_it_expires() {
         let mut g = Grants::default();
-        let (grant, token) = issue(&mut g, "claude", "xr").expect("issue");
+        let (grant, token) = issue(&mut g, "claude", "xrxr").expect("issue");
         assert_eq!(grant.principal, "uid1000/claude");
         assert_eq!(grant.bits, "rx");
         let ok = |g: &Grants, p: Proxy, uid: u32, bit: char, now: u64| {
@@ -708,6 +707,21 @@ mod tests {
         );
         let (other, _) = issue(&mut g, "b", "x").expect("issue");
         assert!(g.revoke(other.id, 0).is_ok(), "root may");
+    }
+
+    #[test]
+    fn descendant_walk_visits_each_grant_id_once() {
+        let mut grants = Grants::default();
+        let (parent, token) = issue(&mut grants, "parent", "x").expect("parent");
+        let (child, _) = grants
+            .attenuate(&token, 1000, "child", "x", 30, NOW)
+            .expect("child");
+        let (_, duplicate) = grants
+            .attenuate(&token, 1000, "duplicate", "x", 30, NOW)
+            .expect("duplicate");
+        // A damaged snapshot can load the same ID under different token hashes.
+        grants.by_hash.get_mut(&hash(&duplicate)).unwrap().id = child.id;
+        assert_eq!(grants.descendants(parent.id), [child.id]);
     }
 
     #[test]
