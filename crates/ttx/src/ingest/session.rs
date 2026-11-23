@@ -1119,11 +1119,55 @@ mod tests {
     }
 
     #[test]
+    fn a_process_gap_at_the_output_timestamp_precedes_that_output() {
+        let recording = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let mut session = Session::new(&recording).expect("session");
+        let facts = [(2, Fact::Gap), (3, Fact::Gap)];
+        let enter = Body::Input(v1::Input {
+            enters: 1,
+            ..v1::Input::default()
+        });
+        let output = Body::Output(v1::Output {
+            data: b"output after process evidence was lost\r\n".to_vec(),
+            ..v1::Output::default()
+        });
+        for (at, body) in [(1, enter), (2, output)] {
+            session
+                .frame(
+                    segment,
+                    at,
+                    v1::Frame {
+                        time: Some(v1::Time {
+                            mono_ns: at,
+                            unix_ns: at,
+                        }),
+                        body: Some(body),
+                    },
+                    &facts,
+                )
+                .expect("process frame");
+        }
+
+        assert_eq!(session.facts_fed, 1);
+        let derived = session.finish(&facts).expect("finish");
+        assert_eq!(derived.submissions.len(), 1);
+        assert_eq!(derived.submissions[0].text, None);
+        assert!(
+            derived
+                .chunks
+                .iter()
+                .any(|(_, text)| text == "output after process evidence was lost")
+        );
+    }
+
+    #[test]
     fn admitted_argv_carries_its_queue_principal_into_the_command() {
         let recording = Id::from_u128(1).to_string();
         let segment = Id::from_u128(2);
         for (source, raw, principal) in [
             (v1::Source::Queue, false, Some("agent")),
+            (v1::Source::Api, false, Some("agent")),
             (v1::Source::Queue, true, None),
             (v1::Source::Keyboard, false, None),
         ] {
