@@ -20,8 +20,9 @@ This log records decisions made on the cleanup branch and questions deferred dur
 
 ## Validation
 
-- An isolated KVM guest using Linux 7.3.3 loaded the probes and persisted observed PTY output. A second boot persisted output from a worker after its group leader exited. Direct injection of the privacy stop flag suppressed publication and survived pinned restart. The tests did not inject a failure into the kernel's marking helpers.
-- An isolated guest workload timed 8,192 one-byte pipe writes. The p99 was about 1.2 µs with no daemon and 3.8 µs under pipes capture. This is a guest microbenchmark for a followed destination; it does not characterize terminal input latency or shared-lock contention under mixed load.
+- Isolated KVM guests running Linux 7.2.13 and 7.3.3 persisted observed PTY output and kept a worker's output after its leader exited. The stored exit used the leader's name and the group status. Injecting the privacy stop flag suppressed publication across pinned restart. Marking-helper fault injection and the compatibility path for tracepoints without a group-dead flag remain unverified.
+- An isolated Linux 7.3.3 guest upgraded from `b3f07b0` through a pinned replacement, then rolled back with the privacy latch clear. All three runs persisted their bytes in the same store.
+- An isolated guest workload timed 8,192 one-byte pipe writes. The p99 was about 1.2 µs with no daemon and 3.8 µs under pipes capture for a followed destination. Terminal input latency and shared-lock contention under mixed load remain unverified.
 - Rust 1.89.0 rejected a conditional match guard in the terminal browser. Rewrote that branch with a conditional inside the arm to preserve the declared minimum.
 - A release-build SQLite comparison ran 20 single-chunk updates over 10,000 existing chunks on each path. Median update time was 52.5 ms for the full-replacement path and 0.26 ms for the tail path. Process writes fell from 22.1 MB to 4.8 MB. This measures the index API on synthetic text; end-to-end indexing still includes rendering and command metadata work.
 
