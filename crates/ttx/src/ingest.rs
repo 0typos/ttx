@@ -1890,6 +1890,7 @@ mod tests {
         }
         let original = read_assertions(log.path());
         assert_eq!(original.in_force.len(), 3);
+        assert!(original.made[&a].starts_with("1 to "));
         let recorded = assertion_frames(log.path());
         let first = recorded
             .iter()
@@ -1904,12 +1905,93 @@ mod tests {
         append_assertion(log.path(), retraction, "retract", id).expect("withdraw one correction");
         let restored = read_assertions(log.path());
         assert!(!restored.in_force.contains_key(&a));
-        assert_ne!(restored.made.get(&a), original.made.get(&a));
+        assert!(restored.made[&a].starts_with("2 to "));
         assert_eq!(restored.in_force.get(&b), original.in_force.get(&b));
         assert_eq!(
             restored.in_force.get(&id.to_string()),
             original.in_force.get(&id.to_string())
         );
+    }
+
+    #[test]
+    fn legacy_retractions_require_one_unambiguous_assertion_target() {
+        let terminal = Id::from_u128(1);
+        let assertion_id = Id::from_u128(2).to_bytes().to_vec();
+        let recording = format!("owned/1000/{terminal}");
+        let original = v1::Assertion {
+            id: assertion_id.clone(),
+            recording: Some(recording.clone()),
+            kind: v1::assertion::Kind::Reject.into(),
+            ..Default::default()
+        };
+        let retraction = v1::Assertion {
+            supersedes: assertion_id,
+            kind: v1::assertion::Kind::Retract.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            assertion_scope(&retraction, std::slice::from_ref(&original)),
+            Some(recording)
+        );
+        let duplicate = v1::Assertion {
+            recording: Some(format!("owned/1001/{terminal}")),
+            ..original.clone()
+        };
+        let modern = v1::Assertion {
+            recording: duplicate.recording.clone(),
+            ..retraction.clone()
+        };
+        assert_eq!(
+            assertion_scope(&modern, std::slice::from_ref(&original)),
+            duplicate.recording
+        );
+        assert_eq!(
+            assertion_scope(&retraction, &[original.clone(), duplicate]),
+            None
+        );
+        let mut short = retraction.clone();
+        short.supersedes.pop();
+        assert_eq!(
+            assertion_scope(&short, std::slice::from_ref(&original)),
+            None
+        );
+        let bare = v1::Assertion {
+            terminal: terminal.to_bytes().to_vec(),
+            ..retraction.clone()
+        };
+        assert_eq!(
+            assertion_scope(&bare, std::slice::from_ref(&original)),
+            Some(terminal.to_string())
+        );
+        let mut correction = retraction;
+        correction.kind = v1::assertion::Kind::Reject.into();
+        assert_eq!(assertion_scope(&correction, &[original]), None);
+    }
+
+    #[test]
+    fn assertions_with_a_managed_key_reject_an_extra_terminal_id() {
+        let id = Id::from_u128(1);
+        let valid = v1::Assertion {
+            recording: Some(format!("owned/1000/{id}")),
+            ..Default::default()
+        };
+        assert_eq!(assertion_key(&valid), valid.recording);
+        assert_eq!(
+            assertion_key(&v1::Assertion {
+                terminal: id.to_bytes().to_vec(),
+                ..valid
+            }),
+            None
+        );
+        for invalid in [id.to_string(), format!("owned/01000/{id}")] {
+            assert_eq!(
+                assertion_key(&v1::Assertion {
+                    recording: Some(invalid),
+                    ..Default::default()
+                }),
+                None
+            );
+        }
     }
 
     fn output(at: u64, data: &[u8]) -> Vec<u8> {
