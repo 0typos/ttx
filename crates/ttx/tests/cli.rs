@@ -237,3 +237,29 @@ fn attach_shows_from_now_on_and_leaves_when_the_proxy_has_ended() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("OLD-OUTPUT"));
     assert!(String::from_utf8_lossy(&out.stderr).contains("has ended"));
 }
+
+#[test]
+fn attach_dispatches_observed_and_granted_requests_to_the_daemon() {
+    let dir = tempfile::tempdir().expect("no daemon here");
+    let id = ttx_id::Id::from_u128(1).to_string();
+    let invoke = |flag: Option<&str>, grant: Option<&str>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .arg("attach")
+            .args(flag)
+            .arg(&id)
+            .env("TTX_SOCKET", dir.path().join("absent.sock"))
+            .env("TTX_SPOOL", dir.path())
+            .env_remove("TTX_GRANT");
+        if let Some(grant) = grant {
+            command.env("TTX_GRANT", grant);
+        }
+        let out = command.output().expect("run attach");
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).expect("UTF-8 error")
+    };
+    assert!(invoke(Some("--bogus"), None).contains("usage: ttx attach"));
+    assert!(invoke(Some("--observed"), Some("grant")).contains("only applies"));
+    assert!(invoke(Some("--observed"), None).contains("absent.sock"));
+    assert!(invoke(None, Some("grant")).contains("absent.sock"));
+}

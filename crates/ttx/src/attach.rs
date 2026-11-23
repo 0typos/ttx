@@ -35,28 +35,50 @@ pub fn attach(args: &[String]) -> anyhow::Result<()> {
     }
     let id = id.to_string();
     let dir = crate::shell::spool_dir()?.join(&id);
-    let found = segments(&dir);
-    anyhow::ensure!(
-        !found.is_empty(),
-        "no local recording {id} in {}; managed live observation requires an l grant",
-        dir.display()
-    );
-    let proxy = proxy_of(&found[0]);
-    let mut seg = found.last().cloned().context("a segment")?;
-    let mut offset = complete_tail(&seg)?;
+    let mut segments_at_start = segments(&dir);
+    let Some(segment) = segments_at_start.pop() else {
+        anyhow::bail!(
+            "no local recording {id} in {}; managed live observation requires an l grant",
+            dir.display()
+        );
+    };
+    let first = segments_at_start.first().unwrap_or(&segment);
+    let proxy = proxy_of(first).map(|pid| PathBuf::from(format!("/proc/{pid}")));
+    let offset = complete_tail(&segment)?;
     eprintln!("ttx: attached to {id}, from now on (observe only; Ctrl-C leaves)");
-    let out = std::io::stdout();
+    follow_local(
+        segment,
+        offset,
+        &mut std::io::stdout(),
+        || proxy.as_ref().is_some_and(|path| path.exists()),
+        || segments(&dir),
+    )?;
+    eprintln!("\r\nttx: {id} has ended");
+    Ok(())
+}
+
+/// Read new frames from the active segment and any successor until the proxy exits.
+fn follow_local(
+    mut segment: PathBuf,
+    mut offset: u64,
+    out: &mut impl Write,
+    mut proxy_running: impl FnMut() -> bool,
+    mut list_segments: impl FnMut() -> Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    let mut successor = None;
     loop {
+        // A proxy that exits during this pass may publish more bytes before
+        // it disappears. Start the last pass after observing its exit.
+        let running = proxy_running();
         let mut shown = false;
-        if let Ok(reader) = Reader::open_at(&seg, offset) {
-            let mut reader = reader;
-            // A torn tail is a frame still being written: tried again.
+        if let Ok(mut reader) = Reader::open_at(&segment, offset) {
+            // Retry a partial frame on the next pass.
             while let Some(payload) = reader.next() {
                 let payload = match payload {
                     Ok(payload) => payload,
                     Err(ReadError::Truncated { .. }) => break,
                     Err(error) => {
-                        return Err(error).with_context(|| format!("read {}", seg.display()));
+                        return Err(error).with_context(|| format!("read {}", segment.display()));
                     }
                 };
                 offset = reader.offset();
@@ -65,23 +87,27 @@ pub fn attach(args: &[String]) -> anyhow::Result<()> {
                     ..
                 }) = ttx_frame::decode(&payload)
                 {
-                    out.lock().write_all(&o.data)?;
+                    out.write_all(&o.data)?;
                     shown = true;
                 }
             }
         }
         if shown {
-            out.lock().flush()?;
+            out.flush()?;
             continue;
         }
-        // Rotated: the next segment, from its start.
-        if let Some(next) = segments(&dir).into_iter().find(|s| *s > seg) {
-            seg = next;
+        if let Some(next) = successor.take() {
+            segment = next;
             offset = 0;
             continue;
         }
-        if proxy.is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
-            eprintln!("\r\nttx: {id} has ended");
+        // The successor seals the current segment. Reopen the sealed file
+        // once to read any bytes written after the last pass reached EOF.
+        successor = list_segments().into_iter().find(|path| *path > segment);
+        if successor.is_some() {
+            continue;
+        }
+        if !running {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -185,7 +211,152 @@ fn proxy_of(first: &Path) -> Option<u32> {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
-    use ttx_log::{Writer, crc32c};
+    use std::io::{Seek, SeekFrom};
+    use ttx_log::{IndexWriter, Writer, crc32c};
+
+    #[tokio::test]
+    async fn attach_surfaces_an_error_from_the_live_stream() {
+        struct FailedChunk;
+
+        impl tonic::codec::Decoder for FailedChunk {
+            type Item = LiveOutput;
+            type Error = tonic::Status;
+
+            fn decode(
+                &mut self,
+                _body: &mut tonic::codec::DecodeBuf<'_>,
+            ) -> Result<Option<LiveOutput>, tonic::Status> {
+                Err(tonic::Status::data_loss("live output was lost"))
+            }
+        }
+
+        let body = axum::body::Body::from([0, 0, 0, 0, 1, 0].as_slice());
+        let stream = tonic::Streaming::new_response(
+            FailedChunk,
+            body,
+            axum::http::StatusCode::OK,
+            None,
+            None,
+        );
+        let err = print_stream(Id::from_u128(1), stream)
+            .await
+            .expect_err("stream error");
+        assert_eq!(err.to_string(), "live output was lost");
+    }
+
+    #[test]
+    fn attach_drains_the_last_bytes_and_a_rotation_after_the_proxy_has_ended() {
+        let temp = tempfile::tempdir().expect("temporary spool");
+        let first = temp.path().join("a.seg");
+        let mut writer = Writer::create(&first, Id::from_u128(1)).expect("segment");
+        writer.flush().expect("header");
+        let offset = writer.position();
+        let output = |data: &[u8]| {
+            ttx_frame::encode(&v1::Frame {
+                time: None,
+                body: Some(Body::Output(v1::Output {
+                    data: data.to_vec(),
+                    ..Default::default()
+                })),
+            })
+        };
+        let mut writer = Some(writer);
+        let stopped = || {
+            if let Some(mut writer) = writer.take() {
+                writer.append(&output(b"last frame")).expect("last frame");
+                writer.flush().expect("flush last frame");
+                let next = temp.path().join("b.seg");
+                let mut writer = Writer::create(&next, Id::from_u128(2)).expect("rotation");
+                writer
+                    .append(&output(b" and rotation"))
+                    .expect("next frame");
+                writer.flush().expect("flush next frame");
+            }
+            false
+        };
+        let mut seen = Vec::new();
+        follow_local(first, offset, &mut seen, stopped, || segments(temp.path()))
+            .expect("finish attach");
+        assert_eq!(seen, b"last frame and rotation");
+    }
+
+    #[test]
+    fn a_rotation_published_after_eof_still_yields_the_preceding_frames() {
+        let temp = tempfile::tempdir().expect("temporary spool");
+        let first = temp.path().join("a.seg");
+        let mut writer = Writer::create(&first, Id::from_u128(1)).expect("segment");
+        writer.flush().expect("header");
+        let offset = writer.position();
+        let mut writer = Some(writer);
+        let mut seen = Vec::new();
+        follow_local(
+            first,
+            offset,
+            &mut seen,
+            || false,
+            || {
+                if let Some(mut writer) = writer.take() {
+                    let frame = v1::Frame {
+                        time: None,
+                        body: Some(Body::Output(v1::Output {
+                            data: b"tail before rotation".to_vec(),
+                            ..Default::default()
+                        })),
+                    };
+                    writer
+                        .append(&ttx_frame::encode(&frame))
+                        .expect("final frame");
+                    writer.sync().expect("finish segment");
+                    Writer::create(&temp.path().join("b.seg"), Id::from_u128(2)).expect("rotate");
+                }
+                segments(temp.path())
+            },
+        )
+        .expect("finish attach");
+        assert_eq!(seen, b"tail before rotation");
+    }
+
+    #[test]
+    fn proxy_identity_rejects_pid_zero() {
+        let temp = tempfile::tempdir().expect("temporary spool");
+        for (pid, expected) in [(42, Some(42)), (0, None)] {
+            let path = temp.path().join(format!("{pid}.seg"));
+            let mut writer = Writer::create(&path, Id::from_u128(1)).expect("segment");
+            let frame = v1::Frame {
+                time: None,
+                body: Some(Body::Terminal(v1::Terminal {
+                    proxy_pid: pid,
+                    ..Default::default()
+                })),
+            };
+            writer
+                .append(&ttx_frame::encode(&frame))
+                .expect("terminal frame");
+            writer.flush().expect("flush");
+            assert_eq!(proxy_of(&path), expected);
+        }
+    }
+
+    #[test]
+    fn attach_uses_the_last_complete_checkpoint() {
+        let temp = tempfile::tempdir().expect("temporary spool");
+        let path = temp.path().join("active.seg");
+        let mut writer = Writer::create(&path, Id::from_u128(1)).expect("segment");
+        let previous = b"previous";
+        writer.append(previous).expect("first frame");
+        let checkpoint = writer.position();
+        writer.append(b"checkpoint").expect("checkpoint frame");
+        writer.flush().expect("flush segment");
+        let mut file = OpenOptions::new().write(true).open(&path).expect("segment");
+        file.seek(SeekFrom::Start(checkpoint - previous.len() as u64))
+            .expect("locate previous payload");
+        file.write_all(b"x").expect("damage previous payload");
+
+        let mut index = IndexWriter::create(&path.with_extension("idx")).expect("index");
+        index.push(1, checkpoint).expect("checkpoint");
+        index.sync().expect("sync index");
+        assert_eq!(complete_tail(&path).expect("tail"), writer.position());
+    }
 
     #[test]
     fn attach_skips_complete_frames_and_retries_the_active_frame() {
