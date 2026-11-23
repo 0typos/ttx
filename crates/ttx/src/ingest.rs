@@ -2413,7 +2413,6 @@ mod tests {
                         tgid: 42,
                         ..Default::default()
                     }),
-                    ..Default::default()
                 }),
             ),
             (
