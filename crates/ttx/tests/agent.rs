@@ -2,7 +2,7 @@
 //! one at a time, and leaves with the command's exit code; the record links
 //! the submission, the exec (exact argv), the output, and the exit.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -609,21 +609,88 @@ fn headless_recording_keeps_output_when_nobody_reads_its_stdout() {
     assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
     assert!(proxy.wait_before(Duration::from_secs(5)).success());
     let mut captured = 0;
-    for entry in std::fs::read_dir(spool.join(id)).expect("recording directory") {
+    for frame in recording_frames(&spool.join(id)) {
+        if let Some(Body::Output(output)) = frame.body {
+            assert_eq!(output.total as usize, output.data.len());
+            assert!(output.data.iter().all(|&byte| byte == 0));
+            captured += output.data.len();
+        }
+    }
+    assert_eq!(captured, 262_144);
+}
+
+#[test]
+fn piped_stdin_reaches_the_command_and_eof_leaves_the_agent_available() {
+    let tmp = tempfile::tempdir().expect("agent fixture");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("runtime");
+    let ready = tmp.path().join("ready");
+    let daemon = common::daemon(tmp.path(), "stdin");
+    let (proxy, id) = agent(&spool, &runtime, &daemon, Stdio::null());
+    let mut proxy = Reap(proxy);
+    let run = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .args(["run", &id, "--"])
+            .env("TTX_SOCKET", &daemon.socket)
+            .env("TTX_GRANT", &daemon.token)
+            .env("XDG_RUNTIME_DIR", &runtime);
+        command
+    };
+    let client = run()
+        .args(["/bin/sh", "-c"])
+        .arg(r#": > "$1"; read first && read second && [ "$first:$second" = "one:two" ]"#)
+        .arg("sh")
+        .arg(&ready)
+        .spawn()
+        .expect("run stdin consumer");
+    let mut client = Reap(client);
+    let started = Instant::now();
+    while !ready.is_file() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "command did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = b"one\rtwo\n";
+    let mut stdin = proxy.0.stdin.take().expect("proxy stdin");
+    stdin.write_all(input).expect("forward stdin");
+    drop(stdin);
+    assert!(client.wait_before(Duration::from_secs(5)).success());
+    let mut next = Reap(run().arg("/bin/true").spawn().expect("following command"));
+    assert!(next.wait_before(Duration::from_secs(5)).success());
+
+    // SAFETY: signal only the proxy started by this test.
+    assert_eq!(unsafe { libc::kill(proxy.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(proxy.wait_before(Duration::from_secs(5)).success());
+    let (mut bytes, mut enters) = (0, 0);
+    for frame in recording_frames(&spool.join(id)) {
+        if let Some(Body::Input(input)) = frame.body
+            && input.source == v1::Source::Keyboard as i32
+        {
+            assert_eq!(input.len, input.total);
+            assert!(input.admitted.is_empty());
+            bytes += input.len;
+            enters += input.enters;
+        }
+    }
+    assert_eq!(bytes as usize, input.len());
+    assert_eq!(enters, 2);
+}
+
+fn recording_frames(dir: &Path) -> Vec<v1::Frame> {
+    let mut frames = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("recording directory") {
         let path = entry.expect("recording entry").path();
         if path.extension() != Some("seg".as_ref()) {
             continue;
         }
         for payload in Reader::open(&path).expect("recording") {
-            let frame = ttx_frame::decode(&payload.expect("frame")).expect("decode");
-            if let Some(Body::Output(output)) = frame.body {
-                assert_eq!(output.total as usize, output.data.len());
-                assert!(output.data.iter().all(|&byte| byte == 0));
-                captured += output.data.len();
-            }
+            frames.push(ttx_frame::decode(&payload.expect("frame")).expect("decode"));
         }
     }
-    assert_eq!(captured, 262_144);
+    frames
 }
 
 /// "exec <comm>" and "exit <comm> <status>" for every exec and exit frame.
