@@ -262,42 +262,40 @@ impl Runs {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let stdio = stdio(h, fresh);
+        let follow_output = self.piped.is_some();
         // The files it writes to, to read back at its end, held while it is there to ask.
         let held = [0, 1].map(|i| {
             stdio
                 .get(i)
-                .filter(|_| fresh && self.piped.is_some())
+                .filter(|_| fresh && follow_output)
                 .and_then(|one| crate::piped::hold(&format!("/proc/{}/fd/{}", h.tgid, one.fd), one))
         });
-        let followed = stdio.clone();
         let run = self.open.get_mut(&key).expect("opened above");
         let run_id = run.id;
-        append(
-            run,
-            &v1::Frame {
-                time: Some(time),
-                body: Some(Body::Args(v1::Args {
-                    cid: h.cid,
-                    stdio,
-                    pid: h.pid,
-                    tgid: h.tgid,
-                    argv: ttx_api::arguments(area, h.total > h.len),
-                    cut: h.total > h.len,
-                    cwd,
-                    leader: true,
-                    uid: h.uid,
-                    ppid: h.ppid,
-                    pgid: h.pgid,
-                    sid: h.sid,
-                    parent_start_ns: h.parent_start_ns,
-                })),
-            },
-        )?;
+        let frame = v1::Frame {
+            time: Some(time),
+            body: Some(Body::Args(v1::Args {
+                cid: h.cid,
+                stdio,
+                pid: h.pid,
+                tgid: h.tgid,
+                argv: ttx_api::arguments(area, h.total > h.len),
+                cut: h.total > h.len,
+                cwd,
+                leader: true,
+                uid: h.uid,
+                ppid: h.ppid,
+                pgid: h.pgid,
+                sid: h.sid,
+                parent_start_ns: h.parent_start_ns,
+            })),
+        };
+        append(run, &frame)?;
         run.commands += 1;
         self.commands.insert(h.tgid, key);
         let dir = self.dir(key.0, run_id);
-        if let Some(piped) = self.piped.as_mut() {
-            piped.follow(h.cid, (h.tgid, key.0), dir, &followed, held);
+        if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
+            piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
         }
         Ok(frames + 1)
     }
@@ -753,6 +751,37 @@ mod tests {
 
         assert!(real_run.join(CLOSED).is_file());
         assert!(!external_run.join(CLOSED).exists());
+    }
+
+    #[test]
+    fn a_runs_command_registers_its_pipe_for_output_capture() {
+        use ttx_log::piped::{Found, find};
+
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.piped = Some(crate::piped::Piped::new(256));
+        let mut command = header(10, 5, 77);
+        command.cid = 89;
+        command.stdio[0] = StdioFact {
+            file: 1,
+            mode: libc::S_IFIFO as u16,
+            ..StdioFact::default()
+        };
+        runs.args(time(1), &command, b"", false, None)
+            .expect("record command");
+        let output = runs.piped.as_mut().expect("pipe capture");
+        output.data(2, command.cid, 0, 0, b"stdout");
+        output.end(3, command.cid, 0, 6);
+        let recordings = run_dirs(root.path(), 1000);
+        let [recording] = recordings.as_slice() else {
+            panic!("expected one run");
+        };
+        let Found::Piped(kept) = find(recording, command.cid, 0) else {
+            panic!("missing command output");
+        };
+        assert_eq!(kept.kept(), 6);
+        assert_eq!(kept.seen(), Some(6));
+        assert_eq!(kept.text(|_| panic!("unexpected gap")), b"stdout");
     }
 
     #[test]
