@@ -852,6 +852,7 @@ mod tests {
             return;
         }
         let wake = Wake::install().expect("signal delivery");
+        assert!(master_empty(wake.read_fd()));
         // SAFETY: query the capacity of the live descriptor. Sockets report EINVAL.
         let pipe_capacity = unsafe { libc::fcntl(wake.read_fd(), libc::F_GETPIPE_SZ) };
         let signals = usize::try_from(pipe_capacity).unwrap_or(0).max(4_096);
@@ -859,6 +860,7 @@ mod tests {
             signal_hook::low_level::raise(libc::SIGWINCH).expect("resize");
         }
         signal_hook::low_level::raise(libc::SIGTERM).expect("terminate");
+        assert!(!master_empty(wake.read_fd()));
         let woke = wake.take();
         assert!(woke.winch);
         assert!(
@@ -866,6 +868,18 @@ mod tests {
             "termination was lost after resize notifications"
         );
         assert!(!woke.interrupted);
+        assert!(master_empty(wake.read_fd()));
+        let drained = wake.take();
+        assert!(!drained.winch && !drained.chld && !drained.hangup && !drained.interrupted);
+
+        for signal in [libc::SIGHUP, libc::SIGQUIT] {
+            signal_hook::low_level::raise(signal).expect("hang up");
+            assert!(wake.take().hangup);
+        }
+        signal_hook::low_level::raise(libc::SIGCHLD).expect("child exit");
+        signal_hook::low_level::raise(libc::SIGINT).expect("interrupt");
+        let woke = wake.take();
+        assert!(woke.chld && woke.hangup && woke.interrupted);
     }
 }
 
