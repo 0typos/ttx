@@ -164,6 +164,12 @@ Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search
 features.
 
+Replace `ttx` and `ttxd` together. A newer `ttx` against an older daemon
+silently ignores search filters the daemon does not know (`--kind`,
+`--older-than`, `--smaller-than`, `--command`): results come back wider than
+asked. Pruning across the two refuses rather than guesses, so nothing is
+deleted.
+
 ### Choose a storage budget
 
 Run `sudo ttx store status` to see the effective retention targets, the last
@@ -713,8 +719,9 @@ commands together or redirects (`;` `&` `|` `` ` `` `<` `>` `$(`) never
 matches. `--kind` (`pipes`, `ptys`, `shells`, repeated), `--older-than AGE`
 and `--smaller-than SIZE` choose the recordings looked in, by what the
 store holds of them as pruning does. A command lacking a field a filter
-reads does not pass it. Filtered output search matches command-screen
-snapshots with command boundaries. It omits ordinary scrollback chunks,
+reads does not pass it. Command-filtered output search matches
+command-screen snapshots with command boundaries. It omits ordinary
+scrollback chunks,
 whose timestamps alone cannot reliably identify the command that wrote
 them. Unfiltered search still covers both. Put flags before the query and
 use `--` to search for text that starts with a filter flag.

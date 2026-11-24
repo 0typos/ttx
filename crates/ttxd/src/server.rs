@@ -2236,11 +2236,7 @@ impl Ttxd for Service {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let request = request.into_inner();
-        let filters = request.filters.clone().unwrap_or_default();
-        filters.validate().map_err(Status::invalid_argument)?;
-        let Some(older_than_secs) = filters.older_than_secs else {
-            return Err(Status::invalid_argument("an age of more than none"));
-        };
+        let (filters, older_than_secs) = prune_filters(&request)?;
         let tracking = self.tracking()?;
         let asks_index = filters.on_commands() || request.no_commands;
         let binary = match (asks_index, &tracking.search) {
@@ -3590,6 +3586,23 @@ fn by_commands(
     Ok((taken, not_indexed))
 }
 
+/// A prune request's filters, valid, and its age. An older client's request carries its
+/// filters in fields now reserved, and none here: refused rather than read as none.
+fn prune_filters(
+    request: &PruneRecordingsRequest,
+) -> Result<(ttx_api::v1::CommandFilters, u64), Status> {
+    let Some(filters) = request.filters.clone() else {
+        return Err(Status::invalid_argument(
+            "update ttx: filters are carried in `filters`",
+        ));
+    };
+    filters.validate().map_err(Status::invalid_argument)?;
+    let Some(older_than_secs) = filters.older_than_secs else {
+        return Err(Status::invalid_argument("an age of more than none"));
+    };
+    Ok((filters, older_than_secs))
+}
+
 /// Whether the command filters (if `filtered`) take a recording that holds `any` command,
 /// every one of which passes them if `all_match`.
 fn takes(no_commands: bool, filtered: bool, any: bool, all_match: bool) -> bool {
@@ -4682,6 +4695,31 @@ mod tests {
         };
         assert!(searched(small).is_empty());
     }
+    #[test]
+    fn a_prune_request_without_its_filters_or_an_age_is_refused() {
+        // An older ttx's: its age, kinds and patterns sit in reserved fields.
+        let old = PruneRecordingsRequest {
+            delete: true,
+            ..Default::default()
+        };
+        let refused = prune_filters(&old).expect_err("old shape");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(refused.message().contains("update ttx"), "{refused:?}");
+        let ageless = PruneRecordingsRequest {
+            filters: Some(ttx_api::v1::CommandFilters::default()),
+            ..old.clone()
+        };
+        assert!(prune_filters(&ageless).is_err());
+        let aged = PruneRecordingsRequest {
+            filters: Some(ttx_api::v1::CommandFilters {
+                older_than_secs: Some(60),
+                ..Default::default()
+            }),
+            ..old
+        };
+        assert_eq!(prune_filters(&aged).expect("valid").1, 60);
+    }
+
     #[test]
     fn command_filters_take_only_what_they_name_and_only_what_the_index_saw_as_it_is() {
         // --no-commands: none; command filters: some, every one passing; both: either.

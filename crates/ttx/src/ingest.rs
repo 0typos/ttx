@@ -181,8 +181,13 @@ impl Filters {
 }
 
 /// A moment in Unix seconds: a number of them, or an age (`2h`, `7d`) meaning that long ago.
+/// A small bare number is refused: `--older-than 3600` means an hour ago, so it is likely
+/// meant as an age here too.
 fn instant(s: &str) -> Result<u64, String> {
-    if let Ok(secs) = s.parse() {
+    if let Ok(secs) = s.parse::<u64>() {
+        if secs < 1_000_000_000 {
+            return Err("Unix seconds before 2001: give an age a unit (e.g. 86400s)".to_owned());
+        }
         return Ok(secs);
     }
     let age = ttx_log::parse_age(s).ok_or("takes Unix seconds, or an age: 90s, 10m, 2h, 7d")?;
@@ -1143,13 +1148,26 @@ fn index_filters(
     Ok(filters)
 }
 
+/// The filters a `matches` request holds every command to. An older daemon sends its
+/// patterns in a field now reserved and no filters: answered with none, every recording
+/// that holds a command would pass, and be pruned.
+fn match_filters(
+    req: &ttx_api::v1::SearchChildRequest,
+) -> anyhow::Result<ttx_index::CommandFilters<'_>> {
+    let filters = req
+        .filters
+        .as_ref()
+        .context("update ttxd: a match request carries its filters")?;
+    index_filters(Some(filters))
+}
+
 /// List derived commands in the sandbox with a read-only index handle.
 pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
     if req.matches {
         let matches = idx
-            .command_matches(&req.keys, &index_filters(req.filters.as_ref())?)?
+            .command_matches(&req.keys, &match_filters(&req)?)?
             .into_iter()
             .map(|(key, source, any, all_match)| ttx_api::v1::CommandMatch {
                 key,
@@ -1712,6 +1730,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_match_request_without_filters_is_refused() {
+        // An older daemon's: its patterns sit in a reserved field, and none would take all.
+        let old = ttx_api::v1::SearchChildRequest {
+            matches: true,
+            ..Default::default()
+        };
+        let error = match_filters(&old).err().expect("refused");
+        assert!(error.to_string().contains("update ttxd"), "{error}");
+        let new = ttx_api::v1::SearchChildRequest {
+            filters: Some(ttx_api::v1::CommandFilters::default()),
+            ..old
+        };
+        assert!(match_filters(&new).is_ok());
+    }
+
+    #[test]
+    fn a_moment_is_unix_seconds_or_an_age_never_a_small_bare_number() {
+        assert_eq!(instant("1700000000"), Ok(1_700_000_000));
+        assert!(instant("86400").is_err(), "an age without its unit");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        let day_ago = instant("86400s").expect("an age");
+        assert!(day_ago <= now - 86400 && day_ago + 60 > now - 86400);
+        assert!(instant("yesterday").is_err());
+    }
+
+    #[test]
     fn forget_retries_an_owed_scrub_for_an_already_deleted_recording() {
         const CHILD: &str = "TTX_TEST_FORGET_INDEX_CHILD";
         const TERMINAL: &str = "synthetic";
@@ -1835,9 +1882,9 @@ mod tests {
             "--principal",
             "builder",
             "--since",
-            "2",
+            "2000000000",
             "--before",
-            "3",
+            "3000000000",
             "--min-duration-ms",
             "5",
         ])
@@ -1852,8 +1899,8 @@ mod tests {
         assert_eq!(indexed.exit, Some(-9));
         assert_eq!(indexed.directory, Some("/srv/app"));
         assert_eq!(indexed.principal, Some("builder"));
-        assert_eq!(indexed.since, Some(2_000_000_000));
-        assert_eq!(indexed.before, Some(3_000_000_000));
+        assert_eq!(indexed.since, Some(2_000_000_000_000_000_000));
+        assert_eq!(indexed.before, Some(3_000_000_000_000_000_000));
         assert_eq!(indexed.min_duration, Some(5_000_000));
 
         let id = Id::from_u128(42);
@@ -1874,7 +1921,7 @@ mod tests {
             vec!["--json", "--json"],
             vec!["--unknown", "value"],
             vec!["--directory", ""],
-            vec!["--since", "3", "--before", "3"],
+            vec!["--since", "3000000000", "--before", "3000000000"],
             vec!["--since", "-1"],
             vec!["--since", "18446744073709551615"],
         ] {
@@ -1889,8 +1936,8 @@ mod tests {
             ("--exit", "1"),
             ("--directory", "/srv/app"),
             ("--principal", "builder"),
-            ("--since", "2"),
-            ("--before", "3"),
+            ("--since", "2000000000"),
+            ("--before", "3000000000"),
             ("--min-duration-ms", "5"),
         ] {
             assert!(

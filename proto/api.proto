@@ -456,6 +456,7 @@ message SearchChildRequest {
   // command and whether every one passes the command filters of `filters`.
   bool matches = 11;
   reserved 12;
+  reserved "patterns";
 }
 
 message WatchCommandsRequest {
@@ -535,6 +536,7 @@ message DeleteRecordingRequest {
 
 message PruneRecordingsRequest {
   reserved 1, 2, 4, 5;
+  reserved "older_than_secs", "kinds", "smaller_than_bytes", "only_commands";
   // Delete them; otherwise only list them.
   bool delete = 3;
   // With command filters, also recordings with no commands; alone, only those.
