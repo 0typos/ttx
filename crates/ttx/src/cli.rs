@@ -204,6 +204,8 @@ pub enum Store {
     Status,
     /// A recording as an asciicast v2, to stdout.
     Export(export::ExportArgs),
+    /// List, or with --yes delete, whole recordings last written more than an age ago.
+    Prune(client::PruneArgs),
     /// Delete a whole owned recording, tombstoned.
     Delete {
         /// The recording id (`ttx tree` shows them).
@@ -348,6 +350,24 @@ mod tests {
                 clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
                 "{group}"
             );
+        }
+    }
+
+    #[test]
+    fn prune_takes_an_age_and_kinds() {
+        let cli = parse(&["store", "prune", "--older-than", "1h", "--kind", "pipes"]);
+        assert!(
+            matches!(&cli.command, Command::Store { command: Store::Prune(a) }
+                if a.older_than == 3600 && a.kind == ["pipes"] && !a.yes),
+            "{cli:?}"
+        );
+        for line in [
+            &["store", "prune"][..],
+            &["store", "prune", "--older-than", "0"],
+            &["store", "prune", "--older-than", "1h", "--kind", "files"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
 

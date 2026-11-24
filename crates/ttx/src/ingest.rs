@@ -1216,19 +1216,28 @@ pub(crate) fn history_request(
 /// Take a deleted terminal out of the default index, if there is one, and
 /// its text off the disk. False when there was nothing to forget.
 pub fn forget(terminal: &str) -> anyhow::Result<bool> {
+    Ok(forget_all(&[terminal])? > 0)
+}
+
+/// Forget each of `terminals` from the caller's index, opening it and scrubbing once: how
+/// many it held.
+pub fn forget_all(terminals: &[&str]) -> anyhow::Result<usize> {
     let db = default_db()?;
     let Ok(meta) = fs::metadata(&db) else {
-        return Ok(false);
+        return Ok(0);
     };
     // Root with a user's environment (`sudo -E`) would leave the user's
     // index with files they cannot write.
     // SAFETY: getuid cannot fail.
     if unsafe { libc::getuid() } == 0 && std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
         eprintln!("ttx: not touching {}: it is not root's", db.display());
-        return Ok(false);
+        return Ok(0);
     }
     let mut idx = open(&db)?;
-    let forgot = idx.forget(terminal).context("forget")?;
+    let mut forgot = 0;
+    for terminal in terminals {
+        forgot += usize::from(idx.forget(terminal).context("forget")?);
+    }
     idx.scrub_pending().context("scrub the index")?;
     Ok(forgot)
 }

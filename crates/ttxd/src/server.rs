@@ -59,12 +59,13 @@ use crate::sockets::Sockets;
 mod history;
 
 use history::{
-    HistoryScope, commands_child, recording_available, recording_ids, restrict_recording,
-    search_child,
+    HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
+    restrict_recording, search_child, segments_held,
 };
+use ttx_api::v1::{PruneRecordingsReply, PruneRecordingsRequest, PrunedRecording};
 
 #[cfg(test)]
-use history::{live_recording_keys, newest_of_each, segments_held, shell_seen};
+use history::{newest_of_each, shell_seen};
 
 pub type SharedLive = Arc<Mutex<Live>>;
 
@@ -2226,6 +2227,116 @@ impl Ttxd for Service {
         Ok(Response::new(DeleteRecordingReply { removed }))
     }
 
+    async fn prune_recordings(
+        &self,
+        request: Request<PruneRecordingsRequest>,
+    ) -> Result<Response<PruneRecordingsReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
+        let request = request.into_inner();
+        if request.older_than_secs == 0 {
+            return Err(Status::invalid_argument("an age of more than none"));
+        }
+        if let Some(kind) = request
+            .kinds
+            .iter()
+            .find(|k| !["pipes", "ptys", "shells"].contains(&k.as_str()))
+        {
+            return Err(Status::invalid_argument(format!(
+                "{kind}: a kind is pipes, ptys or shells"
+            )));
+        }
+        let tracking = self.tracking()?;
+        let deleter = Arc::clone(&tracking.deleter);
+        let open = Arc::clone(&tracking.open);
+        let audit = tracking.audit.clone();
+        let labels = Arc::clone(&self.labels);
+        let live = Arc::clone(&self.live);
+        let now = now_unix_ns();
+        let cutoff_ms =
+            (now / 1_000_000).saturating_sub(request.older_than_secs.saturating_mul(1000));
+        // Everything is done in the task, audit and labels too: a client that goes away
+        // midway does not stop deletions already under way from being recorded.
+        let mut reply = tokio::task::spawn_blocking(move || {
+            // Listing shows what search would: only to the owner's own hand, or root.
+            if uid != 0 {
+                typed_by_hand(&live, pid, &peer, "recordings are listed for pruning")?;
+            }
+            let data = deleter.data_dir();
+            // One read of who owns what: the host segments only grow.
+            let records = owners_cached(data);
+            let keys = if uid == 0 {
+                live_recording_keys(data)
+            } else {
+                allowed_keys(data, uid, &records)
+            };
+            let (mut old, still_written) =
+                prune_candidates(data, keys, cutoff_ms, &request.kinds, &|key| {
+                    still_open(&open, key)
+                });
+            let mut removed = Vec::new();
+            if request.delete {
+                let owner = (uid != 0).then_some(uid);
+                for recording in &mut old {
+                    let Some(key) = RecordingKey::parse(&recording.key) else {
+                        recording.refused = "not a recording key".into();
+                        continue;
+                    };
+                    let (kind, id) = match key {
+                        RecordingKey::Observed(id) => (crate::delete::Kind::Observed, id),
+                        RecordingKey::Run(u, id) => (crate::delete::Kind::Run(u), id),
+                        RecordingKey::Owned(u, id) => (crate::delete::Kind::Owned(u), id),
+                    };
+                    let result = deleter.delete_kind(
+                        kind,
+                        &id.to_string(),
+                        owner,
+                        uid,
+                        now,
+                        &|t: &str| still_open(&open, t),
+                        &records,
+                    );
+                    match result {
+                        Ok(gone) if !gone.is_empty() => {
+                            mark(
+                                &audit,
+                                "deleted",
+                                uid,
+                                format!("{} (pruned)", gone.join(" ")),
+                            );
+                            removed.extend(gone);
+                        }
+                        Ok(_) => {}
+                        Err(why) => {
+                            mark(
+                                &audit,
+                                "refused",
+                                uid,
+                                format!("prune {}: {why}", recording.key),
+                            );
+                            recording.refused = why;
+                        }
+                    }
+                }
+                if !removed.is_empty()
+                    && let Ok(mut labels) = labels.lock()
+                    && let Err(e) = labels.forget(&removed)
+                {
+                    eprintln!("ttxd: forget labels of deleted recordings: {e}");
+                }
+            }
+            Ok::<_, Status>(PruneRecordingsReply {
+                recordings: old,
+                still_written,
+                removed,
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        reply.recordings.sort_by_key(|r| r.last_write_unix_ms);
+        Ok(Response::new(reply))
+    }
+
     async fn set_level(
         &self,
         request: Request<ttx_api::v1::SetLevelRequest>,
@@ -3354,6 +3465,56 @@ fn still_open(open: &Mutex<HashSet<Id>>, id: &str) -> bool {
     open.lock().map_or(true, |o| o.contains(&id))
 }
 
+/// Of the recordings `keys`, those of `kinds` (every kind, for none) last written before
+/// `cutoff_ms`, with their size, and apart the keys of those still being written: an open
+/// run, an observed recording `is_open` says the store may still write, or a managed one
+/// whose `ttx shell` still runs.
+fn prune_candidates(
+    data: &Path,
+    keys: Vec<String>,
+    cutoff_ms: u64,
+    kinds: &[String],
+    is_open: &dyn Fn(&str) -> bool,
+) -> (Vec<PrunedRecording>, Vec<String>) {
+    let (mut old, mut still_written) = (Vec::new(), Vec::new());
+    for key in keys {
+        let Some(parsed) = RecordingKey::parse(&key) else {
+            continue;
+        };
+        let kind = match parsed {
+            RecordingKey::Run(..) => "pipes",
+            RecordingKey::Observed(_) => "ptys",
+            RecordingKey::Owned(..) => "shells",
+        };
+        if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
+            continue;
+        }
+        let dir = parsed.dir(data);
+        let Some((last_write_unix_ms, bytes)) = segments_held(&dir) else {
+            continue;
+        };
+        if last_write_unix_ms >= cutoff_ms {
+            continue;
+        }
+        let open = match parsed {
+            RecordingKey::Run(..) => !dir.join(ttx_log::tombstone::RUN_CLOSED).exists(),
+            RecordingKey::Observed(id) => is_open(&id.to_string()),
+            RecordingKey::Owned(uid, _) => crate::delete::shell_running(&dir, uid),
+        };
+        if open {
+            still_written.push(key);
+        } else {
+            old.push(PrunedRecording {
+                key,
+                last_write_unix_ms,
+                bytes,
+                refused: String::new(),
+            });
+        }
+    }
+    (old, still_written)
+}
+
 /// Refuse a caller other than root with `msg`.
 fn require_root(uid: u32, msg: &'static str) -> Result<(), Status> {
     if uid != 0 {
@@ -4180,5 +4341,60 @@ mod tests {
         let mut root = live_recording_keys(data.path());
         root.sort();
         assert_eq!(root, [id(1), id(2), id(3), format!("owned/1000/{}", id(9))]);
+    }
+    #[test]
+    fn prune_takes_whole_recordings_older_than_the_cutoff_and_leaves_open_ones() {
+        let data = tempfile::tempdir().expect("data");
+        let id = |n: u128| Id::from_u128(n).to_string();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        let recording = |dir: &str, written: std::time::SystemTime, closed: bool| {
+            let dir = data.path().join(dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            let seg = std::fs::File::create(dir.join("a.seg")).expect("segment");
+            seg.set_len(10).expect("size");
+            seg.set_modified(written).expect("mtime");
+            if closed {
+                std::fs::write(dir.join(ttx_log::tombstone::RUN_CLOSED), b"").expect("closed");
+            }
+        };
+        recording(&format!("runs/1000/{}", id(1)), old, true);
+        recording(&format!("runs/1000/{}", id(2)), old, false);
+        recording(&format!("terminals/{}", id(3)), old, false);
+        recording(&format!("terminals/{}", id(4)), old, false);
+        recording(
+            &format!("owned/1000/{}", id(5)),
+            std::time::SystemTime::now(),
+            false,
+        );
+        let keys = vec![
+            format!("runs/1000/{}", id(1)),
+            format!("runs/1000/{}", id(2)),
+            id(3),
+            id(4),
+            format!("owned/1000/{}", id(5)),
+        ];
+        let cutoff = u64::try_from(
+            (old + Duration::from_secs(60))
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_millis(),
+        )
+        .expect("ms");
+        let open = id(4);
+        let is_open = |key: &str| key == open;
+        let (found, still) = prune_candidates(data.path(), keys.clone(), cutoff, &[], &is_open);
+        let found: Vec<_> = found.iter().map(|r| (r.key.as_str(), r.bytes)).collect();
+        assert_eq!(found, [(keys[0].as_str(), 10), (keys[2].as_str(), 10)]);
+        assert_eq!(still, [keys[1].clone(), keys[3].clone()]);
+        let (pipes, still) = prune_candidates(
+            data.path(),
+            keys.clone(),
+            cutoff,
+            &["pipes".into()],
+            &is_open,
+        );
+        let pipes: Vec<_> = pipes.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(pipes, [keys[0].as_str()]);
+        assert_eq!(still, [keys[1].clone()]);
     }
 }

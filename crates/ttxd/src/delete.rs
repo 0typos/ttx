@@ -49,7 +49,12 @@ impl Deleter {
     ) -> Result<Vec<String>, String> {
         let observed = self.data.join("terminals").join(id);
         if observed.is_dir() {
-            return self.delete_observed(id, &observed, owner, by, now_ns, is_live);
+            // Refused before the host is read, which a live one would waste.
+            if is_live(id) {
+                return Err(format!("{id} is still open: delete it once it ends"));
+            }
+            let records = owners(&self.data);
+            return self.delete_observed(id, &observed, owner, by, now_ns, is_live, &records);
         }
         // A run: its login user's, by where the daemon filed it, or root's to delete. Open or
         // sealed: the writer finds the tombstone at its next frame and starts another.
@@ -67,20 +72,7 @@ impl Deleter {
             .map(|uid| self.data.join("runs").join(uid.to_string()).join(id))
             .find(|dir| dir.is_dir());
         if let Some(dir) = run {
-            if !tombstone::no_links(&self.data, &dir) {
-                return Err(format!("{}: a link in the path", dir.display()));
-            }
-            // Not while retention is expiring its segments.
-            let _pass = self
-                .mirror
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if tombstone::is_tombstoned(&dir) {
-                tombstone::finish(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                return Ok(Vec::new());
-            }
-            self.bury(&dir, &format!("deleted by uid {by} at {now_ns}\n"))?;
-            return Ok(vec![id.to_owned()]);
+            return self.delete_run(&dir, id, by, now_ns);
         }
         let missing = || format!("no recording {id} of yours in the store");
         let (dir, uid) = match owner {
@@ -111,35 +103,96 @@ impl Deleter {
         }
         // Read before the lock: the host segments only grow.
         let records = owners(&self.data);
+        self.delete_owned(&dir, uid, id, by, now_ns, is_live, &records)
+    }
+
+    /// Delete the recording `kind` and `id` name, and no other: of `owner` (anyone's, for
+    /// root), as `by`, with `records` the owner records read at most this long ago.
+    #[expect(clippy::too_many_arguments, reason = "a deletion's who, what and when")]
+    pub fn delete_kind(
+        &self,
+        kind: Kind,
+        id: &str,
+        owner: Option<u32>,
+        by: u32,
+        now_ns: u64,
+        is_live: &dyn Fn(&str) -> bool,
+        records: &Owners,
+    ) -> Result<Vec<String>, String> {
+        let missing = || format!("no recording {id} of yours in the store");
+        let dir = match kind {
+            Kind::Observed => self.data.join("terminals").join(id),
+            Kind::Run(uid) | Kind::Owned(uid) if owner.is_some_and(|o| o != uid) => {
+                return Err(missing());
+            }
+            Kind::Run(uid) => self.data.join("runs").join(uid.to_string()).join(id),
+            Kind::Owned(uid) => crate::owned::store_dir(&self.data, uid).join(id),
+        };
+        if !dir.is_dir() {
+            return Err(missing());
+        }
+        match kind {
+            Kind::Observed => self.delete_observed(id, &dir, owner, by, now_ns, is_live, records),
+            Kind::Run(_) => self.delete_run(&dir, id, by, now_ns),
+            Kind::Owned(uid) => self.delete_owned(&dir, uid, id, by, now_ns, is_live, records),
+        }
+    }
+
+    /// A run, open or sealed: the writer finds the tombstone at its next frame and starts
+    /// another.
+    fn delete_run(
+        &self,
+        dir: &Path,
+        id: &str,
+        by: u32,
+        now_ns: u64,
+    ) -> Result<Vec<String>, String> {
+        if !tombstone::no_links(&self.data, dir) {
+            return Err(format!("{}: a link in the path", dir.display()));
+        }
+        // Not while retention is expiring its segments.
+        let _pass = self
+            .mirror
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tombstone::is_tombstoned(dir) {
+            tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            return Ok(Vec::new());
+        }
+        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"))?;
+        Ok(vec![id.to_owned()])
+    }
+
+    /// A managed recording of `uid`, once its `ttx shell` has ended, and its pty's observed
+    /// recording.
+    #[expect(clippy::too_many_arguments, reason = "a deletion's who, what and when")]
+    fn delete_owned(
+        &self,
+        dir: &Path,
+        uid: u32,
+        id: &str,
+        by: u32,
+        now_ns: u64,
+        is_live: &dyn Fn(&str) -> bool,
+        records: &Owners,
+    ) -> Result<Vec<String>, String> {
         let _pass = self
             .mirror
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut removed = Vec::new();
         let note = format!("deleted by uid {by} at {now_ns}\n");
-        let proxy = if tombstone::is_tombstoned(&dir) {
+        let proxy = if tombstone::is_tombstoned(dir) {
             // Deleted before: finish it, and look again for its pty's
             // recording (it may have ended, or been recorded, since).
-            tombstone::finish(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             removed.push(id.to_owned());
-            proxy_noted(&dir)
+            proxy_noted(dir)
         } else {
             // A proxy still writing its spool would outlive the client's
-            // deletion of it. Any process of the owner's at that pid this
-            // boot counts (a reused pid only delays the deletion); the boot
-            // is the spool's claim, which only its owner could get wrong.
-            let private =
-                crate::owned::private_owner(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let managed = private.is_some();
-            let proxy = private
-                .map(|owner| (owner.boot, owner.proxy.pid, owner.proxy.start))
-                .or_else(|| proxy_of(&dir));
-            if let Some((boot, pid, start)) = &proxy
-                && fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                    .is_ok_and(|b| b.trim() == boot)
-                && crate::live::uid_of(*pid) == Some(uid)
-                && (!managed || crate::live::start_ticks(*pid) == Some(*start))
-            {
+            // deletion of it.
+            let (proxy, managed) = spool_proxy(dir)?;
+            if let Some(pid) = shell_pid(proxy.as_ref(), managed, uid) {
                 return Err(format!(
                     "its `ttx shell` (pid {pid}) is still running: exit it first"
                 ));
@@ -151,7 +204,7 @@ impl Deleter {
                 }
                 None => note.clone(),
             };
-            self.bury(&dir, &noted)?;
+            self.bury(dir, &noted)?;
             removed.push(id.to_owned());
             proxy
         };
@@ -161,7 +214,7 @@ impl Deleter {
         // this uid's own recordings.
         let mut failed = Vec::new();
         if let Some((boot, pid, start)) = proxy {
-            for (oid, recs) in &records {
+            for (oid, recs) in records {
                 let twin = self.data.join("terminals").join(oid);
                 if recs.iter().all(|o| {
                     o.proxy_pid == pid
@@ -194,6 +247,7 @@ impl Deleter {
 
     /// An observed recording: its owner (every uid it was recorded as
     /// belonging to is the caller's), or root; once it has ended.
+    #[expect(clippy::too_many_arguments, reason = "a deletion's who, what and when")]
     fn delete_observed(
         &self,
         id: &str,
@@ -202,11 +256,11 @@ impl Deleter {
         by: u32,
         now_ns: u64,
         is_live: &dyn Fn(&str) -> bool,
+        records: &Owners,
     ) -> Result<Vec<String>, String> {
         if is_live(id) {
             return Err(format!("{id} is still open: delete it once it ends"));
         }
-        let records = owners(&self.data);
         let _pass = self
             .mirror
             .lock()
@@ -364,6 +418,48 @@ pub fn finish_all(data: &Path) {
             eprintln!("ttxd: finish deleting {}: {e}", d.display());
         }
     }
+}
+
+/// Which kind of recording a key names, as the store files it, with its user's uid.
+#[derive(Clone, Copy, Debug)]
+pub enum Kind {
+    /// A kernel-observed terminal, under `terminals/`.
+    Observed,
+    /// A user's run of commands without a terminal, under `runs/<uid>/`.
+    Run(u32),
+    /// A user's `ttx shell` recording, under `owned/<uid>/`.
+    Owned(u32),
+}
+
+/// A proxy as a spool claims it: the boot, its pid, and its start.
+type Claimed = (String, u32, u64);
+
+/// The proxy the spool at `dir` claims, and whether it is a managed recording's: from its
+/// owner file, or else its first frames.
+fn spool_proxy(dir: &Path) -> Result<(Option<Claimed>, bool), String> {
+    let private =
+        crate::owned::private_owner(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let managed = private.is_some();
+    let proxy = private
+        .map(|owner| (owner.boot, owner.proxy.pid, owner.proxy.start))
+        .or_else(|| proxy_of(dir));
+    Ok((proxy, managed))
+}
+
+/// The pid of `uid`'s `ttx shell` still writing a spool, if that proxy runs. Any process of
+/// the owner's at that pid this boot counts (a reused pid only delays a deletion); the boot
+/// is the spool's claim, which only its owner could get wrong.
+fn shell_pid(proxy: Option<&Claimed>, managed: bool, uid: u32) -> Option<u32> {
+    let (boot, pid, start) = proxy?;
+    (fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|b| b.trim() == boot)
+        && crate::live::uid_of(*pid) == Some(uid)
+        && (!managed || crate::live::start_ticks(*pid) == Some(*start)))
+    .then_some(*pid)
+}
+
+/// Whether `uid`'s managed recording at `dir` is still written by its `ttx shell`.
+pub(crate) fn shell_running(dir: &Path, uid: u32) -> bool {
+    spool_proxy(dir).is_ok_and(|(proxy, managed)| shell_pid(proxy.as_ref(), managed, uid).is_some())
 }
 
 /// The boot and proxy pid an owned recording's terminal frame names.
@@ -693,5 +789,48 @@ mod tests {
                 .join("a.seg")
                 .exists()
         );
+    }
+    #[test]
+    fn deleting_by_kind_takes_only_the_recording_the_key_names() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let d = Deleter::new(data.path().to_owned());
+        let records = Owners::default();
+        // An owned id planted to match another user's run and an observed recording.
+        let id = recording(data.path(), 1000, u32::MAX - 1);
+        let run = data.path().join("runs/2000").join(&id);
+        let observed = data.path().join("terminals").join(&id);
+        for dir in [&run, &observed] {
+            fs::create_dir_all(dir).expect("mkdir");
+            fs::write(dir.join("a.seg"), b"x").expect("segment");
+        }
+        // Another user's run, asked for as 1000's: refused.
+        let err = d
+            .delete_kind(
+                Kind::Run(2000),
+                &id,
+                Some(1000),
+                1000,
+                7,
+                &|_| false,
+                &records,
+            )
+            .expect_err("not theirs");
+        assert!(err.contains("no recording"), "{err}");
+        // Root deleting the owned key takes that one alone.
+        assert_eq!(
+            d.delete_kind(Kind::Owned(1000), &id, None, 0, 7, &|_| false, &records),
+            Ok(vec![id.clone()])
+        );
+        assert!(tombstone::is_tombstoned(
+            &crate::owned::store_dir(data.path(), 1000).join(&id)
+        ));
+        assert!(run.join("a.seg").exists() && !tombstone::is_tombstoned(&run));
+        assert!(observed.join("a.seg").exists() && !tombstone::is_tombstoned(&observed));
+        // And the run key takes the run alone.
+        assert_eq!(
+            d.delete_kind(Kind::Run(2000), &id, None, 0, 7, &|_| false, &records),
+            Ok(vec![id.clone()])
+        );
+        assert!(tombstone::is_tombstoned(&run) && !tombstone::is_tombstoned(&observed));
     }
 }

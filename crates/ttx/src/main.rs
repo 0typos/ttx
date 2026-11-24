@@ -113,6 +113,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Store::Status => client::storage(),
             Store::Export(args) => export::export(args),
             Store::Delete { id } => client::delete(&id),
+            Store::Prune(args) => client::prune(args),
             Store::Label { recording, text } => client::label(&recording, &text),
         },
         Command::Index { command } => match command {

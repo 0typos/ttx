@@ -255,7 +255,14 @@ commands cannot crowd out terminal history. `ttx store delete <run id>` removes
 a run, open or sealed: as root, or as its user typed by hand in a
 `ttx shell`, as for any recording (an agent cannot delete the record of
 what it ran). That is how a command line that carried a secret is taken
-out, at the cost of at most that launcher's day. A shell an agent starts
+out, at the cost of at most that launcher's day. `ttx store prune
+--older-than AGE` deletes in bulk, under the same rules: every whole
+recording you may delete (root: every one) last written longer ago than
+AGE (`90s`, `10m`, `1h`, `2d`), only of each `--kind` given (`pipes` for
+runs, `ptys` for observed terminals, `shells` for `ttx shell` recordings).
+Without `--yes` it lists them and deletes nothing. A run or an observed
+terminal still being written, and a `ttx shell` recording whose shell
+still runs, is left whatever its age, and named. A shell an agent starts
 and what that shell starts are one run, the agent's. A run belongs to the
 login user of the session it ran in, so a command run through `sudo` stays
 with its user, while one run through `pkexec` or a system service, which

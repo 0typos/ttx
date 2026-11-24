@@ -40,6 +40,10 @@ service Ttxd {
   // observed recording of its pty), tombstoned. Its owner, attested as for
   // a grant, or root.
   rpc DeleteRecording(DeleteRecordingRequest) returns (DeleteRecordingReply);
+  // List, or delete, whole recordings last written more than an age ago: the
+  // caller's own, every user's for root. One still being written is left and
+  // named. Deleting is as DeleteRecording, one recording at a time.
+  rpc PruneRecordings(PruneRecordingsRequest) returns (PruneRecordingsReply);
   // Mute a launcher (decision 33): what it starts without a terminal, and what that starts,
   // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
   // program by root alone. With `delete`, what its runs hold goes too.
@@ -462,6 +466,33 @@ message DeleteRecordingRequest {
   // login uid of whoever approved it. Both go on record beside the caller.
   optional string dashboard_login = 2;
   optional uint32 approver_login_uid = 3;
+}
+
+message PruneRecordingsRequest {
+  // Recordings last written longer ago than this. Not zero.
+  uint64 older_than_secs = 1;
+  // `pipes` (commands without a terminal), `ptys` (observed terminals),
+  // `shells` (`ttx shell` recordings); none is every kind.
+  repeated string kinds = 2;
+  // Delete them; otherwise only list them.
+  bool delete = 3;
+}
+
+message PrunedRecording {
+  // The store key: an observed id, `owned/<uid>/<id>` or `runs/<uid>/<id>`.
+  string key = 1;
+  uint64 last_write_unix_ms = 2;
+  uint64 bytes = 3;
+  // Why it was not deleted, when deleting; empty when it was.
+  string refused = 4;
+}
+
+message PruneRecordingsReply {
+  repeated PrunedRecording recordings = 1;
+  // Old enough but still being written: left alone.
+  repeated string still_written = 2;
+  // Every id deleted, a managed recording's observed copy among them.
+  repeated string removed = 3;
 }
 
 message MuteRequest {

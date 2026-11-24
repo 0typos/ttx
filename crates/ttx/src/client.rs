@@ -538,17 +538,7 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(r.into_inner().removed)
     })?;
-    let spool = crate::shell::spool_dir()?.join(&id);
-    let owned = spool.is_dir();
-    if owned {
-        // SAFETY: getuid cannot fail.
-        let uid = unsafe { libc::getuid() };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        ttx_log::tombstone::bury(&spool, &format!("deleted by uid {uid} at {now}\n"))
-            .with_context(|| format!("delete the spool {}", spool.display()))?;
-    }
+    let owned = bury_spool(&id)?;
     let forgot = crate::ingest::forget(&id)?;
     if removed.is_empty() {
         eprintln!("ttx: {id} was already deleted from the store");
@@ -579,6 +569,127 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
         "ttx: the terminal `ttx shell` ran in showed the same screen: delete its recording too \
          once it ends (`ttx tree` shows recording ids); exports and other indexes are not touched"
     );
+    Ok(())
+}
+
+/// After the store deleted `id`: bury the caller's own spool of it, if there is one.
+fn bury_spool(id: &str) -> anyhow::Result<bool> {
+    let spool = crate::shell::spool_dir()?.join(id);
+    let owned = spool.is_dir();
+    if owned {
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        ttx_log::tombstone::bury(&spool, &format!("deleted by uid {uid} at {now}\n"))
+            .with_context(|| format!("delete the spool {}", spool.display()))?;
+    }
+    Ok(owned)
+}
+
+/// `ttx store prune`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct PruneArgs {
+    /// Recordings last written longer ago than this: 90s, 10m, 1h, 2d, or seconds.
+    #[arg(long, value_name = "AGE", value_parser = crate::grant::period)]
+    pub older_than: u32,
+    /// Only this kind; repeat for more: pipes (commands without a terminal), ptys (observed
+    /// terminals), shells (`ttx shell`). Default: every kind.
+    #[arg(long, value_parser = ["pipes", "ptys", "shells"])]
+    pub kind: Vec<String>,
+    /// Delete them; without it, only list what would go.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// `ttx store prune`: whole recordings last written more than an age ago, yours (root:
+/// everyone's), listed, or deleted with `--yes`.
+pub fn prune(args: PruneArgs) -> anyhow::Result<()> {
+    let request = ttx_api::v1::PruneRecordingsRequest {
+        older_than_secs: u64::from(args.older_than),
+        kinds: args.kind,
+        delete: args.yes,
+    };
+    let reply = with_daemon(async move |mut c| {
+        Ok(c.prune_recordings(request)
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .into_inner())
+    })?;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    let mib = |bytes: u64| format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20));
+    for r in &reply.recordings {
+        let state = if !args.yes {
+            ""
+        } else if r.refused.is_empty() {
+            "  deleted"
+        } else {
+            "  not deleted: "
+        };
+        writeln!(
+            out,
+            "{:<42} {:>11}  last write {:>4} ago{state}{}",
+            r.key,
+            mib(r.bytes),
+            ago(r.last_write_unix_ms.saturating_mul(1_000_000)),
+            r.refused
+        )?;
+    }
+    let total: u64 = reply.recordings.iter().map(|r| r.bytes).sum();
+    if args.yes {
+        let gone: Vec<_> = reply
+            .recordings
+            .iter()
+            .filter(|r| r.refused.is_empty())
+            .collect();
+        let freed = gone.iter().map(|r| r.bytes).sum();
+        writeln!(out, "deleted {} recordings, {}", gone.len(), mib(freed))?;
+    } else {
+        writeln!(
+            out,
+            "would delete {} recordings, {}",
+            reply.recordings.len(),
+            mib(total)
+        )?;
+    }
+    if !reply.still_written.is_empty() {
+        writeln!(
+            out,
+            "left {} still being written: {}",
+            reply.still_written.len(),
+            reply.still_written.join(" ")
+        )?;
+    }
+    if !args.yes && !reply.recordings.is_empty() {
+        writeln!(out, "run again with --yes to delete them")?;
+    }
+    // A shell's observed copy goes with it, listed or not.
+    let listed: std::collections::HashSet<&str> = reply
+        .recordings
+        .iter()
+        .map(|r| r.key.rsplit('/').next().unwrap_or_default())
+        .collect();
+    for id in reply
+        .removed
+        .iter()
+        .filter(|id| !listed.contains(id.as_str()))
+    {
+        writeln!(out, "{id:<42} deleted with its `ttx shell` recording")?;
+    }
+    // The store has deleted them: a local copy that will not go is said, not fatal.
+    for id in &reply.removed {
+        if let Err(e) = bury_spool(id) {
+            eprintln!("ttx: {id}: {e:#}");
+        }
+    }
+    if !reply.removed.is_empty() {
+        let ids: Vec<&str> = reply.removed.iter().map(String::as_str).collect();
+        if let Err(e) = crate::ingest::forget_all(&ids) {
+            eprintln!("ttx: forget them from your index: {e:#}");
+        }
+    }
     Ok(())
 }
 

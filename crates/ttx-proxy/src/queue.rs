@@ -633,7 +633,7 @@ impl Drop for Queue {
 
 /// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its
 /// first process, `__private`), `ttx
-/// grant ...`, `ttx store delete`, and their old top-level names, however
+/// grant ...`, `ttx store delete` and `prune`, and their old top-level names, however
 /// the line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -645,7 +645,7 @@ fn is_privacy_command(text: &str) -> bool {
                 "untrack" | "track" | "pause" | "resume" | "private" | "__private" | "grant"
                 | "revoke" | "delete" | "lock" | "unlock" => true,
                 "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
-                "store" => then == Some("delete"),
+                "store" => matches!(then, Some("delete" | "prune")),
                 _ => false,
             }
     })
@@ -788,6 +788,7 @@ mod tests {
             "ttx capture pause --for 1m because",
             "ttx capture resume",
             "ttx store delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
+            "ttx store prune --older-than 1h --yes",
             "ttx grant issue x",
             "ttx grant unlock --proxy 1",
         ] {
