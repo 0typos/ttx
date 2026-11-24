@@ -216,7 +216,7 @@ pub fn storage_trouble(e: &io::Error) -> bool {
 #[cfg(test)]
 thread_local! {
     /// Tests fail every segment write on this thread, as a full disk would.
-    static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn injected() -> io::Result<()> {

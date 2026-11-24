@@ -329,8 +329,14 @@ fn main() -> anyhow::Result<()> {
     // Pinned counters outlive the daemon, so a takeover continues from what
     // the last run had accounted for. Sample before the first drain: a meta
     // loss while the daemon was away ends the bindings before any is used.
+    let checkpoint_file = data_dir.join(DROP_CHECKPOINT);
     let (mut byte_drops, mut meta_drops, mut output_drops) =
-        clean.filter(|_| took_over).unwrap_or_default();
+        seed_drops(clean, read_counters(&checkpoint_file), took_over);
+    if !took_over {
+        // It counted another set's losses.
+        let _ = std::fs::remove_file(&checkpoint_file);
+    }
+    let mut checkpointed = None;
     if took_over && clean.is_none() {
         // Without a checkpoint, a pinned total may include loss already
         // recorded by the previous daemon.
@@ -707,6 +713,20 @@ fn main() -> anyhow::Result<()> {
                 }
             } else {
                 stored(&mut store, Store::sync).context("sync segments")?;
+                // The gaps for these counts are on disk: a kill from here on does not
+                // report them again.
+                let counts = (byte_drops, meta_drops, output_drops);
+                if !store.in_outage() && checkpointed != Some(counts) {
+                    match std::fs::write(
+                        &checkpoint_file,
+                        format!("{} {} {}", counts.0, counts.1, counts.2),
+                    ) {
+                        Ok(()) => checkpointed = Some(counts),
+                        Err(error) => {
+                            eprintln!("ttxd: write {}: {error}", checkpoint_file.display())
+                        }
+                    }
+                }
             }
             last_sync = Instant::now();
         }
@@ -1812,6 +1832,19 @@ fn recover_store(
     store.try_recover(w)
 }
 
+/// Where a daemon taking over pinned programs resumes their drop counters: the clean
+/// stop's counts, else those last synced with their gaps. Programs loaded now count from nothing.
+fn seed_drops(
+    clean: Option<(u64, u64, u64)>,
+    checkpoint: Option<(u64, u64, u64)>,
+    took_over: bool,
+) -> (u64, u64, u64) {
+    clean
+        .or(checkpoint)
+        .filter(|_| took_over)
+        .unwrap_or_default()
+}
+
 /// The write, metadata, and output-byte drop counts a clean stop recorded.
 fn read_counters(path: &Path) -> Option<(u64, u64, u64)> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -1939,6 +1972,9 @@ const PINNED_OBJECT_ID: &str = "pinned-object-id";
 /// Written in the data directory after the final sync of a clean stop,
 /// holding the drop counts accounted for so far.
 const CLEAN_STOP: &str = "clean-stop";
+/// The same counts, rewritten after each sync that follows an advance, for a start that
+/// finds no clean stop.
+const DROP_CHECKPOINT: &str = "drop-checkpoint";
 
 /// Reconcile the last daemon's receipts before anything drains or unloads
 /// its byte ring.
@@ -2424,6 +2460,16 @@ mod tests {
     }
 
     #[test]
+    fn a_takeover_resumes_the_drop_counters_last_on_record() {
+        let (clean, checkpoint) = (Some((7, 11, 19)), Some((5, 3, 2)));
+        assert_eq!(seed_drops(clean, checkpoint, true), (7, 11, 19));
+        // After a kill there is no clean stop: the losses already reported are not new.
+        assert_eq!(seed_drops(None, checkpoint, true), (5, 3, 2));
+        assert_eq!(seed_drops(None, None, true), (0, 0, 0));
+        assert_eq!(seed_drops(clean, checkpoint, false), (0, 0, 0));
+    }
+
+    #[test]
     fn clean_stop_reads_both_counter_formats() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(CLEAN_STOP);
@@ -2478,5 +2524,342 @@ mod tests {
         drop(first);
         lock_pins(&locks, &alias).expect("free again");
         drop(inherited);
+    }
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        store: Store,
+        live: Live,
+        totals: Written,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let root = tempfile::tempdir().expect("store");
+            let store = Store::open(root.path(), "boot".into(), store::Clock::now()).expect("open");
+            Fixture {
+                root,
+                store,
+                live: Live::default(),
+                totals: Written::default(),
+            }
+        }
+
+        fn write(&mut self, h: &ByteHeader, data: &[u8]) {
+            write_byte(h, data, &mut self.store, &mut self.live, &mut self.totals).expect("write");
+        }
+
+        fn apply(&mut self, ev: &MetaEvent) {
+            apply_meta(ev, &mut self.store, &mut self.live, &mut self.totals).expect("apply");
+        }
+
+        fn fail_storage(&mut self) {
+            stored(&mut self.store, |_| {
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .expect("outage");
+        }
+
+        fn recover(&mut self) {
+            let deleter = delete::Deleter::new(self.root.path().to_path_buf());
+            recover_store(&mut self.store, &mut self.totals, &deleter)
+                .expect("recover")
+                .expect("recovered");
+        }
+
+        /// The synced frames of the host log, or of the only terminal recording on `tty`.
+        fn frames(&mut self, dir: &Path) -> Vec<ttx_frame::v1::Frame> {
+            self.store.sync().expect("sync");
+            let mut segments: Vec<_> = std::fs::read_dir(dir)
+                .expect("directory")
+                .map(|entry| entry.expect("entry").path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
+                .collect();
+            segments.sort();
+            segments
+                .iter()
+                .flat_map(|path| ttx_log::Reader::open(path).expect("segment"))
+                .map(|payload| ttx_frame::decode(&payload.expect("frame")).expect("decode"))
+                .collect()
+        }
+
+        fn host(&mut self) -> Vec<ttx_frame::v1::Frame> {
+            let dir = self.root.path().join("host").join("boot");
+            self.frames(&dir)
+        }
+    }
+
+    fn byte(tty_ptr: u64, tty_index: i32, subtype: u16, ts_ns: u64, tgid: u32) -> ByteHeader {
+        ByteHeader {
+            version: ttx_bpf_event::EVENT_VERSION,
+            pid: tgid,
+            tgid,
+            fd: 1,
+            ts_ns,
+            tty_ptr,
+            tty_index,
+            subtype,
+            seq: 0,
+            len: 1,
+            total: 1,
+            lflag: 0,
+            rows: 24,
+            cols: 80,
+            comm: *b"cat\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        }
+    }
+
+    fn event(kind: u32, pid: u32, ppid: u32, tty_ptr: u64, comm: &str) -> MetaEvent {
+        let mut name = [0; 16];
+        name[..comm.len()].copy_from_slice(comm.as_bytes());
+        MetaEvent {
+            version: ttx_bpf_event::EVENT_VERSION,
+            kind,
+            ts_ns: 1,
+            pid,
+            tgid: pid,
+            ppid,
+            pgid: pid,
+            sid: pid,
+            tty_index: 3,
+            target_pgrp: -1,
+            exit_code: 0,
+            ret: 0,
+            tty_ptr,
+            comm: name,
+            uid: 1000,
+            gid: 1000,
+        }
+    }
+
+    use ttx_bpf_event::{KIND_CTTY, KIND_EXEC, KIND_RELEASE, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
+    use ttx_frame::v1::frame::Body;
+
+    #[test]
+    fn a_write_first_applies_the_process_events_stamped_up_to_it() {
+        let mut f = Fixture::new();
+        for (pid, ts_ns) in [(7, 1), (8, 5)] {
+            f.live.held.push_back(MetaEvent {
+                ts_ns,
+                ..event(KIND_EXEC, pid, 1, 0, "ls")
+            });
+        }
+        f.write(&byte(10, 3, PTY_TYPE_SLAVE, 3, 1), b"a");
+        assert_eq!(f.live.held.len(), 1);
+        assert!(f.live.has(10));
+        let host = f.host();
+        assert!(matches!(&host[0].body, Some(Body::Exec(_))), "{host:?}");
+        assert!(matches!(&host[1].body, Some(Body::Terminal(_))), "{host:?}");
+        assert_eq!(host.len(), 2);
+    }
+
+    #[test]
+    fn output_lost_to_a_storage_outage_is_counted_once_and_the_live_model_follows() {
+        let mut f = Fixture::new();
+        f.write(&byte(10, 3, PTY_TYPE_SLAVE, 1, 1), b"a");
+        f.write(&byte(14, 4, 99, 1, 1), b"unknown kind");
+        assert!(!f.live.has(14));
+
+        store::FAIL.with(|fail| fail.set(true));
+        f.write(&byte(10, 3, PTY_TYPE_SLAVE, 2, 1), b"1234");
+        store::FAIL.with(|fail| fail.set(false));
+        assert!(f.store.in_outage());
+        f.write(&byte(10, 3, PTY_TYPE_SLAVE, 3, 1), b"12345");
+        f.write(&byte(10, 3, PTY_TYPE_MASTER, 4, 1), b"123");
+        f.write(&byte(11, 5, 99, 5, 1), b"unknown kind");
+        f.write(&byte(12, 6, PTY_TYPE_MASTER, 6, 1), b"k");
+        assert!(!f.live.has(11) && f.live.has(12));
+        f.live = Live::default();
+        f.write(&byte(13, 7, PTY_TYPE_SLAVE, 7, 1), b"o");
+        assert!(f.live.has(13));
+
+        f.recover();
+        let lost: Vec<_> = f
+            .host()
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Gap(gap)) => gap.lost_output_bytes,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, [4 + 5 + 1]);
+    }
+
+    /// A shell that lives until its input closes, and its process id.
+    fn shell() -> (std::process::Child, u32) {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf 'ready\\n'; IFS= read -r line || :"])
+            .env_clear()
+            .env("HOME", "/fixture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start shell");
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().expect("shell output"))
+            .read_line(&mut ready)
+            .expect("shell readiness");
+        let pid = child.id();
+        (child, pid)
+    }
+
+    fn environments(frames: &[ttx_frame::v1::Frame]) -> Vec<usize> {
+        frames
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| matches!(&frame.body, Some(Body::Marker(marker)) if marker.kind == ttx_api::ENVIRONMENT && marker.reason.contains("HOME=/fixture")))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    #[test]
+    fn a_recording_opens_with_its_shells_environment_or_gains_it_at_a_later_look() {
+        let mut f = Fixture::new();
+        let (mut child, pid) = shell();
+        let terminals = f.root.path().join("terminals");
+        let only = |terminals: &Path| {
+            let mut dirs: Vec<_> = std::fs::read_dir(terminals)
+                .expect("terminals")
+                .map(|entry| entry.expect("entry").path())
+                .collect();
+            assert_eq!(dirs.len(), 1);
+            dirs.remove(0)
+        };
+
+        f.live.meta(&event(KIND_EXEC, pid, 1, 10, "sh"));
+        f.write(&byte(10, 3, PTY_TYPE_SLAVE, 2, 1), b"$ ");
+        let known = only(&terminals);
+        let frames = f.frames(&known);
+        let output = frames
+            .iter()
+            .position(|frame| matches!(frame.body, Some(Body::Output(_))))
+            .expect("output");
+        assert!(
+            matches!(environments(&frames)[..], [at] if at < output),
+            "{frames:?}"
+        );
+        std::fs::remove_dir_all(&known).expect("set the first recording aside");
+
+        // Begun before its shell is known: one look fails, and the next waits its turn.
+        f.write(&byte(20, 4, PTY_TYPE_SLAVE, 3, 1), b"login: ");
+        f.live.meta(&MetaEvent {
+            tty_index: 4,
+            ..event(KIND_EXEC, pid, 1, 20, "sh")
+        });
+        f.write(&byte(20, 4, PTY_TYPE_SLAVE, 4, 1), b"$ ");
+        let late = only(&terminals);
+        assert!(environments(&f.frames(&late)).is_empty());
+        std::thread::sleep(Duration::from_millis(520));
+        f.write(&byte(20, 4, PTY_TYPE_SLAVE, 5, 1), b"ls");
+        assert_eq!(environments(&f.frames(&late)).len(), 1);
+        drop(child.stdin.take());
+        child.wait().expect("reap shell");
+    }
+
+    #[test]
+    fn a_proxys_first_master_write_pins_it_to_the_recording() {
+        let mut f = Fixture::new();
+        let me = std::process::id();
+        f.live.meta(&MetaEvent {
+            tty_index: -1,
+            ..event(KIND_EXEC, me, 1, 0, "ttx")
+        });
+        f.write(&byte(21, 3, PTY_TYPE_SLAVE, 1, me), b"o");
+        assert!(f.live.recording_proxy(21).is_none());
+        f.write(&byte(20, 4, PTY_TYPE_MASTER, 2, me), b"k");
+        let pinned = f.live.recording_proxy(20).expect("pinned");
+        assert_eq!(
+            Some((pinned.pid, pinned.start)),
+            live::start_ticks(me).map(|start| (me, start))
+        );
+    }
+
+    #[test]
+    fn only_a_kernel_marked_terminal_claim_inherits_privacy() {
+        let mut f = Fixture::new();
+        f.apply(&MetaEvent {
+            ret: 1,
+            ..event(KIND_CTTY, 5, 1, 30, "sh")
+        });
+        assert_eq!(f.store.take_inherited(), [30]);
+        f.apply(&event(KIND_CTTY, 6, 1, 31, "sh"));
+        f.apply(&MetaEvent {
+            ret: 1,
+            ..event(KIND_EXEC, 7, 1, 32, "sh")
+        });
+        assert!(f.store.take_inherited().is_empty());
+        assert!(f.live.has(31));
+        let host = f.host();
+        assert!(matches!(&host[0].body, Some(Body::Ctty(_))), "{host:?}");
+    }
+
+    #[test]
+    fn a_release_during_an_outage_ends_the_terminals_privacy_and_other_events_do_not() {
+        let mut f = Fixture::new();
+        f.store.set_private(40, true);
+        f.store.set_private(41, true);
+        f.fail_storage();
+        f.apply(&event(KIND_EXEC, 5, 1, 40, "ls"));
+        f.apply(&event(KIND_RELEASE, 5, 1, 41, "ls"));
+        f.recover();
+        let skipped = f.totals.skipped;
+        f.apply(&event(KIND_EXEC, 6, 1, 40, "ls"));
+        assert_eq!(f.totals.skipped, skipped + 1, "still private");
+        let frames = f.totals.frames;
+        f.apply(&event(KIND_EXEC, 7, 1, 41, "ls"));
+        assert_eq!(
+            (f.totals.frames, f.totals.skipped),
+            (frames + 1, skipped + 1)
+        );
+    }
+
+    #[test]
+    fn a_release_records_the_terminals_owner_with_its_proxy() {
+        let mut f = Fixture::new();
+        // The proxy has no terminal of its own for the model to confuse with this one.
+        f.live.meta(&MetaEvent {
+            tty_index: -1,
+            ..event(KIND_EXEC, 77, 1, 0, "ttx")
+        });
+        f.apply(&event(KIND_CTTY, 5, 77, 50, "sh"));
+        f.write(&byte(50, 3, PTY_TYPE_SLAVE, 2, 5), b"$ ");
+        f.apply(&event(KIND_RELEASE, 5, 77, 50, "sh"));
+        let owners: Vec<_> = f
+            .host()
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Owner(owner)) => Some((owner.uids, owner.proxy_pid)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(owners, [(vec![1000], 77)]);
+    }
+
+    #[test]
+    fn releases_are_reported_to_the_drain_loop_once() {
+        let live: SharedLive = Arc::default();
+        lock(&live)
+            .expect("lock")
+            .meta(&event(KIND_RELEASE, 5, 1, 9, "sh"));
+        assert_eq!(live_releases(&live).expect("releases"), [9]);
+        assert!(live_releases(&live).expect("releases").is_empty());
+    }
+
+    #[test]
+    fn a_discarded_ring_item_is_counted_and_reported_in_the_host_log() {
+        let mut f = Fixture::new();
+        store_discard(&mut f.store, 60, 5, &mut f.totals).expect("discard");
+        assert_eq!(f.totals.skipped, 1);
+        let lost: Vec<_> = f
+            .host()
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Gap(gap)) => gap.lost_output_bytes,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, [5]);
     }
 }

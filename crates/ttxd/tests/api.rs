@@ -75,3 +75,18 @@ impl Drop for KillOnDrop {
         let _ = self.0.wait();
     }
 }
+
+#[test]
+fn the_daemon_refuses_a_bad_flag_before_it_starts() {
+    let refused = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ttxd"))
+            .args(args)
+            .output()
+            .expect("run ttxd");
+        assert!(!out.status.success(), "{args:?} was accepted");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    // Half a destination's kept output is its start and half its end: two bytes at least.
+    assert!(refused(&["--output-max", "1"]).contains("--output-max takes a size"));
+    assert!(refused(&["--output-max", "2", "--bogus"]).contains("unknown argument --bogus"));
+}
