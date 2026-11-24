@@ -17,18 +17,46 @@ health.
 
 | Order | Milestone | Status | Exit evidence |
 |---|---|---|---|
-| 0 | Single-host beta | Baseline delivered | Observed and managed capture, indexed history, replay, and scoped agent use are implemented. Prior fidelity and correction/rebuild evidence is recorded in [Discovery](DISCOVERY.md#experiments-queued). |
-| 1 | Capture and spool | Next | Measure idle overhead and terminal latency under burst output, slow or full disks, and daemon restarts. Set budgets for representative Linux hosts. Verify bounded work, visible loss, and the documented response to unsupported eBPF startup. |
-| 2 | Storage, indexing, and history | Queued | Bound CPU, memory, and disk use with long sessions and concurrent queries. Verify expiry, rebuild, and backlog recovery. Expose index lag and incomplete results. |
-| 3 | Explicit activation and operator tooling | Queued | Verify preflight, install, enable, status, upgrade, rollback, and uninstall on fresh and existing installs. Show effective configuration and degraded components. Preserve recordings unless removal is requested. |
-| 4 | Dashboard and session discovery | Queued | Verify navigation, command inspection, replay, and health with large histories, slow responses, and unavailable components. Paginate and filter by session before limiting results, and show when search is incomplete. |
+| 0 | Single-host beta | Delivered | Observed and managed capture, indexed history, replay, and scoped agent use are implemented. Prior fidelity and correction/rebuild evidence is recorded in [Discovery](DISCOVERY.md#experiments-queued). |
+| 0.5 | Safety and performance cleanup | Done 2026-11-24, `7736cf0` on `main` | Every function changed since `b3f07b0` was reviewed. The bugs found are fixed, the drop counters resume after a kill, and the CLI is a clap command tree. `just check`, `just root-smoke` and the three guest scenarios in `scripts/kvm/` (`just kvm-acceptance`) pass. The build runs on the development host. [Cleanup decisions](docs/cleanup-decisions.md) records what was decided and deferred. |
+| 1 | Capture and spool | Next | Measure idle overhead and terminal latency under burst output, slow or full disks, and daemon restarts. Set budgets for representative Linux hosts. Verify bounded work, visible loss, and the documented response to unsupported eBPF startup. Apply the capture priority (managed shells, then observed PTYs, then piped output, shed in reverse) and show each source's load. Steps 1 to 4 of the [follow-up sequence](docs/cleanup-decisions.md#follow-up-sequence) belong here. |
+| 2 | Storage, indexing, and history | Queued | Bound CPU, memory, and disk use with long sessions and concurrent queries. Verify expiry, rebuild, and backlog recovery. Expose index lag and incomplete results. Follow-up steps 5 and 6 belong here. |
+| 3 | Explicit activation and operator tooling | Queued | Verify preflight, install, enable, status, upgrade, rollback, and uninstall on fresh and existing installs. Show effective configuration and degraded components. Preserve recordings unless removal is requested. `just deploy` covers upgrade and rollback on one host today. `ttxd` still parses its flags by hand. |
+| 4 | Dashboard and session discovery | Queued | Verify navigation, command inspection, replay, and health with large histories, slow responses, and unavailable components. Paginate and filter by session before limiting results, and show when search is incomplete. `ttx list` and `ttx tree` show open runs and their writing commands; the dashboard does not yet. |
 
 Work through one component boundary at a time. Record its current behavior,
 measure a baseline, simplify or fix the highest-impact failure, and verify
 the change before moving to the next slice. Update the milestone status
-with the evidence and remaining limitations at each checkpoint. Start by
-measuring terminal responsiveness and capture loss on the capture-to-spool
-path.
+with the evidence and remaining limitations at each checkpoint.
+
+### Next action
+
+Start milestone 1 on the capture-to-spool path. First explain the one
+mixed-load failure below: run `scripts/kvm/mix.sh`, which now prints the
+daemon log on a short count, until it fails or has passed 50 times. Then
+measure terminal latency and loss under burst output with pipe output
+competing.
+
+### Open risks
+
+- The mixed-load guest scenario failed once in 18 runs with 19 of 20 pipe
+  recordings, and has not been reproduced. The likeliest cause is a dropped
+  argument event (the kernel queue was full), so one command was never
+  followed; a failed follow-map insert is the other.
+- A caller that execs between its connect and the daemon's accept still
+  passes the typed-by-hand check. Closing that needs the kernel to report
+  the program at connect time, which it does not.
+- Most cleanup bug fixes have no test that fails without them. The eBPF
+  changes are verified only by the guest scenarios loading the rebuilt
+  object.
+- Five review proposals were left unapplied because they change behaviour,
+  for example skipping the live-model lock in `issuer_of`, which would turn a
+  poisoned-lock error into success.
+- A run's listing comes from the daemon's own bookkeeping since it started:
+  a command already running at start is in no listed run, and a command
+  still running when its run is sealed is listed nowhere.
+- Interactive latency, sustained resource budgets, and coverage across
+  supported kernels are unmeasured beyond Linux 7.3.3.
 
 The [discovery backlog](DISCOVERY.md#session-discovery-backlog) holds
 additional filters, directory search, launch attribution, and value ranking
@@ -42,9 +70,9 @@ for later iterations. Fleet and muxd remain deferred.
 | PTY proxy and spool | Invoking `ttx shell` creates a managed terminal. The proxy forwards terminal I/O and hands frames to a bounded spool queue. | The spool can buffer locally during daemon outages. Queue and storage failures can leave recording gaps. A proxy crash can end its terminal. |
 | Store and retention | The daemon owns segment commits, expiry and whole-recording deletion. The raw and derived-text targets are configurable. | Targets are eviction thresholds. Active segments, indexes and host logs can add disk usage. Emergency expiry can remove raw before indexing. Raw expiry can make replay unavailable while derived history survives. A managed terminal is stored twice, by its proxy and by kernel capture; once the proxy has closed with its final upload, the observed copy is the first raw to expire over the target, and under the target both stay. |
 | Renderer, indexer and history | The daemon can start an adjacent `ttx` binary as its sandboxed indexer. `--indexer` selects it and `--no-indexer` disables it. The worker derives searchable history from recorded evidence. | Results lag capture. Retained evidence and derived archives govern rebuild coverage. The daemon reports indexer failures through health notices. |
-| Runs and command output | At level `pipes` (`ttx level`), commands launched without a terminal in a login user's session are recorded per launcher under `runs/<uid>/`. What each writes to the file, pipe or socket it was started with is kept beside them, `--output-max` per destination and `--output-cap` per user. `ttx mute` stops recording a launcher. | `splice`, `sendfile` and `copy_file_range` are read from the pipe they fill, through the kernel's direct map (x86-64 only; elsewhere those bytes are a gap); `sendmsg`, `vmsplice`, `tee`, pipe-to-pipe splices and io_uring writes are missed (an io_uring splice from a file is kept). A regular file on a local filesystem is also read back, when the command still runs as the daemon takes it up. Kept output is stored as written. Measured 2026-11-22 (1-byte `dd` writes, best of 3, kernel 7.3.3, a second daemon's hooks also loaded, so upper bounds): about +0.17 µs a write not followed, +0.63 µs a followed one. |
-| Recording level | `ttx level pipes|ptys|shells` changes what the daemon records while it runs: one value in a kernel map between `pipes` and `ptys`; at `shells` the recording hooks are detached and attached again on the way back up, the bookkeeping hooks (new and reaped tasks, terminal release, controlling terminal, PTY owner, job control) staying. `--input on|off` turns typing into observed terminals on or off. Root only; saved in `<data>/settings` ahead of the startup flags; the dashboard's Storage tab sets both for a managing sign-in. | Programs taken over from an earlier pinned start cannot be detached: at `shells` they stay attached and do nothing. A terminal's replay has no mark across a time at `shells`. |
-| API and dashboard | The daemon serves its Unix socket. `ttx dashboard` starts a separate loopback listener with browser approval. Observed-terminal input also requires typing allowed (`sudo ttx level --input on`, or `ttxd --allow-input` at first start). | Session discovery is bounded and can omit older matches. Operator signals include the service log, capture notices, and storage status. |
+| Runs and command output | At level `pipes` (`ttx capture level`), commands launched without a terminal in a login user's session are recorded per launcher under `runs/<uid>/`. What each writes to the file, pipe or socket it was started with is kept beside them, `--output-max` per destination and `--output-cap` per user. `ttx capture mute` stops recording a launcher. `ttx list` and `ttx tree` show the open runs whose launcher still runs, and their commands that wrote in the last ten seconds. | `splice`, `sendfile` and `copy_file_range` are read from the pipe they fill, through the kernel's direct map (x86-64 only; elsewhere those bytes are a gap); `sendmsg`, `vmsplice`, `tee`, pipe-to-pipe splices and io_uring writes are missed (an io_uring splice from a file is kept). A regular file on a local filesystem is also read back, when the command still runs as the daemon takes it up. Kept output is stored as written. Measured 2026-11-22 (1-byte `dd` writes, best of 3, kernel 7.3.3, a second daemon's hooks also loaded, so upper bounds): about +0.17 µs a write not followed, +0.63 µs a followed one. |
+| Recording level | `ttx capture level pipes|ptys|shells` changes what the daemon records while it runs: one value in a kernel map between `pipes` and `ptys`; at `shells` the recording hooks are detached and attached again on the way back up, the bookkeeping hooks (new and reaped tasks, terminal release, controlling terminal, PTY owner, job control) staying. `--input on|off` turns typing into observed terminals on or off. Root only; saved in `<data>/settings` ahead of the startup flags; the dashboard's Storage tab sets both for a managing sign-in. | Programs taken over from an earlier pinned start cannot be detached: at `shells` they stay attached and do nothing. A terminal's replay has no mark across a time at `shells`. |
+| API and dashboard | The daemon serves its Unix socket. `ttx dashboard serve` starts a separate loopback listener with browser approval. Observed-terminal input also requires typing allowed (`sudo ttx capture level --input on`, or `ttxd --allow-input` at first start). | Session discovery is bounded and can omit older matches. Operator signals include the service log, capture notices, and storage status. |
 
 Prior acceptance runs covered fidelity, correction and rebuild, and selected
 recovery paths. The [experiment record](DISCOVERY.md#experiments-queued)
