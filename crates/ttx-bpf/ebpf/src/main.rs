@@ -190,6 +190,18 @@ fn kread<T: Copy>(base: *const u8, offset: usize, default: T) -> T {
     unsafe { bpf_probe_read_kernel(address) }.unwrap_or(default)
 }
 
+/// Read the kernel pointer at `base + off(offset)`, or null on fault.
+#[inline(always)]
+fn kptr(base: *const u8, offset: &u32) -> *const u8 {
+    kread(base, off(offset), 0u64) as usize as *const u8
+}
+
+/// The current task's `task_struct`.
+#[inline(always)]
+fn current_task() -> *const u8 {
+    (unsafe { generated::bpf_get_current_task() }) as usize as *const u8
+}
+
 /// Init-namespace number of `signal_struct.pids[which]`: the `struct pid`
 /// pointer, then `numbers[0].nr` (level 0 is the root namespace, matching
 /// `bpf_get_current_pid_tgid`).
@@ -244,7 +256,7 @@ struct Pty {
 }
 
 fn pty(tty: *const u8) -> Pty {
-    let driver = kread(tty, off(&OFF_TTY_DRIVER), 0u64) as usize as *const u8;
+    let driver = kptr(tty, &OFF_TTY_DRIVER);
     if kread(driver, off(&OFF_DRV_TYPE), 0u16) != unsafe { read_volatile(&TTY_DRIVER_TYPE_PTY) } {
         return Pty {
             subtype: 0,
@@ -253,7 +265,7 @@ fn pty(tty: *const u8) -> Pty {
     }
     let subtype: u16 = kread(driver, off(&OFF_DRV_SUBTYPE), 0);
     let slave = if subtype == PTY_TYPE_MASTER {
-        kread(tty, off(&OFF_TTY_LINK), 0u64) as usize as *const u8
+        kptr(tty, &OFF_TTY_LINK)
     } else {
         tty
     };
@@ -271,9 +283,9 @@ struct TaskInfo {
 }
 
 fn current_task_info() -> TaskInfo {
-    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
-    let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
-    let signal: *const u8 = kread(task, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let task = current_task();
+    let parent: *const u8 = kptr(task, &OFF_TASK_REAL_PARENT);
+    let signal: *const u8 = kptr(task, &OFF_TASK_SIGNAL);
     let tty_ptr: u64 = kread(signal, off(&OFF_SIG_TTY), 0u64);
     let tty = tty_ptr as usize as *const u8;
     TaskInfo {
@@ -462,9 +474,9 @@ pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
     {
         let vec: u64 = ctx.arg(1);
         let vlen: u64 = ctx.arg(2);
-        // The buffers' lengths add up to at least what was written (less where the write was
-        // short), or this is not the layout read here (a 32-bit caller's): then nothing of it
-        // is taken for its output.
+        // The lengths read, as the 16-byte entries this assumes, add up to at least what was
+        // written, or nothing of the write is taken for its output. A length that cannot be
+        // read counts as enough, and past `OUT_IOVECS` buffers the sum is not asked.
         let mut sum: u64 = 0;
         for i in 0..OUT_IOVECS {
             if i >= vlen {
@@ -536,13 +548,13 @@ fn followed(fd: u32, ret: u64) -> Option<Out> {
     }
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let cmd = unsafe { CMD_OF.get(&tgid) }.copied()?;
-    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
-    let files: *const u8 = kread(task, off(&OFF_TASK_FILES), 0u64) as usize as *const u8;
-    let fdt: *const u8 = kread(files, off(&OFF_FILES_FDT), 0u64) as usize as *const u8;
+    let task = current_task();
+    let files: *const u8 = kptr(task, &OFF_TASK_FILES);
+    let fdt: *const u8 = kptr(files, &OFF_FILES_FDT);
     if fd >= kread(fdt, off(&OFF_FDT_MAX), 0u32) {
         return None;
     }
-    let table: *const u8 = kread(fdt, off(&OFF_FDT_FD), 0u64) as usize as *const u8;
+    let table: *const u8 = kptr(fdt, &OFF_FDT_FD);
     let file: u64 = kread(table, fd as usize * 8, 0u64);
     followed_file(tgid, &cmd, file, ret)
 }
@@ -838,7 +850,7 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
         // Only the task's own pipe is bound for that file: an entry left behind says
         // nothing of a plain splice into another.
         Some(file) => {
-            let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+            let task = current_task();
             if kread(task, off(&OFF_TASK_SPLICE_PIPE), 0u64) != pipe as u64 {
                 return 0;
             }
@@ -861,33 +873,34 @@ fn splice_read_exit(pipe: *const u8, ret: i64) -> u32 {
 /// [`SPLICE_BUFS`] buffers at most, each a page or less, read through the direct map.
 #[inline(always)]
 fn send_spliced(out: &Out, pipe: *const u8, from: u32) {
+    const PAGE_SIZE: u64 = 4096;
     let base = unsafe { read_volatile(&PAGE_OFFSET_BASE_AT) } as usize as *const u8;
     let vmemmap_at = unsafe { read_volatile(&VMEMMAP_BASE_AT) } as usize as *const u8;
     let direct: u64 = kread(base, 0, 0u64);
     let vmemmap: u64 = kread(vmemmap_at, 0, 0u64);
-    let page_size = unsafe { read_volatile(&PAGE_STRUCT_SIZE) };
-    if direct == 0 || vmemmap == 0 || page_size == 0 {
+    let page_struct_size = unsafe { read_volatile(&PAGE_STRUCT_SIZE) };
+    if direct == 0 || vmemmap == 0 || page_struct_size == 0 {
         add_stat(STAT_OUT_LOST_BYTES, out.n);
         return;
     }
     let head: u32 = kread(pipe, off(&OFF_PIPE_HEAD), 0u32);
     let mask = kread(pipe, off(&OFF_PIPE_RING), 0u32).wrapping_sub(1);
-    let bufs: *const u8 = kread(pipe, off(&OFF_PIPE_BUFS), 0u64) as usize as *const u8;
-    let size = unsafe { read_volatile(&PBUF_SIZE) } as usize;
+    let bufs: *const u8 = kptr(pipe, &OFF_PIPE_BUFS);
+    let pbuf_size = unsafe { read_volatile(&PBUF_SIZE) } as usize;
     let end = out.offset + out.n;
     let (mut at, mut sent, mut i) = (out.offset, 0u64, from);
     for _ in 0..SPLICE_BUFS {
         if i == head || at >= end {
             break;
         }
-        let b = bufs.wrapping_add((i & mask) as usize * size);
+        let b = bufs.wrapping_add((i & mask) as usize * pbuf_size);
         i = i.wrapping_add(1);
         let len = u64::from(kread(b, off(&OFF_PBUF_LEN), 0u32));
         let page: u64 = kread(b, off(&OFF_PBUF_PAGE), 0u64);
         let within: u32 = kread(b, off(&OFF_PBUF_OFFSET), 0u32);
         let take = len.min(end - at).min(LARGE as u64);
         if take > 0 && page >= vmemmap {
-            let addr = direct + (page - vmemmap) / page_size * 4096 + u64::from(within);
+            let addr = direct + (page - vmemmap) / page_struct_size * PAGE_SIZE + u64::from(within);
             if send_one(out, addr as usize as *const u8, at, take as u32, false) {
                 sent += take;
             }
@@ -967,9 +980,8 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
     };
     let ok_out = out.0 != 0 && OUT_BUDGET.insert(&[cid, 0], &budget, 0).is_ok();
     let ok_err = err.0 != 0 && OUT_BUDGET.insert(&[cid, 1], &budget, 0).is_ok();
-    if (out.0 != 0 && !ok_out) || (err.0 != 0 && !ok_err) {
-        stat(STAT_OUT_UNFOLLOWED);
-    }
+    // Counted once a command, whichever of the inserts failed.
+    let mut unfollowed = (out.0 != 0 && !ok_out) || (err.0 != 0 && !ok_err);
     let cmd = OutCmd {
         cid,
         files: [
@@ -987,6 +999,9 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
         if ok_err {
             let _ = OUT_BUDGET.remove(&[cid, 1]);
         }
+        unfollowed = true;
+    }
+    if unfollowed {
         stat(STAT_OUT_UNFOLLOWED);
     }
 }
@@ -1108,9 +1123,10 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     let buf: *const u8 = ctx.arg(1);
     let side = pty(tty);
     let total: u64 = ctx.arg(2);
-    let key = [bpf_get_current_pid_tgid(), tty as u64, buf as u64];
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let key = [pid_tgid, tty as u64, buf as u64];
     let output = side.subtype == PTY_TYPE_SLAVE;
-    let Some(meta) = write_meta(tty, total, side) else {
+    let Some(meta) = write_meta(tty, total, side, pid_tgid) else {
         if output {
             let _ = OUTPUT_WRITES.remove(key);
         }
@@ -1158,7 +1174,7 @@ pub fn on_pty_output(ctx: FExitContext) -> u32 {
 }
 
 #[inline(always)]
-fn write_meta(tty: *const u8, total: u64, side: Pty) -> Option<Meta> {
+fn write_meta(tty: *const u8, total: u64, side: Pty, pid_tgid: u64) -> Option<Meta> {
     let Pty { subtype, slave } = side;
     if total == 0 || slave.is_null() {
         return None;
@@ -1166,7 +1182,6 @@ fn write_meta(tty: *const u8, total: u64, side: Pty) -> Option<Meta> {
 
     let tty_index: i32 = kread(tty, off(&OFF_TTY_INDEX), -1);
     // Untracked: neither direction leaves the kernel.
-    let pid_tgid = bpf_get_current_pid_tgid();
     if unsafe { UNTRACKED.get(&(slave as u64)) }.is_some() || private_task((pid_tgid >> 32) as u32)
     {
         stat(STAT_UNTRACKED);
@@ -1246,10 +1261,11 @@ fn capture_write(m: Meta, buf: *const u8, total: u64) {
 /// affected tty.
 macro_rules! meta_init {
     ($map:expr, $kind:expr) => {{
+        let pid_tgid = bpf_get_current_pid_tgid();
         let ts_ns = unsafe { bpf_ktime_get_ns() };
         let info = current_task_info();
         // Keep PID invalidation for private exits, with no command name.
-        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        let tgid = (pid_tgid >> 32) as u32;
         // A process of a private tree names itself in no event, whatever the event is about.
         let tainted = private_task(tgid);
         let private =
@@ -1260,7 +1276,6 @@ macro_rules! meta_init {
             match $map.reserve::<MetaEvent>(0) {
                 Some(mut entry) => {
                     let slot: *mut MetaEvent = entry.as_mut_ptr();
-                    let pid_tgid = bpf_get_current_pid_tgid();
                     unsafe {
                         (&raw mut (*slot).version).write(EVENT_VERSION);
                         (&raw mut (*slot).kind).write($kind);
@@ -1343,8 +1358,8 @@ fn arguments(ts_ns: u64) {
     if slice == 0 || unsafe { generated::bpf_get_current_ancestor_cgroup_id(1) } != slice {
         return;
     }
-    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
-    let mm: *const u8 = kread(task, off(&OFF_TASK_MM), 0u64) as usize as *const u8;
+    let task = current_task();
+    let mm: *const u8 = kptr(task, &OFF_TASK_MM);
     let start: u64 = kread(mm, off(&OFF_MM_ARG_START), 0u64);
     let end: u64 = kread(mm, off(&OFF_MM_ARG_END), 0u64);
     if start == 0 || end <= start {
@@ -1371,23 +1386,23 @@ fn arguments(ts_ns: u64) {
     }
     // Launched from a terminal that is dark for any reason (untracked, paused, private, or
     // outward of one that is), it is not recorded either.
-    let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
-    let parent_signal: *const u8 = kread(parent, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let parent: *const u8 = kptr(task, &OFF_TASK_REAL_PARENT);
+    let parent_signal: *const u8 = kptr(parent, &OFF_TASK_SIGNAL);
     let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
     if parent_tty != 0 && unsafe { UNTRACKED.get(&parent_tty) }.is_some() {
         return;
     }
-    let leader: *const u8 = kread(parent, off(&OFF_TASK_GROUP_LEADER), 0u64) as usize as *const u8;
+    let leader: *const u8 = kptr(parent, &OFF_TASK_GROUP_LEADER);
     // The launcher is a process, not whichever of its threads did the starting.
     let parent_start_ns: u64 = kread(leader, off(&OFF_TASK_START_BOOTTIME), 0u64);
     // Where its output goes: the open files behind descriptors 1 and 2 as it starts.
     let zero = unsafe { read_volatile(&ZERO) };
     let mut stdio = [zero, zero];
     if off(&OFF_TASK_FILES) != 0 {
-        let files: *const u8 = kread(task, off(&OFF_TASK_FILES), 0u64) as usize as *const u8;
-        let fdt: *const u8 = kread(files, off(&OFF_FILES_FDT), 0u64) as usize as *const u8;
+        let files: *const u8 = kptr(task, &OFF_TASK_FILES);
+        let fdt: *const u8 = kptr(files, &OFF_FILES_FDT);
         if kread(fdt, off(&OFF_FDT_MAX), 0u32) > 2 {
-            let fd: *const u8 = kread(fdt, off(&OFF_FDT_FD), 0u64) as usize as *const u8;
+            let fd: *const u8 = kptr(fdt, &OFF_FDT_FD);
             stdio = [kread(fd, 8, 0u64), kread(fd, 16, 0u64)];
         }
     }
@@ -1425,8 +1440,8 @@ fn arguments(ts_ns: u64) {
 fn fill_fact(file: *const u8, out: *mut StdioFact) {
     // `O_APPEND`, the same on every architecture this is built for.
     const O_APPEND: u32 = 0o2000;
-    let inode: *const u8 = kread(file, off(&OFF_FILE_INODE), 0u64) as usize as *const u8;
-    let sb: *const u8 = kread(inode, off(&OFF_INODE_SB), 0u64) as usize as *const u8;
+    let inode: *const u8 = kptr(file, &OFF_FILE_INODE);
+    let sb: *const u8 = kptr(inode, &OFF_INODE_SB);
     let append = kread(file, off(&OFF_FILE_FLAGS), 0u32) & O_APPEND != 0;
     let start: u64 = if append {
         kread(inode, off(&OFF_INODE_SIZE), 0u64)
@@ -1577,7 +1592,7 @@ fn group_exited(ctx: &TracePointContext, tgid: u32) -> bool {
     }
     // do_exit decrements signal.live before emitting sched_process_exit. More than
     // one departing thread can observe zero, but only one can insert the witness.
-    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
+    let task = current_task();
     let signal: u64 = kread(task, off(&OFF_TASK_SIGNAL), 0);
     if kread(signal as usize as *const u8, off(&OFF_SIGNAL_LIVE), 1i32) != 0 {
         return false;
@@ -1729,12 +1744,14 @@ pub fn on_release(ctx: FEntryContext) -> u32 {
 /// devpts_pty_new receives the slave as its third argument and returns its dentry.
 #[fexit(function = "devpts_pty_new")]
 pub fn on_pty_owner(ctx: FExitContext) -> u32 {
+    // The kernel's largest errno; the bound takes one address more than `IS_ERR` does.
+    const MAX_ERRNO: usize = 4095;
     let slave: u64 = ctx.arg(2);
     let dentry: *const u8 = ctx.arg(3);
-    if slave == 0 || dentry.is_null() || dentry as usize >= usize::MAX - 4095 {
+    if slave == 0 || dentry.is_null() || dentry as usize >= usize::MAX - MAX_ERRNO {
         return 0;
     }
-    let inode = kread(dentry, off(&OFF_DENTRY_INODE), 0u64) as usize as *const u8;
+    let inode = kptr(dentry, &OFF_DENTRY_INODE);
     let uid = kread(inode, off(&OFF_INODE_UID), u32::MAX);
     if uid != u32::MAX {
         let time = unsafe { bpf_ktime_get_ns() };
@@ -1757,9 +1774,9 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
     }
     stat(STAT_CTTY);
     // Opened from a private terminal: private too, before it shows a byte.
-    let task = unsafe { generated::bpf_get_current_task() } as usize as *const u8;
-    let parent: *const u8 = kread(task, off(&OFF_TASK_REAL_PARENT), 0u64) as usize as *const u8;
-    let parent_signal: *const u8 = kread(parent, off(&OFF_TASK_SIGNAL), 0u64) as usize as *const u8;
+    let task = current_task();
+    let parent: *const u8 = kptr(task, &OFF_TASK_REAL_PARENT);
+    let parent_signal: *const u8 = kptr(parent, &OFF_TASK_SIGNAL);
     let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
     // Told to the daemon in the event (`ret` 1), ordered with it: the
     // kernel's decision, not one the daemon remakes from its own model.
