@@ -400,8 +400,6 @@ pub(crate) struct Running {
     pub uid: u32,
     pub pid: u32,
     pub comm: String,
-    /// When the run's files last changed.
-    pub written_unix_ns: u64,
 }
 
 /// The open runs of user `uid` (every user's, for none) whose launcher is still the
@@ -452,20 +450,11 @@ pub(crate) fn open_runs(data: &Path, uid: Option<u32>) -> Vec<Running> {
             if pid == 0 || !alive {
                 continue;
             }
-            let written_unix_ns = fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.metadata().ok()?.modified().ok())
-                .max()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
             found.push(Running {
                 key: format!("runs/{uid}/{name}"),
                 uid,
                 pid,
                 comm: comm.to_owned(),
-                written_unix_ns,
             });
         }
     }
@@ -645,7 +634,6 @@ mod tests {
             (found[0].uid, found[0].pid, found[0].comm.as_str()),
             (1000, me, "agent x")
         );
-        assert!(found[0].written_unix_ns > 0);
         let mine: Vec<_> = open_runs(data.path(), Some(1000))
             .into_iter()
             .map(|r| r.key)

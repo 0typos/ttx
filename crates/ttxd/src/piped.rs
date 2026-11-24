@@ -248,6 +248,11 @@ impl Piped {
         }
     }
 
+    /// The run directory command `cid`'s output goes to, while it is followed.
+    pub(crate) fn run_of(&self, cid: u64) -> Option<&std::path::Path> {
+        self.cmds.get(&cid).map(|cmd| cmd.dir.as_path())
+    }
+
     /// The kernel's end of a destination: its command ended, having written `seen` bytes there.
     pub(crate) fn end(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, seen: u64) {
         let Some(cmd) = self.cmds.get_mut(&cid) else {

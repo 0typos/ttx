@@ -1,6 +1,6 @@
 //! `ttx list` and `ttx tree`: the daemon's live picture over its socket.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -625,17 +625,19 @@ pub fn list() -> anyhow::Result<()> {
     }
     writeln!(
         out,
-        "\n{:<41} {:<22} {:<5} {:<10} OWNER",
-        "RUN (no terminal)", "LAUNCHER", "CMDS", "LAST WRITE"
+        "\n{:<41} {:<22} {:<5} {:<7} {:<10} OWNER",
+        "RUN (no terminal)", "LAUNCHER", "PROCS", "WRITING", "LAST OUT"
     )?;
+    let now = now_unix_ns();
     for r in &runs {
         writeln!(
             out,
-            "{:<41} {:<22} {:<5} {:<10} uid{}",
+            "{:<41} {:<22} {:<5} {:<7} {:<10} uid{}",
             r.recording,
             launcher(r),
-            r.commands.len(),
-            ago(r.last_written_unix_ns),
+            procs(r),
+            writing(r, now).len(),
+            ago(r.last_output_unix_ns),
             r.uid
         )?;
     }
@@ -684,24 +686,90 @@ pub fn tree() -> anyhow::Result<()> {
             .filter(|p| !on_tty.contains(&p.ppid))
             .collect();
         for root in roots {
-            print_tree(&mut out, root, &by_parent, 1, t)?;
+            print_tree(&mut out, root, &by_parent, 1, &|p| foreground_mark(p, t))?;
         }
     }
-    // A run's commands hang from its launcher; no terminal, so no foreground.
-    let none = Terminal::default();
+    let now = now_unix_ns();
     for r in fetch_runs()? {
-        writeln!(out, "{}  (no terminal)", r.recording)?;
-        let Some(launcher) = &r.launcher else {
-            continue;
-        };
-        let by_parent: BTreeMap<u32, Vec<&Process>> =
-            r.commands.iter().fold(BTreeMap::new(), |mut m, p| {
-                m.entry(p.ppid).or_default().push(p);
-                m
-            });
-        print_tree(&mut out, launcher, &by_parent, 1, &none)?;
+        print_run(&mut out, &r, now)?;
     }
     Ok(())
+}
+
+/// A run in `ttx tree`: only what is writing, hung from its launcher by its parents.
+fn print_run(out: &mut impl Write, r: &Run, now: u64) -> anyhow::Result<()> {
+    let writing = writing(r, now);
+    writeln!(
+        out,
+        "{}  (no terminal)  {} processes, {} writing",
+        r.recording,
+        procs(r),
+        writing.len()
+    )?;
+    let Some(launcher) = &r.launcher else {
+        return Ok(());
+    };
+    let by_pid: HashMap<u32, &Process> = r.commands.iter().map(|p| (p.pid, p)).collect();
+    let mut shown = HashSet::new();
+    for &pid in &writing {
+        let mut at = by_pid.get(&pid);
+        while let Some(p) = at
+            && shown.insert(p.pid)
+        {
+            at = by_pid.get(&p.ppid);
+        }
+    }
+    let by_parent: BTreeMap<u32, Vec<&Process>> = r
+        .commands
+        .iter()
+        .filter(|p| shown.contains(&p.pid))
+        .fold(BTreeMap::new(), |mut m, p| {
+            m.entry(p.ppid).or_default().push(p);
+            m
+        });
+    let mark = |p: &Process| {
+        if writing.contains(&p.pid) {
+            "  writing"
+        } else {
+            ""
+        }
+    };
+    print_tree(out, launcher, &by_parent, 1, &mark)
+}
+
+/// The launcher and its commands, counted; the daemon sends at most 256 commands.
+fn procs(r: &Run) -> String {
+    match r.commands.len() {
+        n @ 256.. => format!("{}+", n + 1),
+        n => (n + 1).to_string(),
+    }
+}
+
+/// How recently a process must have written to count as writing.
+const WRITING_WITHIN_NS: u64 = 10_000_000_000;
+
+/// The run's processes, launcher included, that wrote recorded output lately.
+fn writing(r: &Run, now: u64) -> HashSet<u32> {
+    r.output_by_pid_unix_ns
+        .iter()
+        .filter(|&(_, &at)| now.saturating_sub(at) <= WRITING_WITHIN_NS)
+        .map(|(&pid, _)| pid)
+        .collect()
+}
+
+fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// ` *` on a process in its terminal's foreground group.
+fn foreground_mark(p: &Process, t: &Terminal) -> &'static str {
+    if p.pgid == t.foreground_pgrp && t.foreground_pgrp != 0 {
+        " *"
+    } else {
+        ""
+    }
 }
 
 fn print_tree(
@@ -709,24 +777,20 @@ fn print_tree(
     p: &Process,
     by_parent: &BTreeMap<u32, Vec<&Process>>,
     depth: usize,
-    t: &Terminal,
+    mark: &dyn Fn(&Process) -> &'static str,
 ) -> anyhow::Result<()> {
-    let mark = if p.pgid == t.foreground_pgrp && t.foreground_pgrp != 0 {
-        " *"
-    } else {
-        ""
-    };
+    let tag = mark(p);
     let leader = if p.pid == p.sid { " (session)" } else { "" };
     writeln!(
         out,
-        "{}{}[{}]{leader}{mark}",
+        "{}{}[{}]{leader}{tag}",
         "  ".repeat(depth),
         clean(&p.comm),
         p.pid
     )?;
     if let Some(children) = by_parent.get(&p.pid) {
         for child in children {
-            print_tree(out, child, by_parent, depth + 1, t)?;
+            print_tree(out, child, by_parent, depth + 1, mark)?;
         }
     }
     Ok(())
@@ -792,5 +856,39 @@ mod tests {
                 "{keys:?}: {error}"
             );
         }
+    }
+    #[test]
+    fn a_run_tree_shows_only_writers_and_their_parents() {
+        let p = |pid, ppid, comm: &str| Process {
+            pid,
+            ppid,
+            comm: comm.into(),
+            ..Default::default()
+        };
+        let now = 100_000_000_000;
+        let run = Run {
+            recording: "runs/1000/x".into(),
+            uid: 1000,
+            launcher: Some(p(1, 0, "agent")),
+            commands: vec![
+                p(2, 1, "sh"),
+                p(3, 2, "make"),
+                p(4, 3, "cc"),
+                p(5, 1, "sleep"),
+                p(6, 1, "tail"),
+            ],
+            output_by_pid_unix_ns: [(4, now - 1), (6, now - 60_000_000_000)].into(),
+            last_output_unix_ns: now - 1,
+        };
+        let mut out = Vec::new();
+        print_run(&mut out, &run, now).expect("print");
+        assert_eq!(
+            String::from_utf8(out).expect("utf-8"),
+            "runs/1000/x  (no terminal)  6 processes, 1 writing\n\
+             \x20 agent[1]\n\
+             \x20   sh[2]\n\
+             \x20     make[3]\n\
+             \x20       cc[4]  writing\n"
+        );
     }
 }

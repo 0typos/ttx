@@ -614,8 +614,13 @@ message Run {
   Process launcher = 3;
   // The launcher's descendants the daemon sees running.
   repeated Process commands = 4;
-  // When the run's files last changed: written to, not necessarily output.
-  uint64 last_written_unix_ns = 5;
+  reserved 5;
+  // When each of the launcher and its commands last wrote output the daemon
+  // records, by pid; a process absent has written none since it was seen.
+  map<uint32, uint64> output_by_pid_unix_ns = 6;
+  // When any of its commands last wrote output, exited ones too; zero for none
+  // since the daemon started.
+  uint64 last_output_unix_ns = 7;
 }
 
 message Process {

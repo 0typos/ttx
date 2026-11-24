@@ -77,6 +77,10 @@ pub struct Live {
     relay_commands: Vec<String>,
     /// tty objects released since the daemon last asked.
     released: Vec<u64>,
+    /// When each process last wrote recorded command output, by tgid, till it exits.
+    wrote: HashMap<u32, u64>,
+    /// When each run, by store key, last had output, for a day after.
+    run_wrote: HashMap<String, u64>,
 }
 
 impl Default for Live {
@@ -94,6 +98,8 @@ impl Live {
             terminals: HashMap::new(),
             relay_commands,
             released: Vec::new(),
+            wrote: HashMap::new(),
+            run_wrote: HashMap::new(),
         }
     }
 
@@ -102,6 +108,7 @@ impl Live {
         self.processes.clear();
         self.terminals.clear();
         self.released.clear();
+        self.wrote.clear();
         self.held.retain(|event| event.ts_ns > through);
     }
 
@@ -169,6 +176,7 @@ impl Live {
             }
             ttx_bpf_event::KIND_EXIT => {
                 self.processes.remove(&ev.pid);
+                self.wrote.remove(&ev.pid);
                 // A reused pid must not inherit the master.
                 for t in self.terminals.values_mut() {
                     t.master_writers.retain(|&w| w != ev.pid);
@@ -238,6 +246,35 @@ impl Live {
                 found
             })
             .collect()
+    }
+
+    /// Recorded command output was written: by these processes and to these runs, when.
+    /// A process already gone (its exit applied before its output was drained) is not kept.
+    pub fn wrote(&mut self, processes: HashMap<u32, u64>, runs: HashMap<String, u64>) {
+        for (tgid, at) in processes {
+            if self.processes.contains_key(&tgid) {
+                let last = self.wrote.entry(tgid).or_default();
+                *last = (*last).max(at);
+            }
+        }
+        let newest = runs.values().copied().max().unwrap_or(0);
+        for (run, at) in runs {
+            let last = self.run_wrote.entry(run).or_default();
+            *last = (*last).max(at);
+        }
+        // A run is sealed within a day of opening, so not listed after.
+        let horizon = newest.saturating_sub(24 * 3600 * 1_000_000_000);
+        self.run_wrote.retain(|_, at| *at >= horizon);
+    }
+
+    /// When `tgid` last wrote recorded command output, if it has.
+    pub fn last_wrote(&self, tgid: u32) -> Option<u64> {
+        self.wrote.get(&tgid).copied()
+    }
+
+    /// When run `key` last had output, if it has within a day.
+    pub fn run_last_wrote(&self, key: &str) -> Option<u64> {
+        self.run_wrote.get(key).copied()
     }
 
     /// First kernel sighting of a terminal, or zero for census-only rows.
@@ -1434,5 +1471,23 @@ mod tests {
         assert!(live.socket_relayed(0xb, &s));
         assert!(!live.socket_relayed(0xa, &s));
         assert!(!live.socket_relayed(0xb, &Sockets::default()));
+    }
+    #[test]
+    fn output_drained_after_its_writers_exit_is_kept_for_the_run_only() {
+        let mut live = Live::default();
+        live.meta(&meta(KIND_EXEC, 500, 1, 500, 500, 0, -1));
+        live.meta(&meta(KIND_EXEC, 501, 500, 500, 500, 0, -1));
+        live.meta(&meta(KIND_EXIT, 501, 500, 500, 500, 0, -1));
+        let run = "runs/1000/r".to_owned();
+        live.wrote([(500, 7), (501, 9)].into(), [(run.clone(), 9)].into());
+        assert_eq!(live.last_wrote(500), Some(7));
+        assert_eq!(
+            live.last_wrote(501),
+            None,
+            "gone before its output was drained"
+        );
+        assert_eq!(live.run_last_wrote(&run), Some(9));
+        live.meta(&meta(KIND_EXIT, 500, 1, 500, 500, 0, -1));
+        assert_eq!(live.last_wrote(500), None);
     }
 }

@@ -1078,7 +1078,8 @@ fn drain(
     meta_drops: &mut u64,
     untracked: Option<&ttx_bpf::Untracked>,
 ) -> anyhow::Result<bool> {
-    let mut live = lock(live)?;
+    let shared = live;
+    let mut live = lock(shared)?;
     // A release that preceded a byte no newer than this cutoff has already
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
@@ -1123,7 +1124,10 @@ fn drain(
     // so queued end records can report their exact trailing gaps.
     // The snapshot and argument budget keep output behind its command metadata.
     if args_caught_up && let Some(target) = out_target {
-        write_pipe_output(cap, store, totals, bad_version, target);
+        let (processes, runs) = write_pipe_output(cap, store, totals, bad_version, target);
+        if !processes.is_empty() {
+            lock(shared)?.wrote(processes, runs);
+        }
     }
     Ok(terminal_work_pending)
 }
@@ -1346,13 +1350,16 @@ fn deliver_observed(cap: &Capture, store: &mut Store) -> anyhow::Result<()> {
 }
 
 /// Write the output ring's pipe output up to `target`, its producer before the arguments were read.
+/// Returns when each process that wrote last did, and each run written to (by store key).
 fn write_pipe_output(
     cap: &mut Capture,
     store: &mut Store,
     totals: &mut Written,
     bad_version: &mut u64,
     target: u64,
-) {
+) -> (HashMap<u32, u64>, HashMap<String, u64>) {
+    let mut processes: HashMap<u32, u64> = HashMap::new();
+    let mut runs: HashMap<PathBuf, u64> = HashMap::new();
     let mut budget = DRAIN_BUDGET;
     let positions = store.out_positions.take().expect("output cursors");
     while budget > 0
@@ -1369,9 +1376,26 @@ fn write_pipe_output(
         ) else {
             continue;
         };
-        store.out(&h, data);
+        if let Some((at, dir)) = store.out(&h, data) {
+            let last = processes.entry(h.tgid).or_default();
+            *last = (*last).max(at);
+            match runs.get_mut(dir) {
+                Some(last) => *last = (*last).max(at),
+                None => drop(runs.insert(dir.to_owned(), at)),
+            }
+        }
     }
     store.out_positions = Some(positions);
+    // A run's directory is `<data>/runs/<uid>/<id>`: its key is the last two.
+    let runs = runs
+        .into_iter()
+        .filter_map(|(dir, at)| {
+            let id = dir.file_name()?.to_str()?;
+            let uid = dir.parent()?.file_name()?.to_str()?;
+            Some((format!("runs/{uid}/{id}"), at))
+        })
+        .collect();
+    (processes, runs)
 }
 
 /// A ring item's header and the payload after it. An item too short for either counts as

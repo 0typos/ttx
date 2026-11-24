@@ -1307,15 +1307,20 @@ impl Ttxd for Service {
             .await
             .map_err(|_| Status::internal("listing runs failed"))?;
         let launchers: Vec<u32> = found.iter().map(|r| r.pid).collect();
-        let commands = self
+        let live = self
             .live
             .lock()
-            .map_err(|_| Status::internal("live model poisoned"))?
-            .descendants(&launchers);
+            .map_err(|_| Status::internal("live model poisoned"))?;
+        let commands = live.descendants(&launchers);
         let runs = found
             .into_iter()
             .zip(commands)
             .map(|(r, commands)| ListedRun {
+                last_output_unix_ns: live.run_last_wrote(&r.key).unwrap_or(0),
+                output_by_pid_unix_ns: std::iter::once(r.pid)
+                    .chain(commands.iter().map(|p| p.pid))
+                    .filter_map(|pid| Some((pid, live.last_wrote(pid)?)))
+                    .collect(),
                 recording: r.key,
                 uid: r.uid,
                 launcher: Some(ApiProcess {
@@ -1324,7 +1329,6 @@ impl Ttxd for Service {
                     ..Default::default()
                 }),
                 commands,
-                last_written_unix_ns: r.written_unix_ns,
             })
             .collect();
         Ok(Response::new(ListRunsReply { runs }))
