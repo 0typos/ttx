@@ -296,6 +296,25 @@ fn read_fully<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+/// A size: `20G`, `512M`, `4K`, or bytes.
+pub fn parse_size(s: &str) -> Option<u64> {
+    let (n, mult) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => {
+            let (n, unit) = s.split_at(i);
+            let mult = match unit {
+                "K" | "k" => 1 << 10,
+                "M" | "m" => 1 << 20,
+                "G" | "g" => 1 << 30,
+                "T" | "t" => 1 << 40,
+                _ => return None,
+            };
+            (n, mult)
+        }
+        None => (s, 1),
+    };
+    n.parse::<u64>().ok()?.checked_mul(mult)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

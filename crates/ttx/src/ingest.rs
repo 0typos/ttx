@@ -1116,6 +1116,21 @@ fn index_filters(
 pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     use ttx_frame::Message;
     let (idx, req) = history_request(args)?;
+    if req.matches {
+        let matches = idx
+            .command_matches(&req.keys, &req.patterns)?
+            .into_iter()
+            .map(|(key, source, any, all_match)| ttx_api::v1::CommandMatch {
+                key,
+                source,
+                any,
+                all_match,
+            })
+            .collect();
+        let reply = ttx_api::v1::CommandMatchesReply { matches };
+        std::io::stdout().write_all(&reply.encode_to_vec())?;
+        return Ok(());
+    }
     if req.counts {
         let facts = idx
             .command_counts(&req.keys)?

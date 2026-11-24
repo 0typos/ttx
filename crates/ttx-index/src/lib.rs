@@ -799,6 +799,40 @@ impl Index {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// For each authorized recording the index has taken in: what it took in (its source),
+    /// whether it holds any command, and whether every command's text (blanks around it
+    /// ignored) matches one of the GLOB `patterns`. A command with no text, or whose text
+    /// strings commands together or redirects (`;` `&` `|` `` ` `` `<` `>` `$(` or a new
+    /// line), matches none. One the index has not taken in is left out.
+    pub fn command_matches(
+        &self,
+        keys: &[String],
+        patterns: &[String],
+    ) -> Result<Vec<(String, String, bool, bool)>, Error> {
+        self.allow_keys(keys)?;
+        let matching = if patterns.is_empty() {
+            "0".to_owned()
+        } else {
+            (1..=patterns.len())
+                .map(|i| format!("trim(c.text, ' ' || char(9)) GLOB ?{i}"))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT i.terminal, i.source,
+               EXISTS (SELECT 1 FROM commands c WHERE c.terminal = i.terminal),
+               NOT EXISTS (SELECT 1 FROM commands c WHERE c.terminal = i.terminal
+                 AND NOT COALESCE(({matching})
+                   AND NOT (c.text GLOB '*[;&|`<>]*' OR instr(c.text, '$(') > 0
+                            OR instr(c.text, char(10)) > 0), 0))
+             FROM ingested i WHERE i.terminal IN (SELECT key FROM temp.allowed)"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(patterns), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Page authorized commands strictly before a position in the descending listing.
     pub fn page_commands_in(
         &self,
@@ -1465,6 +1499,31 @@ mod tests {
                 .expect("counts"),
             [("mine".to_owned(), 1)]
         );
+        // Matched against patterns, blanks around the text ignored; one never taken in,
+        // left out, and one taken in with no commands, holding none.
+        idx.replace("empty", "segment", &Derived::default())
+            .expect("an empty recording");
+        let keys = ["mine".into(), "empty".into(), "none".into()];
+        let verdicts = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            let mut found: Vec<(String, bool, bool)> = idx
+                .command_matches(&keys, &patterns)
+                .expect("matches")
+                .into_iter()
+                .map(|(key, source, any, all)| {
+                    assert_eq!(source, "segment");
+                    (key, any, all)
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            verdicts(&["printf *"]),
+            [("empty".into(), false, true), ("mine".into(), true, true)]
+        );
+        assert_eq!(verdicts(&["ls*"])[1], ("mine".into(), true, false));
+        assert_eq!(verdicts(&[])[1], ("mine".into(), true, false));
     }
 
     #[test]
@@ -2029,5 +2088,70 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].seen.terminal, "mine");
         assert!(r.search_in("needle", &[], 10).expect("none").is_empty());
+    }
+    #[test]
+    fn a_command_strung_with_another_or_without_text_matches_no_pattern() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        let row = |n: u128, text: Option<&str>| Command {
+            id: Id::from_u128(n),
+            start: Coord {
+                segment: Id::now(),
+                offset: 24,
+                byte: 0,
+            },
+            start_ns: n as u64,
+            end_ns: None,
+            output: None,
+            text: text.map(str::to_owned),
+            exit: None,
+            cwd: None,
+            method: Method::Osc133,
+            submission: None,
+            principal: None,
+            pid: None,
+            ppid: None,
+            stdio: None,
+            cid: None,
+        };
+        for (n, (key, text)) in [
+            ("plain", Some(" \tls -la ")),
+            ("joined", Some("ls; rm -rf x")),
+            ("piped", Some("ls | sh")),
+            ("subshell", Some("ls $(rm x)")),
+            ("redirect", Some("ls > x")),
+            ("textless", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            idx.replace(
+                key,
+                "segment",
+                &Derived {
+                    commands: vec![row(n as u128 + 1, text)],
+                    ..Default::default()
+                },
+            )
+            .expect("record a command");
+        }
+        let keys: Vec<String> = [
+            "plain", "joined", "piped", "subshell", "redirect", "textless",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let all: Vec<(String, bool)> = idx
+            .command_matches(&keys, &["ls*".into()])
+            .expect("matches")
+            .into_iter()
+            .map(|(key, _, _, all)| (key, all))
+            .collect();
+        assert_eq!(all.len(), keys.len(), "every key answered");
+        for (key, all) in all {
+            assert_eq!(all, key == "plain", "{key}");
+        }
     }
 }

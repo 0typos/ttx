@@ -54,7 +54,7 @@ impl Deleter {
                 return Err(format!("{id} is still open: delete it once it ends"));
             }
             let records = owners(&self.data);
-            return self.delete_observed(id, &observed, owner, by, now_ns, is_live, &records);
+            return self.delete_observed(id, &observed, owner, by, now_ns, is_live, &records, None);
         }
         // A run: its login user's, by where the daemon filed it, or root's to delete. Open or
         // sealed: the writer finds the tombstone at its next frame and starts another.
@@ -72,7 +72,7 @@ impl Deleter {
             .map(|uid| self.data.join("runs").join(uid.to_string()).join(id))
             .find(|dir| dir.is_dir());
         if let Some(dir) = run {
-            return self.delete_run(&dir, id, by, now_ns);
+            return self.delete_run(&dir, id, by, now_ns, None);
         }
         let missing = || format!("no recording {id} of yours in the store");
         let (dir, uid) = match owner {
@@ -103,11 +103,15 @@ impl Deleter {
         }
         // Read before the lock: the host segments only grow.
         let records = owners(&self.data);
-        self.delete_owned(&dir, uid, id, by, now_ns, is_live, &records)
+        self.delete_owned(&dir, uid, id, by, now_ns, is_live, &records, None)
     }
 
     /// Delete the recording `kind` and `id` name, and no other: of `owner` (anyone's, for
     /// root), as `by`, with `records` the owner records read at most this long ago.
+    /// With `deferred`, each directory tombstoned is added to it and left for [`settle`],
+    /// unflushed and with its files: nothing is gone until that has run.
+    ///
+    /// [`settle`]: Deleter::settle
     #[expect(clippy::too_many_arguments, reason = "a deletion's who, what and when")]
     pub fn delete_kind(
         &self,
@@ -118,6 +122,7 @@ impl Deleter {
         now_ns: u64,
         is_live: &dyn Fn(&str) -> bool,
         records: &Owners,
+        deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<Vec<String>, String> {
         let missing = || format!("no recording {id} of yours in the store");
         let dir = match kind {
@@ -132,9 +137,54 @@ impl Deleter {
             return Err(missing());
         }
         match kind {
-            Kind::Observed => self.delete_observed(id, &dir, owner, by, now_ns, is_live, records),
-            Kind::Run(_) => self.delete_run(&dir, id, by, now_ns),
-            Kind::Owned(uid) => self.delete_owned(&dir, uid, id, by, now_ns, is_live, records),
+            Kind::Observed => {
+                self.delete_observed(id, &dir, owner, by, now_ns, is_live, records, deferred)
+            }
+            Kind::Run(_) => self.delete_run(&dir, id, by, now_ns, deferred),
+            Kind::Owned(uid) => {
+                self.delete_owned(&dir, uid, id, by, now_ns, is_live, records, deferred)
+            }
+        }
+    }
+
+    /// The store, opened before a batch of deferred deletions so that [`settle`] hears of
+    /// any failure to write their tombstones back (`syncfs` reports only errors after the
+    /// open).
+    ///
+    /// [`settle`]: Deleter::settle
+    pub fn batch(&self) -> Result<fs::File, String> {
+        fs::File::open(&self.data).map_err(|e| format!("{}: {e}", self.data.display()))
+    }
+
+    /// Make the deferred deletions of `dirs` durable and complete: their tombstones are
+    /// flushed with the whole filesystem at once, then their files removed (under the mirror
+    /// lock, as retention works) and flushed the same way. The store is one filesystem.
+    /// A crash before the end leaves tombstones that [`finish_all`] completes at the next
+    /// start. Every directory is tried; the failures are said together.
+    pub fn settle(&self, store: &fs::File, dirs: &[PathBuf]) -> Result<(), String> {
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let flush =
+            || rustix::fs::syncfs(store).map_err(|e| format!("flush {}: {e}", self.data.display()));
+        flush()?;
+        let mut failed = Vec::new();
+        {
+            let _pass = self
+                .mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for dir in dirs {
+                if let Err(e) = tombstone::clear(dir) {
+                    failed.push(format!("{}: {e}", dir.display()));
+                }
+            }
+        }
+        flush()?;
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
         }
     }
 
@@ -146,6 +196,7 @@ impl Deleter {
         id: &str,
         by: u32,
         now_ns: u64,
+        deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<Vec<String>, String> {
         if !tombstone::no_links(&self.data, dir) {
             return Err(format!("{}: a link in the path", dir.display()));
@@ -156,10 +207,10 @@ impl Deleter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tombstone::is_tombstoned(dir) {
-            tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            finish_or_defer(dir, deferred)?;
             return Ok(Vec::new());
         }
-        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"))?;
+        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"), deferred)?;
         Ok(vec![id.to_owned()])
     }
 
@@ -175,6 +226,7 @@ impl Deleter {
         now_ns: u64,
         is_live: &dyn Fn(&str) -> bool,
         records: &Owners,
+        mut deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<Vec<String>, String> {
         let _pass = self
             .mirror
@@ -185,7 +237,7 @@ impl Deleter {
         let proxy = if tombstone::is_tombstoned(dir) {
             // Deleted before: finish it, and look again for its pty's
             // recording (it may have ended, or been recorded, since).
-            tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            finish_or_defer(dir, deferred.as_deref_mut())?;
             removed.push(id.to_owned());
             proxy_noted(dir)
         } else {
@@ -204,7 +256,7 @@ impl Deleter {
                 }
                 None => note.clone(),
             };
-            self.bury(dir, &noted)?;
+            self.bury(dir, &noted, deferred.as_deref_mut())?;
             removed.push(id.to_owned());
             proxy
         };
@@ -228,7 +280,7 @@ impl Deleter {
                     && twin.is_dir()
                     && !tombstone::is_tombstoned(&twin)
                 {
-                    match self.bury(&twin, &note) {
+                    match self.bury(&twin, &note, deferred.as_deref_mut()) {
                         Ok(()) => removed.push(oid.clone()),
                         Err(e) => failed.push(e),
                     }
@@ -257,6 +309,7 @@ impl Deleter {
         now_ns: u64,
         is_live: &dyn Fn(&str) -> bool,
         records: &Owners,
+        deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<Vec<String>, String> {
         if is_live(id) {
             return Err(format!("{id} is still open: delete it once it ends"));
@@ -266,7 +319,7 @@ impl Deleter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tombstone::is_tombstoned(dir) {
-            tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            finish_or_defer(dir, deferred)?;
             return Ok(Vec::new());
         }
         if let Some(uid) = owner {
@@ -281,15 +334,24 @@ impl Deleter {
                 ));
             }
         }
-        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"))?;
+        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"), deferred)?;
         Ok(vec![id.to_owned()])
     }
 
     /// Tombstone a recording directory, and remove its derived text (not
     /// left to the indexer, which may not run; it forgets it from the root
     /// index).
-    fn bury(&self, dir: &Path, note: &str) -> Result<(), String> {
-        tombstone::bury(dir, note).map_err(|e| format!("{}: {e}", dir.display()))?;
+    fn bury(
+        &self,
+        dir: &Path,
+        note: &str,
+        deferred: Option<&mut Vec<PathBuf>>,
+    ) -> Result<(), String> {
+        match deferred {
+            None => tombstone::bury(dir, note),
+            Some(later) => tombstone::mark(dir, note).map(|()| later.push(dir.to_owned())),
+        }
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
         let Ok(rel) = dir.strip_prefix(&self.data) else {
             return Ok(());
         };
@@ -417,6 +479,18 @@ pub fn finish_all(data: &Path) {
         {
             eprintln!("ttxd: finish deleting {}: {e}", d.display());
         }
+    }
+}
+
+/// Finish a recording tombstoned before, or, deferred, leave it for the batch's settle: its
+/// tombstone may not be on disk yet, and its files must not go before it is.
+fn finish_or_defer(dir: &Path, deferred: Option<&mut Vec<PathBuf>>) -> Result<(), String> {
+    match deferred {
+        Some(later) => {
+            later.push(dir.to_owned());
+            Ok(())
+        }
+        None => tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display())),
     }
 }
 
@@ -813,12 +887,22 @@ mod tests {
                 7,
                 &|_| false,
                 &records,
+                None,
             )
             .expect_err("not theirs");
         assert!(err.contains("no recording"), "{err}");
         // Root deleting the owned key takes that one alone.
         assert_eq!(
-            d.delete_kind(Kind::Owned(1000), &id, None, 0, 7, &|_| false, &records),
+            d.delete_kind(
+                Kind::Owned(1000),
+                &id,
+                None,
+                0,
+                7,
+                &|_| false,
+                &records,
+                None
+            ),
             Ok(vec![id.clone()])
         );
         assert!(tombstone::is_tombstoned(
@@ -826,11 +910,27 @@ mod tests {
         ));
         assert!(run.join("a.seg").exists() && !tombstone::is_tombstoned(&run));
         assert!(observed.join("a.seg").exists() && !tombstone::is_tombstoned(&observed));
-        // And the run key takes the run alone.
+        // And the run key takes the run alone; deferred, its files stay until it is settled.
+        let mut deferred = Vec::new();
         assert_eq!(
-            d.delete_kind(Kind::Run(2000), &id, None, 0, 7, &|_| false, &records),
+            d.delete_kind(
+                Kind::Run(2000),
+                &id,
+                None,
+                0,
+                7,
+                &|_| false,
+                &records,
+                Some(&mut deferred),
+            ),
             Ok(vec![id.clone()])
         );
         assert!(tombstone::is_tombstoned(&run) && !tombstone::is_tombstoned(&observed));
+        assert_eq!(deferred, std::slice::from_ref(&run));
+        assert!(run.join("a.seg").exists(), "left for settle");
+        d.settle(&d.batch().expect("store"), &deferred)
+            .expect("settle");
+        assert!(!run.join("a.seg").exists() && tombstone::is_tombstoned(&run));
+        assert!(observed.join("a.seg").exists());
     }
 }

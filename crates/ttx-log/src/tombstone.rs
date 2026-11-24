@@ -71,20 +71,31 @@ pub fn bury(dir: &Path, note: &str) -> io::Result<()> {
     finish(dir)
 }
 
-/// Remove what a tombstoned directory still holds besides its tombstone.
-pub fn finish(dir: &Path) -> io::Result<()> {
-    let mut removed = false;
+/// Tombstone a directory without waiting for the disk: the caller makes it durable (with
+/// the whole filesystem's, say) before it removes the files or says the deletion is done.
+pub fn mark(dir: &Path, note: &str) -> io::Result<()> {
+    if !is_tombstoned(dir) {
+        File::create(dir.join(TOMBSTONE))?.write_all(note.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Remove what a tombstoned directory still holds besides its tombstone, without waiting
+/// for the disk.
+pub fn clear(dir: &Path) -> io::Result<()> {
     for e in fs::read_dir(dir)? {
         let e = e?;
         if e.file_name() != TOMBSTONE && e.file_type()?.is_file() {
             fs::remove_file(e.path())?;
-            removed = true;
         }
     }
-    if removed {
-        File::open(dir)?.sync_all()?;
-    }
     Ok(())
+}
+
+/// Remove what a tombstoned directory still holds besides its tombstone.
+pub fn finish(dir: &Path) -> io::Result<()> {
+    clear(dir)?;
+    File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]

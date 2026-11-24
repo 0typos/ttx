@@ -42,8 +42,10 @@ service Ttxd {
   rpc DeleteRecording(DeleteRecordingRequest) returns (DeleteRecordingReply);
   // List, or delete, whole recordings last written more than an age ago: the
   // caller's own, every user's for root. One still being written is left and
-  // named. Deleting is as DeleteRecording, one recording at a time.
-  rpc PruneRecordings(PruneRecordingsRequest) returns (PruneRecordingsReply);
+  // named. Deleting is as DeleteRecording, a batch at a time made durable
+  // together, each recording streamed back once it is; the summary comes last.
+  // A caller that goes away stops it before the next recording is marked.
+  rpc PruneRecordings(PruneRecordingsRequest) returns (stream PruneEvent);
   // Mute a launcher (decision 33): what it starts without a terminal, and what that starts,
   // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
   // program by root alone. With `delete`, what its runs hold goes too.
@@ -274,6 +276,22 @@ message RecordingFacts {
   string terminal = 7;
 }
 
+// For the command worker's `matches`: what the index holds of each key it has taken in.
+message CommandMatch {
+  string key = 1;
+  // What the index took in, as the indexer named it: the segments and output files, with
+  // their sizes.
+  string source = 2;
+  // It holds a command.
+  bool any = 3;
+  // Every command it holds matches one of the patterns asked about.
+  bool all_match = 4;
+}
+
+message CommandMatchesReply {
+  repeated CommandMatch matches = 1;
+}
+
 message SetLabelRequest {
   // An observed id, or owned/<uid>/<id>.
   string recording = 1;
@@ -391,6 +409,10 @@ message SearchChildRequest {
   optional CommandPageBefore page_before = 9;
   // For the command worker: count each key's commands instead of listing them.
   bool counts = 10;
+  // For the command worker: for each key the index has taken in, whether it holds a
+  // command and whether every one matches one of `patterns` (GLOB).
+  bool matches = 11;
+  repeated string patterns = 12;
 }
 
 message WatchCommandsRequest {
@@ -476,6 +498,15 @@ message PruneRecordingsRequest {
   repeated string kinds = 2;
   // Delete them; otherwise only list them.
   bool delete = 3;
+  // Only recordings whose files (a run's command output too) hold fewer bytes
+  // than this.
+  optional uint64 smaller_than_bytes = 4;
+  // Only recordings whose every command's text matches one of these GLOB
+  // patterns (blanks around the text ignored), as the index found them; and,
+  // with `no_commands`, also those with none. A recording the index has not
+  // taken in is left.
+  repeated string only_commands = 5;
+  bool no_commands = 6;
 }
 
 message PrunedRecording {
@@ -485,14 +516,24 @@ message PrunedRecording {
   uint64 bytes = 3;
   // Why it was not deleted, when deleting; empty when it was.
   string refused = 4;
+  // The ids deleted with it: itself, and a managed recording's observed copy.
+  repeated string removed = 5;
 }
 
-message PruneRecordingsReply {
-  repeated PrunedRecording recordings = 1;
-  // Old enough but still being written: left alone.
-  repeated string still_written = 2;
-  // Every id deleted, a managed recording's observed copy among them.
-  repeated string removed = 3;
+message PruneSummary {
+  // Matching but still being written: left alone.
+  repeated string still_written = 1;
+  // Matching but not yet taken in by the index, which a command filter needs.
+  uint64 not_indexed = 2;
+}
+
+message PruneEvent {
+  oneof event {
+    // How many recordings match, before the first is listed or deleted.
+    uint64 matching = 1;
+    PrunedRecording recording = 2;
+    PruneSummary summary = 3;
+  }
 }
 
 message MuteRequest {

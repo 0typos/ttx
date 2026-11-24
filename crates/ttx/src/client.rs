@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -598,99 +599,306 @@ pub struct PruneArgs {
     /// terminals), shells (`ttx shell`). Default: every kind.
     #[arg(long, value_parser = ["pipes", "ptys", "shells"])]
     pub kind: Vec<String>,
+    /// Only recordings holding less than this: 512, 4K, 1M, or bytes.
+    #[arg(long, value_name = "SIZE", value_parser = size)]
+    pub smaller_than: Option<u64>,
+    /// Only recordings whose every command matches one of these patterns (`ls*`, `cd *`,
+    /// `git status*`, as a shell matches names); repeat for more.
+    #[arg(long = "only-commands", value_name = "PATTERN")]
+    pub only_commands: Vec<String>,
+    /// Recordings with no commands at all; with --only-commands, those too.
+    #[arg(long)]
+    pub no_commands: bool,
     /// Delete them; without it, only list what would go.
     #[arg(long)]
     pub yes: bool,
 }
 
+/// A size that is some bytes.
+fn size(s: &str) -> Result<u64, String> {
+    ttx_log::parse_size(s)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "takes 512, 4K, 1M, or bytes, more than none".to_owned())
+}
+
 /// `ttx store prune`: whole recordings last written more than an age ago, yours (root:
-/// everyone's), listed, or deleted with `--yes`.
+/// everyone's), listed, or deleted with `--yes` as the daemon streams each one back.
 pub fn prune(args: PruneArgs) -> anyhow::Result<()> {
     let request = ttx_api::v1::PruneRecordingsRequest {
         older_than_secs: u64::from(args.older_than),
         kinds: args.kind,
         delete: args.yes,
+        smaller_than_bytes: args.smaller_than,
+        only_commands: args.only_commands,
+        no_commands: args.no_commands,
     };
-    let reply = with_daemon(async move |mut c| {
-        Ok(c.prune_recordings(request)
+    let mut report = Pruning::new(args.yes);
+    let streamed = with_daemon(async |mut c| {
+        let mut events = c
+            .prune_recordings(request)
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?
-            .into_inner())
-    })?;
-    let out = std::io::stdout();
-    let mut out = out.lock();
-    let mib = |bytes: u64| format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20));
-    for r in &reply.recordings {
-        let state = if !args.yes {
-            ""
-        } else if r.refused.is_empty() {
-            "  deleted"
-        } else {
-            "  not deleted: "
-        };
-        writeln!(
-            out,
-            "{:<42} {:>11}  last write {:>4} ago{state}{}",
-            r.key,
-            mib(r.bytes),
-            ago(r.last_write_unix_ms.saturating_mul(1_000_000)),
-            r.refused
-        )?;
-    }
-    let total: u64 = reply.recordings.iter().map(|r| r.bytes).sum();
-    if args.yes {
-        let gone: Vec<_> = reply
-            .recordings
-            .iter()
-            .filter(|r| r.refused.is_empty())
-            .collect();
-        let freed = gone.iter().map(|r| r.bytes).sum();
-        writeln!(out, "deleted {} recordings, {}", gone.len(), mib(freed))?;
-    } else {
-        writeln!(
-            out,
-            "would delete {} recordings, {}",
-            reply.recordings.len(),
-            mib(total)
-        )?;
-    }
-    if !reply.still_written.is_empty() {
-        writeln!(
-            out,
-            "left {} still being written: {}",
-            reply.still_written.len(),
-            reply.still_written.join(" ")
-        )?;
-    }
-    if !args.yes && !reply.recordings.is_empty() {
-        writeln!(out, "run again with --yes to delete them")?;
-    }
-    // A shell's observed copy goes with it, listed or not.
-    let listed: std::collections::HashSet<&str> = reply
-        .recordings
-        .iter()
-        .map(|r| r.key.rsplit('/').next().unwrap_or_default())
-        .collect();
-    for id in reply
-        .removed
-        .iter()
-        .filter(|id| !listed.contains(id.as_str()))
-    {
-        writeln!(out, "{id:<42} deleted with its `ttx shell` recording")?;
-    }
-    // The store has deleted them: a local copy that will not go is said, not fatal.
-    for id in &reply.removed {
-        if let Err(e) = bury_spool(id) {
-            eprintln!("ttx: {id}: {e:#}");
+            .into_inner();
+        // One for the whole run, so a Ctrl-C while an event is being taken is not lost.
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
+        loop {
+            let event = tokio::select! {
+                event = events.message() => event.map_err(|s| anyhow::anyhow!("{}", s.message()))?,
+                // Dropping the stream stops the daemon before it marks another recording.
+                _ = &mut interrupt => {
+                    report.interrupted = true;
+                    return Ok(());
+                }
+            };
+            let Some(event) = event else {
+                return Ok(());
+            };
+            report.take(event)?;
         }
-    }
-    if !reply.removed.is_empty() {
-        let ids: Vec<&str> = reply.removed.iter().map(String::as_str).collect();
-        if let Err(e) = crate::ingest::forget_all(&ids) {
-            eprintln!("ttx: forget them from your index: {e:#}");
-        }
-    }
+    });
+    // What was done before a failure or a Ctrl-C is still summed up.
+    report.finish()?;
+    streamed?;
+    anyhow::ensure!(
+        report.interrupted || report.summary.is_some(),
+        "the daemon stopped before it finished"
+    );
     Ok(())
+}
+
+/// A prune as it goes: progress while it deletes, every recording's outcome in a log, and
+/// the totals for the summary.
+struct Pruning {
+    delete: bool,
+    /// The daemon said how many match: from here a summary means something.
+    started: bool,
+    /// Stopped by Ctrl-C.
+    interrupted: bool,
+    matching: u64,
+    seen: u64,
+    /// Per kind: recordings and bytes listed or deleted.
+    kinds: BTreeMap<&'static str, (u64, u64)>,
+    refused: Vec<(String, String)>,
+    /// Ids deleted with a shell recording: its observed copy.
+    copies: u64,
+    removed: Vec<String>,
+    summary: Option<ttx_api::v1::PruneSummary>,
+    log: Option<(std::path::PathBuf, std::io::LineWriter<File>)>,
+    progress: Option<std::time::Instant>,
+}
+
+impl Pruning {
+    fn new(delete: bool) -> Pruning {
+        use std::io::IsTerminal;
+        Pruning {
+            delete,
+            started: false,
+            interrupted: false,
+            matching: 0,
+            seen: 0,
+            kinds: BTreeMap::new(),
+            refused: Vec::new(),
+            copies: 0,
+            removed: Vec::new(),
+            summary: None,
+            log: None,
+            progress: std::io::stderr()
+                .is_terminal()
+                .then(std::time::Instant::now),
+        }
+    }
+
+    /// The log of every recording's outcome, made at the first: root's under /var/log (a
+    /// user's own state directory, kept by `sudo -E`, is no place for root's files).
+    fn log(&mut self) -> anyhow::Result<&mut std::io::LineWriter<File>> {
+        if self.log.is_none() {
+            // SAFETY: geteuid cannot fail.
+            let dir = if unsafe { libc::geteuid() } == 0 {
+                std::path::PathBuf::from("/var/log/ttx/prune")
+            } else {
+                crate::shell::state_home()
+                    .context("neither XDG_STATE_HOME nor HOME is set")?
+                    .join("ttx/prune")
+            };
+            // Its keys name everyone's recordings: for its owner's eyes only.
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("make {}", dir.display()))?;
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let path = dir.join(format!("prune-{at}-{}.log", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .with_context(|| format!("make {}", path.display()))?;
+            self.log = Some((path, std::io::LineWriter::new(file)));
+        }
+        Ok(&mut self.log.as_mut().expect("made above").1)
+    }
+
+    fn take(&mut self, event: ttx_api::v1::PruneEvent) -> anyhow::Result<()> {
+        use ttx_api::v1::prune_event::Event;
+        match event.event {
+            Some(Event::Matching(n)) => (self.matching, self.started) = (n, true),
+            Some(Event::Recording(r)) => self.recording(r)?,
+            Some(Event::Summary(summary)) => self.summary = Some(summary),
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn recording(&mut self, r: ttx_api::v1::PrunedRecording) -> anyhow::Result<()> {
+        self.seen += 1;
+        let kind = match r.key.split('/').next() {
+            Some("runs") => "pipes",
+            Some("owned") => "shells",
+            _ => "ptys",
+        };
+        let last_write = ago(r.last_write_unix_ms.saturating_mul(1_000_000));
+        if !self.delete {
+            let (n, bytes) = self.kinds.entry(kind).or_default();
+            (*n, *bytes) = (*n + 1, *bytes + r.bytes);
+            writeln!(
+                std::io::stdout(),
+                "{:<42} {:>11}  last write {last_write:>4} ago",
+                r.key,
+                mib(r.bytes)
+            )?;
+            return Ok(());
+        }
+        let outcome = if r.refused.is_empty() {
+            let (n, bytes) = self.kinds.entry(kind).or_default();
+            (*n, *bytes) = (*n + 1, *bytes + r.bytes);
+            let own = r.key.rsplit('/').next().unwrap_or_default();
+            self.copies += r.removed.iter().filter(|id| *id != own).count() as u64;
+            for id in &r.removed {
+                // The store has it gone: a local copy that will not go is said, not fatal.
+                if let Err(e) = bury_spool(id) {
+                    eprintln!("ttx: {id}: {e:#}");
+                }
+            }
+            self.removed.extend(r.removed.iter().cloned());
+            format!("deleted\t{}", r.removed.join(" "))
+        } else {
+            self.refused.push((r.key.clone(), r.refused.clone()));
+            format!("refused\t{}", r.refused)
+        };
+        let log = self.log()?;
+        writeln!(
+            log,
+            "{}\t{}\t{}\t{outcome}",
+            r.key, r.bytes, r.last_write_unix_ms
+        )?;
+        if self
+            .progress
+            .is_some_and(|at| at.elapsed() >= Duration::from_millis(100))
+        {
+            let freed: u64 = self.kinds.values().map(|(_, b)| b).sum();
+            eprint!(
+                "\r\x1b[2Kdeleting {}/{} ({}%), {} freed",
+                self.seen,
+                self.matching,
+                self.seen * 100 / self.matching.max(1),
+                mib(freed)
+            );
+            self.progress = Some(std::time::Instant::now());
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> anyhow::Result<()> {
+        if self.progress.is_some() && self.delete {
+            eprint!("\r\x1b[2K");
+        }
+        // Refused before anything matched: the error says why, and there is nothing to sum.
+        if !self.started {
+            return Ok(());
+        }
+        let out = std::io::stdout();
+        let mut out = out.lock();
+        write!(out, "{}", self.summary_text())?;
+        if !self.removed.is_empty() {
+            let ids: Vec<&str> = self.removed.iter().map(String::as_str).collect();
+            if let Err(e) = crate::ingest::forget_all(&ids) {
+                eprintln!("ttx: forget them from your index: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    fn summary_text(&self) -> String {
+        let mut text = String::new();
+        let verb = if self.delete {
+            "deleted"
+        } else {
+            "would delete"
+        };
+        let (all, bytes) = self
+            .kinds
+            .values()
+            .fold((0, 0), |(n, b), (kn, kb)| (n + kn, b + kb));
+        text += &format!("{verb} {all} recordings, {}\n", mib(bytes));
+        for (kind, (n, b)) in &self.kinds {
+            text += &format!("  {kind:<7} {n:>7}  {:>11}\n", mib(*b));
+        }
+        if self.copies > 0 {
+            text += &format!(
+                "  with {} observed copies of shell recordings\n",
+                self.copies
+            );
+        }
+        if !self.refused.is_empty() {
+            text += &format!("refused {}:\n", self.refused.len());
+            for (key, why) in self.refused.iter().take(20) {
+                text += &format!("  {key}: {why}\n");
+            }
+            if self.refused.len() > 20 {
+                text += &format!("  and {} more, in the log\n", self.refused.len() - 20);
+            }
+        }
+        if self.seen < self.matching {
+            let why = if self.interrupted {
+                "Ctrl-C"
+            } else {
+                "the daemon went away"
+            };
+            text += &format!("stopped after {} of {}: {why}\n", self.seen, self.matching);
+            if self.delete {
+                text += "  a few more may have gone after the last shown: the daemon's audit names them\n";
+            }
+        }
+        if let Some(summary) = &self.summary {
+            if !summary.still_written.is_empty() {
+                text += &format!(
+                    "left {} still being written: {}\n",
+                    summary.still_written.len(),
+                    summary.still_written.join(" ")
+                );
+            }
+            if summary.not_indexed > 0 {
+                text += &format!(
+                    "left {} the index has not taken in yet, which a command filter needs\n",
+                    summary.not_indexed
+                );
+            }
+        }
+        if let Some((path, _)) = &self.log {
+            text += &format!("every recording's outcome: {}\n", path.display());
+        } else if !self.delete && all > 0 {
+            text += "run again with --yes to delete them\n";
+        }
+        text
+    }
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
 }
 
 pub fn list() -> anyhow::Result<()> {
@@ -1009,6 +1217,51 @@ mod tests {
              \x20     make[3]\n\
              \x20       cc[4]  writing\n\
              \x20   orphan[7]  writing\n"
+        );
+    }
+    #[test]
+    fn a_prune_summary_sums_kinds_and_names_what_was_left() {
+        let mut p = Pruning {
+            delete: true,
+            started: true,
+            interrupted: false,
+            matching: 4,
+            seen: 3,
+            kinds: [("pipes", (2, 3 << 20)), ("shells", (1, 1 << 20))].into(),
+            refused: vec![(
+                "owned/1000/x".into(),
+                "its `ttx shell` is still running".into(),
+            )],
+            copies: 1,
+            removed: Vec::new(),
+            summary: Some(ttx_api::v1::PruneSummary {
+                still_written: vec!["runs/1000/y".into()],
+                not_indexed: 2,
+            }),
+            log: None,
+            progress: None,
+        };
+        assert_eq!(
+            p.summary_text(),
+            "deleted 3 recordings, 4.0 MiB\n\
+             \x20 pipes         2      3.0 MiB\n\
+             \x20 shells        1      1.0 MiB\n\
+             \x20 with 1 observed copies of shell recordings\n\
+             refused 1:\n\
+             \x20 owned/1000/x: its `ttx shell` is still running\n\
+             stopped after 3 of 4: the daemon went away\n\
+             \x20 a few more may have gone after the last shown: the daemon's audit names them\n\
+             left 1 still being written: runs/1000/y\n\
+             left 2 the index has not taken in yet, which a command filter needs\n"
+        );
+        p.delete = false;
+        p.seen = 4;
+        p.refused.clear();
+        p.copies = 0;
+        p.summary = None;
+        assert!(
+            p.summary_text()
+                .ends_with("run again with --yes to delete them\n")
         );
     }
 }

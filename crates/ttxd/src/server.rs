@@ -60,12 +60,12 @@ mod history;
 
 use history::{
     HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
-    restrict_recording, search_child, segments_held,
+    restrict_recording, search_child,
 };
-use ttx_api::v1::{PruneRecordingsReply, PruneRecordingsRequest, PrunedRecording};
+use ttx_api::v1::{PruneEvent, PruneRecordingsRequest, PruneSummary, PrunedRecording, prune_event};
 
 #[cfg(test)]
-use history::{newest_of_each, shell_seen};
+use history::{newest_of_each, segments_held, shell_seen};
 
 pub type SharedLive = Arc<Mutex<Live>>;
 
@@ -2227,10 +2227,12 @@ impl Ttxd for Service {
         Ok(Response::new(DeleteRecordingReply { removed }))
     }
 
+    type PruneRecordingsStream = ReceiverStream<Result<PruneEvent, Status>>;
+
     async fn prune_recordings(
         &self,
         request: Request<PruneRecordingsRequest>,
-    ) -> Result<Response<PruneRecordingsReply>, Status> {
+    ) -> Result<Response<Self::PruneRecordingsStream>, Status> {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let request = request.into_inner();
@@ -2246,7 +2248,27 @@ impl Ttxd for Service {
                 "{kind}: a kind is pipes, ptys or shells"
             )));
         }
+        if request.only_commands.len() > 64
+            || request
+                .only_commands
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 1024)
+        {
+            return Err(Status::invalid_argument(
+                "at most 64 command patterns, none empty or over 1 KiB",
+            ));
+        }
         let tracking = self.tracking()?;
+        let by_commands = !request.only_commands.is_empty() || request.no_commands;
+        let binary = match (by_commands, &tracking.search) {
+            (false, _) => None,
+            (true, Some((binary, _))) => Some(binary.clone()),
+            (true, None) => {
+                return Err(Status::failed_precondition(
+                    "command filters need the daemon's indexer",
+                ));
+            }
+        };
         let deleter = Arc::clone(&tracking.deleter);
         let open = Arc::clone(&tracking.open);
         let audit = tracking.audit.clone();
@@ -2255,86 +2277,123 @@ impl Ttxd for Service {
         let now = now_unix_ns();
         let cutoff_ms =
             (now / 1_000_000).saturating_sub(request.older_than_secs.saturating_mul(1000));
-        // Everything is done in the task, audit and labels too: a client that goes away
-        // midway does not stop deletions already under way from being recorded.
-        let mut reply = tokio::task::spawn_blocking(move || {
-            // Listing shows what search would: only to the owner's own hand, or root.
-            if uid != 0 {
-                typed_by_hand(&live, pid, &peer, "recordings are listed for pruning")?;
-            }
-            let data = deleter.data_dir();
-            // One read of who owns what: the host segments only grow.
-            let records = owners_cached(data);
-            let keys = if uid == 0 {
-                live_recording_keys(data)
-            } else {
-                allowed_keys(data, uid, &records)
+        // A little at a time: a caller that goes away is noticed before the next is deleted.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        // Everything is done in the task, audit and labels too. A caller that goes away
+        // stops it; what was deleted before then is recorded.
+        tokio::task::spawn_blocking(move || {
+            let send = |event: prune_event::Event| {
+                tx.blocking_send(Ok(PruneEvent { event: Some(event) }))
+                    .is_ok()
             };
-            let (mut old, still_written) =
-                prune_candidates(data, keys, cutoff_ms, &request.kinds, &|key| {
-                    still_open(&open, key)
-                });
-            let mut removed = Vec::new();
-            if request.delete {
-                let owner = (uid != 0).then_some(uid);
-                for recording in &mut old {
-                    let Some(key) = RecordingKey::parse(&recording.key) else {
-                        recording.refused = "not a recording key".into();
-                        continue;
+            let selected = (|| {
+                // Listing shows what search would: only to the owner's own hand, or root.
+                if uid != 0 {
+                    typed_by_hand(&live, pid, &peer, "recordings are listed for pruning")?;
+                }
+                let data = deleter.data_dir();
+                // One read of who owns what: the host segments only grow.
+                let records = owners_cached(data);
+                let keys = if uid == 0 {
+                    live_recording_keys(data)
+                } else {
+                    allowed_keys(data, uid, &records)
+                };
+                let (old, still_written) = prune_candidates(
+                    data,
+                    keys,
+                    cutoff_ms,
+                    &request.kinds,
+                    request.smaller_than_bytes,
+                    &|key| still_open(&open, key),
+                );
+                let (mut old, not_indexed) = match &binary {
+                    Some(binary) => by_command_text(binary, data, old, &request)?,
+                    None => (old, 0),
+                };
+                old.sort_by_key(|r| r.last_write_unix_ms);
+                Ok::<_, Status>((records, old, still_written, not_indexed))
+            })();
+            let (records, old, still_written, not_indexed) = match selected {
+                Ok(selected) => selected,
+                Err(status) => {
+                    let _ = tx.blocking_send(Err(status));
+                    return;
+                }
+            };
+            if !send(prune_event::Event::Matching(old.len() as u64)) {
+                return;
+            }
+            let owner = (uid != 0).then_some(uid);
+            // Deleted a batch at a time: the disk is flushed twice a batch, not three times
+            // a recording. Each is audited as it is marked (an audit that says more than a
+            // crash left is the safe side) and reported once it is durable.
+            let mut rest = old.into_iter();
+            loop {
+                let mut batch: Vec<PrunedRecording> = rest.by_ref().take(256).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                if request.delete {
+                    let store = match deleter.batch() {
+                        Ok(store) => store,
+                        Err(why) => {
+                            let _ = tx.blocking_send(Err(Status::internal(why)));
+                            return;
+                        }
                     };
-                    let (kind, id) = match key {
-                        RecordingKey::Observed(id) => (crate::delete::Kind::Observed, id),
-                        RecordingKey::Run(u, id) => (crate::delete::Kind::Run(u), id),
-                        RecordingKey::Owned(u, id) => (crate::delete::Kind::Owned(u), id),
-                    };
-                    let result = deleter.delete_kind(
-                        kind,
-                        &id.to_string(),
-                        owner,
-                        uid,
-                        now,
-                        &|t: &str| still_open(&open, t),
-                        &records,
-                    );
-                    match result {
-                        Ok(gone) if !gone.is_empty() => {
+                    let mut dirs = Vec::new();
+                    let mut marked = 0;
+                    for recording in &mut batch {
+                        // The caller has gone: nothing more is deleted.
+                        if tx.is_closed() {
+                            break;
+                        }
+                        prune_one(
+                            &deleter, recording, owner, uid, now, &open, &records, &mut dirs,
+                        );
+                        if !recording.removed.is_empty() {
                             mark(
                                 &audit,
                                 "deleted",
                                 uid,
-                                format!("{} (pruned)", gone.join(" ")),
+                                format!("{} (pruned)", recording.removed.join(" ")),
                             );
-                            removed.extend(gone);
-                        }
-                        Ok(_) => {}
-                        Err(why) => {
+                            if let Ok(mut labels) = labels.lock()
+                                && let Err(e) = labels.forget(&recording.removed)
+                            {
+                                eprintln!("ttxd: forget labels of deleted recordings: {e}");
+                            }
+                        } else if !recording.refused.is_empty() {
                             mark(
                                 &audit,
                                 "refused",
                                 uid,
-                                format!("prune {}: {why}", recording.key),
+                                format!("prune {}: {}", recording.key, recording.refused),
                             );
-                            recording.refused = why;
                         }
+                        marked += 1;
                     }
+                    if let Err(why) = deleter.settle(&store, &dirs) {
+                        // Tombstoned, perhaps not yet on disk: the next start finishes what is.
+                        let _ = tx.blocking_send(Err(Status::internal(why)));
+                        return;
+                    }
+                    batch.truncate(marked);
                 }
-                if !removed.is_empty()
-                    && let Ok(mut labels) = labels.lock()
-                    && let Err(e) = labels.forget(&removed)
+                if !batch
+                    .into_iter()
+                    .all(|recording| send(prune_event::Event::Recording(recording)))
                 {
-                    eprintln!("ttxd: forget labels of deleted recordings: {e}");
+                    return;
                 }
             }
-            Ok::<_, Status>(PruneRecordingsReply {
-                recordings: old,
+            send(prune_event::Event::Summary(PruneSummary {
                 still_written,
-                removed,
-            })
-        })
-        .await
-        .map_err(|e| Status::internal(e.to_string()))??;
-        reply.recordings.sort_by_key(|r| r.last_write_unix_ms);
-        Ok(Response::new(reply))
+                not_indexed,
+            }));
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn set_level(
@@ -3465,15 +3524,158 @@ fn still_open(open: &Mutex<HashSet<Id>>, id: &str) -> bool {
     open.lock().map_or(true, |o| o.contains(&id))
 }
 
+/// Delete one pruned recording by its key's kind, noting what went or why not; its
+/// directories are left in `deferred` for [`crate::delete::Deleter::settle`].
+#[expect(clippy::too_many_arguments, reason = "a deletion's who, what and when")]
+fn prune_one(
+    deleter: &crate::delete::Deleter,
+    recording: &mut PrunedRecording,
+    owner: Option<u32>,
+    by: u32,
+    now: u64,
+    open: &Mutex<HashSet<Id>>,
+    records: &crate::delete::Owners,
+    deferred: &mut Vec<PathBuf>,
+) {
+    let Some(key) = RecordingKey::parse(&recording.key) else {
+        recording.refused = "not a recording key".into();
+        return;
+    };
+    let (kind, id) = match key {
+        RecordingKey::Observed(id) => (crate::delete::Kind::Observed, id),
+        RecordingKey::Run(u, id) => (crate::delete::Kind::Run(u), id),
+        RecordingKey::Owned(u, id) => (crate::delete::Kind::Owned(u), id),
+    };
+    let is_live = |t: &str| still_open(open, t);
+    let id = id.to_string();
+    match deleter.delete_kind(kind, &id, owner, by, now, &is_live, records, Some(deferred)) {
+        Ok(gone) => recording.removed = gone,
+        Err(why) => recording.refused = why,
+    }
+}
+
+/// Of `old`, those the command filters of `request` take, asking the index in its sandbox a
+/// thousand at a time; and how many it has not taken in as they are now, which are left.
+fn by_command_text(
+    binary: &Path,
+    data: &Path,
+    old: Vec<PrunedRecording>,
+    request: &PruneRecordingsRequest,
+) -> Result<(Vec<PrunedRecording>, u64), Status> {
+    let mut found = std::collections::HashMap::new();
+    for keys in old.chunks(1024) {
+        let ask = ttx_api::v1::SearchChildRequest {
+            keys: keys.iter().map(|r| r.key.clone()).collect(),
+            matches: true,
+            patterns: request.only_commands.clone(),
+            ..Default::default()
+        };
+        let reply: ttx_api::v1::CommandMatchesReply =
+            history_child(binary, data, "__commands", ask)?;
+        found.extend(reply.matches.into_iter().map(|m| (m.key.clone(), m)));
+    }
+    let mut not_indexed = 0;
+    let taken = old
+        .into_iter()
+        .filter(|r| {
+            let Some(dir) = RecordingKey::parse(&r.key).map(|key| key.dir(data)) else {
+                return false;
+            };
+            // A `ttx shell`'s observed copy is taken in empty: its commands are the shell
+            // recording's. It goes with that, never on its own.
+            if dir.strip_prefix(data).is_ok_and(|rel| {
+                data.join("text")
+                    .join(rel)
+                    .join(ttx_log::tombstone::COPY_OF_OWNED)
+                    .exists()
+            }) {
+                return false;
+            }
+            match found.get(&r.key) {
+                Some(m) if indexed_as_is(&dir, &m.source) => takes(
+                    request.no_commands,
+                    !request.only_commands.is_empty(),
+                    m.any,
+                    m.all_match,
+                ),
+                _ => {
+                    not_indexed += 1;
+                    false
+                }
+            }
+        })
+        .collect();
+    Ok((taken, not_indexed))
+}
+
+/// Whether the command filters take a recording that holds `any` command, every one of
+/// which matches a pattern if `all_match`.
+fn takes(no_commands: bool, patterns: bool, any: bool, all_match: bool) -> bool {
+    (no_commands && !any) || (patterns && any && all_match)
+}
+
+/// Whether the index's `source` for the recording at `dir` was derived under today's rules
+/// and names every segment and output file it holds now, at its size now: nothing written
+/// since is unseen by the index.
+// shortcut: an assertion made since the last pass (a split) is not seen here; the next pass,
+// within a minute, takes it in. Compare the assertion count too if that window matters.
+fn indexed_as_is(dir: &Path, source: &str) -> bool {
+    if !source.starts_with(&format!("rules {}, ", ttx_model::RULE_VERSION)) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().all(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.ends_with(".seg") || name.ends_with(".out")) {
+            return true;
+        }
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        let named = format!("{name}:{}", meta.len());
+        source.match_indices(&named).any(|(at, _)| {
+            source[..at].ends_with([',', ' ', '"', '['])
+                && !source[at + named.len()..].starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
+/// When a recording was last written (its segments and command output) in Unix
+/// milliseconds, and the bytes its files hold. Marker files are left out of the time:
+/// retention and sealing leave them long after.
+fn held(dir: &Path) -> Option<(u64, u64)> {
+    let (mut newest, mut bytes) = (None, 0u64);
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        bytes += meta.len();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".seg") || name.ends_with(".out") {
+            newest = newest.max(meta.modified().ok());
+        }
+    }
+    let since = newest?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((u64::try_from(since.as_millis()).ok()?, bytes))
+}
+
 /// Of the recordings `keys`, those of `kinds` (every kind, for none) last written before
-/// `cutoff_ms`, with their size, and apart the keys of those still being written: an open
-/// run, an observed recording `is_open` says the store may still write, or a managed one
-/// whose `ttx shell` still runs.
+/// `cutoff_ms` and holding fewer than `smaller_than` bytes (any size, for none), with their
+/// size, and apart the keys of those still being written: an open run, an observed
+/// recording `is_open` says the store may still write, or a managed one whose `ttx shell`
+/// still runs.
 fn prune_candidates(
     data: &Path,
     keys: Vec<String>,
     cutoff_ms: u64,
     kinds: &[String],
+    smaller_than: Option<u64>,
     is_open: &dyn Fn(&str) -> bool,
 ) -> (Vec<PrunedRecording>, Vec<String>) {
     let (mut old, mut still_written) = (Vec::new(), Vec::new());
@@ -3490,10 +3692,10 @@ fn prune_candidates(
             continue;
         }
         let dir = parsed.dir(data);
-        let Some((last_write_unix_ms, bytes)) = segments_held(&dir) else {
+        let Some((last_write_unix_ms, bytes)) = held(&dir) else {
             continue;
         };
-        if last_write_unix_ms >= cutoff_ms {
+        if last_write_unix_ms >= cutoff_ms || smaller_than.is_some_and(|limit| bytes >= limit) {
             continue;
         }
         let open = match parsed {
@@ -3508,7 +3710,7 @@ fn prune_candidates(
                 key,
                 last_write_unix_ms,
                 bytes,
-                refused: String::new(),
+                ..Default::default()
             });
         }
     }
@@ -4382,7 +4584,8 @@ mod tests {
         .expect("ms");
         let open = id(4);
         let is_open = |key: &str| key == open;
-        let (found, still) = prune_candidates(data.path(), keys.clone(), cutoff, &[], &is_open);
+        let (found, still) =
+            prune_candidates(data.path(), keys.clone(), cutoff, &[], None, &is_open);
         let found: Vec<_> = found.iter().map(|r| (r.key.as_str(), r.bytes)).collect();
         assert_eq!(found, [(keys[0].as_str(), 10), (keys[2].as_str(), 10)]);
         assert_eq!(still, [keys[1].clone(), keys[3].clone()]);
@@ -4391,10 +4594,65 @@ mod tests {
             keys.clone(),
             cutoff,
             &["pipes".into()],
+            None,
             &is_open,
         );
         let pipes: Vec<_> = pipes.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(pipes, [keys[0].as_str()]);
         assert_eq!(still, [keys[1].clone()]);
+        // Ten bytes each: smaller than ten takes none, than eleven takes both.
+        for (limit, taken) in [(10, 0), (11, 2)] {
+            let (small, _) = prune_candidates(
+                data.path(),
+                keys.clone(),
+                cutoff,
+                &[],
+                Some(limit),
+                &is_open,
+            );
+            assert_eq!(small.len(), taken, "smaller than {limit}");
+        }
+    }
+    #[test]
+    fn command_filters_take_only_what_they_name_and_only_what_the_index_saw_as_it_is() {
+        // --no-commands: none; --only-commands: some, all matching; both: either.
+        assert!(takes(true, false, false, true));
+        assert!(!takes(true, false, true, true));
+        assert!(takes(false, true, true, true));
+        assert!(!takes(false, true, true, false));
+        assert!(
+            !takes(false, true, false, true),
+            "no commands is not only these"
+        );
+        assert!(takes(true, true, false, true) && takes(true, true, true, true));
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("a.seg"), [0; 10]).expect("segment");
+        std::fs::write(dir.path().join("closed"), b"").expect("marker");
+        let rules = format!("rules {}, ", ttx_model::RULE_VERSION);
+        let source = |rest: &str| format!("{rules}{rest}");
+        assert!(indexed_as_is(dir.path(), &source("x, a.seg:10")));
+        assert!(
+            !indexed_as_is(dir.path(), "rules 0, x, a.seg:10"),
+            "older rules"
+        );
+        assert!(
+            !indexed_as_is(dir.path(), &source("x, a.seg:100")),
+            "a size is not a prefix"
+        );
+        assert!(!indexed_as_is(dir.path(), &source("x, a.seg:1")));
+        assert!(
+            !indexed_as_is(dir.path(), &source("x, ba.seg:10")),
+            "a name is not a suffix"
+        );
+        std::fs::write(dir.path().join("1-0.out"), [0; 3]).expect("output");
+        assert!(
+            !indexed_as_is(dir.path(), &source("x, a.seg:10")),
+            "output unseen"
+        );
+        assert!(indexed_as_is(
+            dir.path(),
+            &source(r#"output ["1-0.out:3"], a.seg:10"#)
+        ));
+        assert_eq!(held(dir.path()).map(|(_, bytes)| bytes), Some(13));
     }
 }

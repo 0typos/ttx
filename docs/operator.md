@@ -260,9 +260,24 @@ out, at the cost of at most that launcher's day. `ttx store prune
 recording you may delete (root: every one) last written longer ago than
 AGE (`90s`, `10m`, `1h`, `2d`), only of each `--kind` given (`pipes` for
 runs, `ptys` for observed terminals, `shells` for `ttx shell` recordings).
-Without `--yes` it lists them and deletes nothing. A run or an observed
-terminal still being written, and a `ttx shell` recording whose shell
-still runs, is left whatever its age, and named. A shell an agent starts
+`--smaller-than SIZE` (`512`, `4K`, `1M`) takes only recordings whose
+files, a run's command output included, hold less than that; a terminal
+with no output still holds a few hundred bytes of its state.
+`--only-commands PATTERN`, repeated, takes only recordings whose every
+command, as the index found it, matches one of the patterns (`ls`,
+`ls *`, `cd *`: `*` and `?` as a shell matches names); a command line
+that strings commands together or redirects (`;` `&` `|` `` ` `` `<` `>`
+`$(`) never matches. `--no-commands` takes those with none. Both need the
+daemon's indexer, and a recording it has not taken in as it is now is
+left. Without `--yes` it lists them and deletes nothing. With it, a line
+on the terminal counts them off as they go, a few hundred at a time,
+Ctrl-C stops it before it takes another (a few marked just before may go
+unshown: the daemon's audit names them), and at the end a summary gives
+each kind's count and size, what was refused and why, and what was left;
+every recording's outcome is in a log the summary names
+(`/var/log/ttx/prune/` for root, `~/.local/state/ttx/prune/` for a user). A run or an
+observed terminal still being written, and a `ttx shell` recording whose
+shell still runs, is left whatever its age, and named. A shell an agent starts
 and what that shell starts are one run, the agent's. A run belongs to the
 login user of the session it ran in, so a command run through `sudo` stays
 with its user, while one run through `pkexec` or a system service, which

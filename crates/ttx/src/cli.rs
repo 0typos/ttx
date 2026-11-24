@@ -361,8 +361,34 @@ mod tests {
                 if a.older_than == 3600 && a.kind == ["pipes"] && !a.yes),
             "{cli:?}"
         );
+        let cli = parse(&[
+            "store",
+            "prune",
+            "--older-than",
+            "2d",
+            "--smaller-than",
+            "4K",
+            "--only-commands",
+            "ls*",
+            "--only-commands",
+            "cd *",
+            "--no-commands",
+        ]);
+        assert!(
+            matches!(&cli.command, Command::Store { command: Store::Prune(a) }
+                if a.smaller_than == Some(4096) && a.only_commands == ["ls*", "cd *"] && a.no_commands),
+            "{cli:?}"
+        );
         for line in [
             &["store", "prune"][..],
+            &[
+                "store",
+                "prune",
+                "--older-than",
+                "1h",
+                "--smaller-than",
+                "0",
+            ],
             &["store", "prune", "--older-than", "0"],
             &["store", "prune", "--older-than", "1h", "--kind", "files"],
         ] {
