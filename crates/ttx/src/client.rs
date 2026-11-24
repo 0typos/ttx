@@ -237,7 +237,8 @@ pub fn storage(json: bool) -> anyhow::Result<()> {
 }
 
 /// `ttx store status` for a person: what each kind holds against its limits. Unknown is
-/// `-` (the daemon has not sampled yet); a limit of zero is `none`.
+/// `-` (the daemon has not sampled yet). A zero cap or age is `no limit`, but a zero
+/// output cap is `off`: no output is kept.
 fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
     let or_dash = |v: &str| {
         if v.is_empty() {
@@ -247,9 +248,15 @@ fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
         }
     };
     let used = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), human);
-    let limit = |n: u64| if n == 0 { "none".to_owned() } else { human(n) };
+    let limit = |n: u64| {
+        if n == 0 {
+            "no limit".to_owned()
+        } else {
+            human(n)
+        }
+    };
     let age = |secs: u64| match secs {
-        0 => "none".to_owned(),
+        0 => "no limit".to_owned(),
         s if s % 86_400 == 0 => format!("{}d", s / 86_400),
         s if s % 3600 == 0 => format!("{}h", s / 3600),
         s if s % 60 == 0 => format!("{}m", s / 60),
@@ -297,7 +304,11 @@ fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
         limit(s.text_cap_bytes),
         "output",
         used(s.output_bytes),
-        limit(s.output_cap_bytes),
+        if s.output_cap_bytes == 0 {
+            "off".to_owned()
+        } else {
+            human(s.output_cap_bytes)
+        },
     );
     if s.output_max_bytes > 0 {
         text += &format!("  ({} kept per destination)", human(s.output_max_bytes));
@@ -310,15 +321,16 @@ fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
     text
 }
 
-/// Bytes in binary units, one decimal past a KiB.
+/// Bytes in binary units, one decimal past a KiB. The unit is chosen after rounding,
+/// so just under a MiB reads `1.0 MiB`, not `1024.0 KiB`; EiB holds any u64.
 fn human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
     let mut n = bytes as f64 / 1024.0;
     let mut unit = 0;
-    while n >= 1024.0 && unit < UNITS.len() - 1 {
+    while (n * 10.0).round() >= 10240.0 && unit < UNITS.len() - 1 {
         n /= 1024.0;
         unit += 1;
     }
@@ -1339,7 +1351,7 @@ mod tests {
             "data /var/lib/ttx  level pipes  typing on  indexer /usr/bin/ttx\n\
              \x20              USED        CAP  MAX AGE\n\
              shells      1.0 GiB    4.0 GiB  30d\n\
-             ptys        1.5 KiB       none  12h\n\
+             ptys        1.5 KiB   no limit  12h\n\
              pipes             -    1.0 GiB  90s\n\
              raw         3.5 GiB    8.0 GiB\n\
              text       11.8 MiB    1.0 GiB\n\
@@ -1350,13 +1362,29 @@ mod tests {
             storage_text(&ttx_api::v1::StorageStatus::default()),
             "data -  level -  typing off  indexer -\n\
              \x20              USED        CAP  MAX AGE\n\
-             shells            -       none  none\n\
-             ptys              -       none  none\n\
-             pipes             -       none  none\n\
-             raw               -       none\n\
-             text              -       none\n\
-             output            -       none\n\
+             shells            -   no limit  no limit\n\
+             ptys              -   no limit  no limit\n\
+             pipes             -   no limit  no limit\n\
+             raw               -   no limit\n\
+             text              -   no limit\n\
+             output            -        off\n\
              filesystem - free of -\n"
+        );
+        let extremes = ttx_api::v1::StorageStatus {
+            raw_bytes: Some((1 << 20) - 1),
+            raw_cap_bytes: u64::MAX,
+            text_bytes: Some(1023),
+            text_cap_bytes: (1 << 30) - (1 << 19),
+            ..Default::default()
+        };
+        let text = storage_text(&extremes);
+        let rows: Vec<&str> = text.lines().skip(5).take(2).collect();
+        assert_eq!(
+            rows,
+            [
+                "raw         1.0 MiB   16.0 EiB",
+                "text         1023 B 1023.5 MiB",
+            ]
         );
     }
 

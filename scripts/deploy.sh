@@ -25,10 +25,16 @@ transient=false
 shape='{data_dir,raw_cap_bytes,text_cap_bytes,pin_dir,relay_commands}'
 # The installed ttx may predate `store status --json`: before it, `store status` printed
 # JSON, and before that `storage`. The one being placed prints JSON only with `--json`.
+# Fall back only on a usage error (2): after a timeout or a daemon error, an older
+# spelling would print the table to jq, or hide the failure.
 status() {
-    timeout "$1" "$cli" store status --json 2>/dev/null ||
-        timeout "$1" "$cli" store status 2>/dev/null ||
-        timeout "$1" "$cli" storage
+    local rc=0
+    timeout "$1" "$cli" store status --json 2>/dev/null || rc=$?
+    ((rc == 2)) || return "$rc"
+    rc=0
+    timeout "$1" "$cli" store status 2>/dev/null || rc=$?
+    ((rc == 2)) || return "$rc"
+    timeout "$1" "$cli" storage
 }
 prior=$(status 4 | jq -c "$shape")
 
