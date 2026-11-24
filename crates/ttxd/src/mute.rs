@@ -263,10 +263,12 @@ impl Mutes {
         let before = self.processes.len() + self.programs.len();
         // Judged its owner's by one start (or as ended): a mute of another process that has
         // the number by now is not this caller's to lift.
+        let stale = |p: &Process| crate::live::start_ticks(p.pid) != Some(p.start);
+        // A mute left by a process that has ended is anyone's to clear from the list.
         let meant = |p: &Process| match judged {
             None => true,
-            Some(Some(start)) => p.start == start,
-            Some(None) => crate::live::start_ticks(p.pid) != Some(p.start),
+            Some(Some(start)) => p.start == start || stale(p),
+            Some(None) => stale(p),
         };
         self.processes.retain(|p| Some(p.pid) != pid || !meant(p));
         self.programs.retain(|p| Some(&p.path) != program.as_ref());

@@ -1658,10 +1658,14 @@ impl Loop {
                 self.store.cut_observed(ptr);
                 done.push(ptr);
             }
-            // Exactly what this target's release clears.
+            // Exactly what this target's release clears. Those this request is first to
+            // mark are remembered, to be unmarked if it comes to nothing.
+            let mut marked = Vec::new();
             if req.private {
-                self.store.set_private(targets[0].0, true);
-                for &(p, _) in &fresh {
+                for p in std::iter::once(targets[0].0).chain(fresh.iter().map(|&(p, _)| p)) {
+                    if !self.store.is_private(p) {
+                        marked.push(p);
+                    }
                     self.store.set_private(p, true);
                 }
             }
@@ -1694,7 +1698,6 @@ impl Loop {
                         s.marker(&marker(ptr, index), &mut self.totals)
                     })?;
                     let _ = set.remove(ptr);
-                    self.store.set_private(ptr, false);
                     let undone = ttx_frame::v1::Marker {
                         kind: "tracked".into(),
                         tty: Some(ttx_frame::v1::TtyRef {
@@ -1706,6 +1709,9 @@ impl Loop {
                         private: false,
                     };
                     stored(&mut self.store, |s| s.marker(&undone, &mut self.totals))?;
+                }
+                for p in marked {
+                    self.store.set_private(p, false);
                 }
                 return Ok(Err(BUSY_UNDONE.into()));
             }
@@ -2186,6 +2192,18 @@ fn capture(
                     eprintln!(
                         "ttxd: the old rings stayed busy: what they still hold is not recorded"
                     );
+                    // On record too, in the shape a health notice takes there.
+                    let cut = ttx_frame::v1::Marker {
+                        kind: "notice".into(),
+                        tty: None,
+                        uid: 0,
+                        reason: "takeover-cut: the replaced capture programs stayed busy; what \
+                                 their rings still held is not recorded"
+                            .into(),
+                        private: false,
+                    };
+                    stored(store, |s| s.marker(&cut, &mut totals))
+                        .context("note the cut-short takeover")?;
                     break;
                 }
             }

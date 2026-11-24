@@ -837,6 +837,11 @@ impl Store {
         std::mem::take(&mut self.inherited)
     }
 
+    /// Whether a terminal is marked private.
+    pub fn is_private(&self, tty_ptr: u64) -> bool {
+        self.private.contains(&tty_ptr)
+    }
+
     /// Mark a terminal private, or no longer.
     pub fn set_private(&mut self, tty_ptr: u64, private: bool) {
         if private {
