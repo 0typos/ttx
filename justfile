@@ -26,6 +26,14 @@ check-spikes:
         (cd "$d" && cargo fmt --all --check && cargo clippy --release --all-targets -- -D warnings)
     done
 
+# The privileged paths unit tests cannot reach, in a disposable KVM guest on this host's
+# kernel (no root needed): the control plane end to end, kernel ring loss across restarts,
+# and mixed pipe and terminal load. Prints PASS/FAIL per scenario; name some to run fewer.
+kvm-acceptance *scenarios:
+    cargo build --release --locked -p ttx
+    cargo build --release --locked -p ttxd
+    scripts/kvm/run.sh {{scenarios}}
+
 # The root run, scripted where no keyboard is needed: a scratch ttxd (its
 # own socket and store, with no pinned hooks; a running ttxd is left alone) under
 # sudo, then capture, ownership, the indexer's sandbox, and search checked.
