@@ -110,6 +110,8 @@ pub struct Verifier {
     /// Challenges that have signed someone in, until their time is up: one
     /// answer signs in once. Only a valid signature adds one.
     used: std::sync::Mutex<Vec<(Vec<u8>, u64)>>,
+    /// Whether a key a password manager syncs between devices is taken too.
+    synced: bool,
 }
 
 /// Which ceremony a challenge was issued for: one is no good for the other.
@@ -120,7 +122,9 @@ pub enum For {
 }
 
 impl Verifier {
-    pub fn new(origin: &str) -> Option<Verifier> {
+    /// `synced`: take keys marked backup-eligible, which a password manager copies between
+    /// devices, as well as the ones that stay on the owner's keyring.
+    pub fn new(origin: &str, synced: bool) -> Option<Verifier> {
         let host = origin.strip_prefix("https://")?;
         let random = rand::SystemRandom::new();
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &random).ok()?;
@@ -131,11 +135,17 @@ impl Verifier {
             random,
             started: std::time::Instant::now(),
             used: std::sync::Mutex::default(),
+            synced,
         })
     }
 
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Whether keys that sync between devices are taken.
+    pub fn synced(&self) -> bool {
+        self.synced
     }
 
     /// Seconds since this verifier was made.
@@ -200,8 +210,8 @@ impl Verifier {
 
     /// Take a new credential from an enrolment: the browser's account of the
     /// ceremony and the authenticator's data. `None` for anything amiss,
-    /// and for a key that syncs to other devices, which is not the thing
-    /// on the owner's keyring this is meant to be.
+    /// and, unless synced keys are taken, for a key that syncs to other
+    /// devices, which is not the thing on the owner's keyring.
     pub fn enrolled(
         &self,
         name: &str,
@@ -224,7 +234,7 @@ impl Verifier {
             return None;
         }
         let (flags, rest) = self.authenticator(authenticator_data)?;
-        if flags & AT == 0 || flags & BE != 0 {
+        if flags & AT == 0 || (flags & BE != 0 && !self.synced) {
             return None;
         }
         // The authenticator's model (16 bytes), the credential id's length, the id, the key.
@@ -283,7 +293,10 @@ impl Verifier {
             return None;
         }
         let (flags, rest) = self.authenticator(authenticator_data)?;
-        if flags & (AT | BE) != 0 || (!rest.is_empty() && flags & ED == 0) {
+        if flags & AT != 0
+            || (flags & BE != 0 && !self.synced)
+            || (!rest.is_empty() && flags & ED == 0)
+        {
             return None;
         }
         // The key signs its own data followed by the hash of the browser's account.
@@ -641,7 +654,7 @@ mod tests {
 
     #[test]
     fn ceremony_clock_uses_elapsed_time_since_start() {
-        let mut site = Verifier::new(ORIGIN).expect("verifier");
+        let mut site = Verifier::new(ORIGIN, false).expect("verifier");
         let elapsed = Duration::from_secs(750);
         site.started = std::time::Instant::now() - elapsed;
         assert!(site.clock() >= elapsed.as_secs());
@@ -649,7 +662,7 @@ mod tests {
 
     #[test]
     fn a_key_enrols_and_signs_in_only_for_this_site_and_a_fresh_challenge_of_the_right_kind() {
-        let site = Verifier::new(ORIGIN).expect("verifier");
+        let site = Verifier::new(ORIGIN, false).expect("verifier");
         let key = Key::new();
         let enrol = |challenge: &str, origin: &str, host: &str, flags: u8| {
             site.enrolled(
@@ -776,13 +789,13 @@ mod tests {
         assert_eq!(site.signed_in(&passkey, &said, &data, &signed), Some(false));
         assert_eq!(site.signed_in(&passkey, &said, &data, &signed), None);
         // Another dashboard, or this one after a restart, did not issue it.
-        let restarted = Verifier::new(ORIGIN).expect("verifier");
+        let restarted = Verifier::new(ORIGIN, false).expect("verifier");
         assert_eq!(restarted.signed_in(&passkey, &said, &data, &signed), None);
     }
 
     #[test]
     fn successful_sign_in_discards_spent_challenges_at_expiration() {
-        let site = Verifier::new(ORIGIN).expect("verifier");
+        let site = Verifier::new(ORIGIN, false).expect("verifier");
         let key = Key::new();
         let passkey = Passkey {
             name: "key".into(),
@@ -987,5 +1000,39 @@ mod tests {
         assert_eq!(Store::all(state.path()).len(), 1);
         assert_eq!(store.remove("yubikey").ok(), Some(()));
         assert!(store.list().is_empty());
+    }
+    #[test]
+    fn a_synced_key_is_taken_only_where_the_dashboard_allows_it() {
+        let key = Key::new();
+        for synced in [false, true] {
+            let site = Verifier::new(ORIGIN, synced).expect("verifier");
+            let made = site.challenge(For::Enrolling).expect("challenge");
+            let passkey = site.enrolled(
+                "bitwarden",
+                Scope::Monitor,
+                &client("webauthn.create", &made, ORIGIN),
+                &key.created(site.host(), UP | AT | BE),
+            );
+            assert_eq!(
+                passkey.is_some(),
+                synced,
+                "a synced key enrols exactly when synced keys are taken"
+            );
+            let passkey = passkey.unwrap_or_else(|| {
+                site.enrolled(
+                    "bitwarden",
+                    Scope::Monitor,
+                    &client("webauthn.create", &made, ORIGIN),
+                    &key.created(site.host(), UP | AT),
+                )
+                .expect("a device-bound enrolment")
+            });
+            let ask = site.challenge(For::SigningIn).expect("challenge");
+            let said = client("webauthn.get", &ask, ORIGIN);
+            let data = key.data(site.host(), UP | BE);
+            let signed = key.sign(&data, &said);
+            let signed_in = site.signed_in(&passkey, &said, &data, &signed);
+            assert_eq!(signed_in.is_some(), synced, "synced keys taken: {synced}");
+        }
     }
 }

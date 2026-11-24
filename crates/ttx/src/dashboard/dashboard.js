@@ -2447,8 +2447,10 @@ byId("enrol-button").addEventListener("click", async () => {
       rp: { id: begin.host, name: "ttx dashboard" },
       user: { id: bytesIn(begin.user), name: begin.name, displayName: begin.name },
       challenge: bytesIn(begin.challenge), pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-      // A key you hold, not one a password manager copies between devices.
-      authenticatorSelection: { authenticatorAttachment: "cross-platform", residentKey: "discouraged", userVerification: "preferred" },
+      // A key you hold, unless this dashboard also takes keys a password manager syncs.
+      authenticatorSelection: begin.synced
+        ? { residentKey: "discouraged", userVerification: "preferred" }
+        : { authenticatorAttachment: "cross-platform", residentKey: "discouraged", userVerification: "preferred" },
       attestation: "none", timeout: 100000,
       excludeCredentials: begin.exclude.map(id => ({ type: "public-key", id: bytesIn(id) })),
     } });

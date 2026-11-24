@@ -104,6 +104,10 @@ pub struct ServeArgs {
     /// The public origin a reverse proxy serves it under: https:// and a lowercase host name.
     #[arg(long, value_name = "https://NAME", value_parser = public_origin, requires = "port")]
     pub origin: Option<String>,
+    /// Take security keys a password manager syncs between devices (Bitwarden, iCloud,
+    /// Google) as well: whoever can open that vault can then sign in.
+    #[arg(long, requires = "origin")]
+    pub allow_synced_keys: bool,
 }
 
 /// An origin only TLS may carry the session capability beyond this host on.
@@ -263,6 +267,7 @@ fn listen(args: ServeArgs) -> anyhow::Result<(u16, Option<String>)> {
 
 /// `ttx dashboard serve`: start the loopback dashboard.
 pub fn run(args: ServeArgs) -> anyhow::Result<()> {
+    let synced = args.allow_synced_keys;
     let (port, public) = listen(args)?;
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(
@@ -294,7 +299,7 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
         eprintln!("Open {origin}");
         // A security key signs in to one origin, and a session kept on disk
         // belongs to one: a dashboard on a loopback port of the day has neither.
-        let keys = passkey::Verifier::new(&origin).and_then(|site| {
+        let keys = passkey::Verifier::new(&origin, synced).and_then(|site| {
             match passkey::Store::open(std::path::Path::new(passkey::STATE), site.host()) {
                 Ok(store) => Some((site, store)),
                 Err(error) => {
@@ -665,7 +670,7 @@ async fn enrol_begin(State(state): State<Arc<Dashboard>>, headers: axum::http::H
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no challenge".to_owned()))?;
     Ok(Json(json!({
         "challenge": challenge, "host": site.host(), "name": name,
-        "user": passkey::encode(&user), "exclude": key_ids(store),
+        "user": passkey::encode(&user), "exclude": key_ids(store), "synced": site.synced(),
     })))
 }
 
@@ -1852,7 +1857,7 @@ mod tests {
         use passkey::testing::{AT, Key, UP, UV, client};
         const ORIGIN: &str = "https://ttx.example.net";
         let kept = tempfile::tempdir().unwrap();
-        let site = passkey::Verifier::new(ORIGIN).unwrap();
+        let site = passkey::Verifier::new(ORIGIN, false).unwrap();
         let store = passkey::Store::open(kept.path(), site.host()).unwrap();
         let now = Instant::now();
         let mut logins = login::Logins::default();

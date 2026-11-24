@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Root: put the ttx and ttxd in <bin> in place of the running ones, labelled <commit>. The
 # daemon comes back with the flags it ran with, plus any in TTXD_EXTRA; a dashboard running as
-# a ttx-dashboard-* unit comes back on its own port and origin. Either one that does not come
+# a ttx-dashboard-* unit comes back on its own port and origin, plus any flags in DASHBOARD_EXTRA. Either one that does not come
 # up is put back as it was. `just deploy` builds and calls this.
 set -euo pipefail
 bin=$1
@@ -106,6 +106,10 @@ done
 # An older ttx served on a bare `ttx dashboard`; this one needs `dashboard serve`.
 new_args=("${dash_args[@]}")
 [[ ${new_args[0]} == dashboard && ${new_args[1]:-} != serve ]] && new_args=(dashboard serve "${new_args[@]:1}")
+read -r -a dash_extra <<<"${DASHBOARD_EXTRA:-}"
+for arg in "${dash_extra[@]}"; do
+    [[ " ${new_args[*]} " == *" $arg "* ]] || new_args+=("$arg")
+done
 unit=ttx-dashboard-${dir##*/}
 install -o root -g root -m 0755 "$bin/ttx" "$dir/ttx"
 if command -v restorecon >/dev/null; then restorecon "$dir/ttx"; fi

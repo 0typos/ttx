@@ -52,7 +52,7 @@ deploy:
     # One package at a time, as each is checked: built together, their features unify.
     cargo build --release --locked -p ttx
     cargo build --release --locked -p ttxd
-    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" bash scripts/deploy.sh "$PWD/target/release" "$(git rev-parse --short=12 HEAD)"
+    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" DASHBOARD_EXTRA="${DASHBOARD_EXTRA:-}" bash scripts/deploy.sh "$PWD/target/release" "$(git rev-parse --short=12 HEAD)"
 
 root-smoke:
     #!/usr/bin/env bash

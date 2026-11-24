@@ -125,7 +125,8 @@ ttx list
 
 From a committed checkout, `just deploy` does this in one step: it builds both
 binaries, installs them with `sudo`, restarts the daemon with the flags it ran
-with (`TTXD_EXTRA` adds more) and a `ttx-dashboard-*` unit on its own port,
+with (`TTXD_EXTRA` adds more) and a `ttx-dashboard-*` unit on its own port
+(`DASHBOARD_EXTRA` adds flags to it; both take flags without a value),
 and puts the old binaries back if either does not come up. The old ones are
 kept under `/usr/local/libexec/ttx/<commit>-<time>/`.
 
@@ -355,9 +356,15 @@ key that may also manage), then press **Register security key** in the
 page within five minutes. After that **Sign in with security key** is a
 touch of the key. A touch alone monitors (reads, and names sessions); a key that also checked its PIN or
 fingerprint gets what it was registered for. Typing into a terminal is
-never given by a key, only by `--control`. Enrollment checks the credential's
-backup-eligibility flag and the browser requests an external authenticator.
-Authenticated hardware provenance would require attestation. Under `--origin` every session, by key or by
+never given by a key, only by `--control`. The browser requests an external
+authenticator, and enrollment and sign-in refuse a credential marked
+backup-eligible, which a password manager such as Bitwarden copies between
+devices. `ttx dashboard serve --allow-synced-keys` drops both: whoever can
+open that vault can then sign in, with what the key was registered for.
+Started without the flag again, the dashboard refuses those keys. A deploy
+keeps the flags the dashboard unit runs with, so to turn it off, restart the
+unit by hand without it. Authenticated hardware provenance would require
+attestation. Under `--origin` every session, by key or by
 code, lasts a week, or a day without use, and outlives the launcher;
 `sudo ttx dashboard sessions` lists them, `sudo ttx dashboard revoke
 <id | all>` ends them at their next request, and `sudo ttx dashboard
