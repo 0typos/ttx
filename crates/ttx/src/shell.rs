@@ -71,19 +71,7 @@ pub fn private(command: &[String]) -> anyhow::Result<i32> {
 fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::Result<i32> {
     protect_proxy()?;
 
-    // SAFETY: isatty on a descriptor we do not own only queries it.
-    let interactive = unsafe { libc::isatty(0) } == 1;
-    let outer = interactive.then(|| tcgetattr(0)).transpose()?;
-    let size = if interactive {
-        winsize(0)?
-    } else {
-        libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        }
-    };
+    let (interactive, outer, size) = outer_terminal()?;
     // A private terminal echoes nothing until it is dark: typeahead would
     // otherwise be recorded before the untrack lands. `ttx __private`
     // turns echo back on once it has.
@@ -147,17 +135,7 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         }
         None => (Spool::discard(), None),
     };
-    spool.record(frame(Body::Terminal(v1::Terminal {
-        id: id.to_bytes().to_vec(),
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        tty: Some(v1::TtyRef { tty_ptr: 0, index }),
-        subtype: 0,
-        proxy_pid: std::process::id(),
-        proxy_start: crate::shell::own_start_ticks(),
-    })));
+    spool.record(terminal_frame(id, index));
     // What the command was started with, after the frame that says which terminal this is.
     let started_with = ttx_api::environment(
         &env.iter()
@@ -196,15 +174,7 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         shell_pgrp: pid,
         shell_comm: argv
             .first()
-            .map(|a| {
-                let a = a.to_string_lossy();
-                a.rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(15)
-                    .collect()
-            })
+            .map(|a| comm_of(a.as_bytes()))
             .unwrap_or_default(),
         master: Some(master),
         slave_guard: Some(slave),
@@ -255,10 +225,7 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
             tgid: pid,
             comm: argv
                 .first()
-                .map(|a| {
-                    let a = a.to_string_lossy();
-                    a.rsplit('/').next().unwrap_or_default().to_owned()
-                })
+                .map(|a| String::from_utf8_lossy(basename(a.as_bytes())).into_owned())
                 .unwrap_or_default(),
             ..v1::Process::default()
         }),
@@ -291,7 +258,7 @@ struct Relay {
     /// The command's process group: it leads its own session.
     shell_pgrp: u32,
     /// Its name as the kernel reports it (15 bytes at most) when spawned.
-    shell_comm: String,
+    shell_comm: Vec<u8>,
     /// Closed (`None`) to hang the command up.
     master: Option<OwnedFd>,
     /// Keeps a last slave close from hanging up a command before it can
@@ -366,13 +333,15 @@ impl Relay {
             if let Some(q) = &self.queue {
                 fds.extend(q.fds().map(|(fd, ev)| pollfd(fd, ev)));
             }
-            let ci = fds.len();
-            if let Some(c) = &self.control {
+            let queue_end = fds.len();
+            let ci = self.control.as_ref().map(|c| {
                 fds.push(pollfd(c.fd(), libc::POLLIN));
-            }
-            if let Some(n) = &self.notices {
+                fds.len() - 1
+            });
+            let ni = self.notices.as_ref().map(|n| {
                 fds.push(pollfd(n.fd(), libc::POLLIN));
-            }
+                fds.len() - 1
+            });
             // Once the command has exited, drain what it left and stop; a
             // queued line waiting for the prompt is retried every 50 ms.
             let timeout = if status.is_some() {
@@ -483,16 +452,15 @@ impl Relay {
 
             // Only when a client knocked or is waiting: the queue costs the
             // relay nothing otherwise.
-            if fds[3..ci].iter().any(|f| f.revents != 0)
+            if fds[3..queue_end].iter().any(|f| f.revents != 0)
                 || self.queue.as_ref().is_some_and(Queue::busy)
             {
                 self.serve_queue();
             }
-            if fds.get(ci).is_some_and(|f| f.revents != 0) {
+            if ci.is_some_and(|i| fds[i].revents != 0) {
                 self.serve_control();
             }
-            let ni = ci + usize::from(self.control.is_some());
-            if let Some(f) = fds.get(ni)
+            if let Some(f) = ni.map(|i| fds[i])
                 && self.notices.is_some()
             {
                 if f.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
@@ -628,10 +596,10 @@ impl Relay {
     /// Type a queued line if the line is clear, recording it with its
     /// principal.
     fn serve_queue(&mut self) {
+        let master = self.master();
         let Some(q) = self.queue.as_mut() else { return };
-        let master = self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-        let (shell, shell_comm) = (self.shell_pgrp, self.shell_comm.clone());
-        let foreground = move || not_the_shell(master, shell, &shell_comm);
+        let (shell, shell_comm) = (self.shell_pgrp, &self.shell_comm);
+        let foreground = move || not_the_shell(master, shell, shell_comm);
         // A password being read (canonical, no echo): no raw input then.
         let no_echo =
             tcgetattr(master).is_ok_and(|t| t.c_lflag & ICANON != 0 && t.c_lflag & ECHO == 0);
@@ -654,16 +622,7 @@ impl Relay {
         if inj.raw {
             self.raw_taint = Some(self.line.executed());
         }
-        let enters = if inj.raw {
-            let n = inj
-                .bytes
-                .iter()
-                .filter(|&&b| b == b'\r' || b == b'\n')
-                .count();
-            u32::try_from(n).unwrap_or(u32::MAX)
-        } else {
-            1
-        };
+        let enters = if inj.raw { enters(&inj.bytes) } else { 1 };
         self.spool.record(frame(Body::Input(v1::Input {
             total: len,
             len,
@@ -728,12 +687,11 @@ impl Relay {
                 ..v1::Input::default()
             }
         } else {
-            let enters = data.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
             let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
             v1::Input {
                 total: len,
                 len,
-                enters: u32::try_from(enters).unwrap_or(u32::MAX),
+                enters: enters(data),
                 source: v1::Source::Keyboard.into(),
                 ..v1::Input::default()
             }
@@ -824,6 +782,14 @@ fn master_empty(master: RawFd) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn a_comm_is_cut_at_fifteen_bytes_not_characters() {
+        let name = "é".repeat(9);
+        let comm = comm_of(format!("/usr/bin/{name}").as_bytes());
+        assert_eq!(comm, name.as_bytes()[..15]);
+        assert_eq!(comm_of(b"sh"), b"sh");
+    }
 
     #[test]
     fn a_child_does_not_exec_when_terminal_setup_fails() {
@@ -1220,11 +1186,55 @@ pub(crate) fn spool_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("TTX_SPOOL") {
         return Ok(PathBuf::from(dir));
     }
-    let state = std::env::var_os("XDG_STATE_HOME")
+    let state = state_home().context("neither TTX_SPOOL, XDG_STATE_HOME, nor HOME is set")?;
+    Ok(state.join("ttx/owned"))
+}
+
+/// `$XDG_STATE_HOME`, else `$HOME/.local/state`.
+pub(crate) fn state_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .context("neither TTX_SPOOL, XDG_STATE_HOME, nor HOME is set")?;
-    Ok(state.join("ttx/owned"))
+}
+
+/// Whether the proxy runs on a terminal, that terminal's modes, and the
+/// window size the pty starts with (80x24 without one).
+pub(crate) fn outer_terminal() -> anyhow::Result<(bool, Option<libc::termios>, libc::winsize)> {
+    // SAFETY: isatty on a descriptor we do not own only queries it.
+    let interactive = unsafe { libc::isatty(0) } == 1;
+    let outer = interactive.then(|| tcgetattr(0)).transpose()?;
+    let size = if interactive {
+        winsize(0)?
+    } else {
+        libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    };
+    Ok((interactive, outer, size))
+}
+
+/// The frame that names an owned terminal: its id, pty, boot, and proxy.
+pub(crate) fn terminal_frame(id: Id, index: i32) -> v1::Frame {
+    frame(Body::Terminal(v1::Terminal {
+        id: id.to_bytes().to_vec(),
+        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        tty: Some(v1::TtyRef { tty_ptr: 0, index }),
+        subtype: 0,
+        proxy_pid: std::process::id(),
+        proxy_start: own_start_ticks(),
+    }))
+}
+
+/// The returns and newlines in input, as an input frame counts them.
+pub(crate) fn enters(bytes: &[u8]) -> u32 {
+    let n = bytes.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 pub(crate) fn frame(body: Body) -> v1::Frame {
@@ -1282,21 +1292,38 @@ fn clock_ns(clock: libc::clockid_t) -> u64 {
 /// group, or the shell's own group running something else (`exec ssh
 /// host` or `exec vim` keeps it); a shell that cannot be named is not one
 /// to type or print at.
-fn not_the_shell(master: RawFd, shell: u32, shell_comm: &str) -> Option<String> {
+fn not_the_shell(master: RawFd, shell: u32, shell_comm: &[u8]) -> Option<String> {
+    // Bytes: the kernel cuts a name at 15 bytes, mid-character if need be.
     let comm = |pid: i32| {
-        std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .map(|c| c.trim().to_owned())
+        std::fs::read(format!("/proc/{pid}/comm"))
+            .map(|c| c.trim_ascii().to_vec())
             .ok()
     };
     // SAFETY: tcgetpgrp on the master reports the slave's foreground.
     let fg = unsafe { libc::tcgetpgrp(master) };
     if u32::try_from(fg).ok() != Some(shell) {
-        return Some(comm(fg).unwrap_or_else(|| format!("process group {fg}")));
+        return Some(comm(fg).map_or_else(
+            || format!("process group {fg}"),
+            |c| String::from_utf8_lossy(&c).into_owned(),
+        ));
     }
     let Some(now) = comm(fg) else {
         return Some("an unreadable process".into());
     };
-    (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&now.as_str())).then_some(now)
+    let name = String::from_utf8_lossy(&now);
+    (now != shell_comm || ttx_model::RELAY_COMMANDS.contains(&&*name)).then(|| name.into_owned())
+}
+
+/// The last component of a program path.
+fn basename(program: &[u8]) -> &[u8] {
+    program.rsplit(|&b| b == b'/').next().unwrap_or_default()
+}
+
+/// The kernel's name for a process that ran `program`: its base name, cut
+/// at 15 bytes (`TASK_COMM_LEN` less the NUL).
+fn comm_of(program: &[u8]) -> Vec<u8> {
+    let name = basename(program);
+    name[..name.len().min(15)].to_vec()
 }
 
 /// This process's start in clock ticks since boot (`/proc/self/stat`), 0

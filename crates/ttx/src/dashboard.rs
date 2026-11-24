@@ -7,27 +7,37 @@ mod passkey;
 use std::future::IntoFuture;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use std::collections::{HashMap, VecDeque};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
-use axum::http::{Method, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use tonic::transport::Channel;
+use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
-    GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetLabelRequest,
-    SetRetentionRequest, StoreCommand, WatchCommandsRequest, WatchHealthRequest,
-    WatchObservedLiveRequest,
+    DeleteRecordingRequest, GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest,
+    SendInputRequest, SetLabelRequest, SetLevelRequest, SetRetentionRequest, StoreCommand,
+    WatchCommandsRequest, WatchHealthRequest, WatchObservedLiveRequest,
 };
 use ttx_id::Id;
 
 type Reply = Result<Json<Value>, (StatusCode, String)>;
+
+/// Usage of `ttx approve`, shared with `ttx dashboard --help`.
+const APPROVE_USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]";
+/// Usage of the kept-session verbs, shared with `ttx dashboard --help`.
+const KEPT_USAGE: &str =
+    "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]";
+/// Usage of `ttx dashboard` itself, shared with its `--help`.
+const LISTEN_USAGE: &str = "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME]";
 
 struct Dashboard {
     host: String,
@@ -47,7 +57,7 @@ struct Dashboard {
 
 /// Approve a browser session through its root-only local socket.
 pub fn approve(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]";
+    const USAGE: &str = APPROVE_USAGE;
     if args == ["--help"] {
         println!("{USAGE}");
         return Ok(());
@@ -125,8 +135,7 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
 /// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
 /// list and end what is kept on disk, for every origin a dashboard has served.
 fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str =
-        "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]";
+    const USAGE: &str = KEPT_USAGE;
     // SAFETY: geteuid has no preconditions.
     anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
     let stores = passkey::Store::all(std::path::Path::new(passkey::STATE));
@@ -188,7 +197,7 @@ fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
 
 /// Read the fixed port and the public origin a reverse proxy serves the dashboard under.
 fn listen(mut args: &[String]) -> anyhow::Result<(u16, Option<String>)> {
-    const USAGE: &str = "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME]";
+    const USAGE: &str = LISTEN_USAGE;
     let (mut port, mut origin) = (0, None);
     while let [flag, value, rest @ ..] = args {
         match flag.as_str() {
@@ -223,8 +232,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             return kept(verb, rest);
         }
         [help] if help == "--help" => {
+            let bare = |usage: &'static str| usage.trim_start_matches("usage: ");
             println!(
-                "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME] | sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME] | sudo ttx approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]"
+                "{LISTEN_USAGE} | {} | {}",
+                bare(KEPT_USAGE),
+                bare(APPROVE_USAGE)
             );
             return Ok(());
         }
@@ -305,23 +317,57 @@ async fn shutdown_signal() {
 }
 
 fn router(state: Arc<Dashboard>) -> Router {
+    let csp = HeaderValue::from_str(&format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self' {}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.origin.replacen("http", "ws", 1))).unwrap();
     Router::new()
-        .route("/", get(|| async { Html(include_str!("dashboard/index.html")) }))
-        .route("/dashboard.css", get(|| async {
-            ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("dashboard/dashboard.css"))
-        }))
-        .route("/dashboard.js", get(|| async {
-            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("dashboard/dashboard.js"))
-        }))
-        .route("/player.js", get(|| async {
-            ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("dashboard/player/asciinema-player.min.js"))
-        }))
-        .route("/favicon.svg", get(|| async {
-            ([(header::CONTENT_TYPE, "image/svg+xml")], include_str!("dashboard/favicon.svg"))
-        }))
-        .route("/player.css", get(|| async {
-            ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("dashboard/player/asciinema-player.css"))
-        }))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("dashboard/index.html")) }),
+        )
+        .route(
+            "/dashboard.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("dashboard/dashboard.css"),
+                )
+            }),
+        )
+        .route(
+            "/dashboard.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("dashboard/dashboard.js"),
+                )
+            }),
+        )
+        .route(
+            "/player.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("dashboard/player/asciinema-player.min.js"),
+                )
+            }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("dashboard/favicon.svg"),
+                )
+            }),
+        )
+        .route(
+            "/player.css",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("dashboard/player/asciinema-player.css"),
+                )
+            }),
+        )
         .route("/api/status", get(status))
         .route("/api/events", get(events))
         .route("/api/live/{id}", get(live))
@@ -345,19 +391,36 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/send", post(send))
         .route("/api/delete", post(delete))
         .layer(DefaultBodyLimit::max(4096))
-        .layer(middleware::from_fn_with_state(Arc::clone(&state), authorize))
-        .layer(middleware::map_response_with_state(Arc::clone(&state), |State(state): State<Arc<Dashboard>>, mut response: Response| async move {
-            let headers = response.headers_mut();
-            headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-            headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
-            headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-            if state.origin.starts_with("https://") {
-                headers.insert(header::STRICT_TRANSPORT_SECURITY, "max-age=31536000".parse().unwrap());
-            }
-            headers.insert(header::CONTENT_SECURITY_POLICY,
-                format!("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self' {}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", state.origin.replacen("http", "ws", 1)).parse().unwrap());
-            response
-        }))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorize,
+        ))
+        .layer(middleware::map_response_with_state(
+            Arc::clone(&state),
+            move |State(state): State<Arc<Dashboard>>, mut response: Response| {
+                let csp = csp.clone();
+                async move {
+                    let headers = response.headers_mut();
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    headers.insert(
+                        header::REFERRER_POLICY,
+                        HeaderValue::from_static("no-referrer"),
+                    );
+                    headers.insert(
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    );
+                    if state.origin.starts_with("https://") {
+                        headers.insert(
+                            header::STRICT_TRANSPORT_SECURITY,
+                            HeaderValue::from_static("max-age=31536000"),
+                        );
+                    }
+                    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+                    response
+                }
+            },
+        ))
         .with_state(state)
 }
 
@@ -441,14 +504,7 @@ fn access(headers: &axum::http::HeaderMap) -> &[u8] {
 
 async fn begin_login(State(state): State<Arc<Dashboard>>) -> Reply {
     let (code, secret) = state
-        .logins
-        .lock()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dashboard login unavailable".into(),
-            )
-        })?
+        .logins()?
         .begin(state.port, Instant::now())
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
     let approval = format!("{} {}", state.launcher, code);
@@ -469,25 +525,24 @@ async fn check_login(
         )
     };
     let secret = access(&headers);
-    let mut logins = state.logins.lock().map_err(|_| unavailable())?;
-    let scope = logins
-        .pending(&code, secret, Instant::now())
-        .ok_or_else(|| {
-            (
-                StatusCode::UNAUTHORIZED,
-                "dashboard login expired or invalid".into(),
-            )
-        })?;
+    let now = Instant::now();
+    let mut logins = state.logins()?;
+    let scope = logins.pending(&code, secret, now).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "dashboard login expired or invalid".into(),
+        )
+    })?;
     // Where sessions are kept on disk, an approved one begins there, once.
     if let Some((_, store)) = &state.keys
-        && let Some((scope, approver)) = logins.keep(&code, secret, Instant::now())
+        && let Some((approved, approver)) = logins.keep(&code, secret, now)
     {
         let how = approver.map_or_else(
             || "approved by root".to_owned(),
             |uid| format!("approved by login uid {uid}"),
         );
         store
-            .begin(secret, scope, &how)
+            .begin(secret, approved, &how)
             .map_err(|_| unavailable())?;
         logins.kept(&code);
     }
@@ -497,20 +552,21 @@ async fn check_login(
 }
 
 async fn end_login(State(state): State<Arc<Dashboard>>, headers: axum::http::HeaderMap) -> Reply {
-    state
-        .logins
-        .lock()
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "dashboard login unavailable".into(),
-            )
-        })?
-        .end(access(&headers));
+    // First, so a poisoned lock below cannot leave the kept session standing.
     if let Some((_, store)) = &state.keys {
         store.end(access(&headers));
     }
+    state.logins()?.end(access(&headers));
     Ok(Json(json!({})))
+}
+
+/// The encoded ids of every registered security key.
+fn key_ids(store: &passkey::Store) -> Vec<String> {
+    store
+        .list()
+        .iter()
+        .map(|key| passkey::encode(&key.id))
+        .collect()
 }
 
 /// Start a sign-in with a security key: a challenge, and the keys that may answer it.
@@ -521,11 +577,7 @@ async fn passkey_begin(State(state): State<Arc<Dashboard>>) -> Reply {
     let challenge = site
         .challenge(passkey::For::SigningIn)
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no challenge".to_owned()))?;
-    let credentials: Vec<_> = store
-        .list()
-        .iter()
-        .map(|key| passkey::encode(&key.id))
-        .collect();
+    let credentials = key_ids(store);
     Ok(Json(
         json!({ "challenge": challenge, "host": site.host(), "credentials": credentials }),
     ))
@@ -557,11 +609,7 @@ async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Va
         } else {
             login::Scope::Monitor
         };
-        let secret: String = site
-            .random::<32>()?
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let secret = passkey::hex(&site.random::<32>()?);
         store
             .begin(
                 secret.as_bytes(),
@@ -587,18 +635,13 @@ async fn enrol_begin(State(state): State<Arc<Dashboard>>, headers: axum::http::H
         StatusCode::FORBIDDEN,
         "no leave to register a key".to_owned(),
     ))?;
-    let made = site
+    let (challenge, user) = site
         .challenge(passkey::For::Enrolling)
         .zip(site.random::<16>())
-        .ok_or_else(unavailable)?;
-    let known: Vec<_> = store
-        .list()
-        .iter()
-        .map(|key| passkey::encode(&key.id))
-        .collect();
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no challenge".to_owned()))?;
     Ok(Json(json!({
-        "challenge": made.0, "host": site.host(), "name": name,
-        "user": passkey::encode(&made.1), "exclude": known,
+        "challenge": challenge, "host": site.host(), "name": name,
+        "user": passkey::encode(&user), "exclude": key_ids(store),
     })))
 }
 
@@ -641,6 +684,16 @@ async fn enrol_finish(
 }
 
 impl Dashboard {
+    /// The pending and approved sign-ins, or the reply for a poisoned lock.
+    fn logins(&self) -> Result<MutexGuard<'_, login::Logins>, (StatusCode, String)> {
+        self.logins.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "dashboard login unavailable".to_owned(),
+            )
+        })
+    }
+
     /// The terminal this session may type into now, if any.
     fn controlling(&self, secret: &[u8]) -> Option<login::Controlling> {
         self.logins.lock().ok()?.controlling(secret, Instant::now())
@@ -732,16 +785,12 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
             history_at = Instant::now() + Duration::from_secs(10);
         }
         let gathering = Instant::now();
-        let report = snapshot(include_history, commands)
+        let manage = scope == login::Scope::Manage;
+        let mut report = snapshot(include_history, commands)
             .await
-            .map(
-                |Json(report)| json!({ "manage": scope == login::Scope::Manage, "report": report }),
-            )
-            .unwrap_or_else(
-                |(_, error)| json!({ "manage": scope == login::Scope::Manage, "error": error }),
-            );
+            .map(|Json(report)| json!({ "manage": manage, "report": report }))
+            .unwrap_or_else(|(_, error)| json!({ "manage": manage, "error": error }));
         // The terminal this session may type into, how long for, and its next send's number.
-        let mut report = report;
         report["enrol"] = json!(state.enrolling(secret.as_bytes()).map(|(name, _)| name));
         report["delete"] = json!(state.deleting(secret.as_bytes()).is_some());
         report["control"] = state
@@ -838,10 +887,12 @@ async fn stream_live(state: &Dashboard, socket: &mut WebSocket, id: Id) -> Strin
     .await;
     let mut output = match opened {
         Ok(Ok(output)) => output,
+        // Not the transport's error, which names the daemon's socket.
         Ok(Err(error)) => {
-            return error
-                .downcast_ref::<tonic::Status>()
-                .map_or_else(|| error.to_string(), |status| status.message().to_owned());
+            return error.downcast_ref::<tonic::Status>().map_or_else(
+                || "ttxd is not running".to_owned(),
+                |status| status.message().to_owned(),
+            );
         }
         Err(_) => return "ttxd did not respond".into(),
     };
@@ -894,6 +945,8 @@ async fn watch_command_index(state: Arc<Dashboard>) {
         })
         .await
         {
+            // Commands indexed while the subscription was down are news too.
+            state.command_epoch.fetch_add(1, Ordering::Relaxed);
             while let Ok(Some(notice)) = watch.message().await {
                 if !notice.command_id.is_empty() {
                     state.command_epoch.fetch_add(1, Ordering::Relaxed);
@@ -939,6 +992,7 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
         let (store, sessions, history) = tokio::join!(
             daemon.get_storage(GetStorageRequest {}),
             sessions_client.list_terminals(ListTerminalsRequest {
+                // Managed recordings matter only to the history the page then shows.
                 resolve_managed: include_history,
                 ..Default::default()
             }),
@@ -1187,6 +1241,14 @@ async fn watch_health_feed() {
     }
 }
 
+/// Connect to the daemon, waiting at most three seconds.
+async fn daemon() -> Result<TtxdClient<Channel>, (StatusCode, String)> {
+    tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))
+}
+
 async fn retention(Json(form): Json<Value>) -> Reply {
     let bytes = |name: &str| {
         form[name]
@@ -1201,10 +1263,7 @@ async fn retention(Json(form): Json<Value>) -> Reply {
         text_cap_bytes: bytes("text_cap_bytes")?,
         confirm_lower_caps: form["confirm_lower_caps"].as_bool().unwrap_or(false),
     };
-    let mut daemon = tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut daemon = daemon().await?;
     let res = answered(Duration::from_secs(5), daemon.set_retention(request))
         .await?
         .map_err(|e| {
@@ -1222,7 +1281,7 @@ async fn retention(Json(form): Json<Value>) -> Reply {
 /// Set what is recorded, and whether terminals may be typed into: a managing sign-in's to do,
 /// as retention is.
 async fn level(Json(form): Json<Value>) -> Reply {
-    let request = ttx_api::v1::SetLevelRequest {
+    let request = SetLevelRequest {
         level: Some(
             form["level"]
                 .as_str()
@@ -1231,10 +1290,7 @@ async fn level(Json(form): Json<Value>) -> Reply {
         ),
         input: form["input"].as_bool(),
     };
-    let mut daemon = tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut daemon = daemon().await?;
     let reply = answered(Duration::from_secs(5), daemon.set_level(request))
         .await?
         .map_err(|e| {
@@ -1284,17 +1340,14 @@ async fn send(
         data.push(b'\r');
     }
     let sent = data.len();
-    let request = ttx_api::v1::SendInputRequest {
+    let request = SendInputRequest {
         terminal: leave.terminal.to_vec(),
         data,
         wait_ms: 5000,
         dashboard_login: Some(leave.code),
         approver_login_uid: leave.approver,
     };
-    let mut daemon = tokio::time::timeout(Duration::from_secs(3), crate::client::connect())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut daemon = daemon().await?;
     // Longer than the daemon waits for the terminal to take the keys.
     let reply = answered(Duration::from_secs(10), daemon.send_input(request))
         .await?
@@ -1326,7 +1379,7 @@ async fn delete(
 ) -> Reply {
     let id = form["id"]
         .as_str()
-        .filter(|id| id.len() > 6 && form["confirm"].as_str() == id.get(id.len() - 6..))
+        .filter(|id| confirmed(id, form["confirm"].as_str()))
         .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
@@ -1339,7 +1392,7 @@ async fn delete(
             "leave to delete has ended".to_owned(),
         )
     })?;
-    let request = ttx_api::v1::DeleteRecordingRequest {
+    let request = DeleteRecordingRequest {
         id: id.to_owned(),
         dashboard_login: Some(login),
         approver_login_uid: approver,
@@ -1371,6 +1424,14 @@ async fn delete(
     Ok(Json(json!({ "removed": reply.into_inner().removed })))
 }
 
+/// Whether `confirm` is the last six bytes of an id longer than six.
+fn confirmed(id: &str, confirm: Option<&str>) -> bool {
+    id.len() > 6
+        && id
+            .get(id.len() - 6..)
+            .is_some_and(|tail| confirm == Some(tail))
+}
+
 /// Name a session, or with an empty label take its name away.
 async fn label(Json(form): Json<Value>) -> Reply {
     let text = |name: &str| {
@@ -1393,6 +1454,15 @@ async fn label(Json(form): Json<Value>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_needs_the_typed_tail_even_where_it_splits_a_character() {
+        assert!(confirmed("abcdefgh", Some("cdefgh")));
+        assert!(!confirmed("abcdefgh", None));
+        assert!(!confirmed("abcdef", Some("abcdef")));
+        // The last six bytes begin inside the crab: no tail, so nothing confirms.
+        assert!(!confirmed("🦀abcde", None));
+    }
 
     #[test]
     fn the_health_feed_keeps_only_the_newest_notices() {

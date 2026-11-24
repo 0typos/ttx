@@ -36,11 +36,11 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!dirs.is_empty(), "usage: ttx index [--db PATH] <dir>...");
     let mut idx = open(&db)?;
     let asserts = read_assertions(&assertions_dir(&db));
-    let owned = owned_proxies(&dirs);
+    let owned = owned_proxies(dirs);
     let (mut done, mut skipped, mut failed) = (0, 0, 0);
     let mut scan_error = None;
     for dir in dirs {
-        let entries = match fs::read_dir(&dir).with_context(|| format!("read {dir}")) {
+        let entries = match fs::read_dir(dir).with_context(|| format!("read {dir}")) {
             Ok(entries) => entries,
             Err(error) => {
                 scan_error = Some(error);
@@ -54,7 +54,7 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
         terminals.sort();
         // The daemon's layout keeps the host's process segments beside its
         // terminals; a proxy spool has none.
-        let host = Path::new(&dir)
+        let host = Path::new(dir)
             .parent()
             .map(|p| host_facts(&p.join("host")))
             .unwrap_or_default();
@@ -104,13 +104,7 @@ pub fn search(mut args: &[String]) -> anyhow::Result<()> {
                 store = true;
                 args = rest;
             }
-            [flag, path, rest @ ..]
-                if flag == "--db"
-                    && !matches!(
-                        path.as_str(),
-                        "--" | "--db" | "--store" | "--pretty" | "--recording"
-                    ) =>
-            {
+            [flag, path, rest @ ..] if flag == "--db" && !path.starts_with('-') => {
                 db = Some(PathBuf::from(path));
                 args = rest;
             }
@@ -660,6 +654,10 @@ pub fn submissions(args: &[String]) -> anyhow::Result<()> {
 pub fn assert(args: &[String]) -> anyhow::Result<()> {
     let (db, rest) = db_arg(args)?;
     let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason] | retract <assertion id> [reason]";
+    let [verb, id, reason @ ..] = rest else {
+        anyhow::bail!(usage);
+    };
+    let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
     // An agent asserts under its grant's principal, vouched for by the
     // daemon; an unusable grant is an error, not the human's name.
     let principal = match crate::client::optional_grant()? {
@@ -672,10 +670,6 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
         })?,
         None => String::new(),
     };
-    let [verb, id, reason @ ..] = rest.as_slice() else {
-        anyhow::bail!(usage);
-    };
-    let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
     if verb == "retract" {
         let dir = assertions_dir(&db);
         let all = assertion_frames(&dir);
@@ -702,7 +696,7 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
             reason: reason.join(" "),
             // SAFETY: getuid cannot fail.
             uid: unsafe { libc::getuid() },
-            principal: principal.clone(),
+            principal,
             ..target
         };
         return append_assertion(&dir, retract, "retract", id);
@@ -744,7 +738,7 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
         byte: at.byte,
         // SAFETY: getuid cannot fail.
         uid: unsafe { libc::getuid() },
-        principal: principal.clone(),
+        principal,
         reason: reason.join(" "),
         ..v1::Assertion::default()
     };
@@ -974,10 +968,10 @@ pub(crate) fn fts_query(words: &[String]) -> String {
         .join(" ")
 }
 
-fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, Vec<String>)> {
+fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, &[String])> {
     match args {
-        [flag, path, rest @ ..] if flag == "--db" => Ok((PathBuf::from(path), rest.to_vec())),
-        rest => Ok((default_db()?, rest.to_vec())),
+        [flag, path, rest @ ..] if flag == "--db" => Ok((PathBuf::from(path), rest)),
+        rest => Ok((default_db()?, rest)),
     }
 }
 
@@ -1191,14 +1185,16 @@ pub(crate) fn history_request(
 ) -> anyhow::Result<(Index, ttx_api::v1::SearchChildRequest)> {
     use std::io::Read;
     use ttx_frame::Message;
+    /// The largest scope payload accepted.
+    const LIMIT: usize = 8 << 20;
     let [db] = args else {
         anyhow::bail!("the history worker needs an index path");
     };
     let mut input = Vec::new();
     std::io::stdin()
-        .take((8 << 20) + 1)
+        .take(LIMIT as u64 + 1)
         .read_to_end(&mut input)?;
-    anyhow::ensure!(input.len() <= 8 << 20, "the request is too large");
+    anyhow::ensure!(input.len() <= LIMIT, "the request is too large");
     let req = ttx_api::v1::SearchChildRequest::decode(input.as_slice())?;
     let idx = Index::open_read(Path::new(db)).context("open the index")?;
     Ok((idx, req))
@@ -1225,10 +1221,8 @@ pub fn forget(terminal: &str) -> anyhow::Result<bool> {
 }
 
 fn default_db() -> anyhow::Result<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .context("neither XDG_STATE_HOME nor HOME is set; pass --db")?;
+    let state =
+        crate::shell::state_home().context("neither XDG_STATE_HOME nor HOME is set; pass --db")?;
     Ok(state.join("ttx/index.sqlite"))
 }
 
@@ -1648,6 +1642,16 @@ pub(crate) fn host_facts(host: &Path) -> Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_refuses_a_flag_as_the_database_path() {
+        let args = ["--db", "--exit", "0", "word"].map(String::from);
+        let error = search(&args).expect_err("a flag is not a database");
+        assert!(
+            error.to_string().starts_with("usage: ttx search"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn forget_retries_an_owed_scrub_for_an_already_deleted_recording() {

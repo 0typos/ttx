@@ -63,8 +63,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     };
     let data = PathBuf::from(data);
     // Its own directory, so a sandbox can leave just it writable.
-    let db = data.join("index").join("index.sqlite");
-    fs::create_dir_all(data.join("index"))?;
+    let index = data.join("index");
+    let db = index.join("index.sqlite");
+    fs::create_dir_all(&index)?;
     let mut idx = ingest::open(&db)?;
     // An older indexer may have left unreferenced chunks. New replacements
     // reclaim displaced chunks transactionally.
@@ -79,7 +80,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // The minute's own visit to everything, which no burst of terminals brought on.
     let mut sweep = false;
     // What the file says already, so a restart that changed nothing wakes nobody.
-    let mut head = fs::read_to_string(data.join("index").join("commands-head")).ok();
+    let head_path = index.join("commands-head");
+    let mut head = fs::read_to_string(&head_path).ok();
     loop {
         let started = Instant::now();
         if dirty.is_none() {
@@ -104,18 +106,19 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         // so output alone costs its watchers nothing.
         if let Ok(now) = idx.command_head()
             && head.as_deref() != Some(now.as_str())
-            && fs::write(data.join("index").join("commands-head"), &now).is_ok()
+            && fs::write(&head_path, &now).is_ok()
         {
             head = Some(now);
         }
         let waiting = Instant::now();
         // The sweep comes once a minute whatever the load, so a quick one earns no
         // long rest: a command typed during it should not wait ten times its length.
-        let quick = started.elapsed() * 10 <= EVERY;
+        let took = started.elapsed() * 10;
+        let quick = took <= EVERY;
         let rest = if std::mem::take(&mut sweep) && quick {
             SOONEST
         } else {
-            SOONEST.max(started.elapsed() * 10)
+            SOONEST.max(took)
         };
         std::thread::sleep(rest);
         dirty = None;

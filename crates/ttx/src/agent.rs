@@ -30,9 +30,9 @@ use ttx_id::Id;
 
 use crate::client::daemon_call;
 use crate::shell::{
-    RawMode, ResumeOutput, Wake, env, exit_code, finish_spool, frame, open_spool, openpty, pollfd,
-    protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking, tcgetattr,
-    tracking_marker, winsize, write, write_all,
+    RawMode, ResumeOutput, Wake, enters, env, exit_code, finish_spool, frame, open_spool, openpty,
+    outer_terminal, pollfd, protect_proxy, pts_index, read, reap, refusal_frame, set_nonblocking,
+    terminal_frame, tracking_marker, winsize, write, write_all,
 };
 use crate::spool::start_writer;
 use ttx_proxy::Spool;
@@ -54,19 +54,7 @@ struct Running {
 /// recorded), removed when the terminal ends.
 pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     protect_proxy()?;
-    // SAFETY: isatty only queries the descriptor.
-    let interactive = unsafe { libc::isatty(0) } == 1;
-    let outer = interactive.then(|| tcgetattr(0)).transpose()?;
-    let size = if interactive {
-        winsize(0)?
-    } else {
-        libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        }
-    };
+    let (interactive, outer, size) = outer_terminal()?;
     // The slave stays open here between commands, so the pty outlives
     // each of them.
     let (master, slave) = openpty(outer.as_ref(), &size)?;
@@ -113,17 +101,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     }
     let spool = start_writer(segment).context("start spool writer")?;
     delivery.start().context("start spool delivery")?;
-    spool.record(frame(Body::Terminal(v1::Terminal {
-        id: id.to_bytes().to_vec(),
-        boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        tty: Some(v1::TtyRef { tty_ptr: 0, index }),
-        subtype: 0,
-        proxy_pid: std::process::id(),
-        proxy_start: crate::shell::own_start_ticks(),
-    })));
+    spool.record(terminal_frame(id, index));
     let out = |data: &[u8]| {
         if interactive {
             let _ = write_all(1, data);
@@ -267,15 +245,11 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                 Ok(n) => {
                     pending.extend_from_slice(&buf[..n]);
                     let len = u32::try_from(n).unwrap_or(u32::MAX);
-                    let enters = buf[..n]
-                        .iter()
-                        .filter(|&&b| b == b'\r' || b == b'\n')
-                        .count();
                     if !paused {
                         spool.record(frame(Body::Input(v1::Input {
                             len,
                             total: len,
-                            enters: u32::try_from(enters).unwrap_or(u32::MAX),
+                            enters: enters(&buf[..n]),
                             source: v1::Source::Keyboard.into(),
                             ..v1::Input::default()
                         })));
@@ -389,6 +363,8 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     drop(master);
     drop(queue);
     drop(_raw);
+    // Observers hear the end before the grant's revocation, which can wait
+    // on the daemon; the repeat in `finish_spool` is then a no-op.
     control.finish_output();
     drop(grant);
     let finished = finish_spool(spool, Some(delivery), Some(&control), &wake);
