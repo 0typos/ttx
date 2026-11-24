@@ -187,8 +187,17 @@ impl Mutes {
     }
 
     /// Mute the running process `pid`, for its life: its name, and its start in ticks.
-    pub(crate) fn mute_process(&mut self, pid: u32) -> Result<(String, u64), String> {
+    /// `judged` is the start it had when the caller was found to be its owner, where that
+    /// was asked: another process at that number by now is left alone.
+    pub(crate) fn mute_process(
+        &mut self,
+        pid: u32,
+        judged: Option<Option<u64>>,
+    ) -> Result<(String, u64), String> {
         let start = crate::live::start_ticks(pid).ok_or_else(|| format!("no process {pid}"))?;
+        if judged.is_some_and(|then| then != Some(start)) {
+            return Err(format!("process {pid} ended while this was decided"));
+        }
         let name: String = fs::read_to_string(format!("/proc/{pid}/comm"))
             .unwrap_or_default()
             .trim()
@@ -408,7 +417,12 @@ mod tests {
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
         let my_start_ns = start * (1_000_000_000 / hz);
         assert!(!mutes.muted(&header(10, me, my_start_ns)));
-        mutes.mute_process(me).expect("mute");
+        // Judged its owner's while it was another process: left alone, and not marked dark.
+        for other in [Some(start + 1), None] {
+            assert!(mutes.mute_process(me, Some(other)).is_err());
+        }
+        assert!(mutes.darken.is_empty() && !mutes.muted(&header(10, me, my_start_ns)));
+        mutes.mute_process(me, Some(Some(start))).expect("mute");
         assert!(mutes.darken.contains(&me));
         // Decided again after the mute: muted now, and so is what that command starts.
         assert!(mutes.muted(&header(11, me, my_start_ns)));

@@ -619,6 +619,25 @@ impl Live {
         self.terminals.get(&tty_ptr).map(|t| t.index)
     }
 
+    /// Whether what happens on `inner` is drawn on `outer`: the same terminal, or one
+    /// reached outward through any of the terminals writing each master on the way.
+    pub fn shown_on(&self, inner: u64, outer: u64) -> bool {
+        let mut seen = vec![inner];
+        let mut next = 0;
+        while let Some(&at) = seen.get(next) {
+            if at == outer {
+                return true;
+            }
+            next += 1;
+            for (relay, _) in self.outer_relays(at) {
+                if !seen.contains(&relay) {
+                    seen.push(relay);
+                }
+            }
+        }
+        false
+    }
+
     /// The terminals relaying this one (rule 1), each with the relay
     /// process: the writer of this terminal's master that runs on it.
     pub fn outer_relays(&self, tty_ptr: u64) -> Vec<(u64, u32)> {
@@ -1292,6 +1311,23 @@ mod tests {
         assert_eq!(live.take_released(), vec![0xb]);
         assert!(live.take_released().is_empty());
         assert_eq!(live.unique(3), Some(0xa));
+    }
+
+    #[test]
+    fn a_terminal_is_shown_on_every_terminal_writing_its_master_not_only_the_first() {
+        let mut live = Live::default();
+        // Two programs write pts16's master: one on pts11, one on pts12, itself drawn on pts13.
+        live.meta(&meta(KIND_EXEC, 300, 100, 300, 100, 0xa, 11));
+        live.meta(&meta(KIND_EXEC, 400, 100, 400, 100, 0xc, 12));
+        live.meta(&meta(KIND_EXEC, 500, 100, 500, 100, 0xd, 13));
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 300), 1, None);
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 400), 1, None);
+        live.bytes(&bytes(0xc, 12, PTY_TYPE_MASTER, 500), 1, None);
+        for outer in [0xb, 0xa, 0xc, 0xd] {
+            assert!(live.shown_on(0xb, outer), "{outer:#x}");
+        }
+        assert!(!live.shown_on(0xa, 0xb), "a relay does not run inward");
+        assert!(!live.shown_on(0xb, 0xe));
     }
 
     #[test]

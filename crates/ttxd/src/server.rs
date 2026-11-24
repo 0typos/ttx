@@ -331,6 +331,8 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
 struct CommandWatchAccess {
     uid: u32,
     pid: u32,
+    /// The connecting process, held for as long as the watch repeats its authorization.
+    peer: PeerPin,
     start: u64,
     live: SharedLive,
     grants: Arc<Mutex<crate::grants::Grants>>,
@@ -354,6 +356,7 @@ impl CommandWatchAccess {
                 &self.live,
                 self.uid,
                 self.pid,
+                &self.peer,
                 "command changes are watched",
             ),
         }
@@ -971,6 +974,7 @@ impl Service {
         &self,
         uid: u32,
         pid: u32,
+        peer: PeerPin,
         key: RecordingKey,
         token: Option<String>,
         selection: ExportSelection,
@@ -1007,7 +1011,7 @@ impl Service {
                     }
                     lease = Some(socket);
                 } else if uid != 0 {
-                    typed_by_hand(&live, pid, "history is exported")?;
+                    typed_by_hand(&live, pid, &peer, "history is exported")?;
                     if !key.owned_by(uid, &data) {
                         return Err(Status::permission_denied("the recording is not yours"));
                     }
@@ -1462,11 +1466,12 @@ impl Ttxd for Service {
         request: Request<IssueGrantRequest>,
     ) -> Result<Response<ttx_api::v1::Grant>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         // Deciding asks a proxy and reads /proc: off the async thread.
         let (proxy, owner, issuer) =
-            tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, req.proxy_pid))
+            tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, &peer, req.proxy_pid))
                 .await
                 .map_err(|e| Status::internal(e.to_string()))??;
         let now = now_unix_ns();
@@ -1727,10 +1732,11 @@ impl Ttxd for Service {
         request: Request<SearchStoreRequest>,
     ) -> Result<Response<SearchStoreReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         self.run_history(uid, move |binary, data| {
-            let scope = owner_history_scope(&live, uid, pid, "the store is searched")?;
+            let scope = owner_history_scope(&live, uid, pid, &peer, "the store is searched")?;
             search_child(
                 binary,
                 data,
@@ -1774,6 +1780,7 @@ impl Ttxd for Service {
         request: Request<ListStoreCommandsRequest>,
     ) -> Result<Response<ListStoreCommandsReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
@@ -1784,7 +1791,7 @@ impl Ttxd for Service {
                     uid,
                     id: grant_recording(&grants, token, uid, binary)?,
                 },
-                None => owner_history_scope(&live, uid, pid, "store commands are listed")?,
+                None => owner_history_scope(&live, uid, pid, &peer, "store commands are listed")?,
             };
             let reply = commands_child(binary, data, scope, &req, &labels)?;
             if let Some(token) = &req.token {
@@ -1803,6 +1810,7 @@ impl Ttxd for Service {
         request: Request<WatchCommandsRequest>,
     ) -> Result<Response<Self::WatchCommandsStream>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let request = request.into_inner();
         if request
             .recording
@@ -1828,6 +1836,7 @@ impl Ttxd for Service {
             access: Arc::new(CommandWatchAccess {
                 uid,
                 pid,
+                peer,
                 start,
                 live: Arc::clone(&self.live),
                 grants: Arc::clone(&self.grants),
@@ -1964,6 +1973,7 @@ impl Ttxd for Service {
         request: Request<ExportStoreRequest>,
     ) -> Result<Response<Self::ExportStoreStream>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
@@ -1982,6 +1992,7 @@ impl Ttxd for Service {
         self.export_recording(
             uid,
             pid,
+            peer,
             key,
             req.token,
             ExportSelection::Recording(selection, req.environment),
@@ -1996,13 +2007,14 @@ impl Ttxd for Service {
         request: Request<ExportCommandRequest>,
     ) -> Result<Response<Self::ExportCommandStream>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
         let id = <[u8; 16]>::try_from(req.command_id.as_slice())
             .map(Id::from_bytes)
             .map_err(|_| Status::invalid_argument("a command id is 16 bytes"))?;
-        self.export_recording(uid, pid, key, req.token, ExportSelection::Command(id))
+        self.export_recording(uid, pid, peer, key, req.token, ExportSelection::Command(id))
             .await
     }
 
@@ -2056,6 +2068,7 @@ impl Ttxd for Service {
         request: Request<PreemptLockRequest>,
     ) -> Result<Response<LockReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         // By trust: a grant over what it narrowed, with no human needed.
         if !req.token.is_empty() {
@@ -2090,7 +2103,7 @@ impl Ttxd for Service {
         // one is not this terminal's.
         let proxy = tokio::task::spawn_blocking(move || {
             if uid != 0 {
-                typed_by_hand(&live, pid, "locks are preempted")?;
+                typed_by_hand(&live, pid, &peer, "locks are preempted")?;
                 return grant_target(Path::new("/proc"), target, Some(uid)).map(|(proxy, _)| proxy);
             }
             Ok(crate::grants::Proxy {
@@ -2128,6 +2141,7 @@ impl Ttxd for Service {
         request: Request<DeleteRecordingRequest>,
     ) -> Result<Response<DeleteRecordingReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let request = request.into_inner();
         let by = signed_in(
             request.dashboard_login.as_deref(),
@@ -2156,7 +2170,7 @@ impl Ttxd for Service {
         let asked = id.clone();
         let result = tokio::task::spawn_blocking(move || {
             if uid != 0 {
-                typed_by_hand(&live, pid, "recordings are deleted")?;
+                typed_by_hand(&live, pid, &peer, "recordings are deleted")?;
             }
             let owner = (uid != 0).then_some(uid);
             // Past the attestation: a refusal now is the owner's, worth
@@ -2224,8 +2238,8 @@ impl Ttxd for Service {
             return read().map(Response::new);
         }
         // Less or more is recorded of everyone: root's to say.
+        // Not put on record: any user could fill the host log with refusals.
         if uid != 0 {
-            self.audit("refused", uid, "set the recording level");
             return Err(Status::permission_denied(
                 "the recording level is root's to set",
             ));
@@ -2283,6 +2297,7 @@ impl Ttxd for Service {
 
     async fn mute(&self, request: Request<MuteRequest>) -> Result<Response<MuteReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let tracking = self
             .tracking
@@ -2306,10 +2321,10 @@ impl Ttxd for Service {
             };
             if req.list {
                 let mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
-                return Ok(MuteReply {
+                return Ok(Ok(MuteReply {
                     muted: listed(&mutes),
                     ..Default::default()
-                });
+                }));
             }
             let program = req.program.as_deref().map(std::path::Path::new);
             match (req.pid, program) {
@@ -2321,10 +2336,14 @@ impl Ttxd for Service {
                     "a program is muted for every user: root's to do",
                 ));
             }
-            if let Some(target) = req.pid
-                && uid != 0
-                && crate::live::uid_of(target) != Some(uid)
-                && !(req.unmute && crate::live::uid_of(target).is_none())
+            // Which process that number names, read before whose it is: the attestation
+            // below takes time, and the number may be another user's process after it.
+            let judged = req.pid.filter(|_| uid != 0).map(|target| {
+                (crate::live::start_ticks(target), crate::live::uid_of(target))
+            });
+            if let (Some(target), Some((_, owner))) = (req.pid, judged)
+                && owner != Some(uid)
+                && !(req.unmute && owner.is_none())
             {
                 return Err(Status::permission_denied(format!(
                     "process {target} is not yours"
@@ -2333,8 +2352,11 @@ impl Ttxd for Service {
             // Less is recorded from here: only by the owner's own hand, or root, as a
             // deletion is. An agent is not to switch its own recording off.
             if uid != 0 {
-                typed_by_hand(&live, pid, "launchers are muted")?;
+                typed_by_hand(&live, pid, &peer, "launchers are muted")?;
             }
+            // Past the attestation: a refusal now is the owner's, worth recording
+            // (unattested callers could flood the log).
+            Ok::<_, Status>((|| -> Result<MuteReply, Status> {
             let mut notes = Vec::new();
             let by = {
                 let mut mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
@@ -2350,7 +2372,7 @@ impl Ttxd for Service {
                     None
                 } else if let Some(target) = req.pid {
                     let (name, start) = mutes
-                        .mute_process(target)
+                        .mute_process(target, judged.map(|(start, _)| start))
                         .map_err(Status::failed_precondition)?;
                     notes.push(format!("muted process {target} ({name}) for its life"));
                     Some(crate::mute::Launched::Process(target, start))
@@ -2387,9 +2409,10 @@ impl Ttxd for Service {
                 deleted,
                 notes,
             })
+            })())
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::internal(e.to_string()))??;
         match &reply {
             Ok(reply) if !reply.notes.is_empty() || !reply.deleted.is_empty() => {
                 self.audit(
@@ -2413,6 +2436,7 @@ impl Ttxd for Service {
         request: Request<SetLabelRequest>,
     ) -> Result<Response<SetLabelReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         let label = ttx_api::clean_label(&req.label).map_err(Status::invalid_argument)?;
         // Canonical, so it names one recording and never a path.
@@ -2431,7 +2455,7 @@ impl Ttxd for Service {
                         .and_then(|proxy| proxy_recording(proxy, uid, &binary, RECORDING_ID).ok())
                         == Some(id));
             if uid != 0 && !at_launch {
-                let scope = owner_history_scope(&live, uid, pid, "recordings are labelled")?;
+                let scope = owner_history_scope(&live, uid, pid, &peer, "recordings are labelled")?;
                 if !scope.keys(&data).is_some_and(|keys| keys.contains(&name)) {
                     return Err(Status::permission_denied("not a recording of yours"));
                 }
@@ -2526,19 +2550,8 @@ impl Ttxd for Service {
                 // A ttx shell run from this terminal, or from one this terminal
                 // relays, reads it as its keyboard.
                 let relays = live.all_proxies().into_iter().any(|proxy| {
-                    let Some((mut theirs, _)) = live.ctty_of(proxy) else {
-                        return false;
-                    };
-                    for _ in 0..8 {
-                        if theirs == tty {
-                            return true;
-                        }
-                        match live.outer_relays(theirs).first() {
-                            Some((outer, _)) => theirs = *outer,
-                            None => break,
-                        }
-                    }
-                    false
+                    live.ctty_of(proxy)
+                        .is_some_and(|(theirs, _)| live.shown_on(theirs, tty))
                 });
                 (
                     tty,
@@ -2931,6 +2944,8 @@ fn signed_in(
 struct Peer {
     cred: Option<tokio::net::unix::UCred>,
     pid: Option<Arc<OwnedFd>>,
+    /// The kernel knows no `SO_PEERPIDFD`: the reason `pid` is none.
+    no_pidfds: bool,
 }
 
 struct ApiSocket(UnixStream);
@@ -2951,10 +2966,13 @@ impl Connected for ApiSocket {
                 &raw mut size,
             )
         };
+        let no_pidfds =
+            result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT);
         Peer {
             cred: self.0.peer_cred().ok(),
             // SAFETY: a successful SO_PEERPIDFD returns ownership to the caller.
             pid: (result == 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })),
+            no_pidfds,
         }
     }
 }
@@ -3020,6 +3038,41 @@ fn private_producer(pid: u32) -> Result<crate::owned::PrivateOwner, Status> {
     })
 }
 
+/// The kernel's handle on the process that connected. Its pid alone may name another
+/// process by the time it is looked at.
+#[derive(Clone)]
+enum PeerPin {
+    Held(Arc<OwnedFd>),
+    /// This kernel hands out none: the pid is all there is, as before it did.
+    Unsupported,
+    /// It could not be had this time (descriptors ran out, the peer is gone already).
+    Failed,
+}
+
+impl PeerPin {
+    /// Refuse unless the process that connected is, as far as can be told, still the caller.
+    fn require_live(&self) -> Result<(), Status> {
+        match self {
+            PeerPin::Held(peer) => require_live_peer(peer),
+            PeerPin::Unsupported => Ok(()),
+            PeerPin::Failed => Err(Status::unavailable(
+                "the calling process could not be pinned: try again",
+            )),
+        }
+    }
+}
+
+/// How firmly the request's caller is held.
+fn peer_handle<T>(request: &Request<T>) -> PeerPin {
+    match request.extensions().get::<Peer>() {
+        Some(Peer { pid: Some(pid), .. }) => PeerPin::Held(Arc::clone(pid)),
+        Some(Peer {
+            no_pidfds: true, ..
+        }) => PeerPin::Unsupported,
+        _ => PeerPin::Failed,
+    }
+}
+
 /// The caller's uid and pid, from its socket credentials.
 fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
     let cred = request
@@ -3054,12 +3107,13 @@ fn owner_history_scope(
     live: &SharedLive,
     uid: u32,
     pid: u32,
+    peer: &PeerPin,
     action: &str,
 ) -> Result<HistoryScope, Status> {
     if uid == 0 {
         return Ok(HistoryScope::All);
     }
-    typed_by_hand(live, pid, action)?;
+    typed_by_hand(live, pid, peer, action)?;
     Ok(HistoryScope::Owner(uid))
 }
 
@@ -3182,6 +3236,7 @@ fn issuer_of(
     live: &SharedLive,
     uid: u32,
     pid: u32,
+    peer: &PeerPin,
     wanted: u32,
 ) -> Result<(crate::grants::Proxy, u32, String), Status> {
     if uid == 0 {
@@ -3202,7 +3257,7 @@ fn issuer_of(
         let (proxy, owner) = grant_target(Path::new("/proc"), target, None)?;
         return Ok((proxy, owner, "root".into()));
     }
-    let (own, index) = typed_by_hand(live, pid, "grants are issued")?;
+    let (own, index) = typed_by_hand(live, pid, peer, "grants are issued")?;
     let target = if wanted != 0 { wanted } else { own };
     let (proxy, owner) = grant_target(Path::new("/proc"), target, Some(uid))?;
     Ok((proxy, owner, format!("uid {uid} on pts{index}")))
@@ -3212,7 +3267,12 @@ fn issuer_of(
 /// attests strictly that the caller was typed at its keyboard as a command
 /// of the human's own (decision 19: not an agent the human started), by
 /// the same `ttx` binary the proxy runs.
-fn typed_by_hand(live: &SharedLive, pid: u32, what: &str) -> Result<(u32, i32), Status> {
+fn typed_by_hand(
+    live: &SharedLive,
+    pid: u32,
+    peer: &PeerPin,
+    what: &str,
+) -> Result<(u32, i32), Status> {
     let (own, index) = {
         let live = live
             .lock()
@@ -3238,6 +3298,8 @@ fn typed_by_hand(live: &SharedLive, pid: u32, what: &str) -> Result<(u32, i32), 
             "your terminal's proxy does not attest that you typed this command yourself",
         ));
     }
+    // The proxy vouched for a pid: it is the caller's only while the caller still lives.
+    peer.require_live()?;
     Ok((own, index))
 }
 
@@ -3289,7 +3351,18 @@ mod tests {
         request.extensions_mut().insert(Peer {
             cred: Some(cred),
             pid: None,
+            no_pidfds: false,
         });
+        assert!(
+            peer_handle(&request).require_live().is_err(),
+            "a caller that could not be pinned is not taken on its pid alone"
+        );
+        request.extensions_mut().insert(Peer {
+            cred: Some(cred),
+            pid: None,
+            no_pidfds: true,
+        });
+        assert!(peer_handle(&request).require_live().is_ok());
         let self_pid = std::process::id();
         assert_eq!(caller(&request).unwrap(), (cred.uid(), self_pid));
         assert_eq!(
@@ -3308,6 +3381,7 @@ mod tests {
         request.extensions_mut().insert(Peer {
             cred: Some(cred),
             pid: Some(Arc::clone(&handle)),
+            no_pidfds: false,
         });
         let (uid, pid, claimed) = private_peer(&request).expect("original peer");
         assert_eq!((uid, pid), (cred.uid(), self_pid));
