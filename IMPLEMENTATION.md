@@ -272,6 +272,5 @@ Spikes that produce a keeper, the log format and the harness, are written to kee
 Fleet transport, signed grants, encryption, `ttx ignore`, pipe bytes, hide
 state, global locks, and daemon network transport remain deferred. Browser
 access through a configured TLS reverse proxy is supported today. The
-[terminal stack](docs/terminal-stack-handoff.md) and
-[muxd](docs/muxd-handoff-prompt.md) handoffs are design inputs for deferred
-integration.
+terminal stack and muxd handoffs, design inputs for that deferred
+integration, were removed on 2026-11-24; git history keeps them.
