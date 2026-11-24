@@ -37,14 +37,15 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ttx_bpf::{Capture, Level};
 use ttx_bpf_event::{
-    ByteHeader, EVENT_VERSION, MetaEvent, STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_LOST_OUTPUT_BYTES,
-    STAT_META_DROP, STAT_PRIVATE_FULL, decode,
+    ByteHeader, EVENT_VERSION, MetaEvent, RingRecord, STAT_ARGS_DROP, STAT_BYTE_DROP,
+    STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, decode,
 };
 
 use live::Live;
@@ -65,6 +66,16 @@ const RETRY_RESUME: Duration = Duration::from_secs(1);
 const STOP_DRAIN: Duration = Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
+    let mut daemon = start()?;
+    while !STOP.load(Ordering::SeqCst) {
+        daemon.pass()?;
+    }
+    daemon.stop()
+}
+
+/// Open the store and the capture, close what an unclean stop left, and start the server and
+/// the background threads: everything the capture loop holds, in the order it is taken.
+fn start() -> anyhow::Result<Daemon> {
     let opts = Options::from_args().context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
          [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input] \
@@ -72,20 +83,7 @@ fn main() -> anyhow::Result<()> {
     )?;
     let data_dir = opts.data_dir;
     prepare_store(&data_dir)?;
-    // Every stream and connection is a descriptor: the soft limit (often
-    // 1024) up to the hard one, so a crowd of clients meets the caps, not
-    // a lack of descriptors (which would stop the daemon).
-    // SAFETY: getrlimit/setrlimit on a local struct.
-    unsafe {
-        let mut lim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
-            lim.rlim_cur = lim.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
-        }
-    }
+    raise_fd_limit();
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .context("read boot id")?
         .trim()
@@ -154,19 +152,13 @@ fn main() -> anyhow::Result<()> {
     let receipt_file = data_dir.join(format!("output-receipts-{boot_id}"));
     let mut recovered_kernel = None;
     if clean.is_none() && had_store {
-        let loss = recover_receipts(opts.pin_dir.as_deref(), &receipt_file, &data_dir)?;
-        let map_id = loss.kernel.map(|k| k.0);
-        let mut counted = loss.kernel.map(|k| k.1);
-        stored(&mut store, |s| {
-            s.end_unclean(loss).map(|last| counted = last)
-        })
-        .context("close recordings after an unclean stop")?;
-        recovered_kernel = map_id.zip(counted);
-        health.emit(
-            "unclean-start",
-            1,
-            "ttxd did not stop cleanly last time: what it missed meanwhile shows as gaps",
-        );
+        recovered_kernel = end_unclean_run(
+            opts.pin_dir.as_deref(),
+            &receipt_file,
+            &data_dir,
+            &mut store,
+            &health,
+        )?;
     }
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
@@ -178,7 +170,7 @@ fn main() -> anyhow::Result<()> {
         &receipt_file,
         keep_pinned_evidence,
     )?;
-    let mut privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
+    let privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
     if privacy_stopped {
         stop_recording_for_privacy(&mut settings, &mut store, &health);
     }
@@ -189,7 +181,7 @@ fn main() -> anyhow::Result<()> {
     // descriptor is, and the operator's leave.
     let able = std::fs::read_to_string("/proc/self/status")
         .is_ok_and(|status| server::holds_admin(&status));
-    let mut probe = cap.take_probe().filter(|_| able);
+    let probe = cap.take_probe().filter(|_| able);
     let (type_tx, typings) = std::sync::mpsc::channel::<server::TypeRequest>();
     if settings.input && probe.is_none() {
         eprintln!(
@@ -231,9 +223,6 @@ fn main() -> anyhow::Result<()> {
         std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
     health.record_to(audit_tx.clone());
-    // Each untracked target's relay partners, to bring back with it.
-    let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
-    let mut timed: Vec<TimedPause> = Vec::new();
     // Inherited recordings count as open from the first request.
     store.publish_open();
     let owners = cap.take_owners();
@@ -314,7 +303,7 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    let mut fds = [
+    let fds = [
         libc::pollfd {
             fd: cap.bytes().as_raw_fd(),
             events: libc::POLLIN,
@@ -334,12 +323,123 @@ fn main() -> anyhow::Result<()> {
     // daemon was away ends the bindings before any is used.
     let checkpoint_file = data_dir.join(DROP_CHECKPOINT);
     let (mut byte_drops, meta_drops, mut output_drops) =
-        seed_drops(clean, read_counters(&checkpoint_file), took_over);
+        resume_drops(&cap, &checkpoint_file, clean, took_over, recovered_kernel)?;
+    let mut receipts_ready = false;
+    if opts.pin_dir.is_some() {
+        stored(&mut store, |s| {
+            start_receipts(&mut cap, &receipt_file, s, output_drops).map(|()| receipts_ready = true)
+        })?;
+    }
+    let last_sync = Instant::now();
+    let last_flush = Instant::now();
+    // What the notices have told of so far.
+    let (told_bytes, told_meta) = (byte_drops, meta_drops);
+    account_drops(
+        &cap,
+        &mut store,
+        &mut totals,
+        &mut byte_drops,
+        &mut output_drops,
+    )?;
+    eprintln!("ttxd: {} terminals to resume", store.bindings());
+
+    Ok(Daemon {
+        run: Loop {
+            cap,
+            store,
+            live,
+            totals,
+            bad_version,
+            meta_drops,
+            untracked,
+        },
+        timed: Vec::new(),
+        groups: HashMap::new(),
+        audits,
+        observations,
+        requests,
+        mirror,
+        levels,
+        settings,
+        typings,
+        probe,
+        deleter,
+        health,
+        _pins_lock,
+        fds,
+        privacy_stopped,
+        pinned: opts.pin_dir.is_some(),
+        receipt_file,
+        clean_file,
+        checkpoint_file,
+        byte_drops,
+        output_drops,
+        checkpointed: None,
+        receipts_ready,
+        last_sync,
+        last_flush,
+        spoken: false,
+        told_bytes,
+        told_meta,
+        storage_told: None,
+    })
+}
+
+/// Raise the soft descriptor limit to the hard one.
+fn raise_fd_limit() {
+    // Every stream and connection is a descriptor: the soft limit (often
+    // 1024) up to the hard one, so a crowd of clients meets the caps, not
+    // a lack of descriptors (which would stop the daemon).
+    // SAFETY: getrlimit/setrlimit on a local struct.
+    unsafe {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+            lim.rlim_cur = lim.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
+/// Close the recordings an unclean stop left open, with what its receipts show was lost, and
+/// say so. Returns the pinned byte map's id and the output loss counted against it.
+fn end_unclean_run(
+    pin_dir: Option<&Path>,
+    receipt_file: &Path,
+    data_dir: &Path,
+    store: &mut Store,
+    health: &health::Health,
+) -> anyhow::Result<Option<(u32, u64)>> {
+    let loss = recover_receipts(pin_dir, receipt_file, data_dir)?;
+    let map_id = loss.kernel.map(|k| k.0);
+    let mut counted = loss.kernel.map(|k| k.1);
+    stored(store, |s| s.end_unclean(loss).map(|last| counted = last))
+        .context("close recordings after an unclean stop")?;
+    let recovered_kernel = map_id.zip(counted);
+    health.emit(
+        "unclean-start",
+        1,
+        "ttxd did not stop cleanly last time: what it missed meanwhile shows as gaps",
+    );
+    Ok(recovered_kernel)
+}
+
+/// The byte, metadata, and output drop counts this run continues from (see [`seed_drops`]).
+fn resume_drops(
+    cap: &Capture,
+    checkpoint_file: &Path,
+    clean: Option<(u64, u64, u64)>,
+    took_over: bool,
+    recovered_kernel: Option<(u32, u64)>,
+) -> anyhow::Result<(u64, u64, u64)> {
+    let (byte_drops, meta_drops, mut output_drops) =
+        seed_drops(clean, read_counters(checkpoint_file), took_over);
     if !took_over {
         // It counted another set's losses.
-        let _ = std::fs::remove_file(&checkpoint_file);
+        let _ = std::fs::remove_file(checkpoint_file);
     }
-    let mut checkpointed = None;
     if took_over && clean.is_none() {
         // Without a clean stop, a pinned total may include loss already
         // recorded by the previous daemon.
@@ -350,62 +450,152 @@ fn main() -> anyhow::Result<()> {
                 .context("read output drop counter")?,
         };
     }
-    let mut receipts_ready = false;
-    if opts.pin_dir.is_some() {
-        stored(&mut store, |s| {
-            start_receipts(&mut cap, &receipt_file, s, output_drops).map(|()| receipts_ready = true)
-        })?;
-    }
-    let mut last_sync = Instant::now();
-    let mut last_flush = Instant::now();
-    // Frames may be waiting in the daemon: look again soon whatever the rings say.
-    let mut spoken = false;
-    // What the notices have told of so far.
-    let (mut told_bytes, mut told_meta) = (byte_drops, meta_drops);
-    let mut storage_told: Option<Instant> = None;
-    account_drops(
-        &cap,
-        &mut store,
-        &mut totals,
-        &mut byte_drops,
-        &mut output_drops,
-    )?;
-    eprintln!("ttxd: {} terminals to resume", store.bindings());
+    Ok((byte_drops, meta_drops, output_drops))
+}
 
-    let mut run = Loop {
-        cap,
-        store,
-        live,
-        totals,
-        bad_version,
-        meta_drops,
-        untracked,
-    };
-    while !STOP.load(Ordering::SeqCst) {
-        let wait = if spoken {
+/// Everything the capture loop holds beside [`Loop`]: the server's queues, timers and relay
+/// groups, drop counts and notices, and sync clocks. Fields drop in order: the loop first, the
+/// pin lock after what was taken under it.
+struct Daemon {
+    /// The rings, store, and live model.
+    run: Loop,
+    /// Timed pauses still running.
+    timed: Vec<TimedPause>,
+    /// Each untracked target's relay partners, to bring back with it.
+    groups: HashMap<u64, Vec<(u64, i32)>>,
+    /// Markers the server and health notices want recorded.
+    audits: Receiver<ttx_frame::v1::Marker>,
+    /// Requests to watch a terminal's output live.
+    observations: Receiver<observed::Request>,
+    /// Track, untrack, and pause requests.
+    requests: Receiver<server::TrackRequest>,
+    /// The server's copy of the kernel's untracked set.
+    mirror: Arc<Mutex<HashSet<u64>>>,
+    /// Recording-level changes.
+    levels: Receiver<server::LevelRequest>,
+    /// The saved capture settings.
+    settings: Arc<Mutex<settings::Settings>>,
+    /// Keys to type into a terminal.
+    typings: Receiver<server::TypeRequest>,
+    /// The kernel's word on which terminal a descriptor is, when typing is allowed.
+    probe: Option<ttx_bpf::Probe>,
+    /// Recordings being deleted, kept out of an outage's recovery.
+    deleter: Arc<delete::Deleter>,
+    /// Notices for the operator.
+    health: Arc<health::Health>,
+    /// The pin directory, held until the daemon is gone.
+    _pins_lock: Option<PinsLock>,
+    /// The byte and metadata rings, polled for readiness.
+    fds: [libc::pollfd; 2],
+    /// Host capture stopped after a privacy mark failed.
+    privacy_stopped: bool,
+    /// Programs are pinned, so output receipts are kept.
+    pinned: bool,
+    /// Where output receipts are kept.
+    receipt_file: PathBuf,
+    /// Written at a clean stop with the drop counts.
+    clean_file: PathBuf,
+    /// Written at each sync with the drop counts whose gaps are on disk.
+    checkpoint_file: PathBuf,
+    /// The kernel's byte drop count, as accounted.
+    byte_drops: u64,
+    /// The kernel's lost output byte count, as accounted.
+    output_drops: u64,
+    /// The counts last written to the checkpoint file.
+    checkpointed: Option<(u64, u64, u64)>,
+    /// Output receipts have started.
+    receipts_ready: bool,
+    /// When the store was last synced.
+    last_sync: Instant,
+    /// When the store was last flushed.
+    last_flush: Instant,
+    /// Frames may be waiting in the daemon: look again soon whatever the rings say.
+    spoken: bool,
+    /// The byte drops the notices have told of so far.
+    told_bytes: u64,
+    /// The metadata drops the notices have told of so far.
+    told_meta: u64,
+    /// When a storage outage was last told of.
+    storage_told: Option<Instant>,
+}
+
+impl Daemon {
+    /// One pass of the capture loop: wait for the rings, answer what the server queued, drain,
+    /// account for losses, and flush and sync when due.
+    fn pass(&mut self) -> anyhow::Result<()> {
+        let ready = self.wait()?;
+        self.write_audits()?;
+        // Here, in order, so the kernel, the store and the saved settings agree.
+        self.apply_levels();
+        self.apply_tracking();
+        if self.run.meta_drops != self.told_meta {
+            self.timed.clear();
+            self.groups.clear();
+        }
+        self.end_timed_pauses()?;
+        self.run.drain()?;
+        self.notice_privacy_stop()?;
+        // Keys are typed only once everything the terminal already said is
+        // written, and one request a pass, so each one's echo is written
+        // before the next request is recorded.
+        if let Ok(req) = self.typings.try_recv() {
+            self.type_request(req)?;
+        }
+        self.follow_releases()?;
+        self.tell_drops()?;
+        self.answer_observers()?;
+        self.health.flush();
+        self.flush_and_sync(ready)?;
+        self.tell_storage();
+        Ok(())
+    }
+
+    /// Wait for either ring, briefly while frames may be waiting. Returns what poll returned.
+    fn wait(&mut self) -> anyhow::Result<i32> {
+        let wait = if self.spoken {
             FLUSH_EVERY.as_millis() as i32
         } else {
             200
         };
         // SAFETY: fds is a valid, initialised array for the call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
-        spoken |= ready > 0;
+        let ready = unsafe { libc::poll(self.fds.as_mut_ptr(), 2, wait) };
+        self.spoken |= ready > 0;
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
                 return Err(err).context("poll");
             }
         }
-        while let Ok(m) = audits.try_recv() {
-            stored(&mut run.store, |s| s.marker(&m, &mut run.totals)).context("write audit")?;
+        Ok(ready)
+    }
+
+    /// Record the queued audit markers.
+    fn write_audits(&mut self) -> anyhow::Result<()> {
+        while let Ok(m) = self.audits.try_recv() {
+            stored(&mut self.run.store, |s| s.marker(&m, &mut self.run.totals))
+                .context("write audit")?;
         }
-        // Here, in order, so the kernel, the store and the saved settings agree.
-        while let Ok(req) = levels.try_recv() {
-            let answer = apply_level(&req, &mut run.cap, &mut run.store, &run.live, &settings);
+        Ok(())
+    }
+
+    /// Apply the queued recording-level changes and answer each.
+    fn apply_levels(&mut self) {
+        while let Ok(req) = self.levels.try_recv() {
+            let answer = apply_level(
+                &req,
+                &mut self.run.cap,
+                &mut self.run.store,
+                &self.run.live,
+                &self.settings,
+            );
             let _ = req.done.send(answer.map_err(|e| format!("{e:#}")));
         }
-        while let Ok(req) = requests.try_recv() {
-            let result = run.set_tracking(&req, &mirror, &mut groups);
+    }
+
+    /// Apply the queued tracking requests, answer each, and set or end its terminal's timer.
+    fn apply_tracking(&mut self) {
+        while let Ok(req) = self.requests.try_recv() {
+            let result = self.run.set_tracking(&req, &self.mirror, &mut self.groups);
             let reply = match result {
                 Ok(r) => r,
                 Err(e) => Err(format!("{e:#}")),
@@ -416,21 +606,21 @@ fn main() -> anyhow::Result<()> {
             // is up (if it is still that terminal, and still its owner's).
             let target = match &reply {
                 Ok(changed) => changed.first().and_then(|&index| {
-                    let model = lock(&run.live).ok()?;
+                    let model = lock(&self.run.live).ok()?;
                     let ptr = model.unique(index)?;
                     Some((ptr, index, model.first_seen(ptr)))
                 }),
                 Err(_) => None,
             };
             if let Some((ptr, _, _)) = target {
-                timed.retain(|t| t.tty != ptr);
+                self.timed.retain(|t| t.tty != ptr);
             }
             if req.pause
                 && !req.tracked
                 && req.for_secs > 0
                 && let Some((ptr, index, first_seen)) = target
             {
-                timed.push(TimedPause {
+                self.timed.push(TimedPause {
                     tty: ptr,
                     index,
                     due: Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
@@ -440,15 +630,19 @@ fn main() -> anyhow::Result<()> {
             }
             let _ = req.done.send(reply);
         }
-        if run.meta_drops != told_meta {
-            timed.clear();
-            groups.clear();
-        }
-        // Timed pauses whose time is up resume, as root would ask.
+    }
+
+    /// Timed pauses whose time is up resume, as root would ask.
+    fn end_timed_pauses(&mut self) -> anyhow::Result<()> {
         let now = Instant::now();
-        let timed_evidence = run.meta_drops;
-        let due: Vec<TimedPause> = timed.iter().filter(|t| t.due <= now).copied().collect();
-        timed.retain(|t| t.due > now);
+        let timed_evidence = self.run.meta_drops;
+        let due: Vec<TimedPause> = self
+            .timed
+            .iter()
+            .filter(|t| t.due <= now)
+            .copied()
+            .collect();
+        self.timed.retain(|t| t.due > now);
         for TimedPause {
             tty: ptr,
             index,
@@ -457,12 +651,12 @@ fn main() -> anyhow::Result<()> {
             ..
         } in due
         {
-            if run.meta_drops != timed_evidence {
+            if self.run.meta_drops != timed_evidence {
                 break;
             }
             // Still that terminal, still led as the one who paused it.
             let same = {
-                let l = lock(&run.live)?;
+                let l = lock(&self.run.live)?;
                 l.unique(index) == Some(ptr)
                     && l.first_seen(ptr) == first_seen
                     && (uid == 0 || l.session_leader(ptr).and_then(live::uid_of) == Some(uid))
@@ -485,11 +679,11 @@ fn main() -> anyhow::Result<()> {
                 done,
             };
             // Its timer is gone either way: a pause that stays is said, not left silent.
-            match run.set_tracking(&req, &mirror, &mut groups) {
+            match self.run.set_tracking(&req, &self.mirror, &mut self.groups) {
                 Ok(Ok(_)) => {}
                 // Not a refusal of this terminal: its time comes again shortly.
                 Ok(Err(why)) if why == BUSY => {
-                    timed.push(TimedPause {
+                    self.timed.push(TimedPause {
                         tty: ptr,
                         index,
                         due: Instant::now() + RETRY_RESUME,
@@ -501,119 +695,134 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => eprintln!("ttxd: end a timed pause on pts{index}: {e:#}"),
             }
         }
-        run.drain()?;
-        if !privacy_stopped
-            && run
+        Ok(())
+    }
+
+    /// Stop recording, once, when the kernel has stopped host capture for privacy.
+    fn notice_privacy_stop(&mut self) -> anyhow::Result<()> {
+        if !self.privacy_stopped
+            && self
+                .run
                 .cap
                 .privacy_stopped()
                 .context("read kernel privacy stop")?
         {
-            privacy_stopped = true;
-            let mut settings = settings
+            self.privacy_stopped = true;
+            let mut settings = self
+                .settings
                 .lock()
                 .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
-            stop_recording_for_privacy(&mut settings, &mut run.store, &health);
+            stop_recording_for_privacy(&mut settings, &mut self.run.store, &self.health);
         }
-        // Keys are typed only once everything the terminal already said is
-        // written, and one request a pass, so each one's echo is written
-        // before the next request is recorded.
-        if let Ok(req) = typings.try_recv() {
-            let mut passes = 0;
-            while passes < DRAIN_PASSES && run.drain()? {
-                passes += 1;
-            }
-            let unsure = lock(&run.live).map_or(true, |model| model.uncertain_through != 0);
-            let typed = if run
-                .cap
-                .privacy_stopped()
-                .context("read kernel privacy stop")?
-            {
-                Err(server::TypeError::Refused(
-                    "host capture is stopped after a privacy mark failed".into(),
-                ))
-            } else if passes >= DRAIN_PASSES {
-                Err(server::TypeError::Refused(
-                    "capture is too busy to place the keys: nothing typed".into(),
-                ))
-            } else if unsure {
-                Err(server::TypeError::Refused(
-                    "the daemon lost track of some processes: nothing typed".into(),
-                ))
-            } else {
-                type_keys(
-                    &req,
-                    probe.as_mut(),
-                    &mut run.store,
-                    &mut run.totals,
-                    run.untracked.as_ref(),
-                )
-            };
-            let (kind, what) = match &typed {
-                Ok(queued) => (
-                    "input",
-                    format!(
-                        "{}: {queued} of {} bytes from {}",
-                        req.id,
-                        req.data.len(),
-                        req.who
-                    ),
+        Ok(())
+    }
+
+    /// Type one request's keys once the rings are drained, answer it, and note it on record.
+    fn type_request(&mut self, req: server::TypeRequest) -> anyhow::Result<()> {
+        let mut passes = 0;
+        while passes < DRAIN_PASSES && self.run.drain()? {
+            passes += 1;
+        }
+        let unsure = lock(&self.run.live).map_or(true, |model| model.uncertain_through != 0);
+        let typed = if self
+            .run
+            .cap
+            .privacy_stopped()
+            .context("read kernel privacy stop")?
+        {
+            Err(server::TypeError::Refused(
+                "host capture is stopped after a privacy mark failed".into(),
+            ))
+        } else if passes >= DRAIN_PASSES {
+            Err(server::TypeError::Refused(
+                "capture is too busy to place the keys: nothing typed".into(),
+            ))
+        } else if unsure {
+            Err(server::TypeError::Refused(
+                "the daemon lost track of some processes: nothing typed".into(),
+            ))
+        } else {
+            type_keys(
+                &req,
+                self.probe.as_mut(),
+                &mut self.run.store,
+                &mut self.run.totals,
+                self.run.untracked.as_ref(),
+            )
+        };
+        let (kind, what) = match &typed {
+            Ok(queued) => (
+                "input",
+                format!(
+                    "{}: {queued} of {} bytes from {}",
+                    req.id,
+                    req.data.len(),
+                    req.who
                 ),
-                Err(server::TypeError::Refused(why)) => (
-                    "input-refused",
+            ),
+            Err(server::TypeError::Refused(why)) => (
+                "input-refused",
+                format!("{}: {why} (from {})", req.id, req.who),
+            ),
+            Err(server::TypeError::Unrecorded(why)) => {
+                // The store may be unable to take even this: say it where it will be seen.
+                eprintln!(
+                    "ttxd: keys typed into {} for {} went unrecorded: {why}",
+                    req.id, req.who
+                );
+                (
+                    "input-unrecorded",
                     format!("{}: {why} (from {})", req.id, req.who),
-                ),
-                Err(server::TypeError::Unrecorded(why)) => {
-                    // The store may be unable to take even this: say it where it will be seen.
-                    eprintln!(
-                        "ttxd: keys typed into {} for {} went unrecorded: {why}",
-                        req.id, req.who
-                    );
-                    (
-                        "input-unrecorded",
-                        format!("{}: {why} (from {})", req.id, req.who),
-                    )
-                }
-            };
-            let note = ttx_frame::v1::Marker {
-                kind: kind.into(),
-                tty: Some(ttx_frame::v1::TtyRef {
-                    tty_ptr: req.tty,
-                    index: req.index,
-                }),
-                uid: req.uid,
-                reason: what,
-                private: false,
-            };
-            // The sender hears first: a note that cannot be written must not leave it guessing.
-            let _ = req.done.send(typed);
-            if let Err(error) = stored(&mut run.store, |s| s.marker(&note, &mut run.totals)) {
-                eprintln!("ttxd: could not note typed input: {error:#}");
+                )
             }
-            spoken = true;
+        };
+        let note = ttx_frame::v1::Marker {
+            kind: kind.into(),
+            tty: Some(ttx_frame::v1::TtyRef {
+                tty_ptr: req.tty,
+                index: req.index,
+            }),
+            uid: req.uid,
+            reason: what,
+            private: false,
+        };
+        // The sender hears first: a note that cannot be written must not leave it guessing.
+        let _ = req.done.send(typed);
+        if let Err(error) = stored(&mut self.run.store, |s| {
+            s.marker(&note, &mut self.run.totals)
+        }) {
+            eprintln!("ttxd: could not note typed input: {error:#}");
         }
-        if run.meta_drops != told_meta {
-            timed.clear();
-            run.reset_mirror(&mirror, &mut groups)?;
+        self.spoken = true;
+        Ok(())
+    }
+
+    /// Bring the mirror up to date with inherited and released terminals, and bring back the
+    /// partners a released target took dark.
+    fn follow_releases(&mut self) -> anyhow::Result<()> {
+        if self.run.meta_drops != self.told_meta {
+            self.timed.clear();
+            self.run.reset_mirror(&self.mirror, &mut self.groups)?;
         }
-        for p in run.store.take_inherited() {
-            lock_mirror(&mirror)?.insert(p);
+        for p in self.run.store.take_inherited() {
+            lock_mirror(&self.mirror)?.insert(p);
         }
         // A freed tty object's address can come back as another terminal,
         // which must not start untracked.
         // The kernel drops a released tty object from the set itself; the
         // mirror follows, and partners a released target took dark come
         // back with a marker.
-        for ptr in live_releases(&run.live)? {
-            lock_mirror(&mirror)?.remove(&ptr);
+        for ptr in live_releases(&self.run.live)? {
+            lock_mirror(&self.mirror)?.remove(&ptr);
             // Its address may come back as another's terminal: no timer and
             // no group may still name it.
-            timed.retain(|t| t.tty != ptr);
-            for partners in groups.values_mut() {
+            self.timed.retain(|t| t.tty != ptr);
+            for partners in self.groups.values_mut() {
                 partners.retain(|(p, _)| *p != ptr);
             }
-            for (p, index) in groups.remove(&ptr).unwrap_or_default() {
-                run.store.set_private(p, false);
-                if lock_mirror(&mirror)?.remove(&p) {
+            for (p, index) in self.groups.remove(&ptr).unwrap_or_default() {
+                self.run.store.set_private(p, false);
+                if lock_mirror(&self.mirror)?.remove(&p) {
                     let m = ttx_frame::v1::Marker {
                         kind: "tracked".into(),
                         tty: Some(ttx_frame::v1::TtyRef { tty_ptr: p, index }),
@@ -621,15 +830,15 @@ fn main() -> anyhow::Result<()> {
                         reason: "the terminal it relayed ended".into(),
                         private: false,
                     };
-                    stored(&mut run.store, |s| s.marker(&m, &mut run.totals))
+                    stored(&mut self.run.store, |s| s.marker(&m, &mut self.run.totals))
                         .context("write marker")?;
-                    if let Some(set) = run.untracked.as_mut()
+                    if let Some(set) = self.run.untracked.as_mut()
                         && let Err(e) = set.remove(p)
                     {
                         eprintln!("ttxd: untracked set: remove {p:#x}: {e}");
                     }
                     // Its owned spool was paused with it.
-                    let proxy = lock(&run.live)?.owner_proxy(p);
+                    let proxy = lock(&self.run.live)?.owner_proxy(p);
                     if let Some(pid) = proxy
                         && proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true)
                     {
@@ -638,16 +847,21 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Record the kernel's new drops as gaps and tell the operator of them.
+    fn tell_drops(&mut self) -> anyhow::Result<()> {
         account_drops(
-            &run.cap,
-            &mut run.store,
-            &mut run.totals,
-            &mut byte_drops,
-            &mut output_drops,
+            &self.run.cap,
+            &mut self.run.store,
+            &mut self.run.totals,
+            &mut self.byte_drops,
+            &mut self.output_drops,
         )?;
-        if byte_drops > told_bytes {
-            let n = byte_drops - told_bytes;
-            health.emit(
+        if self.byte_drops > self.told_bytes {
+            let n = self.byte_drops - self.told_bytes;
+            self.health.emit(
                 "byte-drop",
                 n,
                 &format!(
@@ -655,45 +869,60 @@ fn main() -> anyhow::Result<()> {
                 ),
             );
         }
-        if run.meta_drops > told_meta {
-            let n = run.meta_drops - told_meta;
-            health.emit(
+        if self.run.meta_drops > self.told_meta {
+            let n = self.run.meta_drops - self.told_meta;
+            self.health.emit(
                 "meta-drop",
                 n,
                 &format!("{n} process events were lost (terminals open then end there)"),
             );
         }
-        (told_bytes, told_meta) = (byte_drops, run.meta_drops);
-        for req in observations.try_iter().take(server::LIVE_STREAMS) {
+        (self.told_bytes, self.told_meta) = (self.byte_drops, self.run.meta_drops);
+        Ok(())
+    }
+
+    /// Answer the queued requests to watch a terminal's output.
+    fn answer_observers(&mut self) -> anyhow::Result<()> {
+        for req in self.observations.try_iter().take(server::LIVE_STREAMS) {
             if req.done.is_closed() {
                 continue;
             }
-            let caller_tty = lock(&run.live)?.ctty_of(req.pid).map(|(ptr, _)| ptr);
-            let _ = req.done.send(run.store.subscribe_observed(
+            let caller_tty = lock(&self.run.live)?.ctty_of(req.pid).map(|(ptr, _)| ptr);
+            let _ = req.done.send(self.run.store.subscribe_observed(
                 req.id,
                 caller_tty,
-                run.untracked.as_ref(),
-                (byte_drops, output_drops),
+                self.run.untracked.as_ref(),
+                (self.byte_drops, self.output_drops),
             ));
         }
-        health.flush();
+        Ok(())
+    }
+
+    /// Flush the segments when frames wait, and each second sync them, or try to end a
+    /// storage outage.
+    fn flush_and_sync(&mut self, ready: i32) -> anyhow::Result<()> {
         // An outage is ended by the sync below; a flush then would only count false losses.
-        if spoken && last_flush.elapsed() >= FLUSH_EVERY && !run.store.in_outage() {
-            stored(&mut run.store, Store::flush).context("flush segments")?;
-            last_flush = Instant::now();
-            spoken = ready > 0;
+        if self.spoken && self.last_flush.elapsed() >= FLUSH_EVERY && !self.run.store.in_outage() {
+            stored(&mut self.run.store, Store::flush).context("flush segments")?;
+            self.last_flush = Instant::now();
+            self.spoken = ready > 0;
         }
-        if last_sync.elapsed() >= SYNC_EVERY {
-            if run.store.in_outage() {
-                match recover_store(&mut run.store, &mut run.totals, &deleter) {
+        if self.last_sync.elapsed() >= SYNC_EVERY {
+            if self.run.store.in_outage() {
+                match recover_store(&mut self.run.store, &mut self.run.totals, &self.deleter) {
                     Ok(Some(lost)) => {
-                        if opts.pin_dir.is_some() && !receipts_ready {
-                            stored(&mut run.store, |s| {
-                                start_receipts(&mut run.cap, &receipt_file, s, output_drops)
-                                    .map(|()| receipts_ready = true)
+                        if self.pinned && !self.receipts_ready {
+                            stored(&mut self.run.store, |s| {
+                                start_receipts(
+                                    &mut self.run.cap,
+                                    &self.receipt_file,
+                                    s,
+                                    self.output_drops,
+                                )
+                                .map(|()| self.receipts_ready = true)
                             })?;
                         }
-                        health.emit(
+                        self.health.emit(
                             "storage-recovered",
                             1,
                             &format!(
@@ -701,106 +930,124 @@ fn main() -> anyhow::Result<()> {
                                  the record"
                             ),
                         );
-                        storage_told = None;
+                        self.storage_told = None;
                     }
                     Ok(None) => {}
                     Err(e) if store::storage_trouble(&e) => {}
                     Err(e) => return Err(e).context("end the storage outage"),
                 }
             } else {
-                stored(&mut run.store, Store::sync).context("sync segments")?;
+                stored(&mut self.run.store, Store::sync).context("sync segments")?;
                 // The gaps for these counts are on disk: a kill from here on does not
                 // report them again.
-                let counts = (byte_drops, run.meta_drops, output_drops);
-                if !run.store.in_outage() && checkpointed != Some(counts) {
+                let counts = (self.byte_drops, self.run.meta_drops, self.output_drops);
+                if !self.run.store.in_outage() && self.checkpointed != Some(counts) {
                     match std::fs::write(
-                        &checkpoint_file,
+                        &self.checkpoint_file,
                         format!("{} {} {}", counts.0, counts.1, counts.2),
                     ) {
-                        Ok(()) => checkpointed = Some(counts),
+                        Ok(()) => self.checkpointed = Some(counts),
                         Err(error) => {
-                            eprintln!("ttxd: write {}: {error}", checkpoint_file.display())
+                            eprintln!("ttxd: write {}: {error}", self.checkpoint_file.display())
                         }
                     }
                 }
             }
-            last_sync = Instant::now();
+            self.last_sync = Instant::now();
         }
-        // Told when it starts, and again every ten minutes it lasts.
-        if run.store.in_outage() && storage_told.is_none_or(|t| t.elapsed() >= STORAGE_RETELL) {
-            health.emit(
+        Ok(())
+    }
+
+    /// Tell of a storage outage when it starts, and again every ten minutes it lasts.
+    fn tell_storage(&mut self) {
+        if self.run.store.in_outage()
+            && self
+                .storage_told
+                .is_none_or(|t| t.elapsed() >= STORAGE_RETELL)
+        {
+            self.health.emit(
                 "storage-failing",
                 1,
                 "the store's disk is full or failing: nothing is recorded until it has room",
             );
-            storage_told = Some(Instant::now());
+            self.storage_told = Some(Instant::now());
         }
     }
-    run.store.cut_all_observed("the capture daemon stopped");
-    let mut pipe_tail = None;
-    // Pinned programs keep producing: a stop does not wait out a flood.
-    let stop_by = Instant::now() + STOP_DRAIN;
-    let mut cut_short = false;
-    while pipe_tail.is_none_or(|(_, deadline)| Instant::now() < deadline) {
-        if run.drain()? {
-            if Instant::now() < stop_by {
-                continue;
+
+    /// Drain what the rings hold, within [`STOP_DRAIN`], sync, and write the clean-stop counts
+    /// unless the store is failing or capture was cut short.
+    fn stop(mut self) -> anyhow::Result<()> {
+        self.run
+            .store
+            .cut_all_observed("the capture daemon stopped");
+        let mut pipe_tail = None;
+        // Pinned programs keep producing: a stop does not wait out a flood.
+        let stop_by = Instant::now() + STOP_DRAIN;
+        let mut cut_short = false;
+        while pipe_tail.is_none_or(|(_, deadline)| Instant::now() < deadline) {
+            if self.run.drain()? {
+                if Instant::now() < stop_by {
+                    continue;
+                }
+                // Events still held or unread go unwritten: the next start must not trust
+                // a replay that lacks them.
+                cut_short = true;
+                break;
             }
-            // Events still held or unread go unwritten: the next start must not trust
-            // a replay that lacks them.
-            cut_short = true;
-            break;
+            let Some(positions) = self.run.store.out_positions.as_ref() else {
+                break;
+            };
+            // Give queued pipe ends a bounded chance to clear busy argument
+            // reservations. Pinned hooks may keep producing after this snapshot.
+            let (target, _) = *pipe_tail
+                .get_or_insert_with(|| (positions.producer.read(), Instant::now() + FLUSH_EVERY));
+            if positions.consumer.read() >= target {
+                break;
+            }
+            std::thread::yield_now();
         }
-        let Some(positions) = run.store.out_positions.as_ref() else {
-            break;
-        };
-        // Give queued pipe ends a bounded chance to clear busy argument
-        // reservations. Pinned hooks may keep producing after this snapshot.
-        let (target, _) = *pipe_tail
-            .get_or_insert_with(|| (positions.producer.read(), Instant::now() + FLUSH_EVERY));
-        if positions.consumer.read() >= target {
-            break;
+        account_drops(
+            &self.run.cap,
+            &mut self.run.store,
+            &mut self.run.totals,
+            &mut self.byte_drops,
+            &mut self.output_drops,
+        )?;
+        if let Some(piped) = self.run.store.runs.piped.as_mut() {
+            piped.stop(health::unix_ns());
         }
-        std::thread::yield_now();
+        stored(&mut self.run.store, Store::sync).context("final sync")?;
+        // A stop in an outage is not clean: the next start must not trust a
+        // replay whose gap and releases never reached the disk.
+        if self.run.store.in_outage() {
+            let _ = recover_store(&mut self.run.store, &mut self.run.totals, &self.deleter);
+        }
+        if self.run.store.in_outage() {
+            eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
+        } else if cut_short {
+            eprintln!("ttxd: stopped with capture still busy: the next start trusts no binding");
+        } else {
+            std::fs::write(
+                &self.clean_file,
+                format!(
+                    "{} {} {}",
+                    self.byte_drops, self.run.meta_drops, self.output_drops
+                ),
+            )
+            .with_context(|| format!("write {}", self.clean_file.display()))?;
+        }
+        eprintln!(
+            "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
+            self.run.totals.frames,
+            self.run.totals.terminals_seen,
+            self.run.totals.terminals_resumed,
+            self.run.totals.skipped,
+            self.byte_drops,
+            self.run.meta_drops,
+            self.run.bad_version
+        );
+        Ok(())
     }
-    account_drops(
-        &run.cap,
-        &mut run.store,
-        &mut run.totals,
-        &mut byte_drops,
-        &mut output_drops,
-    )?;
-    if let Some(piped) = run.store.runs.piped.as_mut() {
-        piped.stop(health::unix_ns());
-    }
-    stored(&mut run.store, Store::sync).context("final sync")?;
-    // A stop in an outage is not clean: the next start must not trust a
-    // replay whose gap and releases never reached the disk.
-    if run.store.in_outage() {
-        let _ = recover_store(&mut run.store, &mut run.totals, &deleter);
-    }
-    if run.store.in_outage() {
-        eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
-    } else if cut_short {
-        eprintln!("ttxd: stopped with capture still busy: the next start trusts no binding");
-    } else {
-        std::fs::write(
-            &clean_file,
-            format!("{byte_drops} {} {output_drops}", run.meta_drops),
-        )
-        .with_context(|| format!("write {}", clean_file.display()))?;
-    }
-    eprintln!(
-        "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
-        run.totals.frames,
-        run.totals.terminals_seen,
-        run.totals.terminals_resumed,
-        run.totals.skipped,
-        byte_drops,
-        run.meta_drops,
-        run.bad_version
-    );
-    Ok(())
 }
 
 /// Ensure recordings never start in a store readable by other users.
@@ -835,6 +1082,62 @@ fn drain(
     // A release that preceded a byte no newer than this cutoff has already
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
+    account_meta_loss(cap, store, &mut live, totals, meta_drops, untracked)?;
+    store.args_lost([
+        cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
+        cap.stat(STAT_PRIVATE_FULL)
+            .context("read private mark counter")?,
+    ]);
+    if !hold_meta(cap, store, &mut live, totals, bad_version)? {
+        store.publish_open();
+        return Ok(true);
+    }
+    // Where the output ring stands before the arguments are read.
+    if store.out_positions.is_none()
+        && let Some(ring) = cap.out()
+    {
+        store.out_positions = Some(receipts::RingPositions::map(ring.as_raw_fd())?);
+    }
+    let out_target = store
+        .out_positions
+        .as_ref()
+        .map(|positions| positions.producer.read());
+    let args_caught_up = read_args(cap, store, &live, totals, bad_version)?;
+    darken_muted(cap, store)?;
+    let bytes_pending = write_bytes(cap, store, &mut live, totals, bad_version, frontier)?;
+    // The byte ring is empty up to the frontier: the events held are
+    // before every byte still to come.
+    if !bytes_pending {
+        while live.held.front().is_some_and(|ev| ev.ts_ns < frontier) {
+            if let Some(ev) = live.held.pop_front() {
+                apply_meta(&ev, store, &mut live, totals)?;
+            }
+        }
+    }
+    store.publish_open();
+    deliver_observed(cap, store)?;
+    let terminal_work_pending = bytes_pending || !live.held.is_empty();
+    // Let API readers see the completed terminal model while pipe writes run.
+    drop(live);
+    // Service terminal writes before pipe output. Keep the bounded pipe pass
+    // so queued end records can report their exact trailing gaps.
+    // The snapshot and argument budget keep output behind its command metadata.
+    if args_caught_up && let Some(target) = out_target {
+        write_pipe_output(cap, store, totals, bad_version, target);
+    }
+    Ok(terminal_work_pending)
+}
+
+/// Turn a rise in the kernel's metadata loss counter into a gap, after which the live model
+/// trusts nothing older and the untracked set is marked dark afresh.
+fn account_meta_loss(
+    cap: &Capture,
+    store: &mut Store,
+    live: &mut Live,
+    totals: &mut Written,
+    meta_drops: &mut u64,
+    untracked: Option<&ttx_bpf::Untracked>,
+) -> anyhow::Result<()> {
     let meta = cap.stat(STAT_META_DROP).context("read meta drop counter")?;
     if meta > *meta_drops {
         let through = monotonic_ns();
@@ -845,11 +1148,18 @@ fn drain(
         }
         *meta_drops = meta;
     }
-    store.args_lost([
-        cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
-        cap.stat(STAT_PRIVATE_FULL)
-            .context("read private mark counter")?,
-    ]);
+    Ok(())
+}
+
+/// Hold the metadata ring's process events, up to its producer as it stood on entry. False
+/// when a busy reservation stopped the read short of it.
+fn hold_meta(
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &mut Live,
+    totals: &mut Written,
+    bad_version: &mut u64,
+) -> anyhow::Result<bool> {
     if store.meta_positions.is_none() {
         store.meta_positions = Some(receipts::RingPositions::map(cap.meta().as_raw_fd())?);
     }
@@ -885,20 +1195,18 @@ fn drain(
     // to reach the fixed producer snapshot, regardless of newer arrivals.
     let metadata_ready = meta_positions.consumer.read() >= target;
     store.meta_positions = Some(meta_positions);
-    if !metadata_ready {
-        store.publish_open();
-        return Ok(true);
-    }
-    // Where the output ring stands before the arguments are read.
-    if store.out_positions.is_none()
-        && let Some(ring) = cap.out()
-    {
-        store.out_positions = Some(receipts::RingPositions::map(ring.as_raw_fd())?);
-    }
-    let out_target = store
-        .out_positions
-        .as_ref()
-        .map(|positions| positions.producer.read());
+    Ok(metadata_ready)
+}
+
+/// Record what commands were started with, for their launchers' runs, in the order they came.
+/// False when a busy reservation stopped the read short of the producer.
+fn read_args(
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &Live,
+    totals: &mut Written,
+    bad_version: &mut u64,
+) -> anyhow::Result<bool> {
     if store.args_positions.is_none()
         && let Some(ring) = cap.args()
     {
@@ -908,24 +1216,19 @@ fn drain(
     let args_target = args_positions
         .as_ref()
         .map(|positions| (positions, positions.producer.read()));
-    // What commands were started with, for their launchers' runs, in the order they came.
     let mut budget = DRAIN_BUDGET;
     while budget > 0
         && args_target.is_some_and(|(positions, target)| positions.consumer.read() < target)
         && let Some(item) = cap.args().and_then(|ring| ring.next())
     {
         budget -= 1;
-        let Some(h) = decode::<ttx_bpf_event::ArgsHeader>(&item) else {
-            totals.skipped += 1;
-            continue;
-        };
-        if h.version != ttx_bpf_event::ARGS_VERSION {
-            *bad_version += 1;
-            continue;
-        }
-        let start = size_of::<ttx_bpf_event::ArgsHeader>();
-        let Some(area) = item.get(start..start + h.len as usize) else {
-            totals.skipped += 1;
+        let Some((h, area)) = header_and_payload::<ttx_bpf_event::ArgsHeader>(
+            &item,
+            ttx_bpf_event::ARGS_VERSION,
+            |h| (h.version, h.len),
+            totals,
+            bad_version,
+        ) else {
             continue;
         };
         if h.ts_ns > live.uncertain_through {
@@ -941,7 +1244,11 @@ fn drain(
     let args_caught_up =
         args_target.is_none_or(|(positions, target)| positions.consumer.read() >= target);
     store.args_positions = args_positions;
-    // Muted commands, and the processes muted, marked dark: what they start is not read.
+    Ok(args_caught_up)
+}
+
+/// Muted commands, and the processes muted, marked dark: what they start is not read.
+fn darken_muted(cap: &mut Capture, store: &Store) -> anyhow::Result<()> {
     if let Some(mutes) = &store.runs.mutes {
         let dark = std::mem::take(
             &mut mutes
@@ -958,6 +1265,19 @@ fn drain(
             }
         }
     }
+    Ok(())
+}
+
+/// Write the byte ring's terminal writes older than `frontier`, with the held process events
+/// before each. Returns whether bytes remain for another pass.
+fn write_bytes(
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &mut Live,
+    totals: &mut Written,
+    bad_version: &mut u64,
+    frontier: u64,
+) -> anyhow::Result<bool> {
     live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
     let observing = store.observed_drop_cursor().is_some();
     let mut budget = if observing {
@@ -971,18 +1291,13 @@ fn drain(
         && let Some(item) = ring.next()
     {
         budget -= 1;
-        let Some(h) = decode::<ByteHeader>(&item) else {
-            totals.skipped += 1;
-            continue;
-        };
-        if h.version != EVENT_VERSION {
-            *bad_version += 1;
-            continue;
-        }
-        let start = size_of::<ByteHeader>();
-        let end = start + h.len as usize;
-        let Some(data) = item.get(start..end) else {
-            totals.skipped += 1;
+        let Some((h, data)) = header_and_payload::<ByteHeader>(
+            &item,
+            EVENT_VERSION,
+            |h| (h.version, h.len),
+            totals,
+            bad_version,
+        ) else {
             continue;
         };
         let uncertain = h.ts_ns <= live.uncertain_through;
@@ -999,24 +1314,18 @@ fn drain(
                 Ok(())
             }
         } else {
-            write_byte(&h, data, store, &mut live, totals)
+            write_byte(&h, data, store, live, totals)
         };
         if let Err(error) = result {
             std::mem::forget(item);
             return Err(error);
         }
     }
-    let bytes_pending = deferred || ring_pending(ring.as_raw_fd())?;
-    // The byte ring is empty up to the frontier: the events held are
-    // before every byte still to come.
-    if !bytes_pending {
-        while live.held.front().is_some_and(|ev| ev.ts_ns < frontier) {
-            if let Some(ev) = live.held.pop_front() {
-                apply_meta(&ev, store, &mut live, totals)?;
-            }
-        }
-    }
-    store.publish_open();
+    Ok(deferred || ring_pending(ring.as_raw_fd())?)
+}
+
+/// Deliver this pass's output to its observers, or cut them all if the kernel lost bytes.
+fn deliver_observed(cap: &Capture, store: &mut Store) -> anyhow::Result<()> {
     if let Some((byte_drops, output_drops)) = store.observed_drop_cursor() {
         // A lost write in this batch must not be followed by delivered output.
         let lost = cap
@@ -1033,38 +1342,62 @@ fn drain(
             store.publish_observed();
         }
     }
-    let terminal_work_pending = bytes_pending || !live.held.is_empty();
-    // Let API readers see the completed terminal model while pipe writes run.
-    drop(live);
-    // Service terminal writes before pipe output. Keep the bounded pipe pass
-    // so queued end records can report their exact trailing gaps.
-    // The snapshot and argument budget keep output behind its command metadata.
-    if args_caught_up && let Some(target) = out_target {
-        let mut budget = DRAIN_BUDGET;
-        let positions = store.out_positions.take().expect("output cursors");
-        while budget > 0
-            && positions.consumer.read() < target
-            && let Some(item) = cap.out().and_then(|ring| ring.next())
-        {
-            budget -= 1;
-            let Some(h) = decode::<ttx_bpf_event::OutHeader>(&item) else {
-                totals.skipped += 1;
-                continue;
-            };
-            if h.version != ttx_bpf_event::OUT_VERSION {
-                *bad_version += 1;
-                continue;
-            }
-            let start = size_of::<ttx_bpf_event::OutHeader>();
-            let Some(data) = item.get(start..start + h.len as usize) else {
-                totals.skipped += 1;
-                continue;
-            };
-            store.out(&h, data);
-        }
-        store.out_positions = Some(positions);
+    Ok(())
+}
+
+/// Write the output ring's pipe output up to `target`, its producer before the arguments were read.
+fn write_pipe_output(
+    cap: &mut Capture,
+    store: &mut Store,
+    totals: &mut Written,
+    bad_version: &mut u64,
+    target: u64,
+) {
+    let mut budget = DRAIN_BUDGET;
+    let positions = store.out_positions.take().expect("output cursors");
+    while budget > 0
+        && positions.consumer.read() < target
+        && let Some(item) = cap.out().and_then(|ring| ring.next())
+    {
+        budget -= 1;
+        let Some((h, data)) = header_and_payload::<ttx_bpf_event::OutHeader>(
+            &item,
+            ttx_bpf_event::OUT_VERSION,
+            |h| (h.version, h.len),
+            totals,
+            bad_version,
+        ) else {
+            continue;
+        };
+        store.out(&h, data);
     }
-    Ok(terminal_work_pending)
+    store.out_positions = Some(positions);
+}
+
+/// A ring item's header and the payload after it. An item too short for either counts as
+/// skipped, and one of another `version` as a bad version.
+fn header_and_payload<'a, H: RingRecord>(
+    item: &'a [u8],
+    version: u32,
+    fields: impl FnOnce(&H) -> (u32, u32),
+    totals: &mut Written,
+    bad_version: &mut u64,
+) -> Option<(H, &'a [u8])> {
+    let Some(h) = decode::<H>(item) else {
+        totals.skipped += 1;
+        return None;
+    };
+    let (v, len) = fields(&h);
+    if v != version {
+        *bad_version += 1;
+        return None;
+    }
+    let start = size_of::<H>();
+    let Some(payload) = item.get(start..start + len as usize) else {
+        totals.skipped += 1;
+        return None;
+    };
+    Some((h, payload))
 }
 
 fn ring_pending(fd: std::os::fd::RawFd) -> anyhow::Result<bool> {
