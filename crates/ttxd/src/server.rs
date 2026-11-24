@@ -2633,7 +2633,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         require_root(
             uid,
-            "typing through the daemon is root's; in a ttx shell use `ttx submit --raw` with a w grant",
+            "typing through the daemon is root's; in a ttx shell use `ttx agent submit --raw` with a w grant",
         )?;
         let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {

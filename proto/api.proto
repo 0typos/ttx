@@ -62,7 +62,7 @@ service Ttxd {
   rpc ReleaseLock(ReleaseLockRequest) returns (ReleaseLockReply);
   rpc PreemptLock(PreemptLockRequest) returns (LockReply);
   // Capture-health notices (gaps, an unclean start, the indexer failing,
-  // retention past its hard limit), for `ttx notify`: kinds and counts,
+  // retention past its hard limit), for `ttx capture notify`: kinds and counts,
   // never a terminal or a uid, so open to every uid without a grant (an
   // exception to the API's grant rule, recorded in IMPLEMENTATION.md).
   // The notices after `after_seq` of run `run` (all of this run's on

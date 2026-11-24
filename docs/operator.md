@@ -169,7 +169,7 @@ features.
 Run `sudo ttx store status` to see the effective retention targets, the last
 retention sweep's raw and derived-text totals, and free space on the store
 filesystem. The sweep runs about once a minute. Unavailable measurements
-are reported as `null`.
+are shown as `-`; `--json` prints every field for scripts, with them as `null`.
 
 | Daemon option | Default | What it controls |
 |---|---|---|
@@ -208,7 +208,7 @@ it runs. An age never takes text the indexer has not logged, the newest
 segment of a recording that may still grow, a run still being written, or
 output not yet finished or indexed. Kept output counts against the pipes
 cap and age, beside its own `--output-cap`; it does not count against the
-raw cap, so `pipes_bytes` in `ttx store status` is the runs' share of
+raw cap, so `pipes_bytes` in `ttx store status --json` is the runs' share of
 `raw_bytes`, and the pipes cap is measured against that plus
 `output_bytes`. Without an indexer (`--no-indexer`) no text is logged and
 ages take only observed copies a `ttx shell` also saved; the daemon warns
@@ -389,7 +389,7 @@ session; a shell that ran with no dashboard open keeps them apart.
 
 Root can type into a running `ttx shell` through the daemon:
 `sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,
-and `\e`, `\t`, `\xNN` work as in `ttx submit --raw`), one line at a
+and `\e`, `\t`, `\xNN` work as in `ttx agent submit --raw`), one line at a
 time. The shell's own proxy does the typing, by its own rules: it waits
 for the keyboard to be quiet, refuses while the terminal reads a line
 without echo (a `sudo` password; programs that read keys raw, such as a
@@ -423,7 +423,7 @@ To hand a terminal to an agent or another user, make it a `ttx shell`
 and grant that: `sudo ttx send --wrap pts7` starts one in the terminal's
 shell, and a grant issued for it (`ttx grant issue`, typed there, or by root
 with `--proxy`) lets its holder type through the shell's own rules with
-`ttx submit`. There is no grant for typing straight into an ordinary
+`ttx agent submit`. There is no grant for typing straight into an ordinary
 terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
 
@@ -762,7 +762,7 @@ no input. Terminal echo can appear in the output. Pausing capture or detecting
 kernel drops ends the stream with an error. After resuming, use `ttx tree`
 again before attaching. An observed recording can be followed live by root.
 
-By default `ttx shell`, `ttx exec`, and `ttx shell --agent` keep local spool
+By default `ttx shell`, `ttx exec`, and `ttx agent shell` keep local spool
 files anonymous until the daemon saves them. If the daemon is down when a
 command ends, the proxy restores the terminal and waits to finish saving.
 During that wait, Ctrl-C discards the uncommitted data. To save ordinary
@@ -775,7 +775,7 @@ exits before confirming completion, the daemon issues a health notice and
 whole-recording exports show an interruption marker. The retention sweep
 checks for exits when a watch is unavailable.
 
-Run `ttx notify` for capture-health notices. With a live `TTX_GRANT` set, it
+Run `ttx capture notify` for capture-health notices. With a live `TTX_GRANT` set, it
 also reports when preemption bars that grant from taking another lock.
 
 `ttxd` creates its store with mode `0700`. An existing `--data-dir` must be

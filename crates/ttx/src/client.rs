@@ -193,7 +193,7 @@ fn set_label(
 /// the daemon would refuse it.
 pub(crate) fn launch_label(label: &str) -> anyhow::Result<String> {
     let label = ttx_api::clean_label(label).map_err(|why| anyhow::anyhow!("{why}"))?;
-    // A name that reads as an option is a slip: `ttx shell --label --agent`.
+    // A name that reads as an option is a slip: `ttx shell --label=-v`.
     anyhow::ensure!(
         !label.is_empty() && !label.starts_with('-'),
         "usage: ttx shell --label NAME [command...]"
@@ -224,12 +224,105 @@ pub(crate) fn label_at_launch(recording: String, label: String) {
 }
 
 /// Print effective retention targets and the daemon's last storage sample.
-pub fn storage() -> anyhow::Result<()> {
+pub fn storage(json: bool) -> anyhow::Result<()> {
     let storage = with_daemon(async |mut client| {
         Ok(client.get_storage(GetStorageRequest {}).await?.into_inner())
     })?;
-    println!("{}", serde_json::to_string_pretty(&storage_json(storage))?);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&storage_json(storage))?);
+    } else {
+        print!("{}", storage_text(&storage));
+    }
     Ok(())
+}
+
+/// `ttx store status` for a person: what each kind holds against its limits. Unknown is
+/// `-` (the daemon has not sampled yet); a limit of zero is `none`.
+fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
+    let or_dash = |v: &str| {
+        if v.is_empty() {
+            "-".to_owned()
+        } else {
+            clean(v)
+        }
+    };
+    let used = |n: Option<u64>| n.map_or_else(|| "-".to_owned(), human);
+    let limit = |n: u64| if n == 0 { "none".to_owned() } else { human(n) };
+    let age = |secs: u64| match secs {
+        0 => "none".to_owned(),
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    };
+    let mut text = format!(
+        "data {}  level {}  typing {}  indexer {}\n{:<8} {:>10} {:>10}  MAX AGE\n",
+        or_dash(&s.data_dir),
+        or_dash(&s.level),
+        if s.input { "on" } else { "off" },
+        or_dash(s.indexer.as_deref().unwrap_or_default()),
+        "",
+        "USED",
+        "CAP",
+    );
+    for (kind, bytes, cap, max_age) in [
+        (
+            "shells",
+            s.shells_bytes,
+            s.shells_cap_bytes,
+            s.shells_max_age_secs,
+        ),
+        ("ptys", s.ptys_bytes, s.ptys_cap_bytes, s.ptys_max_age_secs),
+        (
+            "pipes",
+            s.pipes_bytes,
+            s.pipes_cap_bytes,
+            s.pipes_max_age_secs,
+        ),
+    ] {
+        text += &format!(
+            "{kind:<8} {:>10} {:>10}  {}\n",
+            used(bytes),
+            limit(cap),
+            age(max_age)
+        );
+    }
+    text += &format!(
+        "{:<8} {:>10} {:>10}\n{:<8} {:>10} {:>10}\n{:<8} {:>10} {:>10}",
+        "raw",
+        used(s.raw_bytes),
+        limit(s.raw_cap_bytes),
+        "text",
+        used(s.text_bytes),
+        limit(s.text_cap_bytes),
+        "output",
+        used(s.output_bytes),
+        limit(s.output_cap_bytes),
+    );
+    if s.output_max_bytes > 0 {
+        text += &format!("  ({} kept per destination)", human(s.output_max_bytes));
+    }
+    text += &format!(
+        "\nfilesystem {} free of {}\n",
+        used(s.filesystem_available_bytes),
+        used(s.filesystem_total_bytes)
+    );
+    text
+}
+
+/// Bytes in binary units, one decimal past a KiB.
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut n = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while n >= 1024.0 && unit < UNITS.len() - 1 {
+        n /= 1024.0;
+        unit += 1;
+    }
+    format!("{n:.1} {}", UNITS[unit])
 }
 
 /// Use decimal strings so a browser can round-trip any u64 cap exactly.
@@ -1214,6 +1307,58 @@ mod tests {
 
     use super::*;
     use crate::cli::{Cli, Command};
+
+    #[test]
+    fn store_status_reads_as_a_table_with_unknowns_dashed() {
+        const G: u64 = 1 << 30;
+        let sampled = ttx_api::v1::StorageStatus {
+            data_dir: "/var/lib/ttx".into(),
+            level: "pipes".into(),
+            input: true,
+            indexer: Some("/usr/bin/ttx".into()),
+            raw_cap_bytes: 8 * G,
+            raw_bytes: Some(3 * G + G / 2),
+            text_cap_bytes: G,
+            text_bytes: Some(12_345_678),
+            output_max_bytes: 64 << 10,
+            output_cap_bytes: 2 * G,
+            output_bytes: Some(512),
+            shells_cap_bytes: 4 * G,
+            shells_max_age_secs: 30 * 86_400,
+            shells_bytes: Some(G),
+            ptys_max_age_secs: 12 * 3600,
+            ptys_bytes: Some(1536),
+            pipes_cap_bytes: G,
+            pipes_max_age_secs: 90,
+            filesystem_available_bytes: Some(120 * G),
+            filesystem_total_bytes: Some(500 * G),
+            ..Default::default()
+        };
+        assert_eq!(
+            storage_text(&sampled),
+            "data /var/lib/ttx  level pipes  typing on  indexer /usr/bin/ttx\n\
+             \x20              USED        CAP  MAX AGE\n\
+             shells      1.0 GiB    4.0 GiB  30d\n\
+             ptys        1.5 KiB       none  12h\n\
+             pipes             -    1.0 GiB  90s\n\
+             raw         3.5 GiB    8.0 GiB\n\
+             text       11.8 MiB    1.0 GiB\n\
+             output        512 B    2.0 GiB  (64.0 KiB kept per destination)\n\
+             filesystem 120.0 GiB free of 500.0 GiB\n"
+        );
+        assert_eq!(
+            storage_text(&ttx_api::v1::StorageStatus::default()),
+            "data -  level -  typing off  indexer -\n\
+             \x20              USED        CAP  MAX AGE\n\
+             shells            -       none  none\n\
+             ptys              -       none  none\n\
+             pipes             -       none  none\n\
+             raw               -       none\n\
+             text              -       none\n\
+             output            -       none\n\
+             filesystem - free of -\n"
+        );
+    }
 
     #[test]
     fn an_option_after_the_terminal_is_never_typed() {

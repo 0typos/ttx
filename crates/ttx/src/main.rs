@@ -33,7 +33,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use clap::Parser;
-use cli::{Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Store};
+use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Store};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -42,10 +42,11 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<OsString> = std::env::args_os().collect();
     // A terminal opened inside a private one would be tracked, and a
     // nested proxy would keep a spool.
-    if args
-        .get(1)
-        .is_some_and(|a| a == "shell" || a == "private" || a == "exec")
-        && std::env::var_os("TTX_PRIVATE").is_some()
+    let word = |i: usize| args.get(i).and_then(|a| a.to_str());
+    if matches!(
+        (word(1), word(2)),
+        (Some("shell" | "private" | "exec"), _) | (Some("agent"), Some("shell"))
+    ) && std::env::var_os("TTX_PRIVATE").is_some()
     {
         anyhow::bail!(
             "this is a private terminal: leave it to start a recorded or another private one"
@@ -67,16 +68,14 @@ fn main() -> anyhow::Result<()> {
 fn dispatch(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Shell {
-            agent: true, grant, ..
-        } => std::process::exit(agent::run(grant.as_deref())?),
-        Command::Shell {
             label: Some(label),
             command,
-            ..
         } => std::process::exit(shell::run_labelled(&label, &command)?),
-        Command::Shell { command, .. } | Command::Exec { command } => {
-            std::process::exit(shell::run(&command)?)
+        Command::Shell {
+            label: None,
+            command,
         }
+        | Command::Exec { command } => std::process::exit(shell::run(&command)?),
         Command::Private { command } => std::process::exit(shell::private(&command)?),
         Command::PrivateChild(Raw { args }) => private_child(&args),
         Command::Indexd(Raw { args }) => indexd::run(&args),
@@ -86,7 +85,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::ExportChild(Raw { args }) => export::export_child(&args),
         Command::ExportCommandChild(Raw { args }) => export::command_child(&args),
         Command::RootRelay(Raw { args }) => relay::child(&args),
-        Command::Run(args) => std::process::exit(submit::run(args)?),
         Command::List => client::list(),
         Command::Tree => client::tree(),
         Command::Attach {
@@ -94,10 +92,13 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             recording,
         } => attach::attach(&recording, observed),
         Command::Send(args) => client::send(args),
-        Command::Submit(args) => submit::submit(args),
         Command::Search(args) => ingest::search(args),
         Command::Browse => browse::run(),
-        Command::Notify => notify::run(),
+        Command::Agent { command } => match command {
+            Agent::Shell { grant } => std::process::exit(agent::run(grant.as_deref())?),
+            Agent::Run(args) => std::process::exit(submit::run(args)?),
+            Agent::Submit(args) => submit::submit(args),
+        },
         Command::Grant { command } => match command {
             Grant::Issue(issue) => grant::grant(issue),
             Grant::List => grant::grants(),
@@ -114,9 +115,10 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Capture::Resume(args) => client::set_tracking(Change::Resume, 0, &args.words),
             Capture::Level { level, input } => client::level(level, input),
             Capture::Mute(args) => client::mute(args),
+            Capture::Notify => notify::run(),
         },
         Command::Store { command } => match command {
-            Store::Status => client::storage(),
+            Store::Status { json } => client::storage(json),
             Store::Export(args) => export::export(args),
             Store::Delete { id } => client::delete(&id),
             Store::Prune(args) => client::prune(args),

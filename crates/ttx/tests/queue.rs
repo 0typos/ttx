@@ -1,5 +1,5 @@
 //! The owned terminal's submission queue end to end: a bash whose prompt
-//! carries OSC 133 marks runs under `ttx shell`; `ttx submit` types a line
+//! carries OSC 133 marks runs under `ttx shell`; `ttx agent submit` types a line
 //! when the prompt is clear and is refused while another program holds the
 //! foreground; the spool records the injection with its source.
 
@@ -14,13 +14,13 @@ mod common;
 
 fn submit(runtime: &std::path::Path, d: &common::Daemon, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .arg("submit")
+        .args(["agent", "submit"])
         .args(args)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("TTX_SOCKET", &d.socket)
         .env("TTX_GRANT", &d.token)
         .output()
-        .expect("run ttx submit")
+        .expect("run ttx agent submit")
 }
 
 #[test]

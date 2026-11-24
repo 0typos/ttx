@@ -367,7 +367,10 @@ impl Queue {
         let (req, _) = self.conns[i].request.clone()?;
         if req.argv.is_empty() || !req.raw.is_empty() {
             {
-                self.refuse(i, "an agent-owned terminal executes argv: use `ttx run`");
+                self.refuse(
+                    i,
+                    "an agent-owned terminal executes argv: use `ttx agent run`",
+                );
                 return None;
             }
         }
@@ -800,7 +803,12 @@ mod tests {
             "cargo test untrack",
             "ttx capture level",
             "ttx store status",
+            "ttx store status --json",
             "ttx capture",
+            "ttx capture notify",
+            "ttx agent shell --grant ci",
+            "ttx agent run abc -- ls",
+            "ttx agent submit abc ls",
         ] {
             assert!(!is_privacy_command(t), "{t}");
         }

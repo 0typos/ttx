@@ -1,4 +1,4 @@
-//! `ttx submit` and `ttx run`: the clients of an owned terminal's
+//! `ttx agent submit` and `ttx agent run`: the clients of an owned terminal's
 //! submission queue (`ttx_proxy::queue`).
 
 use std::io::{Read, Write};
@@ -9,7 +9,7 @@ use ttx_frame::Message;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_proxy::queue::socket_path;
 
-/// `ttx submit`'s arguments.
+/// `ttx agent submit`'s arguments.
 #[derive(clap::Args, Debug)]
 pub struct SubmitArgs {
     /// How long to wait for the prompt to be clear, in seconds.
@@ -25,7 +25,7 @@ pub struct SubmitArgs {
     pub text: Vec<String>,
 }
 
-/// `ttx run`'s arguments.
+/// `ttx agent run`'s arguments.
 #[derive(clap::Args, Debug)]
 pub struct RunArgs {
     /// How long to wait for the terminal to be free, in seconds.
@@ -41,7 +41,7 @@ pub struct RunArgs {
     pub argv: Vec<String>,
 }
 
-/// `ttx submit [--wait SECS] [--raw] <terminal id> <text...>`.
+/// `ttx agent submit [--wait SECS] [--raw] <terminal id> <text...>`.
 pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     let mut req = request(args.wait, Vec::new())?;
     let (terminal, words, raw) = (&args.terminal, &args.text, args.raw);
@@ -61,7 +61,7 @@ pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
     }
 }
 
-/// `ttx run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>`:
+/// `ttx agent run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>`:
 /// execute an exact argv on an agent-owned terminal, wait for it, and
 /// leave with its exit code.
 pub fn run(args: RunArgs) -> anyhow::Result<i32> {
@@ -163,16 +163,18 @@ mod tests {
 
     #[test]
     fn raw_and_wait_options_work_in_either_order() {
-        use crate::cli::{Cli, Command};
+        use crate::cli::{Agent, Cli, Command};
         use clap::Parser;
         for order in [["--raw", "--wait", "1.5"], ["--wait", "1.5", "--raw"]] {
-            let line = ["ttx", "submit"]
+            let line = ["ttx", "agent", "submit"]
                 .into_iter()
                 .chain(order)
                 .chain(["terminal", "keys"]);
-            let Command::Submit(args) = Cli::try_parse_from(line).expect("valid flags").command
+            let Command::Agent {
+                command: Agent::Submit(args),
+            } = Cli::try_parse_from(line).expect("valid flags").command
             else {
-                panic!("not `ttx submit`");
+                panic!("not `ttx agent submit`");
             };
             assert!(args.raw);
             assert_eq!(
