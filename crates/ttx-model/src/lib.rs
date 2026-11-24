@@ -120,7 +120,7 @@ pub enum Method {
     KernelArgv,
     FgShellCr,
     Osc133,
-    /// A human said so (`ttx assert split`).
+    /// A human said so (`ttx index assert split`).
     Asserted,
 }
 

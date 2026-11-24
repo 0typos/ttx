@@ -10,22 +10,14 @@ use ttx_id::Id;
 
 use crate::{client, ingest};
 
-/// Print a checkpoint and then command invalidations until the stream ends.
-pub fn run(mut args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: ttx watch-commands [--recording KEY] [--after CURSOR]";
-    let mut request = WatchCommandsRequest {
+/// `ttx index watch`: print a checkpoint and then command invalidations
+/// until the stream ends.
+pub fn run(recording: Option<String>, after: Option<String>) -> anyhow::Result<()> {
+    let request = WatchCommandsRequest {
         token: client::optional_grant()?,
-        ..Default::default()
+        recording,
+        after,
     };
-    while let [flag, value, rest @ ..] = args {
-        match flag.as_str() {
-            "--recording" if request.recording.is_none() => request.recording = Some(value.clone()),
-            "--after" if request.after.is_none() => request.after = Some(value.clone()),
-            _ => anyhow::bail!(USAGE),
-        }
-        args = rest;
-    }
-    anyhow::ensure!(args.is_empty(), USAGE);
     client::with_daemon(async move |mut daemon| {
         let mut stream = daemon.watch_commands(request).await?.into_inner();
         let mut out = io::stdout().lock();

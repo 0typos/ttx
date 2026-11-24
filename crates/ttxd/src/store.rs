@@ -176,7 +176,7 @@ pub struct Store {
     /// execs went unseen) or resumed across a restart. No owner record.
     ownerless: HashSet<u64>,
     /// The recordings that may still be written: open, or closed for
-    /// idleness and resumable. Published for `ttx delete`.
+    /// idleness and resumable. Published for `ttx store delete`.
     open_ids: std::sync::Arc<std::sync::Mutex<HashSet<Id>>>,
     /// Storage failing: since when, and how many records were dropped.
     /// Nothing is written meanwhile; the host's gap, synced, ends it.

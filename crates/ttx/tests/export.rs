@@ -72,11 +72,15 @@ fn an_exported_recording_plays_back_byte_for_byte() {
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let mut cat_args = vec!["cat"];
+    let mut cat_args = vec!["debug", "cat"];
     cat_args.extend(seg.iter().map(String::as_str));
     let oracle = ttx(&cat_args, &[]);
     let cast = tmp.path().join("x.cast");
-    std::fs::write(&cast, ttx(&["export", dir.to_str().expect("utf-8")], &[])).expect("write");
+    std::fs::write(
+        &cast,
+        ttx(&["store", "export", dir.to_str().expect("utf-8")], &[]),
+    )
+    .expect("write");
     let played = Command::new("asciinema")
         .arg("cat")
         .arg(&cast)
@@ -158,7 +162,10 @@ fn observed_export_matches_reference_playback_and_marks_loss() {
         "[3.000000, \"m\", \"gap: unreadable segment tail\"]\n",
         "[4.000000, \"o\", \"after\\r\\n\"]\n",
     );
-    let exported = ttx(&["export", recording.to_str().expect("utf-8")], &[]);
+    let exported = ttx(
+        &["store", "export", recording.to_str().expect("utf-8")],
+        &[],
+    );
     assert_eq!(exported, expected.as_bytes());
     fs::write(&cast, exported).expect("cast");
     fs::write(&reference, expected).expect("reference");

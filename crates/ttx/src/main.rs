@@ -1,46 +1,9 @@
-//! ttx command line.
+//! ttx command line: `ttx --help` lists the commands, and `cli` holds
+//! their tree.
 //!
-//!   ttx shell [command...]      run a shell (or command) in an owned,
-//!                               recorded terminal
-//!   ttx exec -- <command...>  one command in an owned terminal, its exit code passed on
-//!   ttx private [command...]    a terminal nothing records (needs the daemon)
-//!   ttx shell --agent           an agent-owned terminal: no shell, `ttx run`
-//!                               executes exact argv on it
-//!   ttx run <terminal> -- <argv...>
-//!                               execute on an agent-owned terminal, leave
-//!                               with its exit code
-//!   ttx index [--db P] <dir>... render terminals' output into the search index
-//!   ttx search [--db P] <query> rendered text across every indexed terminal
-//!   ttx commands [--db P | --store]       the latest derived commands, with ids
-//!   ttx submissions [--db P]    the latest returns, with ids
-//!   ttx assert [--db P] reject|merge <command> | split <submission> [reason]
-//!                               correct a derived command; re-index to apply
-//!   ttx assert [--db P] retract <assertion> [reason]
-//!                               withdraw a correction (it stays on record)
-//!   ttx assertions [--db P]     every correction made, with ids
-//!   ttx submit [--wait S] <terminal> <text...>
-//!                               type a line into an owned terminal when clear
-//!   ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name>
-//!                               issue a grant from your keyboard; prints the
-//!                               token an agent sets as TTX_GRANT
-//!   ttx grants | ttx revoke <id>
-//!   ttx untrack [ptsN] [why]    stop capturing a terminal (your own by default)
-//!   ttx track [ptsN]            resume it
-//!   ttx delete <terminal id>    delete a whole owned recording, tombstoned
-//!   ttx label <recording> [text]  name a recording, or with no text unname it
-//!   ttx send <terminal> <keys>  root: have a running ttx shell type keys
-//!   ttx pause [ptsN] [why]      stop recording for a while (a pause, not an untrack)
-//!   ttx resume [ptsN]           end the pause
-//!   ttx export <terminal dir>   the recording as an asciicast v2, to stdout
-//!   ttx list                    terminals the daemon sees right now
-//!   ttx tree                    the same, with each terminal's processes
-//!   ttx dump <segment.seg>...   one line per frame
-//!   ttx cat  <segment.seg>...   the output bytes, raw, to stdout
-//!   ttx cat --from <offset> <segment.seg>
-//!                               the same from one frame on (a search hit's)
-//!
-//! Several segments are read in the order given (segment ids sort by time,
-//! so a shell glob gives the right order).
+//! Several segments given to `ttx debug dump` or `cat` are read in the
+//! order given (segment ids sort by time, so a shell glob gives the right
+//! order).
 //!
 //! `cat` is the oracle check: a terminal segment's output should equal what
 //! `script(1)` recorded of the same session.
@@ -48,6 +11,7 @@
 mod agent;
 mod attach;
 mod browse;
+mod cli;
 mod client;
 mod dashboard;
 mod export;
@@ -62,19 +26,26 @@ mod submit;
 mod textlog;
 mod watch;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
+use clap::Parser;
+use cli::{
+    Capture, Cli, Command, Dashboard, DashboardGroup, Debug, Grant, GrantGroup, Index, IndexGroup,
+    Raw, Store,
+};
+use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().collect();
     // A terminal opened inside a private one would be tracked, and a
     // nested proxy would keep a spool.
     if args
-        .first()
+        .get(1)
         .is_some_and(|a| a == "shell" || a == "private" || a == "exec")
         && std::env::var_os("TTX_PRIVATE").is_some()
     {
@@ -82,141 +53,149 @@ fn main() -> anyhow::Result<()> {
             "this is a private terminal: leave it to start a recorded or another private one"
         );
     }
-    if args.first().is_some_and(|a| a == "shell") {
-        let code = if args.get(1).is_some_and(|a| a == "--agent") {
-            match &args[2..] {
-                [] => agent::run(None)?,
-                [f, name] if f == "--grant" => agent::run(Some(name))?,
-                _ => anyhow::bail!("usage: ttx shell --agent [--grant NAME]"),
-            }
-        } else if args.get(1).is_some_and(|a| a == "--label") {
-            match &args[2..] {
-                [label, command @ ..] => shell::run_labelled(label, command)?,
-                [] => anyhow::bail!("usage: ttx shell --label NAME [command...]"),
-            }
-        } else {
-            shell::run(&args[1..])?
-        };
-        std::process::exit(code);
+    let (args, note) = cli::upgrade(args);
+    if let Some(note) = note {
+        eprintln!("{note}");
     }
-    // `ttx exec -- cmd...`: one command under a proxy, its exit code ours.
-    if args.first().is_some_and(|a| a == "exec") {
-        let cmd = match args.get(1) {
-            Some(d) if d == "--" => &args[2..],
-            _ => &args[1..],
-        };
-        anyhow::ensure!(!cmd.is_empty(), "usage: ttx exec -- <command...>");
-        let code = shell::run(cmd)?;
-        std::process::exit(code);
-    }
-    if args.first().is_some_and(|a| a == "private") {
-        let code = shell::private(&args[1..])?;
-        std::process::exit(code);
-    }
-    // The first process of a private terminal: untrack it, or stop.
-    if args.first().is_some_and(|a| a == "__private") {
-        if let Err(e) = client::set_tracking(client::Change::Private, &["ttx private".to_owned()]) {
-            eprintln!("ttx: private: {e:#}; no shell started");
-            std::process::exit(1);
-        }
-        // SAFETY: termios is plain data; tcgetattr fills it and tcsetattr
-        // reads it, both on our own stdin.
-        unsafe {
-            let mut t: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(0, &mut t) == 0 {
-                t.c_lflag |= libc::ECHO;
-                libc::tcsetattr(0, libc::TCSANOW, &t);
-            }
-        }
-        let shell = match args.get(1) {
-            Some(_) => args[1..].to_vec(),
-            None => vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())],
-        };
-        let err = std::os::unix::process::CommandExt::exec(
-            std::process::Command::new(&shell[0]).args(&shell[1..]),
-        );
-        eprintln!("ttx: private: {}: {err}", shell[0]);
-        std::process::exit(127);
-    }
-    // The daemon store's indexer, run by ttxd.
-    if args.first().is_some_and(|a| a == "__indexd") {
-        return indexd::run(&args[1..]);
-    }
-    // The daemon's search child, in the same sandbox.
-    if args.first().is_some_and(|a| a == "__search") {
-        return ingest::search_child(&args[1..]);
-    }
-    if args.first().is_some_and(|a| a == "__watch-commands") {
-        return watch::child(&args[1..]);
-    }
-    if args.first().is_some_and(|a| a == "__commands") {
-        return ingest::commands_child(&args[1..]);
-    }
-    if args.first().is_some_and(|a| a == "__export") {
-        return export::export_child(&args[1..]);
-    }
-    if args.first().is_some_and(|a| a == "__export-command") {
-        return export::command_child(&args[1..]);
-    }
-    if args.first().is_some_and(|a| a == "run") {
-        let code = submit::run(&args[1..])?;
-        std::process::exit(code);
-    }
-    let result = match args.as_slice() {
-        [cmd, rest @ ..] if cmd == "index" => ingest::index(rest),
-        [cmd, rest @ ..] if cmd == "search" => ingest::search(rest),
-        [cmd, rest @ ..] if cmd == "commands" => ingest::commands(rest),
-        [cmd] if cmd == "browse" => browse::run(),
-        [cmd] if cmd == "storage" => client::storage(),
-        [cmd, rest @ ..] if cmd == "dashboard" => dashboard::run(rest),
-        [cmd, rest @ ..] if cmd == "approve" => dashboard::approve(rest),
-        [cmd, flag] if cmd == "browse" && flag == "--help" => {
-            println!("usage: ttx browse\nBrowse authorized session history in the terminal.");
-            Ok(())
-        }
-        [cmd, rest @ ..] if cmd == "submissions" => ingest::submissions(rest),
-        [cmd, rest @ ..] if cmd == "assert" => ingest::assert(rest),
-        [cmd, rest @ ..] if cmd == "assertions" => ingest::assertions(rest),
-        [cmd, rest @ ..] if cmd == "submit" => submit::submit(rest),
-        [cmd, rest @ ..] if cmd == "grant" => grant::grant(rest),
-        [cmd, rest @ ..] if cmd == "grants" => grant::grants(rest),
-        [cmd, rest @ ..] if cmd == "revoke" => grant::revoke(rest),
-        [cmd, rest @ ..] if cmd == "lock" => grant::lock(rest),
-        [cmd, rest @ ..] if cmd == "unlock" => grant::unlock(rest),
-        [cmd, rest @ ..] if cmd == "untrack" => client::set_tracking(client::Change::Untrack, rest),
-        [cmd, rest @ ..] if cmd == "track" => client::set_tracking(client::Change::Track, rest),
-        [cmd, rest @ ..] if cmd == "delete" => client::delete(rest),
-        [cmd, rest @ ..] if cmd == "mute" => client::mute(rest),
-        [cmd, rest @ ..] if cmd == "level" => client::level(rest),
-        [cmd, rest @ ..] if cmd == "label" => client::label(rest),
-        [cmd, rest @ ..] if cmd == "send" => client::send(rest),
-        [cmd, rest @ ..] if cmd == "watch-commands" => watch::run(rest),
-        [cmd, rest @ ..] if cmd == "notify" => notify::run(rest),
-        [cmd, rest @ ..] if cmd == "attach" => attach::attach(rest),
-        [cmd, rest @ ..] if cmd == "pause" => client::set_tracking(client::Change::Pause, rest),
-        [cmd, rest @ ..] if cmd == "resume" => client::set_tracking(client::Change::Resume, rest),
-        [cmd, rest @ ..] if cmd == "export" => export::export(rest),
-        [cmd] if cmd == "list" => client::list(),
-        [cmd] if cmd == "tree" => client::tree(),
-        [cmd, paths @ ..] if cmd == "dump" && !paths.is_empty() => {
-            paths.iter().try_for_each(|p| dump(Path::new(p)))
-        }
-        [cmd, flag, offset, path] if cmd == "cat" && flag == "--from" => {
-            let offset: u64 = offset.parse().context("--from takes a byte offset")?;
-            cat_from(Path::new(path), offset)
-        }
-        [cmd, paths @ ..] if cmd == "cat" && !paths.is_empty() => {
-            paths.iter().try_for_each(|p| cat(Path::new(p)))
-        }
-        _ => anyhow::bail!(
-            "usage: ttx shell [--agent | --label NAME] [command...] | ttx exec -- <command...> | ttx private [command...] | ttx run <terminal> -- <argv...> | ttx index [--db PATH] <dir>... | ttx search [--db PATH | --store [--recording KEY]] [--pretty] <query> | ttx browse | ttx commands [--db PATH | --store [--recording KEY] [--match TEXT | --id ID] [--json]] | ttx submissions [--db PATH] | ttx assert [--db PATH] reject|merge|split <id> [reason] | ttx submit [--wait SECS] <terminal> <text...> | ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name> | ttx grants | ttx revoke <id> | ttx lock [--ttl 10m] | ttx unlock [--proxy PID | --below] | ttx delete <terminal id> | ttx label <recording | .> [text...] | ttx send [--wait SECS] <ptsN | terminal id> <keys...> | ttx send --wrap <ptsN | terminal id> | ttx watch-commands [--recording KEY] [--after CURSOR] | ttx notify | ttx attach [--observed] <recording id> | ttx untrack|pause [--for 10m] [ptsN] [reason] | ttx track|resume [ptsN] | ttx export <terminal dir> | ttx export --store <recording> [--segment ID [--from OFFSET]] | ttx dashboard [--port PORT] [--origin https://NAME] | ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME] | ttx approve CODE [--manage-retention] [--control <ptsN | terminal id>] [--enroll KEY-NAME] | ttx storage | ttx mute [--delete] <pid> | ttx mute [--delete] --program <path> | ttx mute --unmute <pid> | ttx mute --list | ttx level [pipes|ptys|shells] [--input on|off] | ttx list | ttx tree | ttx dump <segment.seg>... | ttx cat [--from OFFSET] <segment.seg>..."
-        ),
-    };
+    let result = dispatch(Cli::parse_from(args).command);
     // A reader that stops early (`| head`) is not an error.
     match result {
         Err(e) if is_broken_pipe(&e) => Ok(()),
         other => other,
     }
+}
+
+/// Run one parsed command. Those that run a child leave with its exit code.
+fn dispatch(command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::Shell {
+            agent: true, grant, ..
+        } => std::process::exit(agent::run(grant.as_deref())?),
+        Command::Shell {
+            label: Some(label),
+            command,
+            ..
+        } => std::process::exit(shell::run_labelled(&label, &command)?),
+        Command::Shell { command, .. } | Command::Exec { command } => {
+            std::process::exit(shell::run(&command)?)
+        }
+        Command::Private { command } => std::process::exit(shell::private(&command)?),
+        Command::PrivateChild(Raw { args }) => private_child(&args),
+        Command::Indexd(Raw { args }) => indexd::run(&args),
+        Command::SearchChild(Raw { args }) => ingest::search_child(&args),
+        Command::WatchChild(Raw { args }) => watch::child(&args),
+        Command::CommandsChild(Raw { args }) => ingest::commands_child(&args),
+        Command::ExportChild(Raw { args }) => export::export_child(&args),
+        Command::ExportCommandChild(Raw { args }) => export::command_child(&args),
+        Command::Run(args) => std::process::exit(submit::run(args)?),
+        Command::List => client::list(),
+        Command::Tree => client::tree(),
+        Command::Attach {
+            observed,
+            recording,
+        } => attach::attach(&recording, observed),
+        Command::Send(args) => client::send(args),
+        Command::Submit(args) => submit::submit(args),
+        Command::Search(args) => ingest::search(args),
+        Command::Browse => browse::run(),
+        Command::Notify => notify::run(),
+        Command::Grant(GrantGroup { command, issue }) => match command {
+            None => {
+                eprintln!("{}", cli::moved("grant", "grant issue"));
+                grant::grant(issue)
+            }
+            Some(Grant::Issue(issue)) => grant::grant(issue),
+            Some(Grant::List) => grant::grants(),
+            Some(Grant::Revoke { id }) => grant::revoke(&id),
+            Some(Grant::Lock { ttl }) => grant::lock(ttl),
+            Some(Grant::Unlock { proxy, below }) => grant::unlock(proxy, below),
+        },
+        Command::Capture { command } => match command {
+            Capture::Track(args) => client::set_tracking(Change::Track, 0, &args.words),
+            Capture::Untrack(args) => client::set_tracking(Change::Untrack, 0, &args.words),
+            Capture::Pause(args) => {
+                client::set_tracking(Change::Pause, args.for_secs.unwrap_or(0), &args.words)
+            }
+            Capture::Resume(args) => client::set_tracking(Change::Resume, 0, &args.words),
+            Capture::Level { level, input } => client::level(level, input),
+            Capture::Mute(args) => client::mute(args),
+        },
+        Command::Store { command } => match command {
+            Store::Status => client::storage(),
+            Store::Export(args) => export::export(args),
+            Store::Delete { id } => client::delete(&id),
+            Store::Label { recording, text } => client::label(&recording, &text),
+        },
+        Command::Index(IndexGroup { command, build }) => match command {
+            None => {
+                eprintln!("{}", cli::moved("index", "index build"));
+                ingest::index(build)
+            }
+            Some(Index::Build(build)) => ingest::index(build),
+            Some(Index::Commands(args)) => ingest::commands(args),
+            Some(Index::Submissions { db }) => ingest::submissions(db),
+            Some(Index::Assert {
+                db,
+                verb,
+                id,
+                reason,
+            }) => ingest::assert(db, &verb, &id, &reason),
+            Some(Index::Assertions { db }) => ingest::assertions(db),
+            Some(Index::Watch { recording, after }) => watch::run(recording, after),
+        },
+        Command::Dashboard(DashboardGroup { command, serve }) => match command {
+            None => {
+                eprintln!("{}", cli::moved("dashboard", "dashboard serve"));
+                dashboard::run(serve)
+            }
+            Some(Dashboard::Serve(serve)) => dashboard::run(serve),
+            Some(Dashboard::Approve(args)) => dashboard::approve(args),
+            Some(Dashboard::Kept(kept)) => dashboard::kept(kept),
+        },
+        Command::Debug { command } => match command {
+            Debug::Dump { segments } => segments.iter().try_for_each(|p| dump(p)),
+            Debug::Cat {
+                from: Some(offset),
+                segments,
+            } => {
+                let [path] = segments.as_slice() else {
+                    anyhow::bail!("--from takes one segment");
+                };
+                cat_from(path, offset)
+            }
+            Debug::Cat {
+                from: None,
+                segments,
+            } => segments.iter().try_for_each(|p| cat(p)),
+        },
+    }
+}
+
+/// `ttx __private [command...]`: the first process of a private terminal.
+/// Untrack it, or stop; then run the command, or the user's shell.
+fn private_child(args: &[String]) -> ! {
+    if let Err(e) = client::set_tracking(Change::Private, 0, &["ttx private".to_owned()]) {
+        eprintln!("ttx: private: {e:#}; no shell started");
+        std::process::exit(1);
+    }
+    // SAFETY: termios is plain data; tcgetattr fills it and tcsetattr
+    // reads it, both on our own stdin.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(0, &mut t) == 0 {
+            t.c_lflag |= libc::ECHO;
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+        }
+    }
+    let shell = match args.first() {
+        Some(_) => args.to_vec(),
+        None => vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())],
+    };
+    let err = std::os::unix::process::CommandExt::exec(
+        std::process::Command::new(&shell[0]).args(&shell[1..]),
+    );
+    eprintln!("ttx: private: {}: {err}", shell[0]);
+    std::process::exit(127);
 }
 
 fn is_broken_pipe(e: &anyhow::Error) -> bool {

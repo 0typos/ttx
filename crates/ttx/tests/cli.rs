@@ -84,7 +84,7 @@ fn cat_emits_only_the_output_bytes_in_order() {
     let dir = tempfile::tempdir().expect("tempdir");
     let seg = dir.path().join("a.seg");
     write_segment(&seg);
-    let out = ttx(&["cat", seg.to_str().expect("utf8 path")]);
+    let out = ttx(&["debug", "cat", seg.to_str().expect("utf8 path")]);
     assert!(out.status.success());
     assert_eq!(out.stdout, b"hello\r\nbye\r\n");
 }
@@ -94,7 +94,7 @@ fn dump_lists_one_line_per_frame_with_its_kind() {
     let dir = tempfile::tempdir().expect("tempdir");
     let seg = dir.path().join("a.seg");
     write_segment(&seg);
-    let out = ttx(&["dump", seg.to_str().expect("utf8 path")]);
+    let out = ttx(&["debug", "dump", seg.to_str().expect("utf8 path")]);
     assert!(out.status.success());
     let text = String::from_utf8(out.stdout).expect("utf8");
     let lines: Vec<&str> = text.lines().collect();
@@ -112,6 +112,7 @@ fn several_segments_are_read_in_the_order_given() {
     write_segment(&a);
     write_segment(&b);
     let out = ttx(&[
+        "debug",
         "cat",
         a.to_str().expect("utf8 path"),
         b.to_str().expect("utf8 path"),
@@ -122,7 +123,7 @@ fn several_segments_are_read_in_the_order_given() {
 
 #[test]
 fn a_missing_file_fails_with_a_message() {
-    let out = ttx(&["dump", "/nonexistent/x.seg"]);
+    let out = ttx(&["debug", "dump", "/nonexistent/x.seg"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("open"));
 }
@@ -133,8 +134,16 @@ fn an_expired_segment_says_so() {
     let seg = dir.path().join("01M5TCQPD3NT98JMNFQZ4M7MZT.seg");
     std::fs::write(seg.with_extension("expired"), "retention at 7\n").expect("expire");
     for args in [
-        vec!["cat".to_owned(), seg.display().to_string()],
-        vec!["export".to_owned(), dir.path().display().to_string()],
+        vec![
+            "debug".to_owned(),
+            "cat".to_owned(),
+            seg.display().to_string(),
+        ],
+        vec![
+            "store".to_owned(),
+            "export".to_owned(),
+            dir.path().display().to_string(),
+        ],
     ] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
             .args(&args)
@@ -314,7 +323,7 @@ fn attach_dispatches_observed_and_granted_requests_to_the_daemon() {
         assert!(!out.status.success());
         String::from_utf8(out.stderr).expect("UTF-8 error")
     };
-    assert!(invoke(Some("--bogus"), None).contains("usage: ttx attach"));
+    assert!(invoke(Some("--bogus"), None).contains("Usage: ttx attach"));
     assert!(invoke(Some("--observed"), Some("grant")).contains("only applies"));
     assert!(invoke(Some("--observed"), None).contains("absent.sock"));
     assert!(invoke(None, Some("grant")).contains("absent.sock"));

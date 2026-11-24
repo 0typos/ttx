@@ -1,4 +1,4 @@
-//! `ttx export <terminal dir>`: a terminal's output as an asciicast v2 on
+//! `ttx store export <terminal dir>`: a terminal's output as an asciicast v2 on
 //! stdout, playable by asciinema 2.4 and renderable by agg (E7). Output
 //! frames become `o` events, coalesced within a frame interval (one event
 //! per driver write made a cast five times the size of its bytes, E7);
@@ -28,33 +28,49 @@ const COALESCE_NS: u64 = 1_000_000;
 /// Bound the pending event even when capture timestamps stop advancing.
 const COALESCE_BYTES: usize = 64 * 1024;
 
-pub fn export(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx export [--store] <recording> [--segment FIRST[..LAST] [--from OFFSET]]
-       ttx export --store <recording> --command ID";
-    let (key, selection, store) = match args {
-        [flag, key, rest @ ..] if flag == "--store" => (key, rest, true),
-        [dir, rest @ ..] if dir != "--store" => (dir, rest, false),
-        _ => anyhow::bail!(usage),
-    };
-    if store
-        && let [flag, id] = selection
-        && flag == "--command"
-    {
-        return export_command(key, id.parse().context("invalid command ID")?);
+/// `ttx store export`'s arguments: a terminal directory, or with `--store`
+/// a recording the daemon exports.
+#[derive(clap::Args, Debug)]
+pub struct ExportArgs {
+    /// Ask the daemon for a recording in its store, rather than read a directory.
+    #[arg(long)]
+    pub store: bool,
+    /// The terminal directory, or with --store the recording.
+    pub recording: String,
+    /// Only these segments: FIRST or FIRST..LAST.
+    #[arg(long, value_name = "FIRST[..LAST]")]
+    pub segment: Option<String>,
+    /// Start at this byte offset in the first segment.
+    #[arg(long, value_name = "OFFSET", requires = "segment")]
+    pub from: Option<u64>,
+    /// With --store: only one command's output.
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "store",
+        conflicts_with = "segment"
+    )]
+    pub command: Option<String>,
+}
+
+/// `ttx store export [--store] <recording> [--segment FIRST[..LAST] [--from
+/// OFFSET]]` and `ttx store export --store <recording> --command ID`.
+pub fn export(args: ExportArgs) -> anyhow::Result<()> {
+    let ExportArgs {
+        store,
+        recording: key,
+        segment,
+        from: offset,
+        command,
+    } = args;
+    if let Some(id) = command {
+        return export_command(&key, id.parse().context("invalid command ID")?);
     }
-    let (segment, offset) = match selection {
-        [] => (None, None),
-        [which, segment] if which == "--segment" => (Some(segment.as_str()), None),
-        [which, segment, from, offset] if which == "--segment" && from == "--from" => (
-            Some(segment.as_str()),
-            Some(offset.parse().context("--from takes a byte offset")?),
-        ),
-        _ => anyhow::bail!(usage),
-    };
+    let segment = segment.as_deref();
     if store {
-        export_store(key, segment, offset)
+        export_store(&key, segment, offset)
     } else {
-        export_local(key, segment, offset, false)
+        export_local(&key, segment, offset, false)
     }
 }
 

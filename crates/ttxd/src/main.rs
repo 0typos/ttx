@@ -1519,7 +1519,7 @@ fn write_byte(
         live.bytes(h, unix_ns, id);
     }
     // A new terminal's proxy, while it lives: its start pins which process
-    // it was, for `ttx delete` to match its spool by.
+    // it was, for `ttx store delete` to match its spool by.
     for ptr in store.take_fresh() {
         if let Some(proxy) = live.owner_proxy(ptr)
             && let Some(start) = live::start_ticks(proxy)
@@ -1563,7 +1563,7 @@ fn apply_meta(
 ) -> anyhow::Result<()> {
     // The kernel made a terminal led from a private one private: its
     // process events stay off the record the same way, and the mirror of
-    // the kernel's set learns it (so `ttx track` and `ttx list` see it).
+    // the kernel's set learns it (so `ttx capture track` and `ttx list` see it).
     if ev.kind == ttx_bpf_event::KIND_CTTY && ev.ret == 1 {
         store.set_private(ev.tty_ptr, true);
         store.note_inherited(ev.tty_ptr);

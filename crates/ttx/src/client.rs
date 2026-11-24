@@ -24,21 +24,16 @@ pub(crate) fn with_daemon<T>(
     daemon_call(None, f)
 }
 
-/// `ttx label <recording> [text...]`: name a recording, or with no text take
-/// its name away. `.` is the `ttx shell` this is typed in.
-pub fn label(args: &[String]) -> anyhow::Result<()> {
-    let [recording, text @ ..] = args else {
-        anyhow::bail!(
-            "usage: ttx label <recording | .> [text...]   (no text removes the label; `.` is this ttx shell)"
-        );
-    };
+/// `ttx store label <recording> [text...]`: name a recording, or with no
+/// text take its name away. `.` is the `ttx shell` this is typed in.
+pub fn label(recording: &str, text: &[String]) -> anyhow::Result<()> {
     let recording = match std::env::var("TTX_TERMINAL") {
         // SAFETY: geteuid has no preconditions.
         Ok(here) if recording == "." || *recording == here => {
             format!("owned/{}/{here}", unsafe { libc::geteuid() })
         }
         _ if recording == "." => anyhow::bail!("`.` names a ttx shell, and this is not one"),
-        _ => recording.clone(),
+        _ => recording.to_owned(),
     };
     let label = text.join(" ");
     set_label(None, recording.clone(), label.clone())
@@ -51,19 +46,35 @@ pub fn label(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ttx send`'s arguments. The terminal and the keys are one list, so that
+/// an option after the terminal reaches the refusal instead of being taken.
+#[derive(clap::Args, Debug)]
+pub struct SendArgs {
+    /// How long to wait for the terminal to be clear, in seconds (up to 30).
+    #[arg(long, value_name = "SECS")]
+    pub wait: Option<f64>,
+    /// Start a ttx shell on the terminal instead of typing keys.
+    #[arg(long)]
+    pub wrap: bool,
+    /// The terminal (ptsN or its id), then the keys; \r is return, one at the end.
+    #[arg(
+        required = true,
+        value_name = "TERMINAL KEYS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub words: Vec<String>,
+}
+
 /// `ttx send [--wait SECS] <ptsN | terminal id> <keys...>`: have the daemon
 /// type keys into a running `ttx shell`. Root's. One return at most, and
 /// last: what follows a return would be read by whatever runs next.
-pub fn send(mut args: &[String]) -> anyhow::Result<()> {
+pub fn send(args: SendArgs) -> anyhow::Result<()> {
     const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id>   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
     let mut wait_ms = 5000;
-    if let [flag, secs, rest @ ..] = args
-        && flag == "--wait"
-    {
-        let secs: f64 = secs.parse().context("--wait takes seconds")?;
+    if let Some(secs) = args.wait {
         anyhow::ensure!(secs > 0.0 && secs <= 30.0, "--wait takes 0 to 30 seconds");
         wait_ms = (secs * 1000.0) as u32;
-        args = rest;
     }
     // `--wrap`: start a `ttx shell` there, so that grants can be issued for
     // the terminal and what holders type goes through the shell's own rules.
@@ -74,17 +85,20 @@ pub fn send(mut args: &[String]) -> anyhow::Result<()> {
         .and_then(|ttx| ttx.to_str().map(str::to_owned))
         .filter(|ttx| matches!(ttx.as_str(), "/usr/bin/ttx" | "/usr/local/bin/ttx"))
         .map(|ttx| format!("{ttx} shell\\r"));
-    let (terminal, keys) = match args {
-        [flag, _] if flag == "--wrap" && wrap.is_none() => {
+    let (terminal, keys) = match (args.wrap, args.words.as_slice()) {
+        (true, [_]) if wrap.is_none() => {
             anyhow::bail!("--wrap needs the installed ttx (/usr/bin/ttx or /usr/local/bin/ttx)")
         }
-        [flag, terminal] if flag == "--wrap" => (terminal, wrap.as_slice()),
-        [terminal, keys @ ..] => (terminal, keys),
-        [] => anyhow::bail!(USAGE),
+        (true, [terminal]) => (terminal, wrap.as_slice()),
+        (false, [terminal, keys @ ..]) => (terminal, keys),
+        _ => anyhow::bail!(USAGE),
     };
     // An option after the terminal would be typed into it.
     anyhow::ensure!(
-        !keys.is_empty() && !terminal.starts_with('-') && keys[0] != "--wait",
+        !keys.is_empty()
+            && !terminal.starts_with('-')
+            && !keys[0].starts_with("--")
+            && keys[0] != "-h",
         USAGE
     );
     let keys = crate::submit::unescape(&keys.join(" "))?;
@@ -311,7 +325,7 @@ fn fetch() -> anyhow::Result<Vec<Terminal>> {
     })
 }
 
-/// A change of capture: `ttx untrack`, `track`, `pause`, `resume`, and
+/// A change of capture: `ttx capture untrack`, `track`, `pause`, `resume`, and
 /// `ttx private`'s own untrack.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -322,22 +336,33 @@ pub enum Change {
     Private,
 }
 
-/// `ttx untrack|pause [ptsN] [reason...]` and `ttx track|resume [ptsN]`:
-/// stop or resume capture of a terminal, the caller's own by default.
-pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
+/// `ttx capture track|untrack|resume`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct TrackArgs {
+    /// `ptsN` first names a terminal (default: your own); the rest is the reason.
+    #[arg(value_name = "PTSN REASON", trailing_var_arg = true)]
+    pub words: Vec<String>,
+}
+
+/// `ttx capture pause`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct PauseArgs {
+    /// Resume by itself after this long: 90s, 10m, 1h, or seconds.
+    #[arg(long = "for", value_name = "DURATION", value_parser = crate::grant::period)]
+    pub for_secs: Option<u32>,
+    /// `ptsN` first names a terminal (default: your own); the rest is the reason.
+    #[arg(value_name = "PTSN REASON", trailing_var_arg = true)]
+    pub words: Vec<String>,
+}
+
+/// `ttx capture untrack|pause [ptsN] [reason...]` and `track|resume
+/// [ptsN]`: stop or resume capture of a terminal, the caller's own by
+/// default. A pause `for_secs` long (not 0) is resumed by the daemon when
+/// the time is up.
+pub fn set_tracking(change: Change, for_secs: u32, args: &[String]) -> anyhow::Result<()> {
     let tracked = matches!(change, Change::Track | Change::Resume);
     let private = change == Change::Private;
     let pause = matches!(change, Change::Pause | Change::Resume);
-    // `ttx pause --for 10m`: resumed by the daemon when the time is up.
-    let (for_secs, args) = match args {
-        [f, v, rest @ ..] if f == "--for" && change == Change::Pause => (
-            crate::grant::parse_ttl(v)
-                .filter(|&s| s > 0)
-                .context("--for takes 90s, 10m, 1h, or seconds, more than none")?,
-            rest,
-        ),
-        _ => (0, args),
-    };
     // Only `ptsN` names a terminal: a bare number may begin the reason.
     let (index, reason) = match args
         .first()
@@ -377,25 +402,8 @@ pub fn set_tracking(change: Change, args: &[String]) -> anyhow::Result<()> {
 }
 
 /// Show or set what is recorded, and whether terminals may be typed into.
-pub fn level(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: ttx level [pipes|ptys|shells] [--input on|off]";
-    let mut request = ttx_api::v1::SetLevelRequest::default();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--input" => {
-                request.input = Some(match rest.next().map(String::as_str) {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => anyhow::bail!("{USAGE}"),
-                });
-            }
-            "pipes" | "ptys" | "shells" if request.level.is_none() => {
-                request.level = Some(arg.clone());
-            }
-            _ => anyhow::bail!("{USAGE}"),
-        }
-    }
+pub fn level(level: Option<String>, input: Option<bool>) -> anyhow::Result<()> {
+    let request = ttx_api::v1::SetLevelRequest { level, input };
     let reply = with_daemon(async move |mut c| {
         Ok(c.set_level(request)
             .await
@@ -426,28 +434,35 @@ pub fn level(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx mute`: stop recording what a launcher starts without a terminal.
-pub fn mute(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: ttx mute [--delete] <pid> | [--delete] --program <name or path> \
-         | --unmute <pid> | --unmute --program <name or path> | --list";
-    let mut request = ttx_api::v1::MuteRequest::default();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--list" => request.list = true,
-            "--unmute" => request.unmute = true,
-            "--delete" => request.delete = true,
-            "--program" => {
-                let name = rest.next().context(USAGE)?;
-                request.program = Some(program_path(name)?);
-            }
-            pid => request.pid = Some(pid.parse().map_err(|_| anyhow::anyhow!("{USAGE}"))?),
-        }
-    }
-    anyhow::ensure!(
-        request.list || request.pid.is_some() != request.program.is_some(),
-        "{USAGE}"
-    );
+/// `ttx capture mute`'s arguments: a launcher by pid, or a program, or `--list`.
+#[derive(clap::Args, Debug)]
+pub struct MuteArgs {
+    /// Only list the mutes in force.
+    #[arg(long)]
+    pub list: bool,
+    /// Take the mute off instead.
+    #[arg(long)]
+    pub unmute: bool,
+    /// Delete the runs it launched, too.
+    #[arg(long)]
+    pub delete: bool,
+    /// A program, by its name on the PATH or its path: every launcher running it.
+    #[arg(long, value_name = "NAME OR PATH")]
+    pub program: Option<String>,
+    /// A running launcher, by its process id: muted for its life.
+    #[arg(required_unless_present_any = ["program", "list"], conflicts_with = "program")]
+    pub pid: Option<u32>,
+}
+
+/// `ttx capture mute`: stop recording what a launcher starts without a terminal.
+pub fn mute(args: MuteArgs) -> anyhow::Result<()> {
+    let request = ttx_api::v1::MuteRequest {
+        pid: args.pid,
+        program: args.program.as_deref().map(program_path).transpose()?,
+        unmute: args.unmute,
+        delete: args.delete,
+        list: args.list,
+    };
     let reply = with_daemon(async move |mut c| {
         Ok(c.mute(request)
             .await
@@ -493,13 +508,10 @@ fn program_path(name: &str) -> anyhow::Result<String> {
         .with_context(|| format!("no program {name} on the PATH: give its path"))
 }
 
-/// `ttx delete <terminal id>`: delete a whole owned recording. The daemon
-/// removes its copies first (or nothing is removed); then this user's spool
-/// and default index, which only they can reach.
-pub fn delete(args: &[String]) -> anyhow::Result<()> {
-    let [id] = args else {
-        anyhow::bail!("usage: ttx delete <recording id>   (`ttx tree` shows them)");
-    };
+/// `ttx store delete <terminal id>`: delete a whole owned recording. The
+/// daemon removes its copies first (or nothing is removed); then this user's
+/// spool and default index, which only they can reach.
+pub fn delete(id: &str) -> anyhow::Result<()> {
     let id = id
         .parse::<ttx_id::Id>()
         .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?
@@ -538,7 +550,7 @@ pub fn delete(args: &[String]) -> anyhow::Result<()> {
     // SAFETY: getuid cannot fail.
     if unsafe { libc::getuid() } == 0 {
         eprintln!(
-            "ttx: the owner's own spool and index are theirs to delete (`ttx delete` as them)"
+            "ttx: the owner's own spool and index are theirs to delete (`ttx store delete` as them)"
         );
     }
     if removed.len() > 1 {
@@ -549,7 +561,7 @@ pub fn delete(args: &[String]) -> anyhow::Result<()> {
     } else if owned {
         eprintln!(
             "ttx: its pty's observed recording was not found (still open, or not yet recorded): \
-             run `ttx delete {id}` again once it has ended"
+             run `ttx store delete {id}` again once it has ended"
         );
     }
     eprintln!(
@@ -615,7 +627,7 @@ pub fn tree() -> anyhow::Result<()> {
         if t.untracked {
             relay += "  (untracked)";
         }
-        // The recording's id: what `ttx delete` takes once it has ended.
+        // The recording's id: what `ttx store delete` takes once it has ended.
         let id = <[u8; 16]>::try_from(t.id.as_slice())
             .map(|b| format!("  recording {}", ttx_id::Id::from_bytes(b)))
             .unwrap_or_default();
@@ -698,5 +710,34 @@ fn ago(unix_ns: u64) -> String {
         0..=59 => format!("{elapsed}s"),
         60..=3599 => format!("{}m", elapsed / 60),
         _ => format!("{}h", elapsed / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::cli::{Cli, Command};
+
+    #[test]
+    fn an_option_after_the_terminal_is_never_typed() {
+        for keys in [
+            &["--wait", "3", "x"][..],
+            &["--wait=3", "x"],
+            &["--wrap"],
+            &["--help"],
+            &["-h"],
+        ] {
+            let line = ["ttx", "send", "pts1"].iter().chain(keys);
+            let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
+                panic!("not `ttx send`");
+            };
+            let error = send(args).expect_err("an option is not keys");
+            assert!(
+                error.to_string().starts_with("usage: sudo ttx send"),
+                "{keys:?}: {error}"
+            );
+        }
     }
 }

@@ -131,7 +131,12 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         db.as_os_str(),
         spool.as_os_str(),
     ]);
-    let commands = ttx(&["commands".as_ref(), "--db".as_ref(), db.as_os_str()]);
+    let commands = ttx(&[
+        "index".as_ref(),
+        "commands".as_ref(),
+        "--db".as_ref(),
+        db.as_os_str(),
+    ]);
     assert!(
         commands.lines().any(
             |l| l.contains(&format!("[{}]", common::principal("agent-7")))

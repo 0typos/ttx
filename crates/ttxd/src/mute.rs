@@ -1,4 +1,4 @@
-//! Launchers muted (`ttx mute`): what they start without a terminal, and what that starts,
+//! Launchers muted (`ttx capture mute`): what they start without a terminal, and what that starts,
 //! is not recorded, as a command or as output.
 //!
 //! A process is muted for its life, by its number and its start; a program by its path,

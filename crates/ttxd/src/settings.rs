@@ -1,4 +1,4 @@
-//! What root last set with `ttx level`: the recording level and whether terminals may be
+//! What root last set with `ttx capture level`: the recording level and whether terminals may be
 //! typed into. Kept across restarts, ahead of the flags the daemon was started with, which set
 //! only the first.
 

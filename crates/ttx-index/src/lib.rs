@@ -28,7 +28,7 @@ pub enum Error {
     #[error("index database")]
     Sqlite(#[from] rusqlite::Error),
     #[error(
-        "another process has the index open: its log still holds deleted text; close it and run `ttx delete` again"
+        "another process has the index open: its log still holds deleted text; close it and run `ttx store delete` again"
     )]
     Busy,
     #[error("the index needs a current writer to enable command subscriptions")]
@@ -209,7 +209,7 @@ pub struct Derived {
     pub commands: Vec<Command>,
 }
 
-/// A stored command, as `ttx commands` lists it.
+/// A stored command, as `ttx index commands` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRow {
     pub id: [u8; 16],
@@ -251,7 +251,7 @@ const COMMAND_FILTERS: &str = "
     AND (:min_duration IS NULL OR
          (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))";
 
-/// A stored submission, as `ttx submissions` lists it.
+/// A stored submission, as `ttx index submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionRow {
     pub id: [u8; 16],
@@ -336,7 +336,7 @@ impl Index {
         // Journal comparisons hold command metadata only in memory.
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         // The index is derived: an older layout is dropped and rebuilt by
-        // the next `ttx index`, never migrated.
+        // the next `ttx index build`, never migrated.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         check_schema_version(version)?;

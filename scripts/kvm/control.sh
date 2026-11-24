@@ -2,7 +2,7 @@
 # typed keys, levels, another user's terminal, and clean, killed and replaced restarts.
 ###### First start: flags, defaults and the storage report.
 start --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes --allow-input --relay-commands tmux,,screen
-storage=$(ttx storage | tr -d ' \n')
+storage=$(ttx store status | tr -d ' \n')
 for field in '"data_dir":"/var/lib/ttx"' '"raw_cap_bytes":"21474836480"' '"text_cap_bytes":"85899345920"' \
     '"output_max_bytes":"262144"' '"output_cap_bytes":"1073741824"' '"pin_dir":"/sys/fs/bpf/ttx"' \
     '"indexer":null' '"relay_commands":["tmux","screen"]' '"level":"pipes"' '"input":true'; do
@@ -23,40 +23,40 @@ exec 7>/tmp/a.in
 settle 0.5
 a 'echo LIT-ONE'; kept 'LIT-ONE'
 [[ $(ls $data/terminals | wc -l) == 1 ]] || fail "one recording expected"
-ask 1 'no single terminal pts9' ttx untrack pts9
-ask 0 'pts0 untracked' ttx untrack pts0 because
+ask 1 'no single terminal pts9' ttx capture untrack pts9
+ask 0 'pts0 untracked' ttx capture untrack pts0 because
 [[ "$(ttx list)" == *untracked* ]] || fail "list does not show the untracked terminal"
 a 'echo DARK-ONE'; dark 'DARK-ONE'
 count 'marker   untracked pts0' 1
-ask 1 'already dark' ttx pause --for 1s pts0
-ask 0 'pts0 tracked again' ttx track pts0 again
+ask 1 'already dark' ttx capture pause --for 1s pts0
+ask 0 'pts0 tracked again' ttx capture track pts0 again
 [[ "$(ttx list)" != *untracked* ]] || fail "list still shows the terminal untracked"
 a 'echo LIT-TWO'; kept 'LIT-TWO'
-ask 0 'pts0 tracked again' ttx track pts0 twice
+ask 0 'pts0 tracked again' ttx capture track pts0 twice
 count 'marker   tracked pts0' 1
 # A timed pause ends by itself.
-ask 0 'pts0 paused' ttx pause --for 1s pts0 brb
+ask 0 'pts0 paused' ttx capture pause --for 1s pts0 brb
 a 'echo DARK-TWO'; dark 'DARK-TWO'
 settle 1.3
 a 'echo LIT-THREE'; kept 'LIT-THREE'
 count 'marker   paused pts0' 1
 count 'the timed pause ended' 1
 # The newest word holds: a resume and an untrack end the timer.
-ask 0 'pts0 paused' ttx pause --for 1s pts0
-ask 0 'pts0 resumed' ttx resume pts0 back
-ask 0 'pts0 untracked' ttx untrack pts0 lunch
+ask 0 'pts0 paused' ttx capture pause --for 1s pts0
+ask 0 'pts0 resumed' ttx capture resume pts0 back
+ask 0 'pts0 untracked' ttx capture untrack pts0 lunch
 settle 1.4
 a 'echo DARK-THREE'; dark 'DARK-THREE'
 count 'the timed pause ended' 1
 count 'marker   resumed pts0' 2
 # Typing: refused while dark, at a hidden prompt, and when switched off.
 ask 1 '' ttx send pts0 'echo NOPE-ONE\r'
-ask 0 'pts0 tracked again' ttx track pts0
+ask 0 'pts0 tracked again' ttx capture track pts0
 # A pause without a time holds until it is ended.
-ask 0 'pts0 paused' ttx pause pts0 hold
+ask 0 'pts0 paused' ttx capture pause pts0 hold
 a 'echo DARK-HOLD' 0.5; dark 'DARK-HOLD'
 count 'the timed pause ended' 1
-ask 0 'pts0 resumed' ttx resume pts0
+ask 0 'pts0 resumed' ttx capture resume pts0
 ask 0 'handed 15 bytes' ttx send pts0 'echo TYPED-ONE\r'
 settle; kept 'TYPED-ONE'
 count 'marker   input pts0' 1
@@ -65,9 +65,9 @@ a 'read -s hidden'
 ask 1 'without echo' ttx send pts0 'secret\r'
 a 'x'
 host; grep -qF 'input-refused' /tmp/host.txt || fail "a refused request is not noted"
-ask 0 'typing into terminals that are not a ttx shell: off' ttx level --input off
+ask 0 'typing into terminals that are not a ttx shell: off' ttx capture level --input off
 ask 1 '' ttx send pts0 'echo NOPE-TWO\r'
-ask 0 'typing into terminals that are not a ttx shell: on' ttx level --input on
+ask 0 'typing into terminals that are not a ttx shell: on' ttx capture level --input on
 dark 'NOPE-ONE'; dark 'NOPE-TWO'; dark 'secret'
 
 ###### Levels.
@@ -78,10 +78,10 @@ dark 'NOPE-ONE'; dark 'NOPE-TWO'; dark 'secret'
 )
 settle 0.5
 grep -raqF 'TTX-MIX-PIPE' $data/runs || fail "a command without a terminal is not recorded at pipes"
-ask 0 'level shells: only ttx shell sessions (kernel recording hooks detached)' ttx level shells
+ask 0 'level shells: only ttx shell sessions (kernel recording hooks detached)' ttx capture level shells
 a 'echo SHELLS-ONE'; dark 'SHELLS-ONE'
 [[ "$(tr -d ' \n' <$data/settings)" == *shells* ]] || fail "settings: $(cat $data/settings)"
-ask 0 'level ptys: every terminal' ttx level ptys
+ask 0 'level ptys: every terminal' ttx capture level ptys
 a 'echo LIT-FOUR'; kept 'LIT-FOUR'
 count 'recording level shells' 1
 count 'recording level ptys' 1
@@ -99,32 +99,32 @@ HOME=/tmp/home setpriv --reuid 1000 --regid 1000 --clear-groups script -qfc 'bas
 exec 8>/tmp/b.in
 settle 0.5
 b 'echo USER-ONE'; kept 'USER-ONE'
-b 'ttx untrack pts0 >/tmp/home/other 2>&1'
+b 'ttx capture untrack pts0 >/tmp/home/other 2>&1'
 grep -qF 'only the terminal you run in can be changed' /tmp/home/other || fail "another terminal: $(cat /tmp/home/other)"
-b 'ttx untrack >/tmp/home/bg 2>&1 & wait'
+b 'ttx capture untrack >/tmp/home/bg 2>&1 & wait'
 grep -qF 'run it in the foreground of pts1' /tmp/home/bg || fail "background: $(cat /tmp/home/bg)"
-b 'ttx untrack mine >/tmp/home/own 2>&1'
+b 'ttx capture untrack mine >/tmp/home/own 2>&1'
 grep -qF 'pts1 untracked' /tmp/home/own || fail "own terminal: $(cat /tmp/home/own)"
 b 'echo USER-DARK'; dark 'USER-DARK'
 count 'marker   untracked pts1 ' 1
 host; grep -F 'marker   untracked pts1' /tmp/host.txt | grep -qF 'by uid 1000 mine' || fail "the marker does not name its user"
-b 'ttx track >/tmp/home/track 2>&1'
+b 'ttx capture track >/tmp/home/track 2>&1'
 grep -qF 'pts1 tracked again' /tmp/home/track || fail "own track: $(cat /tmp/home/track)"
 b 'echo USER-TWO'; kept 'USER-TWO'
 # Timed pauses end for the user who asked and for root on another's terminal.
-b 'ttx pause --for 1s >/tmp/home/pause 2>&1'
+b 'ttx capture pause --for 1s >/tmp/home/pause 2>&1'
 grep -qF 'pts1 paused' /tmp/home/pause || fail "own pause: $(cat /tmp/home/pause)"
 settle 1.4
 b 'echo USER-THREE'; kept 'USER-THREE'
 count 'the timed pause ended' 2
-ask 0 'pts1 paused' ttx pause --for 1s pts1
+ask 0 'pts1 paused' ttx capture pause --for 1s pts1
 settle 1.4
 b 'echo USER-FOUR'; kept 'USER-FOUR'
 count 'the timed pause ended' 3
 # Another terminal's end leaves this one's timer running.
-ask 0 'pts0 paused' ttx pause --for 2s pts0
+ask 0 'pts0 paused' ttx capture pause --for 2s pts0
 # Left untracked, its end is still recorded and the listing forgets it.
-b 'ttx untrack >/dev/null 2>&1'
+b 'ttx capture untrack >/dev/null 2>&1'
 b 'exit' 0.6
 exec 8>&-
 [[ "$(ttx list)" != *pts1* ]] || fail "the ended terminal is still listed"
@@ -137,15 +137,15 @@ count 'the timed pause ended' 4
 # An open recording cannot be deleted; an ended one can.
 open_one=$(ttx tree | sed -n 's/^pts0  recording //p')
 [[ -n "$open_one" ]] || fail "no recording for pts0: $(ttx tree)"
-ask 1 'is still open' ttx delete "$open_one"
+ask 1 'is still open' ttx store delete "$open_one"
 for ended in $(ls $data/terminals); do
-    [[ "$ended" == "$open_one" ]] || ask 0 '' ttx delete "$ended"
+    [[ "$ended" == "$open_one" ]] || ask 0 '' ttx store delete "$ended"
 done
 dark 'USER-ONE'
 a 'echo AFTER-DELETE'; kept 'AFTER-DELETE'
 
 ###### A clean stop and a takeover.
-ask 0 'pts0 untracked' ttx untrack pts0 overnight
+ask 0 'pts0 untracked' ttx capture untrack pts0 overnight
 stop; [[ "$stopped" == 0 ]] || fail "clean stop exited $stopped"
 said 'ttxd: stopped;'
 [[ "$(cat $data/clean-stop)" == '0 0 0' ]] || fail "clean-stop: $(cat $data/clean-stop)"
@@ -154,10 +154,10 @@ a 'echo DOWN-DARK' 0.1
 start --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level shells
 said 'taking over pinned programs'; said 'recording level ptys'; said '1 terminals to resume'
 [[ ! -e $data/clean-stop ]] || fail "the clean-stop file was not consumed"
-[[ "$(ttx storage | tr -d ' \n')" == *'"level":"ptys"'*  ]] || fail "the saved level did not outlast the restart"
+[[ "$(ttx store status | tr -d ' \n')" == *'"level":"ptys"'*  ]] || fail "the saved level did not outlast the restart"
 [[ "$(ttx list)" == *untracked* ]] || fail "the untracked terminal came back tracked"
 a 'echo DARK-FOUR'; dark 'DARK-FOUR'; dark 'DOWN-DARK'
-ask 0 'pts0 tracked again' ttx track pts0
+ask 0 'pts0 tracked again' ttx capture track pts0
 a 'echo LIT-FIVE'; kept 'LIT-FIVE'
 [[ $(ls $data/terminals | wc -l) == "$recordings" ]] || fail "the resumed terminal began another recording"
 host; grep -qF 'unclean' /tmp/host.txt && fail "a clean stop was recorded as unclean"
@@ -187,10 +187,10 @@ stop; [[ "$stopped" == 0 ]] || fail "third clean stop exited $stopped"
 rmdir "$session" /sys/fs/cgroup/user.slice/user-1000.slice /sys/fs/cgroup/user.slice || fail "remove user.slice"
 start --data-dir $data --no-pin --indexer /bin/ttx
 unsaid 'taking over'; unsaid 'user.slice'; said '0 terminals to resume'; unsaid 'no indexer'
-[[ "$(ttx storage | tr -d ' \n')" == *'"indexer":"/bin/ttx"'* ]] || fail "storage does not name the indexer"
-[[ "$(ttx storage | tr -d ' \n')" == *'"pin_dir":null'* ]] || fail "storage reports a pin directory"
+[[ "$(ttx store status | tr -d ' \n')" == *'"indexer":"/bin/ttx"'* ]] || fail "storage does not name the indexer"
+[[ "$(ttx store status | tr -d ' \n')" == *'"pin_dir":null'* ]] || fail "storage reports a pin directory"
 a 'echo LIT-EIGHT'; kept 'LIT-EIGHT'
-ask 0 'level pipes' ttx level pipes
+ask 0 'level pipes' ttx capture level pipes
 stop; [[ "$stopped" == 0 ]] || fail "last clean stop exited $stopped"
 start --data-dir $data --no-pin --no-indexer
 said 'recording commands needs the user.slice cgroup'

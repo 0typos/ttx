@@ -13,12 +13,8 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::{Index, ReadError, Reader};
 
-pub fn attach(args: &[String]) -> anyhow::Result<()> {
-    let (id, observed) = match args {
-        [id] => (id, false),
-        [flag, id] if flag == "--observed" => (id, true),
-        _ => anyhow::bail!("usage: ttx attach [--observed] <recording id>"),
-    };
+/// `ttx attach [--observed] <recording id>`.
+pub fn attach(id: &str, observed: bool) -> anyhow::Result<()> {
     let id = id
         .parse::<Id>()
         .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;

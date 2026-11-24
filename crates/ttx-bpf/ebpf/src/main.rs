@@ -324,7 +324,7 @@ static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
 #[map]
 static OUTPUT_WRITES: HashMap<[u64; 3], Meta> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
-/// Slave tty objects whose bytes are not captured (`ttx untrack`); the
+/// Slave tty objects whose bytes are not captured (`ttx capture untrack`); the
 /// daemon fills and empties it. Pinned, so an untrack outlives a restart.
 /// A value of [`PRIVATE`] (`ttx private`) is inherited: a terminal a
 /// process on it opens and leads (sudo's pty, `script`) is private too.

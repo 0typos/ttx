@@ -99,14 +99,14 @@ root-smoke:
     setsid cat "$run/spliced.src" </dev/null 2>/dev/null | cat >/dev/null
     sleep 5
     check "what a command spliced into a pipe is kept" "sudo grep -rqa --include='*.out' SMOKE-SPLICED-42 '$run/store/runs/$(id -u)'"
-    check "owner record names you" "sudo sh -c '\"\$1\" dump \"\$2\"/host/*/*.seg' sh '$bin/ttx' '$run/store' | grep 'uids \[$(id -u)\]'"
+    check "owner record names you" "sudo sh -c '\"\$1\" debug dump \"\$2\"/host/*/*.seg' sh '$bin/ttx' '$run/store' | grep 'uids \[$(id -u)\]'"
     uid="$(id -u)"
     owned_id="$(sudo find "$run/store/owned/$uid" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' -quit || true)"
     observed_seg="$(sudo grep -raFl --include='*.seg' SMOKE-OBSERVED-42 "$run/store/terminals" || true)"
     observed_dir="${observed_seg%/*}"
     playback() {
         local kind="$1" key="$2"
-        sudo env TTX_SOCKET="$TTX_SOCKET" "$bin/ttx" export --store "$key" >"$run/$kind.cast" &&
+        sudo env TTX_SOCKET="$TTX_SOCKET" "$bin/ttx" store export --store "$key" >"$run/$kind.cast" &&
             asciinema play -s 100 "$run/$kind.cast" >"$run/$kind.replayed" &&
             cmp "$run/$kind.txt" "$run/$kind.replayed"
     }

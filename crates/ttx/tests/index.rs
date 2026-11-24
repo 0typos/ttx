@@ -1,4 +1,4 @@
-//! `ttx index`, `ttx commands`, and `ttx search` over a terminal segment
+//! `ttx index build`, `ttx index commands`, and `ttx search` over a terminal segment
 //! shaped like a proxy's spool: keys and their return in one read, then the
 //! echo, OSC 133 markers, and output.
 
@@ -61,7 +61,7 @@ fn index_reports_unchanged_and_failed_recordings_separately() {
         "indexed 0 terminals, 1 unchanged",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
-            .args(["index", "--db"])
+            .args(["index", "build", "--db"])
             .arg(&db)
             .arg(&source)
             .output()
@@ -100,7 +100,7 @@ fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
         writer.sync().expect("save recording");
         drop(writer);
         let db_arg = db.to_str().expect("database path");
-        ttx(&["index", "--db", db_arg, source.to_str().unwrap()]);
+        ttx(&["index", "build", "--db", db_arg, source.to_str().unwrap()]);
         let mut idx = ttx_index::Index::open(&db).expect("keep the database open");
 
         let has_text = || {
@@ -118,7 +118,7 @@ fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
         if missing_root {
             ttx_log::tombstone::bury(&recording, "test deletion").expect("tombstone");
             let error = Command::new(env!("CARGO_BIN_EXE_ttx"))
-                .args(["index", "--db", db_arg])
+                .args(["index", "build", "--db", db_arg])
                 .arg(&source)
                 .arg(&absent)
                 .output()
@@ -134,7 +134,7 @@ fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
                 has_text(),
                 "the queued deletion still needs a physical scrub"
             );
-            ttx(&["index", "--db", db_arg, empty.to_str().unwrap()]);
+            ttx(&["index", "build", "--db", db_arg, empty.to_str().unwrap()]);
         }
         assert_eq!(
             idx.ingested(&id).unwrap().as_deref(),
@@ -240,9 +240,9 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     let db = root.path().join("i.sqlite");
     let db = db.to_str().expect("utf-8");
     let owned = root.path().join("owned");
-    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
+    ttx(&["index", "build", "--db", db, owned.to_str().expect("utf-8")]);
 
-    let commands = ttx(&["commands", "--db", db]);
+    let commands = ttx(&["index", "commands", "--db", db]);
     let line = commands.lines().next().expect("one command");
     assert!(line.contains("/srv/app"), "{line}");
     assert!(
@@ -289,34 +289,48 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     assert!(!pretty.contains('\x1b'));
     // The hit says where to replay from, and that replay shows it.
     let seg = dir.join(format!("{segment}.seg"));
-    let shown = ttx(&["cat", "--from", &offset, seg.to_str().expect("utf-8")]);
+    let shown = ttx(&[
+        "debug",
+        "cat",
+        "--from",
+        &offset,
+        seg.to_str().expect("utf-8"),
+    ]);
     assert!(shown.contains("widget-frobnicator"), "{shown}");
 
     // A rejected boundary stays rejected through a re-derivation.
     let id = line.split_whitespace().next().expect("id");
-    ttx(&["assert", "--db", db, "reject", id, "not a command"]);
-    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
-    assert_eq!(ttx(&["commands", "--db", db]), "");
+    ttx(&["index", "assert", "--db", db, "reject", id, "not a command"]);
+    ttx(&["index", "build", "--db", db, owned.to_str().expect("utf-8")]);
+    assert_eq!(ttx(&["index", "commands", "--db", db]), "");
     // Splitting at its return brings it back as an asserted command.
-    let subs = ttx(&["submissions", "--db", db]);
+    let subs = ttx(&["index", "submissions", "--db", db]);
     let sub = subs.split_whitespace().next().expect("a submission");
-    ttx(&["assert", "--db", db, "split", sub]);
-    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
-    let again = ttx(&["commands", "--db", db]);
+    ttx(&["index", "assert", "--db", db, "split", sub]);
+    ttx(&["index", "build", "--db", db, owned.to_str().expect("utf-8")]);
+    let again = ttx(&["index", "commands", "--db", db]);
     assert!(again.contains("asserted"), "{again}");
 
     // Retracting the reject brings the marked command back beside the split.
-    let made = ttx(&["assertions", "--db", db]);
+    let made = ttx(&["index", "assertions", "--db", db]);
     let reject = made
         .lines()
         .find(|l| l.contains("reject"))
         .and_then(|l| l.split_whitespace().next())
         .expect("the reject");
-    ttx(&["assert", "--db", db, "retract", reject, "wrong call"]);
-    ttx(&["index", "--db", db, owned.to_str().expect("utf-8")]);
-    let back = ttx(&["commands", "--db", db]);
+    ttx(&[
+        "index",
+        "assert",
+        "--db",
+        db,
+        "retract",
+        reject,
+        "wrong call",
+    ]);
+    ttx(&["index", "build", "--db", db, owned.to_str().expect("utf-8")]);
+    let back = ttx(&["index", "commands", "--db", db]);
     assert!(back.contains("osc133"), "{back}");
-    let made = ttx(&["assertions", "--db", db]);
+    let made = ttx(&["index", "assertions", "--db", db]);
     assert!(
         made.lines()
             .any(|l| l.contains("reject") && l.contains("superseded")),
@@ -426,8 +440,14 @@ fn an_unmarked_bash_command_is_derived_from_the_hosts_process_facts() {
     let db = root.path().join("i.sqlite");
     let db = db.to_str().expect("utf-8");
     let terminals = root.path().join("terminals");
-    ttx(&["index", "--db", db, terminals.to_str().expect("utf-8")]);
-    let commands = ttx(&["commands", "--db", db]);
+    ttx(&[
+        "index",
+        "build",
+        "--db",
+        db,
+        terminals.to_str().expect("utf-8"),
+    ]);
+    let commands = ttx(&["index", "commands", "--db", db]);
     let line = commands.lines().next().expect("one command");
     assert!(line.ends_with("bash-5.3$ false"), "{line}");
     assert!(
@@ -499,6 +519,7 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
     let dirs = [root.path().join("terminals"), root.path().join("owned")];
     ttx(&[
         "index",
+        "build",
         "--db",
         db,
         dirs[0].to_str().expect("utf-8"),

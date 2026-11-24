@@ -20,7 +20,7 @@ message Submit {
   string cwd = 5;
   // `NAME=value` pairs set for the command on top of the proxy's own.
   repeated string env = 6;
-  // The bearer grant (`ttx grant`, from TTX_GRANT): the proxy has the
+  // The bearer grant (`ttx grant issue`, from TTX_GRANT): the proxy has the
   // daemon check it, for this terminal and the `x` bit, before it types or
   // runs anything, and again just before.
   string grant = 7;

@@ -184,7 +184,7 @@ impl Deleter {
         }
         if !failed.is_empty() {
             return Err(format!(
-                "deleted {}; but not: {} (run `ttx delete {id}` again)",
+                "deleted {}; but not: {} (run `ttx store delete {id}` again)",
                 removed.join(", "),
                 failed.join("; ")
             ));

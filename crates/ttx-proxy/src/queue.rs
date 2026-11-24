@@ -429,7 +429,7 @@ impl Queue {
         }
         if token.is_empty() {
             return Some(Err(
-                "a grant is required: `ttx grant` from the terminal, then TTX_GRANT".into(),
+                "a grant is required: `ttx grant issue` from the terminal, then TTX_GRANT".into(),
             ));
         }
         let c = &mut self.conns[i];
@@ -631,26 +631,23 @@ impl Drop for Queue {
     }
 }
 
-/// `ttx untrack`, `track`, `pause`, `resume`, `private`, however the line starts the
-/// program (a path, `command`, `exec`, an env assignment).
+/// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its
+/// first process, `__private`), `ttx
+/// grant ...`, `ttx store delete`, and their old top-level names, however
+/// the line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
-    words.windows(2).any(|w| {
+    words.windows(2).enumerate().any(|(at, w)| {
         let prog = w[0].rsplit('/').next().unwrap_or(w[0]);
+        let then = words.get(at + 2).copied();
         prog == "ttx"
-            && matches!(
-                w[1],
-                "untrack"
-                    | "track"
-                    | "pause"
-                    | "resume"
-                    | "private"
-                    | "grant"
-                    | "revoke"
-                    | "delete"
-                    | "lock"
-                    | "unlock"
-            )
+            && match w[1] {
+                "untrack" | "track" | "pause" | "resume" | "private" | "__private" | "grant"
+                | "revoke" | "delete" | "lock" | "unlock" => true,
+                "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
+                "store" => then == Some("delete"),
+                _ => false,
+            }
     })
 }
 
@@ -784,11 +781,26 @@ mod tests {
             "ttx resume",
             "ttx delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
             "env A=1 ttx private",
+            "/usr/bin/ttx __private sh",
             "echo hi; ttx untrack",
+            "ttx capture untrack",
+            "  /usr/bin/ttx capture track pts3",
+            "ttx capture pause --for 1m because",
+            "ttx capture resume",
+            "ttx store delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
+            "ttx grant issue x",
+            "ttx grant unlock --proxy 1",
         ] {
             assert!(is_privacy_command(t), "{t}");
         }
-        for t in ["ttx list", "echo ttx", "cargo test untrack"] {
+        for t in [
+            "ttx list",
+            "echo ttx",
+            "cargo test untrack",
+            "ttx capture level",
+            "ttx store status",
+            "ttx capture",
+        ] {
             assert!(!is_privacy_command(t), "{t}");
         }
     }

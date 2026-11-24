@@ -31,14 +31,6 @@ use ttx_id::Id;
 
 type Reply = Result<Json<Value>, (StatusCode, String)>;
 
-/// Usage of `ttx approve`, shared with `ttx dashboard --help`.
-const APPROVE_USAGE: &str = "usage: sudo ttx approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]";
-/// Usage of the kept-session verbs, shared with `ttx dashboard --help`.
-const KEPT_USAGE: &str =
-    "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]";
-/// Usage of `ttx dashboard` itself, shared with its `--help`.
-const LISTEN_USAGE: &str = "usage: sudo ttx dashboard [--port PORT] [--origin https://NAME]";
-
 struct Dashboard {
     host: String,
     origin: String,
@@ -55,53 +47,114 @@ struct Dashboard {
     replays: Arc<tokio::sync::Semaphore>,
 }
 
-/// Approve a browser session through its root-only local socket.
-pub fn approve(args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = APPROVE_USAGE;
-    if args == ["--help"] {
-        println!("{USAGE}");
-        return Ok(());
-    }
+/// `ttx dashboard approve`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct ApproveArgs {
+    /// The code the browser shows.
+    pub code: String,
+    /// Allow retention changes too.
+    #[arg(long)]
+    pub manage_retention: bool,
+    /// Allow deleting recordings too (and managing).
+    #[arg(long)]
+    pub delete: bool,
+    /// Allow typing into this terminal for 15 minutes.
+    #[arg(long, value_name = "ptsN | TERMINAL ID")]
+    pub control: Option<String>,
+    /// Let the browser register this security key in the next 5 minutes.
+    #[arg(long, value_name = "KEY-NAME")]
+    pub enroll: Option<String>,
+}
+
+/// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
+/// list and end what is kept on disk, for every origin a dashboard has served.
+#[derive(clap::Subcommand, Debug)]
+pub enum Kept {
+    /// Root: the sign-in sessions kept on disk.
+    Sessions,
+    /// Root: end a kept session, or all of them.
+    Revoke {
+        /// The session id, or `all`.
+        id: String,
+    },
+    /// Root: the security keys registered, or remove one.
+    Passkeys {
+        /// What to do with them; none lists them.
+        #[command(subcommand)]
+        action: Option<Passkeys>,
+    },
+}
+
+/// `ttx dashboard passkeys`'s one action.
+#[derive(clap::Subcommand, Debug)]
+pub enum Passkeys {
+    /// Remove a security key; sessions it began last until they end or are revoked.
+    Remove {
+        /// The key's name.
+        name: String,
+    },
+}
+
+/// `ttx dashboard serve`'s arguments, also the old bare `ttx dashboard` form's.
+#[derive(clap::Args, Debug)]
+pub struct ServeArgs {
+    /// A fixed loopback port (default: any free one).
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+    /// The public origin a reverse proxy serves it under: https:// and a lowercase host name.
+    #[arg(long, value_name = "https://NAME", value_parser = public_origin, requires = "port")]
+    pub origin: Option<String>,
+}
+
+/// An origin only TLS may carry the session capability beyond this host on.
+fn public_origin(value: &str) -> Result<String, String> {
+    value
+        .strip_prefix("https://")
+        .is_some_and(|name| {
+            // Browsers send the name lowercase and without the default port.
+            !name.is_empty()
+                && !name.ends_with('.')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
+        })
+        .then(|| value.to_owned())
+        .ok_or_else(|| "an origin is https:// and a lowercase host name, without a port".to_owned())
+}
+
+/// `ttx dashboard approve`: approve a browser session through its
+/// root-only local socket.
+pub fn approve(args: ApproveArgs) -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions.
-    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
-    let [code, rest @ ..] = args else {
-        anyhow::bail!(USAGE);
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "usage: sudo ttx dashboard approve CODE [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]"
+    );
+    let code = &args.code;
+    // Leave to delete recordings, for this sign-in: it manages too.
+    let (scope, delete) = match (args.manage_retention, args.delete) {
+        (_, true) => (login::Scope::Manage, true),
+        (true, false) => (login::Scope::Manage, false),
+        (false, false) => (login::Scope::Monitor, false),
     };
-    let mut options = rest;
-    let (mut scope, mut control, mut enrol, mut delete) =
-        (login::Scope::Monitor, None, None, false);
-    loop {
-        match options {
-            [] => break,
-            [option, rest @ ..] if option == "--manage-retention" => {
-                scope = login::Scope::Manage;
-                options = rest;
-            }
-            // Leave to delete recordings, for this sign-in: it manages too.
-            [option, rest @ ..] if option == "--delete" => {
-                (scope, delete) = (login::Scope::Manage, true);
-                options = rest;
-            }
-            // Leave to type is for one terminal, named here by whoever approves.
-            [option, terminal, rest @ ..] if option == "--control" && control.is_none() => {
-                let id = crate::client::terminal_id(terminal)?;
-                control = Some((
-                    terminal,
-                    <[u8; 16]>::try_from(id).map_err(|_| anyhow::anyhow!("invalid terminal id"))?,
-                ));
-                options = rest;
-            }
-            // Leave to register one security key, which then signs in with this scope.
-            [option, name, rest @ ..] if option == "--enroll" && enrol.is_none() => {
-                anyhow::ensure!(
-                    passkey::named(name),
-                    "a key's name is 1 to 32 lowercase letters, digits and hyphens"
-                );
-                enrol = Some(name.as_str());
-                options = rest;
-            }
-            _ => anyhow::bail!(USAGE),
+    // Leave to type is for one terminal, named here by whoever approves.
+    let control = match &args.control {
+        Some(terminal) => {
+            let id = crate::client::terminal_id(terminal)?;
+            Some((
+                terminal,
+                <[u8; 16]>::try_from(id).map_err(|_| anyhow::anyhow!("invalid terminal id"))?,
+            ))
         }
+        None => None,
+    };
+    // Leave to register one security key, which then signs in with this scope.
+    let enrol = args.enroll.as_deref();
+    if let Some(name) = enrol {
+        anyhow::ensure!(
+            passkey::named(name),
+            "a key's name is 1 to 32 lowercase letters, digits and hyphens"
+        );
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -134,10 +187,12 @@ pub fn approve(args: &[String]) -> anyhow::Result<()> {
 
 /// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
 /// list and end what is kept on disk, for every origin a dashboard has served.
-fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str = KEPT_USAGE;
+pub fn kept(kept: Kept) -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions.
-    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "{USAGE}");
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]"
+    );
     let stores = passkey::Store::all(std::path::Path::new(passkey::STATE));
     let scope = login::Scope::as_str;
     let ago = |then: u64| {
@@ -150,8 +205,8 @@ fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
             secs => format!("{} h ago", secs / 3600),
         }
     };
-    match (verb, args) {
-        ("sessions", []) => {
+    match kept {
+        Kept::Sessions => {
             for (host, store) in &stores {
                 for session in store.sessions_now() {
                     println!(
@@ -165,12 +220,12 @@ fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
                 }
             }
         }
-        ("revoke", [id]) => {
-            let ended: usize = stores.iter().map(|(_, store)| store.revoke(id)).sum();
+        Kept::Revoke { id } => {
+            let ended: usize = stores.iter().map(|(_, store)| store.revoke(&id)).sum();
             anyhow::ensure!(ended > 0 || id == "all", "no session {id}");
             println!("ended {ended} sessions");
         }
-        ("passkeys", []) => {
+        Kept::Passkeys { action: None } => {
             for (host, store) in &stores {
                 for key in store.list() {
                     println!(
@@ -182,69 +237,38 @@ fn kept(verb: &str, args: &[String]) -> anyhow::Result<()> {
                 }
             }
         }
-        ("passkeys", [remove, name]) if remove == "remove" => {
+        Kept::Passkeys {
+            action: Some(Passkeys::Remove { name }),
+        } => {
             let removed = stores
                 .iter()
-                .filter(|(_, store)| store.remove(name).is_ok())
+                .filter(|(_, store)| store.remove(&name).is_ok())
                 .count();
             anyhow::ensure!(removed > 0, "no security key {name}");
             println!("removed {name}; sessions it began last until they end or are revoked");
         }
-        _ => anyhow::bail!(USAGE),
     }
     Ok(())
 }
 
-/// Read the fixed port and the public origin a reverse proxy serves the dashboard under.
-fn listen(mut args: &[String]) -> anyhow::Result<(u16, Option<String>)> {
-    const USAGE: &str = LISTEN_USAGE;
-    let (mut port, mut origin) = (0, None);
-    while let [flag, value, rest @ ..] = args {
-        match flag.as_str() {
-            "--port" => port = value.parse().map_err(|_| anyhow::anyhow!(USAGE))?,
-            // Only TLS may carry the session capability beyond this host.
-            "--origin"
-                if value.strip_prefix("https://").is_some_and(|name| {
-                    // Browsers send the name lowercase and without the default port.
-                    !name.is_empty()
-                        && !name.ends_with('.')
-                        && name.bytes().all(|b| {
-                            b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b)
-                        })
-                }) =>
-            {
-                origin = Some(value.clone());
-            }
-            _ => anyhow::bail!(USAGE),
-        }
-        args = rest;
-    }
+/// The fixed port and the public origin a reverse proxy serves the dashboard under.
+fn listen(args: ServeArgs) -> anyhow::Result<(u16, Option<String>)> {
     // The proxy needs a port it can be told in advance.
-    anyhow::ensure!(args.is_empty() && (origin.is_none() || port != 0), USAGE);
-    Ok((port, origin))
+    anyhow::ensure!(
+        args.origin.is_none() || args.port != 0,
+        "--origin needs a fixed --port"
+    );
+    Ok((args.port, args.origin))
 }
 
-/// Start the loopback dashboard, preserving the original approval subcommand.
-pub fn run(args: &[String]) -> anyhow::Result<()> {
-    match args {
-        [verb, rest @ ..] if verb == "approve" => return approve(rest),
-        [verb, rest @ ..] if matches!(verb.as_str(), "sessions" | "revoke" | "passkeys") => {
-            return kept(verb, rest);
-        }
-        [help] if help == "--help" => {
-            let bare = |usage: &'static str| usage.trim_start_matches("usage: ");
-            println!(
-                "{LISTEN_USAGE} | {} | {}",
-                bare(KEPT_USAGE),
-                bare(APPROVE_USAGE)
-            );
-            return Ok(());
-        }
-        _ => {}
-    }
+/// `ttx dashboard serve`: start the loopback dashboard.
+pub fn run(args: ServeArgs) -> anyhow::Result<()> {
     let (port, public) = listen(args)?;
     // SAFETY: geteuid has no preconditions.
-    anyhow::ensure!(unsafe { libc::geteuid() } == 0, "usage: sudo ttx dashboard");
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "usage: sudo ttx dashboard serve"
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -264,7 +288,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             Some("/usr/bin/ttx" | "/usr/local/bin/ttx") => executable,
             _ => directory.launcher(&executable)?,
         };
-        let launcher = format!("sudo {} approve", launcher.display());
+        let launcher = format!("sudo {} dashboard approve", launcher.display());
         let logins = Arc::new(Mutex::new(login::Logins::default()));
         tokio::spawn(login::serve(approvals, port, Arc::clone(&logins)));
         eprintln!("Open {origin}");
@@ -1370,7 +1394,7 @@ async fn send(
     }
 }
 
-/// Delete a whole recording, a session or a run, as `ttx delete` does, once whoever confirms
+/// Delete a whole recording, a session or a run, as `ttx store delete` does, once whoever confirms
 /// has typed the end of its id.
 async fn delete(
     State(state): State<Arc<Dashboard>>,
@@ -1534,10 +1558,22 @@ mod tests {
 
     #[test]
     fn a_public_origin_must_be_a_bare_https_name() {
-        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        use crate::cli::{Cli, Command, Dashboard, DashboardGroup};
+        use clap::Parser;
+        let listen = |list: &[&str]| {
+            let line = ["ttx", "dashboard", "serve"].iter().chain(list);
+            let Command::Dashboard(DashboardGroup {
+                command: Some(Dashboard::Serve(serve)),
+                ..
+            }) = Cli::try_parse_from(line)?.command
+            else {
+                anyhow::bail!("not `ttx dashboard serve`");
+            };
+            listen(serve)
+        };
         assert_eq!(listen(&[]).unwrap(), (0, None));
         assert_eq!(
-            listen(&args(&["--origin", "https://a-1.example", "--port", "9"])).unwrap(),
+            listen(&["--origin", "https://a-1.example", "--port", "9"]).unwrap(),
             (9, Some("https://a-1.example".into()))
         );
         for bad in [
@@ -1554,7 +1590,7 @@ mod tests {
             &["--port"],
             &["extra"],
         ] {
-            assert!(listen(&args(bad)).is_err(), "{bad:?}");
+            assert!(listen(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -1576,7 +1612,7 @@ mod tests {
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
             port: 3000,
-            launcher: "sudo ttx approve".into(),
+            launcher: "sudo ttx dashboard approve".into(),
             logins: Arc::new(Mutex::new(logins)),
             keys: None,
             command_epoch: AtomicU64::new(0),
@@ -1828,7 +1864,7 @@ mod tests {
             host: "ttx.example.net".into(),
             origin: ORIGIN.into(),
             port: 3000,
-            launcher: "sudo ttx approve".into(),
+            launcher: "sudo ttx dashboard approve".into(),
             logins: Arc::new(Mutex::new(logins)),
             keys: Some((site, store)),
             command_epoch: AtomicU64::new(0),
@@ -1965,7 +2001,7 @@ mod tests {
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             port: addr.port(),
-            launcher: "sudo ttx approve".into(),
+            launcher: "sudo ttx dashboard approve".into(),
             logins: Arc::new(Mutex::new(logins)),
             keys: None,
             command_epoch: AtomicU64::new(0),

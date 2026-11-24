@@ -511,7 +511,10 @@ impl Browser {
             }
         } else if let Some(key) = recording {
             lines.push((METADATA, "\nReplay recording".into()));
-            lines.push((TEXT, format!("ttx export --store {key} > recording.cast")));
+            lines.push((
+                TEXT,
+                format!("ttx store export --store {key} > recording.cast"),
+            ));
         }
         lines
     }

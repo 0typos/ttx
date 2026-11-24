@@ -1,12 +1,12 @@
-//! `ttx index`, `ttx search`, `ttx commands`: replay each terminal's
-//! evidence through the renderer and the deriver, and load text chunks,
-//! submissions, and commands into the index (build steps 4 and 5).
+//! `ttx index build`, `ttx search`, `ttx index commands`: replay each
+//! terminal's evidence through the renderer and the deriver, and load text
+//! chunks, submissions, and commands into the index (build steps 4 and 5).
 //!
-//!   ttx index [--db PATH] <dir>...   each dir holds terminal directories:
+//!   ttx index build [--db PATH] <dir>...   each dir holds terminal directories:
 //!                                    /var/lib/ttx/terminals, ~/.local/state/ttx/owned
 //!   ttx search [--db PATH | --store] [--pretty] <word>... chunks holding every word; `word*`
 //!                                    matches a prefix
-//!   ttx commands [--db PATH | --store]         the latest derived commands
+//!   ttx index commands [--db PATH | --store]   the latest derived commands
 //!
 //! The index lives at `$XDG_STATE_HOME/ttx/index.sqlite` unless `--db`.
 
@@ -31,9 +31,20 @@ mod session;
 
 pub(crate) use session::{Session, stdio_words};
 
-pub fn index(args: &[String]) -> anyhow::Result<()> {
-    let (db, dirs) = db_arg(args)?;
-    anyhow::ensure!(!dirs.is_empty(), "usage: ttx index [--db PATH] <dir>...");
+/// `ttx index build`'s arguments, also the old `ttx index DIR...` form's.
+#[derive(clap::Args, Debug)]
+pub struct BuildArgs {
+    /// The index (default: $XDG_STATE_HOME/ttx/index.sqlite).
+    #[arg(long, value_name = "PATH")]
+    pub db: Option<PathBuf>,
+    /// Directories of terminal directories: /var/lib/ttx/terminals, ~/.local/state/ttx/owned.
+    #[arg(required = true, value_name = "DIR")]
+    pub dirs: Vec<String>,
+}
+
+/// `ttx index build [--db PATH] <dir>...`.
+pub fn index(args: BuildArgs) -> anyhow::Result<()> {
+    let (db, dirs) = (db_or_default(args.db)?, args.dirs.as_slice());
     let mut idx = open(&db)?;
     let asserts = read_assertions(&assertions_dir(&db));
     let owned = owned_proxies(dirs);
@@ -86,54 +97,88 @@ pub fn index(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Search either index and print the shared result format.
-pub fn search(mut args: &[String]) -> anyhow::Result<()> {
-    const USAGE: &str =
-        "usage: ttx search [--db PATH | --store [--recording KEY] [metadata filters]] [--pretty] <query>
-         filters: --exit CODE --directory PATH --principal NAME --since UNIX_SECONDS
-                  --before UNIX_SECONDS --min-duration-ms MILLISECONDS";
-    let (mut pretty, mut store, mut db, mut recording) = (false, false, None, None);
-    let mut filters = ttx_api::v1::CommandFilters::default();
-    loop {
-        match args {
-            [flag, rest @ ..] if flag == "--pretty" => {
-                pretty = true;
-                args = rest;
-            }
-            [flag, rest @ ..] if flag == "--store" => {
-                store = true;
-                args = rest;
-            }
-            [flag, path, rest @ ..] if flag == "--db" && !path.starts_with('-') => {
-                db = Some(PathBuf::from(path));
-                args = rest;
-            }
-            [flag, ..] if flag == "--db" => anyhow::bail!(USAGE),
-            [flag, key, rest @ ..]
-                if flag == "--recording" && recording.is_none() && !key.starts_with('-') =>
-            {
-                recording = Some(key.clone());
-                args = rest;
-            }
-            [flag, ..] if flag == "--recording" => anyhow::bail!(USAGE),
-            [flag, rest @ ..] if flag == "--" => {
-                args = rest;
-                break;
-            }
-            [flag, value, rest @ ..] if parse_metadata_filter(&mut filters, flag, value)? => {
-                args = rest;
-            }
-            [flag] if parse_metadata_filter(&mut filters, flag, "")? => anyhow::bail!(USAGE),
-            _ => break,
-        }
+/// `ttx search`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct SearchArgs {
+    /// The local index (default: $XDG_STATE_HOME/ttx/index.sqlite).
+    #[arg(long, value_name = "PATH", conflicts_with = "store")]
+    pub db: Option<PathBuf>,
+    /// Search the daemon's store instead: your own recordings (root's: all).
+    #[arg(long)]
+    pub store: bool,
+    /// With --store: only this recording.
+    #[arg(long, value_name = "KEY", requires = "store")]
+    pub recording: Option<String>,
+    /// With --store: command metadata filters.
+    #[command(flatten)]
+    pub filters: Filters,
+    /// Labelled text rather than JSON.
+    #[arg(long)]
+    pub pretty: bool,
+    /// Words every hit holds; `word*` matches a prefix.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub query: Vec<String>,
+}
+
+/// Command metadata filters, shared by `ttx search --store` and `ttx index commands --store`.
+#[derive(clap::Args, Debug)]
+pub struct Filters {
+    /// Commands that exited with this code.
+    #[arg(
+        long,
+        value_name = "CODE",
+        requires = "store",
+        allow_hyphen_values = true
+    )]
+    pub exit: Option<i32>,
+    /// Commands run in this directory.
+    #[arg(long, value_name = "PATH", requires = "store")]
+    pub directory: Option<String>,
+    /// Commands attributed to this principal.
+    #[arg(long, value_name = "NAME", requires = "store")]
+    pub principal: Option<String>,
+    /// Commands that started at or after this time.
+    #[arg(long, value_name = "UNIX_SECONDS", requires = "store")]
+    pub since: Option<u64>,
+    /// Commands that started before this time.
+    #[arg(long, value_name = "UNIX_SECONDS", requires = "store")]
+    pub before: Option<u64>,
+    /// Commands that ran at least this long.
+    #[arg(long, value_name = "MILLISECONDS", requires = "store")]
+    pub min_duration_ms: Option<u64>,
+}
+
+impl Filters {
+    /// The request's filters, validated; none when nothing is filtered.
+    fn active(self) -> anyhow::Result<Option<ttx_api::v1::CommandFilters>> {
+        active_filters(ttx_api::v1::CommandFilters {
+            exit: self.exit,
+            directory: self.directory,
+            principal: self.principal,
+            since_unix_ns: scaled_nanos(self.since, 1_000_000_000, "--since")?,
+            before_unix_ns: scaled_nanos(self.before, 1_000_000_000, "--before")?,
+            min_duration_ns: scaled_nanos(self.min_duration_ms, 1_000_000, "--min-duration-ms")?,
+        })
     }
-    let filters = active_filters(filters)?;
+}
+
+/// Search either index and print the shared result format.
+pub fn search(args: SearchArgs) -> anyhow::Result<()> {
+    let SearchArgs {
+        db,
+        store,
+        recording,
+        filters,
+        pretty,
+        query,
+    } = args;
+    let filters = filters.active()?;
+    // clap drops `requires = "store"` once `--db` conflicts with `--store`.
     anyhow::ensure!(
-        !args.is_empty()
-            && !(store && db.is_some())
-            && (store || (recording.is_none() && filters.is_none())),
-        USAGE
+        store || (recording.is_none() && filters.is_none()),
+        "--recording and metadata filters need --store"
     );
+    let args = query.as_slice();
     let hits = if store {
         if recording.is_some() {
             require_store_selectors(recording.clone())?;
@@ -209,12 +254,16 @@ impl From<Hit> for SearchResult {
             let (command, segment) = if let Some(end) = h.replay_end {
                 let range = format!("{start}..{}", Id::from_bytes(end));
                 let dir = shell_quote(&dir);
-                let command =
-                    format!("ttx export {dir} --segment {range} --from {offset} > recording.cast");
+                let command = format!(
+                    "ttx store export {dir} --segment {range} --from {offset} > recording.cast"
+                );
                 (command, range)
             } else {
                 let path = shell_quote(&format!("{dir}/{start}.seg"));
-                (format!("ttx cat --from {offset} {path}"), start.to_string())
+                (
+                    format!("ttx debug cat --from {offset} {path}"),
+                    start.to_string(),
+                )
             };
             SearchReplay::Available {
                 command,
@@ -253,11 +302,11 @@ impl From<StoreHit> for SearchResult {
             h.offset.and_then(|offset| {
                 let command = if h.replay_via_store && let Some(segment) = &selection {
                     let recording = shell_quote(&h.recording);
-                    format!("ttx export --store {recording} --segment {segment} --from {offset} > recording.cast")
+                    format!("ttx store export --store {recording} --segment {segment} --from {offset} > recording.cast")
                 } else if !h.replay_path.is_empty() {
                     let path = shell_quote(&h.replay_path);
                     let sudo = if h.replay_requires_root { "sudo " } else { "" };
-                    format!("{sudo}ttx cat --from {offset} {path}")
+                    format!("{sudo}ttx debug cat --from {offset} {path}")
                 } else {
                     return None;
                 };
@@ -355,71 +404,76 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// `ttx commands`: the newest derived commands, oldest of them first.
-pub fn commands(args: &[String]) -> anyhow::Result<()> {
-    if let [flag, rest @ ..] = args
-        && flag == "--store"
-    {
-        return commands_store(rest);
-    }
-    let (db, rest) = db_arg(args)?;
-    anyhow::ensure!(rest.is_empty(), "usage: ttx commands [--db PATH | --store]");
-    print_commands(&open(&db)?.commands(50)?, false)
+/// `ttx index commands`'s arguments: the local index, or with `--store` the daemon's.
+#[derive(clap::Args, Debug)]
+pub struct CommandsArgs {
+    /// The local index (default: $XDG_STATE_HOME/ttx/index.sqlite).
+    #[arg(long, value_name = "PATH", conflicts_with = "store")]
+    pub db: Option<PathBuf>,
+    /// List the daemon's store instead: your own recordings (root's: all).
+    #[arg(long)]
+    pub store: bool,
+    /// With --store: only this recording.
+    #[arg(long, value_name = "KEY", requires = "store")]
+    pub recording: Option<String>,
+    /// With --store: commands whose text matches.
+    #[arg(
+        long = "match",
+        value_name = "TEXT",
+        requires = "store",
+        conflicts_with = "id"
+    )]
+    pub query: Option<String>,
+    /// With --store: one command, in detail.
+    #[arg(long, value_name = "ID", requires = "store")]
+    pub id: Option<String>,
+    /// With --store: JSON records.
+    #[arg(long, requires = "store")]
+    pub json: bool,
+    /// With --store: command metadata filters.
+    #[command(flatten)]
+    pub filters: Filters,
 }
 
-/// Parse selectors for the existing authorized command-history request.
-fn command_selectors(mut args: &[String]) -> anyhow::Result<(ListStoreCommandsRequest, bool)> {
-    const USAGE: &str =
-        "usage: ttx commands --store [--recording KEY] [--match TEXT | --id ID] [--json]
-         filters: --exit CODE --directory PATH --principal NAME --since UNIX_SECONDS
-                  --before UNIX_SECONDS --min-duration-ms MILLISECONDS";
+/// `ttx index commands`: the newest derived commands, oldest of them first.
+pub fn commands(args: CommandsArgs) -> anyhow::Result<()> {
+    if args.store {
+        return commands_store(args);
+    }
+    // clap drops `requires = "store"` once `--db` conflicts with `--store`.
+    anyhow::ensure!(
+        args.recording.is_none()
+            && args.query.is_none()
+            && args.id.is_none()
+            && !args.json
+            && args.filters.active()?.is_none(),
+        "--recording, --match, --id, --json and metadata filters need --store"
+    );
+    print_commands(&open(&db_or_default(args.db)?)?.commands(50)?, false)
+}
+
+/// The authorized command-history request `ttx index commands --store` makes.
+fn command_selectors(args: CommandsArgs) -> anyhow::Result<(ListStoreCommandsRequest, bool)> {
     let mut req = ListStoreCommandsRequest {
         limit: 50,
+        recording: args.recording,
         ..Default::default()
     };
-    let mut filters = ttx_api::v1::CommandFilters::default();
-    let mut json = false;
-    while !args.is_empty() {
-        match args {
-            [flag, rest @ ..] if flag == "--json" && !json => {
-                json = true;
-                args = rest;
-            }
-            [flag, key, rest @ ..]
-                if flag == "--recording" && req.recording.is_none() && !key.starts_with('-') =>
-            {
-                req.recording = Some(key.clone());
-                args = rest;
-            }
-            [flag, text, rest @ ..]
-                if flag == "--match"
-                    && req.query.is_empty()
-                    && req.command_id.is_none()
-                    && !text.trim().is_empty() =>
-            {
-                req.query = text.clone();
-                args = rest;
-            }
-            [flag, id, rest @ ..]
-                if flag == "--id" && req.query.is_empty() && req.command_id.is_none() =>
-            {
-                req.command_id = Some(
-                    id.parse::<Id>()
-                        .context("invalid command ID")?
-                        .to_bytes()
-                        .to_vec(),
-                );
-                req.limit = 1;
-                args = rest;
-            }
-            [flag, value, rest @ ..] if parse_metadata_filter(&mut filters, flag, value)? => {
-                args = rest;
-            }
-            _ => anyhow::bail!(USAGE),
-        }
+    if let Some(text) = args.query {
+        anyhow::ensure!(!text.trim().is_empty(), "--match takes text");
+        req.query = text;
     }
-    req.filters = active_filters(filters)?;
-    Ok((req, json))
+    if let Some(id) = args.id {
+        req.command_id = Some(
+            id.parse::<Id>()
+                .context("invalid command ID")?
+                .to_bytes()
+                .to_vec(),
+        );
+        req.limit = 1;
+    }
+    req.filters = args.filters.active()?;
+    Ok((req, args.json))
 }
 
 /// Validate filters and omit the request field for unfiltered clients.
@@ -433,50 +487,18 @@ fn active_filters(
     Ok(Some(filters))
 }
 
-/// Consume a shared command metadata option, or leave other arguments alone.
-fn parse_metadata_filter(
-    filters: &mut ttx_api::v1::CommandFilters,
-    flag: &str,
-    value: &str,
-) -> anyhow::Result<bool> {
-    match flag {
-        "--exit" if filters.exit.is_none() => {
-            filters.exit = Some(value.parse().context("invalid exit code")?);
-        }
-        "--directory" if filters.directory.is_none() => {
-            filters.directory = Some(value.to_owned());
-        }
-        "--principal" if filters.principal.is_none() => {
-            filters.principal = Some(value.to_owned());
-        }
-        "--since" if filters.since_unix_ns.is_none() => {
-            filters.since_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
-        }
-        "--before" if filters.before_unix_ns.is_none() => {
-            filters.before_unix_ns = Some(scaled_nanos(value, 1_000_000_000, flag)?);
-        }
-        "--min-duration-ms" if filters.min_duration_ns.is_none() => {
-            filters.min_duration_ns = Some(scaled_nanos(value, 1_000_000, flag)?);
-        }
-        "--exit" | "--directory" | "--principal" | "--since" | "--before" | "--min-duration-ms" => {
-            anyhow::bail!("duplicate history filter {flag}");
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-/// Convert a nonnegative CLI time or duration without overflow.
-fn scaled_nanos(value: &str, unit: u64, flag: &str) -> anyhow::Result<u64> {
+/// Convert a nonnegative CLI time or duration to nanoseconds without overflow.
+fn scaled_nanos(value: Option<u64>, unit: u64, flag: &str) -> anyhow::Result<Option<u64>> {
     value
-        .parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(unit))
-        .with_context(|| format!("invalid value for {flag}"))
+        .map(|n| {
+            n.checked_mul(unit)
+                .with_context(|| format!("invalid value for {flag}"))
+        })
+        .transpose()
 }
 
 /// List the newest matching commands or inspect one invocation.
-fn commands_store(args: &[String]) -> anyhow::Result<()> {
+fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
     let (request, json) = command_selectors(args)?;
     let detail = request.command_id.is_some();
     if detail || request.recording.is_some() || !request.query.is_empty() {
@@ -627,12 +649,10 @@ fn print_commands(rows: &[CommandRow], show_recording: bool) -> anyhow::Result<(
     Ok(())
 }
 
-/// `ttx submissions`: the newest returns, oldest of them first, with ids
-/// for `ttx assert split`.
-pub fn submissions(args: &[String]) -> anyhow::Result<()> {
-    let (db, rest) = db_arg(args)?;
-    anyhow::ensure!(rest.is_empty(), "usage: ttx submissions [--db PATH]");
-    let idx = open(&db)?;
+/// `ttx index submissions`: the newest returns, oldest of them first, with
+/// ids for `ttx index assert split`.
+pub fn submissions(db: Option<PathBuf>) -> anyhow::Result<()> {
+    let idx = open(&db_or_default(db)?)?;
     let out = std::io::stdout();
     let mut out = out.lock();
     for s in idx.submissions(50)?.iter().rev() {
@@ -647,16 +667,12 @@ pub fn submissions(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx assert reject|merge <command id> [reason]` and `ttx assert split
-/// <submission id> [reason]`: append a correction to the assertion log
-/// beside the index, at the evidence coordinate the id stands for, then
-/// re-index to see it applied.
-pub fn assert(args: &[String]) -> anyhow::Result<()> {
-    let (db, rest) = db_arg(args)?;
-    let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason] | retract <assertion id> [reason]";
-    let [verb, id, reason @ ..] = rest else {
-        anyhow::bail!(usage);
-    };
+/// `ttx index assert reject|merge <command id> [reason]`, `split
+/// <submission id> [reason]` and `retract <assertion id> [reason]`: append
+/// a correction to the assertion log beside the index, at the evidence
+/// coordinate the id stands for, then re-index to see it applied.
+pub fn assert(db: Option<PathBuf>, verb: &str, id: &str, reason: &[String]) -> anyhow::Result<()> {
+    let db = db_or_default(db)?;
     let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
     // An agent asserts under its grant's principal, vouched for by the
     // daemon; an unusable grant is an error, not the human's name.
@@ -702,7 +718,7 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
         return append_assertion(&dir, retract, "retract", id);
     }
     let idx = open(&db)?;
-    let (kind, at) = match verb.as_str() {
+    let (kind, at) = match verb {
         "reject" | "merge" => {
             let at = idx
                 .command_start(&id.to_bytes())?
@@ -720,7 +736,7 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
                 .with_context(|| format!("no submission {id} in the index"))?;
             (v1::assertion::Kind::Split, at)
         }
-        _ => anyhow::bail!(usage),
+        _ => anyhow::bail!("no assertion verb {verb}: reject, merge, split or retract"),
     };
     let terminal = assertion_terminal(&at.terminal)
         .with_context(|| format!("invalid terminal key {}", at.terminal))?;
@@ -805,7 +821,7 @@ fn append_assertion(dir: &Path, mut a: v1::Assertion, verb: &str, about: Id) -> 
     let apply = if a.recording.is_some() {
         "the daemon applies it on its next index pass"
     } else {
-        "run `ttx index` to apply"
+        "run `ttx index build` to apply"
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -913,11 +929,10 @@ pub(crate) struct Assertions {
     pub(crate) made: HashMap<String, String>,
 }
 
-/// `ttx assertions [--db PATH]`: every assertion made, with its id, and
-/// whether a later one withdrew or replaced it.
-pub fn assertions(args: &[String]) -> anyhow::Result<()> {
-    let (db, rest) = db_arg(args)?;
-    anyhow::ensure!(rest.is_empty(), "usage: ttx assertions [--db PATH]");
+/// `ttx index assertions [--db PATH]`: every assertion made, with its id,
+/// and whether a later one withdrew or replaced it.
+pub fn assertions(db: Option<PathBuf>) -> anyhow::Result<()> {
+    let db = db_or_default(db)?;
     let all = assertion_frames(&assertions_dir(&db));
     let superseded = superseded_assertions(&all);
     let out = std::io::stdout();
@@ -968,11 +983,9 @@ pub(crate) fn fts_query(words: &[String]) -> String {
         .join(" ")
 }
 
-fn db_arg(args: &[String]) -> anyhow::Result<(PathBuf, &[String])> {
-    match args {
-        [flag, path, rest @ ..] if flag == "--db" => Ok((PathBuf::from(path), rest)),
-        rest => Ok((default_db()?, rest)),
-    }
+/// The index `--db` names, or the default one.
+fn db_or_default(db: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    db.map_or_else(default_db, Ok)
 }
 
 /// `ttx search --store <query>`: the daemon's index of the store, over
@@ -1644,16 +1657,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_refuses_a_flag_as_the_database_path() {
-        let args = ["--db", "--exit", "0", "word"].map(String::from);
-        let error = search(&args).expect_err("a flag is not a database");
-        assert!(
-            error.to_string().starts_with("usage: ttx search"),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn forget_retries_an_owed_scrub_for_an_already_deleted_recording() {
         const CHILD: &str = "TTX_TEST_FORGET_INDEX_CHILD";
         const TERMINAL: &str = "synthetic";
@@ -1701,9 +1704,70 @@ mod tests {
     }
 
     #[test]
+    fn a_store_only_option_without_store_is_refused() {
+        use crate::cli::{Cli, Command, Index, IndexGroup};
+        use clap::Parser;
+        let db = ["--db", "/nonexistent/ttx-test/index.sqlite"];
+        let id = Id::from_u128(42).to_string();
+        for option in [&["--exit", "2"][..], &["--recording", "k"]] {
+            let line = ["ttx", "search"]
+                .iter()
+                .chain(&db)
+                .chain(option)
+                .chain(&["word"]);
+            // Refused by clap or by the handler, never run unfiltered.
+            let Ok(cli) = Cli::try_parse_from(line) else {
+                continue;
+            };
+            let Command::Search(args) = cli.command else {
+                panic!("not `ttx search`");
+            };
+            let error = search(args).expect_err("a store-only option without --store");
+            assert!(
+                error.to_string().contains("need --store"),
+                "{option:?}: {error}"
+            );
+        }
+        for option in [
+            &["--json"][..],
+            &["--exit", "2"],
+            &["--recording", "k"],
+            &["--match", "make"],
+            &["--id", &id],
+        ] {
+            let line = ["ttx", "index", "commands"].iter().chain(&db).chain(option);
+            let Ok(cli) = Cli::try_parse_from(line) else {
+                continue;
+            };
+            let Command::Index(IndexGroup {
+                command: Some(Index::Commands(args)),
+                ..
+            }) = cli.command
+            else {
+                panic!("not `ttx index commands`");
+            };
+            let error = commands(args).expect_err("a store-only option without --store");
+            assert!(
+                error.to_string().contains("need --store"),
+                "{option:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn store_command_selectors_keep_metadata_and_exclusive_lookup_modes() {
+        use crate::cli::{Cli, Command, Index, IndexGroup};
+        use clap::Parser;
         let parse = |args: &[&str]| {
-            command_selectors(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>())
+            let line = ["ttx", "index", "commands", "--store"].iter().chain(args);
+            let Command::Index(IndexGroup {
+                command: Some(Index::Commands(args)),
+                ..
+            }) = Cli::try_parse_from(line)?.command
+            else {
+                anyhow::bail!("not `ttx index commands`");
+            };
+            command_selectors(args)
         };
         let (request, json) = parse(&[
             "--recording",
@@ -1776,10 +1840,9 @@ mod tests {
             ("--before", "3"),
             ("--min-duration-ms", "5"),
         ] {
-            let error = parse(&[flag, value, flag, value]).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("duplicate history filter {flag}")
+            assert!(
+                parse(&[flag, value, flag, value]).is_err(),
+                "a duplicate {flag} was accepted"
             );
         }
     }
@@ -1829,7 +1892,7 @@ mod tests {
         let remote = SearchResult::from(hit.clone());
         assert_eq!(
             remote.replay_hint(),
-            Some(format!("ttx export --store 'user'\\''s terminal' --segment {segment} --from 7 > recording.cast").as_str())
+            Some(format!("ttx store export --store 'user'\\''s terminal' --segment {segment} --from 7 > recording.cast").as_str())
         );
         assert_eq!(remote.json()["replay"]["segment"], segment.to_string());
         assert_eq!(remote.directory.as_deref(), Some("/srv/project"));
@@ -1841,7 +1904,7 @@ mod tests {
         });
         assert_eq!(
             local.replay_hint(),
-            Some("sudo ttx cat --from 7 '/tmp/user'\\''s directory/recording.seg'")
+            Some("sudo ttx debug cat --from 7 '/tmp/user'\\''s directory/recording.seg'")
         );
         assert!(local.json()["replay"]["segment"].is_null());
         assert!(
@@ -1852,7 +1915,7 @@ mod tests {
             })
             .replay_hint()
             .unwrap()
-            .starts_with("ttx cat")
+            .starts_with("ttx debug cat")
         );
         assert!(
             SearchResult::from(StoreHit {

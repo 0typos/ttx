@@ -556,7 +556,7 @@ impl Grants {
             return Ok(None);
         };
         if holder == id {
-            return Err("the lock is this grant's own: `ttx unlock` releases it".into());
+            return Err("the lock is this grant's own: `ttx grant unlock` releases it".into());
         }
         if !self.descendants(id).contains(&holder) {
             return Err("only a lock held by a grant narrowed from this one".into());

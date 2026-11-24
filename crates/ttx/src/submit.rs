@@ -9,14 +9,42 @@ use ttx_frame::Message;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_proxy::queue::socket_path;
 
-/// `ttx submit`.
-pub fn submit(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx submit [--wait SECS] [--raw] <terminal id> <text...>";
-    let (mut req, rest, raw) = flags(args)?;
-    let [terminal, words @ ..] = rest else {
-        anyhow::bail!(usage);
-    };
-    anyhow::ensure!(!words.is_empty(), usage);
+/// `ttx submit`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct SubmitArgs {
+    /// How long to wait for the prompt to be clear, in seconds.
+    #[arg(long, value_name = "SECS")]
+    pub wait: Option<f64>,
+    /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the grant's w bit).
+    #[arg(long)]
+    pub raw: bool,
+    /// The owned terminal's id.
+    pub terminal: String,
+    /// The line to type.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub text: Vec<String>,
+}
+
+/// `ttx run`'s arguments.
+#[derive(clap::Args, Debug)]
+pub struct RunArgs {
+    /// How long to wait for the terminal to be free, in seconds.
+    #[arg(long, value_name = "SECS")]
+    pub wait: Option<f64>,
+    /// Set a variable for the command; the last value of a name wins.
+    #[arg(long, value_name = "NAME=value")]
+    pub env: Vec<String>,
+    /// The agent-owned terminal's id.
+    pub terminal: String,
+    /// The exact argv to execute, after `--`.
+    #[arg(last = true, required = true)]
+    pub argv: Vec<String>,
+}
+
+/// `ttx submit [--wait SECS] [--raw] <terminal id> <text...>`.
+pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
+    let mut req = request(args.wait, Vec::new())?;
+    let (terminal, words, raw) = (&args.terminal, &args.text, args.raw);
     if raw {
         // Raw input (the grant's `w` bit): escapes for what a key sends,
         // `\r`, `\n`, `\t`, `\e`, `\\`, and `\xNN`.
@@ -33,17 +61,13 @@ pub fn submit(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// `ttx run [--wait SECS] <terminal id> -- <argv...>`:
+/// `ttx run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>`:
 /// execute an exact argv on an agent-owned terminal, wait for it, and
 /// leave with its exit code.
-pub fn run(args: &[String]) -> anyhow::Result<i32> {
-    let usage = "usage: ttx run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>";
-    let (mut req, rest, raw) = flags(args)?;
-    let [terminal, sep, argv @ ..] = rest else {
-        anyhow::bail!(usage);
-    };
-    anyhow::ensure!(!raw && sep == "--" && !argv.is_empty(), usage);
-    req.argv = argv.to_vec();
+pub fn run(args: RunArgs) -> anyhow::Result<i32> {
+    let mut req = request(args.wait, args.env)?;
+    let terminal = &args.terminal;
+    req.argv = args.argv;
     req.cwd = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -61,35 +85,21 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
     })
 }
 
-fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String], bool)> {
-    let mut req = Submit {
+/// A queue request with the bearer grant, `wait` seconds (default 10), and
+/// `env` for a run.
+fn request(wait: Option<f64>, env: Vec<String>) -> anyhow::Result<Submit> {
+    anyhow::ensure!(
+        env.iter().all(|v| v.contains('=')),
+        "--env takes NAME=value"
+    );
+    Ok(Submit {
         // The bearer grant, from the environment only (an argument would be
         // world-readable and recorded); the principal is the grant's.
         grant: crate::client::optional_grant()?.unwrap_or_default(),
-        wait_ms: 10_000,
+        wait_ms: wait.map_or(10_000, |secs| (secs * 1000.0) as u32),
+        env,
         ..Submit::default()
-    };
-    let mut rest = args;
-    let mut raw = false;
-    loop {
-        match rest {
-            [flag, v, more @ ..] if flag == "--env" => {
-                anyhow::ensure!(v.contains('='), "--env takes NAME=value");
-                req.env.push(v.clone());
-                rest = more;
-            }
-            [flag, v, more @ ..] if flag == "--wait" => {
-                let secs: f64 = v.parse().context("--wait takes seconds")?;
-                req.wait_ms = (secs * 1000.0) as u32;
-                rest = more;
-            }
-            [flag, more @ ..] if flag == "--raw" => {
-                raw = true;
-                rest = more;
-            }
-            _ => return Ok((req, rest, raw)),
-        }
-    }
+    })
 }
 
 fn ask(terminal: &str, req: &Submit) -> anyhow::Result<Reply> {
@@ -153,16 +163,26 @@ mod tests {
 
     #[test]
     fn raw_and_wait_options_work_in_either_order() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
         for order in [["--raw", "--wait", "1.5"], ["--wait", "1.5", "--raw"]] {
-            let args: Vec<_> = order
+            let line = ["ttx", "submit"]
                 .into_iter()
-                .chain(["terminal", "keys"])
-                .map(str::to_owned)
-                .collect();
-            let (req, rest, raw) = flags(&args).expect("valid flags");
-            assert!(raw);
-            assert_eq!(req.wait_ms, 1500);
-            assert_eq!(rest, &args[3..]);
+                .chain(order)
+                .chain(["terminal", "keys"]);
+            let Command::Submit(args) = Cli::try_parse_from(line).expect("valid flags").command
+            else {
+                panic!("not `ttx submit`");
+            };
+            assert!(args.raw);
+            assert_eq!(
+                request(args.wait, Vec::new()).expect("request").wait_ms,
+                1500
+            );
+            assert_eq!(
+                (args.terminal.as_str(), args.text.as_slice()),
+                ("terminal", &["keys".to_owned()][..])
+            );
         }
     }
 

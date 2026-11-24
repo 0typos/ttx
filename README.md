@@ -88,8 +88,8 @@ Find something later, from any managed shell:
 
 ```console
 $ ttx search --store --pretty 'connection refused'
-$ ttx commands --store --exit 2 --directory /src --json
-$ ttx export --store "$key" --command "$command_id" > command.cast
+$ ttx index commands --store --exit 2 --directory /src --json
+$ ttx store export --store "$key" --command "$command_id" > command.cast
 $ asciinema play command.cast
 ```
 
@@ -99,7 +99,7 @@ selector and output format is in [the CLI guide](docs/operator.md#inspect-a-reco
 
 ## Choose what is recorded
 
-`sudo ttx level <level>` changes what the daemon records while it runs, with
+`sudo ttx capture level <level>` changes what the daemon records while it runs, with
 no restart:
 
 | level | records |
@@ -108,15 +108,15 @@ no restart:
 | `ptys` | every terminal (the default) |
 | `shells` | only `ttx shell` sessions; the kernel's recording hooks are detached |
 
-`ttx private` runs a shell nothing records, `ttx pause` stops capture on a
-terminal for a while, and `ttx mute <pid>` stops recording what a noisy
-launcher starts. `ttx delete <id>` removes a recording for good, by its owner
+`ttx private` runs a shell nothing records, `ttx capture pause` stops capture on a
+terminal for a while, and `ttx capture mute <pid>` stops recording what a noisy
+launcher starts. `ttx store delete <id>` removes a recording for good, by its owner
 at the keyboard or by root.
 
 ## Open the dashboard
 
 ```sh
-sudo ttx dashboard
+sudo ttx dashboard serve
 ```
 
 Open the loopback URL it prints, press **Start sign-in**, and approve the code
@@ -124,7 +124,7 @@ from a terminal. Each approval gives only what it names:
 
 | approval | the browser may |
 |---|---|
-| `sudo ttx approve CODE` | read everything, and name sessions |
+| `sudo ttx dashboard approve CODE` | read everything, and name sessions |
 | `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into |
 | `… --delete` | also delete whole sessions and runs, each deletion on record with the sign-in |
 | `… --control pts7` | type into that one terminal for 15 minutes |
@@ -137,7 +137,7 @@ one name and allows security-key sign-in. See
 ## Hand a terminal to an agent
 
 Make it a `ttx shell` (`sudo ttx send --wrap pts7` starts one in a running
-terminal), issue a grant from inside it with `ttx grant <name>`, and the
+terminal), issue a grant from inside it with `ttx grant issue <name>`, and the
 holder types through the shell's own rules with `ttx submit`. The shell waits
 for the keyboard to fall quiet, refuses while a password is being read, and
 records every line with who sent it. There is deliberately no grant for typing

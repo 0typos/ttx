@@ -81,7 +81,7 @@ pub struct TrackRequest {
     pub reason: String,
     /// `ttx private`: the terminals it was started from go dark too.
     pub private: bool,
-    /// `ttx pause`/`resume`: marked `paused`/`resumed`.
+    /// `ttx capture pause`/`resume`: marked `paused`/`resumed`.
     pub pause: bool,
     /// A pause the daemon ends after this many seconds (0: none).
     pub for_secs: u32,
@@ -2620,7 +2620,7 @@ fn type_unproxied(
     }
     let Some(typing) = typing else {
         return Err(Status::failed_precondition(
-            "typing into terminals that are not a ttx shell is off: root turns it on with `ttx level --input on`, and ttxd needs CAP_SYS_ADMIN and kernel programs it loaded itself",
+            "typing into terminals that are not a ttx shell is off: root turns it on with `ttx capture level --input on`, and ttxd needs CAP_SYS_ADMIN and kernel programs it loaded itself",
         ));
     };
     let refuse = |why: &str| {

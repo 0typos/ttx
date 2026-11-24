@@ -30,7 +30,7 @@ larger frame are reported as incomplete. The original segment is retained
 under the normal raw retention policy.
 
 ```sh
-ttx export /path/to/recording > recording.cast
+ttx store export /path/to/recording > recording.cast
 asciinema play recording.cast
 agg recording.cast recording.gif
 ```
@@ -73,13 +73,13 @@ Installing the binaries and unit places files on disk. Enabling and
 starting the unit runs host-wide capture. The daemon also starts an
 adjacent `ttx` as the indexer when available, unless started with
 `--no-indexer`. Managed recording begins when you invoke `ttx shell`.
-The dashboard starts separately with `ttx dashboard`. Typing into
-observed terminals requires `sudo ttx level --input on` (or `ttxd
+The dashboard starts separately with `ttx dashboard serve`. Typing into
+observed terminals requires `sudo ttx capture level --input on` (or `ttxd
 --allow-input` at first start) and terminal-specific approval.
 
 ### Choose what is recorded
 
-`ttx level` says what the daemon records, and `sudo ttx level <level>`
+`ttx capture level` says what the daemon records, and `sudo ttx capture level <level>`
 changes it while it runs, as does the dashboard's Storage tab for a sign-in
 approved with `--manage-retention`:
 
@@ -98,7 +98,7 @@ where it was not; commands being followed when the level leaves `pipes`
 are kept to their end, and cut where it goes to `shells`.
 
 Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
-startup failures, and `sudo ttx storage` for retention status. If required
+startup failures, and `sudo ttx store status` for retention status. If required
 eBPF setup fails, the daemon exits. Existing managed proxies can spool
 locally, and daemon history is unavailable until it starts successfully.
 The [operator tooling plan](../IMPLEMENTATION.md#hardening-before-feature-expansion)
@@ -135,7 +135,7 @@ features.
 
 ### Choose a storage budget
 
-Run `sudo ttx storage` to see the effective retention targets, the last
+Run `sudo ttx store status` to see the effective retention targets, the last
 retention sweep's raw and derived-text totals, and free space on the store
 filesystem. The sweep runs about once a minute. Unavailable measurements
 are reported as `null`.
@@ -180,13 +180,13 @@ With matching versions of `ttx` and `ttxd` installed and the daemon
 running, start an operator session:
 
 ```sh
-sudo ttx dashboard
+sudo ttx dashboard serve
 ```
 
 Open the printed loopback URL and click **Start sign-in**. Copy and run
-`sudo ttx approve CODE` from the dashboard. By default it grants monitoring:
+`sudo ttx dashboard approve CODE` from the dashboard. By default it grants monitoring:
 reading everything and naming sessions, which can replace or remove a name
-another viewer or `ttx label` gave. Add `--manage-retention` to allow
+another viewer or `ttx store label` gave. Add `--manage-retention` to allow
 retention changes.
 The code expires after two minutes. The browser stores the approved session
 for page reloads for up to eight hours (longer under `--origin`, below). Browser tab duplication or restore
@@ -201,7 +201,7 @@ Variables whose names look like secrets (`TOKEN`, `SECRET`, `PASS`, `KEY`,
 `AUTH`, `GRANT`, and the like), URLs that carry a password, and long random
 values are kept by name with the value hidden; that is a guess, so treat
 the rest as you would the recording. The dashboard shows it under
-**Environment** on an open session; `ttx export` leaves it out of the cast.
+**Environment** on an open session; `ttx store export` leaves it out of the cast.
 A terminal whose session leader is not yet a shell when it first speaks (an
 ssh login that prints a banner, `su`, `sudo`) records none, and so do
 private shells and recordings begun before this was built.
@@ -225,23 +225,23 @@ it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
 (GNU `cat` 9.x does) are kept too, on x86-64. Each user's kept output is capped by `--output-cap`
 (default 1G): past it the oldest goes first, and the command says so. Its
 text is searchable and names the command that wrote it; the dashboard shows
-it in the command's fold, and `ttx export --store <run> --command <id>`
+it in the command's fold, and `ttx store export --store <run> --command <id>`
 gives it as a cast. It is kept as written, secrets included: mute what should not be, or
 use `ttx private`. Standard input, other descriptors, terminals, and what a
 command's children write after it exits are not kept.
 
-`ttx mute <pid>` stops recording what a running launcher starts, for its
-life (yours, typed by hand in a `ttx shell`, or root's); `sudo ttx mute
+`ttx capture mute <pid>` stops recording what a running launcher starts, for its
+life (yours, typed by hand in a `ttx shell`, or root's); `sudo ttx capture mute
 --program <name or path>` does it for every process running that program,
-now and later. `--delete` also deletes the runs it already left, `ttx mute
---unmute ...` takes a mute off, and `ttx mute --list` shows them. A mute
+now and later. `--delete` also deletes the runs it already left, `ttx capture mute
+--unmute ...` takes a mute off, and `ttx capture mute --list` shows them. A mute
 stops what is started after it: commands already running are recorded to
 their end. These are kept per login
 user under `<data>/runs/<uid>/`, one recording (a run) per launcher for at
-most a day, and never in the host log. `sudo ttx dump` prints a run's
-segment; remove a run with `ttx delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
+most a day, and never in the host log. `sudo ttx debug dump` prints a run's
+segment; remove a run with `ttx store delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
 its line, directory, exit and duration, and nothing of what it printed), so
-`ttx commands`, search and the dashboard have them; a run of 2,000 commands
+`ttx index commands`, search and the dashboard have them; a run of 2,000 commands
 is continued in another. In the dashboard a run is a row under **No
 terminal** in the cabinet, folded under the program that launched its
 commands (`claude`, `codex`, `make`), and a run's commands are listed as the
@@ -250,7 +250,7 @@ one that started it, by process id). Its commands join the latest-commands feed 
 is switched on (off by default: an agent at work starts many a minute). Runs count against the
 raw target like any recording, and a user's runs have a 2 GiB cap of their
 own: past it that user's oldest sealed runs expire first, so a storm of
-commands cannot crowd out terminal history. `ttx delete <run id>` removes
+commands cannot crowd out terminal history. `ttx store delete <run id>` removes
 a run, open or sealed: as root, or as its user typed by hand in a
 `ttx shell`, as for any recording (an agent cannot delete the record of
 what it ran). That is how a command line that carried a secret is taken
@@ -276,8 +276,8 @@ with pinned capture across daemon restarts. Use `--no-pin` for isolated
 capture runs, where a daemon restart drops its kernel maps.
 
 Sessions can be named. `ttx shell --label NAME` names a recording as it
-starts, `ttx label <recording> [text]` names or (with no text) unnames one
-afterwards, and `ttx label . text` names the `ttx shell` you are in. In the
+starts, `ttx store label <recording> [text]` names or (with no text) unnames one
+afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
 dashboard any signed-in viewer can name a session, from the **Label** box
 on an open session or the pencil beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
@@ -291,7 +291,7 @@ and `\e`, `\t`, `\xNN` work as in `ttx submit --raw`), one line at a
 time. The shell's own proxy does the typing, by its own rules: it waits
 for the keyboard to be quiet, refuses while the terminal reads a line
 without echo (a `sudo` password; programs that read keys raw, such as a
-curses passphrase box, are not recognised), refuses `ttx untrack`,
+curses passphrase box, are not recognised), refuses `ttx capture untrack`,
 `track`, `pause`, `resume` and `private`, refuses while the terminal is
 paused, and records the keys with the sending process and its login user.
 The keys are also in your command line, so in `sudo`'s log and your shell
@@ -300,7 +300,7 @@ administrative capability on the host, and the proxy takes such input
 only from the daemon's own process.
 
 A terminal that is not a `ttx shell` is typed into by the daemon itself,
-and only while root allows it (`sudo ttx level --input on`). The daemon opens the
+and only while root allows it (`sudo ttx capture level --input on`). The daemon opens the
 terminal through a process that holds it, has the kernel confirm which
 terminal that is before a byte is sent, refuses while a line is read
 without echo or while earlier input is unread, and refuses a terminal
@@ -319,14 +319,14 @@ it loses track of process events until it is restarted.
 
 To hand a terminal to an agent or another user, make it a `ttx shell`
 and grant that: `sudo ttx send --wrap pts7` starts one in the terminal's
-shell, and a grant issued for it (`ttx grant`, typed there, or by root
+shell, and a grant issued for it (`ttx grant issue`, typed there, or by root
 with `--proxy`) lets its holder type through the shell's own rules with
 `ttx submit`. There is no grant for typing straight into an ordinary
 terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
 
 The dashboard can type into one terminal for a quarter of an hour:
-approve the sign-in with `sudo ttx approve CODE --control pts7` (with or
+approve the sign-in with `sudo ttx dashboard approve CODE --control pts7` (with or
 without `--manage-retention`, which does not imply it). A **Type into
 this terminal** box then shows on that terminal's session, and only
 there; the limit is the server's, not the page's. Return in the box does
@@ -339,10 +339,10 @@ leave types as the terminal's user, and with a recent `sudo` there can
 become root. Give it for terminals you would hand your keyboard to.
 
 The dashboard can also delete: approve the sign-in with
-`sudo ttx approve CODE --delete`, which also gives what
+`sudo ttx dashboard approve CODE --delete`, which also gives what
 `--manage-retention` does (retention, the recording level, typing allowed). A **Delete for
 good** box then shows on the open session or run; typing the last six
-characters of its id deletes it as `sudo ttx delete <id>` would, and it
+characters of its id deletes it as `sudo ttx store delete <id>` would, and it
 does not come back. Each deletion is recorded with the sign-in's code and
 the login user who approved it. The leave lasts as long as the sign-in,
 ends with a restart of the dashboard, and is never given by a key.
@@ -350,7 +350,7 @@ ends with a restart of the dashboard, and is never given by a key.
 A dashboard served under one public name (`--origin`) can be signed in to
 with a security key, and keeps its sessions across a restart. Register a
 key once from a browser signed in by code: approve it with
-`sudo ttx approve CODE --enroll yubikey` (add `--manage-retention` for a
+`sudo ttx dashboard approve CODE --enroll yubikey` (add `--manage-retention` for a
 key that may also manage), then press **Register security key** in the
 page within five minutes. After that **Sign in with security key** is a
 touch of the key. A touch alone monitors (reads, and names sessions); a key that also checked its PIN or
@@ -366,7 +366,7 @@ sessions as well). All of it is kept under `/var/lib/ttx-dashboard`, one
 small root-only file each.
 
 To reach it from another device, put a TLS reverse proxy in front and name
-the address it serves: `sudo ttx dashboard --port 18792 --origin
+the address it serves: `sudo ttx dashboard serve --port 18792 --origin
 https://ttx.example.net`. The dashboard still listens only on loopback and
 then answers only requests that name that origin. Point the proxy at
 `127.0.0.1`, not `localhost`, and keep the dashboard running as a service:
@@ -460,9 +460,9 @@ the command the replay is on is highlighted in the list. The terminal is
 stretched sideways to span the pane, so a taller pane distorts it less. Where the shell reports command
 starts with OSC 133 the replay lands exactly on them. Otherwise it aims
 about two seconds early, and can miss after the host was suspended. Each expanded command can copy its
-text, its output, or the `ttx export` command for its cast. For
+text, its output, or the `ttx store export` command for its cast. For
 recordings over 64 MiB, stream the cast using
-`ttx export --store RECORDING`.
+`ttx store export --store RECORDING`.
 
 Changes made through the dashboard apply at the next sweep and persist
 across daemon restarts. Once saved, they override the startup
@@ -509,7 +509,7 @@ that shell so the daemon can record its owner. From the checkout, use
 The store index refreshes a fraction of a second after a terminal speaks, and at
 least once a minute. A busy store is indexed in larger passes, each
 followed by a rest ten times its length, so indexing stays near a tenth
-of one core. Use `target/release/ttx commands --store`
+of one core. Use `target/release/ttx index commands --store`
 for recent derived commands. With `TTX_GRANT` set, both use the grant's
 `r` permission and cover its owned recording.
 
@@ -521,7 +521,7 @@ has status `expired` when raw bytes have expired. Use `--pretty` for labeled
 sections with color on terminals. Set `NO_COLOR` to disable color. A local
 replay command containing `<dir>` uses that placeholder for the spool directory.
 
-Use `ttx export --store <recording key> > recording.cast` to export
+Use `ttx store export --store <recording key> > recording.cast` to export
 the whole recording with the same permissions. Play either with
 `asciinema play recording.cast`.
 
@@ -542,10 +542,10 @@ The daemon applies the filter before limiting the result count.
 
 ```sh
 ttx search --store --recording "$key" --pretty 'config unavailable'
-ttx commands --store --recording "$key"
-ttx commands --store --match 'make probe' --json
-ttx commands --store --id "$command_id" --json
-ttx commands --store --exit 2 --directory /src --min-duration-ms 100 --json
+ttx index commands --store --recording "$key"
+ttx index commands --store --match 'make probe' --json
+ttx index commands --store --id "$command_id" --json
+ttx index commands --store --exit 2 --directory /src --min-duration-ms 100 --json
 ttx search --store --exit 2 --directory /src 'config unavailable'
 ```
 
@@ -560,7 +560,7 @@ To play one command's recorded output, take its recording key and command ID
 from the command list or detail view.
 
 ```sh
-ttx export --store "$key" --command "$command_id" > command.cast &&
+ttx store export --store "$key" --command "$command_id" > command.cast &&
   asciinema play command.cast
 ```
 
@@ -570,13 +570,13 @@ Update both binaries and let the history index refresh after upgrading.
 Watch indexed command changes from a managed shell:
 
 ```sh
-ttx watch-commands --recording "$key"
-ttx watch-commands --recording "$key" --after "$cursor"
+ttx index watch --recording "$key"
+ttx index watch --recording "$key" --after "$cursor"
 ```
 
 The stream emits newline-delimited JSON. The first line is a checkpoint,
 followed by `changed` and `removed` records carrying a recording key, command
-ID, and cursor. Use `ttx commands --store --id ID --json` to fetch the current
+ID, and cursor. Use `ttx index commands --store --id ID --json` to fetch the current
 details of a changed command. Save each cursor after processing its line,
 and resume in the same scope. With no cursor the stream starts at the
 current head. If the cursor expires or your recording access changes,
@@ -596,7 +596,7 @@ them. Unfiltered search still covers both. Put flags before the query and
 use `--` to search for text that starts with a filter flag.
 
 To reject a wrong boundary in the managed command history, take its command ID
-from `ttx commands --store`. Run the correction as root against the store
+from `ttx index commands --store`. Run the correction as root against the store
 index. The daemon applies it on its next index pass.
 
 ```sh
@@ -615,8 +615,8 @@ index and its assertion log. Run these commands as your user.
 ```sh
 spool=/path/to/saved/spool
 review=$(mktemp -d)
-ttx index --db "$review/original.sqlite" "$spool"
-ttx commands --db "$review/original.sqlite"
+ttx index build --db "$review/original.sqlite" "$spool"
+ttx index commands --db "$review/original.sqlite"
 ```
 
 Pick a command boundary to reject and replace `COMMAND_ID` below. The first
@@ -624,18 +624,18 @@ command prints the assertion ID. The fresh index should omit the rejected
 boundary.
 
 ```sh
-ttx assert --db "$review/original.sqlite" reject COMMAND_ID 'beta review'
-ttx index --db "$review/rejected.sqlite" "$spool"
-ttx commands --db "$review/rejected.sqlite"
+ttx index assert --db "$review/original.sqlite" reject COMMAND_ID 'beta review'
+ttx index build --db "$review/rejected.sqlite" "$spool"
+ttx index commands --db "$review/rejected.sqlite"
 ```
 
 Use that assertion ID to undo the correction, then check that the original
 command ID returns in a fresh index.
 
 ```sh
-ttx assert --db "$review/original.sqlite" retract ASSERTION_ID
-ttx index --db "$review/restored.sqlite" "$spool"
-ttx commands --db "$review/restored.sqlite"
+ttx index assert --db "$review/original.sqlite" retract ASSERTION_ID
+ttx index build --db "$review/restored.sqlite" "$spool"
+ttx index commands --db "$review/restored.sqlite"
 ```
 
 Record whether finding, correcting, and undoing the boundary felt natural.

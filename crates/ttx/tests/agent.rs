@@ -376,7 +376,7 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     let refused = String::from_utf8_lossy(&refused.stderr);
     assert!(refused.contains("could not start"));
     assert!(refused.contains(&format!("(os error {})", libc::ENOEXEC)));
-    let privacy = run(&["ttx", "untrack"]);
+    let privacy = run(&["ttx", "capture", "untrack"]);
     assert_eq!(privacy.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&privacy.stderr).contains("privacy"));
 
@@ -445,7 +445,7 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     // Indexed, each run is an exact command of its principal with its exit.
     let db = tmp.path().join("i.sqlite");
     let index = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .arg("index")
+        .args(["index", "build"])
         .arg("--db")
         .arg(&db)
         .arg(&spool)
@@ -453,7 +453,7 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
         .expect("index");
     assert!(index.status.success());
     let commands = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .arg("commands")
+        .args(["index", "commands"])
         .arg("--db")
         .arg(&db)
         .output()

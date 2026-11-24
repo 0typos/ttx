@@ -1295,7 +1295,7 @@ function openCommand(item, fold) {
     open.onclick = () => openSession(panel.item.recording);
     for (const el of element.querySelectorAll("[data-copy]")) el.onclick = () => copy(el, {
       command: panel.item.command ?? "", output: (panel.view === "raw" ? panel.raw : null) ?? panel.shown ?? panel.text ?? "",
-      export: `ttx export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
+      export: `ttx store export --store ${panel.item.recording} --command ${panel.item.id} > command.cast`,
     }[el.dataset.copy]);
     fold.append(element);
   }
@@ -1713,7 +1713,7 @@ async function loadFullOutput(panel) {
     }
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = found.cut ? `First ${size(outputLimit)} shown. Use the replay or ttx export for the rest.`
+    status.textContent = found.cut ? `First ${size(outputLimit)} shown. Use the replay or ttx store export for the rest.`
       : panel.full ? note : "This command printed nothing.";
   } catch (error) {
     // A busy server is worth another try when the fold is next opened.
@@ -2048,7 +2048,7 @@ async function fillReplay(current) {
     });
     if (!response.ok) {
       throw new Error(response.status === 429 ? "Another replay is still loading. Use Play from start to retry."
-        : `${await response.text() || `HTTP ${response.status}`} · Large recordings can be streamed with ttx export.`);
+        : `${await response.text() || `HTTP ${response.status}`} · Large recordings can be streamed with ttx store export.`);
     }
     // Command times come from the server, so staleness is judged on its clock.
     current.fetched = Date.parse(response.headers.get("Date")) || current.fetched;

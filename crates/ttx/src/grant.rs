@@ -1,12 +1,12 @@
 //! Grants from the command line, and the daemon-backed check a proxy runs
 //! before it types or runs anything for a holder (decision 19).
 //!
-//!   ttx grant [--bits x] [--ttl 1h] [--proxy PID] <name>
-//!   ttx grant --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_GRANT)
-//!   ttx grants
-//!   ttx revoke <grant id>
-//!   ttx lock [--ttl 10m]           (with TTX_GRANT: hold the terminal's x)
-//!   ttx unlock [--proxy PID]       (release it; with --proxy, preempt as owner)
+//!   ttx grant issue [--bits x] [--ttl 1h] [--proxy PID] <name>
+//!   ttx grant issue --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_GRANT)
+//!   ttx grant list
+//!   ttx grant revoke <grant id>
+//!   ttx grant lock [--ttl 10m]     (with TTX_GRANT: hold the terminal's x)
+//!   ttx grant unlock [--proxy PID] (release it; with --proxy, preempt as owner)
 
 use std::time::Duration;
 
@@ -72,40 +72,45 @@ pub fn issue(
     })
 }
 
-/// `ttx grant`: prints the grant's id, its principal, and the token to set
-/// as TTX_GRANT for the holder.
-pub fn grant(args: &[String]) -> anyhow::Result<()> {
-    let usage = "usage: ttx grant [--from-env] [--bits x] [--ttl 1h] [--proxy PID] <name>";
-    let (mut bits, mut ttl, mut proxy) = ("x".to_owned(), 3600u32, 0u32);
-    let mut from_env = false;
-    let mut rest = args;
-    let name = loop {
-        match rest {
-            [f, more @ ..] if f == "--from-env" => {
-                from_env = true;
-                rest = more;
-            }
-            [f, v, more @ ..] if f == "--bits" => {
-                bits.clone_from(v);
-                rest = more;
-            }
-            [f, v, more @ ..] if f == "--ttl" => {
-                ttl = parse_ttl(v).context("--ttl takes 90s, 10m, 1h, or seconds")?;
-                rest = more;
-            }
-            [f, v, more @ ..] if f == "--proxy" => {
-                proxy = v.parse().context("--proxy takes a pid")?;
-                rest = more;
-            }
-            [name] => break name.clone(),
-            _ => anyhow::bail!(usage),
-        }
+/// `ttx grant issue`'s arguments, also the old `ttx grant NAME` form's.
+#[derive(clap::Args, Debug)]
+pub struct IssueArgs {
+    /// Narrow the grant in TTX_GRANT instead: same terminal, fewer bits, less time.
+    #[arg(long)]
+    pub from_env: bool,
+    /// What the holder may do: x (submit and run), w (raw input).
+    #[arg(long, default_value = "x")]
+    pub bits: String,
+    /// How long it lasts: 90s, 10m, 1h, or seconds.
+    #[arg(long, default_value = "1h", value_parser = ttl)]
+    pub ttl: u32,
+    /// The proxy whose terminal it is for (default: your own terminal's).
+    #[arg(long, value_name = "PID", default_value_t = 0)]
+    pub proxy: u32,
+    /// The holder's name. Optional to the type only: as the old form's, it
+    /// must not be built from a line that names a subcommand instead.
+    #[arg(required = true)]
+    pub name: Option<String>,
+}
+
+/// `ttx grant issue`: prints the grant's id, its principal, and the token
+/// to set as TTX_GRANT for the holder.
+pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
+    let IssueArgs {
+        from_env,
+        bits,
+        ttl,
+        proxy,
+        name,
+    } = args;
+    let Some(name) = name else {
+        anyhow::bail!("a grant needs a name");
     };
     // The token on a terminal would be in that terminal's recording.
     // SAFETY: isatty only queries the descriptor.
     if unsafe { libc::isatty(1) } == 1 {
         anyhow::bail!(
-            "the token would be shown, and recorded: run `export TTX_GRANT=$(ttx grant ...)` \
+            "the token would be shown, and recorded: run `export TTX_GRANT=$(ttx grant issue ...)` \
              or redirect it to a file only the holder reads"
         );
     }
@@ -148,13 +153,13 @@ pub fn grant(args: &[String]) -> anyhow::Result<()> {
         g.bits,
         g.proxy_pid
     );
-    // The token alone on stdout, so `export TTX_GRANT=$(ttx grant ...)`.
+    // The token alone on stdout, so `export TTX_GRANT=$(ttx grant issue ...)`.
     println!("{}", g.token);
     Ok(())
 }
 
-pub fn grants(args: &[String]) -> anyhow::Result<()> {
-    anyhow::ensure!(args.is_empty(), "usage: ttx grants");
+/// `ttx grant list`: the grants issued, with their state.
+pub fn grants() -> anyhow::Result<()> {
     let list = with_daemon(async |mut c| {
         let r = c
             .list_grants(ListGrantsRequest {})
@@ -181,10 +186,8 @@ pub fn grants(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn revoke(args: &[String]) -> anyhow::Result<()> {
-    let [grant] = args else {
-        anyhow::bail!("usage: ttx revoke <grant id>");
-    };
+/// `ttx grant revoke <grant id>`.
+pub fn revoke(grant: &str) -> anyhow::Result<()> {
     let grant: Id = grant
         .parse()
         .map_err(|e| anyhow::anyhow!("{grant}: {e:?}"))?;
@@ -200,14 +203,9 @@ pub fn revoke(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx lock [--ttl 10m]`: take or renew the lock on the terminal the
-/// grant in `TTX_GRANT` is for.
-pub fn lock(args: &[String]) -> anyhow::Result<()> {
-    let ttl = match args {
-        [] => 600,
-        [f, v] if f == "--ttl" => parse_ttl(v).context("--ttl takes 90s, 10m, 1h, or seconds")?,
-        _ => anyhow::bail!("usage: ttx lock [--ttl 10m]   (with TTX_GRANT set)"),
-    };
+/// `ttx grant lock [--ttl 10m]`: take or renew the lock, for `ttl`
+/// seconds, on the terminal the grant in `TTX_GRANT` is for.
+pub fn lock(ttl: u32) -> anyhow::Result<()> {
     let token = token()?;
     let l = with_daemon(async move |mut c| {
         let r = c
@@ -228,12 +226,12 @@ pub fn lock(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx unlock`: release the lock `TTX_GRANT` holds; `ttx unlock --proxy
-/// PID`: preempt whatever lock that terminal has (its owner, typed by
-/// hand, or root).
-pub fn unlock(args: &[String]) -> anyhow::Result<()> {
-    match args {
-        [] => {
+/// `ttx grant unlock`: release the lock `TTX_GRANT` holds; with `proxy`,
+/// preempt whatever lock that terminal has (its owner, typed by hand, or
+/// root); with `below`, one held by a grant narrowed from TTX_GRANT.
+pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
+    match (proxy, below) {
+        (None, false) => {
             let token = token()?;
             let released = with_daemon(async move |mut c| {
                 let r = c
@@ -251,8 +249,7 @@ pub fn unlock(args: &[String]) -> anyhow::Result<()> {
                 }
             );
         }
-        [f, v] if f == "--proxy" => {
-            let proxy_pid: u32 = v.parse().context("--proxy takes a pid")?;
+        (Some(proxy_pid), _) => {
             let l = with_daemon(async move |mut c| {
                 let r = c
                     .preempt_lock(PreemptLockRequest {
@@ -273,7 +270,7 @@ pub fn unlock(args: &[String]) -> anyhow::Result<()> {
             }
         }
         // By trust: TTX_GRANT's holder over a grant narrowed from it.
-        [f] if f == "--below" => {
+        (None, true) => {
             let token = token()?;
             let l = with_daemon(async move |mut c| {
                 let r = c
@@ -294,7 +291,6 @@ pub fn unlock(args: &[String]) -> anyhow::Result<()> {
                 );
             }
         }
-        _ => anyhow::bail!("usage: ttx unlock [--proxy PID | --below]"),
     }
     Ok(())
 }
@@ -302,13 +298,26 @@ pub fn unlock(args: &[String]) -> anyhow::Result<()> {
 /// The grant, from the environment only: an argument would be
 /// world-readable and recorded.
 fn token() -> anyhow::Result<String> {
-    std::env::var("TTX_GRANT").context("set TTX_GRANT to the grant `ttx grant` gave you")
+    std::env::var("TTX_GRANT").context("set TTX_GRANT to the grant `ttx grant issue` gave you")
 }
 
 fn id(b: &[u8]) -> String {
     <[u8; 16]>::try_from(b).map_or_else(|_| "?".into(), |b| Id::from_bytes(b).to_string())
 }
 
+/// A lifetime option's value: 90s, 10m, 1h, or seconds.
+pub(crate) fn ttl(s: &str) -> Result<u32, String> {
+    parse_ttl(s).ok_or_else(|| "takes 90s, 10m, 1h, or seconds".to_owned())
+}
+
+/// A period that must be some time: `ttx capture pause --for`.
+pub(crate) fn period(s: &str) -> Result<u32, String> {
+    parse_ttl(s)
+        .filter(|&s| s > 0)
+        .ok_or_else(|| "takes 90s, 10m, 1h, or seconds, more than none".to_owned())
+}
+
+/// Seconds from a number with an optional s, m, h or d unit.
 pub(crate) fn parse_ttl(s: &str) -> Option<u32> {
     let (n, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((i, _)) => s.split_at(i),

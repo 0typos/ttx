@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 
 use crate::notices::{History, follow};
 
-pub fn run(args: &[String]) -> anyhow::Result<()> {
-    anyhow::ensure!(args.is_empty(), "usage: ttx notify");
+/// `ttx notify`: follow the notices until the process is stopped.
+pub fn run() -> anyhow::Result<()> {
     let grant = crate::client::optional_grant()?.unwrap_or_default();
     follow(History::Desktop, grant, |kind, text| {
         let title = if kind.is_empty() {

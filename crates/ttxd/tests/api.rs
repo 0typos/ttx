@@ -58,10 +58,10 @@ fn a_client_lists_terminals_and_exits() {
 
     // Untracking reaches the daemon, which refuses without a capture.
     let untrack = Command::new(&ttx)
-        .args(["untrack", "pts3", "testing"])
+        .args(["capture", "untrack", "pts3", "testing"])
         .env("TTX_SOCKET", &sock)
         .output()
-        .expect("run ttx untrack");
+        .expect("run ttx capture untrack");
     assert!(!untrack.status.success());
     let why = String::from_utf8_lossy(&untrack.stderr);
     assert!(why.contains("captures nothing"), "{why}");
