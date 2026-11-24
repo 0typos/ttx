@@ -426,9 +426,15 @@ pub async fn mint(port: Option<u16>, grant: &Grant) -> anyhow::Result<Minted> {
     };
     if crate::relay::wanted() {
         // No time limit while the user answers sudo; the relay asks root's socket alone.
-        let mut relay = crate::relay::spawn(&crate::relay::Target::Dashboard(port))
-            .context("run sudo for the code")?;
-        return ask(&mut relay, grant, port).await;
+        let mut relay = crate::relay::spawn(&crate::relay::Target::Dashboard(port))?;
+        return match ask(&mut relay.io, grant, port).await {
+            Ok(minted) => Ok(minted),
+            // Not an I/O error, which `main` would take for a closed stdout and hide.
+            Err(error) => Err(match crate::relay::failure(&mut relay.sudo).await {
+                Some(failed) => failed,
+                None => anyhow::anyhow!("no code through sudo: {error:#}"),
+            }),
+        };
     }
     tokio::time::timeout(IO_LIMIT, async {
         let mut stream = connect(&code_socket(port)).await?;
@@ -516,12 +522,15 @@ fn origin(sent: &[u8], port: u16) -> anyhow::Result<String> {
     if sent.is_empty() {
         return Ok(format!("http://127.0.0.1:{port}"));
     }
-    // It is handed to xdg-open: a web address, and no option or path.
+    // It goes into a page that opens it: a web address in characters that
+    // need no escaping there, and no option or path.
     std::str::from_utf8(sent)
         .ok()
         .filter(|origin| {
             (origin.starts_with("http://") || origin.starts_with("https://"))
-                && origin.bytes().all(|b| b.is_ascii_graphic())
+                && origin
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b":/.-[]".contains(&b))
         })
         .map(str::to_owned)
         .context("the dashboard's origin is not a web address")
@@ -990,6 +999,9 @@ mod tests {
             b"file:///etc/passwd",
             b"https://a b",
             b"https://\xff",
+            b"https://a\"><script>",
+            b"https://a'b",
+            b"https://a&b",
         ] {
             assert!(origin(sent, 3000).is_err(), "{sent:?}");
         }

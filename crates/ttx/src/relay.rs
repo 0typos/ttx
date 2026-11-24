@@ -7,13 +7,16 @@
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Context;
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 
 /// The sockets the relay connects to, and no others.
 #[derive(Debug, PartialEq, Eq)]
@@ -62,9 +65,14 @@ pub fn wanted() -> bool {
     (unsafe { libc::geteuid() }) != 0 && std::env::var_os("TTX_NO_SUDO").is_none()
 }
 
-/// Make this process's daemon connections through sudo, where [`wanted`].
+/// Make this process's daemon connections through sudo, where [`wanted`]. Not
+/// under `TTX_SOCKET`: sudo does not carry it (that takes SETENV in sudoers),
+/// and the relay would reach the installed daemon instead of the one named.
 pub fn enable() {
-    THROUGH_SUDO.store(wanted(), Ordering::Relaxed);
+    THROUGH_SUDO.store(
+        wanted() && std::env::var_os("TTX_SOCKET").is_none(),
+        Ordering::Relaxed,
+    );
 }
 
 /// Whether [`enable`] took effect.
@@ -72,26 +80,92 @@ pub fn enabled() -> bool {
     THROUGH_SUDO.load(Ordering::Relaxed)
 }
 
-/// Start `sudo ttx __root-relay <target>`: its stdout and stdin are the
-/// connection. Its stderr is the user's, for sudo's prompt and the relay's refusals.
-pub fn spawn(target: &Target) -> io::Result<tokio::io::Join<ChildStdout, ChildStdin>> {
-    let mut sudo = tokio::process::Command::new("sudo");
-    // sudo resets the environment; a scratch daemon's socket is kept.
-    if std::env::var_os("TTX_SOCKET").is_some() {
-        sudo.arg("--preserve-env=TTX_SOCKET");
-    }
-    let mut child = sudo
+/// A connection through sudo, and the sudo making it.
+pub struct Relay {
+    /// The relay's stdout and stdin: the connection.
+    pub io: tokio::io::Join<ChildStdout, ChildStdin>,
+    /// The sudo, kept to say why a connection ended unanswered.
+    pub sudo: Child,
+}
+
+/// Start `sudo ttx __root-relay <target>`. Its stderr is the user's, for sudo's
+/// prompt and the relay's refusals.
+pub fn spawn(target: &Target) -> anyhow::Result<Relay> {
+    let mut sudo = tokio::process::Command::new("sudo")
         .arg("--")
-        .arg(std::env::current_exe()?)
+        .arg(trusted_ttx()?)
         .arg("__root-relay")
         .arg(target.word())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()?;
-    // The relay ends when either end closes, so the child is left to exit by itself.
-    match (child.stdout.take(), child.stdin.take()) {
-        (Some(stdout), Some(stdin)) => Ok(tokio::io::join(stdout, stdin)),
-        _ => Err(io::Error::other("sudo's pipes were not made")),
+        .spawn()
+        .context("run sudo")?;
+    // The relay ends when either end closes, so sudo is left to exit by itself.
+    match (sudo.stdout.take(), sudo.stdin.take()) {
+        (Some(stdout), Some(stdin)) => Ok(Relay {
+            io: tokio::io::join(stdout, stdin),
+            sudo,
+        }),
+        _ => anyhow::bail!("sudo's pipes were not made"),
+    }
+}
+
+/// The ttx sudo runs as root: this one where only root could have put it
+/// there, else an installed one. A user's own build would be the user's code run as root.
+fn trusted_ttx() -> anyhow::Result<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .into_iter()
+        .chain(["/usr/local/bin/ttx", "/usr/bin/ttx"].map(PathBuf::from))
+        .find_map(|path| root_only(&path))
+        .context(
+            "no ttx only root can change, to run through sudo: install it in /usr/local/bin or /usr/bin, or run this with sudo",
+        )
+}
+
+/// `path`, resolved, where only root can change what it runs: it and every
+/// directory above it are root's and writable by no one else.
+fn root_only(path: &Path) -> Option<PathBuf> {
+    // A replaced binary's path names whatever now lies there.
+    if path.to_string_lossy().ends_with(" (deleted)") {
+        return None;
+    }
+    let path = std::fs::canonicalize(path).ok()?;
+    path.ancestors()
+        .all(|at| {
+            std::fs::metadata(at).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
+        })
+        .then_some(path)
+}
+
+/// The sudo of this process's daemon connection, kept for [`failure`].
+static HELD: Mutex<Option<Child>> = Mutex::new(None);
+
+/// Keep the sudo of a daemon connection, for [`failure`] to ask after.
+pub fn hold(sudo: Child) {
+    if let Ok(mut held) = HELD.lock() {
+        *held = Some(sudo);
+    }
+}
+
+/// Why the held daemon connection ended, where its sudo failed.
+pub async fn held_failure() -> Option<anyhow::Error> {
+    let mut sudo = HELD.lock().ok()?.take()?;
+    failure(&mut sudo).await
+}
+
+/// Why a relay's connection ended, where its sudo failed: refused, cancelled,
+/// or the relay's own refusal, which it has already printed.
+pub async fn failure(sudo: &mut Child) -> Option<anyhow::Error> {
+    // A sudo still running at this point is not why.
+    let status = tokio::time::timeout(Duration::from_secs(2), sudo.wait())
+        .await
+        .ok()?
+        .ok()?;
+    match status.code() {
+        Some(0) => None,
+        Some(code) => Some(anyhow::anyhow!("sudo exited {code}: no root connection")),
+        None => Some(anyhow::anyhow!("sudo was cancelled: no root connection")),
     }
 }
 
@@ -107,7 +181,8 @@ pub fn child(args: &[String]) -> anyhow::Result<()> {
     let path = target.path();
     let socket =
         UnixStream::connect(&path).with_context(|| format!("connect to {}", path.display()))?;
-    // `TTX_SOCKET` may name any socket: root's connection is lent to ttxd's alone.
+    // `TTX_SOCKET`, where sudoers keeps it, may name any socket: root's
+    // connection is lent to ttxd's alone.
     let (uid, pid) = peer(&socket)?;
     anyhow::ensure!(
         uid == 0 && (target != Target::Daemon || is_ttxd(pid)),
@@ -144,10 +219,14 @@ fn peer(socket: &UnixStream) -> io::Result<(u32, i32)> {
 
 /// Whether process `pid` runs a ttxd binary (one replaced on disk included).
 fn is_ttxd(pid: i32) -> bool {
-    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
-        exe.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("ttxd"))
-    })
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .is_ok_and(|exe| named_ttxd(&exe.to_string_lossy()))
+}
+
+/// Whether an executable's path, as `/proc/<pid>/exe` gives it, is ttxd's.
+fn named_ttxd(exe: &str) -> bool {
+    let name = exe.rsplit('/').next().unwrap_or_default();
+    name == "ttxd" || name == "ttxd (deleted)"
 }
 
 /// Carry `input` to `socket` and `socket` to `output` until the socket closes;
@@ -225,6 +304,52 @@ mod tests {
             let refused = child(args).unwrap_err().to_string();
             assert!(refused.contains("usage"), "{refused}");
         }
+    }
+
+    #[test]
+    fn only_ttxd_by_name_is_lent_root_s_connection() {
+        assert!(named_ttxd("/usr/local/bin/ttxd"));
+        assert!(named_ttxd("/usr/local/bin/ttxd (deleted)"));
+        for exe in [
+            "/usr/bin/ttxd-apitest",
+            "/usr/bin/sshd",
+            "/ttxd/ttx",
+            "ttxdd",
+        ] {
+            assert!(!named_ttxd(exe), "{exe}");
+        }
+    }
+
+    #[test]
+    fn sudo_runs_only_a_ttx_only_root_can_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let own = directory.path().join("ttx");
+        std::fs::write(&own, "").unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(root_only(&own), None);
+        }
+        assert_eq!(root_only(Path::new("/usr/bin/ttx (deleted)")), None);
+        // A system binary, through any links to it.
+        assert!(root_only(Path::new("/usr/bin/env")).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_sudo_that_failed_is_named_and_one_that_ran_is_not() {
+        let run = |script: &str| {
+            tokio::process::Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap()
+        };
+        let refused = failure(&mut run("exit 1")).await.unwrap().to_string();
+        assert_eq!(refused, "sudo exited 1: no root connection");
+        let cancelled = failure(&mut run("kill -TERM $$"))
+            .await
+            .unwrap()
+            .to_string();
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
+        assert!(failure(&mut run("exit 0")).await.is_none());
     }
 
     #[test]

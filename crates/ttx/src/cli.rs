@@ -161,11 +161,8 @@ impl Command {
             Command::Capture {
                 command: Capture::Mute(mute),
             } => mute.program.is_some() && !mute.list,
-            // Root names any terminal for the code; the code itself is minted
-            // through sudo by `dashboard code`, which then opens the user's browser.
-            Command::Dashboard {
-                command: Dashboard::Code(code),
-            } => code.control.is_some(),
+            // `dashboard code` mints through sudo itself, then opens the user's
+            // browser; any user may look a terminal up for `--control`.
             _ => false,
         }
     }
@@ -490,7 +487,6 @@ mod tests {
             &["capture", "level", "pipes"],
             &["capture", "level", "--input", "on"],
             &["capture", "mute", "--program", "make"],
-            &["dashboard", "code", "--control", "pts1"],
         ];
         for line in root {
             assert!(parse(line).command.needs_root(), "{line:?}");
@@ -514,7 +510,7 @@ mod tests {
             &["capture", "resume"],
             &["grant", "unlock", "--proxy", "1"],
             // Mints through sudo, then opens the user's own browser.
-            &["dashboard", "code", "--delete"],
+            &["dashboard", "code", "--delete", "--control", "pts1"],
             &["debug", "cat", "a.seg"],
             // Root's as a whole: `sudo` them.
             &["dashboard", "serve"],

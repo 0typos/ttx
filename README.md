@@ -125,7 +125,7 @@ sudo ttx dashboard serve
 
 Then run `ttx dashboard code` in a terminal on the host: it asks `sudo` for a
 one-time code, prints it, and opens the dashboard in your browser signed in with
-it (`--no-open` only prints; `--qr` adds a QR code for a phone). Each code gives
+it (`--no-open` only prints; `--qr` adds a QR code for a phone, under `--origin`). Each code gives
 only what it names:
 
 | code | the browser may |

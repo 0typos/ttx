@@ -82,18 +82,30 @@ observed terminals requires `sudo ttx capture level --input on` (or `ttxd
 A command whose request only root may make asks `sudo` itself when a user
 runs it, so `sudo` in front of it is optional: `ttx send`, `ttx store
 status`, `ttx attach --observed`, `ttx capture level <level>` or `--input`,
-`ttx capture mute --program`, and `ttx dashboard code` (and its `--control`
-lookup). Only the connection is root's: the command runs as you and starts
-`sudo ttx __root-relay`, which, after your usual sudo prompt, connects to
-ttxd's socket (only a root-owned ttxd's, even under `TTX_SOCKET`, which it
-keeps) or the dashboard's code socket and carries the bytes, nothing else.
-The daemon sees the relay, root started from your login, as its caller,
-as it saw `sudo ttx` before. A command whose answer differs for root (`ttx
-list`, `tree`, `search --store`, `store prune`, `delete` and `label`,
-`index ... --store`, tracking and pausing your own terminal) runs as you
-unless you type `sudo`. `ttx dashboard serve`, `sessions`, `revoke` and
-`passkeys` are root's work as a whole and still need `sudo` in front. Set
-`TTX_NO_SUDO=1` to have these commands refused instead of asking.
+`ttx capture mute --program`, and the code `ttx dashboard code` mints. Only
+the connection is root's: the command runs as you and starts `sudo ttx
+__root-relay`, which, after your usual sudo prompt, connects to the
+installed ttxd's socket (a root-owned process named `ttxd` must hold it) or
+the dashboard's code socket and carries the bytes, nothing else. sudo runs
+the ttx you ran only where root alone could have changed it (it, and every
+directory above it, root's and written by no one else), else the installed
+`/usr/local/bin/ttx` or `/usr/bin/ttx`: a build of your own gets the
+installed relay. The daemon sees the relay, root started from your login,
+as its caller, as it saw `sudo ttx` before. A refused or cancelled sudo is
+reported as such (`sudo exited 1: no root connection`).
+
+A command whose answer differs for root (`ttx list`, `tree`, `search
+--store`, `store prune`, `delete` and `label`, `index ... --store`,
+tracking and pausing your own terminal) runs as you unless you type `sudo`.
+`ttx dashboard serve`, `sessions`, `revoke` and `passkeys` are root's work
+as a whole and still need `sudo` in front. Set `TTX_NO_SUDO=1` to have
+these commands refused instead of asking. Under `TTX_SOCKET` (a scratch
+daemon) no sudo is asked, as sudo would not carry it: run `sudo
+TTX_SOCKET=... ttx ...` instead.
+
+A sudoers rule that lets someone run `ttx __root-relay ttxd` as root gives
+them root's connection to the daemon, which types into any terminal: it is
+as good as full root. Grant it only to those who could have root anyway.
 
 ### Choose what is recorded
 
@@ -204,13 +216,19 @@ sudo ttx dashboard serve
 
 Run `ttx dashboard code` in a terminal on the host, as yourself. It asks
 `sudo` for the code alone (the dashboard mints it over its root-only
-socket), prints the code and the address, and opens the address in your
-default browser with `xdg-open`, signed in: the code rides in the address's
-fragment (`#code=XXXX-XXXX`), which a browser sends to no server or reverse
-proxy, and the page takes it out of the address bar and history before it
-signs in with it. The address is the dashboard's `--origin`, or its
-loopback one. `--no-open` only prints; `--qr` also prints the address as a
-QR code, for a phone. Run as root (`sudo ttx dashboard code`) it prints the
+socket), prints the code and the address, and, where there is a display (`DISPLAY`
+or `WAYLAND_DISPLAY`), opens the address in your default browser with
+`xdg-open`, signed in: the code rides in the address's fragment
+(`#code=XXXX-XXXX`), which a browser sends to no server or reverse proxy,
+and the page takes it out of the address bar and history before it signs
+in with it. The code is in no command line, where any local user could
+read it and sign in first: `xdg-open` is given a page in
+`~/.cache/ttx` (`$XDG_CACHE_HOME/ttx`; the directory 0700, the page 0600)
+that sends the browser on, removed 30 seconds later, or at the next run.
+The address is the dashboard's `--origin`, or its loopback one.
+`--no-open` only prints; `--qr` also prints the address as a QR code, for a
+phone, and is refused for a dashboard without `--origin`, which a phone
+cannot reach. Run as root (`sudo ttx dashboard code`) it prints the
 code and the address and opens nothing: root's browser is not yours. A
 code can also be typed into the page (`XXXX-XXXX`, in any case, with or
 without the dash). With more than one dashboard running, name its port

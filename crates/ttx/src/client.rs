@@ -110,15 +110,15 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
             .is_none_or(|at| at + 1 == keys.len()),
         "send one line at a time: keys end at their first return"
     );
-    let id = terminal_id(terminal)?;
     let sent = keys.len();
-    let request = ttx_api::v1::SendInputRequest {
-        terminal: id,
-        data: keys,
-        wait_ms,
-        ..Default::default()
-    };
+    // One connection for the lookup and the keys: through sudo, one prompt.
     let queued = with_daemon(async move |mut client| {
+        let request = ttx_api::v1::SendInputRequest {
+            terminal: terminal_id_on(&mut client, terminal).await?,
+            data: keys,
+            wait_ms,
+            ..Default::default()
+        };
         let reply = client
             .send_input(request)
             .await
@@ -139,9 +139,23 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
 
 /// The id of the running terminal named `ptsN` or by its id.
 pub(crate) fn terminal_id(terminal: &str) -> anyhow::Result<Vec<u8>> {
+    with_daemon(async |mut client| terminal_id_on(&mut client, terminal).await)
+}
+
+/// [`terminal_id`], asked on a connection already made.
+async fn terminal_id_on(
+    client: &mut TtxdClient<tonic::transport::Channel>,
+    terminal: &str,
+) -> anyhow::Result<Vec<u8>> {
     match terminal.strip_prefix("pts").map(str::parse::<i32>) {
         Some(Ok(index)) => {
-            let mut found = fetch()?.into_iter().filter(|t| t.index == index);
+            let terminals = client
+                .list_terminals(ListTerminalsRequest::default())
+                .await
+                .context("list terminals")?
+                .into_inner()
+                .terminals;
+            let mut found = terminals.into_iter().filter(|t| t.index == index);
             let one = found
                 .next()
                 .with_context(|| format!("no terminal pts{index}"))?;
@@ -295,9 +309,14 @@ pub(crate) fn daemon_call<T>(
         .enable_all()
         .build()?
         .block_on(async {
-            match deadline {
+            let result = match deadline {
                 Some(deadline) => tokio::time::timeout(deadline, call).await?,
                 None => call.await,
+            };
+            // A connection through a sudo that failed ends as a transport error: say why.
+            match result {
+                Err(error) => Err(crate::relay::held_failure().await.unwrap_or(error)),
+                ok => ok,
             }
         })
 }
@@ -308,9 +327,10 @@ pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> 
     let endpoint = Endpoint::try_from("http://ttxd")?;
     if crate::relay::enabled() {
         match crate::relay::spawn(&crate::relay::Target::Daemon) {
-            Ok(relay) => {
+            Ok(crate::relay::Relay { io, sudo }) => {
+                crate::relay::hold(sudo);
                 // The relay is one connection: made once, never again.
-                let relay = std::sync::Mutex::new(Some(relay));
+                let relay = std::sync::Mutex::new(Some(io));
                 let channel = endpoint
                     .connect_with_connector(tower::service_fn(move |_: Uri| {
                         let relay = relay.lock().ok().and_then(|mut relay| relay.take());

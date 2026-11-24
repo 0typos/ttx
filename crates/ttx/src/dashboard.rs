@@ -69,7 +69,7 @@ pub struct CodeArgs {
     /// Print the code and the address, without opening a browser.
     #[arg(long)]
     pub no_open: bool,
-    /// Also print the address as a QR code, for a phone.
+    /// Also print the address as a QR code, for a phone (a dashboard with --origin).
     #[arg(long)]
     pub qr: bool,
 }
@@ -182,6 +182,12 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
                 enrol: enrol.clone(),
             },
         ))?;
+    // Refused before the code is shown: it then goes unused, and expires.
+    anyhow::ensure!(
+        !args.qr || minted.origin.starts_with("https://"),
+        "--qr is for a phone, which cannot reach a dashboard on {}: serve it with --origin",
+        minted.origin
+    );
     println!("{}", minted.code);
     println!(
         "Type it into the dashboard within 5 minutes; it signs in once, as {}, for {}{}.",
@@ -222,17 +228,105 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Open `url` in the user's browser without waiting; it is printed either way.
+/// Open `url` in the user's browser without waiting, where there is a display;
+/// it is printed either way. The code is in no command line, where any local
+/// user could read it and sign in first: the browser is given a page that
+/// only this user can read, which sends it on.
 fn open(url: &str) {
-    let opened = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return;
+    }
+    // Under $HOME: a browser in a snap or flatpak cannot read $XDG_RUNTIME_DIR.
+    let directory = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|cache| cache.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cache")))
+        .map(|cache| cache.join("ttx"));
+    let page = match directory {
+        Some(directory) => redirect_page(&directory, url),
+        None => Err(std::io::Error::other(
+            "neither XDG_CACHE_HOME nor HOME is set",
+        )),
+    };
+    let opened = page.and_then(|page| {
+        let opened = std::process::Command::new("xdg-open")
+            .arg(&page)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match opened {
+            Ok(_) => remove_later(&page),
+            Err(_) => {
+                let _ = std::fs::remove_file(&page);
+            }
+        }
+        opened
+    });
     if let Err(error) = opened {
         eprintln!("ttx: no browser opened ({error}): open the address above");
     }
+}
+
+/// Write a page, readable by this user alone, that sends a browser on to `url`
+/// without leaving itself in its history; pages older than a minute go first.
+fn redirect_page(directory: &std::path::Path, url: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    // Written into the page as it is: characters that need no escaping there.
+    if !url
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b":/.-[]#=".contains(&b))
+    {
+        return Err(std::io::Error::other("the address is not plain"));
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    // One made before keeps its mode: make it this user's alone.
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(directory)?.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
+        if stale && entry.file_name().to_string_lossy().starts_with("code-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let path = directory.join(format!(
+        "code-{}-{}.html",
+        std::process::id(),
+        crate::now_unix_ns()
+    ));
+    let mut page = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    write!(
+        page,
+        "<!doctype html>\n<meta charset=\"utf-8\">\n<meta name=\"referrer\" content=\"no-referrer\">\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={url}\">\n<title>ttx dashboard</title>\n\
+         <script>location.replace(\"{url}\")</script>\n"
+    )?;
+    Ok(path)
+}
+
+/// Remove `page` once a browser has had time to read it, without holding up
+/// this process's exit; a page left behind goes at the next run.
+fn remove_later(page: &std::path::Path) {
+    use std::os::unix::process::CommandExt;
+    let _ = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 && rm -f -- \"$1\"", "ttx"])
+        .arg(page)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Out of the terminal's process group: Ctrl-C there leaves it be.
+        .process_group(0)
+        .spawn();
 }
 
 /// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
@@ -1532,6 +1626,34 @@ async fn label(Json(form): Json<Value>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_is_sent_on_by_a_page_only_its_user_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".cache/ttx");
+        let url = "https://ttx.example.net/#code=ABCD-EFGH";
+        let page = redirect_page(&directory, url).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&page), 0o600);
+        let text = std::fs::read_to_string(&page).unwrap();
+        assert!(
+            text.contains(&format!("location.replace(\"{url}\")")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("content=\"0; url={url}\"")),
+            "{text}"
+        );
+        // A second run's page is its own, and the first is left to its timer.
+        let second = redirect_page(&directory, url).unwrap();
+        assert_ne!(page, second);
+        assert!(page.exists());
+        // Nothing that would need escaping is written into a page.
+        assert!(redirect_page(&directory, "https://a\"><script>").is_err());
+    }
 
     #[test]
     fn deleting_needs_the_typed_tail_even_where_it_splits_a_character() {
