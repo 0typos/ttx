@@ -72,6 +72,9 @@ const MAX_DEPTH: usize = 4;
 /// terminal by then.
 const MAX_LOCK_SECS: u32 = 3600;
 
+/// How long a lock is held when the request names no length.
+pub(crate) const DEFAULT_LOCK_SECS: u32 = 600;
+
 #[derive(Debug, Default)]
 pub struct Grants {
     by_hash: HashMap<[u8; 32], Grant>,

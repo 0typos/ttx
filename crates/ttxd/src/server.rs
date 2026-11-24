@@ -1,7 +1,7 @@
 //! The control API server: tonic over a Unix socket on its own thread with
 //! its own tokio runtime, so the drain loop stays a plain blocking loop.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read};
 use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -200,6 +200,16 @@ const HISTORY_PER_UID: usize = 2;
 const HISTORY_CHILDREN: usize = 6;
 const LIVE_PER_UID: usize = 2;
 pub const LIVE_STREAMS: usize = 16;
+/// Private spool commits and finishes: one per uid, a few at once in all.
+const PRIVATE_PER_UID: usize = 1;
+const PRIVATE_COMMITS: usize = 4;
+
+/// The most changes one command journal page holds.
+const WATCH_PAGE: u32 = 50;
+/// The length of a command journal cursor.
+const CURSOR_LEN: usize = 48;
+/// The length of a command id in a journal notice.
+const COMMAND_ID_LEN: usize = 16;
 
 /// One UID's place under a resource budget.
 struct UserSlot {
@@ -224,6 +234,11 @@ impl UserSlot {
         }
         *active.entry(uid).or_default() += 1;
         Some(Self { counts, uid })
+    }
+
+    /// Reserve one place under the shared history process budget.
+    fn history(uid: u32) -> Option<Self> {
+        Self::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
     }
 }
 
@@ -276,7 +291,7 @@ fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
     let before = cache.read.len();
     cache
         .read
-        .retain(|path, _| segs.iter().any(|(seg, _)| seg == path));
+        .retain(|path, _| segs.binary_search_by(|(seg, _)| seg.cmp(path)).is_ok());
     let mut changed = cache.read.len() != before;
     for (path, len) in &segs {
         let (stopped, records) = cache.read.entry(path.clone()).or_default();
@@ -322,9 +337,10 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
         owners
             .iter()
             .filter(|(id, recs)| {
-                canonical_id(id).is_some()
-                    && recs.iter().all(|o| crate::delete::sole(o, uid))
-                    && recording_available(data, &data.join("terminals").join(id))
+                recs.iter().all(|o| crate::delete::sole(o, uid))
+                    && canonical_id(id).is_some_and(|id| {
+                        recording_available(data, &RecordingKey::Observed(id).dir(data))
+                    })
             })
             .map(|(id, _)| id.clone()),
     );
@@ -382,7 +398,7 @@ impl CommandWatchAccess {
         let request = ttx_api::v1::SearchChildRequest {
             keys: keys.unwrap_or_default(),
             all,
-            limit: 50,
+            limit: WATCH_PAGE,
             command_cursor: after,
             cursor_scope: cursor_scope.into_bytes(),
             ..Default::default()
@@ -394,7 +410,7 @@ impl CommandWatchAccess {
                 "command cursor expired; resync and start without a cursor",
             ));
         }
-        if page.cursor.len() != 48 || page.changes.len() > 50 {
+        if page.cursor.len() != CURSOR_LEN || page.changes.len() > WATCH_PAGE as usize {
             return Err(Status::internal("invalid command journal page"));
         }
         Ok(page)
@@ -406,7 +422,7 @@ impl CommandWatchAccess {
         if notice.command_id.is_empty() && notice.recording.is_empty() {
             return Ok(());
         }
-        if notice.command_id.len() != 16 || notice.cursor.len() != 48 {
+        if notice.command_id.len() != COMMAND_ID_LEN || notice.cursor.len() != CURSOR_LEN {
             return Err(Status::internal("invalid command journal notice"));
         }
         let key = RecordingKey::parse(&notice.recording)
@@ -476,11 +492,13 @@ impl CommandWatch {
                 return Ok(Some((notice, self)));
             }
             let mut early = false;
-            if self.idle {
+            if self.idle && self.patient {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } else if self.idle {
                 // Ask again as soon as the indexer has written, and every 2 s regardless.
                 for _ in 0..100 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    early = !self.patient && index_stamp(&self.access.data).0 != self.stamp;
+                    early = index_stamp(&self.access.data).0 != self.stamp;
                     if early {
                         break;
                     }
@@ -488,12 +506,7 @@ impl CommandWatch {
             }
             let access = Arc::clone(&self.access);
             let after = self.cursor.clone();
-            let Some(slot) = UserSlot::take(
-                &HISTORY_RUNNING,
-                access.uid,
-                HISTORY_PER_UID,
-                HISTORY_CHILDREN,
-            ) else {
+            let Some(slot) = UserSlot::history(access.uid) else {
                 self.idle = true;
                 continue;
             };
@@ -754,10 +767,9 @@ fn start_export(
     match selection {
         ExportSelection::Recording(selection, environment) => {
             command.arg("__export").arg(dir);
+            // The sandbox starts from an empty environment.
             if environment {
                 command.env("TTX_EXPORT_ENVIRONMENT", "1");
-            } else {
-                command.env_remove("TTX_EXPORT_ENVIRONMENT");
             }
             if let Some((range, offset)) = selection {
                 let (first, last) = (range.start(), range.end());
@@ -969,7 +981,7 @@ impl Service {
         query: impl FnOnce(&Path, &Path) -> Result<T, Status> + Send + 'static,
     ) -> Result<Response<T>, Status> {
         let (binary, data) = self.history_store()?;
-        let slot = UserSlot::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
+        let slot = UserSlot::history(uid)
             .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
         let reply = tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -991,7 +1003,7 @@ impl Service {
         selection: ExportSelection,
     ) -> Result<Response<ReceiverStream<Result<ExportStoreChunk, Status>>>, Status> {
         let (binary, data) = self.history_store()?;
-        let slot = UserSlot::take(&HISTORY_RUNNING, uid, HISTORY_PER_UID, HISTORY_CHILDREN)
+        let slot = UserSlot::history(uid)
             .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
         let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
@@ -1083,9 +1095,7 @@ impl Ttxd for Service {
         request: Request<GetStorageRequest>,
     ) -> Result<Response<StorageStatus>, Status> {
         let (uid, _) = caller(&request)?;
-        if uid != 0 {
-            return Err(Status::permission_denied("storage status requires root"));
-        }
+        require_root(uid, "storage status requires root")?;
         let tracking = self.tracking()?;
         let storage = tracking
             .storage
@@ -1100,11 +1110,7 @@ impl Ttxd for Service {
         request: Request<SetRetentionRequest>,
     ) -> Result<Response<StorageStatus>, Status> {
         let (uid, _) = caller(&request)?;
-        if uid != 0 {
-            return Err(Status::permission_denied(
-                "changing retention requires root",
-            ));
-        }
+        require_root(uid, "changing retention requires root")?;
         let tracking = self.tracking()?;
         let storage = Arc::clone(&tracking.storage);
         let deleter = Arc::clone(&tracking.deleter);
@@ -1153,7 +1159,7 @@ impl Ttxd for Service {
         let binary = tracking.proxy_binary()?;
         let deleter = Arc::clone(&tracking.deleter);
         let watches = Arc::clone(&tracking.private_watches);
-        let slot = UserSlot::take(&PRIVATE_RUNNING, uid, 1, 4)
+        let slot = UserSlot::take(&PRIVATE_RUNNING, uid, PRIVATE_PER_UID, PRIVATE_COMMITS)
             .ok_or_else(|| Status::resource_exhausted("too many private spool commits"))?;
         let reply = tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -1221,7 +1227,7 @@ impl Ttxd for Service {
         let tracking = self.tracking()?;
         let binary = tracking.proxy_binary()?;
         let deleter = Arc::clone(&tracking.deleter);
-        let slot = UserSlot::take(&PRIVATE_RUNNING, uid, 1, 4)
+        let slot = UserSlot::take(&PRIVATE_RUNNING, uid, PRIVATE_PER_UID, PRIVATE_COMMITS)
             .ok_or_else(|| Status::resource_exhausted("too many private spool commits"))?;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -1285,11 +1291,7 @@ impl Ttxd for Service {
             ));
         }
         let selected = if let Some(bytes) = &request.recording_id {
-            if uid != 0 {
-                return Err(Status::permission_denied(
-                    "selecting a live recording requires root",
-                ));
-            }
+            require_root(uid, "selecting a live recording requires root")?;
             Some(Id::from_bytes(bytes.as_slice().try_into().map_err(
                 |_| Status::invalid_argument("a recording id is 16 bytes"),
             )?))
@@ -1365,15 +1367,20 @@ impl Ttxd for Service {
                 }
             }
         }
+        let ids: Vec<Option<Id>> = terminals
+            .iter()
+            .map(|t| {
+                <[u8; 16]>::try_from(t.id.as_slice())
+                    .ok()
+                    .map(Id::from_bytes)
+            })
+            .collect();
         if selected.is_some() || request.resolve_managed {
             let live = self
                 .live
                 .lock()
                 .map_err(|_| Status::internal("live model poisoned"))?;
-            for t in &mut terminals {
-                let id = <[u8; 16]>::try_from(t.id.as_slice())
-                    .ok()
-                    .map(Id::from_bytes);
+            for (t, &id) in terminals.iter_mut().zip(&ids) {
                 let unchanged = id.is_some_and(|id| live.has_recording(t.tty_ptr, id));
                 let proxy = live.recording_proxy(t.tty_ptr);
                 if let Some((expected, key)) = resolved.remove(&t.tty_ptr)
@@ -1395,11 +1402,8 @@ impl Ttxd for Service {
         // waits for a label being saved: it goes without them that once.
         let mut pairs = Vec::new();
         if let Ok(labels) = self.labels.try_lock() {
-            for t in &mut terminals {
-                let Some(id) = <[u8; 16]>::try_from(t.id.as_slice())
-                    .ok()
-                    .map(|id| Id::from_bytes(id).to_string())
-                else {
+            for (t, id) in terminals.iter_mut().zip(&ids) {
+                let Some(id) = id.map(|id| id.to_string()) else {
                     continue;
                 };
                 if let Some(own) = &t.managed_recording
@@ -1822,7 +1826,7 @@ impl Ttxd for Service {
         if request
             .after
             .as_ref()
-            .is_some_and(|cursor| cursor.len() != 48)
+            .is_some_and(|cursor| cursor.len() != CURSOR_LEN)
         {
             return Err(Status::invalid_argument("invalid command cursor"));
         }
@@ -1921,11 +1925,7 @@ impl Ttxd for Service {
         request: Request<ttx_api::v1::WatchObservedLiveRequest>,
     ) -> Result<Response<Self::WatchObservedLiveStream>, Status> {
         let (uid, pid) = caller(&request)?;
-        if uid != 0 {
-            return Err(Status::permission_denied(
-                "observed live output requires root",
-            ));
-        }
+        require_root(uid, "observed live output requires root")?;
         let id = id_arg(
             &request.into_inner().recording,
             "the recording id is 16 bytes",
@@ -2015,7 +2015,11 @@ impl Ttxd for Service {
     ) -> Result<Response<LockReply>, Status> {
         let (uid, _) = caller(&request)?;
         let req = request.into_inner();
-        let ttl = if req.ttl_secs == 0 { 600 } else { req.ttl_secs };
+        let ttl = if req.ttl_secs == 0 {
+            crate::grants::DEFAULT_LOCK_SECS
+        } else {
+            req.ttl_secs
+        };
         let now = now_unix_ns();
         let (proxy, l) = self
             .grants()?
@@ -2031,11 +2035,7 @@ impl Ttxd for Service {
                 (l.expires_unix_ns - now) / 1_000_000_000
             ),
         );
-        Ok(Response::new(LockReply {
-            principal: l.principal,
-            expires_unix_ns: l.expires_unix_ns,
-            proxy_pid: proxy.pid,
-        }))
+        Ok(Response::new(lock_reply(proxy, l)))
     }
 
     async fn release_lock(
@@ -2077,11 +2077,7 @@ impl Ttxd for Service {
                             l.principal, proxy.pid
                         ),
                     );
-                    LockReply {
-                        principal: l.principal,
-                        expires_unix_ns: l.expires_unix_ns,
-                        proxy_pid: proxy.pid,
-                    }
+                    lock_reply(proxy, l)
                 }
                 None => LockReply::default(),
             };
@@ -2113,11 +2109,7 @@ impl Ttxd for Service {
                     uid,
                     &format!("{}'s lock on proxy {} preempted", l.principal, proxy.pid),
                 );
-                LockReply {
-                    principal: l.principal,
-                    expires_unix_ns: l.expires_unix_ns,
-                    proxy_pid: proxy.pid,
-                }
+                lock_reply(proxy, l)
             }
             None => LockReply {
                 proxy_pid: target,
@@ -2169,11 +2161,7 @@ impl Ttxd for Service {
             Ok::<_, Status>(
                 deleter
                     .delete(&id, owner, uid, now_unix_ns(), &|t: &str| {
-                        // A poisoned set fails safe: live.
-                        let Ok(t) = t.parse::<ttx_id::Id>() else {
-                            return true;
-                        };
-                        open.lock().map_or(true, |o| o.contains(&t))
+                        still_open(&open, t)
                     })
                     .map_err(Status::failed_precondition),
             )
@@ -2195,8 +2183,10 @@ impl Ttxd for Service {
             self.audit("deleted", uid, &format!("{}{by}", removed.join(" ")));
             let (labels, gone) = (Arc::clone(&self.labels), removed.clone());
             tokio::task::spawn_blocking(move || {
-                if let Ok(mut labels) = labels.lock() {
-                    let _ = labels.forget(&gone);
+                if let Ok(mut labels) = labels.lock()
+                    && let Err(e) = labels.forget(&gone)
+                {
+                    eprintln!("ttxd: forget labels of deleted recordings: {e}");
                 }
             });
         }
@@ -2227,11 +2217,7 @@ impl Ttxd for Service {
         }
         // Less or more is recorded of everyone: root's to say.
         // Not put on record: any user could fill the host log with refusals.
-        if uid != 0 {
-            return Err(Status::permission_denied(
-                "the recording level is root's to set",
-            ));
-        }
+        require_root(uid, "the recording level is root's to set")?;
         let level = req
             .level
             .as_deref()
@@ -2279,13 +2265,7 @@ impl Ttxd for Service {
                 if input { "on" } else { "off" }
             ));
         }
-        let _ = audit.send(frame::Marker {
-            kind: "level".into(),
-            tty: None,
-            uid,
-            reason: notes.join("; "),
-            private: false,
-        });
+        mark(&audit, "level", uid, notes.join("; "));
         Ok(Response::new(ttx_api::v1::LevelReply {
             level: state.level.name().to_owned(),
             input: state.input,
@@ -2394,10 +2374,7 @@ impl Ttxd for Service {
                 for id in crate::mute::runs_of(deleter.data_dir(), owner, &by) {
                     let id: String = id;
                     let result = deleter.delete(&id, owner, uid, now_unix_ns(), &|t: &str| {
-                        let Ok(t) = t.parse::<ttx_id::Id>() else {
-                            return true;
-                        };
-                        open.lock().map_or(true, |o| o.contains(&t))
+                        still_open(&open, t)
                     });
                     match result {
                         Ok(removed) => deleted.extend(removed),
@@ -2496,11 +2473,10 @@ impl Ttxd for Service {
         let (uid, pid, peer) = private_peer(&request)
             .map_err(|_| Status::failed_precondition("typing needs SO_PEERPIDFD"))?;
         let req = request.into_inner();
-        if uid != 0 {
-            return Err(Status::permission_denied(
-                "typing through the daemon is root's; in a ttx shell use `ttx submit --raw` with a w grant",
-            ));
-        }
+        require_root(
+            uid,
+            "typing through the daemon is root's; in a ttx shell use `ttx submit --raw` with a w grant",
+        )?;
         let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {
             return Err(Status::invalid_argument("input is 1 to 1024 bytes"));
@@ -2516,19 +2492,12 @@ impl Ttxd for Service {
             .clone()
             .filter(|_| tracking.settings.lock().is_ok_and(|s| s.input));
         let live = Arc::clone(&self.live);
-        let wait = Duration::from_millis(u64::from(req.wait_ms)).min(Duration::from_secs(30));
+        let wait_ms = req.wait_ms.min(30_000);
+        let wait = Duration::from_millis(u64::from(wait_ms));
         // The whole request runs here, record included: a caller that goes
         // away cannot have its keys typed with nothing said of it.
         tokio::task::spawn_blocking(move || {
-            let note = |kind: &str, what: String| {
-                let _ = audit.send(frame::Marker {
-                    kind: kind.into(),
-                    tty: None,
-                    uid,
-                    reason: what,
-                    private: false,
-                });
-            };
+            let note = |kind: &str, what: String| mark(&audit, kind, uid, what);
             // Uid 0 alone could be a container's root, which could not type there itself.
             let able = administrator(pid);
             let mut who = sender(pid);
@@ -2654,7 +2623,7 @@ impl Ttxd for Service {
             let submit = ttx_frame::queue::Submit {
                 raw: req.data,
                 principal: who.clone(),
-                wait_ms: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
+                wait_ms,
                 ..Default::default()
             }
             .encode_to_vec();
@@ -2887,18 +2856,24 @@ pub fn spawn(
 }
 
 impl Service {
-    /// Record a grant change in the host segment, through the drain loop.
+    /// Record an audited action (grants, locks, deletes, labels, mutes, refusals) in the
+    /// host segment, through the drain loop.
     fn audit(&self, kind: &str, uid: u32, what: &str) {
         if let Some(t) = &self.tracking {
-            let _ = t.audit.send(frame::Marker {
-                kind: kind.into(),
-                tty: None,
-                uid,
-                reason: what.to_owned(),
-                private: false,
-            });
+            mark(&t.audit, kind, uid, what.to_owned());
         }
     }
+}
+
+/// Send one host-segment marker to the drain loop; a stopped loop drops it.
+fn mark(audit: &std::sync::mpsc::Sender<frame::Marker>, kind: &str, uid: u32, what: String) {
+    let _ = audit.send(frame::Marker {
+        kind: kind.into(),
+        tty: None,
+        uid,
+        reason: what,
+        private: false,
+    });
 }
 
 /// What a dashboard says of the browser sign-in it acts for, for the record: nothing when it
@@ -3124,6 +3099,22 @@ fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
     Ok((cred.uid(), pid))
 }
 
+/// Whether the store may still write recording `id`; a bad id or a poisoned set fails safe: open.
+fn still_open(open: &Mutex<HashSet<Id>>, id: &str) -> bool {
+    let Ok(id) = id.parse::<Id>() else {
+        return true;
+    };
+    open.lock().map_or(true, |o| o.contains(&id))
+}
+
+/// Refuse a caller other than root with `msg`.
+fn require_root(uid: u32, msg: &'static str) -> Result<(), Status> {
+    if uid != 0 {
+        return Err(Status::permission_denied(msg));
+    }
+    Ok(())
+}
+
 /// Translate private spool I/O outcomes without exposing peer paths.
 fn private_spool_status(error: std::io::Error) -> Status {
     use std::io::ErrorKind;
@@ -3196,7 +3187,13 @@ fn grant_recording(
     uid: u32,
     binary: &Path,
 ) -> Result<Id, Status> {
-    proxy_recording(read_grant(grants, token, uid)?, uid, binary, RECORDING_ID)
+    // proxy_recording checks the proxy as read_grant would.
+    proxy_recording(
+        granted_proxy(grants, token, uid, 'r')?,
+        uid,
+        binary,
+        RECORDING_ID,
+    )
 }
 
 /// Verify the proxy lifetime and binary around its recording lookup.
@@ -3358,6 +3355,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let identity = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
     matches!((identity(a), identity(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The reply naming a lock and the proxy it is on.
+fn lock_reply(proxy: crate::grants::Proxy, lock: crate::grants::Lock) -> LockReply {
+    LockReply {
+        principal: lock.principal,
+        expires_unix_ns: lock.expires_unix_ns,
+        proxy_pid: proxy.pid,
+    }
 }
 
 fn to_api(g: &crate::grants::Grant) -> ttx_api::v1::Grant {

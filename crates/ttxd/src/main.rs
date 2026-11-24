@@ -233,9 +233,7 @@ fn main() -> anyhow::Result<()> {
     health.record_to(audit_tx.clone());
     // Each untracked target's relay partners, to bring back with it.
     let mut groups: HashMap<u64, Vec<(u64, i32)>> = HashMap::new();
-    // Timed pauses: the terminal (kernel object, pts), when it resumes,
-    // and who paused it.
-    let mut timed: Vec<(u64, i32, Instant, u32, u64)> = Vec::new();
+    let mut timed: Vec<TimedPause> = Vec::new();
     // Inherited recordings count as open from the first request.
     store.publish_open();
     let owners = cap.take_owners();
@@ -331,8 +329,9 @@ fn main() -> anyhow::Result<()> {
     let mut totals = Written::default();
     let bad_version = 0u64;
     // Pinned counters outlive the daemon, so a takeover continues from what
-    // the last run had accounted for. Sample before the first drain: a meta
-    // loss while the daemon was away ends the bindings before any is used.
+    // the last run had accounted for (its clean stop, else its last drop
+    // checkpoint). Seeded before the first drain: a meta loss while the
+    // daemon was away ends the bindings before any is used.
     let checkpoint_file = data_dir.join(DROP_CHECKPOINT);
     let (mut byte_drops, meta_drops, mut output_drops) =
         seed_drops(clean, read_counters(&checkpoint_file), took_over);
@@ -342,7 +341,7 @@ fn main() -> anyhow::Result<()> {
     }
     let mut checkpointed = None;
     if took_over && clean.is_none() {
-        // Without a checkpoint, a pinned total may include loss already
+        // Without a clean stop, a pinned total may include loss already
         // recorded by the previous daemon.
         output_drops = match recovered_kernel {
             Some((map, output)) if map == cap.byte_map_id() => output,
@@ -424,20 +423,20 @@ fn main() -> anyhow::Result<()> {
                 Err(_) => None,
             };
             if let Some((ptr, _, _)) = target {
-                timed.retain(|t| t.0 != ptr);
+                timed.retain(|t| t.tty != ptr);
             }
             if req.pause
                 && !req.tracked
                 && req.for_secs > 0
                 && let Some((ptr, index, first_seen)) = target
             {
-                timed.push((
-                    ptr,
+                timed.push(TimedPause {
+                    tty: ptr,
                     index,
-                    Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
-                    req.uid,
+                    due: Instant::now() + Duration::from_secs(u64::from(req.for_secs)),
+                    uid: req.uid,
                     first_seen,
-                ));
+                });
             }
             let _ = req.done.send(reply);
         }
@@ -448,13 +447,16 @@ fn main() -> anyhow::Result<()> {
         // Timed pauses whose time is up resume, as root would ask.
         let now = Instant::now();
         let timed_evidence = run.meta_drops;
-        let due: Vec<_> = timed
-            .iter()
-            .filter(|t| t.2 <= now)
-            .map(|t| (t.0, t.1, t.3, t.4))
-            .collect();
-        timed.retain(|t| t.2 > now);
-        for (ptr, index, uid, first_seen) in due {
+        let due: Vec<TimedPause> = timed.iter().filter(|t| t.due <= now).copied().collect();
+        timed.retain(|t| t.due > now);
+        for TimedPause {
+            tty: ptr,
+            index,
+            uid,
+            first_seen,
+            ..
+        } in due
+        {
             if run.meta_drops != timed_evidence {
                 break;
             }
@@ -487,7 +489,13 @@ fn main() -> anyhow::Result<()> {
                 Ok(Ok(_)) => {}
                 // Not a refusal of this terminal: its time comes again shortly.
                 Ok(Err(why)) if why == BUSY => {
-                    timed.push((ptr, index, Instant::now() + RETRY_RESUME, uid, first_seen));
+                    timed.push(TimedPause {
+                        tty: ptr,
+                        index,
+                        due: Instant::now() + RETRY_RESUME,
+                        uid,
+                        first_seen,
+                    });
                 }
                 Ok(Err(why)) => eprintln!("ttxd: pts{index} stays paused past its time: {why}"),
                 Err(e) => eprintln!("ttxd: end a timed pause on pts{index}: {e:#}"),
@@ -511,7 +519,7 @@ fn main() -> anyhow::Result<()> {
         // before the next request is recorded.
         if let Ok(req) = typings.try_recv() {
             let mut passes = 0;
-            while passes < 64 && run.drain()? {
+            while passes < DRAIN_PASSES && run.drain()? {
                 passes += 1;
             }
             let unsure = lock(&run.live).map_or(true, |model| model.uncertain_through != 0);
@@ -523,7 +531,7 @@ fn main() -> anyhow::Result<()> {
                 Err(server::TypeError::Refused(
                     "host capture is stopped after a privacy mark failed".into(),
                 ))
-            } else if passes >= 64 {
+            } else if passes >= DRAIN_PASSES {
                 Err(server::TypeError::Refused(
                     "capture is too busy to place the keys: nothing typed".into(),
                 ))
@@ -585,10 +593,7 @@ fn main() -> anyhow::Result<()> {
         }
         if run.meta_drops != told_meta {
             timed.clear();
-            groups.clear();
-            if let Some(set) = &run.untracked {
-                *lock_mirror(&mirror)? = set.all().into_iter().collect();
-            }
+            run.reset_mirror(&mirror, &mut groups)?;
         }
         for p in run.store.take_inherited() {
             lock_mirror(&mirror)?.insert(p);
@@ -602,7 +607,7 @@ fn main() -> anyhow::Result<()> {
             lock_mirror(&mirror)?.remove(&ptr);
             // Its address may come back as another's terminal: no timer and
             // no group may still name it.
-            timed.retain(|t| t.0 != ptr);
+            timed.retain(|t| t.tty != ptr);
             for partners in groups.values_mut() {
                 partners.retain(|(p, _)| *p != ptr);
             }
@@ -924,6 +929,7 @@ fn drain(
             continue;
         };
         if h.ts_ns > live.uncertain_through {
+            // Copied so the item is acknowledged, freeing its ring space, before the store write.
             let area = area.to_vec();
             drop(item);
             // Read on a takeover, an event is minutes old.
@@ -1099,7 +1105,6 @@ fn store_discard(
     Ok(())
 }
 
-/// One driver write, after every process event stamped at or before it.
 /// What is kept of the environment the shell `pid` was started with: the
 /// kernel's record of it, which later `export`s in the shell do not change.
 /// None unless `pid` is running a shell now and still is once it has been
@@ -1134,6 +1139,7 @@ fn environment_of(pid: u32) -> Option<String> {
     Some(ttx_api::environment(&raw)).filter(|kept| !kept.is_empty())
 }
 
+/// One driver write, after every process event stamped at or before it.
 fn write_byte(
     h: &ByteHeader,
     data: &[u8],
@@ -1272,10 +1278,7 @@ impl Loop {
         let before = self.meta_drops;
         let quiet = self.drain_quiet()?;
         if self.meta_drops != before {
-            groups.clear();
-            if let Some(set) = self.untracked.as_ref() {
-                *lock_mirror(mirror)? = set.all().into_iter().collect();
-            }
+            self.reset_mirror(mirror, groups)?;
             return Ok(Err(
                 "terminal identity changed while draining capture; retry the request".into(),
             ));
@@ -1464,10 +1467,7 @@ impl Loop {
             };
             if self.meta_drops != before || !same || !quiet {
                 if self.meta_drops != before {
-                    groups.clear();
-                    if let Some(set) = self.untracked.as_ref() {
-                        *lock_mirror(mirror)? = set.all().into_iter().collect();
-                    }
+                    self.reset_mirror(mirror, groups)?;
                 } else {
                     // Nothing was untracked: no spool stays dark for it.
                     resume(&paused);
@@ -1513,7 +1513,30 @@ struct Loop {
     untracked: Option<ttx_bpf::Untracked>,
 }
 
+/// A timed pause: the terminal paused (by kernel object), when it resumes, and who paused it.
+#[derive(Clone, Copy)]
+struct TimedPause {
+    tty: u64,
+    index: i32,
+    due: Instant,
+    uid: u32,
+    first_seen: u64,
+}
+
 impl Loop {
+    /// Forget every relay group and copy the kernel's untracked set into the mirror afresh.
+    fn reset_mirror(
+        &self,
+        mirror: &Mutex<HashSet<u64>>,
+        groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+    ) -> anyhow::Result<()> {
+        groups.clear();
+        if let Some(set) = &self.untracked {
+            *lock_mirror(mirror)? = set.all().into_iter().collect();
+        }
+        Ok(())
+    }
+
     /// One pass over the rings: see [`drain`].
     fn drain(&mut self) -> anyhow::Result<bool> {
         drain(
@@ -1680,8 +1703,7 @@ impl Loop {
                 Some(set),
             )?;
             if self.meta_drops != before {
-                groups.clear();
-                *lock_mirror(mirror)? = set.all().into_iter().collect();
+                self.reset_mirror(mirror, groups)?;
                 return Ok(Err(
                     "terminal identity changed while draining capture".into()
                 ));
@@ -1732,6 +1754,7 @@ fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<
         .map_err(|_| anyhow::anyhow!("untracked mirror poisoned"))
 }
 
+/// Its own function so the live-model guard ends here, not across a loop body that locks it again.
 fn live_releases(live: &SharedLive) -> anyhow::Result<Vec<u64>> {
     Ok(lock(live)?.take_released())
 }
@@ -1929,7 +1952,7 @@ fn seed_drops(
         .unwrap_or_default()
 }
 
-/// The write, metadata, and output-byte drop counts a clean stop recorded.
+/// The write, metadata, and output-byte drop counts a clean stop or drop checkpoint recorded.
 fn read_counters(path: &Path) -> Option<(u64, u64, u64)> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut fields = text.split_whitespace();
