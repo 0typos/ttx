@@ -2877,6 +2877,21 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [56]);
+        let later = Id::from_u128(3);
+        store
+            .end_unclean(receipts::Loss {
+                window: Some(later),
+                ..Default::default()
+            })
+            .expect("a later crash");
+        store.sync().expect("sync");
+        let boundaries = |window: Id| {
+            let host = all_frames(&root.path().join("host").join("boot"));
+            host.iter()
+                .filter(|frame| matches!(&frame.body, Some(Body::Gap(gap)) if gap.reason == COUNTED_CRASH && gap.crash_window == window.to_bytes()))
+                .count()
+        };
+        assert_eq!((boundaries(window), boundaries(later)), (1, 1));
     }
 
     #[test]
@@ -2932,5 +2947,541 @@ mod tests {
         drop(store);
         let store = Store::open(root.path(), "boot".into(), Clock::now()).expect("reopen");
         assert_eq!(store.known.get(&0xabc).map(|k| k.id), Some(second));
+    }
+
+    fn host(root: &Path) -> Vec<v1::Frame> {
+        frames(&root.join("host").join("boot"))
+    }
+
+    fn opened(root: &Path) -> Store {
+        Store::open(root, "boot".into(), Clock::now()).expect("open")
+    }
+
+    fn command(tgid: u32, parent_tty: u64) -> ttx_bpf_event::ArgsHeader {
+        ttx_bpf_event::ArgsHeader {
+            version: ttx_bpf_event::ARGS_VERSION,
+            len: 4,
+            ts_ns: 5,
+            pid: tgid,
+            tgid,
+            total: 4,
+            uid: 1000,
+            ppid: 3,
+            pgid: tgid,
+            sid: tgid,
+            reserved: 0,
+            parent_start_ns: 99,
+            parent_tty,
+            session_slice: 0,
+            cid: u64::from(tgid),
+            stdio: Default::default(),
+        }
+    }
+
+    fn exit(tgid: u32) -> MetaEvent {
+        MetaEvent {
+            kind: ttx_bpf_event::KIND_EXIT,
+            pid: tgid,
+            tgid,
+            ppid: 3,
+            pgid: tgid,
+            sid: tgid,
+            uid: 1000,
+            ..release(0, -1)
+        }
+    }
+
+    /// How many frames one call reported writing.
+    fn wrote(
+        store: &mut Store,
+        w: &mut Written,
+        call: impl FnOnce(&mut Store, &mut Written),
+    ) -> u64 {
+        let before = w.frames;
+        call(store, w);
+        w.frames - before
+    }
+
+    #[test]
+    fn kernel_command_loss_ends_open_runs_only_when_its_count_grows() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        store.record_commands = true;
+        let mut w = Written::default();
+        store
+            .args(&command(7, 0), b"true", false, &mut w)
+            .expect("args");
+        store.args_lost([4, 4]);
+        store.args_lost([4, 4]);
+        let known = wrote(&mut store, &mut w, |s, w| {
+            s.meta(&exit(7), w).expect("exit")
+        });
+        assert_eq!(known, 2, "the run's copy and the host's");
+        store
+            .args(&command(8, 0), b"true", false, &mut w)
+            .expect("args");
+        store.args_lost([5, 4]);
+        let cut = wrote(&mut store, &mut w, |s, w| {
+            s.meta(&exit(8), w).expect("exit")
+        });
+        assert_eq!(cut, 1, "the interrupted run no longer knows the command");
+    }
+
+    #[test]
+    fn an_unwritten_release_still_ends_the_terminal() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        let h = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1);
+        let first = store.bytes(&h, b"a", &mut w).expect("bytes");
+        store.released_unwritten(0xabc);
+        assert!(store.opens(0xabc));
+        assert_ne!(store.bytes(&h, b"b", &mut w).expect("bytes"), first);
+        assert_eq!(w.terminals_resumed, 0);
+    }
+
+    #[test]
+    fn a_segments_seek_keys_are_in_milliseconds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut segment = Segment::open(dir.path()).expect("segment");
+        let frame = |unix_ns: u64, reason: String| v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: unix_ns,
+                unix_ns,
+            }),
+            body: Some(Body::Marker(v1::Marker {
+                reason,
+                ..v1::Marker::default()
+            })),
+        };
+        // One frame spans the distance between seek checkpoints.
+        segment
+            .append(&frame(1_500_000_000, "a".repeat(1 << 20)))
+            .expect("large frame");
+        segment
+            .append(&frame(2_300_123_456, String::new()))
+            .expect("frame at the next checkpoint");
+        segment.sync().expect("sync");
+        let index = fs::read_dir(dir.path())
+            .expect("directory")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .expect("seek index");
+        let index = Index::open(&index).expect("index");
+        assert!(index.seek_offset(2_300) > index.seek_offset(2_299));
+    }
+
+    #[test]
+    fn recovery_counts_output_whose_receipt_is_still_pending() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let cursor_file = tempfile::tempfile().expect("cursor backing file");
+        cursor_file
+            .set_len(size_of::<usize>() as u64)
+            .expect("cursor size");
+        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let receipts =
+            Receipts::start(&root.path().join("receipts"), 7, cursor, 0).expect("receipts");
+        store.set_receipts(receipts, 7);
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("output");
+        cursor_file
+            .write_all_at(&8usize.to_ne_bytes(), 0)
+            .expect("advance the consumer cursor");
+        store.meta_gap(1, 4, &mut w).expect("gap");
+        store.discard_uncertain_output(0xabc, 13).expect("backlog");
+        cursor_file
+            .write_all_at(&16usize.to_ne_bytes(), 0)
+            .expect("the ring item is consumed");
+        store.enter_outage();
+        let recovered = wrote(&mut store, &mut w, |s, w| {
+            assert_eq!(s.try_recover(w).expect("recover"), Some(0));
+        });
+        assert_eq!(recovered, 1);
+        let lost: Vec<_> = host(root.path())
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Gap(gap)) if gap.reason == STORAGE_GAP => gap.lost_output_bytes,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lost, [13]);
+    }
+
+    #[test]
+    fn a_crash_boundary_already_in_a_recording_is_not_written_twice() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let (recording, window) = (Id::from_u128(1), Id::from_u128(2));
+        let dir = root.path().join("terminals").join(recording.to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        let mut boundary = recovery_gap(store.clock.current(), None, 0, COUNTED_CRASH);
+        if let Some(Body::Gap(gap)) = &mut boundary.body {
+            gap.crash_window = window.to_bytes().to_vec();
+        }
+        store
+            .record_boundary(recording, &boundary)
+            .expect("boundary");
+        store
+            .end_unclean(receipts::Loss {
+                window: Some(window),
+                terminals: HashSet::from([recording]),
+                ..receipts::Loss::default()
+            })
+            .expect("recover");
+        let marked = |frames: Vec<v1::Frame>| {
+            frames
+                .iter()
+                .filter(|frame| matches!(&frame.body, Some(Body::Gap(gap)) if gap.crash_window == window.to_bytes()))
+                .count()
+        };
+        assert_eq!(marked(all_frames(&dir)), 1);
+        assert_eq!(marked(host(root.path())), 1);
+    }
+
+    #[test]
+    fn a_reported_discard_is_not_counted_again_after_a_crash() {
+        let window = Id::from_u128(2);
+        let crash_loss = |reason: &str| {
+            let root = tempfile::tempdir().expect("store");
+            let mut store = opened(root.path());
+            let mut reported = recovery_gap(store.clock.current(), None, 0, reason);
+            if let Some(Body::Gap(gap)) = &mut reported.body {
+                gap.crash_window = window.to_bytes().to_vec();
+            }
+            store.host.append(&reported).expect("earlier gap");
+            store.sync().expect("sync");
+            drop(store);
+            let mut store = opened(root.path());
+            store
+                .end_unclean(receipts::Loss {
+                    window: Some(window),
+                    bytes: 21,
+                    ..receipts::Loss::default()
+                })
+                .expect("recover");
+            host(root.path())
+                .into_iter()
+                .find_map(|frame| match frame.body {
+                    Some(Body::Gap(gap)) if gap.reason == COUNTED_CRASH => gap.lost_output_bytes,
+                    _ => None,
+                })
+        };
+        assert_eq!(crash_loss(ttx_frame::OUTPUT_DISCARD_REASON), Some(0));
+        assert_eq!(crash_loss("kernel capture loss"), Some(21));
+    }
+
+    #[test]
+    fn legacy_metadata_is_not_recorded() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        store.record_commands = true;
+        store.set_legacy_metadata(true);
+        let mut w = Written::default();
+        store.meta(&exec(7, 0xabc, 3), &mut w).expect("meta");
+        store
+            .args(&command(7, 0), b"true", false, &mut w)
+            .expect("args");
+        store.sync().expect("sync");
+        assert_eq!((w.frames, w.skipped), (0, 2));
+        assert!(host(root.path()).is_empty());
+    }
+
+    #[test]
+    fn a_recording_opens_with_one_more_frame_for_an_environment_or_a_pending_gap() {
+        let open_with = |environment: Option<&str>, lost: bool| {
+            let root = tempfile::tempdir().expect("tempdir");
+            let mut store = opened(root.path());
+            let mut w = Written::default();
+            if lost {
+                store.byte_drops(1, None, 0, &mut w).expect("loss");
+            }
+            let h = header(10, 1, PTY_TYPE_SLAVE, 1, 1);
+            let count = wrote(&mut store, &mut w, |s, w| {
+                s.bytes_from(&h, b"$ ", environment, w).expect("bytes");
+            });
+            let late = wrote(&mut store, &mut w, |s, w| {
+                s.environment(&h, Some("LATE=1"), w).expect("late look");
+            });
+            store.sync().expect("sync");
+            let kinds: Vec<_> = frames(&terminal_dirs(root.path())[0])
+                .into_iter()
+                .map(|frame| match frame.body {
+                    Some(Body::Marker(marker)) => marker.reason,
+                    Some(Body::Gap(_)) => "gap".into(),
+                    _ => "other".into(),
+                })
+                .filter(|kind| kind != "other")
+                .collect();
+            (count, late, kinds)
+        };
+        let (plain, late, kinds) = open_with(None, false);
+        assert_eq!((late, kinds), (1, vec!["LATE=1".to_owned()]));
+        assert_eq!(
+            open_with(Some(""), false),
+            (plain, 1, vec!["LATE=1".to_owned()])
+        );
+        assert_eq!(
+            open_with(Some("A=1"), false),
+            (plain + 1, 0, vec!["A=1".to_owned()])
+        );
+        let (after_loss, _, kinds) = open_with(None, true);
+        assert_eq!((after_loss, kinds[0].as_str()), (plain + 1, "gap"));
+    }
+
+    #[test]
+    fn a_tty_object_bound_under_another_index_is_not_resumed_after_a_restart() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 4, PTY_TYPE_SLAVE, 2, 1), b"b", &mut w)
+            .expect("bytes");
+        assert_eq!((w.terminals_seen, w.terminals_resumed), (1, 0));
+        assert_eq!(terminal_dirs(root.path()).len(), 2);
+    }
+
+    #[test]
+    fn an_owner_record_names_the_proxy_and_its_start() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("bytes");
+        let ctty = MetaEvent {
+            kind: ttx_bpf_event::KIND_CTTY,
+            uid: 1000,
+            ..release(0xabc, 3)
+        };
+        store.meta(&ctty, &mut w).expect("ctty");
+        store.note_proxy_start(0xabc, 77, 1234);
+        let released = wrote(&mut store, &mut w, |s, w| {
+            s.meta(&release(0xabc, 3), w).expect("release");
+        });
+        assert_eq!(released, 2, "the owner record and the release");
+        store.sync().expect("sync");
+        let got = owners(root.path());
+        assert_eq!((got[0].proxy_pid, got[0].proxy_start), (77, 1234));
+    }
+
+    #[test]
+    fn handoffs_and_terminal_claims_are_recorded_and_unknown_events_skipped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        let of = |kind| MetaEvent {
+            kind,
+            target_pgrp: 9,
+            ret: 3,
+            ..release(0xabc, 3)
+        };
+        for kind in [ttx_bpf_event::KIND_HANDOFF, ttx_bpf_event::KIND_CTTY, 250] {
+            store.meta(&of(kind), &mut w).expect("meta");
+        }
+        store.sync().expect("sync");
+        assert_eq!((w.frames, w.skipped), (2, 1));
+        let recorded = host(root.path());
+        assert!(matches!(&recorded[0].body, Some(Body::Handoff(h))
+            if h.target_pgrp == 9 && h.ret == 3 && h.tty.as_ref().map(|t| t.tty_ptr) == Some(0xabc)));
+        assert!(matches!(&recorded[1].body, Some(Body::Ctty(c))
+            if c.tty.as_ref().map(|t| t.index) == Some(3)));
+    }
+
+    #[test]
+    fn an_unrecorded_exit_forgets_its_command_and_other_unrecorded_events_do_not() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        store.record_commands = true;
+        let mut w = Written::default();
+        store
+            .args(&command(7, 0), b"true", false, &mut w)
+            .expect("args");
+        let hidden = MetaEvent { ret: 1, ..exit(7) };
+        let unrecorded = wrote(&mut store, &mut w, |s, w| s.meta(&hidden, w).expect("exit"));
+        assert_eq!((unrecorded, w.skipped), (0, 1));
+        let reused = wrote(&mut store, &mut w, |s, w| {
+            s.meta(&exit(7), w).expect("exit")
+        });
+        assert_eq!(reused, 1, "only the host's: the command was forgotten");
+
+        store
+            .args(&command(9, 0), b"true", false, &mut w)
+            .expect("args");
+        store.set_private(0x77, true);
+        store.meta(&exec(9, 0x77, 1), &mut w).expect("private exec");
+        assert_eq!(w.skipped, 2);
+        let kept = wrote(&mut store, &mut w, |s, w| {
+            s.meta(&exit(9), w).expect("exit")
+        });
+        assert_eq!(kept, 2, "the run's copy and the host's");
+    }
+
+    #[test]
+    fn a_run_names_its_launchers_terminal_and_the_recording_bound_to_it() {
+        let run_of = |parent_tty: u64| {
+            let root = tempfile::tempdir().expect("tempdir");
+            let mut store = opened(root.path());
+            store.record_commands = true;
+            let mut w = Written::default();
+            let id = store
+                .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"$ ", &mut w)
+                .expect("bytes")
+                .expect("id");
+            store
+                .args(&command(7, parent_tty), b"true", false, &mut w)
+                .expect("args");
+            store.sync().expect("sync");
+            let run = fs::read_dir(root.path().join("runs/1000"))
+                .expect("runs")
+                .flatten()
+                .next()
+                .expect("a run")
+                .path();
+            let Some(Body::Run(run)) = frames(&run).remove(0).body else {
+                panic!("run frame");
+            };
+            let tty = run.launcher_tty.map(|tty| (tty.tty_ptr, tty.index));
+            (tty, run.terminal == id.to_bytes())
+        };
+        assert_eq!(run_of(0xabc), (Some((0xabc, 3)), true));
+        assert_eq!(run_of(0xdef), (Some((0xdef, -1)), false));
+        assert_eq!(run_of(0), (None, false));
+    }
+
+    #[test]
+    fn piped_output_and_its_end_reach_the_followed_command() {
+        use ttx_log::piped::Found;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let run = tempfile::tempdir().expect("run");
+        let mut store = opened(root.path());
+        let mut piped = crate::piped::Piped::new(64);
+        let pipe = v1::Stdio {
+            fd: 1,
+            kind: v1::stdio::Kind::Pipe.into(),
+            ..Default::default()
+        };
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        piped.follow(
+            5,
+            (50, uid),
+            run.path().into(),
+            std::slice::from_ref(&pipe),
+            [None, None],
+        );
+        store.runs.piped = Some(piped);
+        let chunk = |offset, flags| ttx_bpf_event::OutHeader {
+            version: ttx_bpf_event::OUT_VERSION,
+            len: 3,
+            ts_ns: 1,
+            cid: 5,
+            offset,
+            tgid: 50,
+            slot: 0,
+            flags,
+            reserved: 0,
+        };
+        store.out(&chunk(0, 0), b"abc");
+        store.out(&chunk(3, ttx_bpf_event::OUT_END), b"");
+        let Found::Piped(kept) = ttx_log::piped::find(run.path(), 5, 0) else {
+            panic!("not kept");
+        };
+        assert_eq!(kept.text(|_| Vec::new()), b"abc");
+        assert_eq!(kept.seen(), Some(3));
+    }
+
+    #[test]
+    fn a_marker_goes_to_the_host_and_to_its_terminal_when_one_is_open() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        store
+            .bytes(&header(10, 1, PTY_TYPE_SLAVE, 1, 1), b"$ ", &mut w)
+            .expect("bytes");
+        let marker = |kind: &str, tty_ptr| v1::Marker {
+            kind: kind.into(),
+            tty: Some(v1::TtyRef { tty_ptr, index: 1 }),
+            ..v1::Marker::default()
+        };
+        let open = wrote(&mut store, &mut w, |s, w| {
+            s.marker(&marker("open", 10), w).expect("marker")
+        });
+        let closed = wrote(&mut store, &mut w, |s, w| {
+            s.marker(&marker("closed", 11), w).expect("marker")
+        });
+        assert_eq!((open, closed), (2, 1));
+        store.sync().expect("sync");
+        let kinds = |frames: Vec<v1::Frame>| -> Vec<String> {
+            frames
+                .into_iter()
+                .filter_map(|frame| match frame.body {
+                    Some(Body::Marker(marker)) => Some(marker.kind),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(kinds(frames(&terminal_dirs(root.path())[0])), ["open"]);
+        assert_eq!(kinds(host(root.path())), ["open", "closed"]);
+    }
+
+    #[test]
+    fn a_loss_writes_one_gap_per_open_or_resumable_recording_and_one_on_the_host() {
+        let root = tempfile::tempdir().expect("tempdir");
+        run(root.path(), "boot", |_| {});
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        store
+            .bytes(&header(10, 1, PTY_TYPE_SLAVE, 2, 1), b"$ ", &mut w)
+            .expect("bytes");
+        let lost = wrote(&mut store, &mut w, |s, w| {
+            s.byte_drops(3, None, 0, w).expect("loss")
+        });
+        assert_eq!(lost, 3);
+        let events = wrote(&mut store, &mut w, |s, w| s.meta_gap(1, 4, w).expect("gap"));
+        assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn a_restart_drops_only_released_bindings_and_all_of_them_after_lost_events() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut w = Written::default();
+        let mut store = opened(root.path());
+        for (ptr, index) in [(0xa, 1), (0xb, 2)] {
+            store
+                .bytes(&header(ptr, index, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+                .expect("bytes");
+        }
+        store.meta(&release(0xa, 1), &mut w).expect("release");
+        store.sync().expect("sync");
+        let host_dir = root.path().join("host").join("boot");
+        assert!(bindings(&host_dir, "another boot").is_empty());
+        drop(store);
+
+        let mut store = opened(root.path());
+        assert_eq!(store.known.keys().copied().collect::<Vec<_>>(), [0xb]);
+        // A resumable binding survives a sync until its recording is deleted.
+        store.sync().expect("sync");
+        assert_eq!(store.bindings(), 1);
+        let recording = store.known[&0xb].id.to_string();
+        ttx_log::tombstone::bury(&root.path().join("terminals").join(recording), "deleted\n")
+            .expect("bury");
+        store.sync().expect("sync");
+        assert_eq!(store.bindings(), 0);
+        drop(store);
+
+        let mut store = opened(root.path());
+        assert_eq!(store.bindings(), 1, "the host log still binds it");
+        store.meta_gap(1, 9, &mut w).expect("gap");
+        store.sync().expect("sync");
+        drop(store);
+        assert_eq!(opened(root.path()).bindings(), 0);
     }
 }
