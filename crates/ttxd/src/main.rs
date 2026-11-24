@@ -45,7 +45,7 @@ use anyhow::Context;
 use ttx_bpf::{Capture, Level};
 use ttx_bpf_event::{
     ByteHeader, EVENT_VERSION, MetaEvent, RingRecord, STAT_ARGS_DROP, STAT_BYTE_DROP,
-    STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_PRIVATE_FULL, decode,
+    STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, decode,
 };
 
 use live::Live;
@@ -1089,6 +1089,8 @@ fn drain(
         cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
         cap.stat(STAT_PRIVATE_FULL)
             .context("read private mark counter")?,
+        cap.stat(STAT_OUT_UNFOLLOWED)
+            .context("read unfollowed output counter")?,
     ]);
     if !hold_meta(cap, store, &mut live, totals, bad_version)? {
         store.publish_open();

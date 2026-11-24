@@ -31,18 +31,20 @@ with the evidence and remaining limitations at each checkpoint.
 
 ### Next action
 
-Start milestone 1 on the capture-to-spool path. First explain the one
-mixed-load failure below: run `scripts/kvm/mix.sh`, which now prints the
-daemon log on a short count, until it fails or has passed 50 times. Then
-measure terminal latency and loss under burst output with pipe output
-competing.
+Start milestone 1 on the capture-to-spool path: measure terminal latency
+and loss under burst output with pipe output competing. The mixed-load
+scenario now prints the kernel's two counts of commands it could not hand
+over (argument lists, and commands whose output it could not follow) and
+names them when it is short of pipe recordings, so its next failure
+explains itself without a reproduction loop.
 
 ### Open risks
 
 - The mixed-load guest scenario failed once in 18 runs with 19 of 20 pipe
   recordings, and has not been reproduced. The likeliest cause is a dropped
-  argument event (the kernel queue was full), so one command was never
-  followed; a failed follow-map insert is the other.
+  argument event, so one command was never followed; a failed follow-map
+  insert is the other. Before 2026-11-24 the daemon did not report the
+  second at all.
 - A caller that execs between its connect and the daemon's accept still
   passes the typed-by-hand check. Closing that needs the kernel to report
   the program at connect time, which it does not.

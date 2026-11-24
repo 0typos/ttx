@@ -77,11 +77,27 @@ grep -ral 'TTX-MIX-PIPE' /var/lib/ttx/runs --include='*.out' > /tmp/pipes
 packet_paths=0
 while IFS= read -r path; do packet_paths=$((packet_paths+1)); done </tmp/pipes
 printf 'TTX-MIX-PIPE-RECORDINGS=%s\n' "$packet_paths"
+# What the kernel could not hand over, as the daemon logged it: a pipe recording short of 20
+# with neither count above zero is unexplained.
+logged() {
+    local n=0 count
+    while read -r _ count _; do n=$((n + count)); done < <(grep -o "ttxd: [0-9]* $1" /tmp/daemon.err || true)
+    echo "$n"
+}
+unrecorded=$(logged 'commands without a terminal went unrecorded')
+unkept=$(logged "commands' output went unkept")
+printf 'TTX-MIX-KERNEL-LOSS args=%s unfollowed=%s\n' "$unrecorded" "$unkept"
 mapfile -t paths </tmp/pipes
 gaps=$(gapcheck "${paths[@]}")
 echo "$gaps"
 [[ "$byte_drops $meta_drops $lost_bytes" == "0 0 0" ]] || fail "terminal capture lost data: $byte_drops $meta_drops $lost_bytes"
-[[ "$packet_paths" == 20 ]] || { cat /tmp/daemon.err; ls /var/lib/ttx/runs/*/ | wc -l; fail "$packet_paths of 20 pipe recordings"; }
+[[ "$packet_paths" == 20 ]] || {
+    cat /tmp/daemon.err
+    ls /var/lib/ttx/runs/*/ | wc -l
+    cause="unexplained: no kernel loss logged"
+    [[ $unrecorded == 0 && $unkept == 0 ]] || cause="kernel loss: $unrecorded argument lists, $unkept unfollowed"
+    fail "$packet_paths of 20 pipe recordings ($cause)"
+}
 [[ "$gaps" =~ bytes=[1-9][0-9]*\ destinations=20\ clean_ends=[1-9] ]] || fail "pipe gaps: $gaps"
 grep -qF TTX-GUEST-POLL-EINTR /tmp/daemon.err || fail "the interrupted ring poll was not exercised"
 grep -qF TTX-MIX-WRITER-STALL /tmp/daemon.err || fail "the stalled archive write was not exercised"

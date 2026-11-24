@@ -154,7 +154,7 @@ pub struct Store {
     pub record_commands: bool,
     /// The kernel's counts, as last read, of commands its queue had no room for and of
     /// private processes it had no room to mark.
-    args_lost: Option<[u64; 2]>,
+    args_lost: Option<[u64; 3]>,
     terminals: HashMap<u64, Terminal>,
     observed: HashMap<Id, crate::observed::Fanout>,
     observed_drops: (u64, u64),
@@ -320,14 +320,16 @@ impl Store {
         })
     }
 
-    /// The kernel's counts of what it could not hand over for commands without a terminal.
-    /// A lost command's exit would be read as another's, so open runs end here.
-    pub fn args_lost(&mut self, lost: [u64; 2]) {
+    /// The kernel's counts of what it could not hand over for commands without a terminal:
+    /// argument lists, privacy marks, and commands whose output it could not follow. A lost
+    /// command's exit would be read as another's, so open runs end here.
+    pub fn args_lost(&mut self, lost: [u64; 3]) {
         // Pinned counts outlive a daemon: the first reading is where this one starts from.
         let seen = self.args_lost.replace(lost).unwrap_or(lost);
         if lost[0] > seen[0] {
             eprintln!(
-                "ttxd: {} commands without a terminal went unrecorded: the kernel's queue was full",
+                "ttxd: {} commands without a terminal went unrecorded: the kernel's queue was \
+                 full or their arguments could not be read",
                 lost[0] - seen[0]
             );
             self.runs.interrupt();
@@ -336,6 +338,13 @@ impl Store {
             eprintln!(
                 "ttxd: WARNING: {} kernel privacy marks failed",
                 lost[1] - seen[1]
+            );
+        }
+        if lost[2] > seen[2] {
+            eprintln!(
+                "ttxd: {} commands' output went unkept: the kernel's table of followed \
+                 commands was full",
+                lost[2] - seen[2]
             );
         }
     }
@@ -3018,8 +3027,8 @@ mod tests {
         store
             .args(&command(7, 0), b"true", false, &mut w)
             .expect("args");
-        store.args_lost([4, 4]);
-        store.args_lost([4, 4]);
+        store.args_lost([4, 4, 0]);
+        store.args_lost([4, 4, 0]);
         let known = wrote(&mut store, &mut w, |s, w| {
             s.meta(&exit(7), w).expect("exit")
         });
@@ -3027,7 +3036,9 @@ mod tests {
         store
             .args(&command(8, 0), b"true", false, &mut w)
             .expect("args");
-        store.args_lost([5, 4]);
+        // Output not followed loses no command: runs stay open.
+        store.args_lost([4, 4, 3]);
+        store.args_lost([5, 4, 3]);
         let cut = wrote(&mut store, &mut w, |s, w| {
             s.meta(&exit(8), w).expect("exit")
         });
