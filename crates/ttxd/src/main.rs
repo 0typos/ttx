@@ -59,6 +59,10 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// them. A flush is a write per terminal that spoke, and no disk sync.
 const FLUSH_EVERY: Duration = Duration::from_millis(50);
 const STORAGE_RETELL: Duration = Duration::from_secs(600);
+/// How soon a timed pause's end is tried again when capture was too busy for it.
+const RETRY_RESUME: Duration = Duration::from_secs(1);
+/// How long a stop keeps draining rings that stay busy.
+const STOP_DRAIN: Duration = Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
     let opts = Options::from_args().context(
@@ -479,7 +483,8 @@ fn main() -> anyhow::Result<()> {
                 for_secs: 0,
                 done,
             };
-            if let Err(e) = set_tracking(
+            // Its timer is gone either way: a pause that stays is said, not left silent.
+            match set_tracking(
                 &req,
                 &mut untracked,
                 &mirror,
@@ -491,7 +496,13 @@ fn main() -> anyhow::Result<()> {
                 &mut bad_version,
                 &mut meta_drops,
             ) {
-                eprintln!("ttxd: end a timed pause on pts{index}: {e:#}");
+                Ok(Ok(_)) => {}
+                // Not a refusal of this terminal: its time comes again shortly.
+                Ok(Err(why)) if why == BUSY => {
+                    timed.push((ptr, index, Instant::now() + RETRY_RESUME, uid, first_seen));
+                }
+                Ok(Err(why)) => eprintln!("ttxd: pts{index} stays paused past its time: {why}"),
+                Err(e) => eprintln!("ttxd: end a timed pause on pts{index}: {e:#}"),
             }
         }
         drain(
@@ -742,6 +753,9 @@ fn main() -> anyhow::Result<()> {
     }
     store.cut_all_observed("the capture daemon stopped");
     let mut pipe_tail = None;
+    // Pinned programs keep producing: a stop does not wait out a flood.
+    let stop_by = Instant::now() + STOP_DRAIN;
+    let mut cut_short = false;
     while pipe_tail.is_none_or(|(_, deadline)| Instant::now() < deadline) {
         if drain(
             &mut cap,
@@ -752,7 +766,13 @@ fn main() -> anyhow::Result<()> {
             &mut meta_drops,
             untracked.as_ref(),
         )? {
-            continue;
+            if Instant::now() < stop_by {
+                continue;
+            }
+            // Events still held or unread go unwritten: the next start must not trust
+            // a replay that lacks them.
+            cut_short = true;
+            break;
         }
         let Some(positions) = store.out_positions.as_ref() else {
             break;
@@ -784,6 +804,8 @@ fn main() -> anyhow::Result<()> {
     }
     if store.in_outage() {
         eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
+    } else if cut_short {
+        eprintln!("ttxd: stopped with capture still busy: the next start trusts no binding");
     } else {
         std::fs::write(
             &clean_file,
@@ -1285,7 +1307,7 @@ fn set_tracking(
     }
     // What the caller's exec put on the rings is in the model first.
     let before = *meta_drops;
-    while drain(
+    let quiet = drain_quiet(
         cap,
         store,
         live,
@@ -1293,7 +1315,7 @@ fn set_tracking(
         bad_version,
         meta_drops,
         untracked.as_ref(),
-    )? {}
+    )?;
     if *meta_drops != before {
         groups.clear();
         if let Some(set) = untracked.as_ref() {
@@ -1302,6 +1324,9 @@ fn set_tracking(
         return Ok(Err(
             "terminal identity changed while draining capture; retry the request".into(),
         ));
+    }
+    if !quiet {
+        return Ok(Err(BUSY.into()));
     }
     // Rule 2's sockets, read before the lock: a walk of every process.
     let sockets = (req.private && !req.tracked).then(sockets::Sockets::snapshot);
@@ -1396,9 +1421,14 @@ fn set_tracking(
                 }
             }
         }
-        let owned: Vec<(u32, i32)> = targets
+        // Each owned terminal's proxy, and whether its spool is paused already: one dark
+        // before this request stays so if the request comes to nothing.
+        let owned: Vec<(u32, i32, bool)> = targets
             .iter()
-            .filter_map(|&(p, i)| live.owner_proxy(p).map(|pid| (pid, i)))
+            .filter_map(|&(p, i)| {
+                let dark = untracked.as_ref().is_some_and(|set| set.contains(p));
+                live.owner_proxy(p).map(|pid| (pid, i, dark))
+            })
             .collect();
         // Who each owned terminal's proxy must vouch for: the caller on the
         // target, and on a terminal relaying it, the relay process bridging
@@ -1455,16 +1485,18 @@ fn set_tracking(
         } else {
             u32::from(req.pause)
         };
-        for &(pid, i) in &owned {
+        for &(pid, i, dark) in &owned {
             if proxyctl::ask(pid, ttx_api::proxy::PAUSE, reason) != Some(true) {
                 resume(&paused);
                 return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
             }
-            paused.push(pid);
+            if !dark {
+                paused.push(pid);
+            }
         }
     }
     if !attest.is_empty() || !paused.is_empty() {
-        while drain(
+        let quiet = drain_quiet(
             cap,
             store,
             live,
@@ -1472,22 +1504,29 @@ fn set_tracking(
             bad_version,
             meta_drops,
             untracked.as_ref(),
-        )? {}
-        let current = lock(live)?;
-        let same = targets
-            .iter()
-            .zip(seen)
-            .all(|(&(ptr, _), then)| current.has(ptr) && current.first_seen(ptr) == then);
-        if *meta_drops != before || !same {
+        )?;
+        let same = {
+            let current = lock(live)?;
+            targets
+                .iter()
+                .zip(seen)
+                .all(|(&(ptr, _), then)| current.has(ptr) && current.first_seen(ptr) == then)
+        };
+        if *meta_drops != before || !same || !quiet {
             if *meta_drops != before {
                 groups.clear();
                 if let Some(set) = untracked.as_ref() {
                     *lock_mirror(mirror)? = set.all().into_iter().collect();
                 }
+            } else {
+                // Nothing was untracked: no spool stays dark for it.
+                resume(&paused);
             }
-            return Ok(Err(
-                "terminal identity changed during tracking authorization".into(),
-            ));
+            return Ok(Err(if *meta_drops == before && same {
+                BUSY.into()
+            } else {
+                "terminal identity changed during tracking authorization".into()
+            }));
         }
     }
     let result = change(
@@ -1513,13 +1552,37 @@ fn set_tracking(
     // Track: the kernel resumed; the owned spools follow. One that does not
     // answer stays paused, which fails closed.
     if req.tracked {
-        for &(pid, i) in &owned {
+        for &(pid, i, _) in &owned {
             if proxyctl::ask(pid, ttx_api::proxy::RESUME, u32::from(req.pause)) != Some(true) {
                 eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
             }
         }
     }
     Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
+}
+
+/// Passes a tracking request waits for the rings to go quiet, as a typing request does.
+const DRAIN_PASSES: u32 = 64;
+/// What a request is told when they do not.
+const BUSY: &str = "capture is too busy to order the change: nothing changed, try again";
+
+/// Drain until the rings are quiet. False when they stayed busy for [`DRAIN_PASSES`]: the
+/// request waiting on them is refused, not held for as long as a terminal floods.
+fn drain_quiet(
+    cap: &mut Capture,
+    store: &mut Store,
+    live: &SharedLive,
+    totals: &mut Written,
+    bad_version: &mut u64,
+    meta_drops: &mut u64,
+    untracked: Option<&ttx_bpf::Untracked>,
+) -> anyhow::Result<bool> {
+    for _ in 0..DRAIN_PASSES {
+        if !drain(cap, store, live, totals, bad_version, meta_drops, untracked)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn resume(proxies: &[u32]) {
