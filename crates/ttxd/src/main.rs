@@ -184,7 +184,7 @@ fn main() -> anyhow::Result<()> {
     }
     // The drain loop alone changes the untracked set, so a change is
     // ordered against the bytes around it; the server sees a mirror.
-    let mut untracked = cap.take_untracked();
+    let untracked = cap.take_untracked();
     // Typing into a terminal needs the kernel's word on which terminal a
     // descriptor is, and the operator's leave.
     let able = std::fs::read_to_string("/proc/self/status")
@@ -329,12 +329,12 @@ fn main() -> anyhow::Result<()> {
         },
     ];
     let mut totals = Written::default();
-    let mut bad_version = 0u64;
+    let bad_version = 0u64;
     // Pinned counters outlive the daemon, so a takeover continues from what
     // the last run had accounted for. Sample before the first drain: a meta
     // loss while the daemon was away ends the bindings before any is used.
     let checkpoint_file = data_dir.join(DROP_CHECKPOINT);
-    let (mut byte_drops, mut meta_drops, mut output_drops) =
+    let (mut byte_drops, meta_drops, mut output_drops) =
         seed_drops(clean, read_counters(&checkpoint_file), took_over);
     if !took_over {
         // It counted another set's losses.
@@ -373,6 +373,15 @@ fn main() -> anyhow::Result<()> {
     )?;
     eprintln!("ttxd: {} terminals to resume", store.bindings());
 
+    let mut run = Loop {
+        cap,
+        store,
+        live,
+        totals,
+        bad_version,
+        meta_drops,
+        untracked,
+    };
     while !STOP.load(Ordering::SeqCst) {
         let wait = if spoken {
             FLUSH_EVERY.as_millis() as i32
@@ -389,26 +398,15 @@ fn main() -> anyhow::Result<()> {
             }
         }
         while let Ok(m) = audits.try_recv() {
-            stored(&mut store, |s| s.marker(&m, &mut totals)).context("write audit")?;
+            stored(&mut run.store, |s| s.marker(&m, &mut run.totals)).context("write audit")?;
         }
         // Here, in order, so the kernel, the store and the saved settings agree.
         while let Ok(req) = levels.try_recv() {
-            let answer = apply_level(&req, &mut cap, &mut store, &live, &settings);
+            let answer = apply_level(&req, &mut run.cap, &mut run.store, &run.live, &settings);
             let _ = req.done.send(answer.map_err(|e| format!("{e:#}")));
         }
         while let Ok(req) = requests.try_recv() {
-            let result = set_tracking(
-                &req,
-                &mut untracked,
-                &mirror,
-                &mut groups,
-                &mut cap,
-                &mut store,
-                &live,
-                &mut totals,
-                &mut bad_version,
-                &mut meta_drops,
-            );
+            let result = run.set_tracking(&req, &mirror, &mut groups);
             let reply = match result {
                 Ok(r) => r,
                 Err(e) => Err(format!("{e:#}")),
@@ -419,9 +417,9 @@ fn main() -> anyhow::Result<()> {
             // is up (if it is still that terminal, and still its owner's).
             let target = match &reply {
                 Ok(changed) => changed.first().and_then(|&index| {
-                    let live = lock(&live).ok()?;
-                    let ptr = live.unique(index)?;
-                    Some((ptr, index, live.first_seen(ptr)))
+                    let model = lock(&run.live).ok()?;
+                    let ptr = model.unique(index)?;
+                    Some((ptr, index, model.first_seen(ptr)))
                 }),
                 Err(_) => None,
             };
@@ -443,13 +441,13 @@ fn main() -> anyhow::Result<()> {
             }
             let _ = req.done.send(reply);
         }
-        if meta_drops != told_meta {
+        if run.meta_drops != told_meta {
             timed.clear();
             groups.clear();
         }
         // Timed pauses whose time is up resume, as root would ask.
         let now = Instant::now();
-        let timed_evidence = meta_drops;
+        let timed_evidence = run.meta_drops;
         let due: Vec<_> = timed
             .iter()
             .filter(|t| t.2 <= now)
@@ -457,12 +455,12 @@ fn main() -> anyhow::Result<()> {
             .collect();
         timed.retain(|t| t.2 > now);
         for (ptr, index, uid, first_seen) in due {
-            if meta_drops != timed_evidence {
+            if run.meta_drops != timed_evidence {
                 break;
             }
             // Still that terminal, still led as the one who paused it.
             let same = {
-                let l = lock(&live)?;
+                let l = lock(&run.live)?;
                 l.unique(index) == Some(ptr)
                     && l.first_seen(ptr) == first_seen
                     && (uid == 0 || l.session_leader(ptr).and_then(live::uid_of) == Some(uid))
@@ -485,18 +483,7 @@ fn main() -> anyhow::Result<()> {
                 done,
             };
             // Its timer is gone either way: a pause that stays is said, not left silent.
-            match set_tracking(
-                &req,
-                &mut untracked,
-                &mirror,
-                &mut groups,
-                &mut cap,
-                &mut store,
-                &live,
-                &mut totals,
-                &mut bad_version,
-                &mut meta_drops,
-            ) {
+            match run.set_tracking(&req, &mirror, &mut groups) {
                 Ok(Ok(_)) => {}
                 // Not a refusal of this terminal: its time comes again shortly.
                 Ok(Err(why)) if why == BUSY => {
@@ -506,42 +493,33 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => eprintln!("ttxd: end a timed pause on pts{index}: {e:#}"),
             }
         }
-        drain(
-            &mut cap,
-            &mut store,
-            &live,
-            &mut totals,
-            &mut bad_version,
-            &mut meta_drops,
-            untracked.as_ref(),
-        )?;
-        if !privacy_stopped && cap.privacy_stopped().context("read kernel privacy stop")? {
+        run.drain()?;
+        if !privacy_stopped
+            && run
+                .cap
+                .privacy_stopped()
+                .context("read kernel privacy stop")?
+        {
             privacy_stopped = true;
             let mut settings = settings
                 .lock()
                 .map_err(|_| anyhow::anyhow!("settings poisoned"))?;
-            stop_recording_for_privacy(&mut settings, &mut store, &health);
+            stop_recording_for_privacy(&mut settings, &mut run.store, &health);
         }
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
         // before the next request is recorded.
         if let Ok(req) = typings.try_recv() {
             let mut passes = 0;
-            while passes < 64
-                && drain(
-                    &mut cap,
-                    &mut store,
-                    &live,
-                    &mut totals,
-                    &mut bad_version,
-                    &mut meta_drops,
-                    untracked.as_ref(),
-                )?
-            {
+            while passes < 64 && run.drain()? {
                 passes += 1;
             }
-            let unsure = lock(&live).map_or(true, |live| live.uncertain_through != 0);
-            let typed = if cap.privacy_stopped().context("read kernel privacy stop")? {
+            let unsure = lock(&run.live).map_or(true, |model| model.uncertain_through != 0);
+            let typed = if run
+                .cap
+                .privacy_stopped()
+                .context("read kernel privacy stop")?
+            {
                 Err(server::TypeError::Refused(
                     "host capture is stopped after a privacy mark failed".into(),
                 ))
@@ -557,9 +535,9 @@ fn main() -> anyhow::Result<()> {
                 type_keys(
                     &req,
                     probe.as_mut(),
-                    &mut store,
-                    &mut totals,
-                    untracked.as_ref(),
+                    &mut run.store,
+                    &mut run.totals,
+                    run.untracked.as_ref(),
                 )
             };
             let (kind, what) = match &typed {
@@ -600,19 +578,19 @@ fn main() -> anyhow::Result<()> {
             };
             // The sender hears first: a note that cannot be written must not leave it guessing.
             let _ = req.done.send(typed);
-            if let Err(error) = stored(&mut store, |s| s.marker(&note, &mut totals)) {
+            if let Err(error) = stored(&mut run.store, |s| s.marker(&note, &mut run.totals)) {
                 eprintln!("ttxd: could not note typed input: {error:#}");
             }
             spoken = true;
         }
-        if meta_drops != told_meta {
+        if run.meta_drops != told_meta {
             timed.clear();
             groups.clear();
-            if let Some(set) = &untracked {
+            if let Some(set) = &run.untracked {
                 *lock_mirror(&mirror)? = set.all().into_iter().collect();
             }
         }
-        for p in store.take_inherited() {
+        for p in run.store.take_inherited() {
             lock_mirror(&mirror)?.insert(p);
         }
         // A freed tty object's address can come back as another terminal,
@@ -620,7 +598,7 @@ fn main() -> anyhow::Result<()> {
         // The kernel drops a released tty object from the set itself; the
         // mirror follows, and partners a released target took dark come
         // back with a marker.
-        for ptr in live_releases(&live)? {
+        for ptr in live_releases(&run.live)? {
             lock_mirror(&mirror)?.remove(&ptr);
             // Its address may come back as another's terminal: no timer and
             // no group may still name it.
@@ -629,7 +607,7 @@ fn main() -> anyhow::Result<()> {
                 partners.retain(|(p, _)| *p != ptr);
             }
             for (p, index) in groups.remove(&ptr).unwrap_or_default() {
-                store.set_private(p, false);
+                run.store.set_private(p, false);
                 if lock_mirror(&mirror)?.remove(&p) {
                     let m = ttx_frame::v1::Marker {
                         kind: "tracked".into(),
@@ -638,14 +616,15 @@ fn main() -> anyhow::Result<()> {
                         reason: "the terminal it relayed ended".into(),
                         private: false,
                     };
-                    stored(&mut store, |s| s.marker(&m, &mut totals)).context("write marker")?;
-                    if let Some(set) = untracked.as_mut()
+                    stored(&mut run.store, |s| s.marker(&m, &mut run.totals))
+                        .context("write marker")?;
+                    if let Some(set) = run.untracked.as_mut()
                         && let Err(e) = set.remove(p)
                     {
                         eprintln!("ttxd: untracked set: remove {p:#x}: {e}");
                     }
                     // Its owned spool was paused with it.
-                    let proxy = lock(&live)?.owner_proxy(p);
+                    let proxy = lock(&run.live)?.owner_proxy(p);
                     if let Some(pid) = proxy
                         && proxyctl::ask(pid, ttx_api::proxy::RESUME, 0) != Some(true)
                     {
@@ -655,9 +634,9 @@ fn main() -> anyhow::Result<()> {
             }
         }
         account_drops(
-            &cap,
-            &mut store,
-            &mut totals,
+            &run.cap,
+            &mut run.store,
+            &mut run.totals,
             &mut byte_drops,
             &mut output_drops,
         )?;
@@ -671,41 +650,41 @@ fn main() -> anyhow::Result<()> {
                 ),
             );
         }
-        if meta_drops > told_meta {
-            let n = meta_drops - told_meta;
+        if run.meta_drops > told_meta {
+            let n = run.meta_drops - told_meta;
             health.emit(
                 "meta-drop",
                 n,
                 &format!("{n} process events were lost (terminals open then end there)"),
             );
         }
-        (told_bytes, told_meta) = (byte_drops, meta_drops);
+        (told_bytes, told_meta) = (byte_drops, run.meta_drops);
         for req in observations.try_iter().take(server::LIVE_STREAMS) {
             if req.done.is_closed() {
                 continue;
             }
-            let caller_tty = lock(&live)?.ctty_of(req.pid).map(|(ptr, _)| ptr);
-            let _ = req.done.send(store.subscribe_observed(
+            let caller_tty = lock(&run.live)?.ctty_of(req.pid).map(|(ptr, _)| ptr);
+            let _ = req.done.send(run.store.subscribe_observed(
                 req.id,
                 caller_tty,
-                untracked.as_ref(),
+                run.untracked.as_ref(),
                 (byte_drops, output_drops),
             ));
         }
         health.flush();
         // An outage is ended by the sync below; a flush then would only count false losses.
-        if spoken && last_flush.elapsed() >= FLUSH_EVERY && !store.in_outage() {
-            stored(&mut store, Store::flush).context("flush segments")?;
+        if spoken && last_flush.elapsed() >= FLUSH_EVERY && !run.store.in_outage() {
+            stored(&mut run.store, Store::flush).context("flush segments")?;
             last_flush = Instant::now();
             spoken = ready > 0;
         }
         if last_sync.elapsed() >= SYNC_EVERY {
-            if store.in_outage() {
-                match recover_store(&mut store, &mut totals, &deleter) {
+            if run.store.in_outage() {
+                match recover_store(&mut run.store, &mut run.totals, &deleter) {
                     Ok(Some(lost)) => {
                         if opts.pin_dir.is_some() && !receipts_ready {
-                            stored(&mut store, |s| {
-                                start_receipts(&mut cap, &receipt_file, s, output_drops)
+                            stored(&mut run.store, |s| {
+                                start_receipts(&mut run.cap, &receipt_file, s, output_drops)
                                     .map(|()| receipts_ready = true)
                             })?;
                         }
@@ -713,7 +692,7 @@ fn main() -> anyhow::Result<()> {
                             "storage-recovered",
                             1,
                             &format!(
-                                "the store can write again: {lost} records were lost, a gap in \
+                                "the run.store can write again: {lost} records were lost, a gap in \
                                  the record"
                             ),
                         );
@@ -724,11 +703,11 @@ fn main() -> anyhow::Result<()> {
                     Err(e) => return Err(e).context("end the storage outage"),
                 }
             } else {
-                stored(&mut store, Store::sync).context("sync segments")?;
+                stored(&mut run.store, Store::sync).context("sync segments")?;
                 // The gaps for these counts are on disk: a kill from here on does not
                 // report them again.
-                let counts = (byte_drops, meta_drops, output_drops);
-                if !store.in_outage() && checkpointed != Some(counts) {
+                let counts = (byte_drops, run.meta_drops, output_drops);
+                if !run.store.in_outage() && checkpointed != Some(counts) {
                     match std::fs::write(
                         &checkpoint_file,
                         format!("{} {} {}", counts.0, counts.1, counts.2),
@@ -743,7 +722,7 @@ fn main() -> anyhow::Result<()> {
             last_sync = Instant::now();
         }
         // Told when it starts, and again every ten minutes it lasts.
-        if store.in_outage() && storage_told.is_none_or(|t| t.elapsed() >= STORAGE_RETELL) {
+        if run.store.in_outage() && storage_told.is_none_or(|t| t.elapsed() >= STORAGE_RETELL) {
             health.emit(
                 "storage-failing",
                 1,
@@ -752,21 +731,13 @@ fn main() -> anyhow::Result<()> {
             storage_told = Some(Instant::now());
         }
     }
-    store.cut_all_observed("the capture daemon stopped");
+    run.store.cut_all_observed("the capture daemon stopped");
     let mut pipe_tail = None;
     // Pinned programs keep producing: a stop does not wait out a flood.
     let stop_by = Instant::now() + STOP_DRAIN;
     let mut cut_short = false;
     while pipe_tail.is_none_or(|(_, deadline)| Instant::now() < deadline) {
-        if drain(
-            &mut cap,
-            &mut store,
-            &live,
-            &mut totals,
-            &mut bad_version,
-            &mut meta_drops,
-            untracked.as_ref(),
-        )? {
+        if run.drain()? {
             if Instant::now() < stop_by {
                 continue;
             }
@@ -775,7 +746,7 @@ fn main() -> anyhow::Result<()> {
             cut_short = true;
             break;
         }
-        let Some(positions) = store.out_positions.as_ref() else {
+        let Some(positions) = run.store.out_positions.as_ref() else {
             break;
         };
         // Give queued pipe ends a bounded chance to clear busy argument
@@ -788,41 +759,41 @@ fn main() -> anyhow::Result<()> {
         std::thread::yield_now();
     }
     account_drops(
-        &cap,
-        &mut store,
-        &mut totals,
+        &run.cap,
+        &mut run.store,
+        &mut run.totals,
         &mut byte_drops,
         &mut output_drops,
     )?;
-    if let Some(piped) = store.runs.piped.as_mut() {
+    if let Some(piped) = run.store.runs.piped.as_mut() {
         piped.stop(health::unix_ns());
     }
-    stored(&mut store, Store::sync).context("final sync")?;
+    stored(&mut run.store, Store::sync).context("final sync")?;
     // A stop in an outage is not clean: the next start must not trust a
     // replay whose gap and releases never reached the disk.
-    if store.in_outage() {
-        let _ = recover_store(&mut store, &mut totals, &deleter);
+    if run.store.in_outage() {
+        let _ = recover_store(&mut run.store, &mut run.totals, &deleter);
     }
-    if store.in_outage() {
+    if run.store.in_outage() {
         eprintln!("ttxd: stopped with the store failing: the next start trusts no binding");
     } else if cut_short {
         eprintln!("ttxd: stopped with capture still busy: the next start trusts no binding");
     } else {
         std::fs::write(
             &clean_file,
-            format!("{byte_drops} {meta_drops} {output_drops}"),
+            format!("{byte_drops} {} {output_drops}", run.meta_drops),
         )
         .with_context(|| format!("write {}", clean_file.display()))?;
     }
     eprintln!(
         "ttxd: stopped; {} frames, {} terminals ({} resumed), {} skipped, byte drops {}, meta drops {}, bad version {}",
-        totals.frames,
-        totals.terminals_seen,
-        totals.terminals_resumed,
-        totals.skipped,
+        run.totals.frames,
+        run.totals.terminals_seen,
+        run.totals.terminals_resumed,
+        run.totals.skipped,
         byte_drops,
-        meta_drops,
-        bad_version
+        run.meta_drops,
+        run.bad_version
     );
     Ok(())
 }
@@ -1272,298 +1243,302 @@ fn apply_meta(
     Ok(())
 }
 
-/// Apply one tracking change between drain passes. Untrack: owned spools
-/// pause first, then the kernel stops, the rings are drained, then the
-/// marker, so every byte recorded before it is from before. Track: the
-/// marker first, then the kernel resumes, then the spools. A terminal
-/// relayed by or relaying the target (rule 1) goes with it, or its other
-/// side would record the same screen; it comes back when the target is
-/// tracked again or ends.
-///
-/// Who may: root names any unambiguous pts. Anyone else changes only the
-/// terminal it runs in (by kernel object, so a pts number never crosses
-/// devpts namespaces), from its foreground, and only terminals whose
-/// session leader runs as the caller's uid, partners included; and on an
-/// owned terminal its proxy must attest keyboard-side input (decision 17).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the drain loop's state, threaded through"
-)]
-fn set_tracking(
-    req: &server::TrackRequest,
-    untracked: &mut Option<ttx_bpf::Untracked>,
-    mirror: &Mutex<HashSet<u64>>,
-    groups: &mut HashMap<u64, Vec<(u64, i32)>>,
-    cap: &mut Capture,
-    store: &mut Store,
-    live: &SharedLive,
-    totals: &mut Written,
-    bad_version: &mut u64,
-    meta_drops: &mut u64,
-) -> anyhow::Result<Result<Vec<i32>, String>> {
-    if untracked.is_none() {
-        return Ok(Err(
-            "no untracked map (the eBPF set predates untracking)".into()
-        ));
-    }
-    // What the caller's exec put on the rings is in the model first.
-    let before = *meta_drops;
-    let quiet = drain_quiet(
-        cap,
-        store,
-        live,
-        totals,
-        bad_version,
-        meta_drops,
-        untracked.as_ref(),
-    )?;
-    if *meta_drops != before {
-        groups.clear();
-        if let Some(set) = untracked.as_ref() {
-            *lock_mirror(mirror)? = set.all().into_iter().collect();
+impl Loop {
+    /// Apply one tracking change between drain passes. Untrack: owned spools
+    /// pause first, then the kernel stops, the rings are drained, then the
+    /// marker, so every byte recorded before it is from before. Track: the
+    /// marker first, then the kernel resumes, then the spools. A terminal
+    /// relayed by or relaying the target (rule 1) goes with it, or its other
+    /// side would record the same screen; it comes back when the target is
+    /// tracked again or ends.
+    ///
+    /// Who may: root names any unambiguous pts. Anyone else changes only the
+    /// terminal it runs in (by kernel object, so a pts number never crosses
+    /// devpts namespaces), from its foreground, and only terminals whose
+    /// session leader runs as the caller's uid, partners included; and on an
+    /// owned terminal its proxy must attest keyboard-side input (decision 17).
+    fn set_tracking(
+        &mut self,
+        req: &server::TrackRequest,
+        mirror: &Mutex<HashSet<u64>>,
+        groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+    ) -> anyhow::Result<Result<Vec<i32>, String>> {
+        if self.untracked.is_none() {
+            return Ok(Err(
+                "no untracked map (the eBPF set predates untracking)".into()
+            ));
         }
-        return Ok(Err(
-            "terminal identity changed while draining capture; retry the request".into(),
-        ));
-    }
-    if !quiet {
-        return Ok(Err(BUSY.into()));
-    }
-    // Rule 2's sockets, read before the lock: a walk of every process.
-    let sockets = (req.private && !req.tracked).then(sockets::Sockets::snapshot);
-    // Decided under the live lock; the proxies are asked after it is
-    // released, so a slow one cannot hold the model the drain loop needs.
-    let (targets, owned, attest, seen, index) = {
-        let live = lock(live)?;
-        let (ptr, index) = if req.uid == 0 && req.index >= 0 {
-            match live.unique(req.index) {
-                Some(ptr) => (ptr, req.index),
-                None => return Ok(Err(format!("no single terminal pts{}", req.index))),
+        // What the caller's exec put on the rings is in the model first.
+        let before = self.meta_drops;
+        let quiet = self.drain_quiet()?;
+        if self.meta_drops != before {
+            groups.clear();
+            if let Some(set) = self.untracked.as_ref() {
+                *lock_mirror(mirror)? = set.all().into_iter().collect();
             }
-        } else {
-            let Some((ptr, index)) = live.ctty_of(req.pid) else {
-                return Ok(Err("the daemon has not seen your terminal".into()));
-            };
-            if req.index >= 0 && req.index != index {
-                return Ok(Err(
-                    "only the terminal you run in can be changed (or ask as root)".into(),
-                ));
-            }
-            (ptr, index)
-        };
-        if !live.has(ptr) {
-            return Ok(Err("the terminal has ended".into()));
+            return Ok(Err(
+                "terminal identity changed while draining capture; retry the request".into(),
+            ));
         }
-        if req
-            .expected_terminal
-            .is_some_and(|(expected, first_seen, owner)| {
-                (expected, first_seen) != (ptr, live.first_seen(ptr))
-                    || (owner != 0
-                        && live.session_leader(ptr).and_then(live::uid_of) != Some(owner))
-            })
-        {
-            return Ok(Err("the paused terminal has ended".into()));
+        if !quiet {
+            return Ok(Err(BUSY.into()));
         }
-        let mut targets = vec![(ptr, index)];
-        // `ttx private`: each terminal outward that shows a dark one, by
-        // relaying it or by running its proxy, with the process bridging
-        // the two; the first such hop is the terminal it was typed in.
-        let mut hops: Vec<(u64, u32)> = Vec::new();
-        if req.tracked {
-            targets.extend(groups.get(&ptr).cloned().unwrap_or_default());
-        } else {
-            targets.extend(live.relay_partners(ptr));
-            if req.private {
-                let Some(found) = live.private_hops(ptr) else {
-                    return Ok(Err(
-                        "the daemon cannot find the terminal `ttx private` was typed in \
-                         (it needs one, and a `ttx` it recognises)"
-                            .into(),
-                    ));
+        // Rule 2's sockets, read before the lock: a walk of every process.
+        let sockets = (req.private && !req.tracked).then(sockets::Sockets::snapshot);
+        // Decided under the live lock; the proxies are asked after it is
+        // released, so a slow one cannot hold the model the drain loop needs.
+        let (targets, owned, attest, seen, index) = {
+            let live = lock(&self.live)?;
+            let (ptr, index) = if req.uid == 0 && req.index >= 0 {
+                match live.unique(req.index) {
+                    Some(ptr) => (ptr, req.index),
+                    None => return Ok(Err(format!("no single terminal pts{}", req.index))),
+                }
+            } else {
+                let Some((ptr, index)) = live.ctty_of(req.pid) else {
+                    return Ok(Err("the daemon has not seen your terminal".into()));
                 };
-                hops = found;
-                for &(t, _) in &hops {
-                    let Some(i) = live.index_of(t) else {
-                        return Ok(Err("a terminal showing this one has ended".into()));
+                if req.index >= 0 && req.index != index {
+                    return Ok(Err(
+                        "only the terminal you run in can be changed (or ask as root)".into(),
+                    ));
+                }
+                (ptr, index)
+            };
+            if !live.has(ptr) {
+                return Ok(Err("the terminal has ended".into()));
+            }
+            if req
+                .expected_terminal
+                .is_some_and(|(expected, first_seen, owner)| {
+                    (expected, first_seen) != (ptr, live.first_seen(ptr))
+                        || (owner != 0
+                            && live.session_leader(ptr).and_then(live::uid_of) != Some(owner))
+                })
+            {
+                return Ok(Err("the paused terminal has ended".into()));
+            }
+            let mut targets = vec![(ptr, index)];
+            // `ttx private`: each terminal outward that shows a dark one, by
+            // relaying it or by running its proxy, with the process bridging
+            // the two; the first such hop is the terminal it was typed in.
+            let mut hops: Vec<(u64, u32)> = Vec::new();
+            if req.tracked {
+                targets.extend(groups.get(&ptr).cloned().unwrap_or_default());
+            } else {
+                targets.extend(live.relay_partners(ptr));
+                if req.private {
+                    let Some(found) = live.private_hops(ptr) else {
+                        return Ok(Err(
+                            "the daemon cannot find the terminal `ttx private` was typed in \
+                         (it needs one, and a `ttx` it recognises)"
+                                .into(),
+                        ));
                     };
-                    if !targets.iter().any(|(p, _)| *p == t) {
-                        targets.push((t, i));
+                    hops = found;
+                    for &(t, _) in &hops {
+                        let Some(i) = live.index_of(t) else {
+                            return Ok(Err("a terminal showing this one has ended".into()));
+                        };
+                        if !targets.iter().any(|(p, _)| *p == t) {
+                            targets.push((t, i));
+                        }
+                    }
+                    if let Some(&(_, i)) = targets.iter().find(|&&(t, _)| {
+                        sockets.as_ref().is_some_and(|s| live.socket_relayed(t, s))
+                    }) {
+                        return Ok(Err(format!(
+                            "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
+                         `ttx private` cannot follow it to the keyboard; run it outside"
+                        )));
                     }
                 }
-                if let Some(&(_, i)) = targets
-                    .iter()
-                    .find(|&&(t, _)| sockets.as_ref().is_some_and(|s| live.socket_relayed(t, s)))
+            }
+            if req.uid != 0 {
+                if !live::in_foreground(req.pid) {
+                    return Ok(Err(format!("run it in the foreground of pts{index}")));
+                }
+                // Started by the keyboard of the terminal it was typed in, not
+                // from that terminal's background.
+                if let Some(&(_, proxy)) = hops.first()
+                    && !live::in_foreground(proxy)
                 {
-                    return Ok(Err(format!(
-                        "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
-                         `ttx private` cannot follow it to the keyboard; run it outside"
-                    )));
+                    return Ok(Err("run `ttx private` in the foreground".into()));
+                }
+                for &(p, i) in &targets {
+                    let owner = live.session_leader(p).and_then(live::uid_of);
+                    if owner != Some(req.uid) {
+                        return Ok(Err(format!(
+                            "pts{i} is not your session (its leader runs as {})",
+                            owner.map_or_else(|| "unknown".into(), |u| format!("uid {u}"))
+                        )));
+                    }
                 }
             }
-        }
-        if req.uid != 0 {
-            if !live::in_foreground(req.pid) {
-                return Ok(Err(format!("run it in the foreground of pts{index}")));
-            }
-            // Started by the keyboard of the terminal it was typed in, not
-            // from that terminal's background.
-            if let Some(&(_, proxy)) = hops.first()
-                && !live::in_foreground(proxy)
-            {
-                return Ok(Err("run `ttx private` in the foreground".into()));
-            }
-            for &(p, i) in &targets {
-                let owner = live.session_leader(p).and_then(live::uid_of);
-                if owner != Some(req.uid) {
-                    return Ok(Err(format!(
-                        "pts{i} is not your session (its leader runs as {})",
-                        owner.map_or_else(|| "unknown".into(), |u| format!("uid {u}"))
-                    )));
-                }
-            }
-        }
-        // Each owned terminal's proxy, and whether its spool is paused already: one dark
-        // before this request stays so if the request comes to nothing.
-        let owned: Vec<(u32, i32, bool)> = targets
-            .iter()
-            .filter_map(|&(p, i)| {
-                let dark = untracked.as_ref().is_some_and(|set| set.contains(p));
-                live.owner_proxy(p).map(|pid| (pid, i, dark))
-            })
-            .collect();
-        // Who each owned terminal's proxy must vouch for: the caller on the
-        // target, and on a terminal relaying it, the relay process bridging
-        // the two (that terminal's foreground, not the caller). Terminals
-        // the target relays only follow along.
-        let mut attest: Vec<(u32, u8, u32, i32)> = Vec::new();
-        if let Some(proxy) = live.owner_proxy(ptr) {
-            attest.push((proxy, ttx_api::proxy::ATTEST, req.pid, index));
-        }
-        let relays = live.outer_relays(ptr);
-        for &(outer, relay) in &relays {
-            if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
-                && let Some(proxy) = live.owner_proxy(outer)
-            {
-                attest.push((proxy, ttx_api::proxy::ATTEST, relay, i));
-            }
-        }
-        // The fresh terminal's own proxy vouches only for its first
-        // command; the terminal it was typed in must vouch, strictly, that
-        // its proxy was typed there, and each further one that the process
-        // bridging it is its foreground.
-        for (n, &(outer, by)) in hops.iter().enumerate() {
-            if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
-                && let Some(proxy) = live.owner_proxy(outer)
-            {
-                let op = if n == 0 {
-                    ttx_api::proxy::ATTEST_STRICT
-                } else {
-                    ttx_api::proxy::ATTEST
-                };
-                attest.push((proxy, op, by, i));
-            }
-        }
-        let seen: Vec<_> = targets
-            .iter()
-            .map(|&(ptr, _)| live.first_seen(ptr))
-            .collect();
-        (targets, owned, attest, seen, index)
-    };
-    if req.uid != 0 {
-        for &(proxy_pid, op, who, i) in &attest {
-            if proxyctl::ask(proxy_pid, op, who) != Some(true) {
-                return Ok(Err(format!(
-                    "pts{i}'s proxy does not attest that this was typed at pts{index}'s keyboard"
-                )));
-            }
-        }
-        // What was judged and vouched for is a pid: the caller's only while it still lives.
-        if let Err(gone) = req.peer.require_live() {
-            return Ok(Err(gone.message().to_owned()));
-        }
-    }
-    // Untrack: owned spools stop first, all of them or none.
-    let mut paused = Vec::new();
-    if !req.tracked {
-        let reason = if req.private {
-            ttx_api::proxy::PRIVATE_INTERVAL
-        } else {
-            u32::from(req.pause)
-        };
-        for &(pid, i, dark) in &owned {
-            if proxyctl::ask(pid, ttx_api::proxy::PAUSE, reason) != Some(true) {
-                resume(&paused);
-                return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
-            }
-            if !dark {
-                paused.push(pid);
-            }
-        }
-    }
-    if !attest.is_empty() || !paused.is_empty() {
-        let quiet = drain_quiet(
-            cap,
-            store,
-            live,
-            totals,
-            bad_version,
-            meta_drops,
-            untracked.as_ref(),
-        )?;
-        let same = {
-            let current = lock(live)?;
-            targets
+            // Each owned terminal's proxy, and whether its spool is paused already: one dark
+            // before this request stays so if the request comes to nothing.
+            let owned: Vec<(u32, i32, bool)> = targets
                 .iter()
-                .zip(seen)
-                .all(|(&(ptr, _), then)| current.has(ptr) && current.first_seen(ptr) == then)
-        };
-        if *meta_drops != before || !same || !quiet {
-            if *meta_drops != before {
-                groups.clear();
-                if let Some(set) = untracked.as_ref() {
-                    *lock_mirror(mirror)? = set.all().into_iter().collect();
+                .filter_map(|&(p, i)| {
+                    let dark = self.untracked.as_ref().is_some_and(|set| set.contains(p));
+                    live.owner_proxy(p).map(|pid| (pid, i, dark))
+                })
+                .collect();
+            // Who each owned terminal's proxy must vouch for: the caller on the
+            // target, and on a terminal relaying it, the relay process bridging
+            // the two (that terminal's foreground, not the caller). Terminals
+            // the target relays only follow along.
+            let mut attest: Vec<(u32, u8, u32, i32)> = Vec::new();
+            if let Some(proxy) = live.owner_proxy(ptr) {
+                attest.push((proxy, ttx_api::proxy::ATTEST, req.pid, index));
+            }
+            let relays = live.outer_relays(ptr);
+            for &(outer, relay) in &relays {
+                if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
+                    && let Some(proxy) = live.owner_proxy(outer)
+                {
+                    attest.push((proxy, ttx_api::proxy::ATTEST, relay, i));
                 }
-            } else {
-                // Nothing was untracked: no spool stays dark for it.
-                resume(&paused);
             }
-            return Ok(Err(if *meta_drops == before && same {
-                BUSY.into()
-            } else {
-                "terminal identity changed during tracking authorization".into()
-            }));
-        }
-    }
-    let result = change(
-        req,
-        untracked,
-        mirror,
-        groups,
-        cap,
-        store,
-        live,
-        totals,
-        bad_version,
-        meta_drops,
-        &targets,
-    );
-    // An untrack that did not happen leaves no spool dark.
-    if !matches!(result, Ok(Ok(()))) && *meta_drops == before {
-        resume(&paused);
-    }
-    if let Err(why) = result? {
-        return Ok(Err(why));
-    }
-    // Track: the kernel resumed; the owned spools follow. One that does not
-    // answer stays paused, which fails closed.
-    if req.tracked {
-        for &(pid, i, _) in &owned {
-            if proxyctl::ask(pid, ttx_api::proxy::RESUME, u32::from(req.pause)) != Some(true) {
-                eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
+            // The fresh terminal's own proxy vouches only for its first
+            // command; the terminal it was typed in must vouch, strictly, that
+            // its proxy was typed there, and each further one that the process
+            // bridging it is its foreground.
+            for (n, &(outer, by)) in hops.iter().enumerate() {
+                if let Some(&(_, i)) = targets.iter().find(|(p, _)| *p == outer)
+                    && let Some(proxy) = live.owner_proxy(outer)
+                {
+                    let op = if n == 0 {
+                        ttx_api::proxy::ATTEST_STRICT
+                    } else {
+                        ttx_api::proxy::ATTEST
+                    };
+                    attest.push((proxy, op, by, i));
+                }
+            }
+            let seen: Vec<_> = targets
+                .iter()
+                .map(|&(ptr, _)| live.first_seen(ptr))
+                .collect();
+            (targets, owned, attest, seen, index)
+        };
+        if req.uid != 0 {
+            for &(proxy_pid, op, who, i) in &attest {
+                if proxyctl::ask(proxy_pid, op, who) != Some(true) {
+                    return Ok(Err(format!(
+                        "pts{i}'s proxy does not attest that this was typed at pts{index}'s keyboard"
+                    )));
+                }
+            }
+            // What was judged and vouched for is a pid: the caller's only while it still lives.
+            if let Err(gone) = req.peer.require_live() {
+                return Ok(Err(gone.message().to_owned()));
             }
         }
+        // Untrack: owned spools stop first, all of them or none.
+        let mut paused = Vec::new();
+        if !req.tracked {
+            let reason = if req.private {
+                ttx_api::proxy::PRIVATE_INTERVAL
+            } else {
+                u32::from(req.pause)
+            };
+            for &(pid, i, dark) in &owned {
+                if proxyctl::ask(pid, ttx_api::proxy::PAUSE, reason) != Some(true) {
+                    resume(&paused);
+                    return Ok(Err(format!("pts{i}'s proxy did not stop its recording")));
+                }
+                if !dark {
+                    paused.push(pid);
+                }
+            }
+        }
+        if !attest.is_empty() || !paused.is_empty() {
+            let quiet = self.drain_quiet()?;
+            let same = {
+                let current = lock(&self.live)?;
+                targets
+                    .iter()
+                    .zip(seen)
+                    .all(|(&(ptr, _), then)| current.has(ptr) && current.first_seen(ptr) == then)
+            };
+            if self.meta_drops != before || !same || !quiet {
+                if self.meta_drops != before {
+                    groups.clear();
+                    if let Some(set) = self.untracked.as_ref() {
+                        *lock_mirror(mirror)? = set.all().into_iter().collect();
+                    }
+                } else {
+                    // Nothing was untracked: no spool stays dark for it.
+                    resume(&paused);
+                }
+                return Ok(Err(if self.meta_drops == before && same {
+                    BUSY.into()
+                } else {
+                    "terminal identity changed during tracking authorization".into()
+                }));
+            }
+        }
+        let result = self.change(req, mirror, groups, &targets);
+        // An untrack that did not happen leaves no spool dark.
+        if !matches!(result, Ok(Ok(()))) && self.meta_drops == before {
+            resume(&paused);
+        }
+        if let Err(why) = result? {
+            return Ok(Err(why));
+        }
+        // Track: the kernel resumed; the owned spools follow. One that does not
+        // answer stays paused, which fails closed.
+        if req.tracked {
+            for &(pid, i, _) in &owned {
+                if proxyctl::ask(pid, ttx_api::proxy::RESUME, u32::from(req.pause)) != Some(true) {
+                    eprintln!("ttxd: pts{i}'s proxy {pid} did not resume its recording");
+                }
+            }
+        }
+        Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
     }
-    Ok(Ok(targets.iter().map(|&(_, i)| i).collect()))
+}
+
+/// The capture loop's state: the rings, the store and live model they are read into, and
+/// the counts kept of both. One value, so a pass or a tracking change takes it whole.
+struct Loop {
+    cap: Capture,
+    store: Store,
+    live: SharedLive,
+    totals: Written,
+    bad_version: u64,
+    meta_drops: u64,
+    /// The kernel's untracked set, which this loop alone changes.
+    untracked: Option<ttx_bpf::Untracked>,
+}
+
+impl Loop {
+    /// One pass over the rings: see [`drain`].
+    fn drain(&mut self) -> anyhow::Result<bool> {
+        drain(
+            &mut self.cap,
+            &mut self.store,
+            &self.live,
+            &mut self.totals,
+            &mut self.bad_version,
+            &mut self.meta_drops,
+            self.untracked.as_ref(),
+        )
+    }
+
+    /// Passes until the rings are quiet: see [`drain_quiet`].
+    fn drain_quiet(&mut self) -> anyhow::Result<bool> {
+        drain_quiet(
+            &mut self.cap,
+            &mut self.store,
+            &self.live,
+            &mut self.totals,
+            &mut self.bad_version,
+            &mut self.meta_drops,
+            self.untracked.as_ref(),
+        )
+    }
 }
 
 /// Passes a tracking request waits for the rings to go quiet, as a typing request does.
@@ -1598,126 +1573,131 @@ fn resume(proxies: &[u32]) {
     }
 }
 
-/// The kernel set, the drain, and the markers, once authorized.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the drain loop's state, threaded through"
-)]
-fn change(
-    req: &server::TrackRequest,
-    untracked: &mut Option<ttx_bpf::Untracked>,
-    mirror: &Mutex<HashSet<u64>>,
-    groups: &mut HashMap<u64, Vec<(u64, i32)>>,
-    cap: &mut Capture,
-    store: &mut Store,
-    live: &SharedLive,
-    totals: &mut Written,
-    bad_version: &mut u64,
-    meta_drops: &mut u64,
-    targets: &[(u64, i32)],
-) -> anyhow::Result<Result<(), String>> {
-    let Some(set) = untracked.as_mut() else {
-        return Ok(Err("no untracked map".into()));
-    };
-    let private = req.private && !req.tracked;
-    let marker = |ptr: u64, index: i32| ttx_frame::v1::Marker {
-        kind: match (req.tracked, req.pause && !private) {
-            (true, false) => "tracked",
-            (false, false) => "untracked",
-            (true, true) => "resumed",
-            (false, true) => "paused",
-        }
-        .into(),
-        tty: Some(ttx_frame::v1::TtyRef {
-            tty_ptr: ptr,
-            index,
-        }),
-        uid: req.uid,
-        reason: req.reason.clone(),
-        private,
-    };
-    if req.tracked {
-        for &(ptr, index) in targets {
-            if set.contains(ptr) {
-                stored(store, |s| s.marker(&marker(ptr, index), totals))?;
-                set.remove(ptr).context("remove from the untracked set")?;
-                lock_mirror(mirror)?.remove(&ptr);
-            }
-            store.set_private(ptr, false);
-        }
-        groups.remove(&targets[0].0);
-    } else {
-        // Partners dark already stay so when this target ends: an untrack
-        // asked for on its own is not undone by another's.
-        let fresh: Vec<(u64, i32)> = {
-            let m = lock_mirror(mirror)?;
-            targets[1..]
-                .iter()
-                .copied()
-                .filter(|(p, _)| !m.contains(p))
-                .collect()
+impl Loop {
+    /// The kernel set, the drain, and the markers, once authorized.
+    fn change(
+        &mut self,
+        req: &server::TrackRequest,
+        mirror: &Mutex<HashSet<u64>>,
+        groups: &mut HashMap<u64, Vec<(u64, i32)>>,
+        targets: &[(u64, i32)],
+    ) -> anyhow::Result<Result<(), String>> {
+        let Some(set) = self.untracked.as_mut() else {
+            return Ok(Err("no untracked map".into()));
         };
-        // A timed pause ends with a resume: one of a terminal already dark
-        // (untracked, private) would end that too.
-        if req.pause && req.for_secs > 0 && set.contains(targets[0].0) {
-            return Ok(Err(
-                "this terminal is already dark: a timed pause would end that when it ends".into(),
-            ));
-        }
-        let mut done = Vec::new();
-        for (n, &(ptr, _)) in targets.iter().enumerate() {
-            // Dark already (untracked, or private and heritable): left as it is.
-            if set.contains(ptr) {
-                continue;
+        let private = req.private && !req.tracked;
+        let marker = |ptr: u64, index: i32| ttx_frame::v1::Marker {
+            kind: match (req.tracked, req.pause && !private) {
+                (true, false) => "tracked",
+                (false, false) => "untracked",
+                (true, true) => "resumed",
+                (false, true) => "paused",
             }
-            // Only the private terminal itself is heritable: the terminals
-            // outward that show it go dark plainly.
-            let inserted = if req.private && n == 0 {
-                set.insert_private(ptr)
-            } else {
-                set.insert(ptr)
+            .into(),
+            tty: Some(ttx_frame::v1::TtyRef {
+                tty_ptr: ptr,
+                index,
+            }),
+            uid: req.uid,
+            reason: req.reason.clone(),
+            private,
+        };
+        if req.tracked {
+            for &(ptr, index) in targets {
+                if set.contains(ptr) {
+                    stored(&mut self.store, |s| {
+                        s.marker(&marker(ptr, index), &mut self.totals)
+                    })?;
+                    set.remove(ptr).context("remove from the untracked set")?;
+                    lock_mirror(mirror)?.remove(&ptr);
+                }
+                self.store.set_private(ptr, false);
+            }
+            groups.remove(&targets[0].0);
+        } else {
+            // Partners dark already stay so when this target ends: an untrack
+            // asked for on its own is not undone by another's.
+            let fresh: Vec<(u64, i32)> = {
+                let m = lock_mirror(mirror)?;
+                targets[1..]
+                    .iter()
+                    .copied()
+                    .filter(|(p, _)| !m.contains(p))
+                    .collect()
             };
-            if let Err(e) = inserted {
+            // A timed pause ends with a resume: one of a terminal already dark
+            // (untracked, private) would end that too.
+            if req.pause && req.for_secs > 0 && set.contains(targets[0].0) {
+                return Ok(Err(
+                    "this terminal is already dark: a timed pause would end that when it ends"
+                        .into(),
+                ));
+            }
+            let mut done = Vec::new();
+            for (n, &(ptr, _)) in targets.iter().enumerate() {
+                // Dark already (untracked, or private and heritable): left as it is.
+                if set.contains(ptr) {
+                    continue;
+                }
+                // Only the private terminal itself is heritable: the terminals
+                // outward that show it go dark plainly.
+                let inserted = if req.private && n == 0 {
+                    set.insert_private(ptr)
+                } else {
+                    set.insert(ptr)
+                };
+                if let Err(e) = inserted {
+                    for &p in &done {
+                        let _ = set.remove(p);
+                    }
+                    return Ok(Err(format!("untracked set full or failing: {e}")));
+                }
+                self.store.cut_observed(ptr);
+                done.push(ptr);
+            }
+            // Exactly what this target's release clears.
+            if req.private {
+                self.store.set_private(targets[0].0, true);
+                for &(p, _) in &fresh {
+                    self.store.set_private(p, true);
+                }
+            }
+            let before = self.meta_drops;
+            let quiet = drain_quiet(
+                &mut self.cap,
+                &mut self.store,
+                &self.live,
+                &mut self.totals,
+                &mut self.bad_version,
+                &mut self.meta_drops,
+                Some(set),
+            )?;
+            if self.meta_drops != before {
+                groups.clear();
+                *lock_mirror(mirror)? = set.all().into_iter().collect();
+                return Ok(Err(
+                    "terminal identity changed while draining capture".into()
+                ));
+            }
+            if !quiet {
+                // The marker cannot be placed after everything recorded before the change:
+                // what this request made dark is lit again, and nothing is said to have changed.
                 for &p in &done {
                     let _ = set.remove(p);
+                    self.store.set_private(p, false);
                 }
-                return Ok(Err(format!("untracked set full or failing: {e}")));
+                return Ok(Err(BUSY.into()));
             }
-            store.cut_observed(ptr);
-            done.push(ptr);
-        }
-        // Exactly what this target's release clears.
-        if req.private {
-            store.set_private(targets[0].0, true);
-            for &(p, _) in &fresh {
-                store.set_private(p, true);
+            for &(ptr, index) in targets {
+                stored(&mut self.store, |s| {
+                    s.marker(&marker(ptr, index), &mut self.totals)
+                })?;
+                lock_mirror(mirror)?.insert(ptr);
             }
+            groups.insert(targets[0].0, fresh);
         }
-        let before = *meta_drops;
-        let quiet = drain_quiet(cap, store, live, totals, bad_version, meta_drops, Some(set))?;
-        if *meta_drops != before {
-            groups.clear();
-            *lock_mirror(mirror)? = set.all().into_iter().collect();
-            return Ok(Err(
-                "terminal identity changed while draining capture".into()
-            ));
-        }
-        if !quiet {
-            // The marker cannot be placed after everything recorded before the change:
-            // what this request made dark is lit again, and nothing is said to have changed.
-            for &p in &done {
-                let _ = set.remove(p);
-                store.set_private(p, false);
-            }
-            return Ok(Err(BUSY.into()));
-        }
-        for &(ptr, index) in targets {
-            stored(store, |s| s.marker(&marker(ptr, index), totals))?;
-            lock_mirror(mirror)?.insert(ptr);
-        }
-        groups.insert(targets[0].0, fresh);
+        Ok(Ok(()))
     }
-    Ok(Ok(()))
 }
 
 fn lock_mirror(m: &Mutex<HashSet<u64>>) -> anyhow::Result<std::sync::MutexGuard<'_, HashSet<u64>>> {
