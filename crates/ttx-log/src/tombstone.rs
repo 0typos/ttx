@@ -17,6 +17,8 @@ pub const COPY_OF_OWNED: &str = "copy-of-owned";
 /// The file beside a run's segments that says who launched it, which outlives them: a line
 /// for the launcher (`name pid`, empty for a catch-all) and one for its terminal's recording.
 pub const RUN_LAUNCHER: &str = "launcher";
+/// The marker a sealed run carries: nothing more is written to it.
+pub const RUN_CLOSED: &str = "closed";
 /// The daemon has closed this managed spool to further writes.
 pub const PRIVATE_CLOSED: &str = ".private-closed";
 /// Closure without a confirmed final upload. An empty marker is a confirmed one, which

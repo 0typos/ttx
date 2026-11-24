@@ -393,6 +393,86 @@ fn first_run_frame(dir: &Path) -> Option<ttx_frame::v1::Run> {
     }
 }
 
+/// An open run whose launcher still runs.
+pub(crate) struct Running {
+    /// `runs/<uid>/<id>`.
+    pub key: String,
+    pub uid: u32,
+    pub pid: u32,
+    pub comm: String,
+    /// When the run's files last changed.
+    pub written_unix_ns: u64,
+}
+
+/// The open runs of user `uid` (every user's, for none) whose launcher is still the
+/// process the note beside the run names, this boot. A run left open by a lost exit or a
+/// failed seal, and a user's catch-all, run nothing and are left out.
+pub(crate) fn open_runs(data: &Path, uid: Option<u32>) -> Vec<Running> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    let users: Vec<PathBuf> = match uid {
+        Some(uid) => vec![data.join("runs").join(uid.to_string())],
+        None => fs::read_dir(data.join("runs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect(),
+    };
+    let mut found = Vec::new();
+    for user in users {
+        let Some(uid) = user.file_name().and_then(|n| n.to_str()?.parse().ok()) else {
+            continue;
+        };
+        for run in fs::read_dir(&user).into_iter().flatten().flatten() {
+            let dir = run.path();
+            if dir.join(ttx_log::tombstone::RUN_CLOSED).exists() {
+                continue;
+            }
+            let Ok(note) = fs::read_to_string(dir.join(ttx_log::tombstone::RUN_LAUNCHER)) else {
+                continue;
+            };
+            let lines: Vec<&str> = note.lines().collect();
+            let (comm, pid) = match lines.first().map(|l| l.rsplit_once(' ')) {
+                Some(Some((comm, pid))) => (comm, pid),
+                _ => ("", lines.first().copied().unwrap_or_default()),
+            };
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            let alive = lines
+                .get(3)
+                .and_then(|l| l.split_once(' '))
+                .and_then(|(b, start)| Some((b, start.parse::<u64>().ok()?)))
+                .is_some_and(|(b, start)| {
+                    b == boot.trim() && crate::live::start_ticks(pid) == Some(ticks(start))
+                });
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if pid == 0 || !alive {
+                continue;
+            }
+            let written_unix_ns = fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.metadata().ok()?.modified().ok())
+                .max()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            found.push(Running {
+                key: format!("runs/{uid}/{name}"),
+                uid,
+                pid,
+                comm: comm.to_owned(),
+                written_unix_ns,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.key.cmp(&b.key));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +610,47 @@ mod tests {
         );
         by_program.sort();
         assert_eq!(by_program.len(), 4, "{by_program:?}");
+    }
+
+    #[test]
+    fn only_an_open_run_whose_launcher_still_runs_is_running() {
+        let data = tempfile::tempdir().expect("data");
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+        let me = std::process::id();
+        // SAFETY: sysconf reads a constant.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        let start_ns = crate::live::start_ticks(me).expect("own start") * (1_000_000_000 / hz);
+        let run = |name: &str, note: String, closed: bool| {
+            let dir = data.path().join("runs/1000").join(name);
+            fs::create_dir_all(&dir).expect("run dir");
+            fs::write(dir.join(ttx_log::tombstone::RUN_LAUNCHER), note).expect("note");
+            if closed {
+                fs::write(dir.join(ttx_log::tombstone::RUN_CLOSED), b"").expect("closed");
+            }
+        };
+        let note = |pid: u32, start: u64| format!("agent x {pid}\n\n\n{} {start}\n", boot.trim());
+        run("a-live", note(me, start_ns), false);
+        run("b-sealed", note(me, start_ns), true);
+        run("c-reused-pid", note(me, start_ns + 10_000_000_000), false);
+        run("d-catch-all", format!("\n\n\n{} 0\n", boot.trim()), false);
+        run(
+            "e-other-boot",
+            format!("agent x {me}\n\n\nnot-this-boot {start_ns}\n"),
+            false,
+        );
+        let found = open_runs(data.path(), None);
+        let keys: Vec<_> = found.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["runs/1000/a-live"]);
+        assert_eq!(
+            (found[0].uid, found[0].pid, found[0].comm.as_str()),
+            (1000, me, "agent x")
+        );
+        assert!(found[0].written_unix_ns > 0);
+        let mine: Vec<_> = open_runs(data.path(), Some(1000))
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(mine, ["runs/1000/a-live"]);
+        assert!(open_runs(data.path(), Some(1001)).is_empty());
     }
 }

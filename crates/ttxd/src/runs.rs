@@ -31,7 +31,7 @@ use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
 use ttx_log::{Rotating, tombstone};
 
 /// The marker a sealed run carries: nothing more is written to it.
-pub(crate) const CLOSED: &str = "closed";
+pub(crate) const CLOSED: &str = ttx_log::tombstone::RUN_CLOSED;
 /// A run is sealed at this age, so the unit a user deletes to remove one line is a day.
 const RUN_AGE: Duration = Duration::from_secs(24 * 3600);
 /// And at this size: short of a segment's, so a run is one segment.

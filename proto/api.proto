@@ -11,6 +11,11 @@ service Ttxd {
   rpc SetRetention(SetRetentionRequest) returns (StorageStatus);
   // Every terminal the daemon currently knows about.
   rpc ListTerminals(ListTerminalsRequest) returns (ListTerminalsReply);
+  // The runs of commands started without a terminal that are open and whose
+  // launcher still runs: the caller's own; root's, every user's. A run is filed
+  // under the user whose session started it, so its processes can include
+  // other uids' (a sudo launcher, setuid children), /proc hidepid or not.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsReply);
   // Stop or resume capturing a terminal's bytes (`ttx capture untrack`,
   // `ttx capture track`). Allowed to root and to the uid owning the terminal's device;
   // a marker frame records who and why.
@@ -593,6 +598,24 @@ message ListTerminalsRequest {
 
 message ListTerminalsReply {
   repeated Terminal terminals = 1;
+}
+
+message ListRunsRequest {}
+
+message ListRunsReply {
+  repeated Run runs = 1;
+}
+
+message Run {
+  // The recording's store key, `runs/<uid>/<id>`.
+  string recording = 1;
+  uint32 uid = 2;
+  // The process whose commands the run records (pid and comm only).
+  Process launcher = 3;
+  // The launcher's descendants the daemon sees running.
+  repeated Process commands = 4;
+  // When the run's files last changed: written to, not necessarily output.
+  uint64 last_written_unix_ns = 5;
 }
 
 message Process {

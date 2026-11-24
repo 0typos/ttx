@@ -214,6 +214,32 @@ impl Live {
         t
     }
 
+    /// The processes descended from each of `roots`, as far as events and the census
+    /// told, at most 256 each: one pass over the processes, under the drain loop's lock.
+    pub fn descendants(&self, roots: &[u32]) -> Vec<Vec<api::Process>> {
+        let mut children: HashMap<u32, Vec<&Process>> = HashMap::new();
+        for p in self.processes.values() {
+            children.entry(p.ppid).or_default().push(p);
+        }
+        roots
+            .iter()
+            .map(|&root| {
+                let mut found = Vec::new();
+                let mut parents = vec![root];
+                while let Some(parent) = parents.pop() {
+                    for p in children.get(&parent).into_iter().flatten() {
+                        if p.pid != root && found.len() < 256 {
+                            parents.push(p.pid);
+                            found.push(to_api(p));
+                        }
+                    }
+                }
+                found.sort_by_key(|p| p.pid);
+                found
+            })
+            .collect()
+    }
+
     /// First kernel sighting of a terminal, or zero for census-only rows.
     pub fn first_seen(&self, tty_ptr: u64) -> u64 {
         self.terminals.get(&tty_ptr).map_or(0, |t| t.first_seen_ns)

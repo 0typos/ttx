@@ -10,12 +10,12 @@ use anyhow::Context;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
-use ttx_api::v1::GetStorageRequest;
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
     CommitPrivateSegmentReply, CommitPrivateSegmentRequest, FinishPrivateRecordingRequest,
     ListTerminalsRequest, Process, QueueOwnedSpoolRequest, SetTrackingRequest, Terminal,
 };
+use ttx_api::v1::{GetStorageRequest, ListRunsRequest, Run};
 
 /// Run `f` against the daemon on a fresh connection.
 pub(crate) fn with_daemon<T>(
@@ -325,6 +325,17 @@ fn fetch() -> anyhow::Result<Vec<Terminal>> {
     })
 }
 
+/// The open runs whose launcher still runs; none from a daemon that cannot list them.
+fn fetch_runs() -> anyhow::Result<Vec<Run>> {
+    with_daemon(
+        async |mut c| match c.list_runs(ListRunsRequest::default()).await {
+            Ok(reply) => Ok(reply.into_inner().runs),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Vec::new()),
+            Err(status) => Err(anyhow::Error::from(status).context("list runs")),
+        },
+    )
+}
+
 /// A change of capture: `ttx capture untrack`, `track`, `pause`, `resume`, and
 /// `ttx private`'s own untrack.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -608,7 +619,35 @@ pub fn list() -> anyhow::Result<()> {
                 .map_or_else(|| "?".into(), |uid| format!("uid{uid}"))
         )?;
     }
+    let runs = fetch_runs()?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "\n{:<41} {:<22} {:<5} {:<10} OWNER",
+        "RUN (no terminal)", "LAUNCHER", "CMDS", "LAST WRITE"
+    )?;
+    for r in &runs {
+        writeln!(
+            out,
+            "{:<41} {:<22} {:<5} {:<10} uid{}",
+            r.recording,
+            launcher(r),
+            r.commands.len(),
+            ago(r.last_written_unix_ns),
+            r.uid
+        )?;
+    }
     Ok(())
+}
+
+/// A run's launcher as `comm[pid]`.
+fn launcher(r: &Run) -> String {
+    r.launcher.as_ref().map_or_else(
+        || "?".to_owned(),
+        |p| format!("{}[{}]", clean(&p.comm), p.pid),
+    )
 }
 
 pub fn tree() -> anyhow::Result<()> {
@@ -647,6 +686,20 @@ pub fn tree() -> anyhow::Result<()> {
         for root in roots {
             print_tree(&mut out, root, &by_parent, 1, t)?;
         }
+    }
+    // A run's commands hang from its launcher; no terminal, so no foreground.
+    let none = Terminal::default();
+    for r in fetch_runs()? {
+        writeln!(out, "{}  (no terminal)", r.recording)?;
+        let Some(launcher) = &r.launcher else {
+            continue;
+        };
+        let by_parent: BTreeMap<u32, Vec<&Process>> =
+            r.commands.iter().fold(BTreeMap::new(), |mut m, p| {
+                m.entry(p.ppid).or_default().push(p);
+                m
+            });
+        print_tree(&mut out, launcher, &by_parent, 1, &none)?;
     }
     Ok(())
 }

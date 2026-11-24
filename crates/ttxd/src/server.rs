@@ -39,7 +39,10 @@ use ttx_api::v1::{
     SetTrackingReply, SetTrackingRequest, StoreHit, Terminal, WatchCommandsRequest,
     WatchHealthRequest, WatchLiveRequest,
 };
-use ttx_api::v1::{GetStorageRequest, SetRetentionRequest, StorageStatus};
+use ttx_api::v1::{
+    GetStorageRequest, ListRunsReply, ListRunsRequest, Process as ApiProcess, Run as ListedRun,
+    SetRetentionRequest, StorageStatus,
+};
 
 use ttx_frame::{Message, v1 as frame};
 use ttx_id::Id;
@@ -1280,6 +1283,51 @@ impl Ttxd for Service {
             _ => Status::invalid_argument("cannot open peer's spool directory"),
         })?;
         Ok(Response::new(QueueOwnedSpoolReply {}))
+    }
+
+    async fn list_runs(
+        &self,
+        request: Request<ListRunsRequest>,
+    ) -> Result<Response<ListRunsReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        // A daemon without a store records no runs.
+        let Some(tracking) = self.tracking.as_ref() else {
+            return Ok(Response::new(ListRunsReply::default()));
+        };
+        let data = tracking.deleter.data_dir().to_path_buf();
+        // A user's runs are theirs by where the daemon files them; root sees every user's.
+        let owner = (uid != 0).then_some(uid);
+        // Each call stats every retained run of the user (root: of every user).
+        static SCANNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let _scan = SCANNING
+            .acquire()
+            .await
+            .map_err(|_| Status::unavailable("shutting down"))?;
+        let found = tokio::task::spawn_blocking(move || crate::mute::open_runs(&data, owner))
+            .await
+            .map_err(|_| Status::internal("listing runs failed"))?;
+        let launchers: Vec<u32> = found.iter().map(|r| r.pid).collect();
+        let commands = self
+            .live
+            .lock()
+            .map_err(|_| Status::internal("live model poisoned"))?
+            .descendants(&launchers);
+        let runs = found
+            .into_iter()
+            .zip(commands)
+            .map(|(r, commands)| ListedRun {
+                recording: r.key,
+                uid: r.uid,
+                launcher: Some(ApiProcess {
+                    pid: r.pid,
+                    comm: r.comm,
+                    ..Default::default()
+                }),
+                commands,
+                last_written_unix_ns: r.written_unix_ns,
+            })
+            .collect();
+        Ok(Response::new(ListRunsReply { runs }))
     }
 
     async fn list_terminals(
