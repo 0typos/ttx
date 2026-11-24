@@ -305,8 +305,31 @@ pub(crate) fn daemon_call<T>(
 /// Connect to the daemon's Unix socket from an existing Tokio runtime.
 pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> {
     // The URI is required by tonic. All connections go to the Unix socket.
+    let endpoint = Endpoint::try_from("http://ttxd")?;
+    if crate::relay::enabled() {
+        match crate::relay::spawn(&crate::relay::Target::Daemon) {
+            Ok(relay) => {
+                // The relay is one connection: made once, never again.
+                let relay = std::sync::Mutex::new(Some(relay));
+                let channel = endpoint
+                    .connect_with_connector(tower::service_fn(move |_: Uri| {
+                        let relay = relay.lock().ok().and_then(|mut relay| relay.take());
+                        async move {
+                            relay
+                                .map(TokioIo::new)
+                                .ok_or_else(|| std::io::Error::other("the sudo relay is spent"))
+                        }
+                    }))
+                    .await
+                    .context("connect to ttxd through sudo")?;
+                return Ok(TtxdClient::new(channel));
+            }
+            // Without sudo the command meets the daemon's own refusal.
+            Err(error) => eprintln!("ttx: could not run sudo: {error}"),
+        }
+    }
     let path = ttx_api::socket_path();
-    let channel = Endpoint::try_from("http://ttxd")?
+    let channel = endpoint
         .connect_with_connector(tower::service_fn(move |_: Uri| {
             let path = path.clone();
             async move { UnixStream::connect(path).await.map(TokioIo::new) }

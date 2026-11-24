@@ -100,7 +100,9 @@ selector and output format is in [the CLI guide](docs/operator.md#inspect-a-reco
 ## Choose what is recorded
 
 `sudo ttx capture level <level>` changes what the daemon records while it runs, with
-no restart:
+no restart. (Such root-only commands ask `sudo` themselves when you leave it out,
+for their connection to the daemon alone; `TTX_NO_SUDO=1` has them refused instead.
+See [the list](docs/operator.md#commands-only-root-may-run).)
 
 | level | records |
 |---|---|
@@ -121,13 +123,14 @@ whole recordings last written longer ago than that, and deletes them with `--yes
 sudo ttx dashboard serve
 ```
 
-Open the loopback URL it prints, run `sudo ttx dashboard code` in a terminal on
-the host, and type the one-time code it prints into the page. Each code gives
+Then run `ttx dashboard code` in a terminal on the host: it asks `sudo` for a
+one-time code, prints it, and opens the dashboard in your browser signed in with
+it (`--no-open` only prints; `--qr` adds a QR code for a phone). Each code gives
 only what it names:
 
 | code | the browser may |
 |---|---|
-| `sudo ttx dashboard code` | read everything, and name sessions |
+| `ttx dashboard code` | read everything, and name sessions |
 | `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into |
 | `… --delete` | also delete whole sessions and runs, each deletion on record with the sign-in |
 | `… --control pts7` | type into that one terminal for 15 minutes |

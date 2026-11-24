@@ -315,6 +315,8 @@ fn attach_dispatches_observed_and_granted_requests_to_the_daemon() {
             .arg(&id)
             .env("TTX_SOCKET", dir.path().join("absent.sock"))
             .env("TTX_SPOOL", dir.path())
+            // `--observed` would otherwise ask sudo for its connection.
+            .env("TTX_NO_SUDO", "1")
             .env_remove("TTX_GRANT");
         if let Some(grant) = grant {
             command.env("TTX_GRANT", grant);

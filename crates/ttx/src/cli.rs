@@ -134,6 +134,41 @@ pub enum Command {
     /// The daemon's command-export child, in its sandbox.
     #[command(name = "__export-command", hide = true, disable_help_flag = true)]
     ExportCommandChild(Raw),
+    /// Root's end of a connection a user's ttx makes through sudo.
+    #[command(name = "__root-relay", hide = true, disable_help_flag = true)]
+    RootRelay(Raw),
+}
+
+impl Command {
+    /// Whether this command's daemon connection must be root's: anyone else would
+    /// just be refused, so `main` has it made through `sudo ttx __root-relay`
+    /// while the rest of the command runs as the user. A command whose answer
+    /// differs for root (a user's own recordings, terminals, index or grants) is
+    /// run as typed; so are the dashboard's server and its files on disk, which
+    /// are root's work as a whole, not one connection.
+    pub fn needs_root(&self) -> bool {
+        match self {
+            Command::Send(_)
+            | Command::Store {
+                command: Store::Status,
+            } => true,
+            Command::Attach { observed, .. } => *observed,
+            // Showing the level is anyone's; setting it is root's.
+            Command::Capture {
+                command: Capture::Level { level, input },
+            } => level.is_some() || input.is_some(),
+            // A program is muted for every user; a process, by its owner.
+            Command::Capture {
+                command: Capture::Mute(mute),
+            } => mute.program.is_some() && !mute.list,
+            // Root names any terminal for the code; the code itself is minted
+            // through sudo by `dashboard code`, which then opens the user's browser.
+            Command::Dashboard {
+                command: Dashboard::Code(code),
+            } => code.control.is_some(),
+            _ => false,
+        }
+    }
 }
 
 /// An internal command's arguments, passed on exactly as given.
@@ -443,6 +478,52 @@ mod tests {
             ],
         ] {
             assert!(Cli::try_parse_from(line).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_root_alone_may_do_connects_through_sudo() {
+        let root = [
+            &["send", "pts1", "ls\\r"][..],
+            &["store", "status"],
+            &["attach", "--observed", "abc"],
+            &["capture", "level", "pipes"],
+            &["capture", "level", "--input", "on"],
+            &["capture", "mute", "--program", "make"],
+            &["dashboard", "code", "--control", "pts1"],
+        ];
+        for line in root {
+            assert!(parse(line).command.needs_root(), "{line:?}");
+        }
+        let anyone = [
+            &["list"][..],
+            &["tree"],
+            &["attach", "abc"],
+            &["search", "--store", "word"],
+            &["store", "prune", "--older-than", "1h"],
+            &["store", "delete", "abc"],
+            &["store", "label", ".", "name"],
+            &["store", "export", "abc"],
+            &["index", "commands", "--store"],
+            &["capture", "level"],
+            &["capture", "mute", "123"],
+            &["capture", "mute", "--list", "--program", "make"],
+            &["capture", "track"],
+            &["capture", "untrack", "pts1"],
+            &["capture", "pause"],
+            &["capture", "resume"],
+            &["grant", "unlock", "--proxy", "1"],
+            // Mints through sudo, then opens the user's own browser.
+            &["dashboard", "code", "--delete"],
+            &["debug", "cat", "a.seg"],
+            // Root's as a whole: `sudo` them.
+            &["dashboard", "serve"],
+            &["dashboard", "sessions"],
+            &["dashboard", "revoke", "all"],
+            &["dashboard", "passkeys", "remove", "yubikey"],
+        ];
+        for line in anyone {
+            assert!(!parse(line).command.needs_root(), "{line:?}");
         }
     }
 

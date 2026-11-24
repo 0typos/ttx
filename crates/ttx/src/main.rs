@@ -20,6 +20,7 @@ mod indexd;
 mod ingest;
 mod notices;
 mod notify;
+mod relay;
 mod shell;
 mod spool;
 mod submit;
@@ -50,7 +51,11 @@ fn main() -> anyhow::Result<()> {
             "this is a private terminal: leave it to start a recorded or another private one"
         );
     }
-    let result = dispatch(Cli::parse_from(args).command);
+    let command = Cli::parse_from(args).command;
+    if command.needs_root() {
+        relay::enable();
+    }
+    let result = dispatch(command);
     // A reader that stops early (`| head`) is not an error.
     match result {
         Err(e) if is_broken_pipe(&e) => Ok(()),
@@ -80,6 +85,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::CommandsChild(Raw { args }) => ingest::commands_child(&args),
         Command::ExportChild(Raw { args }) => export::export_child(&args),
         Command::ExportCommandChild(Raw { args }) => export::command_child(&args),
+        Command::RootRelay(Raw { args }) => relay::child(&args),
         Command::Run(args) => std::process::exit(submit::run(args)?),
         Command::List => client::list(),
         Command::Tree => client::tree(),

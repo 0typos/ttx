@@ -77,6 +77,24 @@ The dashboard starts separately with `ttx dashboard serve`. Typing into
 observed terminals requires `sudo ttx capture level --input on` (or `ttxd
 --allow-input` at first start) and terminal-specific approval.
 
+### Commands only root may run
+
+A command whose request only root may make asks `sudo` itself when a user
+runs it, so `sudo` in front of it is optional: `ttx send`, `ttx store
+status`, `ttx attach --observed`, `ttx capture level <level>` or `--input`,
+`ttx capture mute --program`, and `ttx dashboard code` (and its `--control`
+lookup). Only the connection is root's: the command runs as you and starts
+`sudo ttx __root-relay`, which, after your usual sudo prompt, connects to
+ttxd's socket (only a root-owned ttxd's, even under `TTX_SOCKET`, which it
+keeps) or the dashboard's code socket and carries the bytes, nothing else.
+The daemon sees the relay, root started from your login, as its caller,
+as it saw `sudo ttx` before. A command whose answer differs for root (`ttx
+list`, `tree`, `search --store`, `store prune`, `delete` and `label`,
+`index ... --store`, tracking and pausing your own terminal) runs as you
+unless you type `sudo`. `ttx dashboard serve`, `sessions`, `revoke` and
+`passkeys` are root's work as a whole and still need `sudo` in front. Set
+`TTX_NO_SUDO=1` to have these commands refused instead of asking.
+
 ### Choose what is recorded
 
 `ttx capture level` says what the daemon records, and `sudo ttx capture level <level>`
@@ -184,10 +202,19 @@ running, start an operator session:
 sudo ttx dashboard serve
 ```
 
-Open the printed loopback URL, run `sudo ttx dashboard code` in a terminal
-on the host, and type the code it prints (`XXXX-XXXX`, in any case, with or
-without the dash) into the page. With more than one dashboard running, name
-its port with `--port`. By default the code grants monitoring:
+Run `ttx dashboard code` in a terminal on the host, as yourself. It asks
+`sudo` for the code alone (the dashboard mints it over its root-only
+socket), prints the code and the address, and opens the address in your
+default browser with `xdg-open`, signed in: the code rides in the address's
+fragment (`#code=XXXX-XXXX`), which a browser sends to no server or reverse
+proxy, and the page takes it out of the address bar and history before it
+signs in with it. The address is the dashboard's `--origin`, or its
+loopback one. `--no-open` only prints; `--qr` also prints the address as a
+QR code, for a phone. Run as root (`sudo ttx dashboard code`) it prints the
+code and the address and opens nothing: root's browser is not yours. A
+code can also be typed into the page (`XXXX-XXXX`, in any case, with or
+without the dash). With more than one dashboard running, name its port
+with `--port`. By default the code grants monitoring:
 reading everything and naming sessions, which can replace or remove a name
 another viewer or `ttx store label` gave. Add `--manage-retention` to allow
 retention changes.
@@ -355,7 +382,7 @@ terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
 
 The dashboard can type into one terminal for a quarter of an hour:
-sign in with a code from `sudo ttx dashboard code --control pts7` (with or
+sign in with a code from `ttx dashboard code --control pts7` (with or
 without `--manage-retention`, which does not imply it). A **Type into
 this terminal** box then shows on that terminal's session, and only
 there; the limit is the server's, not the page's. Return in the box does
@@ -368,7 +395,7 @@ leave types as the terminal's user, and with a recent `sudo` there can
 become root. Give it for terminals you would hand your keyboard to.
 
 The dashboard can also delete: sign in with a code from
-`sudo ttx dashboard code --delete`, which also gives what
+`ttx dashboard code --delete`, which also gives what
 `--manage-retention` does (retention, the recording level, typing allowed). A **Delete for
 good** box then shows on the open session or run; typing the last six
 characters of its id deletes it as `sudo ttx store delete <id>` would, and it

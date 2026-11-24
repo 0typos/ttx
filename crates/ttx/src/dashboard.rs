@@ -4,6 +4,8 @@ mod history;
 mod login;
 mod passkey;
 
+pub use login::code_socket;
+
 use std::future::IntoFuture;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +66,12 @@ pub struct CodeArgs {
     /// (default: the first free of passkey, passkey-2, ...).
     #[arg(long, value_name = "KEY-NAME")]
     pub enroll: Option<String>,
+    /// Print the code and the address, without opening a browser.
+    #[arg(long)]
+    pub no_open: bool,
+    /// Also print the address as a QR code, for a phone.
+    #[arg(long)]
+    pub qr: bool,
 }
 
 /// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
@@ -127,12 +135,14 @@ fn public_origin(value: &str) -> Result<String, String> {
 }
 
 /// `ttx dashboard code`: have a running dashboard mint a one-time sign-in
-/// code through its root-only local socket, and print it.
+/// code through its root-only local socket (through sudo, for a user), print
+/// it, and open the user's browser signed in with it.
 pub fn code(args: CodeArgs) -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
     anyhow::ensure!(
-        unsafe { libc::geteuid() } == 0,
-        "usage: sudo ttx dashboard code [--port PORT] [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME]"
+        root || crate::relay::wanted(),
+        "usage: sudo ttx dashboard code [--port PORT] [--manage-retention] [--delete] [--control <ptsN | terminal id>] [--enroll KEY-NAME] [--qr]"
     );
     // Leave to delete recordings, for this sign-in: it manages too.
     let (scope, delete) = match (args.manage_retention, args.delete) {
@@ -159,7 +169,7 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
             "a key's name is 1 to 32 lowercase letters, digits and hyphens"
         );
     }
-    let (code, record) = tokio::runtime::Builder::new_current_thread()
+    let minted = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(login::mint(
@@ -172,9 +182,10 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
                 enrol: enrol.clone(),
             },
         ))?;
-    println!("{code}");
+    println!("{}", minted.code);
     println!(
-        "Type it into the dashboard within 5 minutes; it signs in once, as {record}, for {}{}.",
+        "Type it into the dashboard within 5 minutes; it signs in once, as {}, for {}{}.",
+        minted.record,
         if delete {
             "monitoring, managing (retention, what is recorded, typing allowed) and deleting recordings"
         } else if scope == login::Scope::Manage {
@@ -192,7 +203,36 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
             .as_deref()
             .unwrap_or("passkey (or the first free passkey-2, passkey-3, ...)")
     );
+    let url = minted.url();
+    println!("{url}");
+    if args.qr {
+        let qr = qrcode::QrCode::new(url.as_bytes())?;
+        print!(
+            "{}",
+            qr.render::<qrcode::render::unicode::Dense1x2>().build()
+        );
+        println!();
+    }
+    if root {
+        // Root's browser is not the user's.
+        println!("Run `ttx dashboard code` without sudo to have your browser open it.");
+    } else if !args.no_open {
+        open(&url);
+    }
     Ok(())
+}
+
+/// Open `url` in the user's browser without waiting; it is printed either way.
+fn open(url: &str) {
+    let opened = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Err(error) = opened {
+        eprintln!("ttx: no browser opened ({error}): open the address above");
+    }
 }
 
 /// `ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]`:
@@ -295,7 +335,12 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
         let port = address.port();
         let (_directory, codes) = login::SocketDir::bind(port)?;
         let logins = Arc::new(Mutex::new(login::Logins::default()));
-        tokio::spawn(login::serve(codes, port, Arc::clone(&logins)));
+        tokio::spawn(login::serve(
+            codes,
+            port,
+            origin.clone(),
+            Arc::clone(&logins),
+        ));
         eprintln!("Open {origin}");
         // A security key signs in to one origin, and a session kept on disk
         // belongs to one: a dashboard on a loopback port of the day has neither.
@@ -524,7 +569,7 @@ fn access(headers: &axum::http::HeaderMap) -> &[u8] {
         .map_or(&[][..], |value| value.as_bytes())
 }
 
-/// Sign in with a code `sudo ttx dashboard code` printed. Every wrong,
+/// Sign in with a code `ttx dashboard code` printed. Every wrong,
 /// spent or expired code is told the same.
 async fn claim_login(State(state): State<Arc<Dashboard>>, Json(form): Json<Value>) -> Reply {
     let (secret, scope, approver) = state
@@ -547,8 +592,7 @@ async fn claim_login(State(state): State<Arc<Dashboard>>, Json(form): Json<Value
         store.begin(secret.as_bytes(), scope, &how).map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the session could not be kept: run sudo ttx dashboard code for a new code"
-                    .to_owned(),
+                "the session could not be kept: run ttx dashboard code for a new code".to_owned(),
             )
         })?;
     }

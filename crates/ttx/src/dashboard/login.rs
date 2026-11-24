@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
 /// How long a minted code may be typed in.
@@ -329,6 +329,11 @@ fn socket_dir(port: u16) -> PathBuf {
     Path::new(RUN).join(format!("{PREFIX}{port}"))
 }
 
+/// The socket the dashboard on `port` mints codes on.
+pub fn code_socket(port: u16) -> PathBuf {
+    socket_dir(port).join(SOCKET)
+}
+
 /// Delete only the uniquely created private directory and its socket.
 pub struct SocketDir(PathBuf);
 
@@ -388,10 +393,29 @@ fn only_port(run: &Path) -> anyhow::Result<u16> {
     }
 }
 
+/// A code a dashboard minted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Minted {
+    /// The code, dashed.
+    pub code: String,
+    /// The name the sign-in goes on record under.
+    pub record: String,
+    /// Where the browser opens the dashboard.
+    pub origin: String,
+}
+
+impl Minted {
+    /// The address that signs a browser in with the code. The code rides in
+    /// the fragment, which a browser sends to no server or proxy.
+    pub fn url(&self) -> String {
+        format!("{}/#code={}", self.origin, self.code)
+    }
+}
+
 /// Have the dashboard on `port` (or the only one running) mint a code with
-/// what `grant` gives, over its private socket: the code, and the record name
-/// the sign-in goes on record under. Whoever runs this is the approver.
-pub async fn mint(port: Option<u16>, grant: &Grant) -> anyhow::Result<(String, String)> {
+/// what `grant` gives, over its private socket: through sudo where this is not
+/// root. Whoever runs this is the approver.
+pub async fn mint(port: Option<u16>, grant: &Grant) -> anyhow::Result<Minted> {
     anyhow::ensure!(
         !grant.delete || grant.scope == Scope::Manage,
         "leave to delete is given with managing"
@@ -400,10 +424,15 @@ pub async fn mint(port: Option<u16>, grant: &Grant) -> anyhow::Result<(String, S
         Some(port) => port,
         None => only_port(Path::new(RUN))?,
     };
+    if crate::relay::wanted() {
+        // No time limit while the user answers sudo; the relay asks root's socket alone.
+        let mut relay = crate::relay::spawn(&crate::relay::Target::Dashboard(port))
+            .context("run sudo for the code")?;
+        return ask(&mut relay, grant, port).await;
+    }
     tokio::time::timeout(IO_LIMIT, async {
-        let mut stream = connect(&socket_dir(port).join(SOCKET)).await?;
-        let (code, nonce) = ask(&mut stream, grant).await?;
-        Ok((code, format!("{port}-{nonce}")))
+        let mut stream = connect(&code_socket(port)).await?;
+        ask(&mut stream, grant, port).await
     })
     .await
     .context("the dashboard did not answer in time")?
@@ -436,9 +465,16 @@ const CROWDED: u8 = 0;
 /// The first byte of a mint's answer when no code could be made.
 const FAILED: u8 = 2;
 
+/// The most of a dashboard's origin read from its answer: a host name is at most 253 bytes.
+const ORIGIN_MAX: u64 = 512;
+
 /// One mint request: a letter, then the terminal's id if its letter is a
 /// capital, then the length of a key's name and the name (none: the default).
-async fn ask(stream: &mut UnixStream, grant: &Grant) -> anyhow::Result<(String, String)> {
+async fn ask(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    grant: &Grant,
+    port: u16,
+) -> anyhow::Result<Minted> {
     let name = grant.enrol.as_deref().unwrap_or_default();
     let mut request = vec![letter(grant.scope, grant.control.is_some(), grant.delete)];
     request.extend(grant.control.iter().flatten());
@@ -461,7 +497,34 @@ async fn ask(stream: &mut UnixStream, grant: &Grant) -> anyhow::Result<(String, 
     let (code, nonce) = std::str::from_utf8(&reply[1..])
         .context("the dashboard's answer is not text")?
         .split_at(CODE_CHARS + 1);
-    Ok((code.to_owned(), nonce.to_owned()))
+    // The rest, to the end, is the dashboard's origin.
+    let mut sent = Vec::new();
+    (&mut *stream)
+        .take(ORIGIN_MAX)
+        .read_to_end(&mut sent)
+        .await?;
+    Ok(Minted {
+        code: code.to_owned(),
+        record: format!("{port}-{nonce}"),
+        origin: origin(&sent, port)?,
+    })
+}
+
+/// The origin a dashboard sent with its code; a dashboard from before it did
+/// is on loopback.
+fn origin(sent: &[u8], port: u16) -> anyhow::Result<String> {
+    if sent.is_empty() {
+        return Ok(format!("http://127.0.0.1:{port}"));
+    }
+    // It is handed to xdg-open: a web address, and no option or path.
+    std::str::from_utf8(sent)
+        .ok()
+        .filter(|origin| {
+            (origin.starts_with("http://") || origin.starts_with("https://"))
+                && origin.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .map(str::to_owned)
+        .context("the dashboard's origin is not a web address")
 }
 
 // `r` monitors, `w` manages, `d` manages and may delete. A capital letter says a
@@ -496,16 +559,18 @@ fn read_letter(byte: u8) -> Option<(Scope, bool, bool)> {
 }
 
 /// Accept bounded mint requests from local root credentials only.
+/// Each code is answered with the dashboard's `origin`, for the browser to open.
 pub async fn serve(
     listener: UnixListener,
     port: u16,
+    origin: String,
     logins: std::sync::Arc<std::sync::Mutex<Logins>>,
 ) {
     while let Ok((mut stream, _)) = listener.accept().await {
         if stream.peer_cred().ok().map(|cred| cred.uid()) != Some(0) {
             continue;
         }
-        let _ = tokio::time::timeout(IO_LIMIT, answer(&mut stream, port, &logins)).await;
+        let _ = tokio::time::timeout(IO_LIMIT, answer(&mut stream, port, &origin, &logins)).await;
     }
 }
 
@@ -513,6 +578,7 @@ pub async fn serve(
 async fn answer(
     stream: &mut UnixStream,
     port: u16,
+    origin: &str,
     logins: &std::sync::Mutex<Logins>,
 ) -> io::Result<()> {
     let mut first = [0];
@@ -560,6 +626,7 @@ async fn answer(
             let mut reply = vec![MINTED];
             reply.extend(code.bytes());
             reply.extend(record[record.len() - RECORD_HEX..].bytes());
+            reply.extend(origin.bytes());
             reply
         }
         Ok(None) => vec![CROWDED],
@@ -806,14 +873,19 @@ mod tests {
             enrol: Some("yubikey".into()),
         };
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let (asked, answered) =
-            tokio::join!(ask(&mut client, &grant), answer(&mut server, 3000, &logins),);
+        let (asked, answered) = tokio::join!(ask(&mut client, &grant, 3000), async {
+            let answered = answer(&mut server, 3000, "https://ttx.example.net", &logins).await;
+            drop(server);
+            answered
+        });
         answered.unwrap();
-        let (code, nonce) = asked.unwrap();
+        let minted = asked.unwrap();
+        assert_eq!(minted.origin, "https://ttx.example.net");
+        let nonce = minted.record.strip_prefix("3000-").unwrap();
         assert_eq!(nonce.len(), RECORD_HEX);
         let now = Instant::now();
         let mut logins = logins.into_inner().unwrap();
-        let (secret, scope, _) = logins.claim(&code, now).unwrap().unwrap();
+        let (secret, scope, _) = logins.claim(&minted.code, now).unwrap().unwrap();
         assert_eq!(scope, Scope::Manage);
         let secret = secret.as_bytes();
         assert_eq!(
@@ -832,8 +904,8 @@ mod tests {
             ..Grant::default()
         };
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let (asked, _) = tokio::join!(ask(&mut client, &bad), async {
-            let answered = answer(&mut server, 3000, &std::sync::Mutex::default()).await;
+        let (asked, _) = tokio::join!(ask(&mut client, &bad, 3000), async {
+            let answered = answer(&mut server, 3000, "", &std::sync::Mutex::default()).await;
             drop(server);
             answered
         },);
@@ -852,8 +924,8 @@ mod tests {
         }
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let (asked, _) = tokio::join!(
-            ask(&mut client, &grant),
-            answer(&mut server, 3000, &crowded),
+            ask(&mut client, &grant, 3000),
+            answer(&mut server, 3000, "", &crowded),
         );
         let refused = asked.unwrap_err().to_string();
         assert!(refused.contains("wait to be typed in"), "{refused}");
@@ -880,7 +952,12 @@ mod tests {
         let refused = connect(&path).await.unwrap_err();
         assert!(refused.to_string().contains("not root's"), "{refused}");
         let logins = std::sync::Arc::new(std::sync::Mutex::new(Logins::default()));
-        let server = tokio::spawn(serve(listener, 3000, std::sync::Arc::clone(&logins)));
+        let server = tokio::spawn(serve(
+            listener,
+            3000,
+            String::new(),
+            std::sync::Arc::clone(&logins),
+        ));
         // A caller that is not root is dropped unanswered, and nothing is minted.
         let mut stream = UnixStream::connect(&path).await.unwrap();
         // The write may already find the socket closed.
@@ -888,6 +965,34 @@ mod tests {
         assert!(!matches!(stream.read(&mut [0]).await, Ok(1)));
         assert!(logins.lock().unwrap().logins.is_empty());
         server.abort();
+    }
+
+    #[test]
+    fn the_browser_opens_the_dashboard_s_origin_with_the_code_in_the_fragment() {
+        let minted = |sent: &[u8]| Minted {
+            code: "ABCD-EFGH".into(),
+            record: "3000-0123456789ab".into(),
+            origin: origin(sent, 3000).unwrap(),
+        };
+        assert_eq!(
+            minted(b"https://ttx.example.net").url(),
+            "https://ttx.example.net/#code=ABCD-EFGH"
+        );
+        assert_eq!(
+            minted(b"http://127.0.0.1:3000").url(),
+            "http://127.0.0.1:3000/#code=ABCD-EFGH"
+        );
+        // A dashboard from before origins were sent is on loopback.
+        assert_eq!(minted(b"").url(), "http://127.0.0.1:3000/#code=ABCD-EFGH");
+        for sent in [
+            &b"--help"[..],
+            b"/etc/passwd",
+            b"file:///etc/passwd",
+            b"https://a b",
+            b"https://\xff",
+        ] {
+            assert!(origin(sent, 3000).is_err(), "{sent:?}");
+        }
     }
 
     #[test]

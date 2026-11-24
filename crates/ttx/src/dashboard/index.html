@@ -82,7 +82,7 @@
     <h1 id="unlock-title">Unlock your dashboard</h1>
     <p>Get a code from a terminal on this host. Your sudo password stays there.</p>
     <form id="code-form">
-      <label for="code-input">Code from <code>sudo ttx dashboard code</code></label>
+      <label for="code-input">Code from <code>ttx dashboard code</code></label>
       <div class="copy-field">
         <input id="code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="32" required>
         <button id="sign-in" type="submit">Sign in</button>
@@ -269,7 +269,7 @@
       <div class="settings">
         <form id="retention">
           <h2>Retention targets</h2>
-          <p id="retention-scope" hidden>This session can monitor storage. Retention changes require a code from <code>sudo ttx dashboard code --manage-retention</code>.</p>
+          <p id="retention-scope" hidden>This session can monitor storage. Retention changes require a code from <code>ttx dashboard code --manage-retention</code>.</p>
           <fieldset id="limit-fields" disabled>
             <div class="fields">
               <label>Raw target<input id="raw-input" type="text" required maxlength="24" spellcheck="false"></label>
@@ -294,7 +294,7 @@
       <div class="settings levels">
         <form id="level-form">
           <h2>What is recorded</h2>
-          <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires a code from <code>sudo ttx dashboard code --manage-retention</code>.</p>
+          <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires a code from <code>ttx dashboard code --manage-retention</code>.</p>
           <fieldset id="level-fields" disabled>
             <label class="confirm"><input type="radio" name="level" value="pipes"> Every terminal, and commands started without one (as an agent starts them) with what they write</label>
             <label class="confirm"><input type="radio" name="level" value="ptys"> Every terminal</label>

@@ -1,4 +1,8 @@
 "use strict";
+// A code `ttx dashboard code` opened this page with: out of the address bar and
+// its history before anything else, then signed in with as if typed.
+const linkedCode = new URLSearchParams(location.hash.slice(1)).get("code");
+if (linkedCode !== null) history.replaceState(null, "", location.pathname + location.search);
 const byId = (id) => document.getElementById(id);
 const units = "BKMGT";
 const api = async (path, init = {}) => {
@@ -2757,7 +2761,14 @@ window.addEventListener("pageshow", (event) => { if (event.persisted) connect();
 // The header wraps on narrow screens, and the session view and scroll offsets are sized from it.
 new ResizeObserver(([entry]) => document.documentElement.style.setProperty("--header-offset", `${entry.target.offsetHeight}px`))
   .observe(document.querySelector(".app-header"));
-if (key) connect(); else offerKey();
+if (key) connect();
+else {
+  offerKey();
+  if (linkedCode) {
+    byId("code-input").value = linkedCode;
+    byId("code-form").requestSubmit();
+  }
+}
 // What is recorded, as the daemon has it, until the viewer changes the form.
 let levelDirty = false;
 function showLevel() {
