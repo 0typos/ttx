@@ -47,7 +47,7 @@ for scenario in "${scenarios[@]}"; do
     timeout 120 qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 4 -nodefaults \
         -serial stdio -display none -nic none -no-reboot -kernel "$kernel" \
         -initrd "$work/initramfs.gz" -append 'console=ttyS0 quiet panic=-1' \
-        >"$work/$scenario.log" 2>&1 || true
+        </dev/null >"$work/$scenario.log" 2>&1 || true
     if grep -aq 'TTX-CONTROL-OK' "$work/$scenario.log" && grep -aq 'TTX-GUEST-EXIT=0' "$work/$scenario.log"; then
         echo "PASS $scenario"
     else

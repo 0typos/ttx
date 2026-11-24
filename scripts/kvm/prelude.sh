@@ -2,6 +2,8 @@
 # Shared start of every guest scenario: this file, then one scenario, is the guest's /init.
 # A scenario ends by printing TTX-CONTROL-OK; any `fail` ends the guest unsuccessfully.
 set -uo pipefail
+# It mounts over /proc and ends with a reboot: only ever as a guest's first process.
+[[ $$ == 1 ]] || { echo "this is a KVM guest's init: run scripts/kvm/run.sh instead" >&2; exit 2; }
 export PATH=/bin TERM=dumb LD_LIBRARY_PATH=/lib64
 finish() {
     local exit_code=$?

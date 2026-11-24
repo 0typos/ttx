@@ -452,6 +452,9 @@ mod tests {
                 .unmute(Some(me), None, Some(Some(start)))
                 .expect("unmute")
         );
+        // Root names a process by its number alone.
+        mutes.mute_process(me, None).expect("mute again");
+        assert!(mutes.unmute(Some(me), None, None).expect("root's unmute"));
         assert!(!mutes.muted(&header(15, me, my_start_ns)));
     }
 

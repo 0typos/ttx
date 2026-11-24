@@ -692,7 +692,7 @@ fn main() -> anyhow::Result<()> {
                             "storage-recovered",
                             1,
                             &format!(
-                                "the run.store can write again: {lost} records were lost, a gap in \
+                                "the store can write again: {lost} records were lost, a gap in \
                                  the record"
                             ),
                         );
@@ -1543,6 +1543,9 @@ impl Loop {
 
 /// Passes a tracking request waits for the rings to go quiet, as a typing request does.
 const DRAIN_PASSES: u32 = 64;
+/// What an untrack is told when it was begun and taken back for the same reason.
+const BUSY_UNDONE: &str =
+    "capture is too busy to order the change: it was undone and the moment marked, try again";
 /// What a request is told when they do not.
 const BUSY: &str = "capture is too busy to order the change: nothing changed, try again";
 
@@ -1681,12 +1684,30 @@ impl Loop {
             }
             if !quiet {
                 // The marker cannot be placed after everything recorded before the change:
-                // what this request made dark is lit again, and nothing is said to have changed.
-                for &p in &done {
-                    let _ = set.remove(p);
-                    self.store.set_private(p, false);
+                // what this request made dark is lit again, with both ends of the dark
+                // moment on record.
+                for &(ptr, index) in targets {
+                    if !done.contains(&ptr) {
+                        continue;
+                    }
+                    stored(&mut self.store, |s| {
+                        s.marker(&marker(ptr, index), &mut self.totals)
+                    })?;
+                    let _ = set.remove(ptr);
+                    self.store.set_private(ptr, false);
+                    let undone = ttx_frame::v1::Marker {
+                        kind: "tracked".into(),
+                        tty: Some(ttx_frame::v1::TtyRef {
+                            tty_ptr: ptr,
+                            index,
+                        }),
+                        uid: 0,
+                        reason: "capture was too busy to order the change: undone".into(),
+                        private: false,
+                    };
+                    stored(&mut self.store, |s| s.marker(&undone, &mut self.totals))?;
                 }
-                return Ok(Err(BUSY.into()));
+                return Ok(Err(BUSY_UNDONE.into()));
             }
             for &(ptr, index) in targets {
                 stored(&mut self.store, |s| {
