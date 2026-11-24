@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use ttx_api::v1::{
     GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest, SetLabelRequest,
     SetRetentionRequest, StoreCommand, WatchCommandsRequest, WatchHealthRequest,
-    WatchObservedLiveRequest, ttxd_client::TtxdClient,
+    WatchObservedLiveRequest,
 };
 use ttx_id::Id;
 
@@ -282,6 +282,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             replays: Arc::new(tokio::sync::Semaphore::new(2)),
         });
         tokio::spawn(watch_command_index(Arc::clone(&state)));
+        tokio::spawn(watch_health_feed());
         tokio::select! {
             result = axum::serve(listener, router(state)).into_future() => result?,
             _ = shutdown_signal() => {},
@@ -935,8 +936,7 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
         let mut daemon = crate::client::connect().await?;
         let mut sessions_client = daemon.clone();
         let mut history_client = daemon.clone();
-        let mut health_client = daemon.clone();
-        let (store, sessions, history, health) = tokio::join!(
+        let (store, sessions, history) = tokio::join!(
             daemon.get_storage(GetStorageRequest {}),
             sessions_client.list_terminals(ListTerminalsRequest {
                 resolve_managed: include_history,
@@ -957,7 +957,6 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
                     None
                 }
             },
-            recent_health(&mut health_client),
         );
         let storage = crate::client::storage_json(store?.into_inner());
         let sessions: Vec<_> = sessions?
@@ -974,10 +973,7 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
                 })
             })
             .collect();
-        let (notices, health_error) = match health {
-            Ok(notices) => (notices, None),
-            Err(error) => (Vec::new(), Some(error.message().to_owned())),
-        };
+        let (notices, health_error) = HealthFeed::recent();
         let mut report = json!({ "storage": storage, "sessions": sessions,
             "notices": notices, "health_error": health_error });
         if let Some(history) = history {
@@ -1112,29 +1108,83 @@ async fn dashboard_call(call: impl Future<Output = anyhow::Result<Value>>) -> Re
     }
 }
 
-async fn recent_health(
-    client: &mut TtxdClient<tonic::transport::Channel>,
-) -> Result<Vec<Value>, tonic::Status> {
-    let mut stream = client
-        .watch_health(WatchHealthRequest::default())
-        .await?
-        .into_inner();
-    let mut notices = Vec::new();
-    let collected = tokio::time::timeout(Duration::from_millis(100), async {
-        while let Some(event) = stream.message().await? {
-            notices.push(json!({
-                "kind": event.kind, "message": event.text, "time_ms": event.unix_ns / 1_000_000,
-            }));
-        }
-        Ok::<_, tonic::Status>(())
-    })
-    .await;
-    if let Ok(result) = collected {
-        result?;
+/// Most notices a snapshot shows, newest first.
+const HEALTH_SHOWN: usize = 12;
+
+/// The daemon's newest health notices, kept by one subscription for every snapshot. The
+/// daemon's stream never ends, so asking it anew each time meant waiting out a timeout.
+#[derive(Default)]
+struct HealthFeed {
+    notices: VecDeque<Value>,
+    /// Why there may be more than these: the subscription is down.
+    error: Option<String>,
+}
+
+static HEALTH: Mutex<Option<HealthFeed>> = Mutex::new(None);
+
+impl HealthFeed {
+    fn with<T>(change: impl FnOnce(&mut HealthFeed) -> T) -> T {
+        let mut feed = HEALTH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(feed.get_or_insert_with(HealthFeed::default))
     }
-    notices.reverse();
-    notices.truncate(12);
-    Ok(notices)
+
+    /// The newest notices, newest first, and why the list may be stale.
+    fn recent() -> (Vec<Value>, Option<String>) {
+        Self::with(|feed| {
+            (
+                feed.notices.iter().rev().cloned().collect(),
+                feed.error.clone(),
+            )
+        })
+    }
+
+    fn keep(&mut self, notice: Value) {
+        if self.notices.len() == HEALTH_SHOWN {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(notice);
+    }
+}
+
+/// Follow the daemon's health notices for as long as the dashboard runs.
+async fn watch_health_feed() {
+    loop {
+        let stream = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut daemon = crate::client::connect()
+                .await
+                .map_err(|_| "ttxd is not running".to_owned())?;
+            daemon
+                .watch_health(WatchHealthRequest::default())
+                .await
+                .map(tonic::Response::into_inner)
+                .map_err(|status| status.message().to_owned())
+        })
+        .await
+        .unwrap_or_else(|_| Err("ttxd did not respond".to_owned()));
+        let ended = match stream {
+            Ok(mut stream) => {
+                // The daemon sends its whole run again from the start.
+                HealthFeed::with(|feed| *feed = HealthFeed::default());
+                loop {
+                    match stream.message().await {
+                        Ok(Some(event)) => HealthFeed::with(|feed| {
+                            feed.keep(json!({
+                                "kind": event.kind, "message": event.text,
+                                "time_ms": event.unix_ns / 1_000_000,
+                            }));
+                        }),
+                        Ok(None) => break "ttxd closed the health stream".to_owned(),
+                        Err(status) => break status.message().to_owned(),
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        HealthFeed::with(|feed| feed.error = Some(ended));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 async fn retention(Json(form): Json<Value>) -> Reply {
@@ -1343,6 +1393,17 @@ async fn label(Json(form): Json<Value>) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_health_feed_keeps_only_the_newest_notices() {
+        let mut feed = HealthFeed::default();
+        for n in 0..HEALTH_SHOWN + 3 {
+            feed.keep(json!(n));
+        }
+        let kept: Vec<_> = feed.notices.iter().cloned().collect();
+        let newest: Vec<_> = (3..HEALTH_SHOWN + 3).map(|n| json!(n)).collect();
+        assert_eq!(kept, newest);
+    }
 
     #[test]
     fn live_close_reason_respects_the_wire_limit_and_character_boundary() {

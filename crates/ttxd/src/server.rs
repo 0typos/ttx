@@ -2949,6 +2949,8 @@ struct Peer {
     pid: Option<Arc<OwnedFd>>,
     /// The kernel knows no `SO_PEERPIDFD`: the reason `pid` is none.
     no_pidfds: bool,
+    /// The program the peer was running when its connection was taken.
+    exe: Option<(u64, u64)>,
 }
 
 struct ApiSocket(UnixStream);
@@ -2971,11 +2973,17 @@ impl Connected for ApiSocket {
         };
         let no_pidfds =
             result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT);
+        let cred = self.0.peer_cred().ok();
+        let exe = cred
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .and_then(program_of);
         Peer {
-            cred: self.0.peer_cred().ok(),
+            cred,
             // SAFETY: a successful SO_PEERPIDFD returns ownership to the caller.
             pid: (result == 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })),
             no_pidfds,
+            exe,
         }
     }
 }
@@ -3045,7 +3053,8 @@ fn private_producer(pid: u32) -> Result<crate::owned::PrivateOwner, Status> {
 /// process by the time it is looked at.
 #[derive(Clone)]
 pub enum PeerPin {
-    Held(Arc<OwnedFd>),
+    /// The handle, and the program the process was running when it connected.
+    Held(Arc<OwnedFd>, Option<(u64, u64)>),
     /// This kernel hands out none: the pid is all there is, as before it did.
     Unsupported,
     /// It could not be had this time (descriptors ran out, the peer is gone already).
@@ -3054,9 +3063,16 @@ pub enum PeerPin {
 
 impl PeerPin {
     /// Refuse unless the process that connected is, as far as can be told, still the caller.
+    /// Whether `pid` runs another program than the one that connected. A process that
+    /// connects, hands its socket to a child and only then becomes `ttx` would lend the
+    /// child its own standing.
+    fn changed_program(&self, pid: u32) -> bool {
+        matches!(self, PeerPin::Held(_, Some(then)) if program_of(pid) != Some(*then))
+    }
+
     pub fn require_live(&self) -> Result<(), Status> {
         match self {
-            PeerPin::Held(peer) => require_live_peer(peer),
+            PeerPin::Held(peer, _) => require_live_peer(peer),
             PeerPin::Unsupported => Ok(()),
             PeerPin::Failed => Err(Status::unavailable(
                 "the calling process could not be pinned: try again",
@@ -3065,10 +3081,21 @@ impl PeerPin {
     }
 }
 
+/// The file `pid` is running, by device and inode.
+fn program_of(pid: u32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    Some((exe.dev(), exe.ino()))
+}
+
 /// How firmly the request's caller is held.
 fn peer_handle<T>(request: &Request<T>) -> PeerPin {
     match request.extensions().get::<Peer>() {
-        Some(Peer { pid: Some(pid), .. }) => PeerPin::Held(Arc::clone(pid)),
+        Some(Peer {
+            pid: Some(pid),
+            exe,
+            ..
+        }) => PeerPin::Held(Arc::clone(pid), *exe),
         Some(Peer {
             no_pidfds: true, ..
         }) => PeerPin::Unsupported,
@@ -3303,6 +3330,11 @@ fn typed_by_hand(
              the terminal; after a ttx upgrade, start a new `ttx shell`)"
         )));
     }
+    if peer.changed_program(pid) {
+        return Err(Status::permission_denied(format!(
+            "this connection was opened by another program ({what} by `ttx` typed at the terminal)"
+        )));
+    }
     if crate::proxyctl::ask(own, ttx_api::proxy::ATTEST_STRICT, pid) != Some(true) {
         return Err(Status::permission_denied(
             "your terminal's proxy does not attest that you typed this command yourself",
@@ -3362,6 +3394,7 @@ mod tests {
             cred: Some(cred),
             pid: None,
             no_pidfds: false,
+            exe: None,
         });
         assert!(
             peer_handle(&request).require_live().is_err(),
@@ -3371,8 +3404,18 @@ mod tests {
             cred: Some(cred),
             pid: None,
             no_pidfds: true,
+            exe: None,
         });
         assert!(peer_handle(&request).require_live().is_ok());
+        // A caller that became another program after connecting is told apart.
+        let me = std::process::id();
+        let handle = Arc::new(OwnedFd::from(
+            std::fs::File::open("/proc/self").expect("handle"),
+        ));
+        let now = program_of(me).expect("own program");
+        assert!(!PeerPin::Held(Arc::clone(&handle), Some(now)).changed_program(me));
+        assert!(PeerPin::Held(Arc::clone(&handle), Some((now.0, now.1 + 1))).changed_program(me));
+        assert!(!PeerPin::Held(handle, None).changed_program(me));
         let self_pid = std::process::id();
         assert_eq!(caller(&request).unwrap(), (cred.uid(), self_pid));
         assert_eq!(
@@ -3392,6 +3435,7 @@ mod tests {
             cred: Some(cred),
             pid: Some(Arc::clone(&handle)),
             no_pidfds: false,
+            exe: None,
         });
         let (uid, pid, claimed) = private_peer(&request).expect("original peer");
         assert_eq!((uid, pid), (cred.uid(), self_pid));
