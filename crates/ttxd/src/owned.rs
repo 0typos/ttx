@@ -1924,6 +1924,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates 100,000 files, about five seconds: run with --ignored when the file cap changes"]
     fn a_users_file_count_is_capped_for_commits_and_mirroring() {
         let tmp = tempfile::tempdir().expect("store");
         let source = Source::new(tmp.path());

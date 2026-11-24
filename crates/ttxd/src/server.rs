@@ -658,6 +658,17 @@ enum RecordingKey {
     Run(u32, Id),
 }
 
+/// The store's spelling of a key: what [`RecordingKey::parse`] reads back.
+impl std::fmt::Display for RecordingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Observed(id) => write!(f, "{id}"),
+            Self::Owned(uid, id) => write!(f, "owned/{uid}/{id}"),
+            Self::Run(uid, id) => write!(f, "runs/{uid}/{id}"),
+        }
+    }
+}
+
 impl RecordingKey {
     /// Accept the same keys emitted by store search.
     fn parse(key: &str) -> Option<Self> {
@@ -761,11 +772,7 @@ fn start_export(
             }
         }
         ExportSelection::Command(id) => {
-            let recording = match key {
-                RecordingKey::Observed(id) => id.to_string(),
-                RecordingKey::Owned(uid, id) => format!("owned/{uid}/{id}"),
-                RecordingKey::Run(uid, id) => format!("runs/{uid}/{id}"),
-            };
+            let recording = key.to_string();
             command
                 .arg("__export-command")
                 .arg(data.join("index").join("index.sqlite"))
@@ -3452,6 +3459,13 @@ mod tests {
             RecordingKey::parse(&format!("runs/{}/{id}", u32::MAX))
                 == Some(RecordingKey::Run(u32::MAX, id))
         );
+        for key in [
+            RecordingKey::Observed(id),
+            RecordingKey::Owned(7, id),
+            RecordingKey::Run(7, id),
+        ] {
+            assert!(RecordingKey::parse(&key.to_string()) == Some(key));
+        }
         for invalid in [
             id.to_string().to_ascii_lowercase(),
             format!("/{id}"),
