@@ -4,6 +4,9 @@
 //! value with where it came from.
 
 use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Read as _};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -11,10 +14,14 @@ use clap::Parser;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use ttx_bpf::Level;
 
-use crate::retention_policy::{self, Kind, Policy};
+use crate::retention_policy::{
+    self, KIND_AGE_KEYS, KIND_CAP_KEYS, Kind, Policy, RAW_CAP_KEY, TEXT_CAP_KEY,
+};
 use crate::{indexer, live, settings};
 
+/// The configuration file read when `--config` names none; it need not exist.
 pub const DEFAULT_FILE: &str = "/etc/ttx/ttxd.toml";
+/// Where the eBPF programs are pinned unless the file or a flag says otherwise.
 const DEFAULT_PIN_DIR: &str = "/sys/fs/bpf/ttx";
 
 /// Observes every terminal on the host from the kernel and records it under the data directory.
@@ -114,14 +121,17 @@ struct Cli {
     no_pin: bool,
 }
 
+/// A recording level, as `--level` and `level` take it.
 fn level(s: &str) -> Result<Level, String> {
     Level::parse(s).ok_or_else(|| "expected pipes, ptys or shells".into())
 }
 
+/// A size with a binary unit or in bytes, as the caps take it.
 fn size(s: &str) -> Result<u64, String> {
     ttx_log::parse_size(s).ok_or_else(|| "expected a size: 20G, 512M, 4K, or bytes".into())
 }
 
+/// A size of at least two bytes, as `--output-max` takes it.
 fn output_max(s: &str) -> Result<u64, String> {
     // Half a destination's kept output is its start and half its end: two bytes at least.
     Some(size(s)?)
@@ -129,6 +139,7 @@ fn output_max(s: &str) -> Result<u64, String> {
         .ok_or_else(|| "expected a size of at least 2 bytes".into())
 }
 
+/// An age with a unit or in seconds, as the maximum ages take it.
 fn age(s: &str) -> Result<u64, String> {
     ttx_log::parse_age(s).ok_or_else(|| "expected an age: 30d, 12h, 90m, or seconds".into())
 }
@@ -150,6 +161,7 @@ struct File {
     retention: RetentionFile,
 }
 
+/// The file's `[indexer]` table.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IndexerFile {
@@ -157,6 +169,7 @@ struct IndexerFile {
     enabled: Option<bool>,
 }
 
+/// The file's `[retention]` table.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetentionFile {
@@ -176,6 +189,7 @@ struct RetentionFile {
     shells: KindFile,
 }
 
+/// One kind's `[retention.<kind>]` table.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KindFile {
@@ -185,16 +199,19 @@ struct KindFile {
     max_age: Option<u64>,
 }
 
+/// The file's `level`.
 fn level_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Level>, D::Error> {
     level(&String::deserialize(d)?)
         .map(Some)
         .map_err(D::Error::custom)
 }
 
+/// A size key of the file.
 fn size_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     unit_key(d, size)
 }
 
+/// An age key of the file.
 fn age_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     unit_key(d, age)
 }
@@ -227,6 +244,7 @@ pub enum Source {
 }
 
 impl Source {
+    /// How `--print-config` names it.
     fn name(self) -> &'static str {
         match self {
             Source::Default => "default",
@@ -237,6 +255,7 @@ impl Source {
     }
 }
 
+/// The daemon's settings from defaults, the file and flags, before what the store saved.
 pub struct Options {
     pub data_dir: PathBuf,
     pub pin_dir: Option<PathBuf>,
@@ -254,7 +273,7 @@ pub struct Options {
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
     /// Print the configuration instead of starting.
-    pub print: bool,
+    pub print_only: bool,
     /// The configuration file read, if one was.
     file: Option<PathBuf>,
     /// Each file key's source, before what the store saved.
@@ -264,22 +283,28 @@ pub struct Options {
 impl Options {
     /// The daemon's command line, and the configuration file it names or the default one.
     pub fn from_env() -> anyhow::Result<Options> {
-        Options::new(Cli::parse(), Path::new(DEFAULT_FILE))
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        Options::new(Cli::parse(), Path::new(DEFAULT_FILE), root)
     }
 
-    fn new(cli: Cli, default_file: &Path) -> anyhow::Result<Options> {
-        let (path, text) = match &cli.config {
-            Some(path) => std::fs::read_to_string(path)
-                .map(|text| (Some(path.clone()), text))
-                .with_context(|| format!("read configuration {}", path.display()))?,
-            None => match std::fs::read_to_string(default_file) {
-                Ok(text) => (Some(default_file.to_owned()), text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, String::new()),
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("read configuration {}", default_file.display()));
-                }
-            },
+    /// Options from `cli` and the file it names, else `default_file` if that exists. `strict`
+    /// (root) refuses a file anyone but root could have changed.
+    fn new(cli: Cli, default_file: &Path, strict: bool) -> anyhow::Result<Options> {
+        let given = cli.config.as_deref();
+        let (path, text) = match read(given.unwrap_or(default_file), strict) {
+            Ok(text) => (Some(given.unwrap_or(default_file).to_owned()), text),
+            Err(e) if given.is_none() && e.kind() == io::ErrorKind::NotFound => {
+                (None, String::new())
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "read configuration {}",
+                        given.unwrap_or(default_file).display()
+                    )
+                });
+            }
         };
         let shown = path.as_deref().unwrap_or(default_file).display();
         let file: File = toml::from_str(&text).with_context(|| format!("configuration {shown}"))?;
@@ -301,7 +326,9 @@ impl Options {
             }
             (Some(false), None) => Some(None),
             (_, Some(path)) => Some(Some(path)),
-            (Some(true), None) => Some(indexer::default_binary()),
+            (Some(true), None) => Some(Some(indexer::default_binary().with_context(|| {
+                format!("indexer.enabled in {shown}: true but no ttx beside ttxd; set indexer.path")
+            })?)),
             (None, None) => None,
         };
         if cli.record_commands {
@@ -314,13 +341,13 @@ impl Options {
         let s = &mut Vec::new();
         let r = &file.retention;
         let mut retention = Policy {
-            raw_cap: pick(s, POLICY_KEYS[0], 20 << 30, r.raw_cap, cli.raw_cap),
+            raw_cap: pick(s, RAW_CAP_KEY, 20 << 30, r.raw_cap, cli.raw_cap),
             ..Policy::default()
         };
         // Unset, the text cap follows the raw cap from wherever that came.
         retention.text_cap = pick(
             s,
-            POLICY_KEYS[1],
+            TEXT_CAP_KEY,
             None,
             r.text_cap.map(Some),
             cli.text_cap.map(Some),
@@ -331,9 +358,9 @@ impl Options {
         let flag_ages = [cli.pipes_max_age, cli.ptys_max_age, cli.shells_max_age];
         for kind in Kind::ALL {
             let k = kind as usize;
-            retention.kind_caps[k] = pick(s, POLICY_KEYS[2 + k], 0, kinds[k].cap, flag_caps[k]);
+            retention.kind_caps[k] = pick(s, KIND_CAP_KEYS[k], 0, kinds[k].cap, flag_caps[k]);
             retention.kind_max_ages[k] =
-                pick(s, POLICY_KEYS[5 + k], 0, kinds[k].max_age, flag_ages[k]);
+                pick(s, KIND_AGE_KEYS[k], 0, kinds[k].max_age, flag_ages[k]);
         }
         let relay_commands = cli.relay_commands.map(|list| {
             list.split(',')
@@ -399,12 +426,13 @@ impl Options {
                 cli.output_max,
             ),
             retention,
-            print: cli.print_config,
+            print_only: cli.print_config,
             file: path,
             sources: std::mem::take(s),
         })
     }
 
+    /// Where the value under configuration key `key` came from.
     fn source(&self, key: &str) -> Source {
         self.sources
             .iter()
@@ -413,17 +441,44 @@ impl Options {
     }
 }
 
-/// The keys of [`Policy`]'s limits, in the order a saved policy's versions add them.
-const POLICY_KEYS: [&str; 8] = [
-    "retention.raw_cap",
-    "retention.text_cap",
-    "retention.pipes.cap",
-    "retention.ptys.cap",
-    "retention.shells.cap",
-    "retention.pipes.max_age",
-    "retention.ptys.max_age",
-    "retention.shells.max_age",
-];
+/// The text of the configuration file at `path`, read from one descriptor. `strict` refuses
+/// it unless it and its directory are root's and written by no one else (as sshd's
+/// StrictModes): it names binaries root runs and directories root writes.
+fn read(path: &Path, strict: bool) -> io::Result<String> {
+    let mut text = String::new();
+    if !strict {
+        fs::File::open(path)?.read_to_string(&mut text)?;
+        return Ok(text);
+    }
+    // The directory checked is the file's own, so a link elsewhere is followed first.
+    let path = fs::canonicalize(path)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    for (what, meta) in [(&*path, file.metadata()?), (dir, fs::metadata(dir)?)] {
+        trusted(meta.uid(), meta.mode()).map_err(|why| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} {why}", what.display()),
+            )
+        })?;
+    }
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Refuse a file or directory not owned by root or writable by its group or others.
+fn trusted(uid: u32, mode: u32) -> Result<(), &'static str> {
+    if uid != 0 {
+        return Err("is not owned by root");
+    }
+    if mode & 0o022 != 0 {
+        return Err("is writable by group or others");
+    }
+    Ok(())
+}
 
 /// The flag's value, else the file's, else the default, noting which in `sources`.
 fn pick<T>(
@@ -442,108 +497,111 @@ fn pick<T>(
     value
 }
 
-/// The configuration the daemon would start with, as TOML with each value's source, after
-/// what the store saved (when it can be read).
-pub fn print(opts: &Options) -> String {
-    let mut out = String::from("# ttxd configuration: each value is followed by its source\n");
-    match &opts.file {
-        Some(path) => writeln!(out, "# configuration file: {}", path.display()),
-        None => writeln!(
-            out,
-            "# no configuration file at {DEFAULT_FILE}: built-in defaults"
-        ),
-    }
-    .expect("write to a string");
-    let data = opts.data_dir.display();
-    let mut capture = None;
-    match settings::Settings::saved(&opts.data_dir) {
-        Ok(saved) => capture = saved,
-        Err(e) => {
-            out += &format!(
-                "# could not read capture settings saved in {data} ({e}): shown without them; \
+impl Options {
+    /// The configuration the daemon would start with, as TOML with each value's source, after
+    /// what the store saved (when it can be read).
+    pub fn print(&self) -> String {
+        let opts = self;
+        let mut out = String::from("# ttxd configuration: each value is followed by its source\n");
+        match &opts.file {
+            Some(path) => writeln!(out, "# configuration file: {}", path.display()),
+            None => writeln!(
+                out,
+                "# no configuration file at {DEFAULT_FILE}: built-in defaults"
+            ),
+        }
+        .expect("write to a string");
+        let data = opts.data_dir.display();
+        let mut capture = None;
+        match settings::Settings::saved(&opts.data_dir) {
+            Ok(saved) => capture = saved,
+            Err(e) => {
+                out += &format!(
+                    "# could not read capture settings saved in {data} ({e}): shown without them; \
                  the daemon starts with capture off when it cannot read them\n"
-            )
+                )
+            }
         }
-    }
-    let mut policy = opts.retention;
-    let mut saved_limits = 0;
-    match retention_policy::load(&opts.data_dir, &mut policy) {
-        Ok(version) => saved_limits = [0, 2, 8][usize::from(version.unwrap_or(0).min(2))],
-        Err(e) => {
-            out += &format!(
-                "# could not read the retention policy saved in {data} ({e}): shown without it\n"
-            )
+        let mut policy = opts.retention;
+        let mut saved = retention_policy::Saved::Nothing;
+        match retention_policy::load(&opts.data_dir, &mut policy) {
+            Ok(held) => saved = held,
+            Err(e) => {
+                out += &format!(
+                    "# could not read the retention policy saved in {data} ({e}): shown without it\n"
+                )
+            }
         }
-    }
-    if let Err(e) = policy.check() {
-        out += &format!("# the daemon would refuse these retention limits: {e}\n");
-    }
-    let source = |key: &str| {
-        let saved = match key {
-            "level" | "allow_input" => capture.is_some(),
-            _ => POLICY_KEYS[..saved_limits].contains(&key),
+        if let Err(e) = policy.check() {
+            out += &format!("# the daemon would refuse these retention limits: {e}\n");
+        }
+        let source = |key: &str| {
+            let saved = match key {
+                "level" | "allow_input" => capture.is_some(),
+                _ => saved.holds(key),
+            };
+            if saved {
+                Source::Saved
+            } else {
+                opts.source(key)
+            }
         };
-        if saved {
-            Source::Saved
-        } else {
-            opts.source(key)
+        let line = |out: &mut String, key: &str, short: &str, value: toml::Value| {
+            let mut note = source(key).name().to_owned();
+            if key == TEXT_CAP_KEY && note == "default" {
+                note += ": four times raw_cap";
+            }
+            writeln!(out, "{short} = {value}  # {note}").expect("write to a string");
+        };
+        let path = |p: &Path| toml::Value::String(p.display().to_string());
+        let (level, input) = capture.unwrap_or((opts.level, opts.allow_input));
+        let o = &mut out;
+        line(o, "data_dir", "data_dir", path(&opts.data_dir));
+        match &opts.pin_dir {
+            Some(dir) => line(o, "pin_dir", "pin_dir", path(dir)),
+            None => line(o, "pin_dir", "pin", false.into()),
         }
-    };
-    let line = |out: &mut String, key: &str, short: &str, value: toml::Value| {
-        let mut note = source(key).name().to_owned();
-        if key == POLICY_KEYS[1] && note == "default" {
-            note += ": four times raw_cap";
-        }
-        writeln!(out, "{short} = {value}  # {note}").expect("write to a string");
-    };
-    let path = |p: &Path| toml::Value::String(p.display().to_string());
-    let (level, input) = capture.unwrap_or((opts.level, opts.allow_input));
-    let o = &mut out;
-    line(o, "data_dir", "data_dir", path(&opts.data_dir));
-    match &opts.pin_dir {
-        Some(dir) => line(o, "pin_dir", "pin_dir", path(dir)),
-        None => line(o, "pin_dir", "pin", false.into()),
-    }
-    line(o, "level", "level", level.name().into());
-    line(o, "allow_input", "allow_input", input.into());
-    line(
-        o,
-        "relay_commands",
-        "relay_commands",
-        opts.relay_commands.clone().into(),
-    );
-    o.push_str("\n[indexer]\n");
-    match &opts.indexer {
-        Some(binary) => line(o, "indexer", "path", path(binary)),
-        None => line(o, "indexer", "enabled", false.into()),
-    }
-    o.push_str("\n[retention]\n");
-    line(o, POLICY_KEYS[0], "raw_cap", show_size(policy.raw_cap));
-    line(o, POLICY_KEYS[1], "text_cap", show_size(policy.text_cap));
-    line(
-        o,
-        "retention.output_cap",
-        "output_cap",
-        show_size(opts.output_cap),
-    );
-    line(
-        o,
-        "retention.output_max",
-        "output_max",
-        show_size(opts.output_max),
-    );
-    for kind in Kind::ALL {
-        let k = kind as usize;
-        writeln!(o, "\n[retention.{}]", kind.name()).expect("write to a string");
-        line(o, POLICY_KEYS[2 + k], "cap", show_size(policy.kind_caps[k]));
+        line(o, "level", "level", level.name().into());
+        line(o, "allow_input", "allow_input", input.into());
         line(
             o,
-            POLICY_KEYS[5 + k],
-            "max_age",
-            show_age(policy.kind_max_ages[k]),
+            "relay_commands",
+            "relay_commands",
+            opts.relay_commands.clone().into(),
         );
+        o.push_str("\n[indexer]\n");
+        match &opts.indexer {
+            Some(binary) => line(o, "indexer", "path", path(binary)),
+            None => line(o, "indexer", "enabled", false.into()),
+        }
+        o.push_str("\n[retention]\n");
+        line(o, RAW_CAP_KEY, "raw_cap", show_size(policy.raw_cap));
+        line(o, TEXT_CAP_KEY, "text_cap", show_size(policy.text_cap));
+        line(
+            o,
+            "retention.output_cap",
+            "output_cap",
+            show_size(opts.output_cap),
+        );
+        line(
+            o,
+            "retention.output_max",
+            "output_max",
+            show_size(opts.output_max),
+        );
+        for kind in Kind::ALL {
+            let k = kind as usize;
+            writeln!(o, "\n[retention.{}]", kind.name()).expect("write to a string");
+            line(o, KIND_CAP_KEYS[k], "cap", show_size(policy.kind_caps[k]));
+            line(
+                o,
+                KIND_AGE_KEYS[k],
+                "max_age",
+                show_age(policy.kind_max_ages[k]),
+            );
+        }
+        out
     }
-    out
 }
 
 /// A size in the largest binary unit that holds it exactly, as `--raw-cap` takes it.
@@ -564,6 +622,7 @@ fn show_age(n: u64) -> toml::Value {
     show(n, &[("d", 86400), ("h", 3600), ("m", 60)])
 }
 
+/// `n` in the largest of `units` that holds it exactly, else bare.
 fn show(n: u64, units: &[(&str, u64)]) -> toml::Value {
     units
         .iter()
@@ -584,7 +643,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ttxd.toml");
         std::fs::write(&path, file)?;
-        Options::new(Cli::try_parse_from(["ttxd"].iter().chain(args))?, &path)
+        Options::new(
+            Cli::try_parse_from(["ttxd"].iter().chain(args))?,
+            &path,
+            false,
+        )
     }
 
     #[test]
@@ -696,11 +759,40 @@ mod tests {
     fn a_missing_default_file_is_defaults_and_a_missing_given_one_is_an_error() {
         let cli = |args: &[&str]| Cli::try_parse_from(["ttxd"].iter().chain(args)).unwrap();
         let none = Path::new("/nonexistent/ttxd.toml");
-        let opts = Options::new(cli(&[]), none).expect("defaults");
+        let opts = Options::new(cli(&[]), none, false).expect("defaults");
         assert_eq!(opts.file, None);
         assert!(opts.sources.iter().all(|&(_, s)| s == Source::Default));
         assert_eq!(opts.retention.raw_cap, 20 << 30);
-        assert!(Options::new(cli(&["--config", "/nonexistent/given.toml"]), none).is_err());
+        assert!(Options::new(cli(&["--config", "/nonexistent/given.toml"]), none, false).is_err());
+    }
+
+    #[test]
+    fn root_reads_only_a_file_root_alone_could_have_written() {
+        assert_eq!(trusted(0, 0o100644), Ok(()));
+        assert_eq!(trusted(0, 0o40755), Ok(()));
+        assert!(trusted(1000, 0o100644).is_err());
+        assert!(trusted(0, 0o100664).is_err());
+        assert!(trusted(0, 0o41777).is_err());
+        // A temporary file is either another user's or in a directory anyone may write.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("ttxd.toml");
+        fs::write(&path, "level = \"pipes\"\n").unwrap();
+        assert_eq!(read(&path, false).expect("lax read"), "level = \"pipes\"\n");
+        let refused = read(&path, true).expect_err("strict read");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+    }
+
+    #[test]
+    fn an_indexer_enabled_without_one_beside_ttxd_is_an_error() {
+        if indexer::default_binary().is_none() {
+            let error = parse(&[], "[indexer]\nenabled = true\n")
+                .err()
+                .expect("refused");
+            assert!(
+                format!("{error:#}").contains("set indexer.path"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]
@@ -885,7 +977,7 @@ mod tests {
         let print_with = |args: &[&str]| {
             let mut all = vec!["--data-dir", store];
             all.extend(args);
-            print(&parse(&all, file).expect("options"))
+            parse(&all, file).expect("options").print()
         };
         let printed = print_with(&["--raw-cap", "5G", "--shells-cap", "1G"]);
         for line in [

@@ -65,7 +65,9 @@ The daemon's settings live in `/etc/ttx/ttxd.toml`, which is optional:
 without it the built-in defaults apply. Start from the example, which
 documents every key with its default; `ttxd --config PATH` reads another
 file, which must then exist. An unknown key or a bad value stops the daemon
-with the file's line.
+with the file's line. The file names a binary the daemon runs as root, so a
+root daemon refuses one, or one in a directory, that is not root's or that
+its group or others can write.
 
 ```sh
 sudo install -d -m 0755 /etc/ttx
@@ -169,7 +171,9 @@ binaries, installs them with `sudo`, restarts the daemon with the flags it ran
 with (`TTXD_EXTRA` adds more) and a `ttx-dashboard-*` unit on its own port
 (`DASHBOARD_EXTRA` adds flags to it; both take flags without a value),
 and puts the old binaries back if either does not come up. The old ones are
-kept under `/usr/local/libexec/ttx/<commit>-<time>/`.
+kept under `/usr/local/libexec/ttx/<commit>-<time>/`. A daemon from before
+`/etc/ttx/ttxd.toml` ignores the file, so a rollback to one runs on its
+flags and defaults alone.
 
 Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search

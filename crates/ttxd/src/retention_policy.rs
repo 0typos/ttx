@@ -172,10 +172,49 @@ impl Policy {
     }
 }
 
+/// The configuration file's key for the raw cap.
+pub const RAW_CAP_KEY: &str = "retention.raw_cap";
+/// The configuration file's key for the text cap.
+pub const TEXT_CAP_KEY: &str = "retention.text_cap";
+/// The configuration file's keys for each kind's cap, indexed by [`Kind`].
+pub const KIND_CAP_KEYS: [&str; 3] = [
+    "retention.pipes.cap",
+    "retention.ptys.cap",
+    "retention.shells.cap",
+];
+/// The configuration file's keys for each kind's maximum age, indexed by [`Kind`].
+pub const KIND_AGE_KEYS: [&str; 3] = [
+    "retention.pipes.max_age",
+    "retention.ptys.max_age",
+    "retention.shells.max_age",
+];
+
+/// Which limits a saved policy held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// No policy was saved.
+    Nothing,
+    /// `v1`: the raw and text caps.
+    Totals,
+    /// `v2`: every limit.
+    All,
+}
+
+impl Saved {
+    /// Whether the limit under configuration key `key` was saved.
+    pub fn holds(self, key: &str) -> bool {
+        let total = [RAW_CAP_KEY, TEXT_CAP_KEY].contains(&key);
+        match self {
+            Saved::Nothing => false,
+            Saved::Totals => total,
+            Saved::All => total || KIND_CAP_KEYS.contains(&key) || KIND_AGE_KEYS.contains(&key),
+        }
+    }
+}
+
 /// Saved limits take precedence over flags used as startup defaults. A file saved before
-/// per-kind limits (`v1`) leaves those as the flags set them. Returns the saved file's version,
-/// none without one: 1 saved the two caps, 2 every limit.
-pub fn load(data: &Path, policy: &mut Policy) -> io::Result<Option<u8>> {
+/// per-kind limits (`v1`) leaves those as the flags set them.
+pub fn load(data: &Path, policy: &mut Policy) -> io::Result<Saved> {
     let path = data.join(FILE);
     let file = match OpenOptions::new()
         .read(true)
@@ -183,7 +222,7 @@ pub fn load(data: &Path, policy: &mut Policy) -> io::Result<Option<u8>> {
         .open(&path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Saved::Nothing),
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {
@@ -203,13 +242,13 @@ pub fn load(data: &Path, policy: &mut Policy) -> io::Result<Option<u8>> {
     let version = match (version, numbers.as_slice()) {
         (Some("v1"), &[raw, text]) => {
             (saved.raw_cap, saved.text_cap) = (raw, text);
-            1
+            Saved::Totals
         }
         (Some("v2"), &[raw, text, ref kinds @ ..]) if kinds.len() == 6 => {
             (saved.raw_cap, saved.text_cap) = (raw, text);
             saved.kind_caps.copy_from_slice(&kinds[..3]);
             saved.kind_max_ages.copy_from_slice(&kinds[3..]);
-            2
+            Saved::All
         }
         _ => return Err(invalid()),
     };
@@ -217,7 +256,7 @@ pub fn load(data: &Path, policy: &mut Policy) -> io::Result<Option<u8>> {
         return Err(invalid());
     }
     *policy = saved;
-    Ok(Some(version))
+    Ok(version)
 }
 
 /// Update under the mirror lock used by retention, after checking the limits the user saw.

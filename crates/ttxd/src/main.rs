@@ -68,8 +68,8 @@ const STOP_DRAIN: Duration = Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
     let opts = config::Options::from_env()?;
-    if opts.print {
-        print!("{}", config::print(&opts));
+    if opts.print_only {
+        print!("{}", opts.print());
         return Ok(());
     }
     let mut daemon = start(opts)?;
