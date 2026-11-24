@@ -266,6 +266,11 @@
         <article><h2>Derived text</h2><strong id="text-used"></strong><meter id="text-meter" min="0" max="1"></meter><p id="text-target"></p></article>
         <article><h2>Volume available</h2><strong id="available"></strong><meter id="free-meter" min="0" max="1"></meter><p id="volume-total"></p></article>
       </div>
+      <div class="storage-grid" aria-label="Raw recordings by kind">
+        <article><h2>Shells</h2><strong id="shells-used"></strong><meter id="shells-meter" min="0" max="1"></meter><p id="shells-target"></p></article>
+        <article><h2>Ptys</h2><strong id="ptys-used"></strong><meter id="ptys-meter" min="0" max="1"></meter><p id="ptys-target"></p></article>
+        <article><h2>Pipes</h2><strong id="pipes-used"></strong><meter id="pipes-meter" min="0" max="1"></meter><p id="pipes-target"></p></article>
+      </div>
       <div class="settings">
         <form id="retention">
           <h2>Retention targets</h2>
@@ -276,6 +281,15 @@
               <label>Derived-text target<input id="text-input" type="text" required maxlength="24" spellcheck="false"></label>
             </div>
             <p class="meta">Use bytes or a binary suffix such as <code>10G</code> or <code>512M</code>.</p>
+            <div class="fields kinds">
+              <label>Shells cap<input id="shells-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
+              <label>Ptys cap<input id="ptys-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
+              <label>Pipes cap<input id="pipes-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
+              <label>Shells max age<input id="shells-age-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
+              <label>Ptys max age<input id="ptys-age-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
+              <label>Pipes max age<input id="pipes-age-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
+            </div>
+            <p class="meta">Each kind's cap is a share of the raw target; over the raw target, pipes give way first, then ptys, then shells. An age such as <code>30d</code>, <code>12h</code> or <code>90m</code> expires a segment that long after its last write. Leave empty for none.</p>
             <label class="confirm" id="decrease" hidden><input id="confirm" type="checkbox"> I understand older history may expire permanently.</label>
             <div class="toolbar">
               <button id="save" type="submit">Apply targets</button>

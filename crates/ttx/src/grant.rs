@@ -314,18 +314,7 @@ pub(crate) fn period(s: &str) -> Result<u32, String> {
 
 /// Seconds from a number with an optional s, m, h or d unit.
 pub(crate) fn parse_ttl(s: &str) -> Option<u32> {
-    let (n, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
-        Some((i, _)) => s.split_at(i),
-        None => (s, "s"),
-    };
-    let n: u32 = n.parse().ok()?;
-    n.checked_mul(match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86400,
-        _ => return None,
-    })
+    ttx_log::parse_age(s)?.try_into().ok()
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ and replay.
 |---|---|---|
 | Every PTY from the kernel, no shell config needed | Full-text search over commands and output, across terminals | Any recording as an asciinema cast, or one command alone |
 | Lossless `ttx shell` sessions for work that must be exact | Commands with exit, directory, duration and how they were found | Live follow of a running terminal, in the CLI or the browser |
-| Commands agents start without a terminal, with what they print | Retention caps you set, with the oldest expired first | A loopback dashboard approved by root, one sign-in at a time |
+| Commands agents start without a terminal, with what they print | Retention caps and ages you set per kind, oldest first within a kind and pipes first over the whole cap | A loopback dashboard approved by root, one sign-in at a time |
 
 ## See it work
 

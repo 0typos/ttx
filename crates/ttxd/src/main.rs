@@ -49,6 +49,7 @@ use ttx_bpf_event::{
 };
 
 use live::Live;
+use retention_policy::Kind;
 use server::SharedLive;
 use store::{Clock, Store, Written};
 
@@ -76,10 +77,11 @@ fn main() -> anyhow::Result<()> {
 /// Open the store and the capture, close what an unclean stop left, and start the server and
 /// the background threads: everything the capture loop holds, in the order it is taken.
 fn start() -> anyhow::Result<Daemon> {
-    let opts = Options::from_args().context(
+    let opts = Options::from_args(std::env::args().skip(1)).context(
         "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
          [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input] \
-         [--level pipes|ptys|shells] [--output-max 256K] [--output-cap 1G]",
+         [--level pipes|ptys|shells] [--output-max 256K] [--output-cap 1G] \
+         [--{shells,ptys,pipes}-cap SIZE] [--{shells,ptys,pipes}-max-age 30d]",
     )?;
     let data_dir = opts.data_dir;
     prepare_store(&data_dir)?;
@@ -107,8 +109,6 @@ fn start() -> anyhow::Result<Daemon> {
     ttx_bpf::loader::start_at(level);
     let mut storage = ttx_api::v1::StorageStatus {
         data_dir: data_dir.display().to_string(),
-        raw_cap_bytes: opts.raw_cap,
-        text_cap_bytes: opts.text_cap.unwrap_or(opts.raw_cap.saturating_mul(4)),
         pin_dir: opts.pin_dir.as_ref().map(|path| path.display().to_string()),
         indexer: opts.indexer.as_ref().map(|path| path.display().to_string()),
         relay_commands: opts.relay_commands.clone(),
@@ -116,12 +116,25 @@ fn start() -> anyhow::Result<Daemon> {
         output_cap_bytes: opts.output_cap,
         ..Default::default()
     };
-    retention_policy::load(&data_dir, &mut storage).context("read saved retention policy")?;
+    let mut policy = opts.retention;
+    retention_policy::load(&data_dir, &mut policy).context("read saved retention policy")?;
+    policy
+        .check()
+        .map_err(anyhow::Error::msg)
+        .context("retention limits, from the flags and any saved policy")?;
+    policy.apply(&mut storage);
     let storage = Arc::new(Mutex::new(storage));
     let health = Arc::new(health::Health::new(format!(
         "{boot_id}/{}",
         health::unix_ns()
     )));
+    // Age takes only text the indexer logged: without one, only copies a `ttx shell` also saved.
+    if opts.indexer.is_none() && policy.kind_max_ages.iter().any(|&age| age != 0) {
+        let warning = "maximum ages are set but there is no indexer: no text is logged, so \
+                       age expires only observed copies a `ttx shell` also saved";
+        eprintln!("ttxd: {warning}");
+        health.emit("retention-age-unindexed", 1, warning);
+    }
     if let Some(error) = settings_error {
         health.emit(
             "capture-settings",
@@ -2329,10 +2342,9 @@ struct Options {
     relay_commands: Vec<String>,
     /// The `ttx` binary whose `__indexd` indexes the store, if any.
     indexer: Option<PathBuf>,
-    /// Raw segments past this many bytes expire, oldest first.
-    raw_cap: u64,
-    /// Derived text past this many bytes expires (default: four raw caps).
-    text_cap: Option<u64>,
+    /// Retention's limits as the flags set them, before a saved policy (default text cap:
+    /// four raw caps).
+    retention: retention_policy::Policy,
     /// Whether administrators may have the daemon type into observed terminals, at first.
     allow_input: bool,
     /// What is recorded, at first.
@@ -2344,15 +2356,17 @@ struct Options {
 }
 
 impl Options {
-    fn from_args() -> anyhow::Result<Options> {
-        let mut args = std::env::args().skip(1);
+    fn from_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Options> {
+        let mut text_cap = None;
         let mut opts = Options {
             data_dir: PathBuf::from("/var/lib/ttx"),
             pin_dir: Some(PathBuf::from("/sys/fs/bpf/ttx")),
             relay_commands: live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
             indexer: indexer::default_binary(),
-            raw_cap: 20 << 30,
-            text_cap: None,
+            retention: retention_policy::Policy {
+                raw_cap: 20 << 30,
+                ..Default::default()
+            },
             allow_input: false,
             level: Level::Ptys,
             output_max: 256 << 10,
@@ -2404,7 +2418,7 @@ impl Options {
                         .context("--output-cap takes a size: 1G, 512M, or bytes")?;
                 }
                 "--text-cap" => {
-                    opts.text_cap = Some(
+                    text_cap = Some(
                         args.next()
                             .as_deref()
                             .and_then(retention::parse_size)
@@ -2412,7 +2426,7 @@ impl Options {
                     );
                 }
                 "--raw-cap" => {
-                    opts.raw_cap = args
+                    opts.retention.raw_cap = args
                         .next()
                         .as_deref()
                         .and_then(retention::parse_size)
@@ -2427,9 +2441,38 @@ impl Options {
                         .map(str::to_owned)
                         .collect();
                 }
-                other => anyhow::bail!("unknown argument {other}"),
+                // Each kind's own limits (`--shells-cap`, `--pipes-max-age`): zero is none.
+                flag => {
+                    let Some((kind, limit)) = flag
+                        .strip_prefix("--")
+                        .and_then(|f| f.split_once('-'))
+                        .and_then(|(name, limit)| {
+                            Some((Kind::ALL.into_iter().find(|k| k.name() == name)?, limit))
+                        })
+                    else {
+                        anyhow::bail!("unknown argument {flag}");
+                    };
+                    let value = args.next();
+                    let value = value.as_deref();
+                    match limit {
+                        "cap" => {
+                            opts.retention.kind_caps[kind as usize] =
+                                value.and_then(retention::parse_size).with_context(|| {
+                                    format!("{flag} takes a size: 5G, 512M, or bytes")
+                                })?;
+                        }
+                        "max-age" => {
+                            opts.retention.kind_max_ages[kind as usize] =
+                                value.and_then(ttx_log::parse_age).with_context(|| {
+                                    format!("{flag} takes an age: 30d, 12h, 90m, or seconds")
+                                })?;
+                        }
+                        _ => anyhow::bail!("unknown argument {flag}"),
+                    }
+                }
             }
         }
+        opts.retention.text_cap = text_cap.unwrap_or(opts.retention.raw_cap.saturating_mul(4));
         Ok(opts)
     }
 }
@@ -2771,6 +2814,46 @@ fn install_signals() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_kind_limits_are_read_from_flags_and_absent_ones_are_none() {
+        let parse = |args: &[&str]| Options::from_args(args.iter().map(|&a| a.to_owned()));
+        let opts = parse(&[
+            "--raw-cap",
+            "10G",
+            "--shells-cap",
+            "6G",
+            "--pipes-cap",
+            "0",
+            "--ptys-max-age",
+            "30d",
+            "--pipes-max-age",
+            "90m",
+            "--relay-commands",
+            "tmux,,screen",
+        ])
+        .expect("flags");
+        assert_eq!(opts.relay_commands, ["tmux", "screen"]);
+        assert_eq!(
+            opts.retention,
+            retention_policy::Policy {
+                raw_cap: 10 << 30,
+                text_cap: 40 << 30,
+                kind_caps: [0, 0, 6 << 30],
+                kind_max_ages: [90 * 60, 30 * 86400, 0],
+            }
+        );
+        assert_eq!(parse(&[]).expect("defaults").retention.kind_caps, [0; 3]);
+        for wrong in [
+            &["--shells-cap"][..],
+            &["--ptys-cap", "lots"],
+            &["--pipes-max-age", "1w"],
+            &["--files-cap", "1G"],
+            &["--shells-size", "1G"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+    }
 
     #[test]
     fn the_recording_store_requires_a_private_root_directory() {

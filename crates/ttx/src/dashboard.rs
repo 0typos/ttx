@@ -1433,6 +1433,18 @@ async fn retention(Json(form): Json<Value>) -> Reply {
         expected_text_cap_bytes: bytes("expected_text_cap_bytes")?,
         raw_cap_bytes: bytes("raw_cap_bytes")?,
         text_cap_bytes: bytes("text_cap_bytes")?,
+        expected_shells_cap_bytes: bytes("expected_shells_cap_bytes")?,
+        expected_ptys_cap_bytes: bytes("expected_ptys_cap_bytes")?,
+        expected_pipes_cap_bytes: bytes("expected_pipes_cap_bytes")?,
+        expected_shells_max_age_secs: bytes("expected_shells_max_age_secs")?,
+        expected_ptys_max_age_secs: bytes("expected_ptys_max_age_secs")?,
+        expected_pipes_max_age_secs: bytes("expected_pipes_max_age_secs")?,
+        shells_cap_bytes: bytes("shells_cap_bytes")?,
+        ptys_cap_bytes: bytes("ptys_cap_bytes")?,
+        pipes_cap_bytes: bytes("pipes_cap_bytes")?,
+        shells_max_age_secs: bytes("shells_max_age_secs")?,
+        ptys_max_age_secs: bytes("ptys_max_age_secs")?,
+        pipes_max_age_secs: bytes("pipes_max_age_secs")?,
         confirm_lower_caps: form["confirm_lower_caps"].as_bool().unwrap_or(false),
     };
     let mut daemon = daemon().await?;
