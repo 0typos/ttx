@@ -81,7 +81,7 @@ mapfile -t paths </tmp/pipes
 gaps=$(gapcheck "${paths[@]}")
 echo "$gaps"
 [[ "$byte_drops $meta_drops $lost_bytes" == "0 0 0" ]] || fail "terminal capture lost data: $byte_drops $meta_drops $lost_bytes"
-[[ "$packet_paths" == 20 ]] || fail "$packet_paths of 20 pipe recordings"
+[[ "$packet_paths" == 20 ]] || { cat /tmp/daemon.err; ls /var/lib/ttx/runs/*/ | wc -l; fail "$packet_paths of 20 pipe recordings"; }
 [[ "$gaps" =~ bytes=[1-9][0-9]*\ destinations=20\ clean_ends=[1-9] ]] || fail "pipe gaps: $gaps"
 grep -qF TTX-GUEST-POLL-EINTR /tmp/daemon.err || fail "the interrupted ring poll was not exercised"
 grep -qF TTX-MIX-WRITER-STALL /tmp/daemon.err || fail "the stalled archive write was not exercised"
