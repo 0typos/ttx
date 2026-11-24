@@ -708,6 +708,13 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
             },
             _ = ticks.tick() => {}
         }
+        let current = state.command_epoch.load(Ordering::Relaxed);
+        status = (status + 1) % 10;
+        let changed = epoch != current && Instant::now() >= history_ready;
+        if !changed && status != 1 {
+            continue;
+        }
+        // Asked only when something is to be sent: it reads the session's file.
         let Some(scope) = state.scope(secret.as_bytes()) else {
             let _ = send_event(
                 &mut socket,
@@ -719,12 +726,6 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
             .await;
             break;
         };
-        let current = state.command_epoch.load(Ordering::Relaxed);
-        status = (status + 1) % 10;
-        let changed = epoch != current && Instant::now() >= history_ready;
-        if !changed && status != 1 {
-            continue;
-        }
         let include_history = changed || Instant::now() >= history_at;
         if include_history {
             history_at = Instant::now() + Duration::from_secs(10);

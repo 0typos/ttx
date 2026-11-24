@@ -255,6 +255,11 @@ struct OwnersCache {
 static OWNERS: LazyLock<Mutex<OwnersCache>> = LazyLock::new(Default::default);
 
 fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
+    // Held across the walk: sizes read before another caller advanced the cache would
+    // pass for shrunken segments and have them read again from the start.
+    let mut cache = OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut segs: Vec<(PathBuf, u64)> = Vec::new();
     let mut stack = vec![data.join("host")];
     while let Some(d) = stack.pop() {
@@ -268,9 +273,6 @@ fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
         }
     }
     segs.sort();
-    let mut cache = OWNERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = cache.read.len();
     cache
         .read
@@ -1607,12 +1609,15 @@ impl Ttxd for Service {
                 .ok_or_else(|| Status::permission_denied("the caller has gone"))?,
         };
         let req = request.into_inner();
-        let bit = req
-            .bit
-            .chars()
-            .next()
-            .ok_or_else(|| Status::invalid_argument("which bit"))?;
-        let grants = self.grants()?;
+        let mut bits = req.bit.chars();
+        let (Some(bit), None) = (bits.next(), bits.next()) else {
+            return Err(Status::invalid_argument("which bit: one of them"));
+        };
+        // Read only: locked without the guard that saves the grants when it goes.
+        let grants = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?;
         let now = now_unix_ns();
         let g = grants
             .check(&req.token, bit, me, uid, now)
@@ -2755,12 +2760,15 @@ fn open_slave(pids: &[u32], index: i32) -> Option<OwnedFd> {
                     && libc::major(meta.rdev()) == 136
                     && libc::minor(meta.rdev()) == minor
             });
+            if !slave {
+                continue;
+            }
             // SAFETY: statfs is plain data, filled through a valid pointer.
             let mut mount: libc::statfs = unsafe { std::mem::zeroed() };
             // SAFETY: as above, on a descriptor held open here.
             let devpts = unsafe { libc::fstatfs(held.as_raw_fd(), &raw mut mount) } == 0
                 && mount.f_type == libc::DEVPTS_SUPER_MAGIC;
-            if !(slave && devpts) {
+            if !devpts {
                 continue;
             }
             // Never our controlling terminal, and never a wait for the other end.
