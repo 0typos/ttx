@@ -489,7 +489,10 @@ pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
             }
             let iov = (vec + i * 16) as usize as *const u64;
             let base = unsafe { bpf_probe_read_user(iov) }.unwrap_or(0);
-            let len = unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }.unwrap_or(0);
+            // Where the later buffers fall is unknown without this one's length: lost.
+            let Ok(len) = (unsafe { bpf_probe_read_user(iov.wrapping_add(1)) }) else {
+                break;
+            };
             let written = len.min(left);
             let take = written.min(LARGE as u64);
             if base != 0
@@ -576,13 +579,15 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
             } else {
                 SLOW_SHIFT
             };
-            let tokens = ((*budget).tokens + (now.saturating_sub((*budget).last_ns) >> shift))
-                .min(OUT_BURST);
+            // Whole tokens only: the time short of the next one stays on the clock, or a
+            // destination written faster than a token comes would never earn one.
+            let earned = now.saturating_sub((*budget).last_ns) >> shift;
+            let tokens = ((*budget).tokens + earned).min(OUT_BURST);
             let n = ret
                 .min(tokens)
                 .min(OUT_CHUNKS as u64 * LARGE as u64)
                 .min(OUT_CEILING.saturating_sub((*budget).sent));
-            (*budget).last_ns = now.max((*budget).last_ns);
+            (*budget).last_ns += earned << shift;
             (*budget).tokens = tokens - n;
             (*budget).sent += n;
             unlock(busy);
@@ -1538,8 +1543,21 @@ unsafe fn fill_group_exit(slot: *mut MetaEvent, tgid: u32, leader_exiting: bool)
     // SAFETY: the caller owns the initialized ring slot. Probe helpers check kernel addresses.
     unsafe {
         (*slot).pid = tgid;
+        if (*slot).ret != 0 {
+            // A private process's exit only retires its number: nothing else of it leaves.
+            // Volatile, to keep LLVM from lowering the run to memset on BPF.
+            (&raw mut (*slot).exit_code).write_volatile(0);
+            (&raw mut (*slot).ppid).write_volatile(0);
+            (&raw mut (*slot).pgid).write_volatile(0);
+            (&raw mut (*slot).sid).write_volatile(0);
+            (&raw mut (*slot).tty_index).write_volatile(-1);
+            (&raw mut (*slot).tty_ptr).write_volatile(0);
+            (&raw mut (*slot).uid).write_volatile(u32::MAX);
+            (&raw mut (*slot).gid).write_volatile(u32::MAX);
+            return;
+        }
         (*slot).exit_code = status;
-        if !leader_exiting && (*slot).ret == 0 {
+        if !leader_exiting {
             let comm = leader.wrapping_add(off(&OFF_TASK_COMM));
             let _ = bpf_probe_read_kernel_buf(comm, &mut (*slot).comm);
             let cred = kread(leader, off(&OFF_TASK_REAL_CRED), 0u64) as usize as *const u8;
