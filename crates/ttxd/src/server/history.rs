@@ -16,7 +16,7 @@ use crate::labels::Labels;
 
 use super::{
     RecordingKey, allowed_keys, canonical_id, canonical_uid, history_child, owners_cached,
-    resolve_store_hit,
+    resolve_store_hit, retain_recordings,
 };
 
 /// The recordings a history request may read.
@@ -80,6 +80,11 @@ pub(super) fn search_child(
     let mut keys = scope.keys(data);
     let requires_root = keys.is_some();
     restrict_recording(data, &mut keys, recording)?;
+    if let Some(filters) = filters.as_ref().filter(|f| f.on_recordings()) {
+        let mut kept = keys.unwrap_or_else(|| live_recording_keys(data));
+        retain_recordings(data, &mut kept, filters);
+        keys = Some(kept);
+    }
     if keys.as_ref().is_some_and(Vec::is_empty) {
         return Ok(SearchStoreReply {
             filters_applied: filtered,
@@ -148,6 +153,9 @@ pub(super) fn commands_child(
     let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
     if req.terminals_only && req.recording.is_none() {
         keys.retain(|key| !key.starts_with("runs/"));
+    }
+    if let Some(filters) = req.filters.as_ref().filter(|f| f.on_recordings()) {
+        retain_recordings(data, &mut keys, filters);
     }
     let limit = req.limit.clamp(1, 250);
     if req.recordings_only {
@@ -785,6 +793,27 @@ exec /bin/cat "$index/reply"
             ListStoreCommandsRequest {
                 filters: Some(CommandFilters {
                     directory: Some(String::new()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                filters: Some(CommandFilters {
+                    kinds: vec!["files".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                filters: Some(CommandFilters {
+                    commands: vec![String::new()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ListStoreCommandsRequest {
+                filters: Some(CommandFilters {
+                    older_than_secs: Some(0),
                     ..Default::default()
                 }),
                 ..Default::default()

@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
+    Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params,
 };
 use ttx_id::Id;
 use ttx_model::{Command, Coord, OutputBounds, RULE_VERSION, Submission};
@@ -239,9 +239,27 @@ pub struct CommandFilters<'a> {
     pub since: Option<i64>,
     pub before: Option<i64>,
     pub min_duration: Option<i64>,
+    /// GLOB patterns one of which the text, blanks around it ignored, matches; none: any text.
+    pub commands: &'a [String],
 }
 
-/// Shared predicates for command rows and hits attributed to a command.
+impl CommandFilters<'_> {
+    /// The named parameters of `COMMAND_FILTERS`; the patterns go in `temp.patterns`.
+    fn params(&self) -> [(&'static str, &dyn ToSql); 6] {
+        [
+            (":exit", &self.exit),
+            (":directory", &self.directory),
+            (":principal", &self.principal),
+            (":since", &self.since),
+            (":before", &self.before),
+            (":min_duration", &self.min_duration),
+        ]
+    }
+}
+
+/// Shared predicates for command rows and hits attributed to a command, `cmd`. A field it
+/// lacks (NULL) never passes. Text that strings commands together or redirects matches no
+/// pattern: `ls*` must not take `ls; rm -rf x`.
 const COMMAND_FILTERS: &str = "
     AND (:exit IS NULL OR cmd.exit = :exit)
     AND (:directory IS NULL OR cmd.cwd = :directory)
@@ -249,7 +267,12 @@ const COMMAND_FILTERS: &str = "
     AND (:since IS NULL OR cmd.start_ns >= :since)
     AND (:before IS NULL OR cmd.start_ns < :before)
     AND (:min_duration IS NULL OR
-         (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))";
+         (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))
+    AND (NOT EXISTS (SELECT 1 FROM temp.patterns) OR
+         (EXISTS (SELECT 1 FROM temp.patterns
+                   WHERE trim(cmd.text, ' ' || char(9)) GLOB pattern)
+          AND NOT (cmd.text GLOB '*[;&|`<>]*' OR instr(cmd.text, '$(') > 0
+                   OR instr(cmd.text, char(10)) > 0)))";
 
 /// A stored submission, as `ttx index submissions` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -800,34 +823,25 @@ impl Index {
     }
 
     /// For each authorized recording the index has taken in: what it took in (its source),
-    /// whether it holds any command, and whether every command's text (blanks around it
-    /// ignored) matches one of the GLOB `patterns`. A command with no text, or whose text
-    /// strings commands together or redirects (`;` `&` `|` `` ` `` `<` `>` `$(` or a new
-    /// line), matches none. One the index has not taken in is left out.
+    /// whether it holds any command, and whether every command passes `filters` (a field
+    /// a command lacks fails it). Only these verdicts leave the sandbox. One the index has
+    /// not taken in is left out.
     pub fn command_matches(
         &self,
         keys: &[String],
-        patterns: &[String],
+        filters: &CommandFilters<'_>,
     ) -> Result<Vec<(String, String, bool, bool)>, Error> {
         self.allow_keys(keys)?;
-        let matching = if patterns.is_empty() {
-            "0".to_owned()
-        } else {
-            (1..=patterns.len())
-                .map(|i| format!("trim(c.text, ' ' || char(9)) GLOB ?{i}"))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        };
+        self.set_patterns(filters.commands)?;
+        // NOT COALESCE: a predicate that is NULL (a field the command lacks) fails it.
         let mut stmt = self.conn.prepare(&format!(
             "SELECT i.terminal, i.source,
-               EXISTS (SELECT 1 FROM commands c WHERE c.terminal = i.terminal),
-               NOT EXISTS (SELECT 1 FROM commands c WHERE c.terminal = i.terminal
-                 AND NOT COALESCE(({matching})
-                   AND NOT (c.text GLOB '*[;&|`<>]*' OR instr(c.text, '$(') > 0
-                            OR instr(c.text, char(10)) > 0), 0))
+               EXISTS (SELECT 1 FROM commands cmd WHERE cmd.terminal = i.terminal),
+               NOT EXISTS (SELECT 1 FROM commands cmd WHERE cmd.terminal = i.terminal
+                 AND NOT COALESCE((1 {COMMAND_FILTERS}), 0))
              FROM ingested i WHERE i.terminal IN (SELECT key FROM temp.allowed)"
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(patterns), |r| {
+        let rows = stmt.query_map(filters.params().as_slice(), |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -873,37 +887,36 @@ impl Index {
                {filter}
              ORDER BY start_ns DESC, id DESC LIMIT :limit"
         );
+        self.set_patterns(metadata.commands)?;
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            named_params! {
-                ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
-                ":text": text, ":id": id, ":exit": metadata.exit,
-                ":directory": metadata.directory, ":principal": metadata.principal,
-                ":since": metadata.since, ":before": metadata.before,
-                ":min_duration": metadata.min_duration,
-                ":page_ns": page_before.map(|p| p.0),
-                ":page_id": page_before.map(|p| p.1),
-            },
-            |r| {
-                Ok(CommandRow {
-                    id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
-                    terminal: r.get(0)?,
-                    start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                    end_ns: r
-                        .get::<_, Option<i64>>(2)?
-                        .map(|n| u64::try_from(n).unwrap_or(0)),
-                    text: r.get(3)?,
-                    exit: r.get(4)?,
-                    cwd: r.get(5)?,
-                    method: r.get(6)?,
-                    principal: r.get(8)?,
-                    pid: r.get(9)?,
-                    ppid: r.get(10)?,
-                    stdio: r.get(11)?,
-                    cid: r.get::<_, Option<i64>>(12)?.map(|cid| cid as u64),
-                })
-            },
-        )?;
+        let (limit, page_ns, page_id) = (
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            page_before.map(|p| p.0),
+            page_before.map(|p| p.1),
+        );
+        let mut params = metadata.params().to_vec();
+        params.extend_from_slice(named_params! {
+            ":limit": limit, ":text": text, ":id": id, ":page_ns": page_ns, ":page_id": page_id,
+        });
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            Ok(CommandRow {
+                id: r.get::<_, Vec<u8>>(7)?.try_into().unwrap_or([0; 16]),
+                terminal: r.get(0)?,
+                start_ns: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                end_ns: r
+                    .get::<_, Option<i64>>(2)?
+                    .map(|n| u64::try_from(n).unwrap_or(0)),
+                text: r.get(3)?,
+                exit: r.get(4)?,
+                cwd: r.get(5)?,
+                method: r.get(6)?,
+                principal: r.get(8)?,
+                pid: r.get(9)?,
+                ppid: r.get(10)?,
+                stdio: r.get(11)?,
+                cid: r.get::<_, Option<i64>>(12)?.map(|cid| cid as u64),
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -1031,16 +1044,25 @@ impl Index {
 
     /// Set the recording allowlist for a scoped query.
     fn allow_keys(&self, keys: &[String]) -> Result<(), Error> {
-        self.conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS allowed(key TEXT PRIMARY KEY); DELETE FROM temp.allowed;",
-        )?;
-        {
-            let mut insert = self
-                .conn
-                .prepare("INSERT OR IGNORE INTO temp.allowed(key) VALUES (?1)")?;
-            for k in keys {
-                insert.execute([k])?;
-            }
+        self.fill_temp("allowed", "key", keys)
+    }
+
+    /// Set the GLOB patterns `COMMAND_FILTERS` matches command text against; none: any text.
+    fn set_patterns(&self, patterns: &[String]) -> Result<(), Error> {
+        self.fill_temp("patterns", "pattern", patterns)
+    }
+
+    /// Replace the rows of the one-column temporary `table` with `values`.
+    fn fill_temp(&self, table: &str, column: &str, values: &[String]) -> Result<(), Error> {
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE IF NOT EXISTS {table}({column} TEXT PRIMARY KEY);
+             DELETE FROM temp.{table};"
+        ))?;
+        let mut insert = self.conn.prepare(&format!(
+            "INSERT OR IGNORE INTO temp.{table}({column}) VALUES (?1)"
+        ))?;
+        for v in values {
+            insert.execute([v])?;
         }
         Ok(())
     }
@@ -1086,43 +1108,39 @@ impl Index {
              ORDER BY r.last_unix_ns DESC
              LIMIT :limit"
         );
+        self.set_patterns(metadata.commands)?;
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            named_params! {
-                ":query": query, ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
-                ":exact": exact,
-                ":exit": metadata.exit, ":directory": metadata.directory,
-                ":principal": metadata.principal, ":since": metadata.since,
-                ":before": metadata.before, ":min_duration": metadata.min_duration,
-            },
-            |r| {
-                let hash: Vec<u8> = r.get(5)?;
-                Ok(Hit {
-                    seen: Seen {
-                        terminal: r.get(0)?,
-                        kind: r.get(1)?,
-                        first_unix_ns: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
-                        last_unix_ns: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
-                        from: match (r.get::<_, Option<Vec<u8>>>(6)?, r.get::<_, Option<i64>>(7)?) {
-                            (Some(s), Some(o)) => s
-                                .try_into()
-                                .ok()
-                                .map(|s: [u8; 16]| (s, u64::try_from(o).unwrap_or(0))),
-                            _ => None,
-                        },
-                        to: None,
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut params = metadata.params().to_vec();
+        params
+            .extend_from_slice(named_params! { ":query": query, ":limit": limit, ":exact": exact });
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            let hash: Vec<u8> = r.get(5)?;
+            Ok(Hit {
+                seen: Seen {
+                    terminal: r.get(0)?,
+                    kind: r.get(1)?,
+                    first_unix_ns: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    last_unix_ns: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    from: match (r.get::<_, Option<Vec<u8>>>(6)?, r.get::<_, Option<i64>>(7)?) {
+                        (Some(s), Some(o)) => s
+                            .try_into()
+                            .ok()
+                            .map(|s: [u8; 16]| (s, u64::try_from(o).unwrap_or(0))),
+                        _ => None,
                     },
-                    snippet: r.get(4)?,
-                    hash: hash.try_into().unwrap_or([0; 32]),
-                    command: r.get(8)?,
-                    cwd: r.get(9)?,
-                    attribution: r.get(10)?,
-                    replay_end: r
-                        .get::<_, Option<Vec<u8>>>(11)?
-                        .and_then(|bytes| bytes.try_into().ok()),
-                })
-            },
-        )?;
+                    to: None,
+                },
+                snippet: r.get(4)?,
+                hash: hash.try_into().unwrap_or([0; 32]),
+                command: r.get(8)?,
+                cwd: r.get(9)?,
+                attribution: r.get(10)?,
+                replay_end: r
+                    .get::<_, Option<Vec<u8>>>(11)?
+                    .and_then(|bytes| bytes.try_into().ok()),
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
@@ -1435,6 +1453,18 @@ mod tests {
             .search_filtered("witness", Some(&["peer".into()]), 1, &filters)
             .expect("another recording");
         assert!(peer.is_empty());
+        // A pattern keeps hits whose command's text matches it, and only exact ones.
+        for (pattern, hits) in [("cargo *", 1), ("ls*", 0)] {
+            let commands = [pattern.to_owned()];
+            let by_text = CommandFilters {
+                commands: &commands,
+                ..Default::default()
+            };
+            let found = idx
+                .search_filtered("witness", Some(&["a".into()]), 10, &by_text)
+                .expect("search by command text");
+            assert_eq!(found.len(), hits, "{pattern}");
+        }
         let covered = idx.search("covered", 10).expect("covered interval");
         assert_eq!(covered[0].command.as_deref(), Some("cargo build"));
         let other = idx.search("different", 10).expect("different start frame");
@@ -1506,8 +1536,12 @@ mod tests {
         let keys = ["mine".into(), "empty".into(), "none".into()];
         let verdicts = |patterns: &[&str]| {
             let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            let filters = CommandFilters {
+                commands: &patterns,
+                ..Default::default()
+            };
             let mut found: Vec<(String, bool, bool)> = idx
-                .command_matches(&keys, &patterns)
+                .command_matches(&keys, &filters)
                 .expect("matches")
                 .into_iter()
                 .map(|(key, source, any, all)| {
@@ -1523,7 +1557,11 @@ mod tests {
             [("empty".into(), false, true), ("mine".into(), true, true)]
         );
         assert_eq!(verdicts(&["ls*"])[1], ("mine".into(), true, false));
-        assert_eq!(verdicts(&[])[1], ("mine".into(), true, false));
+        assert_eq!(
+            verdicts(&[])[1],
+            ("mine".into(), true, true),
+            "nothing asked"
+        );
     }
 
     #[test]
@@ -1646,6 +1684,7 @@ mod tests {
             since: Some(10),
             before: Some(16),
             min_duration: Some(10),
+            commands: &[],
         };
         let rows = idx
             .filter_commands_in(&["mine".into()], 1, "make", None, &filters)
@@ -2143,8 +2182,13 @@ mod tests {
         ]
         .map(str::to_owned)
         .to_vec();
+        let patterns = ["ls*".to_owned()];
+        let filters = CommandFilters {
+            commands: &patterns,
+            ..Default::default()
+        };
         let all: Vec<(String, bool)> = idx
-            .command_matches(&keys, &["ls*".into()])
+            .command_matches(&keys, &filters)
             .expect("matches")
             .into_iter()
             .map(|(key, _, _, all)| (key, all))
@@ -2153,5 +2197,172 @@ mod tests {
         for (key, all) in all {
             assert_eq!(all, key == "plain", "{key}");
         }
+    }
+
+    #[test]
+    fn every_command_filter_holds_a_recording_to_each_of_its_commands() {
+        use ttx_id::Id;
+        use ttx_model::{Coord, Method};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
+        let full = Command {
+            id: Id::from_u128(1),
+            start: Coord {
+                segment: Id::from_u128(1),
+                offset: 24,
+                byte: 0,
+            },
+            start_ns: 100,
+            end_ns: Some(1100),
+            output: None,
+            text: Some("ls -la".into()),
+            exit: Some(0),
+            cwd: Some("/src".into()),
+            method: Method::Osc133,
+            submission: None,
+            principal: Some("tester".into()),
+            pid: None,
+            ppid: None,
+            stdio: None,
+            cid: None,
+        };
+        // Every field a filter reads is missing: it passes none of them.
+        let bare = Command {
+            id: Id::from_u128(2),
+            end_ns: None,
+            text: None,
+            exit: None,
+            cwd: None,
+            principal: None,
+            ..full.clone()
+        };
+        for (key, command) in [("full", full), ("bare", bare)] {
+            idx.replace(
+                key,
+                "segment",
+                &Derived {
+                    commands: vec![command],
+                    ..Default::default()
+                },
+            )
+            .expect("record a command");
+        }
+        let keys = ["full".to_owned(), "bare".to_owned()];
+        let (ls, cd) = (["ls*".to_owned()], ["cd*".to_owned()]);
+        let verdict = |filters: CommandFilters<'_>| {
+            let mut found: Vec<(String, bool)> = idx
+                .command_matches(&keys, &filters)
+                .expect("matches")
+                .into_iter()
+                .map(|(key, _, _, all)| (key, all))
+                .collect();
+            found.sort();
+            (found[1].1, found[0].1)
+        };
+        let none = CommandFilters::default;
+        for (name, passing, failing, bare) in [
+            (
+                "exit",
+                CommandFilters {
+                    exit: Some(0),
+                    ..none()
+                },
+                CommandFilters {
+                    exit: Some(1),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                "directory",
+                CommandFilters {
+                    directory: Some("/src"),
+                    ..none()
+                },
+                CommandFilters {
+                    directory: Some("/tmp"),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                "principal",
+                CommandFilters {
+                    principal: Some("tester"),
+                    ..none()
+                },
+                CommandFilters {
+                    principal: Some("other"),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                "since",
+                CommandFilters {
+                    since: Some(100),
+                    ..none()
+                },
+                CommandFilters {
+                    since: Some(101),
+                    ..none()
+                },
+                true,
+            ),
+            (
+                "before",
+                CommandFilters {
+                    before: Some(101),
+                    ..none()
+                },
+                CommandFilters {
+                    before: Some(100),
+                    ..none()
+                },
+                true,
+            ),
+            (
+                "min duration",
+                CommandFilters {
+                    min_duration: Some(1000),
+                    ..none()
+                },
+                CommandFilters {
+                    min_duration: Some(1001),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                "command",
+                CommandFilters {
+                    commands: &ls,
+                    ..none()
+                },
+                CommandFilters {
+                    commands: &cd,
+                    ..none()
+                },
+                false,
+            ),
+        ] {
+            // (full, bare): a field the bare one lacks never passes; every command starts.
+            assert_eq!(verdict(passing), (true, bare), "{name} passing");
+            assert_eq!(verdict(failing), (false, false), "{name} failing");
+        }
+        // Together: every one must hold.
+        let together = CommandFilters {
+            exit: Some(0),
+            commands: &ls,
+            ..none()
+        };
+        assert_eq!(verdict(together), (true, false));
+        let one_off = CommandFilters {
+            exit: Some(0),
+            commands: &cd,
+            ..none()
+        };
+        assert_eq!(verdict(one_off), (false, false));
     }
 }

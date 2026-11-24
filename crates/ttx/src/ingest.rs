@@ -109,7 +109,7 @@ pub struct SearchArgs {
     /// With --store: only this recording.
     #[arg(long, value_name = "KEY", requires = "store")]
     pub recording: Option<String>,
-    /// With --store: command metadata filters.
+    /// With --store: which recordings and commands to search.
     #[command(flatten)]
     pub filters: Filters,
     /// Labelled text rather than JSON.
@@ -120,37 +120,51 @@ pub struct SearchArgs {
     pub query: Vec<String>,
 }
 
-/// Command metadata filters, shared by `ttx search --store` and `ttx index commands --store`.
+/// Which recordings and commands to take, shared by `ttx search --store`, `ttx index commands
+/// --store` and `ttx store prune`. Search and listing keep the commands that pass; pruning
+/// takes a recording whose every command does. A command lacking a field never passes it.
 #[derive(clap::Args, Debug)]
 pub struct Filters {
+    /// Only recordings of this kind; repeat for more: pipes (commands without a terminal),
+    /// ptys (observed terminals), shells (`ttx shell`). Default: every kind.
+    #[arg(long, value_parser = ["pipes", "ptys", "shells"])]
+    pub kind: Vec<String>,
+    /// Only recordings last written longer ago than this: 90s, 10m, 1h, 2d, or seconds.
+    #[arg(long, value_name = "AGE", value_parser = crate::grant::period)]
+    pub older_than: Option<u32>,
+    /// Only recordings holding less than this: 512, 4K, 1M, or bytes.
+    #[arg(long, value_name = "SIZE", value_parser = crate::client::size)]
+    pub smaller_than: Option<u64>,
+    /// Commands whose text matches one of these patterns (`ls*`, `cd *`, `git status*`, as a
+    /// shell matches names), never one that strings commands together or redirects; repeat
+    /// for more.
+    #[arg(long, value_name = "PATTERN")]
+    pub command: Vec<String>,
     /// Commands that exited with this code.
-    #[arg(
-        long,
-        value_name = "CODE",
-        requires = "store",
-        allow_hyphen_values = true
-    )]
+    #[arg(long, value_name = "CODE", allow_hyphen_values = true)]
     pub exit: Option<i32>,
     /// Commands run in this directory.
-    #[arg(long, value_name = "PATH", requires = "store")]
+    #[arg(long, value_name = "PATH")]
     pub directory: Option<String>,
     /// Commands attributed to this principal.
-    #[arg(long, value_name = "NAME", requires = "store")]
+    #[arg(long, value_name = "NAME")]
     pub principal: Option<String>,
-    /// Commands that started at or after this time.
-    #[arg(long, value_name = "UNIX_SECONDS", requires = "store")]
+    /// Commands that started at or after this time: Unix seconds, or an age (2h, 7d) for
+    /// that long ago.
+    #[arg(long, value_name = "WHEN", value_parser = instant)]
     pub since: Option<u64>,
-    /// Commands that started before this time.
-    #[arg(long, value_name = "UNIX_SECONDS", requires = "store")]
+    /// Commands that started before this time: Unix seconds, or an age (2h, 7d) for that
+    /// long ago.
+    #[arg(long, value_name = "WHEN", value_parser = instant)]
     pub before: Option<u64>,
     /// Commands that ran at least this long.
-    #[arg(long, value_name = "MILLISECONDS", requires = "store")]
+    #[arg(long, value_name = "MILLISECONDS")]
     pub min_duration_ms: Option<u64>,
 }
 
 impl Filters {
     /// The request's filters, validated; none when nothing is filtered.
-    fn active(self) -> anyhow::Result<Option<ttx_api::v1::CommandFilters>> {
+    pub(crate) fn active(self) -> anyhow::Result<Option<ttx_api::v1::CommandFilters>> {
         active_filters(ttx_api::v1::CommandFilters {
             exit: self.exit,
             directory: self.directory,
@@ -158,8 +172,24 @@ impl Filters {
             since_unix_ns: scaled_nanos(self.since, 1_000_000_000, "--since")?,
             before_unix_ns: scaled_nanos(self.before, 1_000_000_000, "--before")?,
             min_duration_ns: scaled_nanos(self.min_duration_ms, 1_000_000, "--min-duration-ms")?,
+            commands: self.command,
+            kinds: self.kind,
+            older_than_secs: self.older_than.map(u64::from),
+            smaller_than_bytes: self.smaller_than,
         })
     }
+}
+
+/// A moment in Unix seconds: a number of them, or an age (`2h`, `7d`) meaning that long ago.
+fn instant(s: &str) -> Result<u64, String> {
+    if let Ok(secs) = s.parse() {
+        return Ok(secs);
+    }
+    let age = ttx_log::parse_age(s).ok_or("takes Unix seconds, or an age: 90s, 10m, 2h, 7d")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(now.saturating_sub(age))
 }
 
 /// Search either index and print the shared result format.
@@ -176,7 +206,7 @@ pub fn search(args: SearchArgs) -> anyhow::Result<()> {
     // clap drops `requires = "store"` once `--db` conflicts with `--store`.
     anyhow::ensure!(
         store || (recording.is_none() && filters.is_none()),
-        "--recording and metadata filters need --store"
+        "--recording and filters need --store"
     );
     let args = query.as_slice();
     let hits = if store {
@@ -430,7 +460,7 @@ pub struct CommandsArgs {
     /// With --store: JSON records.
     #[arg(long, requires = "store")]
     pub json: bool,
-    /// With --store: command metadata filters.
+    /// With --store: which recordings and commands to list.
     #[command(flatten)]
     pub filters: Filters,
 }
@@ -447,7 +477,7 @@ pub fn commands(args: CommandsArgs) -> anyhow::Result<()> {
             && args.id.is_none()
             && !args.json
             && args.filters.active()?.is_none(),
-        "--recording, --match, --id, --json and metadata filters need --store"
+        "--recording, --match, --id, --json and filters need --store"
     );
     print_commands(&open(&db_or_default(args.db)?)?.commands(50)?, false)
 }
@@ -1107,6 +1137,7 @@ fn index_filters(
             since: f.since_unix_ns.map(i64::try_from).transpose()?,
             before: f.before_unix_ns.map(i64::try_from).transpose()?,
             min_duration: f.min_duration_ns.map(i64::try_from).transpose()?,
+            commands: &f.commands,
         };
     }
     Ok(filters)
@@ -1118,7 +1149,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     let (idx, req) = history_request(args)?;
     if req.matches {
         let matches = idx
-            .command_matches(&req.keys, &req.patterns)?
+            .command_matches(&req.keys, &index_filters(req.filters.as_ref())?)?
             .into_iter()
             .map(|(key, source, any, all_match)| ttx_api::v1::CommandMatch {
                 key,

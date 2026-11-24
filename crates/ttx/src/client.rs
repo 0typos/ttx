@@ -641,24 +641,14 @@ fn bury_spool(id: &str) -> anyhow::Result<bool> {
     Ok(owned)
 }
 
-/// `ttx store prune`'s arguments.
+/// `ttx store prune`'s arguments: an age, and the filters search takes. With a command
+/// filter, a recording goes only if it holds a command and every one passes.
 #[derive(clap::Args, Debug)]
+#[command(mut_arg("older_than", |a| a.required(true)))]
 pub struct PruneArgs {
-    /// Recordings last written longer ago than this: 90s, 10m, 1h, 2d, or seconds.
-    #[arg(long, value_name = "AGE", value_parser = crate::grant::period)]
-    pub older_than: u32,
-    /// Only this kind; repeat for more: pipes (commands without a terminal), ptys (observed
-    /// terminals), shells (`ttx shell`). Default: every kind.
-    #[arg(long, value_parser = ["pipes", "ptys", "shells"])]
-    pub kind: Vec<String>,
-    /// Only recordings holding less than this: 512, 4K, 1M, or bytes.
-    #[arg(long, value_name = "SIZE", value_parser = size)]
-    pub smaller_than: Option<u64>,
-    /// Only recordings whose every command matches one of these patterns (`ls*`, `cd *`,
-    /// `git status*`, as a shell matches names); repeat for more.
-    #[arg(long = "only-commands", value_name = "PATTERN")]
-    pub only_commands: Vec<String>,
-    /// Recordings with no commands at all; with --only-commands, those too.
+    #[command(flatten)]
+    pub filters: crate::ingest::Filters,
+    /// Recordings with no commands at all; with command filters, those too.
     #[arg(long)]
     pub no_commands: bool,
     /// Delete them; without it, only list what would go.
@@ -667,7 +657,7 @@ pub struct PruneArgs {
 }
 
 /// A size that is some bytes.
-fn size(s: &str) -> Result<u64, String> {
+pub(crate) fn size(s: &str) -> Result<u64, String> {
     ttx_log::parse_size(s)
         .filter(|&n| n > 0)
         .ok_or_else(|| "takes 512, 4K, 1M, or bytes, more than none".to_owned())
@@ -677,12 +667,9 @@ fn size(s: &str) -> Result<u64, String> {
 /// everyone's), listed, or deleted with `--yes` as the daemon streams each one back.
 pub fn prune(args: PruneArgs) -> anyhow::Result<()> {
     let request = ttx_api::v1::PruneRecordingsRequest {
-        older_than_secs: u64::from(args.older_than),
-        kinds: args.kind,
         delete: args.yes,
-        smaller_than_bytes: args.smaller_than,
-        only_commands: args.only_commands,
         no_commands: args.no_commands,
+        filters: args.filters.active()?,
     };
     let mut report = Pruning::new(args.yes);
     let streamed = with_daemon(async |mut c| {
