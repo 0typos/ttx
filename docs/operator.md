@@ -146,6 +146,8 @@ are reported as `null`.
 | `--data-dir DIR` | `/var/lib/ttx` | Root-only recording store and index location |
 | `--raw-cap SIZE` | `20G` | Recorded terminal bytes and their segment indexes |
 | `--text-cap SIZE` | Four times the raw cap | Derived-text archive and its segment indexes |
+| `--shells-cap`, `--ptys-cap`, `--pipes-cap SIZE` | None | Each kind's share of the raw cap |
+| `--shells-max-age`, `--ptys-max-age`, `--pipes-max-age AGE` | None | How long after its last write a segment of that kind is kept |
 | `--pin-dir DIR` / `--no-pin` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
 | `--indexer TTX` / `--no-indexer` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
 | `--relay-commands A,B` | Built-in remote-client list | Commands considered possible relays to another terminal |
@@ -156,6 +158,26 @@ segments, the SQLite index, host process logs, and recent writes can make
 actual disk usage higher. Above 125% of the raw target, the daemon can
 expire eligible raw segments before their text is indexed. Lowering a
 target may permanently remove old history or replay data.
+
+Raw recordings come in three kinds. Shells are `ttx shell` recordings,
+with the daemon's observed copy of one once its terminal has closed (the
+daemon's own owner record names the shell's proxy only then; until then
+the copy counts as a pty). Ptys are the other observed terminals. Pipes
+are runs, commands started without a terminal, with the output kept beside
+them. Each kind can have a cap of its own and a maximum age; zero or
+leaving the option out means none, which is the default. A kind's cap is
+a share of the raw cap: the daemon refuses one larger than the raw cap, at
+start and from the dashboard. A kind over its cap gives up its own oldest
+segments, and only its own. Over the raw cap, pipes go first, then ptys,
+then shells, oldest first within each. Each cap has the same hard limit,
+125%, past which segments go before their text is indexed. Ages take `s`,
+`m`, `h` or `d` (`30d`, `12h`, `90m`) and apply to each segment by its
+last write, so a terminal left open for weeks sheds its old segments while
+it runs. An age never takes text the indexer has not logged, the newest
+segment of a recording that may still grow, a run still being written, or
+output not yet finished. Kept output counts against the pipes cap and
+age, beside its own `--output-cap`; it does not count against the raw
+cap. `ttx store status` reports each kind's limits and what it holds.
 
 A `ttx shell` is held twice: its own recording and the daemon's observed
 copy of the same terminal. Once the shell has exited and the daemon has its
@@ -502,8 +524,9 @@ recordings over 64 MiB, stream the cast using
 
 Changes made through the dashboard apply at the next sweep and persist
 across daemon restarts. Once saved, they override the startup
-`--raw-cap` and `--text-cap` defaults. The dashboard requires confirmation
-before lowering either target because older recordings may expire.
+`--raw-cap`, `--text-cap` and per-kind cap and age defaults. The dashboard
+requires confirmation before lowering any target, or setting a kind's cap
+or age where it had none, because older recordings may expire.
 To return to startup targets, stop the daemon, move its
 `retention-policy` file out of the store, and restart it.
 

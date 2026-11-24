@@ -62,6 +62,16 @@ const openKey = "ttx-open";
 const raw = byId("raw-input");
 const text = byId("text-input");
 const save = byId("save");
+const kinds = ["shells", "ptys", "pipes"];
+const kindNames = { shells: "Shells", ptys: "Ptys", pipes: "Pipes" };
+// Each limit the retention form sets: its input, its field in the storage report, how it is
+// read and shown, and whether zero (left empty) means none.
+const limits = [
+  { input: raw, key: "raw_cap_bytes", read: parse, show: syntax },
+  { input: text, key: "text_cap_bytes", read: parse, show: syntax },
+  ...kinds.map((k) => ({ input: byId(`${k}-cap-input`), key: `${k}_cap_bytes`, read: optional(parse), show: none(syntax), none: true })),
+  ...kinds.map((k) => ({ input: byId(`${k}-age-input`), key: `${k}_max_age_secs`, read: optional(parseAge), show: none(age), none: true })),
+];
 
 function size(value) {
   if (value === null) return "Awaiting sample";
@@ -198,6 +208,32 @@ function parse(value) {
   return bytes > 0n && bytes <= 18446744073709551615n ? bytes : null;
 }
 
+function parseAge(value) {
+  const match = /^(\d{1,15})([smhd]?)$/i.exec(value.trim());
+  if (!match) return null;
+  return BigInt(match[1]) * BigInt({ "": 1, s: 1, m: 60, h: 3600, d: 86400 }[match[2].toLowerCase()]);
+}
+
+function age(secs) {
+  const n = BigInt(secs);
+  for (const [unit, scale] of [["d", 86400n], ["h", 3600n], ["m", 60n]]) if (n % scale === 0n) return `${n / scale}${unit}`;
+  return `${n}s`;
+}
+
+// A per-kind limit: empty or zero is none.
+function optional(read) {
+  return (value) => (["", "0"].includes(value.trim()) ? 0n : read(value));
+}
+
+function none(show) {
+  return (value) => (value === "0" ? "" : show(value));
+}
+
+// A field an older daemon does not report is no limit.
+function limitOf(storage, key) {
+  return storage[key] ?? "0";
+}
+
 function label(id, value) {
   byId(id).textContent = value;
 }
@@ -219,8 +255,7 @@ function target(id, used, cap) {
 
 function fill() {
   baseline = latest;
-  raw.value = syntax(latest.raw_cap_bytes);
-  text.value = syntax(latest.text_cap_bytes);
+  for (const limit of limits) limit.input.value = limit.show(limitOf(latest, limit.key));
   dirty = false;
   byId("confirm").checked = false;
   controls();
@@ -228,11 +263,13 @@ function fill() {
 
 function controls() {
   if (!baseline) return;
-  const proposed = [parse(raw.value), parse(text.value)];
+  const proposed = limits.map((limit) => limit.read(limit.input.value));
   const valid = proposed.every((n) => n !== null);
-  const prior = [BigInt(baseline.raw_cap_bytes), BigInt(baseline.text_cap_bytes)];
+  const prior = limits.map((limit) => BigInt(limitOf(baseline, limit.key)));
+  // No limit is looser than any.
+  const loose = (n, i) => (limits[i].none && n === 0n ? 2n ** 64n : n);
   const changed = valid && proposed.some((n, i) => n !== prior[i]);
-  const lowers = valid && proposed.some((n, i) => n < prior[i]);
+  const lowers = valid && proposed.some((n, i) => loose(n, i) < loose(prior[i], i));
   byId("decrease").hidden = !lowers;
   byId("reset").hidden = !dirty;
   save.disabled = busy || !changed || (lowers && !byId("confirm").checked);
@@ -286,6 +323,18 @@ function renderStorage(storage) {
   meter("raw-meter", latest.raw_bytes, latest.raw_cap_bytes, "Raw recordings");
   meter("text-meter", latest.text_bytes, latest.text_cap_bytes, "Derived text");
   meter("free-meter", latest.filesystem_available_bytes, latest.filesystem_total_bytes, "Available space");
+  for (const k of kinds) {
+    const cap = limitOf(latest, `${k}_cap_bytes`);
+    const used = latest[`${k}_bytes`] ?? null;
+    const maxAge = limitOf(latest, `${k}_max_age_secs`);
+    label(`${k}-used`, size(used));
+    meter(`${k}-meter`, used, cap === "0" ? latest.raw_cap_bytes : cap, kindNames[k]);
+    if (cap === "0") {
+      byId(`${k}-target`).classList.remove("over-target");
+      label(`${k}-target`, "No cap of its own");
+    } else target(`${k}-target`, used, cap);
+    if (maxAge !== "0") byId(`${k}-target`).textContent += ` · ${age(maxAge)} after last write`;
+  }
   label("cap-summary", `Combined targets are ${size(BigInt(latest.raw_cap_bytes) + BigInt(latest.text_cap_bytes))}.`);
   label("pin-dir", latest.pin_dir ?? "Disabled");
   label("indexer", latest.indexer ?? "Disabled");
@@ -2515,7 +2564,7 @@ byId("sign-out").addEventListener("click", async () => {
   }
 });
 
-for (const input of [raw, text]) input.addEventListener("input", () => {
+for (const { input } of limits) input.addEventListener("input", () => {
   dirty = true;
   byId("confirm").checked = false;
   label("save-result", "");
@@ -2810,13 +2859,10 @@ byId("retention").addEventListener("submit", async (event) => {
     latest = await api("/api/retention", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        expected_raw_cap_bytes: baseline.raw_cap_bytes,
-        expected_text_cap_bytes: baseline.text_cap_bytes,
-        raw_cap_bytes: proposed[0].toString(),
-        text_cap_bytes: proposed[1].toString(),
-        confirm_lower_caps: lowers && byId("confirm").checked,
-      }),
+      body: JSON.stringify(Object.fromEntries([
+        ...limits.flatMap((limit, i) => [[`expected_${limit.key}`, limitOf(baseline, limit.key)], [limit.key, proposed[i].toString()]]),
+        ["confirm_lower_caps", lowers && byId("confirm").checked],
+      ])),
     });
     renderStorage(latest);
     fill();

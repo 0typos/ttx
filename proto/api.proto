@@ -115,6 +115,20 @@ message SetRetentionRequest {
   uint64 raw_cap_bytes = 3;
   uint64 text_cap_bytes = 4;
   bool confirm_lower_caps = 5;
+  // Each kind's own limits, checked against the current ones as the pair above is: a cap
+  // within the raw cap, and an age in seconds since a segment's last write. Zero: none.
+  uint64 expected_shells_cap_bytes = 6;
+  uint64 expected_ptys_cap_bytes = 7;
+  uint64 expected_pipes_cap_bytes = 8;
+  uint64 expected_shells_max_age_secs = 9;
+  uint64 expected_ptys_max_age_secs = 10;
+  uint64 expected_pipes_max_age_secs = 11;
+  uint64 shells_cap_bytes = 12;
+  uint64 ptys_cap_bytes = 13;
+  uint64 pipes_cap_bytes = 14;
+  uint64 shells_max_age_secs = 15;
+  uint64 ptys_max_age_secs = 16;
+  uint64 pipes_max_age_secs = 17;
 }
 
 message StorageStatus {
@@ -139,6 +153,20 @@ message StorageStatus {
   // What is recorded (`SetLevel`), and whether terminals may be typed into.
   string level = 15;
   bool input = 16;
+  // Each kind's own limits (zero: none): shells are `ttx shell` recordings, with the
+  // observed copy of one whose terminal closed; ptys the other terminals; pipes the runs,
+  // with their kept output. A cap is within the raw cap; an age is seconds since a
+  // segment's last write.
+  uint64 shells_cap_bytes = 17;
+  uint64 ptys_cap_bytes = 18;
+  uint64 pipes_cap_bytes = 19;
+  uint64 shells_max_age_secs = 20;
+  uint64 ptys_max_age_secs = 21;
+  uint64 pipes_max_age_secs = 22;
+  // What each kind holds: its raw segments, and for pipes their kept output too.
+  optional uint64 shells_bytes = 23;
+  optional uint64 ptys_bytes = 24;
+  optional uint64 pipes_bytes = 25;
 }
 
 message FinishPrivateRecordingRequest {

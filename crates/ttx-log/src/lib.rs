@@ -315,6 +315,21 @@ pub fn parse_size(s: &str) -> Option<u64> {
     n.parse::<u64>().ok()?.checked_mul(mult)
 }
 
+/// Seconds from a number with an optional s, m, h or d unit: `90s`, `10m`, `12h`, `7d`.
+pub fn parse_age(s: &str) -> Option<u64> {
+    let (n, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => s.split_at(i),
+        None => (s, "s"),
+    };
+    n.parse::<u64>().ok()?.checked_mul(match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

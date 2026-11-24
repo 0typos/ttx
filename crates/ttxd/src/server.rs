@@ -282,7 +282,7 @@ struct OwnersCache {
 
 static OWNERS: LazyLock<Mutex<OwnersCache>> = LazyLock::new(Default::default);
 
-fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
+pub(crate) fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
     // Held across the walk: sizes read before another caller advanced the cache would
     // pass for shrunken segments and have them read again from the start.
     let mut cache = OWNERS

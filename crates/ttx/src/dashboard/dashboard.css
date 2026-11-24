@@ -310,6 +310,7 @@ meter::-webkit-meter-optimum-value { background: var(--cyan); }
 meter::-moz-meter-bar { background: var(--cyan); }
 .settings { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
 .fields { grid-template-columns: 1fr 1fr; margin-block: .8rem; }
+.fields.kinds { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .fields input { display: block; margin-top: .3rem; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .confirm { display: flex; align-items: start; gap: .45rem; }
@@ -334,7 +335,7 @@ summary { cursor: pointer; }
   .masthead nav { order: 1; width: 100%; }
   nav a { padding: .4rem .7rem; }
   .account button { min-height: 1.9rem; padding: .2rem .45rem; font-size: .8rem; }
-  .search-results, .settings, .storage-grid, .fields, .options { grid-template-columns: 1fr; }
+  .search-results, .settings, .storage-grid, .fields, .fields.kinds, .options { grid-template-columns: 1fr; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
   #close-terminal { justify-self: start; }
   .session-heading > div:first-child p { display: block; margin-inline-start: 0; }
