@@ -1,5 +1,5 @@
-//! `ttx shell --agent`: an agent-owned terminal (decision 18). The proxy
-//! holds a pty with no shell on it; each `ttx run` executes its exact argv,
+//! `ttx agent shell`: an agent-owned terminal (decision 18). The proxy
+//! holds a pty with no shell on it; each `ttx agent run` executes its exact argv,
 //! in its directory, as the session leader on the pty, one at a time, and
 //! answers with the exit code once it has ended. The record links the
 //! submission (input with source `queue`, its principal, and the argv), the
@@ -47,7 +47,7 @@ struct Running {
     cancelled: Option<std::time::Instant>,
 }
 
-/// `ttx shell --agent [--grant NAME]`. With a name, the agent terminal is
+/// `ttx agent shell [--grant NAME]`. With a name, the agent terminal is
 /// granted `x` for its agent at creation: this command, typed at a human's
 /// `ttx shell`, is attested as a grant's issue is, and the token goes to a
 /// file only this user reads (never the terminal, where it would be
@@ -183,7 +183,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
 
         if fds[ci].revents != 0 {
             control.serve(|op, arg| match op {
-                // Every command here was started by `ttx run`: nothing on an
+                // Every command here was started by `ttx agent run`: nothing on an
                 // agent's own terminal is the human's (DISCOVERY, Actors).
                 control::ATTEST => false,
                 control::PAUSE | control::RESUME => {

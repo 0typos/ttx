@@ -1,4 +1,4 @@
-//! `ttx notify`: show the daemon's capture-health notices on this user's
+//! `ttx capture notify`: show the daemon's capture-health notices on this user's
 //! desktop, through `notify-send` (libnotify's command), or on stderr where
 //! there is none. Meant to run as a user service (`systemctl --user`), so
 //! the root daemon never touches a user's session bus. Reconnects when the
@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use crate::notices::{History, follow};
 
-/// `ttx notify`: follow the notices until the process is stopped.
+/// `ttx capture notify`: follow the notices until the process is stopped.
 pub fn run() -> anyhow::Result<()> {
     let grant = crate::client::optional_grant()?.unwrap_or_default();
     follow(History::Desktop, grant, |kind, text| {

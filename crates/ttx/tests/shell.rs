@@ -234,9 +234,9 @@ fn a_label_is_validated_before_the_command_starts() {
             .output()
             .expect("run labelled shell")
     };
-    let refused = run("--agent");
+    let refused = run("-");
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--label <NAME>"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--label NAME"));
     assert!(refused.stdout.is_empty());
     assert!(std::fs::read_dir(spool.path()).unwrap().next().is_none());
 

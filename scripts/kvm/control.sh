@@ -2,7 +2,7 @@
 # typed keys, levels, another user's terminal, and clean, killed and replaced restarts.
 ###### First start: flags, defaults and the storage report.
 start --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes --allow-input --relay-commands tmux,,screen
-storage=$(ttx store status | tr -d ' \n')
+storage=$(ttx store status --json | tr -d ' \n')
 for field in '"data_dir":"/var/lib/ttx"' '"raw_cap_bytes":"21474836480"' '"text_cap_bytes":"85899345920"' \
     '"output_max_bytes":"262144"' '"output_cap_bytes":"1073741824"' '"pin_dir":"/sys/fs/bpf/ttx"' \
     '"indexer":null' '"relay_commands":["tmux","screen"]' '"level":"pipes"' '"input":true'; do
@@ -154,7 +154,7 @@ a 'echo DOWN-DARK' 0.1
 start --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level shells
 said 'taking over pinned programs'; said 'recording level ptys'; said '1 terminals to resume'
 [[ ! -e $data/clean-stop ]] || fail "the clean-stop file was not consumed"
-[[ "$(ttx store status | tr -d ' \n')" == *'"level":"ptys"'*  ]] || fail "the saved level did not outlast the restart"
+[[ "$(ttx store status --json | tr -d ' \n')" == *'"level":"ptys"'*  ]] || fail "the saved level did not outlast the restart"
 [[ "$(ttx list)" == *untracked* ]] || fail "the untracked terminal came back tracked"
 a 'echo DARK-FOUR'; dark 'DARK-FOUR'; dark 'DOWN-DARK'
 ask 0 'pts0 tracked again' ttx capture track pts0
@@ -187,8 +187,8 @@ stop; [[ "$stopped" == 0 ]] || fail "third clean stop exited $stopped"
 rmdir "$session" /sys/fs/cgroup/user.slice/user-1000.slice /sys/fs/cgroup/user.slice || fail "remove user.slice"
 start --data-dir $data --no-pin --indexer /bin/ttx
 unsaid 'taking over'; unsaid 'user.slice'; said '0 terminals to resume'; unsaid 'no indexer'
-[[ "$(ttx store status | tr -d ' \n')" == *'"indexer":"/bin/ttx"'* ]] || fail "storage does not name the indexer"
-[[ "$(ttx store status | tr -d ' \n')" == *'"pin_dir":null'* ]] || fail "storage reports a pin directory"
+[[ "$(ttx store status --json | tr -d ' \n')" == *'"indexer":"/bin/ttx"'* ]] || fail "storage does not name the indexer"
+[[ "$(ttx store status --json | tr -d ' \n')" == *'"pin_dir":null'* ]] || fail "storage reports a pin directory"
 a 'echo LIT-EIGHT'; kept 'LIT-EIGHT'
 ask 0 'level pipes' ttx capture level pipes
 stop; [[ "$stopped" == 0 ]] || fail "last clean stop exited $stopped"

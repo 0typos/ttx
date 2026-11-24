@@ -7,7 +7,7 @@
 //! - `a <pid>`: attest. 1 when `pid` is in the owned terminal's foreground
 //!   and the terminal's most recent input came from the keyboard, so a
 //!   privileged `ttx` command it runs was typed by the human; 0 otherwise
-//!   (a queued line, an agent's `ttx run`, a background job).
+//!   (a queued line, an agent's `ttx agent run`, a background job).
 //! - `p 0` / `r 0`: the daemon untracked or re-tracked this terminal; the
 //!   proxy stops or resumes its own spool and marks the change in it.
 //! - `o 0`: subscribe to framed live output after a positive reply.

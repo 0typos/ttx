@@ -44,14 +44,14 @@ fn a_daemon_that_cannot_untrack_is_refused_too() {
 
 #[test]
 fn no_terminal_is_started_inside_a_private_one() {
-    for sub in ["shell", "private"] {
+    for line in [["shell", "true"], ["private", "true"], ["agent", "shell"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
-            .args([sub, "true"])
+            .args(line)
             .env("TTX_PRIVATE", "1")
             .stdin(Stdio::null())
             .output()
             .expect("run ttx");
-        assert_ne!(out.status.code(), Some(0), "{sub}");
+        assert_ne!(out.status.code(), Some(0), "{line:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("private terminal"));
     }
 }

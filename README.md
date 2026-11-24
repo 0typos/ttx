@@ -148,7 +148,7 @@ one name and allows security-key sign-in. See
 
 Make it a `ttx shell` (`sudo ttx send --wrap pts7` starts one in a running
 terminal), issue a grant from inside it with `ttx grant issue <name>`, and the
-holder types through the shell's own rules with `ttx submit`. The shell waits
+holder types through the shell's own rules with `ttx agent submit`. The shell waits
 for the keyboard to fall quiet, refuses while a password is being read, and
 records every line with who sent it. There is deliberately no grant for typing
 straight into an ordinary terminal.

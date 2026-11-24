@@ -1,5 +1,5 @@
 //! Capture-health notices (DISCOVERY: capture-health problems reach a
-//! human immediately): a bounded ring the API streams to `ttx notify`, which
+//! human immediately): a bounded ring the API streams to `ttx capture notify`, which
 //! shows them on the user's desktop. Notices name kinds and counts only,
 //! never a terminal or a uid (the losses are host-wide; whose they were is
 //! in each recording's own gap frames). Each kind is limited to one notice
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 const KEEP: usize = 256;
 const WINDOW: Duration = Duration::from_secs(60);
 /// Streams at once: in all, and per uid (the stream needs no grant).
-/// Every `ttx shell` holds one, and `ttx notify` one.
+/// Every `ttx shell` holds one, and `ttx capture notify` one.
 const STREAMS: usize = 512;
 const STREAMS_PER_UID: usize = 64;
 

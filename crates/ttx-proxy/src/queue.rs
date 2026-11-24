@@ -367,7 +367,10 @@ impl Queue {
         let (req, _) = self.conns[i].request.clone()?;
         if req.argv.is_empty() || !req.raw.is_empty() {
             {
-                self.refuse(i, "an agent-owned terminal executes argv: use `ttx run`");
+                self.refuse(
+                    i,
+                    "an agent-owned terminal executes argv: use `ttx agent run`",
+                );
                 return None;
             }
         }
@@ -633,7 +636,8 @@ impl Drop for Queue {
 
 /// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its
 /// first process, `__private`), `ttx
-/// grant ...`, `ttx store delete` and `prune`, and their old top-level names, however
+/// grant ...`, `ttx agent shell --grant` (it issues a grant), `ttx store delete` and
+/// `prune`, and their old top-level names, however
 /// the line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -646,6 +650,10 @@ fn is_privacy_command(text: &str) -> bool {
                 | "revoke" | "delete" | "lock" | "unlock" => true,
                 "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
                 "store" => matches!(then, Some("delete" | "prune")),
+                "agent" => {
+                    then == Some("shell")
+                        && words[at + 3..].iter().any(|w| w.starts_with("--grant"))
+                }
                 _ => false,
             }
     })
@@ -791,6 +799,8 @@ mod tests {
             "ttx store prune --older-than 1h --yes",
             "ttx grant issue x",
             "ttx grant unlock --proxy 1",
+            "ttx agent shell --grant ci",
+            "/usr/bin/ttx agent shell --grant=ci",
         ] {
             assert!(is_privacy_command(t), "{t}");
         }
@@ -800,7 +810,12 @@ mod tests {
             "cargo test untrack",
             "ttx capture level",
             "ttx store status",
+            "ttx store status --json",
             "ttx capture",
+            "ttx capture notify",
+            "ttx agent shell",
+            "ttx agent run abc -- ls --grant",
+            "ttx agent submit abc ls",
         ] {
             assert!(!is_privacy_command(t), "{t}");
         }

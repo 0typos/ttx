@@ -22,17 +22,13 @@ pub struct Cli {
 pub enum Command {
     /// Run a shell, or a command, in an owned, recorded terminal.
     Shell {
-        /// An agent-owned terminal: no shell; `ttx run` executes exact argv on it.
-        #[arg(long, conflicts_with_all = ["label", "command"])]
-        agent: bool,
-        /// With --agent: the grant the agent's terminal answers to.
-        #[arg(long, requires = "agent", value_name = "NAME")]
-        grant: Option<String>,
         /// Name the recording from the start.
         #[arg(long, value_name = "NAME")]
         label: Option<String>,
         /// The command to run instead of your shell.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        // Not `allow_hyphen_values`: an unknown option, such as the old `--agent`, is
+        // refused rather than run as a program; `--` still passes one through.
+        #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
     /// Run one command in an owned terminal and leave with its exit code.
@@ -47,8 +43,6 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Execute an exact argv on an agent-owned terminal and leave with its exit code.
-    Run(submit::RunArgs),
     /// The terminals the daemon sees right now.
     List,
     /// The same, with each terminal's processes and recording ids.
@@ -63,14 +57,17 @@ pub enum Command {
     },
     /// Root: have the daemon type keys into a running terminal.
     Send(client::SendArgs),
-    /// Type a line into an owned terminal when its prompt is clear.
-    Submit(submit::SubmitArgs),
     /// Search rendered text across every indexed terminal.
     Search(ingest::SearchArgs),
     /// Browse authorized session history in the terminal.
     Browse,
-    /// Show the daemon's capture-health notices on the desktop.
-    Notify,
+    /// Open an agent-owned terminal, and run or type commands on owned ones.
+    #[command(arg_required_else_help = true)]
+    Agent {
+        /// The agent command.
+        #[command(subcommand)]
+        command: Agent,
+    },
     /// Issue, list and revoke grants, and lock a terminal under one.
     #[command(arg_required_else_help = true)]
     Grant {
@@ -150,7 +147,7 @@ impl Command {
         match self {
             Command::Send(_)
             | Command::Store {
-                command: Store::Status,
+                command: Store::Status { .. },
             } => true,
             Command::Attach { observed, .. } => *observed,
             // Showing the level is anyone's; setting it is root's.
@@ -174,6 +171,21 @@ pub struct Raw {
     /// The arguments, unparsed.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
+}
+
+/// The agent commands.
+#[derive(Subcommand, Debug)]
+pub enum Agent {
+    /// An agent-owned terminal: no shell; `ttx agent run` executes exact argv on it.
+    Shell {
+        /// The grant the agent's terminal answers to.
+        #[arg(long, value_name = "NAME")]
+        grant: Option<String>,
+    },
+    /// Execute an exact argv on an agent-owned terminal and leave with its exit code.
+    Run(submit::RunArgs),
+    /// Type a line into an owned terminal when its prompt is clear.
+    Submit(submit::SubmitArgs),
 }
 
 /// The grant commands.
@@ -227,13 +239,19 @@ pub enum Capture {
     },
     /// Stop recording what a launcher starts without a terminal.
     Mute(client::MuteArgs),
+    /// Show the daemon's capture-health notices on the desktop.
+    Notify,
 }
 
 /// The store commands.
 #[derive(Subcommand, Debug)]
 pub enum Store {
-    /// Effective retention targets and the daemon's last storage sample, as JSON.
-    Status,
+    /// Effective retention targets and the daemon's last storage sample.
+    Status {
+        /// Every field as JSON, for scripts.
+        #[arg(short, long)]
+        json: bool,
+    },
     /// A recording as an asciicast v2, to stdout.
     Export(export::ExportArgs),
     /// List, or with --yes delete, whole recordings last written more than an age ago; with
@@ -368,6 +386,11 @@ mod tests {
             &["grant", "--bits", "w", "agent-1"],
             &["index", "/a"],
             &["dashboard", "--port", "1"],
+            &["run", "abc", "--", "true"],
+            &["submit", "abc", "ls"],
+            &["notify"],
+            &["shell", "--agent"],
+            &["shell", "--grant", "a", "--agent"],
         ] {
             let args = std::iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
@@ -376,7 +399,15 @@ mod tests {
 
     #[test]
     fn a_bare_group_shows_its_help() {
-        for group in ["grant", "capture", "store", "index", "dashboard", "debug"] {
+        for group in [
+            "agent",
+            "grant",
+            "capture",
+            "store",
+            "index",
+            "dashboard",
+            "debug",
+        ] {
             let error = Cli::try_parse_from(["ttx", group]).expect_err("help, not a command");
             assert_eq!(
                 error.kind(),
@@ -445,6 +476,45 @@ mod tests {
     }
 
     #[test]
+    fn agent_commands_and_notify_parse_under_their_groups() {
+        let cli = parse(&["agent", "shell", "--grant", "ci"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Shell { grant: Some(g) } } if g == "ci"),
+            "{cli:?}"
+        );
+        let cli = parse(&["agent", "run", "--wait", "2", "abc", "--", "ls", "-l"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Run(a) } if a.terminal == "abc" && a.argv == ["ls", "-l"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["agent", "submit", "--raw", "abc", "q"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.raw && a.text == ["q"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["capture", "notify"]);
+        assert!(
+            matches!(
+                &cli.command,
+                Command::Capture {
+                    command: Capture::Notify
+                }
+            ),
+            "{cli:?}"
+        );
+        let cli = parse(&["store", "status", "-j"]);
+        assert!(
+            matches!(
+                &cli.command,
+                Command::Store {
+                    command: Store::Status { json: true }
+                }
+            ),
+            "{cli:?}"
+        );
+    }
+
+    #[test]
     fn a_grant_may_be_named_after_a_subcommand() {
         let cli = parse(&["grant", "issue", "list"]);
         assert!(
@@ -462,7 +532,12 @@ mod tests {
         );
         let cli = parse(&["shell", "vim", "-u", "NONE", "--agent"]);
         assert!(
-            matches!(&cli.command, Command::Shell { agent: false, command, .. } if command == &["vim", "-u", "NONE", "--agent"]),
+            matches!(&cli.command, Command::Shell { command, .. } if command == &["vim", "-u", "NONE", "--agent"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "--", "--odd", "-x"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { command, .. } if command == &["--odd", "-x"]),
             "{cli:?}"
         );
     }
@@ -552,6 +627,7 @@ mod tests {
         let root = [
             &["send", "pts1", "ls\\r"][..],
             &["store", "status"],
+            &["store", "status", "--json"],
             &["attach", "--observed", "abc"],
             &["capture", "level", "pipes"],
             &["capture", "level", "--input", "on"],
@@ -577,6 +653,10 @@ mod tests {
             &["capture", "untrack", "pts1"],
             &["capture", "pause"],
             &["capture", "resume"],
+            &["capture", "notify"],
+            &["agent", "shell", "--grant", "a"],
+            &["agent", "run", "abc", "--", "true"],
+            &["agent", "submit", "abc", "ls"],
             &["grant", "unlock", "--proxy", "1"],
             // Mints through sudo, then opens the user's own browser.
             &["dashboard", "code", "--delete", "--control", "pts1"],
