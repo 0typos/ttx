@@ -127,6 +127,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     };
     ttx(&[
         "index".as_ref(),
+        "build".as_ref(),
         "--db".as_ref(),
         db.as_os_str(),
         spool.as_os_str(),

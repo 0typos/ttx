@@ -32,10 +32,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use clap::Parser;
-use cli::{
-    Capture, Cli, Command, Dashboard, DashboardGroup, Debug, Grant, GrantGroup, Index, IndexGroup,
-    Raw, Store,
-};
+use cli::{Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Store};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -52,10 +49,6 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!(
             "this is a private terminal: leave it to start a recorded or another private one"
         );
-    }
-    let (args, note) = cli::upgrade(args);
-    if let Some(note) = note {
-        eprintln!("{note}");
     }
     let result = dispatch(Cli::parse_from(args).command);
     // A reader that stops early (`| head`) is not an error.
@@ -99,16 +92,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Search(args) => ingest::search(args),
         Command::Browse => browse::run(),
         Command::Notify => notify::run(),
-        Command::Grant(GrantGroup { command, issue }) => match command {
-            None => {
-                eprintln!("{}", cli::moved("grant", "grant issue"));
-                grant::grant(issue)
-            }
-            Some(Grant::Issue(issue)) => grant::grant(issue),
-            Some(Grant::List) => grant::grants(),
-            Some(Grant::Revoke { id }) => grant::revoke(&id),
-            Some(Grant::Lock { ttl }) => grant::lock(ttl),
-            Some(Grant::Unlock { proxy, below }) => grant::unlock(proxy, below),
+        Command::Grant { command } => match command {
+            Grant::Issue(issue) => grant::grant(issue),
+            Grant::List => grant::grants(),
+            Grant::Revoke { id } => grant::revoke(&id),
+            Grant::Lock { ttl } => grant::lock(ttl),
+            Grant::Unlock { proxy, below } => grant::unlock(proxy, below),
         },
         Command::Capture { command } => match command {
             Capture::Track(args) => client::set_tracking(Change::Track, 0, &args.words),
@@ -126,31 +115,23 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Store::Delete { id } => client::delete(&id),
             Store::Label { recording, text } => client::label(&recording, &text),
         },
-        Command::Index(IndexGroup { command, build }) => match command {
-            None => {
-                eprintln!("{}", cli::moved("index", "index build"));
-                ingest::index(build)
-            }
-            Some(Index::Build(build)) => ingest::index(build),
-            Some(Index::Commands(args)) => ingest::commands(args),
-            Some(Index::Submissions { db }) => ingest::submissions(db),
-            Some(Index::Assert {
+        Command::Index { command } => match command {
+            Index::Build(build) => ingest::index(build),
+            Index::Commands(args) => ingest::commands(args),
+            Index::Submissions { db } => ingest::submissions(db),
+            Index::Assert {
                 db,
                 verb,
                 id,
                 reason,
-            }) => ingest::assert(db, &verb, &id, &reason),
-            Some(Index::Assertions { db }) => ingest::assertions(db),
-            Some(Index::Watch { recording, after }) => watch::run(recording, after),
+            } => ingest::assert(db, &verb, &id, &reason),
+            Index::Assertions { db } => ingest::assertions(db),
+            Index::Watch { recording, after } => watch::run(recording, after),
         },
-        Command::Dashboard(DashboardGroup { command, serve }) => match command {
-            None => {
-                eprintln!("{}", cli::moved("dashboard", "dashboard serve"));
-                dashboard::run(serve)
-            }
-            Some(Dashboard::Serve(serve)) => dashboard::run(serve),
-            Some(Dashboard::Approve(args)) => dashboard::approve(args),
-            Some(Dashboard::Kept(kept)) => dashboard::kept(kept),
+        Command::Dashboard { command } => match command {
+            Dashboard::Serve(serve) => dashboard::run(serve),
+            Dashboard::Approve(args) => dashboard::approve(args),
+            Dashboard::Kept(kept) => dashboard::kept(kept),
         },
         Command::Debug { command } => match command {
             Debug::Dump { segments } => segments.iter().try_for_each(|p| dump(p)),

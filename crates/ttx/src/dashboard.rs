@@ -1558,14 +1558,13 @@ mod tests {
 
     #[test]
     fn a_public_origin_must_be_a_bare_https_name() {
-        use crate::cli::{Cli, Command, Dashboard, DashboardGroup};
+        use crate::cli::{Cli, Command, Dashboard};
         use clap::Parser;
         let listen = |list: &[&str]| {
             let line = ["ttx", "dashboard", "serve"].iter().chain(list);
-            let Command::Dashboard(DashboardGroup {
-                command: Some(Dashboard::Serve(serve)),
-                ..
-            }) = Cli::try_parse_from(line)?.command
+            let Command::Dashboard {
+                command: Dashboard::Serve(serve),
+            } = Cli::try_parse_from(line)?.command
             else {
                 anyhow::bail!("not `ttx dashboard serve`");
             };

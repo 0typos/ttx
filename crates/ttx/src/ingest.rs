@@ -1705,7 +1705,7 @@ mod tests {
 
     #[test]
     fn a_store_only_option_without_store_is_refused() {
-        use crate::cli::{Cli, Command, Index, IndexGroup};
+        use crate::cli::{Cli, Command, Index};
         use clap::Parser;
         let db = ["--db", "/nonexistent/ttx-test/index.sqlite"];
         let id = Id::from_u128(42).to_string();
@@ -1739,10 +1739,9 @@ mod tests {
             let Ok(cli) = Cli::try_parse_from(line) else {
                 continue;
             };
-            let Command::Index(IndexGroup {
-                command: Some(Index::Commands(args)),
-                ..
-            }) = cli.command
+            let Command::Index {
+                command: Index::Commands(args),
+            } = cli.command
             else {
                 panic!("not `ttx index commands`");
             };
@@ -1756,14 +1755,13 @@ mod tests {
 
     #[test]
     fn store_command_selectors_keep_metadata_and_exclusive_lookup_modes() {
-        use crate::cli::{Cli, Command, Index, IndexGroup};
+        use crate::cli::{Cli, Command, Index};
         use clap::Parser;
         let parse = |args: &[&str]| {
             let line = ["ttx", "index", "commands", "--store"].iter().chain(args);
-            let Command::Index(IndexGroup {
-                command: Some(Index::Commands(args)),
-                ..
-            }) = Cli::try_parse_from(line)?.command
+            let Command::Index {
+                command: Index::Commands(args),
+            } = Cli::try_parse_from(line)?.command
             else {
                 anyhow::bail!("not `ttx index commands`");
             };

@@ -87,10 +87,8 @@ pub struct IssueArgs {
     /// The proxy whose terminal it is for (default: your own terminal's).
     #[arg(long, value_name = "PID", default_value_t = 0)]
     pub proxy: u32,
-    /// The holder's name. Optional to the type only: as the old form's, it
-    /// must not be built from a line that names a subcommand instead.
-    #[arg(required = true)]
-    pub name: Option<String>,
+    /// The holder's name.
+    pub name: String,
 }
 
 /// `ttx grant issue`: prints the grant's id, its principal, and the token
@@ -103,9 +101,6 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
         proxy,
         name,
     } = args;
-    let Some(name) = name else {
-        anyhow::bail!("a grant needs a name");
-    };
     // The token on a terminal would be in that terminal's recording.
     // SAFETY: isatty only queries the descriptor.
     if unsafe { libc::isatty(1) } == 1 {

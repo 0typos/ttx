@@ -1,7 +1,6 @@
 //! The `ttx` command tree, parsed by clap: everyday commands at the top,
 //! the rest in groups, and the daemon's internal children hidden.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -73,24 +72,42 @@ pub enum Command {
     /// Show the daemon's capture-health notices on the desktop.
     Notify,
     /// Issue, list and revoke grants, and lock a terminal under one.
-    Grant(GrantGroup),
+    #[command(arg_required_else_help = true)]
+    Grant {
+        /// The grant command.
+        #[command(subcommand)]
+        command: Grant,
+    },
     /// Change what is captured: stop, pause and resume a terminal, the level, mutes.
+    #[command(arg_required_else_help = true)]
     Capture {
         /// The capture command.
         #[command(subcommand)]
         command: Capture,
     },
     /// The store: its storage, exports, deletion and labels.
+    #[command(arg_required_else_help = true)]
     Store {
         /// The store command.
         #[command(subcommand)]
         command: Store,
     },
     /// The local search index: build it, list and correct derived commands.
-    Index(IndexGroup),
+    #[command(arg_required_else_help = true)]
+    Index {
+        /// The index command.
+        #[command(subcommand)]
+        command: Index,
+    },
     /// The loopback operator dashboard and its sign-ins.
-    Dashboard(DashboardGroup),
+    #[command(arg_required_else_help = true)]
+    Dashboard {
+        /// The dashboard command.
+        #[command(subcommand)]
+        command: Dashboard,
+    },
     /// Read segment files directly.
+    #[command(arg_required_else_help = true)]
     Debug {
         /// The debug command.
         #[command(subcommand)]
@@ -125,22 +142,6 @@ pub struct Raw {
     /// The arguments, unparsed.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
-}
-
-/// `ttx grant`: a subcommand, or the old `ttx grant NAME` form.
-#[derive(Args, Debug)]
-#[command(
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true,
-    arg_required_else_help = true
-)]
-pub struct GrantGroup {
-    /// The grant command; none is the old form, which issues.
-    #[command(subcommand)]
-    pub command: Option<Grant>,
-    /// The old form's arguments.
-    #[command(flatten)]
-    pub issue: grant::IssueArgs,
 }
 
 /// The grant commands.
@@ -218,22 +219,6 @@ pub enum Store {
     },
 }
 
-/// `ttx index`: a subcommand, or the old `ttx index DIR...` form.
-#[derive(Args, Debug)]
-#[command(
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true,
-    arg_required_else_help = true
-)]
-pub struct IndexGroup {
-    /// The index command; none is the old form, which builds.
-    #[command(subcommand)]
-    pub command: Option<Index>,
-    /// The old form's arguments.
-    #[command(flatten)]
-    pub build: ingest::BuildArgs,
-}
-
 /// The index commands.
 #[derive(Subcommand, Debug)]
 pub enum Index {
@@ -278,18 +263,6 @@ pub enum Index {
     },
 }
 
-/// `ttx dashboard`: a subcommand, or the old `ttx dashboard [--port ..]` form.
-#[derive(Args, Debug)]
-#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-pub struct DashboardGroup {
-    /// The dashboard command; none is the old form, which serves.
-    #[command(subcommand)]
-    pub command: Option<Dashboard>,
-    /// The old form's arguments.
-    #[command(flatten)]
-    pub serve: dashboard::ServeArgs,
-}
-
 /// The dashboard commands.
 #[derive(Subcommand, Debug)]
 pub enum Dashboard {
@@ -322,60 +295,15 @@ pub enum Debug {
     },
 }
 
-/// Old top-level names that moved into a group, with where each lives now.
-const MOVED: [(&str, &str); 22] = [
-    ("grants", "grant list"),
-    ("revoke", "grant revoke"),
-    ("lock", "grant lock"),
-    ("unlock", "grant unlock"),
-    ("track", "capture track"),
-    ("untrack", "capture untrack"),
-    ("pause", "capture pause"),
-    ("resume", "capture resume"),
-    ("level", "capture level"),
-    ("mute", "capture mute"),
-    ("storage", "store status"),
-    ("export", "store export"),
-    ("delete", "store delete"),
-    ("label", "store label"),
-    ("commands", "index commands"),
-    ("submissions", "index submissions"),
-    ("assert", "index assert"),
-    ("assertions", "index assertions"),
-    ("watch-commands", "index watch"),
-    ("approve", "dashboard approve"),
-    ("dump", "debug dump"),
-    ("cat", "debug cat"),
-];
-
-/// Rewrite a command line that starts with an old name into its new place,
-/// with the note to print about the move; any other line comes back as it was.
-pub fn upgrade(mut args: Vec<OsString>) -> (Vec<OsString>, Option<String>) {
-    let Some(&(old, new)) = args
-        .get(1)
-        .and_then(|first| MOVED.iter().find(|(old, _)| first == old))
-    else {
-        return (args, None);
-    };
-    args.splice(1..2, new.split(' ').map(OsString::from));
-    (args, Some(moved(old, new)))
-}
-
-/// The one-line note for a command that moved.
-pub fn moved(old: &str, new: &str) -> String {
-    format!("ttx: `ttx {old}` is now `ttx {new}`; the old name will go away in a later release")
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
 
     use super::*;
 
-    /// Parse a command line, upgraded as `main` does.
+    /// Parse a command line.
     fn parse(line: &[&str]) -> Cli {
         let args = std::iter::once("ttx").chain(line.iter().copied());
-        let (args, _) = upgrade(args.map(OsString::from).collect());
         Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{line:?}: {e}"))
     }
 
@@ -398,59 +326,22 @@ mod tests {
     }
 
     #[test]
-    fn an_old_name_runs_its_new_command_with_a_note() {
-        let (args, note) = upgrade(["ttx", "storage"].map(OsString::from).to_vec());
-        assert_eq!(args, ["ttx", "store", "status"]);
-        assert_eq!(
-            note.as_deref(),
-            Some(
-                "ttx: `ttx storage` is now `ttx store status`; the old name will go away in a later release"
-            )
-        );
-        let cli = parse(&["untrack", "pts1", "why"]);
-        assert!(
-            matches!(&cli.command, Command::Capture { command: Capture::Untrack(a) } if a.words == ["pts1", "why"]),
-            "{cli:?}"
-        );
-    }
-
-    #[test]
-    fn the_old_grant_form_issues() {
-        let cli = parse(&["grant", "--bits", "w", "agent-1"]);
-        let Command::Grant(GrantGroup {
-            command: None,
-            issue,
-        }) = cli.command
-        else {
-            panic!("grant NAME parsed as {cli:?}");
-        };
-        assert_eq!(
-            (issue.name.as_deref(), issue.bits.as_str()),
-            (Some("agent-1"), "w")
-        );
-    }
-
-    #[test]
-    fn the_old_index_form_builds() {
-        let cli = parse(&["index", "--db", "x.sqlite", "/a", "/b"]);
-        assert!(
-            matches!(&cli.command, Command::Index(IndexGroup { command: None, build }) if build.dirs == ["/a", "/b"]),
-            "{cli:?}"
-        );
-    }
-
-    #[test]
-    fn the_old_dashboard_form_serves() {
-        let cli = parse(&["dashboard", "--port", "1"]);
-        assert!(
-            matches!(&cli.command, Command::Dashboard(DashboardGroup { command: None, serve }) if serve.port == 1),
-            "{cli:?}"
-        );
+    fn an_old_form_is_refused() {
+        for line in [
+            &["storage"][..],
+            &["untrack", "pts1"],
+            &["grant", "--bits", "w", "agent-1"],
+            &["index", "/a"],
+            &["dashboard", "--port", "1"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
     }
 
     #[test]
     fn a_bare_group_shows_its_help() {
-        for group in ["grant", "index"] {
+        for group in ["grant", "capture", "store", "index", "dashboard", "debug"] {
             let error = Cli::try_parse_from(["ttx", group]).expect_err("help, not a command");
             assert_eq!(
                 error.kind(),
@@ -458,24 +349,13 @@ mod tests {
                 "{group}"
             );
         }
-        let cli = parse(&["dashboard"]);
-        assert!(
-            matches!(&cli.command, Command::Dashboard(DashboardGroup { command: None, serve }) if serve.port == 0),
-            "bare dashboard serves as before: {cli:?}"
-        );
     }
 
     #[test]
-    fn a_known_subcommand_wins_over_the_old_form() {
-        let cli = parse(&["grant", "list"]);
+    fn a_grant_may_be_named_after_a_subcommand() {
+        let cli = parse(&["grant", "issue", "list"]);
         assert!(
-            matches!(
-                cli.command,
-                Command::Grant(GrantGroup {
-                    command: Some(Grant::List),
-                    ..
-                })
-            ),
+            matches!(&cli.command, Command::Grant { command: Grant::Issue(a) } if a.name == "list"),
             "{cli:?}"
         );
     }

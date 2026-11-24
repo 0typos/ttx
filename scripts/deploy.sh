@@ -23,7 +23,9 @@ done
 transient=false
 [[ $(systemctl show ttxd -p FragmentPath --value) == /run/systemd/transient/* ]] && transient=true
 shape='{data_dir,raw_cap_bytes,text_cap_bytes,pin_dir,relay_commands}'
-prior=$(timeout 4 "$cli" storage | jq -c "$shape")
+# The installed ttx may predate `store status`; the one being placed has only that.
+status() { timeout "$1" "$cli" store status 2>/dev/null || timeout "$1" "$cli" storage; }
+prior=$(status 4 | jq -c "$shape")
 
 install -d -o root -g root -m 0755 "$dir"
 install -o root -g root -m 0755 "$cli" "$dir/ttx.before"
@@ -44,7 +46,7 @@ start_daemon() {
 }
 up() {
     for ((i = 0; i < 40; i++)); do
-        timeout 1 "$cli" storage >/dev/null 2>&1 && return 0
+        status 1 >/dev/null 2>&1 && return 0
         sleep .25
     done
     return 1
@@ -68,7 +70,7 @@ stopped=$(date +%s.%N)
 start_daemon "${args[@]}"
 up
 started=$(date +%s.%N)
-test "$prior" = "$(timeout 4 "$cli" storage | jq -c "$shape")"
+test "$prior" = "$(status 4 | jq -c "$shape")"
 new=$(systemctl show ttxd -p MainPID --value)
 test "$(readlink "/proc/$new/exe")" = "$dest"
 cmp "$bin/ttxd" "$dest"
@@ -101,6 +103,9 @@ for ((i = 0; i < ${#dash_args[@]}; i++)); do
     [[ ${dash_args[i]} == --port ]] && port=${dash_args[i + 1]}
     [[ ${dash_args[i]} == --origin ]] && origin=${dash_args[i + 1]}
 done
+# An older ttx served on a bare `ttx dashboard`; this one needs `dashboard serve`.
+new_args=("${dash_args[@]}")
+[[ ${new_args[0]} == dashboard && ${new_args[1]:-} != serve ]] && new_args=(dashboard serve "${new_args[@]:1}")
 unit=ttx-dashboard-${dir##*/}
 install -o root -g root -m 0755 "$bin/ttx" "$dir/ttx"
 if command -v restorecon >/dev/null; then restorecon "$dir/ttx"; fi
@@ -111,7 +116,7 @@ dash_back() {
     systemd-run --unit="$prior_unit" --collect --service-type=exec "$dash_old" "${dash_args[@]}"
 }
 trap dash_back EXIT
-systemd-run --unit="$unit" --collect --service-type=exec "$dir/ttx" "${dash_args[@]}"
+systemd-run --unit="$unit" --collect --service-type=exec "$dir/ttx" "${new_args[@]}"
 host=${origin#https://}
 ok=""
 for ((i = 0; i < 40; i++)); do
