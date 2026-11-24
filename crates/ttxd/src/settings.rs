@@ -22,15 +22,19 @@ pub struct Settings {
 impl Settings {
     /// What was saved in `data`, else `level` and `input`, as the flags give them.
     pub fn load(data: &Path, level: Level, input: bool) -> io::Result<Settings> {
-        let file = data.join(FILE);
-        let (level, input) = match fs::read_to_string(&file) {
-            Ok(saved) => Self::parse(&saved).ok_or_else(|| {
+        let (level, input) = Self::saved(data)?.unwrap_or((level, input));
+        Ok(Settings::new(data.join(FILE), level, input))
+    }
+
+    /// The level and input permission saved in `data`, if any were.
+    pub fn saved(data: &Path) -> io::Result<Option<(Level, bool)>> {
+        match fs::read_to_string(data.join(FILE)) {
+            Ok(saved) => Self::parse(&saved).map(Some).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid capture settings")
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (level, input),
-            Err(error) => return Err(error),
-        };
-        Ok(Settings::new(file, level, input))
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Disable host capture and input until the operator saves a valid setting.

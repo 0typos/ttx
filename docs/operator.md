@@ -61,6 +61,17 @@ systemd's boot-time bpffs and tracefs mounts.
 sudo mkdir -m 0700 /var/lib/ttx
 ```
 
+The daemon's settings live in `/etc/ttx/ttxd.toml`, which is optional:
+without it the built-in defaults apply. Start from the example, which
+documents every key with its default; `ttxd --config PATH` reads another
+file, which must then exist. An unknown key or a bad value stops the daemon
+with the file's line.
+
+```sh
+sudo install -d -m 0755 /etc/ttx
+sudo install -m 0644 crates/ttxd/systemd/ttxd.toml.example /etc/ttx/ttxd.toml
+```
+
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now ttxd.service
@@ -121,9 +132,9 @@ approved with `--manage-retention`:
   terminals' processes marked stay, so a level raised again finds them right.
 
 `--input on|off` says whether terminals that are not a `ttx shell` may be
-typed into. What root sets outlasts a restart; `ttxd --level`,
-`--record-commands` (the same as `--level pipes`) and `--allow-input` set
-only the first. A terminal recorded across a time at `shells` has no mark
+typed into. What root sets outlasts a restart; `level` and `allow_input` in
+`/etc/ttx/ttxd.toml`, and `ttxd --level`, `--record-commands` (the same as
+`--level pipes`) and `--allow-input`, set only the first. A terminal recorded across a time at `shells` has no mark
 where it was not; commands being followed when the level leaves `pipes`
 are kept to their end, and cut where it goes to `shells`.
 
@@ -171,18 +182,30 @@ retention sweep's raw and derived-text totals, and free space on the store
 filesystem. The sweep runs about once a minute. Unavailable measurements
 are reported as `null`.
 
-| Daemon option | Default | What it controls |
-|---|---|---|
-| `--data-dir DIR` | `/var/lib/ttx` | Root-only recording store and index location |
-| `--raw-cap SIZE` | `20G` | Recorded terminal bytes and their segment indexes |
-| `--text-cap SIZE` | Four times the raw cap | Derived-text archive and its segment indexes |
-| `--shells-cap`, `--ptys-cap`, `--pipes-cap SIZE` | None | Each kind's share of the raw cap |
-| `--shells-max-age`, `--ptys-max-age`, `--pipes-max-age AGE` | None | How long after its last write a segment of that kind is kept |
-| `--pin-dir DIR` / `--no-pin` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
-| `--indexer TTX` / `--no-indexer` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
-| `--relay-commands A,B` | Built-in remote-client list | Commands considered possible relays to another terminal |
+Each limit is set in `/etc/ttx/ttxd.toml` or by the daemon flag of the same
+name; a flag overrides the file. Settings are taken in this order, each
+overriding the one before: built-in defaults, the file, flags, then what root
+saved while the daemon ran (`ttx capture level`, the dashboard's Storage tab).
+`ttxd --print-config` prints the configuration the daemon would start with as
+TOML, each value followed by its source (`default`, `file`, `flag`, `saved in
+store`); it reads the store's saved settings when it can, so run it with
+`sudo` to see them.
 
-Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes. With both
+| Daemon option | File key | Default | What it controls |
+|---|---|---|---|
+| `--data-dir DIR` | `data_dir` | `/var/lib/ttx` | Root-only recording store and index location |
+| `--raw-cap SIZE` | `retention.raw_cap` | `20G` | Recorded terminal bytes and their segment indexes |
+| `--text-cap SIZE` | `retention.text_cap` | Four times the raw cap | Derived-text archive and its segment indexes |
+| `--shells-cap`, `--ptys-cap`, `--pipes-cap SIZE` | `cap` in `[retention.shells]`, `.ptys`, `.pipes` | None | Each kind's share of the raw cap |
+| `--shells-max-age`, `--ptys-max-age`, `--pipes-max-age AGE` | `max_age` in the same tables | None | How long after its last write a segment of that kind is kept |
+| `--pin-dir DIR` / `--no-pin` | `pin_dir` / `pin = false` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
+| `--indexer TTX` / `--no-indexer` | `indexer.path` / `indexer.enabled = false` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
+| `--relay-commands A,B` | `relay_commands = ["a", "b"]` | Built-in remote-client list | Commands considered possible relays to another terminal |
+
+Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes; in the file,
+a size or age is a string (`"20G"`, `"30d"`) or a whole number of bytes or
+seconds. `--output-max` and `--output-cap` (below) are `retention.output_max`
+and `retention.output_cap`. With both
 defaults, plan for 100 GiB of retention targets plus headroom. Active
 segments, the SQLite index, host process logs, and recent writes can make
 actual disk usage higher. Above 125% of the raw target, the daemon can

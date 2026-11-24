@@ -958,8 +958,6 @@ fn finish(data: &Path) {
     }
 }
 
-pub use ttx_log::parse_size;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1544,6 +1542,7 @@ mod tests {
 
     #[test]
     fn sizes_read_with_units() {
+        use ttx_log::parse_size;
         assert_eq!(parse_size("20G"), Some(20 << 30));
         assert_eq!(parse_size("512M"), Some(512 << 20));
         assert_eq!(parse_size("100"), Some(100));

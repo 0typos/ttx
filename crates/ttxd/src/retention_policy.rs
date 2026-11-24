@@ -173,8 +173,9 @@ impl Policy {
 }
 
 /// Saved limits take precedence over flags used as startup defaults. A file saved before
-/// per-kind limits (`v1`) leaves those as the flags set them.
-pub fn load(data: &Path, policy: &mut Policy) -> io::Result<()> {
+/// per-kind limits (`v1`) leaves those as the flags set them. Returns the saved file's version,
+/// none without one: 1 saved the two caps, 2 every limit.
+pub fn load(data: &Path, policy: &mut Policy) -> io::Result<Option<u8>> {
     let path = data.join(FILE);
     let file = match OpenOptions::new()
         .read(true)
@@ -182,7 +183,7 @@ pub fn load(data: &Path, policy: &mut Policy) -> io::Result<()> {
         .open(&path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {
@@ -199,20 +200,24 @@ pub fn load(data: &Path, policy: &mut Policy) -> io::Result<()> {
         .map(|line| line.parse().map_err(|_| invalid()))
         .collect::<io::Result<_>>()?;
     let mut saved = *policy;
-    match (version, numbers.as_slice()) {
-        (Some("v1"), &[raw, text]) => (saved.raw_cap, saved.text_cap) = (raw, text),
+    let version = match (version, numbers.as_slice()) {
+        (Some("v1"), &[raw, text]) => {
+            (saved.raw_cap, saved.text_cap) = (raw, text);
+            1
+        }
         (Some("v2"), &[raw, text, ref kinds @ ..]) if kinds.len() == 6 => {
             (saved.raw_cap, saved.text_cap) = (raw, text);
             saved.kind_caps.copy_from_slice(&kinds[..3]);
             saved.kind_max_ages.copy_from_slice(&kinds[3..]);
+            2
         }
         _ => return Err(invalid()),
-    }
+    };
     if saved.raw_cap == 0 || saved.text_cap == 0 {
         return Err(invalid());
     }
     *policy = saved;
-    Ok(())
+    Ok(Some(version))
 }
 
 /// Update under the mirror lock used by retention, after checking the limits the user saw.

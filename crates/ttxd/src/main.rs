@@ -1,15 +1,16 @@
 //! ttxd: loads the observed-capture eBPF object, drains its rings, and
 //! writes evidence segments under the data directory.
 //!
-//!   ttxd [--data-dir /var/lib/ttx] [--pin-dir /sys/fs/bpf/ttx | --no-pin]
-//!        [--relay-commands ssh,mosh-client,...]
+//!   ttxd [--config /etc/ttx/ttxd.toml] [--data-dir /var/lib/ttx] [--no-pin] ...
 //!
+//! `ttxd --help` lists the flags, and `config.rs` the configuration file they override.
 //! Runs as root (eBPF and host-wide observation). Programs, links, and rings
 //! are pinned on bpffs so a restart takes over the rings and loses nothing
 //! they held (E3); a restart with a different build drains the old rings,
 //! unloads the old set, and attaches its own. Stops on SIGINT or SIGTERM
 //! after flushing every open segment; the pins stay.
 
+mod config;
 mod delete;
 mod grants;
 mod health;
@@ -49,7 +50,6 @@ use ttx_bpf_event::{
 };
 
 use live::Live;
-use retention_policy::Kind;
 use server::SharedLive;
 use store::{Clock, Store, Written};
 
@@ -67,7 +67,12 @@ const RETRY_RESUME: Duration = Duration::from_secs(1);
 const STOP_DRAIN: Duration = Duration::from_secs(5);
 
 fn main() -> anyhow::Result<()> {
-    let mut daemon = start()?;
+    let opts = config::Options::from_env()?;
+    if opts.print {
+        print!("{}", config::print(&opts));
+        return Ok(());
+    }
+    let mut daemon = start(opts)?;
     while !STOP.load(Ordering::SeqCst) {
         daemon.pass()?;
     }
@@ -76,13 +81,7 @@ fn main() -> anyhow::Result<()> {
 
 /// Open the store and the capture, close what an unclean stop left, and start the server and
 /// the background threads: everything the capture loop holds, in the order it is taken.
-fn start() -> anyhow::Result<Daemon> {
-    let opts = Options::from_args(std::env::args().skip(1)).context(
-        "usage: ttxd [--data-dir DIR] [--pin-dir DIR | --no-pin] [--relay-commands A,B] \
-         [--indexer TTX | --no-indexer] [--raw-cap 20G] [--text-cap 80G] [--allow-input] \
-         [--level pipes|ptys|shells] [--output-max 256K] [--output-cap 1G] \
-         [--{shells,ptys,pipes}-cap SIZE] [--{shells,ptys,pipes}-max-age 30d]",
-    )?;
+fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let data_dir = opts.data_dir;
     prepare_store(&data_dir)?;
     raise_fd_limit();
@@ -121,7 +120,7 @@ fn start() -> anyhow::Result<Daemon> {
     policy
         .check()
         .map_err(anyhow::Error::msg)
-        .context("retention limits, from the flags and any saved policy")?;
+        .context("retention limits, from the configuration, flags and any saved policy")?;
     policy.apply(&mut storage);
     let storage = Arc::new(Mutex::new(storage));
     let health = Arc::new(health::Health::new(format!(
@@ -2336,147 +2335,6 @@ fn read_counters(path: &Path) -> Option<(u64, u64, u64)> {
     fields.next().is_none().then_some((writes, meta, output))
 }
 
-struct Options {
-    data_dir: PathBuf,
-    pin_dir: Option<PathBuf>,
-    relay_commands: Vec<String>,
-    /// The `ttx` binary whose `__indexd` indexes the store, if any.
-    indexer: Option<PathBuf>,
-    /// Retention's limits as the flags set them, before a saved policy (default text cap:
-    /// four raw caps).
-    retention: retention_policy::Policy,
-    /// Whether administrators may have the daemon type into observed terminals, at first.
-    allow_input: bool,
-    /// What is recorded, at first.
-    level: Level,
-    /// Bytes kept of each destination's output: half its start, half its end.
-    output_max: u64,
-    /// Bytes of kept output one user's runs may hold.
-    output_cap: u64,
-}
-
-impl Options {
-    fn from_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<Options> {
-        let mut text_cap = None;
-        let mut opts = Options {
-            data_dir: PathBuf::from("/var/lib/ttx"),
-            pin_dir: Some(PathBuf::from("/sys/fs/bpf/ttx")),
-            relay_commands: live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
-            indexer: indexer::default_binary(),
-            retention: retention_policy::Policy {
-                raw_cap: 20 << 30,
-                ..Default::default()
-            },
-            allow_input: false,
-            level: Level::Ptys,
-            output_max: 256 << 10,
-            output_cap: 1 << 30,
-        };
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--data-dir" => {
-                    opts.data_dir = PathBuf::from(args.next().context("--data-dir needs a path")?);
-                }
-                "--pin-dir" => {
-                    opts.pin_dir = Some(PathBuf::from(
-                        args.next().context("--pin-dir needs a path")?,
-                    ));
-                }
-                "--no-pin" => opts.pin_dir = None,
-                "--indexer" => {
-                    opts.indexer = Some(PathBuf::from(
-                        args.next().context("--indexer needs the ttx binary")?,
-                    ));
-                }
-                "--no-indexer" => opts.indexer = None,
-                "--allow-input" => opts.allow_input = true,
-                // The flags of before the level: both say what `pipes` records, output too.
-                "--record-commands" | "--record-command-output" => {
-                    eprintln!("ttxd: {arg} means --level pipes, which keeps commands' output too");
-                    opts.level = Level::Pipes;
-                }
-                "--level" => {
-                    opts.level = args
-                        .next()
-                        .as_deref()
-                        .and_then(Level::parse)
-                        .context("--level is pipes, ptys or shells")?;
-                }
-                "--output-max" => {
-                    opts.output_max = args
-                        .next()
-                        .as_deref()
-                        .and_then(retention::parse_size)
-                        .filter(|max| *max >= 2)
-                        .context("--output-max takes a size: 256K, 4M, or bytes")?;
-                }
-                "--output-cap" => {
-                    opts.output_cap = args
-                        .next()
-                        .as_deref()
-                        .and_then(retention::parse_size)
-                        .context("--output-cap takes a size: 1G, 512M, or bytes")?;
-                }
-                "--text-cap" => {
-                    text_cap = Some(
-                        args.next()
-                            .as_deref()
-                            .and_then(retention::parse_size)
-                            .context("--text-cap takes a size: 80G, 512M, or bytes")?,
-                    );
-                }
-                "--raw-cap" => {
-                    opts.retention.raw_cap = args
-                        .next()
-                        .as_deref()
-                        .and_then(retention::parse_size)
-                        .context("--raw-cap takes a size: 20G, 512M, or bytes")?;
-                }
-                "--relay-commands" => {
-                    opts.relay_commands = args
-                        .next()
-                        .context("--relay-commands needs a list")?
-                        .split(',')
-                        .filter(|c| !c.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                }
-                // Each kind's own limits (`--shells-cap`, `--pipes-max-age`): zero is none.
-                flag => {
-                    let Some((kind, limit)) = flag
-                        .strip_prefix("--")
-                        .and_then(|f| f.split_once('-'))
-                        .and_then(|(name, limit)| {
-                            Some((Kind::ALL.into_iter().find(|k| k.name() == name)?, limit))
-                        })
-                    else {
-                        anyhow::bail!("unknown argument {flag}");
-                    };
-                    let value = args.next();
-                    let value = value.as_deref();
-                    match limit {
-                        "cap" => {
-                            opts.retention.kind_caps[kind as usize] =
-                                value.and_then(retention::parse_size).with_context(|| {
-                                    format!("{flag} takes a size: 5G, 512M, or bytes")
-                                })?;
-                        }
-                        "max-age" => {
-                            opts.retention.kind_max_ages[kind as usize] =
-                                value.and_then(ttx_log::parse_age).with_context(|| {
-                                    format!("{flag} takes an age: 30d, 12h, 90m, or seconds")
-                                })?;
-                        }
-                        _ => anyhow::bail!("unknown argument {flag}"),
-                    }
-                }
-            }
-        }
-        opts.retention.text_cap = text_cap.unwrap_or(opts.retention.raw_cap.saturating_mul(4));
-        Ok(opts)
-    }
-}
-
 /// Name of the file in the data directory recording which build pinned the
 /// current set (bpffs itself holds only BPF objects).
 const PINNED_OBJECT_ID: &str = "pinned-object-id";
@@ -2814,46 +2672,6 @@ fn install_signals() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn per_kind_limits_are_read_from_flags_and_absent_ones_are_none() {
-        let parse = |args: &[&str]| Options::from_args(args.iter().map(|&a| a.to_owned()));
-        let opts = parse(&[
-            "--raw-cap",
-            "10G",
-            "--shells-cap",
-            "6G",
-            "--pipes-cap",
-            "0",
-            "--ptys-max-age",
-            "30d",
-            "--pipes-max-age",
-            "90m",
-            "--relay-commands",
-            "tmux,,screen",
-        ])
-        .expect("flags");
-        assert_eq!(opts.relay_commands, ["tmux", "screen"]);
-        assert_eq!(
-            opts.retention,
-            retention_policy::Policy {
-                raw_cap: 10 << 30,
-                text_cap: 40 << 30,
-                kind_caps: [0, 0, 6 << 30],
-                kind_max_ages: [90 * 60, 30 * 86400, 0],
-            }
-        );
-        assert_eq!(parse(&[]).expect("defaults").retention.kind_caps, [0; 3]);
-        for wrong in [
-            &["--shells-cap"][..],
-            &["--ptys-cap", "lots"],
-            &["--pipes-max-age", "1w"],
-            &["--files-cap", "1G"],
-            &["--shells-size", "1G"],
-        ] {
-            assert!(parse(wrong).is_err(), "{wrong:?}");
-        }
-    }
 
     #[test]
     fn the_recording_store_requires_a_private_root_directory() {

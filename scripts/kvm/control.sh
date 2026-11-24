@@ -13,8 +13,8 @@ unsaid 'user.slice'; unsaid 'taking over'; unsaid 'typing into terminals needs'
 limits=($(grep 'Max open files' /proc/$daemon/limits))
 [[ "${limits[3]}" == "${limits[4]}" ]] || fail "descriptor limit not raised: ${limits[*]}"
 ask 1 'another ttxd is using the pin directory' ttxd --data-dir /tmp/other --pin-dir /sys/fs/bpf/ttx --no-indexer
-ask 1 '--output-max takes a size' ttxd --output-max 1
-ask 1 'unknown argument --bogus' ttxd --output-max 2 --bogus
+ask 2 "invalid value '1' for '--output-max" ttxd --output-max 1
+ask 2 "unexpected argument '--bogus'" ttxd --output-max 2 --bogus
 
 ###### A root terminal, tracked, untracked, paused and typed into.
 mkfifo /tmp/a.in

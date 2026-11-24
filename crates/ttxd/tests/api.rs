@@ -87,6 +87,25 @@ fn the_daemon_refuses_a_bad_flag_before_it_starts() {
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
     // Half a destination's kept output is its start and half its end: two bytes at least.
-    assert!(refused(&["--output-max", "1"]).contains("--output-max takes a size"));
-    assert!(refused(&["--output-max", "2", "--bogus"]).contains("unknown argument --bogus"));
+    assert!(refused(&["--output-max", "1"]).contains("for '--output-max <SIZE>'"));
+    assert!(refused(&["--output-max", "2", "--bogus"]).contains("unexpected argument '--bogus'"));
+}
+
+#[test]
+fn the_daemon_prints_its_configuration_without_starting() {
+    let store = tempfile::tempdir().expect("store");
+    let out = Command::new(env!("CARGO_BIN_EXE_ttxd"))
+        .args(["--print-config", "--config", "/dev/null", "--raw-cap", "5G"])
+        .arg("--data-dir")
+        .arg(store.path())
+        .output()
+        .expect("run ttxd");
+    assert!(out.status.success(), "{out:?}");
+    let printed = String::from_utf8(out.stdout).expect("utf-8");
+    assert!(printed.contains("raw_cap = \"5G\"  # flag\n"), "{printed}");
+    assert!(
+        printed.contains("# configuration file: /dev/null\n"),
+        "{printed}"
+    );
+    assert_eq!(std::fs::read_dir(store.path()).unwrap().count(), 0);
 }

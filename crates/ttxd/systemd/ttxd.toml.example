@@ -1,0 +1,60 @@
+# ttxd's configuration: copy to /etc/ttx/ttxd.toml (or start ttxd with --config PATH).
+# Every key is optional; the values shown are the built-in defaults. An unknown key is
+# refused. A flag of the same name (`ttxd --help`) overrides the file, and a capture level,
+# input permission or retention limit saved with `ttx` or the dashboard overrides both.
+# `ttxd --print-config` shows what the daemon would start with and where each value came from.
+#
+# Sizes are strings with a binary unit ("20G", "512M", "4K", "1T") or whole bytes.
+# Ages are strings with a unit ("30d", "12h", "90m", "45s") or whole seconds. Zero is no limit.
+
+# The root-only recording store (--data-dir).
+data_dir = "/var/lib/ttx"
+
+# Where the eBPF programs are pinned, so a restart loses nothing the kernel held (--pin-dir).
+# `pin = false` pins nothing (--no-pin); it cannot be set with pin_dir.
+pin_dir = "/sys/fs/bpf/ttx"
+# pin = false
+
+# What is recorded at first: "pipes", "ptys" or "shells" (--level).
+level = "ptys"
+
+# Whether administrators may type into observed terminals, at first (--allow-input).
+allow_input = false
+
+# Commands taken as relays to another terminal (--relay-commands A,B).
+relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl"]
+
+[indexer]
+# The `ttx` binary whose indexer gives derived text and search (--indexer). The default is the
+# `ttx` beside `ttxd`, when there is one. `enabled = false` runs none (--no-indexer); it cannot
+# be set with path.
+# path = "/usr/local/bin/ttx"
+# enabled = false
+
+[retention]
+# Recorded terminal bytes and their segment indexes (--raw-cap).
+raw_cap = "20G"
+# Derived text and its segment indexes (--text-cap). Unset, four times raw_cap.
+# text_cap = "80G"
+# Kept output one user's runs may hold (--output-cap).
+output_cap = "1G"
+# Output kept per destination of a run, half its start and half its end; 2 bytes at least
+# (--output-max).
+output_max = "256K"
+
+# Each kind's share of raw_cap (cap, no more than raw_cap) and how long after its last write a
+# segment is kept (max_age): --pipes-cap, --pipes-max-age, and so on.
+[retention.pipes]
+# Runs: commands started without a terminal, with their kept output.
+cap = "0"
+max_age = "0"
+
+[retention.ptys]
+# Observed terminals but a `ttx shell`'s.
+cap = "0"
+max_age = "0"
+
+[retention.shells]
+# `ttx shell` recordings.
+cap = "0"
+max_age = "0"

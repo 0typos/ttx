@@ -69,7 +69,10 @@ sudo systemctl enable --now ttxd.service
 ttx list
 ```
 
-Recordings live in the root-only store at `/var/lib/ttx`. From a committed
+Recordings live in the root-only store at `/var/lib/ttx`. The daemon reads
+its settings from `/etc/ttx/ttxd.toml` when present
+([example](crates/ttxd/systemd/ttxd.toml.example)); its flags override the
+file, and `ttxd --print-config` shows what it would start with. From a committed
 checkout, `just deploy` upgrades both binaries in one step and puts the old
 ones back if the daemon does not come up. Upgrading by hand, choosing a
 storage budget, and running a foreground daemon to try it first are in the
