@@ -33,6 +33,32 @@ impl Kind {
     }
 }
 
+/// The kind of the recording directory `dir`, by where it is filed and, for an observed
+/// terminal, whether an owner record names a `ttx` proxy for it: the record is written as the
+/// terminal closes, so a `ttx shell`'s observed copy counts as a pty until then.
+pub fn kind_of(dir: &Path, terminals: &Path, owners: Option<&crate::delete::Owners>) -> Kind {
+    if run_owner(dir).is_some() {
+        return Kind::Pipes;
+    }
+    if dir.parent() != Some(terminals) {
+        return Kind::Shells;
+    }
+    let proxied = dir
+        .file_name()
+        .and_then(|id| owners?.get(id.to_str()?))
+        .is_some_and(|records| records.iter().any(|o| o.proxy_pid != 0));
+    if proxied { Kind::Shells } else { Kind::Ptys }
+}
+
+/// The login user a run directory (`<data>/runs/<uid>/<id>`) belongs to, or none for any
+/// other recording.
+pub fn run_owner(dir: &Path) -> Option<u32> {
+    let user = dir.parent()?;
+    (user.parent()?.file_name()? == "runs")
+        .then(|| user.file_name()?.to_str()?.parse().ok())
+        .flatten()
+}
+
 /// Every retention limit, in one place whichever way it was set (flags, the saved policy,
 /// `SetRetention`), so a loader of another source has one thing to fill. A per-kind value is
 /// indexed by [`Kind`]; zero there is no limit.

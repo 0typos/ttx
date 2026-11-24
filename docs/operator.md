@@ -168,16 +168,22 @@ them. Each kind can have a cap of its own and a maximum age; zero or
 leaving the option out means none, which is the default. A kind's cap is
 a share of the raw cap: the daemon refuses one larger than the raw cap, at
 start and from the dashboard. A kind over its cap gives up its own oldest
-segments, and only its own. Over the raw cap, pipes go first, then ptys,
-then shells, oldest first within each. Each cap has the same hard limit,
-125%, past which segments go before their text is indexed. Ages take `s`,
+segments whose text is indexed, and only its own; unindexed text waits.
+Over the raw cap the order is by kind, not age: pipes go first, then ptys,
+then shells, oldest first within each. Only the raw cap has the hard
+limit, 125%, past which segments go before their text is indexed. Ages take `s`,
 `m`, `h` or `d` (`30d`, `12h`, `90m`) and apply to each segment by its
 last write, so a terminal left open for weeks sheds its old segments while
 it runs. An age never takes text the indexer has not logged, the newest
 segment of a recording that may still grow, a run still being written, or
-output not yet finished. Kept output counts against the pipes cap and
-age, beside its own `--output-cap`; it does not count against the raw
-cap. `ttx store status` reports each kind's limits and what it holds.
+output not yet finished or indexed. Kept output counts against the pipes
+cap and age, beside its own `--output-cap`; it does not count against the
+raw cap, so `pipes_bytes` in `ttx store status` is the runs' share of
+`raw_bytes`, and the pipes cap is measured against that plus
+`output_bytes`. Without an indexer (`--no-indexer`) no text is logged and
+ages take only observed copies a `ttx shell` also saved; the daemon warns
+at start. Retention's order applies to `ttx store prune --kind` too: a
+closed shell's observed copy is pruned with shells.
 
 A `ttx shell` is held twice: its own recording and the daemon's observed
 copy of the same terminal. Once the shell has exited and the daemon has its

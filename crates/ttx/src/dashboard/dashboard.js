@@ -208,10 +208,12 @@ function parse(value) {
   return bytes > 0n && bytes <= 18446744073709551615n ? bytes : null;
 }
 
+// As ttxd reads an age: seconds, or a lower-case s, m, h or d, within a u64.
 function parseAge(value) {
-  const match = /^(\d{1,15})([smhd]?)$/i.exec(value.trim());
+  const match = /^(\d{1,20})([smhd]?)$/.exec(value.trim());
   if (!match) return null;
-  return BigInt(match[1]) * BigInt({ "": 1, s: 1, m: 60, h: 3600, d: 86400 }[match[2].toLowerCase()]);
+  const secs = BigInt(match[1]) * BigInt({ "": 1, s: 1, m: 60, h: 3600, d: 86400 }[match[2]]);
+  return secs <= 18446744073709551615n ? secs : null;
 }
 
 function age(secs) {
@@ -325,14 +327,18 @@ function renderStorage(storage) {
   meter("free-meter", latest.filesystem_available_bytes, latest.filesystem_total_bytes, "Available space");
   for (const k of kinds) {
     const cap = limitOf(latest, `${k}_cap_bytes`);
-    const used = latest[`${k}_bytes`] ?? null;
+    // Each kind's share of the raw bytes; the pipes cap counts kept output beside its share.
+    const share = latest[`${k}_bytes`] ?? null;
+    const output = k === "pipes" && cap !== "0" && share !== null ? latest.output_bytes ?? null : null;
+    const used = output === null ? share : (BigInt(share) + BigInt(output)).toString();
     const maxAge = limitOf(latest, `${k}_max_age_secs`);
     label(`${k}-used`, size(used));
     meter(`${k}-meter`, used, cap === "0" ? latest.raw_cap_bytes : cap, kindNames[k]);
     if (cap === "0") {
       byId(`${k}-target`).classList.remove("over-target");
-      label(`${k}-target`, "No cap of its own");
+      label(`${k}-target`, "Its share of the raw target");
     } else target(`${k}-target`, used, cap);
+    if (output !== null) byId(`${k}-target`).textContent += ` · ${size(output)} of it kept output`;
     if (maxAge !== "0") byId(`${k}-target`).textContent += ` · ${age(maxAge)} after last write`;
   }
   label("cap-summary", `Combined targets are ${size(BigInt(latest.raw_cap_bytes) + BigInt(latest.text_cap_bytes))}.`);

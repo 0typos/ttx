@@ -163,7 +163,8 @@ message StorageStatus {
   uint64 shells_max_age_secs = 20;
   uint64 ptys_max_age_secs = 21;
   uint64 pipes_max_age_secs = 22;
-  // What each kind holds: its raw segments, and for pipes their kept output too.
+  // Each kind's share of `raw_bytes`. The pipes cap counts `output_bytes` beside
+  // `pipes_bytes`, though the raw cap does not.
   optional uint64 shells_bytes = 23;
   optional uint64 ptys_bytes = 24;
   optional uint64 pipes_bytes = 25;

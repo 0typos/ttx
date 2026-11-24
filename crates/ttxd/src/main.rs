@@ -128,6 +128,13 @@ fn start() -> anyhow::Result<Daemon> {
         "{boot_id}/{}",
         health::unix_ns()
     )));
+    // Age takes only text the indexer logged: without one, only copies a `ttx shell` also saved.
+    if opts.indexer.is_none() && policy.kind_max_ages.iter().any(|&age| age != 0) {
+        let warning = "maximum ages are set but there is no indexer: no text is logged, so \
+                       age expires only observed copies a `ttx shell` also saved";
+        eprintln!("ttxd: {warning}");
+        health.emit("retention-age-unindexed", 1, warning);
+    }
     if let Some(error) = settings_error {
         health.emit(
             "capture-settings",
@@ -2425,6 +2432,15 @@ impl Options {
                         .and_then(retention::parse_size)
                         .context("--raw-cap takes a size: 20G, 512M, or bytes")?;
                 }
+                "--relay-commands" => {
+                    opts.relay_commands = args
+                        .next()
+                        .context("--relay-commands needs a list")?
+                        .split(',')
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
                 // Each kind's own limits (`--shells-cap`, `--pipes-max-age`): zero is none.
                 flag => {
                     let Some((kind, limit)) = flag
@@ -2813,8 +2829,11 @@ mod tests {
             "30d",
             "--pipes-max-age",
             "90m",
+            "--relay-commands",
+            "tmux,,screen",
         ])
         .expect("flags");
+        assert_eq!(opts.relay_commands, ["tmux", "screen"]);
         assert_eq!(
             opts.retention,
             retention_policy::Policy {

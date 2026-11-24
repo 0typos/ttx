@@ -12,8 +12,8 @@
 //! A segment past its kind's age goes, whatever the space, if it could go under a cap (its
 //! text logged, never a newest the protections keep); age is a segment's, not its
 //! recording's, so a long-lived terminal sheds its old segments as it goes on. A kind over
-//! its cap gives up its own oldest; a store over the raw cap gives up pipes, then ptys, then
-//! shells, each with the same hard limit past which unlogged text goes too.
+//! its cap gives up its own oldest logged segments; a store over the raw cap gives up pipes,
+//! then ptys, then shells, and only it has the hard limit past which unlogged text goes too.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -28,26 +28,9 @@ use ttx_id::Id;
 use ttx_log::tombstone;
 
 use crate::owned;
-use crate::retention_policy::{Kind, Policy};
+use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
 const EVERY: Duration = Duration::from_secs(60);
-
-/// The kind of the recording directory `dir`, by where it is filed and, for an observed
-/// terminal, whether an owner record names a `ttx` proxy for it: the record is written as the
-/// terminal closes, so a `ttx shell`'s observed copy counts as a pty until then.
-fn kind_of(dir: &Path, terminals: &Path, owners: Option<&crate::delete::Owners>) -> Kind {
-    if run_owner(dir).is_some() {
-        return Kind::Pipes;
-    }
-    if dir.parent() != Some(terminals) {
-        return Kind::Shells;
-    }
-    let proxied = dir
-        .file_name()
-        .and_then(|id| owners?.get(id.to_str()?))
-        .is_some_and(|records| records.iter().any(|o| o.proxy_pid != 0));
-    if proxied { Kind::Shells } else { Kind::Ptys }
-}
 
 /// A raw segment, or a run's kept output, that could go.
 #[derive(Debug)]
@@ -62,6 +45,8 @@ struct Candidate {
     kind: Kind,
     /// A run's kept output (`.out`): counted with pipes, never against the raw cap.
     output: bool,
+    /// Expired by an earlier cap in this pass.
+    taken: bool,
 }
 
 /// What one eviction pass did, and what it left.
@@ -119,7 +104,7 @@ pub fn spawn(
                 ) {
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
-                        raw_held = Some((pass.held, pass.output));
+                        raw_held = Some(pass.held);
                     }
                     Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
                 }
@@ -172,14 +157,10 @@ pub fn spawn(
                 let mut status = storage
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                status.raw_bytes = raw_held.map(|(held, _)| held.iter().sum());
+                status.raw_bytes = raw_held.map(|held| held.iter().sum());
+                // Shares of `raw_bytes`: the pipes cap counts `output_bytes` beside its share.
                 [status.pipes_bytes, status.ptys_bytes, status.shells_bytes] =
-                    Kind::ALL.map(|kind| {
-                        let (held, output) = raw_held?;
-                        // What the output cap left, where it ran after this pass.
-                        let output = output_bytes.unwrap_or(output);
-                        Some(held[kind as usize] + if kind == Kind::Pipes { output } else { 0 })
-                    });
+                    Kind::ALL.map(|kind| Some(raw_held?[kind as usize]));
                 status.text_bytes = text_bytes;
                 status.output_bytes = output_bytes;
                 status.filesystem_available_bytes = filesystem.map(|(available, _)| available);
@@ -238,7 +219,7 @@ fn notify(health: &crate::health::Health, policy: &Policy, pass: &Pass) {
         })
         .map(|kind| {
             format!(
-                "{} {} bytes held of a {} byte cap",
+                "{} {} bytes held of a {} byte cap, the rest waiting for the indexer",
                 kind.name(),
                 pass.kind_held(kind),
                 policy.kind_caps[kind as usize]
@@ -530,36 +511,40 @@ fn expire_output(path: &Path, why: &str) -> std::io::Result<()> {
     fs::remove_file(path)
 }
 
-/// The login user a run directory (`<data>/runs/<uid>/<id>`) belongs to, or none for any
-/// other recording.
-fn run_owner(dir: &Path) -> Option<u32> {
-    let user = dir.parent()?;
-    (user.parent()?.file_name()? == "runs")
-        .then(|| user.file_name()?.to_str()?.parse().ok())
+/// The directories in `d`.
+fn subdirs(d: &Path) -> Vec<PathBuf> {
+    fs::read_dir(d)
+        .into_iter()
         .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
 }
 
 /// The recording directories retention covers.
 fn recordings(data: &Path) -> Vec<PathBuf> {
-    let dirs = |d: &Path| -> Vec<PathBuf> {
-        fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect()
-    };
-    let mut out = dirs(&data.join("terminals"));
+    let mut out = subdirs(&data.join("terminals"));
     // Under `runs/` only a user's directory, by its number, holds runs.
-    let users = dirs(&data.join("runs")).into_iter().filter(|user| {
+    let users = subdirs(&data.join("runs")).into_iter().filter(|user| {
         user.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.parse::<u32>().is_ok())
     });
-    for uid in dirs(&data.join("owned")).into_iter().chain(users) {
-        out.extend(dirs(&uid));
+    for uid in users {
+        out.extend(subdirs(&uid));
     }
+    out.extend(owned_recordings(data));
+    out.retain(|d| !tombstone::is_tombstoned(d));
+    out
+}
+
+/// The `ttx shell` recordings, `owned/<uid>/<id>`, not deleted.
+fn owned_recordings(data: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = subdirs(&data.join("owned"))
+        .iter()
+        .flat_map(|uid| subdirs(uid))
+        .collect();
     out.retain(|d| !tombstone::is_tombstoned(d));
     out
 }
@@ -616,13 +601,22 @@ fn evict(
             .then(|| fs::read_to_string(&rendered).ok())
             .flatten()
             .map(|w| std::ffi::OsString::from(w.trim()));
+        let covered = |seg: &Path| {
+            watermark
+                .as_ref()
+                .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()))
+        };
+        // The indexer logs a run's kept output once the run is sealed, with its last segment.
+        let output_logged = kind == Kind::Pipes
+            && dir.join(crate::runs::CLOSED).is_file()
+            && segs
+                .last()
+                .map_or(watermark.is_some(), |(seg, _)| covered(seg));
         let newest = segs.len().saturating_sub(1);
         for (i, (seg, m)) in segs.into_iter().enumerate() {
             let bytes = m.len() + fs::metadata(seg.with_extension("idx")).map_or(0, |m| m.len());
             pass.held[kind as usize] += bytes;
-            let rendered = watermark
-                .as_ref()
-                .is_some_and(|w| seg.file_name().is_some_and(|n| n <= w.as_os_str()));
+            let rendered = covered(&seg);
             candidates.push(Candidate {
                 seg,
                 mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
@@ -632,10 +626,11 @@ fn evict(
                 copy: false,
                 kind,
                 output: false,
+                taken: false,
             });
         }
         if kind == Kind::Pipes {
-            // Its text is logged as it is indexed, and it may go once finished (`may_go`).
+            // Logged with its run (`output_logged`), and never before it is finished (`may_go`).
             for path in names
                 .into_iter()
                 .filter(|p| p.extension().is_some_and(|x| x == ttx_log::piped::EXT))
@@ -649,11 +644,12 @@ fn evict(
                         seg: path,
                         mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                         bytes: m.len(),
-                        rendered: true,
+                        rendered: output_logged,
                         newest: false,
                         copy: false,
                         kind,
                         output: true,
+                        taken: false,
                     });
                 }
             }
@@ -735,7 +731,7 @@ fn evict(
         let cap = policy.kind_caps[kind as usize];
         if cap != 0 {
             take(
-                &candidates,
+                &mut candidates,
                 Some(kind),
                 cap,
                 &mut pass,
@@ -746,7 +742,7 @@ fn evict(
         }
     }
     take(
-        &candidates,
+        &mut candidates,
         None,
         policy.raw_cap,
         &mut pass,
@@ -803,9 +799,10 @@ fn may_go(c: &Candidate, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bool {
 }
 
 /// Let `candidates`, in the order they give way, go until what `kind` holds (the raw store,
-/// for none) is within `cap`: logged text first, then, past a quarter over, the rest.
+/// for none) is within `cap`: logged text only, but for the raw store, whose unlogged text
+/// goes too once it is a quarter over (the disk before the index).
 fn take(
-    candidates: &[Candidate],
+    candidates: &mut [Candidate],
     kind: Option<Kind>,
     cap: u64,
     pass: &mut Pass,
@@ -814,27 +811,25 @@ fn take(
     now_ns: u128,
 ) -> std::io::Result<()> {
     let held = |pass: &Pass| kind.map_or_else(|| pass.raw(), |k| pass.kind_held(k));
-    let (what, limit) = match kind {
-        None => ("the raw cap".to_owned(), "the hard limit".to_owned()),
-        Some(k) => (
-            format!("the {} cap", k.name()),
-            format!("the {} hard limit", k.name()),
-        ),
-    };
+    let what = kind.map_or_else(
+        || "the raw cap".to_owned(),
+        |k| format!("the {} cap", k.name()),
+    );
     let hard = cap.saturating_add(cap / 4);
-    for pass_unrendered in [false, true] {
-        for c in candidates {
+    let passes: &[bool] = if kind.is_some() {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &pass_unrendered in passes {
+        for c in candidates.iter_mut() {
             let now = held(pass);
             if now <= cap || (pass_unrendered && now <= hard) {
                 break;
             }
             // Kept output is not raw, and only its kind's cap takes it.
             let other = kind.map_or(c.output, |k| k != c.kind);
-            if other
-                || c.rendered == pass_unrendered
-                || pass.gone.iter().any(|(s, ..)| s == &c.seg)
-                || !may_go(c, terminals, open)
-            {
+            if other || c.taken || c.rendered == pass_unrendered || !may_go(c, terminals, open) {
                 continue;
             }
             let why = if c.copy {
@@ -845,9 +840,10 @@ fn take(
             } else if c.rendered {
                 format!("retention at {now_ns}: over {what} of {cap} bytes\n")
             } else {
-                format!("retention at {now_ns}: over {limit}, before its text was logged\n")
+                format!("retention at {now_ns}: over the hard limit, before its text was logged\n")
             };
             c.expire(&why)?;
+            c.taken = true;
             pass.release(c);
             pass.gone.push((c.seg.clone(), c.rendered, c.kind));
         }
@@ -867,9 +863,9 @@ fn saved_twice(
     open: &Mutex<HashSet<Id>>,
     owners: &crate::delete::Owners,
 ) -> HashSet<PathBuf> {
-    let whole: Vec<(u32, owned::PrivateOwner)> = recordings(data)
+    let whole: Vec<(u32, owned::PrivateOwner)> = owned_recordings(data)
         .into_iter()
-        .filter(|dir| dir.parent() != Some(terminals) && tombstone::no_links(data, dir))
+        .filter(|dir| tombstone::no_links(data, dir))
         .filter(|dir| fs::read(dir.join(tombstone::PRIVATE_CLOSED)).is_ok_and(|m| m.is_empty()))
         .filter(|dir| {
             let names: Vec<PathBuf> = fs::read_dir(dir)
@@ -1375,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn kind_caps_keep_every_protection_and_only_the_hard_limit_takes_unlogged_text() {
+    fn kind_caps_keep_every_protection_and_never_take_unlogged_text() {
         let data = tempfile::tempdir().expect("tempdir");
         let root = data.path();
         let live = Id::from_u128(5);
@@ -1397,19 +1393,15 @@ mod tests {
             kind_caps: [1, 160, 1],
             ..Policy::default()
         };
-        // Ptys hold 400 of 160: the open one's older segment goes and its newest stays;
-        // unlogged text goes only as far as the hard limit, 200; the run and the shell, each
-        // over a cap of a byte, keep the segments still being written.
+        // Ptys hold 400 of 160, past their hard limit too: the open one's older segment goes
+        // and its newest stays; unlogged text waits for the indexer, or the raw cap's hard
+        // limit. The run and the shell, each over a cap of a byte, keep the segments still
+        // being written.
         let pass = evict(root, &policy, 7, &open, None, None).expect("evict");
-        assert_eq!(
-            pass.gone,
-            [
-                (open_pty.join("o1.seg"), true, Kind::Ptys),
-                (unlogged.join("u1.seg"), false, Kind::Ptys),
-            ]
-        );
+        assert_eq!(pass.gone, [(open_pty.join("o1.seg"), true, Kind::Ptys)]);
         for kept in [
             open_pty.join("o2.seg"),
+            unlogged.join("u1.seg"),
             unlogged.join("u2.seg"),
             run.join("only.seg"),
             shell.join("only.seg"),
@@ -1514,12 +1506,22 @@ mod tests {
         // The oldest is still being written: the finished one after it goes instead.
         let (writing, finished) = (output(1, false, now - 300), output(2, true, now - 200));
         segments(&run, &["only"], 100, now - 100);
-        logged(root, &run, "only");
-        fs::write(run.join(crate::runs::CLOSED), b"").expect("sealed");
         let policy = Policy {
             raw_cap: 10_000,
             kind_caps: [400, 0, 0],
+            kind_max_ages: [1, 0, 0],
             ..Policy::default()
+        };
+        // Its text is logged with the run's once that is sealed: until then neither cap nor
+        // age takes it.
+        logged(root, &run, "only");
+        let now_ns = u128::from(now) * 1_000_000_000;
+        let pass = evict(root, &policy, now_ns, &Mutex::default(), None, None).expect("evict");
+        assert!(pass.gone.is_empty() && pass.aged == 0, "{pass:?}");
+        fs::write(run.join(crate::runs::CLOSED), b"").expect("sealed");
+        let policy = Policy {
+            kind_max_ages: [0; 3],
+            ..policy
         };
         let pass = evict(root, &policy, 7, &Mutex::default(), None, None).expect("evict");
         assert_eq!(pass.gone, [(finished.clone(), true, Kind::Pipes)]);

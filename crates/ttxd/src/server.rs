@@ -2306,6 +2306,7 @@ impl Ttxd for Service {
                     &request.kinds,
                     request.smaller_than_bytes,
                     &|key| still_open(&open, key),
+                    &records,
                 );
                 let (mut old, not_indexed) = match &binary {
                     Some(binary) => by_command_text(binary, data, old, &request)?,
@@ -3669,7 +3670,7 @@ fn held(dir: &Path) -> Option<(u64, u64)> {
 /// `cutoff_ms` and holding fewer than `smaller_than` bytes (any size, for none), with their
 /// size, and apart the keys of those still being written: an open run, an observed
 /// recording `is_open` says the store may still write, or a managed one whose `ttx shell`
-/// still runs.
+/// still runs. A kind is what retention counts it as, by `owners`.
 fn prune_candidates(
     data: &Path,
     keys: Vec<String>,
@@ -3677,21 +3678,19 @@ fn prune_candidates(
     kinds: &[String],
     smaller_than: Option<u64>,
     is_open: &dyn Fn(&str) -> bool,
+    owners: &crate::delete::Owners,
 ) -> (Vec<PrunedRecording>, Vec<String>) {
     let (mut old, mut still_written) = (Vec::new(), Vec::new());
+    let terminals = data.join("terminals");
     for key in keys {
         let Some(parsed) = RecordingKey::parse(&key) else {
             continue;
         };
-        let kind = match parsed {
-            RecordingKey::Run(..) => "pipes",
-            RecordingKey::Observed(_) => "ptys",
-            RecordingKey::Owned(..) => "shells",
-        };
+        let dir = parsed.dir(data);
+        let kind = crate::retention_policy::kind_of(&dir, &terminals, Some(owners)).name();
         if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
             continue;
         }
-        let dir = parsed.dir(data);
         let Some((last_write_unix_ms, bytes)) = held(&dir) else {
             continue;
         };
@@ -4584,8 +4583,25 @@ mod tests {
         .expect("ms");
         let open = id(4);
         let is_open = |key: &str| key == open;
-        let (found, still) =
-            prune_candidates(data.path(), keys.clone(), cutoff, &[], None, &is_open);
+        // The daemon's record that a `ttx shell`'s proxy owned the third: retention counts it
+        // with shells, and so does pruning.
+        let owners = crate::delete::Owners::from([(
+            id(3),
+            vec![ttx_frame::v1::Owner {
+                uids: vec![1000],
+                proxy_pid: 4242,
+                ..Default::default()
+            }],
+        )]);
+        let (found, still) = prune_candidates(
+            data.path(),
+            keys.clone(),
+            cutoff,
+            &[],
+            None,
+            &is_open,
+            &owners,
+        );
         let found: Vec<_> = found.iter().map(|r| (r.key.as_str(), r.bytes)).collect();
         assert_eq!(found, [(keys[0].as_str(), 10), (keys[2].as_str(), 10)]);
         assert_eq!(still, [keys[1].clone(), keys[3].clone()]);
@@ -4596,10 +4612,24 @@ mod tests {
             &["pipes".into()],
             None,
             &is_open,
+            &owners,
         );
         let pipes: Vec<_> = pipes.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(pipes, [keys[0].as_str()]);
         assert_eq!(still, [keys[1].clone()]);
+        for (kind, want) in [("shells", vec![keys[2].as_str()]), ("ptys", vec![])] {
+            let (found, _) = prune_candidates(
+                data.path(),
+                keys.clone(),
+                cutoff,
+                &[kind.into()],
+                None,
+                &is_open,
+                &owners,
+            );
+            let found: Vec<_> = found.iter().map(|r| r.key.as_str()).collect();
+            assert_eq!(found, want, "{kind}");
+        }
         // Ten bytes each: smaller than ten takes none, than eleven takes both.
         for (limit, taken) in [(10, 0), (11, 2)] {
             let (small, _) = prune_candidates(
@@ -4609,6 +4639,7 @@ mod tests {
                 &[],
                 Some(limit),
                 &is_open,
+                &owners,
             );
             assert_eq!(small.len(), taken, "smaller than {limit}");
         }
