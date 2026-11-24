@@ -575,8 +575,16 @@ impl Relay {
             _ => false,
         });
         // Input the daemon vouches for joins the queue, under the queue's own rules.
-        for stream in c.take_vouched() {
-            if let Some(queue) = self.queue.as_mut() {
+        // A pause served in this pass refuses what was taken just ahead of it.
+        let refusal = self.input_refusal();
+        for mut stream in c.take_vouched() {
+            if !refusal.is_empty() {
+                let refused = ttx_frame::queue::Reply {
+                    refused: refusal.into(),
+                    ..Default::default()
+                };
+                queue::send_reply(&mut stream, &refused);
+            } else if let Some(queue) = self.queue.as_mut() {
                 queue.admit(stream);
             }
         }

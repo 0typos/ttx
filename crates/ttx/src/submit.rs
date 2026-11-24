@@ -65,7 +65,7 @@ fn flags(args: &[String]) -> anyhow::Result<(Submit, &[String], bool)> {
     let mut req = Submit {
         // The bearer grant, from the environment only (an argument would be
         // world-readable and recorded); the principal is the grant's.
-        grant: std::env::var("TTX_GRANT").unwrap_or_default(),
+        grant: crate::client::optional_grant()?.unwrap_or_default(),
         wait_ms: 10_000,
         ..Submit::default()
     };

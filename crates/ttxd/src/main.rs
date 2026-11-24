@@ -473,6 +473,7 @@ fn main() -> anyhow::Result<()> {
             let (done, _) = tokio::sync::oneshot::channel();
             let req = server::TrackRequest {
                 pid: 0,
+                peer: server::PeerPin::Unsupported,
                 uid: 0,
                 index,
                 expected_terminal: Some((ptr, first_seen, uid)),
@@ -1476,6 +1477,10 @@ fn set_tracking(
                 )));
             }
         }
+        // What was judged and vouched for is a pid: the caller's only while it still lives.
+        if let Err(gone) = req.peer.require_live() {
+            return Ok(Err(gone.message().to_owned()));
+        }
     }
     // Untrack: owned spools stop first, all of them or none.
     let mut paused = Vec::new();
@@ -1673,7 +1678,7 @@ fn change(
                 set.insert(ptr)
             };
             if let Err(e) = inserted {
-                for p in done {
+                for &p in &done {
                     let _ = set.remove(p);
                 }
                 return Ok(Err(format!("untracked set full or failing: {e}")));
@@ -1689,13 +1694,22 @@ fn change(
             }
         }
         let before = *meta_drops;
-        while drain(cap, store, live, totals, bad_version, meta_drops, Some(set))? {}
+        let quiet = drain_quiet(cap, store, live, totals, bad_version, meta_drops, Some(set))?;
         if *meta_drops != before {
             groups.clear();
             *lock_mirror(mirror)? = set.all().into_iter().collect();
             return Ok(Err(
                 "terminal identity changed while draining capture".into()
             ));
+        }
+        if !quiet {
+            // The marker cannot be placed after everything recorded before the change:
+            // what this request made dark is lit again, and nothing is said to have changed.
+            for &p in &done {
+                let _ = set.remove(p);
+                store.set_private(p, false);
+            }
+            return Ok(Err(BUSY.into()));
         }
         for &(ptr, index) in targets {
             stored(store, |s| s.marker(&marker(ptr, index), totals))?;
@@ -2149,6 +2163,8 @@ fn capture(
                 store.reconcile_dark(set.all());
             }
             store.set_legacy_metadata(true);
+            // The old programs stay attached and may keep producing: bounded, as a stop is.
+            let drain_by = Instant::now() + STOP_DRAIN;
             loop {
                 let more = drain(
                     &mut old,
@@ -2164,6 +2180,11 @@ fn capture(
                         .try_recover(&mut totals)
                         .context("finish recording old rings")?;
                 } else if !more {
+                    break;
+                } else if Instant::now() >= drain_by {
+                    eprintln!(
+                        "ttxd: the old rings stayed busy: what they still hold is not recorded"
+                    );
                     break;
                 }
             }

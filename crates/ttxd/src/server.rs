@@ -67,6 +67,8 @@ pub type SharedLive = Arc<Mutex<Live>>;
 pub struct TrackRequest {
     /// The caller, from its socket credentials.
     pub pid: u32,
+    /// How firmly that pid is known to be the process that connected.
+    pub peer: PeerPin,
     pub uid: u32,
     /// The pts index asked for, or -1 for the caller's own terminal.
     pub index: i32,
@@ -1435,6 +1437,7 @@ impl Ttxd for Service {
             .as_ref()
             .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
         let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let req = request.into_inner();
         // Authorization happens in the drain loop, after it has seen the
         // caller's own exec, and with the live model it changes.
@@ -1443,6 +1446,7 @@ impl Ttxd for Service {
             .requests
             .send(TrackRequest {
                 pid,
+                peer,
                 uid,
                 index: req.index,
                 expected_terminal: None,
@@ -2266,6 +2270,11 @@ impl Ttxd for Service {
                 done,
             })
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+        let audit = tracking.audit.clone();
+        let input = req.input;
+        // On a task of its own: a caller that stops waiting must not leave a change
+        // made for everyone off the record.
+        tokio::spawn(async move {
         let state = answer
             .await
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?
@@ -2280,19 +2289,28 @@ impl Ttxd for Service {
                 );
             }
         }
-        if let Some(input) = req.input {
+        if let Some(input) = input {
             notes.push(format!(
                 "typing into terminals {}",
                 if input { "on" } else { "off" }
             ));
         }
-        self.audit("level", uid, &notes.join("; "));
+        let _ = audit.send(frame::Marker {
+            kind: "level".into(),
+            tty: None,
+            uid,
+            reason: notes.join("; "),
+            private: false,
+        });
         Ok(Response::new(ttx_api::v1::LevelReply {
             level: state.level.name().to_owned(),
             input: state.input,
             detached: state.detached,
             notes,
         }))
+        })
+        .await
+        .map_err(|_| Status::internal("the level change was interrupted"))?
     }
 
     async fn mute(&self, request: Request<MuteRequest>) -> Result<Response<MuteReply>, Status> {
@@ -2362,7 +2380,7 @@ impl Ttxd for Service {
                 let mut mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
                 if req.unmute {
                     let changed = mutes
-                        .unmute(req.pid, program)
+                        .unmute(req.pid, program, judged.map(|(start, _)| start))
                         .map_err(Status::failed_precondition)?;
                     notes.push(if changed {
                         "unmuted: launchers started from here are recorded (processes already marked stay unrecorded until they exit)".to_owned()
@@ -3041,7 +3059,7 @@ fn private_producer(pid: u32) -> Result<crate::owned::PrivateOwner, Status> {
 /// The kernel's handle on the process that connected. Its pid alone may name another
 /// process by the time it is looked at.
 #[derive(Clone)]
-enum PeerPin {
+pub enum PeerPin {
     Held(Arc<OwnedFd>),
     /// This kernel hands out none: the pid is all there is, as before it did.
     Unsupported,
@@ -3051,7 +3069,7 @@ enum PeerPin {
 
 impl PeerPin {
     /// Refuse unless the process that connected is, as far as can be told, still the caller.
-    fn require_live(&self) -> Result<(), Status> {
+    pub fn require_live(&self) -> Result<(), Status> {
         match self {
             PeerPin::Held(peer) => require_live_peer(peer),
             PeerPin::Unsupported => Ok(()),

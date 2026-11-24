@@ -12,7 +12,7 @@ use crate::notices::{History, follow};
 
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(args.is_empty(), "usage: ttx notify");
-    let grant = std::env::var("TTX_GRANT").unwrap_or_default();
+    let grant = crate::client::optional_grant()?.unwrap_or_default();
     follow(History::Desktop, grant, |kind, text| {
         let title = if kind.is_empty() {
             "ttx".to_owned()

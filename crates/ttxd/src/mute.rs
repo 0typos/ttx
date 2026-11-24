@@ -257,10 +257,18 @@ impl Mutes {
         &mut self,
         pid: Option<u32>,
         program: Option<&Path>,
+        judged: Option<Option<u64>>,
     ) -> Result<bool, String> {
         let program = program.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned()));
         let before = self.processes.len() + self.programs.len();
-        self.processes.retain(|p| Some(p.pid) != pid);
+        // Judged its owner's by one start (or as ended): a mute of another process that has
+        // the number by now is not this caller's to lift.
+        let meant = |p: &Process| match judged {
+            None => true,
+            Some(Some(start)) => p.start == start,
+            Some(None) => crate::live::start_ticks(p.pid) != Some(p.start),
+        };
+        self.processes.retain(|p| Some(p.pid) != pid || !meant(p));
         self.programs.retain(|p| Some(&p.path) != program.as_ref());
         let changed = before != self.processes.len() + self.programs.len();
         if changed {
@@ -434,7 +442,16 @@ mod tests {
         // Kept for this boot, and not past it.
         assert_eq!(Mutes::load(data.path(), "boot").processes.len(), 1);
         assert!(Mutes::load(data.path(), "other").processes.is_empty());
-        assert!(mutes.unmute(Some(me), None).expect("unmute"));
+        // Lifted only for the process the caller was found to own: not another at the
+        // number, and not as an ended one while it lives.
+        for other in [Some(start + 1), None] {
+            assert!(!mutes.unmute(Some(me), None, Some(other)).expect("left"));
+        }
+        assert!(
+            mutes
+                .unmute(Some(me), None, Some(Some(start)))
+                .expect("unmute")
+        );
         assert!(!mutes.muted(&header(15, me, my_start_ns)));
     }
 
