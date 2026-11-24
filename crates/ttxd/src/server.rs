@@ -1053,6 +1053,13 @@ impl Service {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
+    /// What a daemon that captures has, for the handlers that need capture.
+    fn tracking(&self) -> Result<&Tracking, Status> {
+        self.tracking
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))
+    }
+
     /// Binary and data root shared by the sandboxed history commands.
     fn history_store(&self) -> Result<(PathBuf, PathBuf), Status> {
         self.tracking
@@ -1072,10 +1079,7 @@ impl Ttxd for Service {
         if uid != 0 {
             return Err(Status::permission_denied("storage status requires root"));
         }
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let tracking = self.tracking()?;
         let storage = tracking
             .storage
             .lock()
@@ -1094,10 +1098,7 @@ impl Ttxd for Service {
                 "changing retention requires root",
             ));
         }
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let tracking = self.tracking()?;
         let storage = Arc::clone(&tracking.storage);
         let deleter = Arc::clone(&tracking.deleter);
         let request = request.into_inner();
@@ -1129,11 +1130,7 @@ impl Ttxd for Service {
     ) -> Result<Response<CommitPrivateSegmentReply>, Status> {
         let (uid, pid, peer_pid) = private_peer(&request)?;
         let req = request.into_inner();
-        let id = |bytes: Vec<u8>| {
-            <[u8; 16]>::try_from(bytes)
-                .map(Id::from_bytes)
-                .map_err(|_| Status::invalid_argument("a private spool id is 16 bytes"))
-        };
+        let id = |bytes: Vec<u8>| id_arg(&bytes, "a private spool id is 16 bytes");
         let recording = id(req.recording)?;
         let segment = id(req.segment)?;
         let segment_fd = req
@@ -1145,10 +1142,7 @@ impl Ttxd for Service {
         if req.segment_bytes == 0 && req.index_bytes > 0 {
             return Err(Status::invalid_argument("an index needs segment bytes"));
         }
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let tracking = self.tracking()?;
         let binary = tracking.proxy_binary()?;
         let deleter = Arc::clone(&tracking.deleter);
         let watches = Arc::clone(&tracking.private_watches);
@@ -1213,13 +1207,11 @@ impl Ttxd for Service {
         request: Request<FinishPrivateRecordingRequest>,
     ) -> Result<Response<FinishPrivateRecordingReply>, Status> {
         let (uid, pid, peer_pid) = private_peer(&request)?;
-        let id = <[u8; 16]>::try_from(request.into_inner().recording)
-            .map(Id::from_bytes)
-            .map_err(|_| Status::invalid_argument("a private spool id is 16 bytes"))?;
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let id = id_arg(
+            &request.into_inner().recording,
+            "a private spool id is 16 bytes",
+        )?;
+        let tracking = self.tracking()?;
         let binary = tracking.proxy_binary()?;
         let deleter = Arc::clone(&tracking.deleter);
         let slot = UserSlot::take(&PRIVATE_RUNNING, uid, 1, 4)
@@ -1248,10 +1240,7 @@ impl Ttxd for Service {
     ) -> Result<Response<QueueOwnedSpoolReply>, Status> {
         // Directory opening can block, even without reading any segment.
         static OPENING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let tracking = self.tracking()?;
         let (uid, pid) = caller(&request)?;
         let fd = request
             .into_inner()
@@ -1434,10 +1423,7 @@ impl Ttxd for Service {
         &self,
         request: Request<SetTrackingRequest>,
     ) -> Result<Response<SetTrackingReply>, Status> {
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let tracking = self.tracking()?;
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
@@ -1567,9 +1553,7 @@ impl Ttxd for Service {
         request: Request<RevokeGrantRequest>,
     ) -> Result<Response<RevokeGrantReply>, Status> {
         let (uid, _) = caller(&request)?;
-        let id = <[u8; 16]>::try_from(request.into_inner().id.as_slice())
-            .map(ttx_id::Id::from_bytes)
-            .map_err(|_| Status::invalid_argument("a grant id is 16 bytes"))?;
+        let id = id_arg(&request.into_inner().id, "a grant id is 16 bytes")?;
         let g = self
             .grants()?
             .revoke(id, uid)
@@ -1877,13 +1861,8 @@ impl Ttxd for Service {
     ) -> Result<Response<Self::WatchLiveStream>, Status> {
         let (uid, _) = caller(&request)?;
         let req = request.into_inner();
-        let id = <[u8; 16]>::try_from(req.recording.as_slice())
-            .map(Id::from_bytes)
-            .map_err(|_| Status::invalid_argument("the recording id is 16 bytes"))?;
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let id = id_arg(&req.recording, "the recording id is 16 bytes")?;
+        let tracking = self.tracking()?;
         let binary = tracking.proxy_binary()?;
         let slot = UserSlot::take(&LIVE_RUNNING, uid, LIVE_PER_UID, LIVE_STREAMS)
             .ok_or_else(|| Status::resource_exhausted("too many live observers"))?;
@@ -1940,13 +1919,11 @@ impl Ttxd for Service {
                 "observed live output requires root",
             ));
         }
-        let id = <[u8; 16]>::try_from(request.into_inner().recording.as_slice())
-            .map(Id::from_bytes)
-            .map_err(|_| Status::invalid_argument("the recording id is 16 bytes"))?;
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let id = id_arg(
+            &request.into_inner().recording,
+            "the recording id is 16 bytes",
+        )?;
+        let tracking = self.tracking()?;
         let slot = UserSlot::take(&LIVE_RUNNING, uid, LIVE_PER_UID, LIVE_STREAMS)
             .ok_or_else(|| Status::resource_exhausted("too many live observers"))?;
         let (done, result) = tokio::sync::oneshot::channel();
@@ -2020,9 +1997,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
-        let id = <[u8; 16]>::try_from(req.command_id.as_slice())
-            .map(Id::from_bytes)
-            .map_err(|_| Status::invalid_argument("a command id is 16 bytes"))?;
+        let id = id_arg(&req.command_id, "a command id is 16 bytes")?;
         self.export_recording(uid, pid, peer, key, req.token, ExportSelection::Command(id))
             .await
     }
@@ -2227,10 +2202,7 @@ impl Ttxd for Service {
     ) -> Result<Response<ttx_api::v1::LevelReply>, Status> {
         let (uid, _) = caller(&request)?;
         let req = request.into_inner();
-        let tracking = self
-            .tracking
-            .as_ref()
-            .ok_or_else(|| Status::unavailable("this daemon captures nothing"))?;
+        let tracking = self.tracking()?;
         let settings = Arc::clone(&tracking.settings);
         let read = || -> Result<ttx_api::v1::LevelReply, Status> {
             let s = settings
@@ -2522,9 +2494,7 @@ impl Ttxd for Service {
                 "typing through the daemon is root's; in a ttx shell use `ttx submit --raw` with a w grant",
             ));
         }
-        let id = <[u8; 16]>::try_from(req.terminal.as_slice())
-            .map(Id::from_bytes)
-            .map_err(|_| Status::invalid_argument("a terminal id is 16 bytes"))?;
+        let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {
             return Err(Status::invalid_argument("input is 1 to 1024 bytes"));
         }
@@ -3097,6 +3067,13 @@ fn peer_handle<T>(request: &Request<T>) -> PeerPin {
         }) => PeerPin::Unsupported,
         _ => PeerPin::Failed,
     }
+}
+
+/// An id a request carries as its sixteen bytes, or what to say of one that is not.
+fn id_arg(bytes: &[u8], what: &'static str) -> Result<Id, Status> {
+    <[u8; 16]>::try_from(bytes)
+        .map(Id::from_bytes)
+        .map_err(|_| Status::invalid_argument(what))
 }
 
 /// The caller's uid and pid, from its socket credentials.
