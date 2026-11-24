@@ -36,8 +36,8 @@ use ttx_api::v1::{
     QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
     RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
     SearchStoreRequest, SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest,
-    SetTrackingReply, SetTrackingRequest, StoreHit, WatchCommandsRequest, WatchHealthRequest,
-    WatchLiveRequest,
+    SetTrackingReply, SetTrackingRequest, StoreHit, Terminal, WatchCommandsRequest,
+    WatchHealthRequest, WatchLiveRequest,
 };
 use ttx_api::v1::{GetStorageRequest, SetRetentionRequest, StorageStatus};
 
@@ -46,7 +46,10 @@ use ttx_id::Id;
 use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
 use ttx_log::{parse_segment_selection, retained_segments};
 
+use crate::delete::Deleter;
+use crate::grants::Proxy;
 use crate::live::Live;
+use crate::mute::{Launched, Mutes};
 use crate::sockets::Sockets;
 
 #[path = "server/history.rs"]
@@ -1298,6 +1301,7 @@ impl Ttxd for Service {
         } else {
             None
         };
+        let resolve = selected.is_some() || request.resolve_managed;
         // Read /proc and the socket dump before taking the lock the drain
         // loop needs.
         let sockets = self.sockets().await?;
@@ -1312,7 +1316,7 @@ impl Ttxd for Service {
             if let Some(id) = selected {
                 terminals.retain(|t| t.id == id.to_bytes());
             }
-            let proxies = if selected.is_some() || request.resolve_managed {
+            let proxies = if resolve {
                 terminals
                     .iter()
                     .filter_map(|t| {
@@ -1335,38 +1339,6 @@ impl Ttxd for Service {
                 .and_then(|map| map.observed(t.tty_ptr, first_seen))
                 .filter(|owner| uid == 0 || uid == *owner);
         }
-        let selected_proxy = selected.and_then(|_| proxies.first().map(|(_, proxy)| *proxy));
-        let mut resolved = HashMap::new();
-        if !proxies.is_empty()
-            && let Some(binary) = self.tracking.as_ref().and_then(|t| t.proxy_binary().ok())
-        {
-            let work = futures_util::stream::iter(proxies).map(|(tty, proxy)| {
-                let binary = binary.clone();
-                tokio::task::spawn_blocking(move || {
-                    let uid = crate::live::uid_of(proxy.pid)?;
-                    let recording = proxy_recording(proxy, uid, &binary, RECORDING_ID).ok()?;
-                    Some((tty, (proxy, format!("owned/{uid}/{recording}"))))
-                })
-            });
-            let mut lookups = futures_util::StreamExt::buffer_unordered(work, 4);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            loop {
-                let next = if selected.is_some() {
-                    lookups.next().await
-                } else {
-                    tokio::time::timeout_at(deadline, lookups.next())
-                        .await
-                        .ok()
-                        .flatten()
-                };
-                let Some(result) = next else { break };
-                if let Some((tty, result)) =
-                    result.map_err(|_| Status::internal("proxy lookup failed"))?
-                {
-                    resolved.insert(tty, result);
-                }
-            }
-        }
         let ids: Vec<Option<Id>> = terminals
             .iter()
             .map(|t| {
@@ -1375,26 +1347,9 @@ impl Ttxd for Service {
                     .map(Id::from_bytes)
             })
             .collect();
-        if selected.is_some() || request.resolve_managed {
-            let live = self
-                .live
-                .lock()
-                .map_err(|_| Status::internal("live model poisoned"))?;
-            for (t, &id) in terminals.iter_mut().zip(&ids) {
-                let unchanged = id.is_some_and(|id| live.has_recording(t.tty_ptr, id));
-                let proxy = live.recording_proxy(t.tty_ptr);
-                if let Some((expected, key)) = resolved.remove(&t.tty_ptr)
-                    && unchanged
-                    && proxy == Some(expected)
-                {
-                    t.managed_recording = Some(key);
-                }
-                if selected.is_some() && (!unchanged || proxy != selected_proxy) {
-                    return Err(Status::failed_precondition(
-                        "the selected terminal changed, refresh the listing",
-                    ));
-                }
-            }
+        if resolve {
+            self.resolve_managed(&mut terminals, &ids, proxies, selected.is_some())
+                .await?;
         }
         // A terminal shows its owner and root the name of its recording. A
         // shell's own recording and the daemon's copy of it are one session,
@@ -2293,37 +2248,39 @@ impl Ttxd for Service {
         let live = Arc::clone(&self.live);
         let what = format!("{:?} {:?}", req.pid, req.program);
         let reply = tokio::task::spawn_blocking(move || {
-            let listed = |mutes: &crate::mute::Mutes| -> Vec<String> {
-                mutes
-                    .list()
-                    .into_iter()
-                    .filter(|(owner, _)| uid == 0 || owner.is_none_or(|o| o == uid))
-                    .map(|(_, line)| line)
-                    .collect()
-            };
             if req.list {
-                let mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
+                let mutes = mutes
+                    .lock()
+                    .map_err(|_| Status::internal("mutes poisoned"))?;
                 return Ok(Ok(MuteReply {
-                    muted: listed(&mutes),
+                    muted: visible_mutes(&mutes, uid),
                     ..Default::default()
                 }));
             }
-            let program = req.program.as_deref().map(std::path::Path::new);
-            match (req.pid, program) {
-                (Some(_), None) | (None, Some(_)) => {}
-                _ => return Err(Status::invalid_argument("name one launcher: a process or a program")),
-            }
-            if program.is_some() && uid != 0 {
+            let launcher = match (req.pid, req.program.as_deref()) {
+                (Some(target), None) => Launcher::Process(target),
+                (None, Some(program)) => Launcher::Program(Path::new(program)),
+                _ => {
+                    return Err(Status::invalid_argument(
+                        "name one launcher: a process or a program",
+                    ));
+                }
+            };
+            if matches!(launcher, Launcher::Program(_)) && uid != 0 {
                 return Err(Status::permission_denied(
                     "a program is muted for every user: root's to do",
                 ));
             }
             // Which process that number names, read before whose it is: the attestation
             // below takes time, and the number may be another user's process after it.
-            let judged = req.pid.filter(|_| uid != 0).map(|target| {
-                (crate::live::start_ticks(target), crate::live::uid_of(target))
-            });
-            if let (Some(target), Some((_, owner))) = (req.pid, judged)
+            let judged = match launcher {
+                Launcher::Process(target) if uid != 0 => Some((
+                    crate::live::start_ticks(target),
+                    crate::live::uid_of(target),
+                )),
+                _ => None,
+            };
+            if let (Launcher::Process(target), Some((_, owner))) = (launcher, judged)
                 && owner != Some(uid)
                 && !(req.unmute && owner.is_none())
             {
@@ -2338,57 +2295,10 @@ impl Ttxd for Service {
             }
             // Past the attestation: a refusal now is the owner's, worth recording
             // (unattested callers could flood the log).
-            Ok::<_, Status>((|| -> Result<MuteReply, Status> {
-            let mut notes = Vec::new();
-            let by = {
-                let mut mutes = mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?;
-                if req.unmute {
-                    let changed = mutes
-                        .unmute(req.pid, program, judged.map(|(start, _)| start))
-                        .map_err(Status::failed_precondition)?;
-                    notes.push(if changed {
-                        "unmuted: launchers started from here are recorded (processes already marked stay unrecorded until they exit)".to_owned()
-                    } else {
-                        "it was not muted".to_owned()
-                    });
-                    None
-                } else if let Some(target) = req.pid {
-                    let (name, start) = mutes
-                        .mute_process(target, judged.map(|(start, _)| start))
-                        .map_err(Status::failed_precondition)?;
-                    notes.push(format!("muted process {target} ({name}) for its life"));
-                    Some(crate::mute::Launched::Process(target, start))
-                } else {
-                    let path = mutes
-                        .mute_program(program.expect("one of the two"))
-                        .map_err(Status::failed_precondition)?;
-                    notes.push(format!("muted program {}", path.display()));
-                    Some(crate::mute::Launched::Program(path))
-                }
-            };
-            let mut deleted = Vec::new();
-            if req.delete
-                && let Some(by) = by
-            {
-                let owner = (uid != 0).then_some(uid);
-                for id in crate::mute::runs_of(deleter.data_dir(), owner, &by) {
-                    let id: String = id;
-                    let result = deleter.delete(&id, owner, uid, now_unix_ns(), &|t: &str| {
-                        still_open(&open, t)
-                    });
-                    match result {
-                        Ok(removed) => deleted.extend(removed),
-                        Err(e) => notes.push(format!("{id} not deleted: {e}")),
-                    }
-                }
-            }
-            let muted = listed(&*mutes.lock().map_err(|_| Status::internal("mutes poisoned"))?);
-            Ok(MuteReply {
-                muted,
-                deleted,
-                notes,
-            })
-            })())
+            let judged = judged.map(|(start, _)| start);
+            Ok(apply_mute(
+                &req, launcher, judged, uid, &mutes, &deleter, &open,
+            ))
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -2467,7 +2377,6 @@ impl Ttxd for Service {
         &self,
         request: Request<SendInputRequest>,
     ) -> Result<Response<SendInputReply>, Status> {
-        use ttx_frame::Message;
         // The kernel's handle on the process that connected: its pid alone
         // could be another process by the time it is looked at.
         let (uid, pid, peer) = private_peer(&request)
@@ -2493,175 +2402,41 @@ impl Ttxd for Service {
             .filter(|_| tracking.settings.lock().is_ok_and(|s| s.input));
         let live = Arc::clone(&self.live);
         let wait_ms = req.wait_ms.min(30_000);
-        let wait = Duration::from_millis(u64::from(wait_ms));
         // The whole request runs here, record included: a caller that goes
         // away cannot have its keys typed with nothing said of it.
         tokio::task::spawn_blocking(move || {
-            let note = |kind: &str, what: String| mark(&audit, kind, uid, what);
             // Uid 0 alone could be a container's root, which could not type there itself.
             let able = administrator(pid);
             let mut who = sender(pid);
-            who.push_str(&signed_in(req.dashboard_login.as_deref(), req.approver_login_uid, able)?);
+            who.push_str(&signed_in(
+                req.dashboard_login.as_deref(),
+                req.approver_login_uid,
+                able,
+            )?);
             require_live_peer(&peer)?;
+            let call = InputCall {
+                id,
+                uid,
+                who,
+                binary,
+                audit,
+            };
             if !able {
-                note("input-refused", format!("{id}: {who} lacks administrative capability"));
+                call.note(
+                    "input-refused",
+                    format!("{id}: {} lacks administrative capability", call.who),
+                );
                 return Err(Status::permission_denied(
                     "the sender needs full administrative capability on this host",
                 ));
             }
-            let (tty, proxy, owned, relays, unsure, on_terminal) = {
-                let live = live
-                    .lock()
-                    .map_err(|_| Status::internal("live model poisoned"))?;
-                let tty = live
-                    .tty_of(id)
-                    .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
-                // A ttx shell run from this terminal, or from one this terminal
-                // relays, reads it as its keyboard.
-                let relays = live.all_proxies().into_iter().any(|proxy| {
-                    live.ctty_of(proxy)
-                        .is_some_and(|(theirs, _)| live.shown_on(theirs, tty))
-                });
-                (
-                    tty,
-                    live.recording_proxy(tty),
-                    live.owner_proxy(tty).is_some(),
-                    relays,
-                    live.uncertain_through != 0,
-                    live.on_terminal(tty),
-                )
-            };
+            let target = InputTarget::read(&live, id)?;
             // A ttx shell's own queue types it, so its rules and its record hold.
             // Typing behind a proxy's back would also pass for its keyboard.
-            let Some(proxy) = proxy else {
-                if owned {
-                    return Err(Status::unavailable(
-                        "the terminal's ttx shell is not known well enough yet",
-                    ));
-                }
-                let Some(typing) = typing else {
-                    return Err(Status::failed_precondition(
-                        "typing into terminals that are not a ttx shell is off: root turns it on with `ttx level --input on`, and ttxd needs CAP_SYS_ADMIN and kernel programs it loaded itself",
-                    ));
-                };
-                let refuse = |why: &str| {
-                    note("input-refused", format!("{id}: {why} (from {who})"));
-                    Status::failed_precondition(why.to_owned())
-                };
-                // Keys typed there would pass for that shell's own keyboard,
-                // and with it for the hand that grants and deletes.
-                let (index, pids) = on_terminal
-                    .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
-                // What the daemon knows of processes has a hole in it: it cannot
-                // say no ttx shell is involved, so it does not type.
-                if unsure {
-                    return Err(refuse(
-                        "the daemon lost track of some processes and cannot tell what would read the keys: restart ttxd to type again",
-                    ));
-                }
-                if relays {
-                    return Err(refuse(
-                        "a ttx shell is involved with that terminal: send to the shell itself",
-                    ));
-                }
-                if let Some(why) = not_for_a_shell(index, &binary) {
-                    return Err(refuse(&why));
-                }
-                if req
-                    .data
-                    .iter()
-                    .position(|&b| b == b'\r' || b == b'\n')
-                    .is_some_and(|at| at + 1 < req.data.len())
-                {
-                    return Err(refuse("input ends at its first return: send the rest after"));
-                }
-                let Some(fd) = open_slave(&pids, index) else {
-                    return Err(refuse(
-                        "no process on that terminal has it open where the daemon can reach it",
-                    ));
-                };
-                let (done, typed) = std::sync::mpsc::channel();
-                typing
-                    .send(TypeRequest {
-                        id,
-                        tty,
-                        index,
-                        fd,
-                        data: req.data,
-                        uid,
-                        who,
-                        binary: binary.clone(),
-                        // Sooner than this side gives up, so "not typed" stays true.
-                        deadline: Instant::now() + Duration::from_secs(4),
-                        done,
-                    })
-                    .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
-                // The loop records what it did, typed or refused.
-                return match typed.recv_timeout(Duration::from_secs(6)) {
-                    Ok(Ok(queued)) => Ok(queued),
-                    Ok(Err(TypeError::Refused(why))) => Err(Status::failed_precondition(why)),
-                    Ok(Err(TypeError::Unrecorded(why))) => Err(Status::data_loss(why)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Status::unavailable(
-                        "the capture loop was too busy to take the keys: nothing was typed",
-                    )),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Status::unavailable(
-                        "the capture loop stopped while it had the keys: they may or may not have been typed",
-                    )),
-                };
+            let Some(proxy) = target.proxy else {
+                return type_unproxied(call, target, typing, req.data);
             };
-            // The same proxy process before and after, and still that terminal's.
-            let same = || {
-                crate::live::start_ticks(proxy.pid) == Some(proxy.start)
-                    && require_configured_proxy(proxy, &binary).is_ok()
-            };
-            if !same() {
-                return Err(Status::failed_precondition(
-                    "the terminal's ttx shell has ended or is not the installed ttx",
-                ));
-            }
-            let sent = req.data.len();
-            let submit = ttx_frame::queue::Submit {
-                raw: req.data,
-                principal: who.clone(),
-                wait_ms,
-                ..Default::default()
-            }
-            .encode_to_vec();
-            let answer = crate::proxyctl::inject(proxy.pid, &submit, wait)
-                .and_then(|answer| ttx_frame::queue::Reply::decode(answer.as_slice()).ok());
-            let bound = same()
-                && live
-                    .lock()
-                    .is_ok_and(|live| live.has_recording(tty, id));
-            match answer {
-                Some(reply) if reply.typed && bound => {
-                    // The proxy records the keys and their sender; this trail says only that it happened.
-                    note("input", format!("{id}: {sent} bytes from {who}"));
-                    Ok(u32::try_from(sent).unwrap_or(u32::MAX))
-                }
-                Some(reply) if reply.typed => {
-                    note("input", format!("{id}: {sent} bytes from {who}, as the terminal changed"));
-                    Err(Status::aborted(
-                        "the keys were typed, but the terminal changed meanwhile: check where they went",
-                    ))
-                }
-                Some(reply) => {
-                    let why: String = reply
-                        .refused
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(200)
-                        .collect();
-                    note("input-refused", format!("{id}: {why} (from {who})"));
-                    Err(Status::failed_precondition(why))
-                }
-                None => {
-                    note("input-unknown", format!("{id}: {sent} bytes from {who}, no answer"));
-                    Err(Status::unavailable(
-                        "the terminal's ttx shell did not answer (one started before this version cannot); the keys may or may not have been typed",
-                    ))
-                }
-            }
+            submit_to_proxy(&call, &live, proxy, target.tty, req.data, wait_ms)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?
@@ -2670,6 +2445,322 @@ impl Ttxd for Service {
                 queued: Some(queued),
             })
         })
+    }
+}
+
+/// The one launcher a mute request names: a running process, or a program by its path.
+#[derive(Clone, Copy)]
+enum Launcher<'a> {
+    /// A running process, by its number.
+    Process(u32),
+    /// A program, by the path the caller gave.
+    Program(&'a Path),
+}
+
+/// The mutes `uid` may see: every one to root, otherwise the caller's own and the unowned.
+fn visible_mutes(mutes: &Mutes, uid: u32) -> Vec<String> {
+    mutes
+        .list()
+        .into_iter()
+        .filter(|(owner, _)| uid == 0 || owner.is_none_or(|o| o == uid))
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// Mute or unmute `launcher` for an attested caller, deleting its runs when asked; `judged`
+/// is the process's start when its owner was checked. Errors here are audited as refusals.
+fn apply_mute(
+    req: &MuteRequest,
+    launcher: Launcher<'_>,
+    judged: Option<Option<u64>>,
+    uid: u32,
+    mutes: &Mutex<Mutes>,
+    deleter: &Deleter,
+    open: &Mutex<HashSet<Id>>,
+) -> Result<MuteReply, Status> {
+    let mut notes = Vec::new();
+    let by = {
+        let mut mutes = mutes
+            .lock()
+            .map_err(|_| Status::internal("mutes poisoned"))?;
+        if req.unmute {
+            let program = req.program.as_deref().map(Path::new);
+            let changed = mutes
+                .unmute(req.pid, program, judged)
+                .map_err(Status::failed_precondition)?;
+            notes.push(if changed {
+                "unmuted: launchers started from here are recorded (processes already marked stay unrecorded until they exit)".to_owned()
+            } else {
+                "it was not muted".to_owned()
+            });
+            None
+        } else {
+            match launcher {
+                Launcher::Process(target) => {
+                    let (name, start) = mutes
+                        .mute_process(target, judged)
+                        .map_err(Status::failed_precondition)?;
+                    notes.push(format!("muted process {target} ({name}) for its life"));
+                    Some(Launched::Process(target, start))
+                }
+                Launcher::Program(program) => {
+                    let path = mutes
+                        .mute_program(program)
+                        .map_err(Status::failed_precondition)?;
+                    notes.push(format!("muted program {}", path.display()));
+                    Some(Launched::Program(path))
+                }
+            }
+        }
+    };
+    let mut deleted = Vec::new();
+    if req.delete
+        && let Some(by) = by
+    {
+        let owner = (uid != 0).then_some(uid);
+        for id in crate::mute::runs_of(deleter.data_dir(), owner, &by) {
+            let result = deleter.delete(&id, owner, uid, now_unix_ns(), &|t: &str| {
+                still_open(open, t)
+            });
+            match result {
+                Ok(removed) => deleted.extend(removed),
+                Err(e) => notes.push(format!("{id} not deleted: {e}")),
+            }
+        }
+    }
+    let muted = visible_mutes(
+        &*mutes
+            .lock()
+            .map_err(|_| Status::internal("mutes poisoned"))?,
+        uid,
+    );
+    Ok(MuteReply {
+        muted,
+        deleted,
+        notes,
+    })
+}
+
+/// One `send_input` call past its first checks: the terminal, who sends, the installed
+/// ttx, and the trail its outcome is noted in.
+struct InputCall {
+    /// The terminal the keys are for.
+    id: Id,
+    /// The caller's uid.
+    uid: u32,
+    /// The sender as the trail names them.
+    who: String,
+    /// The installed ttx, which a proxy must be.
+    binary: PathBuf,
+    /// The audit trail, through the drain loop.
+    audit: std::sync::mpsc::Sender<frame::Marker>,
+}
+
+impl InputCall {
+    /// Note `what` in the audit trail under `kind`, as this caller's.
+    fn note(&self, kind: &str, what: String) {
+        mark(&self.audit, kind, self.uid, what);
+    }
+}
+
+/// What the live model says of a terminal keys are sent to, read under one hold of its lock.
+struct InputTarget {
+    /// The terminal as the kernel names it.
+    tty: u64,
+    /// The ttx shell recording it, if one is known.
+    proxy: Option<Proxy>,
+    /// Whether a ttx shell owns it, known well or not.
+    owned: bool,
+    /// Whether a ttx shell run from it, or from one it relays, reads it as its keyboard.
+    relays: bool,
+    /// Whether the daemon has lost track of some processes.
+    unsure: bool,
+    /// Its pts index and the processes on it.
+    on_terminal: Option<(i32, Vec<u32>)>,
+}
+
+impl InputTarget {
+    /// Read terminal `id` from the live model; not found when no running terminal has it.
+    fn read(live: &Mutex<Live>, id: Id) -> Result<Self, Status> {
+        let live = live
+            .lock()
+            .map_err(|_| Status::internal("live model poisoned"))?;
+        let tty = live
+            .tty_of(id)
+            .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
+        // A ttx shell run from this terminal, or from one this terminal
+        // relays, reads it as its keyboard.
+        let relays = live.all_proxies().into_iter().any(|proxy| {
+            live.ctty_of(proxy)
+                .is_some_and(|(theirs, _)| live.shown_on(theirs, tty))
+        });
+        Ok(Self {
+            tty,
+            proxy: live.recording_proxy(tty),
+            owned: live.owner_proxy(tty).is_some(),
+            relays,
+            unsure: live.uncertain_through != 0,
+            on_terminal: live.on_terminal(tty),
+        })
+    }
+}
+
+/// Type keys into a terminal no ttx shell records, through the capture loop, which records
+/// what it did; refused wherever a ttx shell could read them as its keyboard.
+fn type_unproxied(
+    call: InputCall,
+    target: InputTarget,
+    typing: Option<std::sync::mpsc::Sender<TypeRequest>>,
+    data: Vec<u8>,
+) -> Result<u32, Status> {
+    if target.owned {
+        return Err(Status::unavailable(
+            "the terminal's ttx shell is not known well enough yet",
+        ));
+    }
+    let Some(typing) = typing else {
+        return Err(Status::failed_precondition(
+            "typing into terminals that are not a ttx shell is off: root turns it on with `ttx level --input on`, and ttxd needs CAP_SYS_ADMIN and kernel programs it loaded itself",
+        ));
+    };
+    let refuse = |why: &str| {
+        call.note(
+            "input-refused",
+            format!("{}: {why} (from {})", call.id, call.who),
+        );
+        Status::failed_precondition(why.to_owned())
+    };
+    // Keys typed there would pass for that shell's own keyboard,
+    // and with it for the hand that grants and deletes.
+    let (index, pids) = target
+        .on_terminal
+        .ok_or_else(|| Status::not_found("no running terminal has that id"))?;
+    // What the daemon knows of processes has a hole in it: it cannot
+    // say no ttx shell is involved, so it does not type.
+    if target.unsure {
+        return Err(refuse(
+            "the daemon lost track of some processes and cannot tell what would read the keys: restart ttxd to type again",
+        ));
+    }
+    if target.relays {
+        return Err(refuse(
+            "a ttx shell is involved with that terminal: send to the shell itself",
+        ));
+    }
+    if let Some(why) = not_for_a_shell(index, &call.binary) {
+        return Err(refuse(&why));
+    }
+    if data
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .is_some_and(|at| at + 1 < data.len())
+    {
+        return Err(refuse(
+            "input ends at its first return: send the rest after",
+        ));
+    }
+    let Some(fd) = open_slave(&pids, index) else {
+        return Err(refuse(
+            "no process on that terminal has it open where the daemon can reach it",
+        ));
+    };
+    let (done, typed) = std::sync::mpsc::channel();
+    typing
+        .send(TypeRequest {
+            id: call.id,
+            tty: target.tty,
+            index,
+            fd,
+            data,
+            uid: call.uid,
+            who: call.who,
+            binary: call.binary,
+            // Sooner than this side gives up, so "not typed" stays true.
+            deadline: Instant::now() + Duration::from_secs(4),
+            done,
+        })
+        .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
+    // The loop records what it did, typed or refused.
+    match typed.recv_timeout(Duration::from_secs(6)) {
+        Ok(Ok(queued)) => Ok(queued),
+        Ok(Err(TypeError::Refused(why))) => Err(Status::failed_precondition(why)),
+        Ok(Err(TypeError::Unrecorded(why))) => Err(Status::data_loss(why)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Status::unavailable(
+            "the capture loop was too busy to take the keys: nothing was typed",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Status::unavailable(
+            "the capture loop stopped while it had the keys: they may or may not have been typed",
+        )),
+    }
+}
+
+/// Submit keys through the queue of `proxy`, the ttx shell recording `tty`, so its rules
+/// and its record hold; it must be the same installed proxy before and after.
+fn submit_to_proxy(
+    call: &InputCall,
+    live: &Mutex<Live>,
+    proxy: Proxy,
+    tty: u64,
+    data: Vec<u8>,
+    wait_ms: u32,
+) -> Result<u32, Status> {
+    let InputCall { id, who, .. } = call;
+    // The same proxy process before and after, and still that terminal's.
+    let same = || {
+        crate::live::start_ticks(proxy.pid) == Some(proxy.start)
+            && require_configured_proxy(proxy, &call.binary).is_ok()
+    };
+    if !same() {
+        return Err(Status::failed_precondition(
+            "the terminal's ttx shell has ended or is not the installed ttx",
+        ));
+    }
+    let sent = data.len();
+    let submit = ttx_frame::queue::Submit {
+        raw: data,
+        principal: who.clone(),
+        wait_ms,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let wait = Duration::from_millis(u64::from(wait_ms));
+    let answer = crate::proxyctl::inject(proxy.pid, &submit, wait)
+        .and_then(|answer| ttx_frame::queue::Reply::decode(answer.as_slice()).ok());
+    let bound = same() && live.lock().is_ok_and(|live| live.has_recording(tty, *id));
+    match answer {
+        Some(reply) if reply.typed && bound => {
+            // The proxy records the keys and their sender; this trail says only that it happened.
+            call.note("input", format!("{id}: {sent} bytes from {who}"));
+            Ok(u32::try_from(sent).unwrap_or(u32::MAX))
+        }
+        Some(reply) if reply.typed => {
+            call.note(
+                "input",
+                format!("{id}: {sent} bytes from {who}, as the terminal changed"),
+            );
+            Err(Status::aborted(
+                "the keys were typed, but the terminal changed meanwhile: check where they went",
+            ))
+        }
+        Some(reply) => {
+            let why: String = reply
+                .refused
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect();
+            call.note("input-refused", format!("{id}: {why} (from {who})"));
+            Err(Status::failed_precondition(why))
+        }
+        None => {
+            call.note(
+                "input-unknown",
+                format!("{id}: {sent} bytes from {who}, no answer"),
+            );
+            Err(Status::unavailable(
+                "the terminal's ttx shell did not answer (one started before this version cannot); the keys may or may not have been typed",
+            ))
+        }
     }
 }
 
@@ -2780,6 +2871,84 @@ fn sender(pid: u32) -> String {
 }
 
 impl Service {
+    /// Name each listed terminal's managed recording, asking its recording proxy, and
+    /// keep only names the live model still bears out; a `selected` terminal that changed
+    /// meanwhile fails the listing.
+    async fn resolve_managed(
+        &self,
+        terminals: &mut [Terminal],
+        ids: &[Option<Id>],
+        proxies: Vec<(u64, Proxy)>,
+        selected: bool,
+    ) -> Result<(), Status> {
+        let selected_proxy = proxies
+            .first()
+            .map(|(_, proxy)| *proxy)
+            .filter(|_| selected);
+        let mut resolved = self.managed_recordings(proxies, selected).await?;
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| Status::internal("live model poisoned"))?;
+        for (t, &id) in terminals.iter_mut().zip(ids) {
+            let unchanged = id.is_some_and(|id| live.has_recording(t.tty_ptr, id));
+            let proxy = live.recording_proxy(t.tty_ptr);
+            if let Some((expected, key)) = resolved.remove(&t.tty_ptr)
+                && unchanged
+                && proxy == Some(expected)
+            {
+                t.managed_recording = Some(key);
+            }
+            if selected && (!unchanged || proxy != selected_proxy) {
+                return Err(Status::failed_precondition(
+                    "the selected terminal changed, refresh the listing",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask each proxy, four at a time, which recording it makes, keyed by terminal: every
+    /// answer when `wait_all`, otherwise those that come within half a second.
+    async fn managed_recordings(
+        &self,
+        proxies: Vec<(u64, Proxy)>,
+        wait_all: bool,
+    ) -> Result<HashMap<u64, (Proxy, String)>, Status> {
+        let mut resolved = HashMap::new();
+        if !proxies.is_empty()
+            && let Some(binary) = self.tracking.as_ref().and_then(|t| t.proxy_binary().ok())
+        {
+            let work = futures_util::stream::iter(proxies).map(|(tty, proxy)| {
+                let binary = binary.clone();
+                tokio::task::spawn_blocking(move || {
+                    let uid = crate::live::uid_of(proxy.pid)?;
+                    let recording = proxy_recording(proxy, uid, &binary, RECORDING_ID).ok()?;
+                    Some((tty, (proxy, format!("owned/{uid}/{recording}"))))
+                })
+            });
+            let mut lookups = futures_util::StreamExt::buffer_unordered(work, 4);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                let next = if wait_all {
+                    lookups.next().await
+                } else {
+                    tokio::time::timeout_at(deadline, lookups.next())
+                        .await
+                        .ok()
+                        .flatten()
+                };
+                let Some(result) = next else { break };
+                if let Some((tty, result)) =
+                    result.map_err(|_| Status::internal("proxy lookup failed"))?
+                {
+                    resolved.insert(tty, result);
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
     fn untracked_set(&self) -> std::collections::HashSet<u64> {
         self.tracking
             .as_ref()
