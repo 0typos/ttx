@@ -370,7 +370,8 @@ impl Store {
         self.0.join("sessions")
     }
 
-    /// Write a file once, whole, for root alone. Fails if it is there already.
+    /// Write a file once, whole, for root alone. Fails if it is there already. A file that
+    /// could not be written whole is removed: left, it would pass for the session or key.
     fn create(path: &Path, text: &str) -> io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -378,8 +379,13 @@ impl Store {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        if written.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        written
     }
 
     /// Keep a new passkey. Fails if one has that name or that credential already.

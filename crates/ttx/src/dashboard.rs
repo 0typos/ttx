@@ -1078,19 +1078,34 @@ async fn command(Path((id, recording)): Path<(String, String)>) -> Reply {
     .await
 }
 
+/// Bound one daemon call: a daemon that never answers must not keep the request's permit.
+/// The call may still take effect after the wait ends, so the page is told to look.
+async fn answered<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<Result<T, tonic::Status>, (StatusCode, String)> {
+    tokio::time::timeout(limit, call).await.map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "ttxd has not answered: the change may still take effect; refresh to see".into(),
+        )
+    })
+}
+
 async fn dashboard_call(call: impl Future<Output = anyhow::Result<Value>>) -> Reply {
     match tokio::time::timeout(Duration::from_secs(5), call).await {
         Ok(Ok(value)) => Ok(Json(value)),
         Ok(Err(error)) => {
-            let code = match error
-                .downcast_ref::<tonic::Status>()
-                .map(tonic::Status::code)
-            {
+            let status = error.downcast_ref::<tonic::Status>();
+            let code = match status.map(tonic::Status::code) {
                 Some(tonic::Code::NotFound) => StatusCode::NOT_FOUND,
                 Some(tonic::Code::InvalidArgument) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::BAD_GATEWAY,
             };
-            Err((code, error.to_string()))
+            // The daemon's own words, not the transport's account of them.
+            let said =
+                status.map_or_else(|| error.to_string(), |status| status.message().to_owned());
+            Err((code, said))
         }
         Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into())),
     }
@@ -1139,15 +1154,17 @@ async fn retention(Json(form): Json<Value>) -> Reply {
         .await
         .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let res = daemon.set_retention(request).await.map_err(|e| {
-        let status = match e.code() {
-            tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
-            tonic::Code::Aborted | tonic::Code::FailedPrecondition => StatusCode::CONFLICT,
-            tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
-            _ => StatusCode::BAD_GATEWAY,
-        };
-        (status, e.message().to_owned())
-    })?;
+    let res = answered(Duration::from_secs(5), daemon.set_retention(request))
+        .await?
+        .map_err(|e| {
+            let status = match e.code() {
+                tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                tonic::Code::Aborted | tonic::Code::FailedPrecondition => StatusCode::CONFLICT,
+                tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (status, e.message().to_owned())
+        })?;
     Ok(Json(crate::client::storage_json(res.into_inner())))
 }
 
@@ -1167,9 +1184,8 @@ async fn level(Json(form): Json<Value>) -> Reply {
         .await
         .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let reply = daemon
-        .set_level(request)
-        .await
+    let reply = answered(Duration::from_secs(5), daemon.set_level(request))
+        .await?
         .map_err(|e| {
             let status = match e.code() {
                 tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
@@ -1228,15 +1244,18 @@ async fn send(
         .await
         .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "ttxd did not respond".into()))?
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let reply = daemon.send_input(request).await.map_err(|e| {
-        let status = match e.code() {
-            tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
-            // The terminal, not the request, is why not: the page shows the reason.
-            tonic::Code::FailedPrecondition | tonic::Code::NotFound => StatusCode::CONFLICT,
-            _ => StatusCode::BAD_GATEWAY,
-        };
-        (status, e.message().to_owned())
-    })?;
+    // Longer than the daemon waits for the terminal to take the keys.
+    let reply = answered(Duration::from_secs(10), daemon.send_input(request))
+        .await?
+        .map_err(|e| {
+            let status = match e.code() {
+                tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                // The terminal, not the request, is why not: the page shows the reason.
+                tonic::Code::FailedPrecondition | tonic::Code::NotFound => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (status, e.message().to_owned())
+        })?;
     // The kernel can stop taking a line partway: say so, or its start runs at the next return.
     match reply.into_inner().queued {
         Some(queued) if queued as usize != sent => Err((

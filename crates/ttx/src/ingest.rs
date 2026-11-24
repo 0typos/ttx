@@ -662,15 +662,15 @@ pub fn assert(args: &[String]) -> anyhow::Result<()> {
     let usage = "usage: ttx assert [--db PATH] reject|merge <command id> [reason] | split <submission id> [reason] | retract <assertion id> [reason]";
     // An agent asserts under its grant's principal, vouched for by the
     // daemon; an unusable grant is an error, not the human's name.
-    let principal = match std::env::var("TTX_GRANT") {
-        Ok(token) => crate::client::with_daemon(async move |mut c| {
+    let principal = match crate::client::optional_grant()? {
+        Some(token) => crate::client::with_daemon(async move |mut c| {
             let r = c
                 .who_holds(ttx_api::v1::WhoHoldsRequest { token })
                 .await
                 .map_err(|s| anyhow::anyhow!("TTX_GRANT: {}", s.message()))?;
             Ok(r.into_inner().principal)
         })?,
-        Err(_) => String::new(),
+        None => String::new(),
     };
     let [verb, id, reason @ ..] = rest.as_slice() else {
         anyhow::bail!(usage);

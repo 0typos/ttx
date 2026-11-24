@@ -528,16 +528,21 @@ impl Relay {
     }
 
     /// The daemon's questions and orders (see `control`).
-    fn serve_control(&mut self) {
-        let Some(c) = self.control.take() else { return };
-        // Keys the daemon sends are typed by the queue, and kept in the recording.
-        c.take_input(if self.queue.is_none() {
+    /// Why the daemon's typed input is not taken now, or `""` when it is.
+    fn input_refusal(&self) -> &'static str {
+        if self.queue.is_none() {
             "this terminal takes no typed input"
         } else if self.paused {
             "the terminal is not being recorded: no typed input then"
         } else {
             ""
-        });
+        }
+    }
+
+    fn serve_control(&mut self) {
+        let Some(c) = self.control.take() else { return };
+        // Keys the daemon sends are typed by the queue, and kept in the recording.
+        c.take_input(self.input_refusal());
         c.serve(|op, arg| match op {
             control::ATTEST if self.bootstrap == Some(arg) => {
                 self.bootstrap = None;
@@ -558,6 +563,8 @@ impl Relay {
                 if pause != self.paused {
                     self.spool.record(tracking_marker(pause, arg));
                     self.paused = pause;
+                    // Input arriving behind this request in the same pass is judged by it.
+                    c.take_input(self.input_refusal());
                     if !pause {
                         let master = self.master();
                         self.resume_output.begin(master);
