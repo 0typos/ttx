@@ -2236,31 +2236,10 @@ impl Ttxd for Service {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let request = request.into_inner();
-        if request.older_than_secs == 0 {
-            return Err(Status::invalid_argument("an age of more than none"));
-        }
-        if let Some(kind) = request
-            .kinds
-            .iter()
-            .find(|k| !["pipes", "ptys", "shells"].contains(&k.as_str()))
-        {
-            return Err(Status::invalid_argument(format!(
-                "{kind}: a kind is pipes, ptys or shells"
-            )));
-        }
-        if request.only_commands.len() > 64
-            || request
-                .only_commands
-                .iter()
-                .any(|p| p.is_empty() || p.len() > 1024)
-        {
-            return Err(Status::invalid_argument(
-                "at most 64 command patterns, none empty or over 1 KiB",
-            ));
-        }
+        let (filters, older_than_secs) = prune_filters(&request)?;
         let tracking = self.tracking()?;
-        let by_commands = !request.only_commands.is_empty() || request.no_commands;
-        let binary = match (by_commands, &tracking.search) {
+        let asks_index = filters.on_commands() || request.no_commands;
+        let binary = match (asks_index, &tracking.search) {
             (false, _) => None,
             (true, Some((binary, _))) => Some(binary.clone()),
             (true, None) => {
@@ -2275,8 +2254,7 @@ impl Ttxd for Service {
         let labels = Arc::clone(&self.labels);
         let live = Arc::clone(&self.live);
         let now = now_unix_ns();
-        let cutoff_ms =
-            (now / 1_000_000).saturating_sub(request.older_than_secs.saturating_mul(1000));
+        let cutoff_ms = (now / 1_000_000).saturating_sub(older_than_secs.saturating_mul(1000));
         // A little at a time: a caller that goes away is noticed before the next is deleted.
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         // Everything is done in the task, audit and labels too. A caller that goes away
@@ -2303,13 +2281,13 @@ impl Ttxd for Service {
                     data,
                     keys,
                     cutoff_ms,
-                    &request.kinds,
-                    request.smaller_than_bytes,
+                    &filters.kinds,
+                    filters.smaller_than_bytes,
                     &|key| still_open(&open, key),
                     &records,
                 );
                 let (mut old, not_indexed) = match &binary {
-                    Some(binary) => by_command_text(binary, data, old, &request)?,
+                    Some(binary) => by_commands(binary, data, old, &filters, request.no_commands)?,
                     None => (old, 0),
                 };
                 old.sort_by_key(|r| r.last_write_unix_ms);
@@ -3555,20 +3533,22 @@ fn prune_one(
     }
 }
 
-/// Of `old`, those the command filters of `request` take, asking the index in its sandbox a
-/// thousand at a time; and how many it has not taken in as they are now, which are left.
-fn by_command_text(
+/// Of `old`, those the command `filters` (with `no_commands`) take, asking the index in its
+/// sandbox a thousand at a time; and how many it has not taken in as they are now, which
+/// are left.
+fn by_commands(
     binary: &Path,
     data: &Path,
     old: Vec<PrunedRecording>,
-    request: &PruneRecordingsRequest,
+    filters: &ttx_api::v1::CommandFilters,
+    no_commands: bool,
 ) -> Result<(Vec<PrunedRecording>, u64), Status> {
     let mut found = std::collections::HashMap::new();
     for keys in old.chunks(1024) {
         let ask = ttx_api::v1::SearchChildRequest {
             keys: keys.iter().map(|r| r.key.clone()).collect(),
             matches: true,
-            patterns: request.only_commands.clone(),
+            filters: Some(filters.clone()),
             ..Default::default()
         };
         let reply: ttx_api::v1::CommandMatchesReply =
@@ -3593,12 +3573,9 @@ fn by_command_text(
                 return false;
             }
             match found.get(&r.key) {
-                Some(m) if indexed_as_is(&dir, &m.source) => takes(
-                    request.no_commands,
-                    !request.only_commands.is_empty(),
-                    m.any,
-                    m.all_match,
-                ),
+                Some(m) if indexed_as_is(&dir, &m.source) => {
+                    takes(no_commands, filters.on_commands(), m.any, m.all_match)
+                }
                 _ => {
                     not_indexed += 1;
                     false
@@ -3609,10 +3586,27 @@ fn by_command_text(
     Ok((taken, not_indexed))
 }
 
-/// Whether the command filters take a recording that holds `any` command, every one of
-/// which matches a pattern if `all_match`.
-fn takes(no_commands: bool, patterns: bool, any: bool, all_match: bool) -> bool {
-    (no_commands && !any) || (patterns && any && all_match)
+/// A prune request's filters, valid, and its age. An older client's request carries its
+/// filters in fields now reserved, and none here: refused rather than read as none.
+fn prune_filters(
+    request: &PruneRecordingsRequest,
+) -> Result<(ttx_api::v1::CommandFilters, u64), Status> {
+    let Some(filters) = request.filters.clone() else {
+        return Err(Status::invalid_argument(
+            "update ttx: filters are carried in `filters`",
+        ));
+    };
+    filters.validate().map_err(Status::invalid_argument)?;
+    let Some(older_than_secs) = filters.older_than_secs else {
+        return Err(Status::invalid_argument("an age of more than none"));
+    };
+    Ok((filters, older_than_secs))
+}
+
+/// Whether the command filters (if `filtered`) take a recording that holds `any` command,
+/// every one of which passes them if `all_match`.
+fn takes(no_commands: bool, filtered: bool, any: bool, all_match: bool) -> bool {
+    (no_commands && !any) || (filtered && any && all_match)
 }
 
 /// Whether the index's `source` for the recording at `dir` was derived under today's rules
@@ -3666,11 +3660,53 @@ fn held(dir: &Path) -> Option<(u64, u64)> {
     Some((u64::try_from(since.as_millis()).ok()?, bytes))
 }
 
-/// Of the recordings `keys`, those of `kinds` (every kind, for none) last written before
-/// `cutoff_ms` and holding fewer than `smaller_than` bytes (any size, for none), with their
-/// size, and apart the keys of those still being written: an open run, an observed
-/// recording `is_open` says the store may still write, or a managed one whose `ttx shell`
-/// still runs. A kind is what retention counts it as, by `owners`.
+/// When the recording at `dir` was last written (Unix milliseconds) and the bytes it holds, if
+/// it is of one of `kinds` (any, for none), last written before `cutoff_ms` and holding fewer
+/// than `smaller_than` bytes (any size, for none). A kind is what retention counts it as, by
+/// `owners`. Pruning and search share it.
+fn of_kind_age_size(
+    data: &Path,
+    dir: &Path,
+    kinds: &[String],
+    cutoff_ms: u64,
+    smaller_than: Option<u64>,
+    owners: &crate::delete::Owners,
+) -> Option<(u64, u64)> {
+    let kind = crate::retention_policy::kind_of(dir, &data.join("terminals"), Some(owners)).name();
+    if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
+        return None;
+    }
+    let (last_write_unix_ms, bytes) = held(dir)?;
+    (last_write_unix_ms < cutoff_ms && smaller_than.is_none_or(|limit| bytes < limit))
+        .then_some((last_write_unix_ms, bytes))
+}
+
+/// Keep those of `keys` whose recordings pass the recording filters (kind, age, size) of
+/// `filters` now: what search and command listing look in.
+fn retain_recordings(data: &Path, keys: &mut Vec<String>, filters: &ttx_api::v1::CommandFilters) {
+    let now_ms = now_unix_ns() / 1_000_000;
+    let cutoff_ms = filters.older_than_secs.map_or(u64::MAX, |secs| {
+        now_ms.saturating_sub(secs.saturating_mul(1000))
+    });
+    let owners = owners_cached(data);
+    keys.retain(|key| {
+        RecordingKey::parse(key).is_some_and(|parsed| {
+            of_kind_age_size(
+                data,
+                &parsed.dir(data),
+                &filters.kinds,
+                cutoff_ms,
+                filters.smaller_than_bytes,
+                &owners,
+            )
+            .is_some()
+        })
+    });
+}
+
+/// Of the recordings `keys`, those `of_kind_age_size` passes, with their size, and apart the
+/// keys of those still being written: an open run, an observed recording `is_open` says the
+/// store may still write, or a managed one whose `ttx shell` still runs.
 fn prune_candidates(
     data: &Path,
     keys: Vec<String>,
@@ -3681,22 +3717,16 @@ fn prune_candidates(
     owners: &crate::delete::Owners,
 ) -> (Vec<PrunedRecording>, Vec<String>) {
     let (mut old, mut still_written) = (Vec::new(), Vec::new());
-    let terminals = data.join("terminals");
     for key in keys {
         let Some(parsed) = RecordingKey::parse(&key) else {
             continue;
         };
         let dir = parsed.dir(data);
-        let kind = crate::retention_policy::kind_of(&dir, &terminals, Some(owners)).name();
-        if !kinds.is_empty() && !kinds.iter().any(|k| k == kind) {
-            continue;
-        }
-        let Some((last_write_unix_ms, bytes)) = held(&dir) else {
+        let Some((last_write_unix_ms, bytes)) =
+            of_kind_age_size(data, &dir, kinds, cutoff_ms, smaller_than, owners)
+        else {
             continue;
         };
-        if last_write_unix_ms >= cutoff_ms || smaller_than.is_some_and(|limit| bytes >= limit) {
-            continue;
-        }
         let open = match parsed {
             RecordingKey::Run(..) => !dir.join(ttx_log::tombstone::RUN_CLOSED).exists(),
             RecordingKey::Observed(id) => is_open(&id.to_string()),
@@ -4643,17 +4673,63 @@ mod tests {
             );
             assert_eq!(small.len(), taken, "smaller than {limit}");
         }
+        // What search looks in: the same kind, age and size, open or not.
+        let searched = |filters: ttx_api::v1::CommandFilters| {
+            let mut kept = keys.clone();
+            retain_recordings(data.path(), &mut kept, &filters);
+            kept
+        };
+        let pipes = ttx_api::v1::CommandFilters {
+            kinds: vec!["pipes".into()],
+            ..Default::default()
+        };
+        assert_eq!(searched(pipes), keys[..2]);
+        let hour_old = ttx_api::v1::CommandFilters {
+            older_than_secs: Some(3600),
+            ..Default::default()
+        };
+        assert_eq!(searched(hour_old), keys[..4]);
+        let small = ttx_api::v1::CommandFilters {
+            smaller_than_bytes: Some(10),
+            ..Default::default()
+        };
+        assert!(searched(small).is_empty());
     }
     #[test]
+    fn a_prune_request_without_its_filters_or_an_age_is_refused() {
+        // An older ttx's: its age, kinds and patterns sit in reserved fields.
+        let old = PruneRecordingsRequest {
+            delete: true,
+            ..Default::default()
+        };
+        let refused = prune_filters(&old).expect_err("old shape");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(refused.message().contains("update ttx"), "{refused:?}");
+        let ageless = PruneRecordingsRequest {
+            filters: Some(ttx_api::v1::CommandFilters::default()),
+            ..old.clone()
+        };
+        assert!(prune_filters(&ageless).is_err());
+        let aged = PruneRecordingsRequest {
+            filters: Some(ttx_api::v1::CommandFilters {
+                older_than_secs: Some(60),
+                ..Default::default()
+            }),
+            ..old
+        };
+        assert_eq!(prune_filters(&aged).expect("valid").1, 60);
+    }
+
+    #[test]
     fn command_filters_take_only_what_they_name_and_only_what_the_index_saw_as_it_is() {
-        // --no-commands: none; --only-commands: some, all matching; both: either.
+        // --no-commands: none; command filters: some, every one passing; both: either.
         assert!(takes(true, false, false, true));
         assert!(!takes(true, false, true, true));
         assert!(takes(false, true, true, true));
         assert!(!takes(false, true, true, false));
         assert!(
             !takes(false, true, false, true),
-            "no commands is not only these"
+            "no commands is not every command passing"
         );
         assert!(takes(true, true, false, true) && takes(true, true, true, true));
         let dir = tempfile::tempdir().expect("dir");

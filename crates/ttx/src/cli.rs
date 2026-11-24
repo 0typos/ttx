@@ -236,7 +236,8 @@ pub enum Store {
     Status,
     /// A recording as an asciicast v2, to stdout.
     Export(export::ExportArgs),
-    /// List, or with --yes delete, whole recordings last written more than an age ago.
+    /// List, or with --yes delete, whole recordings last written more than an age ago; with
+    /// command filters, only those that hold commands, every one passing them.
     Prune(client::PruneArgs),
     /// Delete a whole owned recording, tombstoned.
     Delete {
@@ -390,7 +391,7 @@ mod tests {
         let cli = parse(&["store", "prune", "--older-than", "1h", "--kind", "pipes"]);
         assert!(
             matches!(&cli.command, Command::Store { command: Store::Prune(a) }
-                if a.older_than == 3600 && a.kind == ["pipes"] && !a.yes),
+                if a.filters.older_than == Some(3600) && a.filters.kind == ["pipes"] && !a.yes),
             "{cli:?}"
         );
         let cli = parse(&[
@@ -400,19 +401,33 @@ mod tests {
             "2d",
             "--smaller-than",
             "4K",
-            "--only-commands",
+            "--command",
             "ls*",
-            "--only-commands",
+            "--command",
             "cd *",
+            "--exit",
+            "-1",
+            "--since",
+            "7d",
             "--no-commands",
         ]);
         assert!(
             matches!(&cli.command, Command::Store { command: Store::Prune(a) }
-                if a.smaller_than == Some(4096) && a.only_commands == ["ls*", "cd *"] && a.no_commands),
+                if a.filters.smaller_than == Some(4096) && a.filters.command == ["ls*", "cd *"]
+                    && a.filters.exit == Some(-1) && a.filters.since.is_some() && a.no_commands),
             "{cli:?}"
         );
         for line in [
             &["store", "prune"][..],
+            &["store", "prune", "--kind", "pipes"],
+            &[
+                "store",
+                "prune",
+                "--older-than",
+                "1h",
+                "--only-commands",
+                "ls*",
+            ],
             &[
                 "store",
                 "prune",
@@ -459,6 +474,60 @@ mod tests {
             matches!(&cli.command, Command::SearchChild(Raw { args }) if args == &["/data/index.sqlite", "--help", "-x"]),
             "{cli:?}"
         );
+    }
+
+    #[test]
+    fn search_takes_the_filters_prune_does() {
+        let cli = parse(&[
+            "search",
+            "--store",
+            "--kind",
+            "shells",
+            "--older-than",
+            "1h",
+            "--command",
+            "cargo *",
+            "--before",
+            "1700000000",
+            "--since",
+            "2h",
+            "word",
+        ]);
+        let Command::Search(a) = &cli.command else {
+            panic!("{cli:?}");
+        };
+        let f = &a.filters;
+        assert_eq!(
+            (
+                f.kind.as_slice(),
+                f.older_than,
+                f.command.as_slice(),
+                f.before
+            ),
+            (
+                &["shells".to_owned()][..],
+                Some(3600),
+                &["cargo *".to_owned()][..],
+                Some(1_700_000_000)
+            )
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        assert!(
+            f.since
+                .is_some_and(|t| t <= now - 7200 && t + 60 > now - 7200),
+            "{f:?}"
+        );
+        assert_eq!(a.query, ["word"]);
+        for line in [
+            &["search", "--store", "--since", "yesterday", "word"][..],
+            &["search", "--store", "--kind", "files", "word"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
     }
 
     #[test]

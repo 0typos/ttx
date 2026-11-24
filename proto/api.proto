@@ -245,7 +245,11 @@ message CommandPageBefore {
   bytes id = 2;
 }
 
-// Exact metadata matches and half-open bounds on the command's start.
+// The filters `ttx search`, `ttx index commands` and `ttx store prune` share. The command
+// filters are exact metadata matches, half-open bounds on the command's start, and patterns
+// its text matches; a command lacking the field never passes. Search and listing keep the
+// commands that pass; pruning takes a recording whose every command does. The recording
+// filters (kinds, age, size) are checked by ttxd on the store's files.
 message CommandFilters {
   optional int32 exit = 1;
   optional string directory = 2;
@@ -253,6 +257,16 @@ message CommandFilters {
   optional uint64 since_unix_ns = 4;
   optional uint64 before_unix_ns = 5;
   optional uint64 min_duration_ns = 6;
+  // The text, blanks around it ignored, matches one of these GLOB patterns. Text that strings
+  // commands together or redirects (`;` `&` `|` `` ` `` `<` `>` `$(` or a new line) matches none.
+  repeated string commands = 7;
+  // `pipes` (commands without a terminal), `ptys` (observed terminals), `shells` (`ttx shell`
+  // recordings); none is every kind.
+  repeated string kinds = 8;
+  // Recordings last written longer ago than this. Not zero.
+  optional uint64 older_than_secs = 9;
+  // Recordings whose files (a run's command output too) hold fewer bytes than this. Not zero.
+  optional uint64 smaller_than_bytes = 10;
 }
 
 message WatchLiveRequest {
@@ -313,7 +327,7 @@ message CommandMatch {
   string source = 2;
   // It holds a command.
   bool any = 3;
-  // Every command it holds matches one of the patterns asked about.
+  // Every command it holds passes the command filters asked about.
   bool all_match = 4;
 }
 
@@ -439,9 +453,10 @@ message SearchChildRequest {
   // For the command worker: count each key's commands instead of listing them.
   bool counts = 10;
   // For the command worker: for each key the index has taken in, whether it holds a
-  // command and whether every one matches one of `patterns` (GLOB).
+  // command and whether every one passes the command filters of `filters`.
   bool matches = 11;
-  repeated string patterns = 12;
+  reserved 12;
+  reserved "patterns";
 }
 
 message WatchCommandsRequest {
@@ -520,22 +535,16 @@ message DeleteRecordingRequest {
 }
 
 message PruneRecordingsRequest {
-  // Recordings last written longer ago than this. Not zero.
-  uint64 older_than_secs = 1;
-  // `pipes` (commands without a terminal), `ptys` (observed terminals),
-  // `shells` (`ttx shell` recordings); none is every kind.
-  repeated string kinds = 2;
+  reserved 1, 2, 4, 5;
+  reserved "older_than_secs", "kinds", "smaller_than_bytes", "only_commands";
   // Delete them; otherwise only list them.
   bool delete = 3;
-  // Only recordings whose files (a run's command output too) hold fewer bytes
-  // than this.
-  optional uint64 smaller_than_bytes = 4;
-  // Only recordings whose every command's text matches one of these GLOB
-  // patterns (blanks around the text ignored), as the index found them; and,
-  // with `no_commands`, also those with none. A recording the index has not
-  // taken in is left.
-  repeated string only_commands = 5;
+  // With command filters, also recordings with no commands; alone, only those.
   bool no_commands = 6;
+  // An age is required. With command filters, only recordings that hold a command and
+  // whose every command passes them, as the index found them; a recording the index has
+  // not taken in as it is now is left.
+  CommandFilters filters = 7;
 }
 
 message PrunedRecording {

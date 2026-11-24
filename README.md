@@ -118,7 +118,8 @@ terminal for a while, and `ttx capture mute <pid>` stops recording what a noisy
 launcher starts. `ttx store delete <id>` removes a recording for good, by its owner
 at the keyboard or by root. `ttx store prune --older-than 1h [--kind pipes]` lists
 whole recordings last written longer ago than that, and deletes them with `--yes`;
-`--smaller-than 4K`, `--only-commands 'ls *'` and `--no-commands` narrow it.
+`--smaller-than 4K`, `--command 'ls *'` (every command must match), `--no-commands`
+and the rest of search's filters narrow it.
 
 ## Open the dashboard
 

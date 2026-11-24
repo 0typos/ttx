@@ -179,6 +179,12 @@ Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search
 features.
 
+Replace `ttx` and `ttxd` together. A newer `ttx` against an older daemon
+silently ignores search filters the daemon does not know (`--kind`,
+`--older-than`, `--smaller-than`, `--command`): results come back wider than
+asked. Pruning across the two refuses rather than guesses, so nothing is
+deleted.
+
 ### Choose a storage budget
 
 Run `sudo ttx store status` to see the effective retention targets, the last
@@ -369,13 +375,18 @@ runs, `ptys` for observed terminals, `shells` for `ttx shell` recordings).
 `--smaller-than SIZE` (`512`, `4K`, `1M`) takes only recordings whose
 files, a run's command output included, hold less than that; a terminal
 with no output still holds a few hundred bytes of its state.
-`--only-commands PATTERN`, repeated, takes only recordings whose every
-command, as the index found it, matches one of the patterns (`ls`,
-`ls *`, `cd *`: `*` and `?` as a shell matches names); a command line
-that strings commands together or redirects (`;` `&` `|` `` ` `` `<` `>`
-`$(`) never matches. `--no-commands` takes those with none. Both need the
-daemon's indexer, and a recording it has not taken in as it is now is
-left. Without `--yes` it lists them and deletes nothing. With it, a line
+It takes the filters `ttx search --store` does (see
+[metadata filters](#inspect-a-recording-from-the-cli)), with the command
+filters held to every command: a recording goes only if it holds a
+command and every one, as the index found it, passes them all. So
+`--command PATTERN`, repeated, takes only recordings whose every command
+matches one of the patterns (`ls`, `ls *`, `cd *`: `*` and `?` as a shell
+matches names), and `--exit 0 --command 'git status*'` only those whose
+every command was a `git status` that succeeded. A command lacking a
+field a filter reads (no exit status, no directory) does not pass it.
+`--no-commands` takes those with none, alone or beside command filters.
+Both need the daemon's indexer, and a recording it has not taken in as it
+is now is left. Without `--yes` it lists them and deletes nothing. With it, a line
 on the terminal counts them off as they go, a few hundred at a time,
 Ctrl-C stops it before it takes another (a few marked just before may go
 unshown: the daemon's audit names them), and at the end a summary gives
@@ -684,6 +695,7 @@ ttx index commands --store --match 'make probe' --json
 ttx index commands --store --id "$command_id" --json
 ttx index commands --store --exit 2 --directory /src --min-duration-ms 100 --json
 ttx search --store --exit 2 --directory /src 'config unavailable'
+ttx search --store --kind shells --since 2d --command 'cargo *' 'error'
 ```
 
 Command listings keep the existing table format unless you pass `--json`.
@@ -723,11 +735,20 @@ The stream follows index refreshes. Read grants limit it to the granted
 recording.
 
 Metadata filters combine with each other and with recording and input
-selectors. `--exit`, `--directory`, and `--principal` take exact values.
-`--since` (inclusive) and `--before` (exclusive) compare command start times
-in Unix seconds. `--min-duration-ms` matches completed commands that ran at
-least that many milliseconds. Filtered output search matches command-screen
-snapshots with command boundaries. It omits ordinary scrollback chunks,
+selectors, and `ttx store prune` takes the same ones. `--exit`,
+`--directory`, and `--principal` take exact values. `--since` (inclusive)
+and `--before` (exclusive) compare command start times, in Unix seconds or
+as an age (`2h`, `7d`) meaning that long ago. `--min-duration-ms` matches
+completed commands that ran at least that many milliseconds. `--command
+PATTERN`, repeated, keeps commands whose text matches one of the patterns
+(`*` and `?` as a shell matches names); a command line that strings
+commands together or redirects (`;` `&` `|` `` ` `` `<` `>` `$(`) never
+matches. `--kind` (`pipes`, `ptys`, `shells`, repeated), `--older-than AGE`
+and `--smaller-than SIZE` choose the recordings looked in, by what the
+store holds of them as pruning does. A command lacking a field a filter
+reads does not pass it. Command-filtered output search matches
+command-screen snapshots with command boundaries. It omits ordinary
+scrollback chunks,
 whose timestamps alone cannot reliably identify the command that wrote
 them. Unfiltered search still covers both. Put flags before the query and
 use `--` to search for text that starts with a filter flag.

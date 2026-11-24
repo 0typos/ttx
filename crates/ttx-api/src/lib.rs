@@ -31,7 +31,43 @@ impl v1::CommandFilters {
         {
             return Err("since must be earlier than before");
         }
+        if self.commands.len() > 64
+            || self
+                .commands
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 1024 || p.contains('\0'))
+        {
+            return Err("at most 64 command patterns, none empty or over 1 KiB");
+        }
+        if self
+            .kinds
+            .iter()
+            .any(|k| !["pipes", "ptys", "shells"].contains(&k.as_str()))
+        {
+            return Err("a kind is pipes, ptys or shells");
+        }
+        if self.older_than_secs == Some(0) || self.smaller_than_bytes == Some(0) {
+            return Err("an age or a size of more than none");
+        }
         Ok(())
+    }
+
+    /// Whether any filter applies to a command's own fields, not only to its recording's.
+    pub fn on_commands(&self) -> bool {
+        self.exit.is_some()
+            || self.directory.is_some()
+            || self.principal.is_some()
+            || self.since_unix_ns.is_some()
+            || self.before_unix_ns.is_some()
+            || self.min_duration_ns.is_some()
+            || !self.commands.is_empty()
+    }
+
+    /// Whether any filter applies to a recording's kind, age or size.
+    pub fn on_recordings(&self) -> bool {
+        !self.kinds.is_empty()
+            || self.older_than_secs.is_some()
+            || self.smaller_than_bytes.is_some()
     }
 }
 
