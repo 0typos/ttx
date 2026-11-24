@@ -63,7 +63,7 @@ pub(crate) struct Runs {
     boot_id: String,
     open: HashMap<Key, Run>,
     /// Commands still running, by tgid: where each one's exit is to be recorded.
-    commands: HashMap<u32, Key>,
+    commands: Commands,
     /// The run each launcher last had sealed under it and when, for its next to name.
     last: HashMap<Key, (Id, Instant)>,
     /// Runs opened by each user since the last sync.
@@ -82,11 +82,59 @@ pub(crate) struct Runs {
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
 }
 
+/// Commands still running, by tgid, with the run each is in shared for listings: changed
+/// only together.
+#[derive(Default)]
+struct Commands {
+    of: HashMap<u32, Key>,
+    shared: crate::server::RunMembers,
+}
+
+impl Commands {
+    fn get(&self, tgid: u32) -> Option<&Key> {
+        self.of.get(&tgid)
+    }
+
+    fn insert(&mut self, tgid: u32, key: Key, run: Id) {
+        self.of.insert(tgid, key);
+        self.shared().insert(tgid, (key.0, run));
+    }
+
+    fn remove(&mut self, tgid: u32) -> Option<Key> {
+        self.shared().remove(&tgid);
+        self.of.remove(&tgid)
+    }
+
+    fn clear(&mut self) {
+        self.of.clear();
+        self.shared().clear();
+    }
+
+    /// Forget the commands of the run `key` names: it is sealed.
+    fn forget_run(&mut self, key: Key) {
+        self.of.retain(|_, of| *of != key);
+        let of = &self.of;
+        self.shared().retain(|tgid, _| of.contains_key(tgid));
+    }
+
+    /// The shared map, locked; a panic while it was held left it whole.
+    fn shared(&self) -> std::sync::MutexGuard<'_, HashMap<u32, (u32, Id)>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The terminal a launcher is on, where it has one: the tty object, and the recording bound
 /// to it when one is.
 pub(crate) type Launcher = Option<(v1::TtyRef, Option<Id>)>;
 
 impl Runs {
+    /// Each running recorded command's run, by tgid, as it changes.
+    pub(crate) fn members(&self) -> crate::server::RunMembers {
+        std::sync::Arc::clone(&self.commands.shared)
+    }
+
     /// Open the runs under `root`, sealing every one a previous daemon left open: its
     /// launchers' next commands start others.
     pub(crate) fn open(root: &Path, boot_id: String) -> io::Result<Runs> {
@@ -102,7 +150,7 @@ impl Runs {
             root,
             boot_id,
             open: HashMap::new(),
-            commands: HashMap::new(),
+            commands: Commands::default(),
             last: HashMap::new(),
             opened: HashMap::new(),
             interrupted: false,
@@ -162,7 +210,7 @@ impl Runs {
         // Started by a command that is itself on record (the shell an agent ran, starting
         // what its line says): one more command of that launcher's run, not a run of its own
         // per shell. The frame still names its parent.
-        if let Some(of) = self.commands.get(&h.ppid).filter(|of| of.0 == uid) {
+        if let Some(of) = self.commands.get(h.ppid).filter(|of| of.0 == uid) {
             key = *of;
         }
         // A launcher that cannot be told from another of its number, or one too many for
@@ -225,7 +273,7 @@ impl Runs {
         };
         append(run, &frame)?;
         run.commands += 1;
-        self.commands.insert(h.tgid, key);
+        self.commands.insert(h.tgid, key, run_id);
         let dir = self.dir(key.0, run_id);
         if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
             piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
@@ -336,7 +384,7 @@ impl Runs {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .exited(process.tgid);
         }
-        if let Some(key) = self.commands.remove(&process.tgid)
+        if let Some(key) = self.commands.remove(process.tgid)
             && !self
                 .open
                 .get(&key)
@@ -374,7 +422,7 @@ impl Runs {
     /// A process is gone with no exit to record (a private one's, say): its number names no
     /// command and no launcher any more.
     pub(crate) fn gone(&mut self, tgid: u32) -> io::Result<()> {
-        self.commands.remove(&tgid);
+        self.commands.remove(tgid);
         if let Some(piped) = self.piped.as_mut() {
             piped.exited(tgid);
         }
@@ -424,7 +472,7 @@ impl Runs {
         let Some(mut run) = self.open.remove(&key) else {
             return Ok(());
         };
-        self.commands.retain(|_, of| *of != key);
+        self.commands.forget_run(key);
         self.last.insert(key, (run.id, Instant::now()));
         let dir = self.dir(key.0, run.id);
         // A run deleted while open has its tombstone and nothing else; one removed by hand
@@ -1284,5 +1332,53 @@ mod tests {
             panic!("run frame");
         };
         assert_eq!((run.launcher_pid, run.launcher_start_ns), (0, 0));
+    }
+
+    #[test]
+    fn members_follow_the_runs_their_commands_are_recorded_in() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        let shared = runs.members();
+        let run_of = |tgid| {
+            let (uid, id) = shared.lock().expect("members")[&tgid];
+            root.path().join(format!("runs/{uid}/{id}"))
+        };
+        let members = || {
+            let mut tgids: Vec<u32> = shared.lock().expect("members").keys().copied().collect();
+            tgids.sort_unstable();
+            tgids
+        };
+        let args = |runs: &mut Runs, tgid, ppid, start| {
+            runs.args(
+                time(u64::from(tgid)),
+                &header(tgid, ppid, start),
+                &[],
+                false,
+                None,
+            )
+            .expect("args")
+        };
+        args(&mut runs, 10, 5, 77);
+        // Started by a recorded command: that command's run.
+        args(&mut runs, 11, 10, 1);
+        // Started by a process nothing recorded: a run of its own.
+        args(&mut runs, 20, 6, 88);
+        assert!(run_of(10).is_dir(), "the key names the run's directory");
+        assert_eq!(run_of(10), run_of(11));
+        assert_ne!(run_of(10), run_of(20));
+        runs.exit(time(30), &process(11), 0).expect("exit");
+        assert_eq!(members(), [10, 20]);
+        // A run sealed full: its running commands are no run's, the next is the new run's.
+        let full = run_of(20);
+        for n in 0..RUN_COMMANDS as u32 {
+            args(&mut runs, 1000 + n, 6, 88);
+        }
+        assert_ne!(run_of(1000 + RUN_COMMANDS as u32 - 1), full);
+        assert!(!members().contains(&20));
+        // A sealed run's commands are no run's members, and lost events forget them all.
+        runs.gone(5).expect("launcher gone");
+        assert!(!members().contains(&10));
+        runs.interrupt();
+        assert!(members().is_empty());
     }
 }

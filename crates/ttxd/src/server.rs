@@ -139,6 +139,10 @@ pub struct LevelState {
     pub detached: bool,
 }
 
+/// Each running recorded command's run (its user and id), by tgid: the capture loop's,
+/// shared.
+pub type RunMembers = Arc<Mutex<std::collections::HashMap<u32, (u32, Id)>>>;
+
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
     pub storage: Arc<Mutex<StorageStatus>>,
@@ -161,6 +165,8 @@ pub struct Tracking {
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Launchers not to record.
     pub mutes: Arc<Mutex<crate::mute::Mutes>>,
+    /// Each running recorded command's run, by tgid.
+    pub run_members: RunMembers,
     /// The recording level and whether terminals may be typed into, as root last set them.
     pub settings: Arc<Mutex<crate::settings::Settings>>,
     /// Level changes, for the capture loop, which holds the kernel programs.
@@ -1306,15 +1312,35 @@ impl Ttxd for Service {
         let found = tokio::task::spawn_blocking(move || crate::mute::open_runs(&data, owner))
             .await
             .map_err(|_| Status::internal("listing runs failed"))?;
-        let launchers: Vec<u32> = found.iter().map(|r| r.pid).collect();
+        // The commands each run recorded and that still run.
+        let mut members: std::collections::HashMap<String, Vec<u32>> =
+            found.iter().map(|r| (r.key.clone(), Vec::new())).collect();
+        for (&tgid, (uid, id)) in tracking
+            .run_members
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            if let Some(pids) = members.get_mut(&format!("runs/{uid}/{id}")) {
+                pids.push(tgid);
+            }
+        }
         let live = self
             .live
             .lock()
             .map_err(|_| Status::internal("live model poisoned"))?;
-        let commands = live.descendants(&launchers);
         let runs = found
             .into_iter()
-            .zip(commands)
+            .map(|r| {
+                let mut pids = members.remove(&r.key).unwrap_or_default();
+                pids.sort_unstable();
+                let commands: Vec<ApiProcess> = pids
+                    .into_iter()
+                    .filter_map(|pid| live.process(pid))
+                    .take(256)
+                    .collect();
+                (r, commands)
+            })
             .map(|(r, commands)| ListedRun {
                 last_output_unix_ns: live.run_last_wrote(&r.key).unwrap_or(0),
                 output_by_pid_unix_ns: std::iter::once(r.pid)

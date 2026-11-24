@@ -222,30 +222,9 @@ impl Live {
         t
     }
 
-    /// The processes descended from each of `roots`, as far as events and the census
-    /// told, at most 256 each: one pass over the processes, under the drain loop's lock.
-    pub fn descendants(&self, roots: &[u32]) -> Vec<Vec<api::Process>> {
-        let mut children: HashMap<u32, Vec<&Process>> = HashMap::new();
-        for p in self.processes.values() {
-            children.entry(p.ppid).or_default().push(p);
-        }
-        roots
-            .iter()
-            .map(|&root| {
-                let mut found = Vec::new();
-                let mut parents = vec![root];
-                while let Some(parent) = parents.pop() {
-                    for p in children.get(&parent).into_iter().flatten() {
-                        if p.pid != root && found.len() < 256 {
-                            parents.push(p.pid);
-                            found.push(to_api(p));
-                        }
-                    }
-                }
-                found.sort_by_key(|p| p.pid);
-                found
-            })
-            .collect()
+    /// What the model knows of process `pid`.
+    pub fn process(&self, pid: u32) -> Option<api::Process> {
+        self.processes.get(&pid).map(to_api)
     }
 
     /// Recorded command output was written: by these processes and to these runs, when.

@@ -248,9 +248,9 @@ impl Piped {
         }
     }
 
-    /// The run directory command `cid`'s output goes to, while it is followed.
-    pub(crate) fn run_of(&self, cid: u64) -> Option<&std::path::Path> {
-        self.cmds.get(&cid).map(|cmd| cmd.dir.as_path())
+    /// The run directory command `cid`'s output goes to, and the command, while it is followed.
+    pub(crate) fn run_of(&self, cid: u64) -> Option<(&std::path::Path, u32)> {
+        self.cmds.get(&cid).map(|cmd| (cmd.dir.as_path(), cmd.tgid))
     }
 
     /// The kernel's end of a destination: its command ended, having written `seen` bytes there.

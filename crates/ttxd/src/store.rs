@@ -1033,8 +1033,9 @@ impl Store {
     }
 
     /// What a recorded command wrote, or the end of it, as the kernel sent it. Returns,
-    /// for output of a command followed, when it was written and the run it went to.
-    pub fn out(&mut self, h: &ttx_bpf_event::OutHeader, data: &[u8]) -> Option<(u64, &Path)> {
+    /// for output of a command followed, when it was written, the run it went to, and the
+    /// command whose output it is (the writer may be a process it started).
+    pub fn out(&mut self, h: &ttx_bpf_event::OutHeader, data: &[u8]) -> Option<(u64, &Path, u32)> {
         let piped = self.runs.piped.as_mut()?;
         let at = self.clock.time(h.ts_ns).unix_ns;
         if h.flags & ttx_bpf_event::OUT_END != 0 {
@@ -1042,7 +1043,7 @@ impl Store {
             return None;
         }
         piped.data(at, h.cid, h.slot, h.offset, data);
-        piped.run_of(h.cid).map(|dir| (at, dir))
+        piped.run_of(h.cid).map(|(dir, command)| (at, dir, command))
     }
 
     /// Record a tracking change on the host segment and, when it is open,

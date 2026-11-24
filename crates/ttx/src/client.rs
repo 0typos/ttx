@@ -719,12 +719,19 @@ fn print_run(out: &mut impl Write, r: &Run, now: u64) -> anyhow::Result<()> {
             at = by_pid.get(&p.ppid);
         }
     }
+    // A command whose parent is neither the launcher nor another command (it exited, the
+    // command was reparented) hangs from the launcher.
     let by_parent: BTreeMap<u32, Vec<&Process>> = r
         .commands
         .iter()
         .filter(|p| shown.contains(&p.pid))
         .fold(BTreeMap::new(), |mut m, p| {
-            m.entry(p.ppid).or_default().push(p);
+            let parent = if by_pid.contains_key(&p.ppid) {
+                p.ppid
+            } else {
+                launcher.pid
+            };
+            m.entry(parent).or_default().push(p);
             m
         });
     let mark = |p: &Process| {
@@ -874,21 +881,23 @@ mod tests {
                 p(2, 1, "sh"),
                 p(3, 2, "make"),
                 p(4, 3, "cc"),
+                p(7, 99, "orphan"),
                 p(5, 1, "sleep"),
                 p(6, 1, "tail"),
             ],
-            output_by_pid_unix_ns: [(4, now - 1), (6, now - 60_000_000_000)].into(),
+            output_by_pid_unix_ns: [(4, now - 1), (6, now - 60_000_000_000), (7, now)].into(),
             last_output_unix_ns: now - 1,
         };
         let mut out = Vec::new();
         print_run(&mut out, &run, now).expect("print");
         assert_eq!(
             String::from_utf8(out).expect("utf-8"),
-            "runs/1000/x  (no terminal)  6 processes, 1 writing\n\
+            "runs/1000/x  (no terminal)  7 processes, 2 writing\n\
              \x20 agent[1]\n\
              \x20   sh[2]\n\
              \x20     make[3]\n\
-             \x20       cc[4]  writing\n"
+             \x20       cc[4]  writing\n\
+             \x20   orphan[7]  writing\n"
         );
     }
 }

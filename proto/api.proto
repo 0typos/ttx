@@ -612,7 +612,9 @@ message Run {
   uint32 uid = 2;
   // The process whose commands the run records (pid and comm only).
   Process launcher = 3;
-  // The launcher's descendants the daemon sees running.
+  // The commands recorded in this run that still run, at most 256. A command
+  // started by one of them is in its run; one started by another process is in
+  // that process's own run.
   repeated Process commands = 4;
   reserved 5;
   // When each of the launcher and its commands last wrote output the daemon

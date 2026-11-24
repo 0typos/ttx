@@ -252,6 +252,7 @@ fn start() -> anyhow::Result<Daemon> {
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
             mutes: Arc::clone(&mutes),
+            run_members: store.runs.members(),
             settings: Arc::clone(&settings),
             levels: level_tx,
         }),
@@ -1350,7 +1351,8 @@ fn deliver_observed(cap: &Capture, store: &mut Store) -> anyhow::Result<()> {
 }
 
 /// Write the output ring's pipe output up to `target`, its producer before the arguments were read.
-/// Returns when each process that wrote last did, and each run written to (by store key).
+/// Returns when each command whose output came last had some, and each run written to (by
+/// store key).
 fn write_pipe_output(
     cap: &mut Capture,
     store: &mut Store,
@@ -1376,8 +1378,8 @@ fn write_pipe_output(
         ) else {
             continue;
         };
-        if let Some((at, dir)) = store.out(&h, data) {
-            let last = processes.entry(h.tgid).or_default();
+        if let Some((at, dir, command)) = store.out(&h, data) {
+            let last = processes.entry(command).or_default();
             *last = (*last).max(at);
             match runs.get_mut(dir) {
                 Some(last) => *last = (*last).max(at),
