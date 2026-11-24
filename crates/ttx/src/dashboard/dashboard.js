@@ -22,7 +22,7 @@ let socket = null;
 let reconnect = null;
 let socketDelay = 1000;
 let manageRetention = false;
-// This sign-in was approved with `--delete`.
+// This sign-in's code was minted with `--delete`.
 let mayDelete = false;
 // Leave to type into one terminal: its id, the seconds left, and the next send's number.
 let control = null;
@@ -1847,12 +1847,12 @@ function lock(message = "") {
   byId("session-placeholder").hidden = false;
   byId("refresh").hidden = true;
   byId("sign-out").hidden = true;
-  byId("approval").hidden = true;
+  byId("passkey-offer").hidden = true;
   byId("unlock").hidden = false;
   byId("connection").dataset.state = "locked";
   label("connection", "Locked");
   label("unlock-error", message);
-  byId("sign-in").focus();
+  byId("code-input").focus();
 }
 
 function connect() {
@@ -1869,9 +1869,11 @@ function connect() {
   connection.addEventListener("message", ({ data }) => {
     if (socket !== connection || !key) return;
     const { manage, report, error, control: leave, enrol, delete: deleting } = JSON.parse(data);
-    // Leave to register a security key, under the name the approval gave it.
-    byId("enrol").hidden = !enrol;
-    if (enrol) byId("enrol-button").textContent = `Register security key “${enrol}”`;
+    // Leave to register a passkey, under the name its code gave it; the offer stands in for it,
+    // and goes with it.
+    if (!enrol) byId("passkey-offer").hidden = true;
+    byId("enrol").hidden = !enrol || !byId("passkey-offer").hidden;
+    if (enrol) byId("enrol-button").textContent = `Register a passkey “${enrol}”`;
     socketDelay = 1000;
     manageRetention = manage;
     control = leave ?? null;
@@ -2439,7 +2441,7 @@ byId("key-sign-in").addEventListener("click", async () => {
   }
 });
 
-byId("enrol-button").addEventListener("click", async () => {
+async function enrolKey() {
   label("enrol-status", "");
   try {
     const begin = await api("/api/passkey/enrol/begin", { method: "POST" });
@@ -2454,55 +2456,51 @@ byId("enrol-button").addEventListener("click", async () => {
       attestation: "none", timeout: 100000,
       excludeCredentials: begin.exclude.map(id => ({ type: "public-key", id: bytesIn(id) })),
     } });
-    await api("/api/passkey/enrol", posted({
+    const kept = await api("/api/passkey/enrol", posted({
       client: bytesOut(made.response.clientDataJSON), authenticator: bytesOut(made.response.getAuthenticatorData()),
     }));
-    label("enrol-status", `Registered ${begin.name}. Next time, sign in with the security key.`);
+    label("enrol-status", `Registered ${kept.name}. Next time, sign in with it.`);
   } catch (error) {
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    label("enrol-status", error.name === "NotAllowedError" || error.name === "InvalidStateError" ? "The security key was not registered." : error.message);
+    label("enrol-status", error.name === "NotAllowedError" || error.name === "InvalidStateError" ? "The passkey was not saved." : error.message);
   }
+}
+
+byId("enrol-button").addEventListener("click", enrolKey);
+
+// Either answer hands over to the button that lasts while the leave does.
+byId("offer-save").addEventListener("click", () => {
+  byId("passkey-offer").hidden = true;
+  byId("enrol").hidden = false;
+  enrolKey();
 });
 
-byId("sign-in").addEventListener("click", async () => {
+byId("offer-skip").addEventListener("click", () => {
+  byId("passkey-offer").hidden = true;
+  byId("enrol").hidden = false;
+});
+
+byId("code-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
   if (key) return;
   const start = byId("sign-in");
   start.disabled = true;
   label("unlock-error", "");
   try {
-    const challenge = await api("/api/login", { method: "POST" });
-    byId("approval-command").value = challenge.approval;
-    label("approval-status", "Waiting for approval…");
-    byId("approval").hidden = false;
-    while (true) {
-      const result = await api(`/api/login/${encodeURIComponent(challenge.code)}`, {
-        method: "POST", headers: { "X-Ttx-Access": challenge.secret },
-      });
-      if (result.approved) {
-        key = challenge.secret;
-        focusAfterSignIn = true;
-        try { sessionStorage.setItem(sessionKey, key); } catch {}
-        connect();
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
+    const result = await api("/api/login", posted({ code: byId("code-input").value }));
+    byId("code-input").value = "";
+    // The first sign-in to a dashboard with no passkey yet is offered one for next time.
+    byId("passkey-offer").hidden = !(result.offer && window.PublicKeyCredential);
+    // Where the key may be kept: a password manager only where this dashboard takes synced keys.
+    byId("offer-where").textContent = result.synced ? "Bitwarden or a security key will do." : "Use a security key.";
+    key = result.secret;
+    focusAfterSignIn = true;
+    try { sessionStorage.setItem(sessionKey, key); } catch {}
+    connect();
   } catch (error) {
     label("unlock-error", error.message);
-    byId("approval").hidden = true;
   } finally {
     start.disabled = Boolean(key);
-  }
-});
-
-byId("copy-approval").addEventListener("click", async () => {
-  const input = byId("approval-command");
-  try {
-    await navigator.clipboard.writeText(input.value);
-    label("approval-status", "Copied. Run the command in a local terminal.");
-  } catch {
-    input.select();
-    label("approval-status", "Copy the selected command.");
   }
 });
 

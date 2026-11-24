@@ -121,16 +121,17 @@ whole recordings last written longer ago than that, and deletes them with `--yes
 sudo ttx dashboard serve
 ```
 
-Open the loopback URL it prints, press **Start sign-in**, and approve the code
-from a terminal. Each approval gives only what it names:
+Open the loopback URL it prints, run `sudo ttx dashboard code` in a terminal on
+the host, and type the one-time code it prints into the page. Each code gives
+only what it names:
 
-| approval | the browser may |
+| code | the browser may |
 |---|---|
-| `sudo ttx dashboard approve CODE` | read everything, and name sessions |
+| `sudo ttx dashboard code` | read everything, and name sessions |
 | `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into |
 | `… --delete` | also delete whole sessions and runs, each deletion on record with the sign-in |
 | `… --control pts7` | type into that one terminal for 15 minutes |
-| `… --enroll yubikey` | register a hardware security key for later sign-ins |
+| `… --enroll yubikey` | name the passkey it may register for later sign-ins (every code allows one, under `--origin`) |
 
 Behind a TLS reverse proxy, `--origin https://ttx.example.net` serves it under
 one name and allows security-key sign-in. See

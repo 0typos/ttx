@@ -184,12 +184,18 @@ running, start an operator session:
 sudo ttx dashboard serve
 ```
 
-Open the printed loopback URL and click **Start sign-in**. Copy and run
-`sudo ttx dashboard approve CODE` from the dashboard. By default it grants monitoring:
+Open the printed loopback URL, run `sudo ttx dashboard code` in a terminal
+on the host, and type the code it prints (`XXXX-XXXX`, in any case, with or
+without the dash) into the page. With more than one dashboard running, name
+its port with `--port`. By default the code grants monitoring:
 reading everything and naming sessions, which can replace or remove a name
 another viewer or `ttx store label` gave. Add `--manage-retention` to allow
 retention changes.
-The code expires after two minutes. The browser stores the approved session
+A code signs in one browser, once, and expires after five minutes. After
+five wrong codes in a minute the dashboard takes none, right or wrong, until
+the minute is out: so anyone who can reach `/api/login` can hold off code
+sign-in with five wrong codes a minute, though passkey sign-in is unaffected.
+The browser stores the session
 for page reloads for up to eight hours (longer under `--origin`, below). Browser tab duplication or restore
 can preserve that session. **Sign out** revokes it on the server. Ctrl-C in
 the launcher ends all its sessions.
@@ -349,33 +355,34 @@ terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
 
 The dashboard can type into one terminal for a quarter of an hour:
-approve the sign-in with `sudo ttx dashboard approve CODE --control pts7` (with or
+sign in with a code from `sudo ttx dashboard code --control pts7` (with or
 without `--manage-retention`, which does not imply it). A **Type into
 this terminal** box then shows on that terminal's session, and only
 there; the limit is the server's, not the page's. Return in the box does
 nothing: a line is sent with the button, with or without a return after
-it. Each send is recorded with the sign-in's code and the login user who
-approved it. When the time is up the session reads on, and typing again
+it. Each send is recorded with the sign-in's name, which `ttx dashboard
+code` prints, and the login user who ran it. When the time is up the session reads on, and typing again
 takes a new sign-in. Whatever applies to `ttx send` applies here, and
 for an ordinary terminal that includes its dangers: a browser with this
 leave types as the terminal's user, and with a recent `sudo` there can
 become root. Give it for terminals you would hand your keyboard to.
 
-The dashboard can also delete: approve the sign-in with
-`sudo ttx dashboard approve CODE --delete`, which also gives what
+The dashboard can also delete: sign in with a code from
+`sudo ttx dashboard code --delete`, which also gives what
 `--manage-retention` does (retention, the recording level, typing allowed). A **Delete for
 good** box then shows on the open session or run; typing the last six
 characters of its id deletes it as `sudo ttx store delete <id>` would, and it
-does not come back. Each deletion is recorded with the sign-in's code and
-the login user who approved it. The leave lasts as long as the sign-in,
+does not come back. Each deletion is recorded with the sign-in's name and
+the login user who ran `ttx dashboard code`. The leave lasts as long as the sign-in,
 ends with a restart of the dashboard, and is never given by a key.
 
 A dashboard served under one public name (`--origin`) can be signed in to
-with a security key, and keeps its sessions across a restart. Register a
-key once from a browser signed in by code: approve it with
-`sudo ttx dashboard approve CODE --enroll yubikey` (add `--manage-retention` for a
-key that may also manage), then press **Register security key** in the
-page within five minutes. After that **Sign in with security key** is a
+with a security key, and keeps its sessions across a restart. A browser
+signed in by code may register one key in its first five minutes, with the
+code's scope (so add `--manage-retention` for a key that may also manage):
+while the dashboard has no key, the page offers to save one at once, and
+otherwise **Register a passkey** does it. The key is named by `--enroll
+NAME`, or else the first free of `passkey`, `passkey-2`, and so on. After that **Sign in with security key** is a
 touch of the key. A touch alone monitors (reads, and names sessions); a key that also checked its PIN or
 fingerprint gets what it was registered for. Typing into a terminal is
 never given by a key, only by `--control`. The browser requests an external

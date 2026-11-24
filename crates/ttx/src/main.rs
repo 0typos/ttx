@@ -131,7 +131,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         },
         Command::Dashboard { command } => match command {
             Dashboard::Serve(serve) => dashboard::run(serve),
-            Dashboard::Approve(args) => dashboard::approve(args),
+            Dashboard::Code(args) => dashboard::code(args),
             Dashboard::Kept(kept) => dashboard::kept(kept),
         },
         Command::Debug { command } => match command {

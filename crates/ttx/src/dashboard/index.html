@@ -80,24 +80,27 @@
 <main class="shell">
   <section id="unlock" aria-labelledby="unlock-title">
     <h1 id="unlock-title">Unlock your dashboard</h1>
-    <p>Approve access from a local terminal. Your sudo password stays there.</p>
-    <button id="key-sign-in" type="button" hidden>Sign in with security key</button>
-    <button id="sign-in" type="button">Start sign-in</button>
-    <div id="approval" hidden>
-      <label for="approval-command">Run this command in your terminal</label>
+    <p>Get a code from a terminal on this host. Your sudo password stays there.</p>
+    <form id="code-form">
+      <label for="code-input">Code from <code>sudo ttx dashboard code</code></label>
       <div class="copy-field">
-        <input id="approval-command" type="text" readonly spellcheck="false">
-        <button id="copy-approval" class="secondary" type="button">Copy command</button>
+        <input id="code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="32" required>
+        <button id="sign-in" type="submit">Sign in</button>
       </div>
-      <p class="meta">Add <code>--manage-retention</code> to allow changes to storage limits.</p>
-      <p id="approval-status" role="status">Waiting for approval…</p>
-    </div>
+      <p class="meta">Add <code>--manage-retention</code> to the command to allow changes to storage limits.</p>
+    </form>
+    <button id="key-sign-in" type="button" hidden>Sign in with security key</button>
     <p id="unlock-error" class="error" role="alert"></p>
   </section>
   <div id="dashboard" hidden>
     <p id="report-error" class="error" role="alert" hidden></p>
+    <p id="passkey-offer" hidden>
+      Save a passkey for next time? <span id="offer-where">Use a security key.</span>
+      <button id="offer-save" type="button">Save passkey</button>
+      <button id="offer-skip" class="secondary" type="button">Not now</button>
+    </p>
     <p id="enrol" hidden>
-      <button id="enrol-button" class="secondary" type="button">Register security key</button>
+      <button id="enrol-button" class="secondary" type="button">Register a passkey</button>
       <span id="enrol-status" class="meta" role="status"></span>
     </p>
     <section class="view" id="session-list" aria-labelledby="session-title">
@@ -266,7 +269,7 @@
       <div class="settings">
         <form id="retention">
           <h2>Retention targets</h2>
-          <p id="retention-scope" hidden>This session can monitor storage. Retention changes require approval with <code>--manage-retention</code>.</p>
+          <p id="retention-scope" hidden>This session can monitor storage. Retention changes require a code from <code>sudo ttx dashboard code --manage-retention</code>.</p>
           <fieldset id="limit-fields" disabled>
             <div class="fields">
               <label>Raw target<input id="raw-input" type="text" required maxlength="24" spellcheck="false"></label>
@@ -291,7 +294,7 @@
       <div class="settings levels">
         <form id="level-form">
           <h2>What is recorded</h2>
-          <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires approval with <code>--manage-retention</code>.</p>
+          <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires a code from <code>sudo ttx dashboard code --manage-retention</code>.</p>
           <fieldset id="level-fields" disabled>
             <label class="confirm"><input type="radio" name="level" value="pipes"> Every terminal, and commands started without one (as an agent starts them) with what they write</label>
             <label class="confirm"><input type="radio" name="level" value="ptys"> Every terminal</label>

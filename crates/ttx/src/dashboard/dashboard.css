@@ -86,9 +86,9 @@ input[type=checkbox] { accent-color: var(--cyan); }
 
 #unlock { max-width: 52rem; margin: clamp(2rem, 11vh, 8rem) auto 0; padding: clamp(1.25rem, 4vw, 2.5rem); background: var(--surface); border: 1px solid var(--stroke); border-inline-start: 3px solid var(--cyan); }
 #unlock > p { margin-block: .7rem 1.15rem; }
-#approval { border-top: 1px solid var(--stroke); margin-top: 1.3rem; padding-top: 1.2rem; }
-#approval label { display: block; margin-bottom: .55rem; font-weight: 650; }
-#approval-status { color: var(--cyan); margin-top: .7rem; }
+#code-form { margin-bottom: 1.2rem; }
+#code-form label { display: block; margin-bottom: .55rem; font-weight: 650; }
+#code-input { font-family: var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 
 /* The session browser is a cabinet on the left that slides away to the left. */
 .drawer-clip { position: absolute; inset: 100% auto auto 0; inline-size: min(var(--cabinet), 92vw); block-size: calc(100dvh - var(--header-offset)); overflow: hidden; pointer-events: none; }
@@ -335,8 +335,6 @@ summary { cursor: pointer; }
   nav a { padding: .4rem .7rem; }
   .account button { min-height: 1.9rem; padding: .2rem .45rem; font-size: .8rem; }
   .search-results, .settings, .storage-grid, .fields, .options { grid-template-columns: 1fr; }
-  #approval .copy-field { flex-wrap: wrap; }
-  #approval-command { flex-basis: 100%; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
   #close-terminal { justify-self: start; }
   .session-heading > div:first-child p { display: block; margin-inline-start: 0; }

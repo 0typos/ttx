@@ -270,8 +270,8 @@ pub enum Index {
 pub enum Dashboard {
     /// Root: serve the dashboard on loopback.
     Serve(dashboard::ServeArgs),
-    /// Root: approve a browser's sign-in by its code.
-    Approve(dashboard::ApproveArgs),
+    /// Root: print a one-time code that signs a browser in.
+    Code(dashboard::CodeArgs),
     /// Sessions and security keys kept on disk.
     #[command(flatten)]
     Kept(dashboard::Kept),
