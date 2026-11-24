@@ -279,7 +279,6 @@ struct TaskInfo {
     sid: u32,
     tty_ptr: u64,
     tty_index: i32,
-    exit_code: i32,
 }
 
 fn current_task_info() -> TaskInfo {
@@ -294,8 +293,13 @@ fn current_task_info() -> TaskInfo {
         sid: signal_pid_nr(signal, PIDTYPE_SID),
         tty_ptr,
         tty_index: kread(tty, off(&OFF_TTY_INDEX), -1i32),
-        exit_code: kread(task, off(&OFF_TASK_EXIT_CODE), 0i32),
     }
+}
+
+/// `task`'s controlling tty object, 0 where it has none.
+#[inline(always)]
+fn task_tty(task: *const u8) -> u64 {
+    kread(kptr(task, &OFF_TASK_SIGNAL), off(&OFF_SIG_TTY), 0u64)
 }
 
 #[map]
@@ -450,7 +454,7 @@ pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
         && let Some(out) = followed(ctx.arg(0), ret as u64)
     {
         let buf: *const u8 = ctx.arg(1);
-        send_out(&out, buf, out.offset, out.n);
+        send_out(&out, buf);
     }
     0
 }
@@ -668,9 +672,10 @@ unsafe fn unlock(word: *mut u64) {
     }
 }
 
-/// Send `n` bytes from `buf` as up to [`OUT_CHUNKS`] chunks, the first at `offset`.
+/// Send `out.n` bytes from `buf` as up to [`OUT_CHUNKS`] chunks, the first at `out.offset`.
 #[inline(always)]
-fn send_out(out: &Out, buf: *const u8, offset: u64, n: u64) {
+fn send_out(out: &Out, buf: *const u8) {
+    let (offset, n) = (out.offset, out.n);
     let mut done: u64 = 0;
     for _ in 0..OUT_CHUNKS {
         if done >= n {
@@ -959,8 +964,9 @@ pub fn on_splice_range_ret(_ctx: FExitContext) -> u32 {
 
 /// Follow what the command just started as `tgid` writes to its standard output and error,
 /// where each is a file, a pipe or a socket; its error only where that is another file.
+/// `cid` is the exec's own stamp, so it also dates the destination's rate budget.
 #[inline(never)]
-fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
+fn follow(tgid: u32, cid: u64, stdio: &[u64; 2]) {
     let zero = unsafe { read_volatile(&ZERO) };
     let out = destination(stdio[0]);
     let err = if stdio[1] == stdio[0] {
@@ -974,7 +980,8 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2], ts_ns: u64) {
     let budget = OutBudget {
         busy: zero,
         tokens: OUT_BURST,
-        last_ns: ts_ns,
+        // A new command's id is its start time.
+        last_ns: cid,
         seen: zero,
         sent: zero,
     };
@@ -1260,10 +1267,13 @@ fn capture_write(m: Meta, buf: *const u8, total: u64) {
 /// BTF-resolved offsets; the handoff overwrites the tty fields with the
 /// affected tty.
 macro_rules! meta_init {
-    ($map:expr, $kind:expr) => {{
+    ($map:expr, $kind:expr) => {
+        meta_init!($map, $kind, current_task_info())
+    };
+    ($map:expr, $kind:expr, $info:expr) => {{
         let pid_tgid = bpf_get_current_pid_tgid();
         let ts_ns = unsafe { bpf_ktime_get_ns() };
-        let info = current_task_info();
+        let info: &TaskInfo = &$info;
         // Keep PID invalidation for private exits, with no command name.
         let tgid = (pid_tgid >> 32) as u32;
         // A process of a private tree names itself in no event, whatever the event is about.
@@ -1287,7 +1297,8 @@ macro_rules! meta_init {
                         (&raw mut (*slot).sid).write(info.sid);
                         (&raw mut (*slot).tty_index).write(info.tty_index);
                         (&raw mut (*slot).target_pgrp).write(-1);
-                        (&raw mut (*slot).exit_code).write(info.exit_code);
+                        // Only an exit has one, and `fill_group_exit` writes it.
+                        (&raw mut (*slot).exit_code).write(0);
                         (&raw mut (*slot).ret).write(i64::from(private));
                         (&raw mut (*slot).tty_ptr).write(info.tty_ptr);
                         if private || tainted {
@@ -1321,11 +1332,12 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
         return 0;
     }
     stat(STAT_EXEC);
+    let info = current_task_info();
     // No event for a private process, and then no arguments either.
-    if let Some((entry, slot)) = meta_init!(META, KIND_EXEC) {
+    if let Some((entry, slot)) = meta_init!(META, KIND_EXEC, info) {
         let ts_ns = unsafe { (*slot).ts_ns };
         entry.submit(0);
-        arguments(ts_ns);
+        arguments(ts_ns, &info);
     }
     0
 }
@@ -1336,20 +1348,18 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
 #[inline(always)]
 fn mark_at_exec() {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
-    let tty = current_task_info().tty_ptr;
-    if private_tty(tty) && PRIVATE_TASKS.insert(&tgid, &1, 0).is_err() {
+    let tty = task_tty(current_task());
+    let mark = unsafe { UNTRACKED.get(&tty) }.copied();
+    if mark == Some(PRIVATE) && PRIVATE_TASKS.insert(&tgid, &1, 0).is_err() {
         privacy_mark_failed();
     }
-    if tty != 0
-        && unsafe { UNTRACKED.get(&tty) }.is_some()
-        && DARK_TASKS.insert(&tgid, &1, 0).is_err()
-    {
+    if tty != 0 && mark.is_some() && DARK_TASKS.insert(&tgid, &1, 0).is_err() {
         privacy_mark_failed();
     }
 }
 
 /// Send what the current process, in a user's session, was just started with.
-fn arguments(ts_ns: u64) {
+fn arguments(ts_ns: u64, info: &TaskInfo) {
     if level() < LEVEL_PIPES {
         return;
     }
@@ -1365,7 +1375,6 @@ fn arguments(ts_ns: u64) {
     if start == 0 || end <= start {
         return;
     }
-    let info = current_task_info();
     let pid_tgid = bpf_get_current_pid_tgid();
     let tgid = (pid_tgid >> 32) as u32;
     // Begun under a dark terminal, at any remove, or on one now: not read, and from here
@@ -1387,8 +1396,7 @@ fn arguments(ts_ns: u64) {
     // Launched from a terminal that is dark for any reason (untracked, paused, private, or
     // outward of one that is), it is not recorded either.
     let parent: *const u8 = kptr(task, &OFF_TASK_REAL_PARENT);
-    let parent_signal: *const u8 = kptr(parent, &OFF_TASK_SIGNAL);
-    let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
+    let parent_tty = task_tty(parent);
     if parent_tty != 0 && unsafe { UNTRACKED.get(&parent_tty) }.is_some() {
         return;
     }
@@ -1430,7 +1438,7 @@ fn arguments(ts_ns: u64) {
         return;
     }
     if !own {
-        follow(tgid, cid, &stdio, ts_ns);
+        follow(tgid, cid, &stdio);
     }
 }
 
@@ -1640,8 +1648,9 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
     if made == 0 {
         return 0;
     }
-    let tty = current_task_info().tty_ptr;
-    if private_task(tgid) || private_tty(tty) {
+    let tty = task_tty(current_task());
+    let mark = unsafe { UNTRACKED.get(&tty) }.copied();
+    if private_task(tgid) || mark == Some(PRIVATE) {
         if PRIVATE_TASKS.insert(&made, &1, 0).is_err() {
             privacy_mark_failed();
         }
@@ -1652,9 +1661,7 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
     }
     // Dark is decided here, at the making, before the child can leave the terminal or lose
     // its parent.
-    if unsafe { DARK_TASKS.get(&tgid) }.is_some()
-        || (tty != 0 && unsafe { UNTRACKED.get(&tty) }.is_some())
-    {
+    if unsafe { DARK_TASKS.get(&tgid) }.is_some() || (tty != 0 && mark.is_some()) {
         if DARK_TASKS.insert(&made, &1, 0).is_err() {
             privacy_mark_failed();
         }
@@ -1681,10 +1688,10 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
 #[fexit(function = "tty_jobctrl_ioctl")]
 pub fn on_jobctrl(ctx: FExitContext) -> u32 {
     let cmd: u32 = ctx.arg(3);
+    let real_tty: *const u8 = ctx.arg(1);
     if cmd == TIOCGPGRP {
         let asker = bpf_get_current_pid_tgid();
         if let Some(slot) = PROBE.get_ptr_mut(&asker) {
-            let real_tty: *const u8 = ctx.arg(1);
             // SAFETY: the map value is valid for a write while the program runs.
             unsafe { slot.write(pty(real_tty).slave as u64) };
         }
@@ -1694,8 +1701,8 @@ pub fn on_jobctrl(ctx: FExitContext) -> u32 {
         return 0;
     }
     stat(STAT_HANDOFF);
-    let real_tty: *const u8 = ctx.arg(1);
-    if private_tty(pty(real_tty).slave as u64) {
+    let slave = pty(real_tty).slave as u64;
+    if private_tty(slave) {
         return 0;
     }
     let arg: u64 = ctx.arg(4);
@@ -1707,7 +1714,7 @@ pub fn on_jobctrl(ctx: FExitContext) -> u32 {
     if let Some((entry, slot)) = meta_init!(META, KIND_HANDOFF) {
         unsafe {
             (&raw mut (*slot).tty_index).write(tty_index);
-            (&raw mut (*slot).tty_ptr).write(real_tty as u64);
+            (&raw mut (*slot).tty_ptr).write(slave);
             (&raw mut (*slot).target_pgrp).write(target);
             (&raw mut (*slot).ret).write(ret);
         }
@@ -1775,9 +1782,7 @@ pub fn on_ctty(ctx: FEntryContext) -> u32 {
     stat(STAT_CTTY);
     // Opened from a private terminal: private too, before it shows a byte.
     let task = current_task();
-    let parent: *const u8 = kptr(task, &OFF_TASK_REAL_PARENT);
-    let parent_signal: *const u8 = kptr(parent, &OFF_TASK_SIGNAL);
-    let parent_tty: u64 = kread(parent_signal, off(&OFF_SIG_TTY), 0u64);
+    let parent_tty = task_tty(kptr(task, &OFF_TASK_REAL_PARENT));
     // Told to the daemon in the event (`ret` 1), ordered with it: the
     // kernel's decision, not one the daemon remakes from its own model.
     let already_private = private_tty(slave as u64);
