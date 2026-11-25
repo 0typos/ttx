@@ -415,7 +415,9 @@ impl Capture {
             }
         }
         let stdio_offsets = STDIO_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
-        if stdio_offsets.iter().all(Result::is_ok) {
+        // The programs read a process's file through these: without them no rule can hold one.
+        let reads_files = stdio_offsets.iter().all(Result::is_ok);
+        if reads_files {
             for ((global, _, _), off) in STDIO_OFFSETS.iter().zip(&stdio_offsets) {
                 if let Ok(off) = off {
                     loader.override_global(global, off, true);
@@ -529,7 +531,7 @@ impl Capture {
             args: Some(args),
             out: Some(out),
             dark: Some(dark),
-            rules: Some(rules),
+            rules: reads_files.then_some(rules),
             stats,
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),

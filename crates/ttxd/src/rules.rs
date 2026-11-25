@@ -155,8 +155,8 @@ impl Rule {
 /// The rules, and the files their paths have been.
 pub struct Rules {
     pub rules: Vec<Rule>,
-    /// Inode numbers each path has resolved to, kept as it changes (a process started before
-    /// an upgrade still runs the old file), and why it resolves to none now, if it does not.
+    /// Inode numbers each path has resolved to: an old one is kept while a process runs it
+    /// (one started before an upgrade). And why it resolves to none now, if it does not.
     files: Vec<(PathBuf, Vec<u64>, Option<String>)>,
 }
 
@@ -190,6 +190,17 @@ impl Rules {
                     warnings.push(format!("rule program {}: {why}", path.display()));
                     *not = Some(why);
                 }
+            }
+        }
+        // A file an upgrade replaced is held while a process still runs it; after, its number
+        // may be another file's.
+        if self.files.iter().any(|(_, inodes, _)| inodes.len() > 1) {
+            let running = running_inodes();
+            for (path, inodes, _) in &mut self.files {
+                let now = file(path).ok();
+                let before = inodes.len();
+                inodes.retain(|ino| Some(*ino) == now || running.contains(ino));
+                changed |= inodes.len() != before;
             }
         }
         (changed, warnings)
@@ -230,6 +241,22 @@ impl Rules {
         }
         lines
     }
+}
+
+/// The inode numbers of the files every process runs now.
+fn running_inodes() -> std::collections::HashSet<u64> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|e| fs::metadata(e.path().join("exe")).ok())
+        .map(|meta| meta.ino())
+        .collect()
 }
 
 /// The inode number of the program file at `path`: a regular file the kernel can run itself,
@@ -349,8 +376,9 @@ mod tests {
         let second = fs::metadata(&program).unwrap().ino();
         assert_ne!(first, second);
         assert!(rules.resolve().0);
+        // The old file runs nowhere: its number may be another file's from here.
         let inodes: Vec<u64> = rules.kernel().iter().map(|(i, _)| *i).collect();
-        assert_eq!(inodes, [first, second]);
+        assert_eq!(inodes, [second]);
     }
 
     #[test]

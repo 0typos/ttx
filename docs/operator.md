@@ -200,7 +200,9 @@ the held program's exec to its exit: the daemon writes a marker into the
 recording at each, and the indexer leaves out the text and commands
 between them (and what was still on the screen when the program ended).
 It does not apply to a `ttx shell`'s own recording, which its proxy
-writes.
+writes, nor to the terminal a relay shows it on: run inside `tmux` or
+`screen`, the held program's output is in the outer terminal's recording
+too, with no span there.
 
 Not searchable is not unrecorded. The raw bytes stay in the recording, and
 replay, `ttx attach` and `ttx store export` still show them. Beside the

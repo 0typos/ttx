@@ -39,10 +39,12 @@ impl Unsearchables {
         let at = <[u8; 16]>::try_from(hit.segment.as_slice())
             .ok()
             .zip(hit.offset);
-        at.is_some_and(|(segment, offset)| {
-            self.of(data, &hit.recording)
-                .hides((Id::from_bytes(segment), offset))
-        })
+        let u = self.of(data, &hit.recording);
+        // A hit that says not where it began cannot be told apart in a recording with a note.
+        match at {
+            Some((segment, offset)) => u.hides((Id::from_bytes(segment), offset)),
+            None => !u.is_empty(),
+        }
     }
 
     /// Whether a command is one the rules keep out: a run's by its kernel id, a terminal's

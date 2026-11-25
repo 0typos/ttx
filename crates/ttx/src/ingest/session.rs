@@ -297,13 +297,12 @@ impl Session {
         use ttx_log::piped::{self, Found};
         // The daemon's note: a command marked after its first frame was read, or one whose
         // marking frame has expired.
-        for (cid, at) in Unsearchable::read(dir).commands {
-            if !self.unsearchable.hides_command(cid) {
-                self.unsearchable.commands.push((cid, at));
-            }
-        }
+        self.unsearchable.merge_commands(Unsearchable::read(dir));
         let hidden = &self.unsearchable;
-        self.piped.retain(|w| !hidden.hides_command(w.cid));
+        // Its own kernel id, or the start of the command it is part of (an exec in place).
+        self.piped.retain(|w| {
+            !hidden.hides_command(w.cid) && !hidden.hides((Id::from_bytes(w.from.0), w.from.1))
+        });
         let chunks = &mut self.chunks;
         self.piped.retain_mut(|command| {
             let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;

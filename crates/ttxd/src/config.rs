@@ -711,18 +711,21 @@ pub(crate) const SETTINGS: &[Setting] = &[
         key: "rules.descendants",
         takes: "true or false; on = \"run\" only",
         flag: "",
-        doc: "Hold what the program starts too, and what that starts, from the program's \
-              exec on. Default true. A program held by a run rule that is not itself a \
-              command of a run (started inside one without leading its process group, as in \
-              `sh -c 'aws ... | jq'`) writes as that command, which cannot be told apart: \
-              its output is not kept at all, whichever restriction the rule names.",
+        doc: "Hold what the program starts too, and what that starts: each process it \
+              makes is given the rule as it is made, from the program's exec on. Default \
+              true.",
         example: Some("true"),
     },
     Setting {
         key: "rules.no_output",
         takes: "true or false; on = \"run\" only",
         flag: "",
-        doc: "Its arguments are recorded; its output is never kept.",
+        doc: "Its arguments are recorded; its output is never kept. A held program started \
+              inside another command without leading its process group (as in `sh -c \
+              'vault read x; echo done'`) writes as that command, which cannot be told apart: \
+              its output is not kept at all, whichever restriction the rule names. What \
+              another program makes of a held one's output (`aws ... | jq`) is that program's \
+              output, and kept.",
         example: Some("true"),
     },
     Setting {

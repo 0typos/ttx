@@ -187,6 +187,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &receipt_file,
         keep_pinned_evidence,
     )?;
+    // Root's rules hold processes from here, before anything is drained.
+    let mut rules_applied = false;
+    let rules_warnings = apply_rules(&mut cap, &rules, &mut rules_applied);
     let privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
     if privacy_stopped {
         stop_recording_for_privacy(&mut settings, &mut store, &health);
@@ -407,9 +410,35 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         rules,
         rules_told: Vec::new(),
         rules_resolved: Instant::now(),
+        rules_applied,
     };
-    daemon.resolve_rules(true);
+    daemon.tell_rules(rules_warnings);
     Ok(daemon)
+}
+
+/// Resolve root's rules' paths again and give the kernel their files when they changed or are
+/// not applied yet (`applied`: the kernel has the current table; false at start, so what an
+/// earlier start left pinned is replaced). Returns what is wrong, a line each.
+fn apply_rules(
+    cap: &mut Capture,
+    rules: &Mutex<rules::Rules>,
+    applied: &mut bool,
+) -> rules::Warnings {
+    let mut rules = rules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (changed, mut warnings) = rules.resolve();
+    if changed || !*applied {
+        *applied = cap.set_rules(&rules.kernel()).is_ok();
+    }
+    if !*applied && !rules.rules.is_empty() {
+        warnings.push(
+            "root's rules are not applied: the kernel programs have no table of them (an \
+             older set taken over, or a kernel whose file offsets did not resolve)"
+                .into(),
+        );
+    }
+    warnings
 }
 
 /// Raise the soft descriptor limit to the hard one.
@@ -548,6 +577,7 @@ struct Daemon {
     rules: Arc<Mutex<rules::Rules>>,
     rules_told: rules::Warnings,
     rules_resolved: Instant,
+    rules_applied: bool,
 }
 
 impl Daemon {
@@ -1000,32 +1030,20 @@ impl Daemon {
             self.last_sync = Instant::now();
         }
         if self.rules_resolved.elapsed() >= RULES_EVERY {
-            self.resolve_rules(false);
+            self.resolve_rules();
         }
         Ok(())
     }
 
-    /// Resolve root's rules' paths again and give the kernel what changed (`first`: all of
-    /// it, replacing what an earlier start left pinned). What is wrong with a path is told
-    /// when it changes, not each minute it lasts.
-    fn resolve_rules(&mut self, first: bool) {
+    /// Resolve root's rules' paths again and give the kernel what changed. What is wrong is
+    /// told when it changes, not each minute it lasts.
+    fn resolve_rules(&mut self) {
         self.rules_resolved = Instant::now();
-        let mut rules = self
-            .rules
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if rules.rules.is_empty() && !first {
-            return;
-        }
-        let (changed, mut warnings) = rules.resolve();
-        if (changed || first)
-            && let Err(error) = self.run.cap.set_rules(&rules.kernel())
-            && !rules.rules.is_empty()
-        {
-            warnings.push(format!(
-                "root's rules are not applied: the kernel's table of them: {error}"
-            ));
-        }
+        let warnings = apply_rules(&mut self.run.cap, &self.rules, &mut self.rules_applied);
+        self.tell_rules(warnings);
+    }
+
+    fn tell_rules(&mut self, warnings: rules::Warnings) {
         if warnings != self.rules_told {
             for warning in &warnings {
                 eprintln!("ttxd: {warning}");

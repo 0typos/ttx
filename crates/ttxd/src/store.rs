@@ -916,15 +916,21 @@ impl Store {
         // Root's terminal rules: what the terminal shows while a held program runs is kept out
         // of search, from its exec to its exit.
         match ev.kind {
+            // Held again by an exec in place: the span it has stays open. One left by an
+            // earlier process of the number (its exit lost) is not this one's.
             ttx_bpf_event::KIND_EXEC
                 if ev.ret & i64::from(ttx_bpf_event::RULE_TERMINAL) != 0
                     && ev.tty_ptr != 0
-                    && !self.spans.contains_key(&ev.tgid) =>
+                    && self
+                        .spans
+                        .get(&ev.tgid)
+                        .is_none_or(|(tty, _)| *tty != ev.tty_ptr) =>
             {
                 self.spans.insert(ev.tgid, (ev.tty_ptr, None));
                 self.open_spans(ev.tty_ptr, self.clock.time(ev.ts_ns), w)?;
             }
-            ttx_bpf_event::KIND_EXIT if ev.pid == ev.tgid => {
+            // Sent once the whole process has exited, by whichever thread was last.
+            ttx_bpf_event::KIND_EXIT => {
                 if let Some((tty, Some(id))) = self.spans.remove(&ev.tgid)
                     && self.terminals.get(&tty).is_some_and(|t| t.id == id)
                 {

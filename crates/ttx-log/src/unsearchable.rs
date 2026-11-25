@@ -37,14 +37,22 @@ pub struct Unsearchable {
     pub spans: Vec<Span>,
     /// The spans open, by the process each is for.
     open: Vec<(u32, usize)>,
+    /// The note could not be read: everything is kept out.
+    unread: bool,
 }
 
 impl Unsearchable {
     /// What the file in `dir` says; nothing where there is none, and a line it cannot read is
-    /// passed over.
+    /// passed over. A file there that cannot be read keeps everything out (fail closed).
     pub fn read(dir: &Path) -> Unsearchable {
-        let text = fs::read_to_string(dir.join(FILE)).unwrap_or_default();
-        Unsearchable::parse(&text)
+        match fs::read(dir.join(FILE)) {
+            Ok(bytes) => Unsearchable::parse(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Unsearchable::default(),
+            Err(_) => Unsearchable {
+                unread: true,
+                ..Unsearchable::default()
+            },
+        }
     }
 
     fn parse(text: &str) -> Unsearchable {
@@ -80,6 +88,16 @@ impl Unsearchable {
         u
     }
 
+    /// Take in another reading's commands, and whether it could be read.
+    pub fn merge_commands(&mut self, other: Unsearchable) {
+        self.unread |= other.unread;
+        for command in other.commands {
+            if !self.commands.contains(&command) {
+                self.commands.push(command);
+            }
+        }
+    }
+
     /// A span opens for process `tgid` at `at`, `unix_ns`.
     pub fn open(&mut self, tgid: u32, at: At, unix_ns: u64) {
         self.open.push((tgid, self.spans.len()));
@@ -102,7 +120,8 @@ impl Unsearchable {
     /// Whether what starts at `at` is kept out: a run's command or its output, or anything
     /// shown inside a span.
     pub fn hides(&self, at: At) -> bool {
-        self.commands.iter().any(|(_, c)| *c == at)
+        self.unread
+            || self.commands.iter().any(|(_, c)| *c == at)
             || self
                 .spans
                 .iter()
@@ -111,18 +130,20 @@ impl Unsearchable {
 
     /// Whether a run's command, by its kernel id, is kept out.
     pub fn hides_command(&self, cid: u64) -> bool {
-        self.commands.iter().any(|(c, _)| *c == cid)
+        self.unread || self.commands.iter().any(|(c, _)| *c == cid)
     }
 
     /// Whether a terminal's command begun at `unix_ns` began inside a span.
     pub fn hides_time(&self, unix_ns: u64) -> bool {
-        self.spans
-            .iter()
-            .any(|(_, from, to)| *from <= unix_ns && to.is_none_or(|(_, to)| unix_ns <= to))
+        self.unread
+            || self
+                .spans
+                .iter()
+                .any(|(_, from, to)| *from <= unix_ns && to.is_none_or(|(_, to)| unix_ns <= to))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.spans.is_empty()
+        !self.unread && self.commands.is_empty() && self.spans.is_empty()
     }
 }
 
@@ -178,5 +199,10 @@ mod tests {
         assert!(!u.hides((b, 1)) && u.hides((b, 5)) && u.hides((b, u64::MAX)));
         assert!(u.hides_time(1_500) && !u.hides_time(2_500) && u.hides_time(u64::MAX));
         assert!(Unsearchable::read(&dir.path().join("none")).is_empty());
+        // A note there that cannot be read keeps everything out.
+        let unreadable = dir.path().join("unreadable");
+        fs::create_dir_all(unreadable.join(FILE)).expect("a directory where the note is");
+        let u = Unsearchable::read(&unreadable);
+        assert!(!u.is_empty() && u.hides((a, 0)) && u.hides_command(1) && u.hides_time(0));
     }
 }

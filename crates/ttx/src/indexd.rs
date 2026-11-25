@@ -651,9 +651,10 @@ fn index_one(
     // replace a previously complete command with a shortened one.
     let (mut submissions, mut commands) = log.frozen(expired);
     let frozen_commands: HashSet<_> = commands.iter().map(|command| command.id).collect();
-    derived
-        .submissions
-        .retain(|sub| expired.binary_search(&sub.at.segment).is_err());
+    derived.submissions.retain(|sub| {
+        expired.binary_search(&sub.at.segment).is_err() && shown(sub.at.segment, sub.at.offset)
+    });
+    submissions.retain(|sub| shown(sub.at.segment, sub.at.offset));
     derived.commands.retain(|command| {
         expired.binary_search(&command.start.segment).is_err()
             && !frozen_commands.contains(&command.id)
@@ -703,9 +704,9 @@ fn index_one(
         chunks.extend(
             log.piped()
                 .filter(|(seen, _)| !derived_piped.contains(&(seen.from, seen.to)))
-                .filter(|(seen, _)| {
-                    seen.from
-                        .is_none_or(|(segment, offset)| shown(Id::from_bytes(segment), offset))
+                .filter(|(seen, _)| match seen.from {
+                    Some((segment, offset)) => shown(Id::from_bytes(segment), offset),
+                    None => hidden.is_empty(),
                 })
                 .cloned(),
         );
@@ -1288,7 +1289,14 @@ mod tests {
             logged.contains("output1word"),
             "the log has the shown command"
         );
-        for word in ["heldword", "execword", "output2word", "output3word"] {
+        for word in [
+            "heldword",
+            "execword",
+            "noteword",
+            "output2word",
+            "output3word",
+            "output4word",
+        ] {
             assert!(!logged.contains(word), "{word} logged");
         }
     }
@@ -1315,10 +1323,26 @@ mod tests {
             })
         };
         let lines = |word: &str| -> String { (0..40).map(|i| format!("{word}-{i}\r\n")).collect() };
+        // A line typed at the program's prompt and entered: a submission, inside the span.
+        let enter = |at: u64| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: at,
+                    unix_ns: at,
+                }),
+                body: Some(Body::Input(v1::Input {
+                    len: 1,
+                    enters: 1,
+                    ..Default::default()
+                })),
+            })
+        };
         for frame in [
             output(1, lines("beforeword").as_bytes()),
             marker(2, unsearchable::MARK_OPEN),
             output(3, lines("secretword").as_bytes()),
+            output(3, b"db=> select secretquery"),
+            enter(3),
             // Left on the screen as the program ends: not cut later either.
             output(4, b"lastsecretword\r\n"),
             marker(5, unsearchable::MARK_CLOSE),
@@ -1334,6 +1358,16 @@ mod tests {
         assert!(hits(&idx, "afterword") > 0);
         assert_eq!(hits(&idx, "secretword"), 0);
         assert_eq!(hits(&idx, "lastsecretword"), 0);
+        let submitted: Vec<_> = idx
+            .submissions(10)
+            .expect("submissions")
+            .into_iter()
+            .map(|s| format!("{s:?}"))
+            .collect();
+        assert!(
+            submitted.iter().all(|s| !s.contains("secretquery")),
+            "{submitted:?}"
+        );
     }
 
     #[test]

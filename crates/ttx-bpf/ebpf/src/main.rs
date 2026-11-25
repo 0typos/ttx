@@ -600,6 +600,10 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
     if private_task(tgid) || unsafe { DARK_TASKS.get(&tgid) }.is_some() {
         return None;
     }
+    // Held to a rule that keeps its output out: whatever command it writes as, by writer.
+    if unsafe { RULE_TASKS.get(&tgid) }.is_some_and(|rules| *rules & RULE_NO_OUTPUT != 0) {
+        return None;
+    }
     let budget = OUT_BUDGET.get_ptr_mut(&[cmd.cid, slot as u64])?;
     let now = unsafe { bpf_ktime_get_ns() };
     // SAFETY: the map value lives for this probe. Both shared fields are accessed atomically.
@@ -1387,16 +1391,20 @@ fn rules_at_exec() -> u32 {
         }
     };
     let rules = own | inherited;
-    if rules != 0 {
-        // Full, the process is held to no rule: counted as a failed privacy mark is.
-        if RULE_TASKS.insert(&tgid, &rules, 0).is_err() {
-            stat(STAT_PRIVATE_FULL);
-        }
+    // Unheld, what it writes would be kept: a full map stops recording, as a failed privacy
+    // mark does.
+    if rules != 0 && RULE_TASKS.insert(&tgid, &rules, 0).is_err() {
+        privacy_mark_failed();
     }
+    // A held program is never the command that started it, nor the one it was before an exec
+    // in place: that one ends here, and what the held program writes is its own command's,
+    // registered at its arguments, or not kept.
     if own & RULE_RUN != 0
         && let Some(cmd) = unsafe { CMD_OF.get(&tgid) }.copied()
-        && cmd.owner != tgid
     {
+        if cmd.owner == tgid {
+            end_out(tgid);
+        }
         let _ = CMD_OF.remove(&tgid);
     }
     rules
@@ -1738,7 +1746,7 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
             Some(rules) if rules & RULE_DESCENDANTS != 0 => {
                 let given = rules & (RULE_RUN | RULE_DESCENDANTS);
                 if RULE_TASKS.insert(&made, &given, 0).is_err() {
-                    stat(STAT_PRIVATE_FULL);
+                    privacy_mark_failed();
                 }
             }
             _ => {

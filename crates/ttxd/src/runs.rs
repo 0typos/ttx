@@ -82,15 +82,18 @@ pub(crate) struct Runs {
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
 }
 
+/// A command's first argument frame: its kernel id, where it is, and in which run.
+type Start = (u64, ttx_log::unsearchable::At, PathBuf);
+
 /// Commands still running, by tgid, with the run each is in shared for listings: changed
 /// only together.
 #[derive(Default)]
 struct Commands {
     of: HashMap<u32, Key>,
     shared: crate::server::RunMembers,
-    /// Where each one's first argument frame is, with its kernel id: a rule found at a later
-    /// exec in place keeps the command out of search from its start.
-    starts: HashMap<u32, (u64, ttx_log::unsearchable::At)>,
+    /// Where each one's first argument frame is, with its kernel id and its run's directory: a
+    /// rule found at a later exec in place keeps the command out of search from its start.
+    starts: HashMap<u32, Start>,
 }
 
 impl Commands {
@@ -98,20 +101,14 @@ impl Commands {
         self.of.get(&tgid)
     }
 
-    /// Command `tgid` has an argument frame (`cid`, at `at`) in the run `key` names. Returns
-    /// the command's first: an exec in place is the command it was.
-    fn insert(
-        &mut self,
-        tgid: u32,
-        key: Key,
-        run: Id,
-        (cid, at): (u64, ttx_log::unsearchable::At),
-    ) -> (u64, ttx_log::unsearchable::At) {
+    /// Command `tgid` has an argument frame, `start`, in the run `key` names. Returns the
+    /// command's first: an exec in place is the command it was.
+    fn insert(&mut self, tgid: u32, key: Key, run: Id, start: Start) -> Start {
         if self.of.insert(tgid, key) != Some(key) {
-            self.starts.insert(tgid, (cid, at));
+            self.starts.remove(&tgid);
         }
         self.shared().insert(tgid, (key.0, run));
-        *self.starts.entry(tgid).or_insert((cid, at))
+        self.starts.entry(tgid).or_insert(start).clone()
     }
 
     fn remove(&mut self, tgid: u32) -> Option<Key> {
@@ -294,16 +291,24 @@ impl Runs {
         };
         let at = append(run, &frame)?;
         run.commands += 1;
-        let (cid, start) = self.commands.insert(h.tgid, key, run_id, (h.cid, at));
         let dir = self.dir(key.0, run_id);
-        if not_searchable {
-            ttx_log::unsearchable::command(&dir, cid, start)?;
-        }
+        let (cid, start, start_dir) =
+            self.commands
+                .insert(h.tgid, key, run_id, (h.cid, at, dir.clone()));
+        // Output first: a note that cannot be written leaves nothing kept that a rule drops.
         if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
             if no_output {
                 piped.forget(h.cid, &dir);
             } else {
                 piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
+            }
+        }
+        // Beside the frame it starts at. An exec in place is one command with a kernel id for
+        // each program it ran: both are named.
+        if not_searchable {
+            ttx_log::unsearchable::command(&start_dir, h.cid, start)?;
+            if cid != h.cid {
+                ttx_log::unsearchable::command(&start_dir, cid, start)?;
             }
         }
         Ok(frames + 1)

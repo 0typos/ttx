@@ -167,14 +167,17 @@ impl Piped {
     /// exec'd a held program in place): it is followed no further, and what was kept of it,
     /// before the exec too, is dropped. Its chunks still to come are strays.
     pub(crate) fn forget(&mut self, cid: u64, dir: &std::path::Path) {
+        // Where it was followed into, which a sealed run makes another than `dir`.
+        let mut dir = dir.to_owned();
         if let Some(cmd) = self.cmds.remove(&cid) {
             self.tgids.remove(&cmd.tgid);
             for dest in cmd.slots.into_iter().flatten() {
                 self.tail_held -= dest.tail_len;
             }
+            dir = cmd.dir;
         }
         for slot in 0..2 {
-            let _ = fs::remove_file(piped::path(dir, cid, slot));
+            let _ = fs::remove_file(piped::path(&dir, cid, slot));
         }
     }
 
