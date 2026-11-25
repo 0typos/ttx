@@ -45,10 +45,10 @@ fn a_daemon_that_cannot_untrack_is_refused_too() {
 #[test]
 fn no_terminal_is_started_inside_a_private_one() {
     for line in [
-        ["shell", "true"],
-        ["exec", "true"],
-        ["private", "true"],
-        ["agent", "shell"],
+        &["shell", "true"][..],
+        &["exec", "--pty", "true"],
+        &["private", "true"],
+        &["agent", "shell"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
             .args(line)
@@ -75,4 +75,21 @@ fn a_shell_command_runs_under_a_proxy_and_passes_its_exit_code_on() {
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stdout).contains("EXEC-42"));
     assert!(spool.exists(), "an owned recording");
+}
+
+#[test]
+fn a_command_on_pipes_runs_inside_a_private_terminal_unrecorded() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["exec", "sh", "-c", "echo ran"])
+        .env("TTX_PRIVATE", "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run ttx exec");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
+    let note = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        note.contains("not recorded: this is a private terminal"),
+        "{note}"
+    );
 }

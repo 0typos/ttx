@@ -41,6 +41,10 @@ use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
+/// Why no recorded terminal starts inside a private one (`ttx exec` decides once parsed).
+const IN_PRIVATE: &str =
+    "this is a private terminal: leave it to start a recorded or another private one";
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<OsString> = std::env::args_os().collect();
     // A terminal opened inside a private one would be tracked, and a
@@ -48,12 +52,10 @@ fn main() -> anyhow::Result<()> {
     let word = |i: usize| args.get(i).and_then(|a| a.to_str());
     if matches!(
         (word(1), word(2)),
-        (Some("shell" | "exec" | "private"), _) | (Some("agent"), Some("shell"))
+        (Some("shell" | "private"), _) | (Some("agent"), Some("shell"))
     ) && std::env::var_os("TTX_PRIVATE").is_some()
     {
-        anyhow::bail!(
-            "this is a private terminal: leave it to start a recorded or another private one"
-        );
+        anyhow::bail!(IN_PRIVATE);
     }
     let command = Cli::parse_grouped(args).command;
     if command.needs_root() {

@@ -347,9 +347,23 @@ stderr apart and byte for byte, in a session of its own with no terminal,
 so the daemon records it as a run launched by `ttx exec`, with what it
 writes. That happens at level `pipes` only: at another level, or when the
 daemon does not answer within a second, one line on stderr says the command
-is not recorded, and it runs anyway. Ctrl-C, SIGTERM and SIGHUP sent to
-`ttx exec` are passed to the command's process group. `--pty` and
-`--no-pty` choose the mode instead.
+is not recorded, and it runs anyway. It is not recorded either, with no
+line said, where any run would not be: outside `user.slice`, under a muted
+launcher, or when the terminal `ttx exec` was started from is paused,
+untracked or private. Past eight new runs a user opens between two of the
+daemon's syncs, the command goes to that user's catch-all run; and when `ttx
+exec` is itself a recorded command (an agent ran it), the command joins the
+agent's run. `--pty` and `--no-pty` choose the mode instead; `--no-pty` at a
+terminal leaves what the command prints on the terminal's own recording,
+not in the run.
+
+Ctrl-C, Ctrl-\, SIGTERM and SIGHUP sent to `ttx exec` are passed to the
+command's process group, and when the command dies of one, `ttx exec` dies
+of it too, so a shell loop around it stops on Ctrl-C; a signal ignored when
+`ttx exec` started (`nohup`) stays ignored for the command. Ctrl-Z stops the
+command and then `ttx exec`, and `fg` or `bg` resumes both. A `ttx exec`
+killed outright takes the command with it, but what the command started in
+its group can outlive it.
 
 What each such command writes there is kept as well, when it is a file, a pipe or a socket: the first and last halves
 of `--output-max` bytes of each (default 256K), with a line where bytes in

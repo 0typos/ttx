@@ -784,6 +784,15 @@ mod tests {
     use std::io::{Read, Write};
 
     #[test]
+    fn an_exit_code_passes_on_and_a_signal_reads_as_128_plus_it() {
+        // Raw wait statuses: the code in the second byte, a signal in the low seven bits.
+        assert_eq!(exit_code(3 << 8), 3);
+        assert_eq!(exit_code(0), 0);
+        assert_eq!(exit_code(libc::SIGINT), 130);
+        assert_eq!(exit_code(libc::SIGKILL | 0x80), 137);
+    }
+
+    #[test]
     fn a_comm_is_cut_at_fifteen_bytes_not_characters() {
         let name = "é".repeat(9);
         let comm = comm_of(format!("/usr/bin/{name}").as_bytes());
