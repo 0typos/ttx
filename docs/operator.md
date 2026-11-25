@@ -984,8 +984,10 @@ only `ttx agent shell --group G` sessions and sessions added with
 `ttx shell group add` by you or root. A plain `ttx shell --group G` started
 later is not covered, because any program running as you could start one.
 A program running as you can also start a `ttx agent shell --group G`, and
-that session is covered. Such a terminal takes no relayed line, so the key
-can only read what that program runs there.
+that session is covered, but for reading only: the daemon gives a followed
+group's `r` there and never its `x`, whatever bits the group has. (The
+terminal's proxy would refuse a relayed line too; the daemon does not rely
+on it.)
 `ttx key add NAME --session S` widens a key. Without bits, a session the key
 already names keeps its bits, and a new one gets `x`. Root makes keys for a
 user with `sudo ttx key create --uid 1000 ...`.
@@ -1006,8 +1008,16 @@ TTX_KEY_FILE=... ttx agent watch SESSION_ID
 `TTX_KEY` holding the secret works too, and `ttx shell` keeps it out of the
 shell it starts. A holder of another uid cannot reach the session's queue
 socket, so the daemon passes the line, with the grant, to the session's
-proxy, which checks it as it would any client's. A key's grants never go to
-`ttx send` or to the daemon's typing into observed terminals.
+proxy, which checks it as it would any client's. The grant's token stays in
+the daemon. A key's grants never go to `ttx send` or to the daemon's typing
+into observed terminals.
+
+Each line, or watch, uses the grant the key last got for that session (and
+`x` or `r`) again while it has a minute left, and the key is exchanged
+anew after that, about once an hour. A key has at most eight live grants at
+once; one the owner revokes frees its place. At most four relayed lines
+wait for a clear prompt at once per holder uid, and 32 in all. More are
+refused at once: send them again later.
 
 `ttx key list` and `ttx key show NAME` show a key's bits, sessions (with
 their names), groups, expiry, holder, creator and recent uses: when, the
@@ -1022,8 +1032,10 @@ once. Preempting a key grant's lock (`ttx grant unlock --proxy`), or revoking
 the grant by hand or as root, bars that key from that session until you add
 the session back with `ttx key add NAME --session S`. The bar also reaches
 the key's other grants on that session: a preemption stops all of them from
-locking, and a revocation ends all of them. A holder that revokes its own
-grant does not bar itself.
+locking, and a revocation ends all of them. A barred key is not exchanged
+there and its last grant there is not used again. A holder of another uid
+cannot revoke its grants at all. A holder of your uid can, and doing so
+does not bar the key.
 
 A key made with `--may-request` lets its holder ask for one exchange
 outside its scope: `ttx key request --session S --bits x "deploy v2"`. The
@@ -1032,8 +1044,10 @@ sequences or invisible characters, and at most three requests wait at a
 time. `ttx key requests` lists them, with each session's name and owner from
 the daemon's records rather than from the holder. `ttx key approve ID` or
 `ttx key deny ID`, typed by hand, decides one. An approval allows one
-exchange for that key, session and bits within a day. It never widens the
-key.
+exchange for that key, session and bits within a day, and the grant it
+gives serves the holder's later lines there for its life (an hour at most).
+It never widens the key. A request for, or an approval on, a session the
+key is barred from is refused.
 
 What this protects against, in plain words:
 
@@ -1058,8 +1072,9 @@ What this protects against, in plain words:
 Keys, their revocation records and requests are kept in `keys.pb` in the
 store and survive reboots. A change that cannot be written is refused. A
 revocation or bar that cannot be written still applies at once, and the
-command fails with a message that the store must be writable again: a
-daemon restart before then would undo it. A `keys.pb` that
+command fails with a message saying so. The daemon writes it again at
+every key operation and every minute until it succeeds; a daemon restart
+before then would undo it. A `keys.pb` that
 cannot be read loads no keys and is never written over. Groups joined with
 `ttx shell group add` last until the daemon restarts. Groups given at start
 are kept by the session's proxy.

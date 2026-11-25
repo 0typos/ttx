@@ -319,14 +319,18 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
     Ok(Some(g.token))
 }
 
-/// `ttx agent submit --session S`: the line goes through the daemon to the
-/// session's proxy, which checks the grant and the line as from any client.
+/// `ttx agent submit --session S`: the daemon exchanges the key (or uses
+/// again the grant it last did there) and hands the line to the session's
+/// proxy, which checks the grant and the line as from any client. No token
+/// reaches this process.
 pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<()> {
-    let token = exchange(session, "x")?
-        .context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
+    let key =
+        secret()?.context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
+    let session = session_id(session)?;
     let r = call(async move |mut c| {
         c.relay_submit(RelaySubmitRequest {
-            token,
+            key,
+            session: session.to_bytes().to_vec(),
             text,
             wait_ms,
         })

@@ -3319,6 +3319,18 @@ pub fn spawn(
                 if let Some(t) = &tracking {
                     t.private_watches.restore();
                 }
+                // A revocation, bar or use the store would not take is
+                // written again every minute, as at every key operation.
+                let unsaved = Arc::clone(&keys);
+                tokio::spawn(async move {
+                    let mut minute = tokio::time::interval(Duration::from_secs(60));
+                    loop {
+                        minute.tick().await;
+                        if let Ok(mut keys) = unsaved.lock() {
+                            keys.retry_save();
+                        }
+                    }
+                });
                 let result = tonic::transport::Server::builder()
                     .add_service(TtxdServer::new(Service {
                         live,

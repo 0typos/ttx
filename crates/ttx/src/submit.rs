@@ -22,15 +22,28 @@ pub struct SubmitArgs {
     /// the daemon hands the line to it, and no terminal id is given.
     #[arg(long, value_name = "ID", conflicts_with = "raw")]
     pub session: Option<String>,
-    /// The owned terminal's id (with --session, the line starts here).
-    pub terminal: String,
-    /// The line to type.
+    /// The owned terminal's id, then the line to type; with --session, the line alone.
+    /// After `--`, a line may start with '-'.
     #[arg(
-        required_unless_present = "session",
+        required = true,
         trailing_var_arg = true,
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        value_name = "TERMINAL LINE"
     )]
-    pub text: Vec<String>,
+    pub words: Vec<String>,
+}
+
+impl SubmitArgs {
+    /// The terminal (none with --session) and the line's words.
+    pub fn split(&self) -> anyhow::Result<(Option<&str>, &[String])> {
+        if self.session.is_some() {
+            return Ok((None, &self.words));
+        }
+        match self.words.split_first() {
+            Some((terminal, text)) if !text.is_empty() => Ok((Some(terminal), text)),
+            _ => anyhow::bail!("give the terminal's id, then the line"),
+        }
+    }
 }
 
 /// `ttx agent run`'s arguments.
@@ -51,16 +64,14 @@ pub struct RunArgs {
 
 /// `ttx agent submit [--wait SECS] [--raw] <terminal id> <text...>`.
 pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
-    if let Some(session) = &args.session {
-        let line = std::iter::once(args.terminal.as_str())
-            .chain(args.text.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
+    let (terminal, words) = args.split()?;
+    let Some(terminal) = terminal else {
         let wait = args.wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
-        return crate::key::submit(session, line, wait);
-    }
+        let session = args.session.as_deref().unwrap_or_default();
+        return crate::key::submit(session, words.join(" "), wait);
+    };
     let mut req = request(args.wait, Vec::new())?;
-    let (terminal, words, raw) = (&args.terminal, &args.text, args.raw);
+    let raw = args.raw;
     if raw {
         // Raw input (the grant's `w` bit): escapes for what a key sends,
         // `\r`, `\n`, `\t`, `\e`, `\\`, and `\xNN`.
@@ -206,8 +217,8 @@ mod tests {
                 1500
             );
             assert_eq!(
-                (args.terminal.as_str(), args.text.as_slice()),
-                ("terminal", &["keys".to_owned()][..])
+                args.split().expect("split"),
+                (Some("terminal"), &["keys".to_owned()][..])
             );
         }
     }

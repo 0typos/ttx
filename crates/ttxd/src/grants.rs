@@ -340,28 +340,30 @@ impl Grants {
         // Revoked ones too, until pruned: a holder narrowing and revoking
         // in a loop must meet the cap. A service key's grants, and what they
         // narrowed, count against that key alone: its holder cannot use up
-        // the owner's own.
+        // the owner's own. Its holder (of another uid) cannot revoke them, so
+        // a revoked one frees its place; a looser bound on all of them keeps
+        // the table bounded.
         let live = self
             .by_hash
             .values()
             .filter(|g| now_unix_ns < g.expires_unix_ns);
-        let (held, cap) = match key {
-            Some(link) => (
-                live.filter(|g| g.key.is_some_and(|k| k.key == link.key))
-                    .count(),
-                MAX_PER_KEY,
-            ),
-            None => (
-                live.filter(|g| g.owner_uid == owner_uid && g.key.is_none())
-                    .count(),
-                MAX_PER_UID,
-            ),
-        };
-        if held >= cap {
-            return Err(match key {
-                Some(_) => format!("the key has {cap} live grants out already"),
-                None => format!("uid {owner_uid} holds {cap} live grants already"),
-            });
+        if let Some(link) = key {
+            let of_key: Vec<_> = live
+                .filter(|g| g.key.is_some_and(|k| k.key == link.key))
+                .collect();
+            if of_key.iter().filter(|g| !g.revoked).count() >= MAX_PER_KEY
+                || of_key.len() >= MAX_PER_KEY * 8
+            {
+                return Err(format!("the key has {MAX_PER_KEY} live grants out already"));
+            }
+        } else if live
+            .filter(|g| g.owner_uid == owner_uid && g.key.is_none())
+            .count()
+            >= MAX_PER_UID
+        {
+            return Err(format!(
+                "uid {owner_uid} holds {MAX_PER_UID} live grants already"
+            ));
         }
         let token = random_token().map_err(|e| format!("no randomness: {e}"))?;
         let bits = BITS.chars().filter(|&bit| bits.contains(bit)).collect();
@@ -1308,12 +1310,12 @@ mod tests {
             g.check(&other_token, 'x', P, 1000, NOW).is_ok(),
             "another key's"
         );
-        // Revoked, they hold their places until they expire.
+        // Revoked, they free their places: a holder of another uid cannot
+        // revoke its own, so only the owner's word frees them early.
+        for _ in 0..MAX_PER_KEY {
+            key_grant(&mut g, link, 2000).expect("a revoked grant frees its place");
+        }
         assert!(key_grant(&mut g, link, 2000).is_err());
-        assert!(
-            g.issue_for_key(1000, "ci", "x", 60, P, 2000, link, NOW + 61_000_000_000)
-                .is_ok()
-        );
     }
 
     #[test]

@@ -13,14 +13,100 @@ use ttx_api::v1::{
     RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest,
 };
 
-/// Sessions by id and groups by name, each with the bits it gives.
-type Scope = (Vec<(Id, String)>, Vec<(String, String)>);
+/// Sessions by id and groups by name, each with the bits it gives, and the
+/// sessions named by hand (not as a group's members).
+type Scope = (Vec<(Id, String)>, Vec<(String, String)>, Vec<Id>);
 
 /// Relayed lines waiting on a proxy at once: each holds a blocking thread
-/// for as long as it waits.
+/// for as long as it waits for a clear prompt.
 static RELAYS_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
-const RELAYS_PER_UID: usize = 2;
-const RELAYS: usize = 8;
+const RELAYS_PER_UID: usize = 4;
+const RELAYS: usize = 32;
+/// Scans of `/proc` for sessions running at once: each asks every proxy.
+static SCANS_RUNNING: LazyLock<Mutex<HashMap<u32, usize>>> = LazyLock::new(Default::default);
+const SCANS_PER_UID: usize = 2;
+const SCANS: usize = 8;
+/// A grant given again has at least this long left.
+const REUSE_LEFT_NS: u64 = 60_000_000_000;
+
+/// A place for one `/proc` scan of `uid`'s.
+fn scan_slot(uid: u32) -> Result<UserSlot, Status> {
+    UserSlot::take(&SCANS_RUNNING, uid, SCANS_PER_UID, SCANS)
+        .ok_or_else(|| Status::resource_exhausted("too many session lookups running: try again"))
+}
+
+/// What an exchange gave: the grant, its token, and the decision when it
+/// was made just now (`None`: the last one's grant, given again).
+#[derive(Debug)]
+struct Exchanged {
+    grant: crate::grants::Grant,
+    token: String,
+    fresh: Option<crate::keys::Exchange>,
+}
+
+/// Exchange `secret` for a grant with `bits` on `session` at `proxy`, or
+/// give again the one it last got there while it lives (a minute at
+/// least, on the same proxy, unbarred): a holder's every line or watch
+/// would otherwise take one of the key's few places for an hour. An
+/// approved request's grant is given again so, for its life.
+#[expect(clippy::too_many_arguments, reason = "one exchange's parties")]
+fn exchange_or_reuse(
+    keys: &mut Keys,
+    grants: &mut crate::grants::Grants,
+    secret: &str,
+    uid: u32,
+    session: &Session,
+    proxy: Proxy,
+    bits: &str,
+    used: KeyUse,
+    now: u64,
+) -> Result<Exchanged, Status> {
+    let key = keys
+        .held(secret, uid, now)
+        .map_err(Status::permission_denied)?;
+    let (key_id, owner) = (id_of(&key.id), key.owner_uid);
+    if keys.is_barred(key_id, session.id) {
+        return Err(Status::permission_denied(crate::keys::BARRED));
+    }
+    if let Some(token) = keys.cached(key_id, session.id, bits)
+        && let Ok(g) = grants.usable(token, uid, now)
+        && g.proxy == proxy
+        && g.expires_unix_ns.saturating_sub(now) >= REUSE_LEFT_NS
+    {
+        return Ok(Exchanged {
+            grant: g.clone(),
+            token: token.clone(),
+            fresh: None,
+        });
+    }
+    let ex = keys
+        .authorize(secret, uid, session, bits, now)
+        .map_err(Status::permission_denied)?;
+    let left = ex.expires_unix_ns.saturating_sub(now) / 1_000_000_000;
+    let ttl = crate::keys::GRANT_SECS.min(u32::try_from(left).unwrap_or(u32::MAX));
+    if ttl == 0 {
+        return Err(Status::permission_denied("the key ends within the second"));
+    }
+    // `r` is history and live output alike for a key's holder.
+    let grant_bits = ex.bits.replace('r', "lr");
+    let link = crate::grants::KeyLink {
+        key: ex.key,
+        session: session.id,
+    };
+    let (grant, token) = grants
+        .issue_for_key(owner, &ex.name, &grant_bits, ttl, proxy, uid, link, now)
+        .map_err(Status::resource_exhausted)?;
+    if let Err(why) = keys.exchanged(&ex, used, now) {
+        grants.forget(grant.id);
+        return Err(Status::unavailable(why));
+    }
+    keys.cache(key_id, session.id, bits, token.clone());
+    Ok(Exchanged {
+        grant,
+        token,
+        fresh: Some(ex),
+    })
+}
 /// The longest a relayed line waits for a clear prompt.
 const RELAY_WAIT_MS: u32 = 60_000;
 
@@ -104,9 +190,13 @@ fn live_session(
     id: Id,
     binary: &Path,
 ) -> Result<(Proxy, u32, Session), Status> {
-    let mut found = live_sessions(owner, binary)
-        .into_iter()
-        .filter(|(_, _, s)| s.id == id);
+    let all = live_sessions(owner, binary);
+    one_claim(&all, id).cloned()
+}
+
+/// The one of `all` that is session `id`; refused when none or two claim it.
+fn one_claim(all: &[(Proxy, u32, Session)], id: Id) -> Result<&(Proxy, u32, Session), Status> {
+    let mut found = all.iter().filter(|(_, _, s)| s.id == id);
     match (found.next(), found.next()) {
         (Some(one), None) => Ok(one),
         (None, _) => Err(Status::not_found(format!(
@@ -118,7 +208,7 @@ fn live_session(
     }
 }
 
-/// A key's scope from a request: each session as named (live, the
+/// A key's scope from a request: each session as named (one of `live`, the
 /// owner's), each group with its live members now, by id; bits from the
 /// entry, else `default`.
 fn scope_of(
@@ -126,10 +216,9 @@ fn scope_of(
     entries: &[KeyScope],
     default: &str,
     joined: &HashMap<Id, Vec<String>>,
-    binary: &Path,
+    live: &[(Proxy, u32, Session)],
 ) -> Result<Scope, Status> {
-    let live = live_sessions(Some(owner), binary);
-    let (mut sessions, mut groups) = (Vec::new(), Vec::new());
+    let (mut sessions, mut groups, mut named) = (Vec::new(), Vec::new(), Vec::new());
     for e in entries {
         let bits = if e.bits.is_empty() { default } else { &e.bits }.to_owned();
         if e.session.is_empty() {
@@ -142,7 +231,10 @@ fn scope_of(
         } else {
             let id = id_arg(&e.session, "a session id is 16 bytes")?;
             match live.iter().filter(|(_, _, s)| s.id == id).count() {
-                1 => sessions.push((id, bits)),
+                1 => {
+                    sessions.push((id, bits));
+                    named.push(id);
+                }
                 0 => {
                     return Err(Status::not_found(format!(
                         "no live session {id} of uid {owner}"
@@ -156,14 +248,18 @@ fn scope_of(
             }
         }
     }
-    Ok((sessions, groups))
+    Ok((sessions, groups, named))
 }
 
 impl Service {
+    /// The keys, with what an earlier write could not save written again.
     fn keys(&self) -> Result<std::sync::MutexGuard<'_, Keys>, Status> {
-        self.keys
+        let mut keys = self
+            .keys
             .lock()
-            .map_err(|_| Status::internal("keys poisoned"))
+            .map_err(|_| Status::internal("keys poisoned"))?;
+        keys.retry_save();
+        Ok(keys)
     }
 
     /// A key as shown: its sessions named from the daemon's own labels.
@@ -192,19 +288,24 @@ impl Service {
         let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
         let keys = Arc::clone(&self.keys);
+        let slot = scan_slot(uid)?;
         tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let (owner, by) = owner_of(&live, uid, pid, &peer, named, what)?;
+            let running = live_sessions(Some(owner), &binary);
             let joined = {
-                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                let mut keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
                 // A group the key has, named again without bits, gives its
                 // members now what it gives already.
-                keys.fill_group_bits(owner, &name, &mut entries);
+                keys.fill_group_bits(owner, &name, &mut entries, now_unix_ns());
+                let ids: Vec<Id> = running.iter().map(|(_, _, s)| s.id).collect();
+                keys.prune_joins(owner, &ids);
                 keys.joined(owner)
             };
             Ok((
                 owner,
                 by,
-                scope_of(owner, &entries, &bits, &joined, &binary)?,
+                scope_of(owner, &entries, &bits, &joined, &running)?,
             ))
         })
         .await
@@ -222,7 +323,7 @@ impl Service {
         } else {
             req.bits.clone()
         };
-        let (owner, by, (sessions, groups)) = self
+        let (owner, by, (sessions, groups, _)) = self
             .key_change(
                 uid,
                 peer,
@@ -265,7 +366,7 @@ impl Service {
     ) -> Result<Response<KeyInfo>, Status> {
         let (uid, peer) = (caller(&request)?, peer_handle(&request));
         let req = request.into_inner();
-        let (owner, _, (sessions, groups)) = self
+        let (owner, _, (sessions, groups, named)) = self
             .key_change(
                 uid,
                 peer,
@@ -279,7 +380,7 @@ impl Service {
         let uid = uid.0;
         let key = self
             .keys()?
-            .add(owner, &req.name, sessions, groups, now_unix_ns())
+            .add(owner, &req.name, sessions, groups, &named, now_unix_ns())
             .map_err(Status::failed_precondition)?;
         self.audit(
             "key",
@@ -346,94 +447,90 @@ impl Service {
         let (uid, pid) = caller(&request)?;
         let req = request.into_inner();
         let id = id_arg(&req.session, "a session id is 16 bytes")?;
+        let (g, token) = self.key_grant(uid, pid, &req.key, id, &req.bits).await?;
+        let mut reply = to_api(&g);
+        reply.token = token;
+        Ok(Response::new(reply))
+    }
+
+    /// A grant for the key `secret` on live session `id`, exchanged or given
+    /// again (see [`exchange_or_reuse`]); an exchange is marked on the host
+    /// segment.
+    async fn key_grant(
+        &self,
+        uid: u32,
+        pid: u32,
+        secret: &str,
+        id: Id,
+        bits: &str,
+    ) -> Result<(crate::grants::Grant, String), Status> {
         let owner = self
             .keys()?
-            .held(&req.key, uid, now_unix_ns())
+            .held(secret, uid, now_unix_ns())
             .map_err(Status::permission_denied)?
             .owner_uid;
         let binary = self.tracking()?.proxy_binary()?;
-        let (proxy, _, session) =
-            tokio::task::spawn_blocking(move || live_session(Some(owner), id, &binary))
-                .await
-                .map_err(|e| Status::internal(e.to_string()))??;
+        let slot = scan_slot(uid)?;
+        let (proxy, _, session) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            live_session(Some(owner), id, &binary)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
         let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .map_or_else(|_| "?".into(), |p| p.to_string_lossy().into_owned());
         let now = now_unix_ns();
-        // Held from the decision to the grant, so a revocation is wholly
-        // before this or wholly after.
-        let mut keys = self.keys()?;
-        let ex = keys
-            .authorize(&req.key, uid, &session, &req.bits, now)
-            .map_err(Status::permission_denied)?;
-        let left = ex.expires_unix_ns.saturating_sub(now) / 1_000_000_000;
-        let ttl = crate::keys::GRANT_SECS.min(u32::try_from(left).unwrap_or(u32::MAX));
-        if ttl == 0 {
-            return Err(Status::permission_denied("the key ends within the second"));
-        }
-        // `r` is history and live output alike for a key's holder.
-        let bits: String = ex.bits.replace('r', "lr");
-        let link = crate::grants::KeyLink {
-            key: ex.key,
-            session: id,
-        };
-        let (g, token) = self
-            .grants()?
-            .issue_for_key(owner, &ex.name, &bits, ttl, proxy, uid, link, now)
-            .map_err(Status::resource_exhausted)?;
         let used = KeyUse {
             unix_ns: now,
             holder_uid: uid,
             pid,
             exe: exe.clone(),
             session: id.to_bytes().to_vec(),
-            bits: ex.bits.clone(),
+            bits: bits.to_owned(),
         };
-        if let Err(why) = keys.exchanged(&ex, used, now) {
-            self.grants()?.forget(g.id);
-            return Err(Status::unavailable(why));
-        }
-        drop(keys);
-        self.audit(
-            "key",
+        // Keys held from the decision to the grant, so a revocation is
+        // wholly before this or wholly after.
+        let mut keys = self.keys()?;
+        let out = exchange_or_reuse(
+            &mut keys,
+            &mut *self.grants()?,
+            secret,
             uid,
-            &format!(
-                "key {} (uid {owner}) exchanged by uid {uid} pid {pid} ({exe}) for grant {}: {} on \
-                 session {id}, proxy {}{}",
-                ex.name,
-                g.id,
-                ex.bits,
-                proxy.pid,
-                ex.approval
-                    .map_or_else(String::new, |a| format!(", by approval {a}"))
-            ),
-        );
-        let mut reply = to_api(&g);
-        reply.token = token;
-        Ok(Response::new(reply))
+            &session,
+            proxy,
+            bits,
+            used,
+            now,
+        )?;
+        drop(keys);
+        if let Some(ex) = &out.fresh {
+            self.audit(
+                "key",
+                uid,
+                &format!(
+                    "key {} (uid {owner}) exchanged by uid {uid} pid {pid} ({exe}) for grant {}: \
+                     {} on session {id}, proxy {}{}",
+                    ex.name,
+                    out.grant.id,
+                    ex.bits,
+                    proxy.pid,
+                    ex.approval
+                        .map_or_else(String::new, |a| format!(", by approval {a}"))
+                ),
+            );
+        }
+        Ok((out.grant, out.token))
     }
 
     pub(super) async fn relay_submit_rpc(
         &self,
         request: Request<RelaySubmitRequest>,
     ) -> Result<Response<RelaySubmitReply>, Status> {
-        let (uid, _) = caller(&request)?;
+        let (uid, pid) = caller(&request)?;
         let req = request.into_inner();
-        let (proxy, owner, principal) = {
-            let grants = self
-                .grants
-                .lock()
-                .map_err(|_| Status::internal("grants poisoned"))?;
-            let g = grants
-                .usable(&req.token, uid, now_unix_ns())
-                .map_err(Status::permission_denied)?;
-            // Any other grant's holder reaches its proxy's queue itself.
-            if g.key.is_none() || !g.bits.contains('x') {
-                return Err(Status::permission_denied(
-                    "only a grant a key was exchanged for, holding x, is relayed",
-                ));
-            }
-            (g.proxy, g.owner_uid, g.principal.clone())
-        };
+        let id = id_arg(&req.session, "a session id is 16 bytes")?;
+        let (g, token) = self.key_grant(uid, pid, &req.key, id, "x").await?;
+        let (proxy, owner, principal) = (g.proxy, g.owner_uid, g.principal);
         let binary = self.tracking()?.proxy_binary()?;
         let slot = UserSlot::take(&RELAYS_RUNNING, uid, RELAYS_PER_UID, RELAYS)
             .ok_or_else(|| Status::resource_exhausted("too many relayed lines waiting"))?;
@@ -441,7 +538,7 @@ impl Service {
         // The grant goes with the line: the proxy checks it, as from any client.
         let submit = ttx_frame::queue::Submit {
             text: req.text,
-            grant: req.token,
+            grant: token,
             // For the proxy's record of a refusal; the grant names who typed.
             principal: principal.clone(),
             wait_ms,
@@ -506,9 +603,13 @@ impl Service {
         };
         crate::keys::valid_reason(&req.reason).map_err(Status::invalid_argument)?;
         let binary = self.tracking()?.proxy_binary()?;
-        tokio::task::spawn_blocking(move || live_session(Some(owner), id, &binary))
-            .await
-            .map_err(|e| Status::internal(e.to_string()))??;
+        let slot = scan_slot(uid)?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            live_session(Some(owner), id, &binary)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
         let r = self
             .keys()?
             .request(&req.key, uid, id, &req.bits, &req.reason, now_unix_ns())
@@ -585,16 +686,28 @@ impl Service {
         let id = id_arg(&req.session, "a session id is 16 bytes")?;
         let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
-        let (_, owner, _) = tokio::task::spawn_blocking(move || {
+        let slot = scan_slot(uid)?;
+        let (owner, running) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             by_hand_or_root(&live, uid, pid, &peer, "sessions join groups")?;
             // Root's join reaches any user's session; a user's, their own.
-            live_session((uid != 0).then_some(uid), id, &binary)
+            let all = live_sessions((uid != 0).then_some(uid), &binary);
+            let owner = one_claim(&all, id)?.1;
+            let running: Vec<Id> = all
+                .iter()
+                .filter(|(_, u, _)| *u == owner)
+                .map(|(_, _, s)| s.id)
+                .collect();
+            Ok::<_, Status>((owner, running))
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
-        self.keys()?
-            .join(owner, id, &req.group)
+        let mut keys = self.keys()?;
+        // Joins of sessions that have ended are forgotten as the next is made.
+        keys.prune_joins(owner, &running);
+        keys.join(owner, id, &req.group)
             .map_err(Status::invalid_argument)?;
+        drop(keys);
         self.audit(
             "key",
             uid,
@@ -684,4 +797,168 @@ fn scope_text(key: &KeyInfo) -> String {
         if key.follow { " followed" } else { "" },
         key.expires_unix_ns
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grants::Grants;
+
+    const NOW: u64 = 1_000_000_000_000;
+
+    fn me() -> (Proxy, u32) {
+        let pid = std::process::id();
+        let proxy = Proxy {
+            pid,
+            start: crate::live::start_ticks(pid).expect("own start"),
+        };
+        (proxy, crate::live::uid_of(pid).expect("own uid"))
+    }
+
+    fn new_key(owner: u32, name: &str, session: Id, bits: &str, may_request: bool) -> NewKey {
+        NewKey {
+            owner,
+            name: name.into(),
+            sessions: vec![(session, bits.into())],
+            groups: Vec::new(),
+            follow: false,
+            ttl_secs: 86_400,
+            holder: owner + 1,
+            may_request,
+            created_by: "test".into(),
+        }
+    }
+
+    #[test]
+    fn a_holder_relays_many_lines_an_hour_on_one_grant_given_again() {
+        let (proxy, owner) = me();
+        let holder = owner + 1;
+        let (mut keys, mut grants) = (Keys::default(), Grants::default());
+        let session = Session {
+            id: Id::try_now().expect("id"),
+            agent: false,
+            groups: Vec::new(),
+        };
+        let (_, secret) = keys
+            .create(new_key(owner, "ci", session.id, "rx", false), NOW)
+            .expect("create");
+        let mut exchanged = 0;
+        let mut first = None;
+        for line in 0..20u64 {
+            let now = NOW + line * 60_000_000_000;
+            let out = exchange_or_reuse(
+                &mut keys,
+                &mut grants,
+                &secret,
+                holder,
+                &session,
+                proxy,
+                "x",
+                KeyUse::default(),
+                now,
+            )
+            .unwrap_or_else(|e| panic!("line {line}: {}", e.message()));
+            exchanged += usize::from(out.fresh.is_some());
+            first.get_or_insert(out.grant.id);
+        }
+        // Twenty lines over twenty minutes: one grant, the key's places untouched.
+        assert_eq!(exchanged, 1);
+        // A watch is its own kind (r), and given again too.
+        for _ in 0..3 {
+            exchange_or_reuse(
+                &mut keys,
+                &mut grants,
+                &secret,
+                holder,
+                &session,
+                proxy,
+                "r",
+                KeyUse::default(),
+                NOW,
+            )
+            .expect("watch");
+        }
+        assert_eq!(keys.list(owner, "ci")[0].uses.len(), 2, "two exchanges");
+        // Near its end a fresh one is exchanged; once the key is revoked, none.
+        let late = NOW + 3_550_000_000_000;
+        let renewed = exchange_or_reuse(
+            &mut keys,
+            &mut grants,
+            &secret,
+            holder,
+            &session,
+            proxy,
+            "x",
+            KeyUse::default(),
+            late,
+        )
+        .expect("renewed");
+        assert!(renewed.fresh.is_some() && Some(renewed.grant.id) != first);
+        let (key, _) = keys.revoke(owner, "ci", late).expect("revoke");
+        grants.revoke_key(id_of(&key.id));
+        assert!(
+            exchange_or_reuse(
+                &mut keys,
+                &mut grants,
+                &secret,
+                holder,
+                &session,
+                proxy,
+                "x",
+                KeyUse::default(),
+                late,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_approved_request_covers_its_grant_for_its_life_and_a_bar_ends_reuse() {
+        let (proxy, owner) = me();
+        let holder = owner + 1;
+        let (mut keys, mut grants) = (Keys::default(), Grants::default());
+        let session = Session {
+            id: Id::try_now().expect("id"),
+            agent: false,
+            groups: Vec::new(),
+        };
+        let (key, secret) = keys
+            .create(new_key(owner, "ci", session.id, "r", true), NOW)
+            .expect("create");
+        let r = keys
+            .request(&secret, holder, session.id, "x", "deploy", NOW)
+            .expect("request");
+        keys.decide(owner, id_of(&r.id), true, NOW)
+            .expect("approve");
+        for line in 0..10u64 {
+            let out = exchange_or_reuse(
+                &mut keys,
+                &mut grants,
+                &secret,
+                holder,
+                &session,
+                proxy,
+                "x",
+                KeyUse::default(),
+                NOW + line,
+            )
+            .expect("the approved grant, again");
+            assert_eq!(out.fresh.is_some(), line == 0);
+        }
+        // The owner preempts: the bar ends reuse at once.
+        keys.bar(id_of(&key.id), session.id);
+        let err = exchange_or_reuse(
+            &mut keys,
+            &mut grants,
+            &secret,
+            holder,
+            &session,
+            proxy,
+            "x",
+            KeyUse::default(),
+            NOW,
+        )
+        .expect_err("barred");
+        assert!(err.message().contains("--session"), "{}", err.message());
+    }
 }

@@ -872,6 +872,40 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_terminal_refuses_a_relayed_line_even_with_a_good_grant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut q = Queue::open(
+            &dir.path().join("q.sock"),
+            std::sync::Arc::new(Stub(u64::MAX)),
+        )
+        .expect("open");
+        let (mut ours, theirs) = UnixStream::pair().expect("pair");
+        theirs.set_nonblocking(true).expect("nonblocking");
+        q.admit(theirs);
+        let msg = Submit {
+            text: "rm -rf build".into(),
+            grant: "good".into(),
+            wait_ms: 5000,
+            ..Submit::default()
+        }
+        .encode_to_vec();
+        ours.write_all(&u32::try_from(msg.len()).expect("len").to_le_bytes())
+            .expect("write");
+        ours.write_all(&msg).expect("write");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            // An agent's terminal runs argv only, as `ttx agent shell` serves it.
+            assert!(q.take_exec(true).is_none(), "nothing runs");
+            if let Some(why) = q.take_refusals().pop() {
+                assert!(why.contains("executes argv"), "{why}");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the queue never answered");
+    }
+
+    #[test]
     fn every_character_the_queue_refuses_a_key_request_reason_refuses_too() {
         // ttxd checks a key request's reason with `ttx_api::hidden`, which
         // must refuse at least what a submitted line may not hold.

@@ -9,8 +9,9 @@
 //! covers sessions that join later, but only those an agent owns or that
 //! joined by their owner's hand (or root's): a script that starts a
 //! `ttx shell --group` cannot widen a key. A program running as the owner
-//! can start a `ttx agent shell --group`, which is covered; that terminal
-//! takes no relayed line, so the key reads only what such a program runs.
+//! can start a `ttx agent shell --group`, which is covered for `r` only
+//! (never the group's `x`): the key reads what such a program runs, and
+//! that does not rest on the proxy refusing lines.
 //! A join is kept under the uid whose session it is: a proxy of another
 //! user's that claims the same id joins nothing of the owner's.
 //!
@@ -52,8 +53,10 @@ const MAX_REASON: usize = 200;
 const REQUEST_SECS: u64 = 24 * 3600;
 /// A key's uses are written at most this often; the host segment has each.
 const USE_SAVE_NS: u64 = 60_000_000_000;
-/// Sessions remembered as having joined a group after they started.
-const MAX_JOINED: usize = 4096;
+/// Sessions of one uid remembered as having joined a group after they started.
+const MAX_JOINED: usize = 256;
+/// Grant tokens kept for reuse (a few per key and session).
+const MAX_TOKENS: usize = 4096;
 
 const NS: u64 = 1_000_000_000;
 
@@ -71,6 +74,7 @@ pub struct NewKey {
 }
 
 /// What the daemon knows of one live session, from its proxy.
+#[derive(Clone)]
 pub struct Session {
     pub id: Id,
     /// A `ttx agent shell`.
@@ -110,6 +114,13 @@ pub struct Keys {
     /// When uses were last written, and whether some are not yet.
     uses_saved_ns: u64,
     uses_dirty: bool,
+    /// A revocation, bar or use is in memory and not yet in the file: every
+    /// later key operation, and a timer, writes it again.
+    dirty: bool,
+    /// The token of the grant each (key, session, bits) was last exchanged
+    /// for, in memory only: a holder's next line or watch uses it again while
+    /// it lives, rather than taking another of the key's few places.
+    tokens: HashMap<(Id, Id, String), String>,
 }
 
 impl Keys {
@@ -165,10 +176,46 @@ impl Keys {
                 .collect(),
             requests: self.requests.clone(),
         };
-        write_atomically(path, &file.encode_to_vec())
-            .map_err(|e| format!("keep keys in {}: {e}", path.display()))?;
+        if let Err(e) = write_atomically(path, &file.encode_to_vec()) {
+            self.dirty = true;
+            return Err(format!(
+                "keep keys in {}: {e} (written again at every key operation and every minute)",
+                path.display()
+            ));
+        }
         self.uses_dirty = false;
+        self.dirty = false;
         Ok(())
+    }
+
+    /// Whether `key` may not be exchanged on `session` again.
+    pub fn is_barred(&self, key: Id, session: Id) -> bool {
+        self.keys
+            .iter()
+            .any(|(_, k)| k.id == key.to_bytes() && barred(k, session))
+    }
+
+    /// Write what an earlier write could not, if anything.
+    pub fn retry_save(&mut self) {
+        if self.dirty
+            && let Err(e) = self.save()
+        {
+            eprintln!("ttxd: {e}");
+        }
+    }
+
+    /// The token last exchanged for `key` on `session` with `bits`.
+    pub fn cached(&self, key: Id, session: Id, bits: &str) -> Option<&String> {
+        self.tokens.get(&(key, session, bits.to_owned()))
+    }
+
+    /// Keep `token` for reuse by the next exchange of the same kind.
+    pub fn cache(&mut self, key: Id, session: Id, bits: &str, token: String) {
+        if self.tokens.len() >= MAX_TOKENS {
+            // Dropping them costs holders only a fresh exchange each.
+            self.tokens.clear();
+        }
+        self.tokens.insert((key, session, bits.to_owned()), token);
     }
 
     /// Run `change`, then write; when the write fails, put everything back
@@ -250,11 +297,13 @@ impl Keys {
         name: &str,
         sessions: Vec<(Id, String)>,
         groups: Vec<(String, String)>,
+        unbar: &[Id],
         now: u64,
     ) -> Result<KeyInfo, String> {
         self.saved(|k| {
             let key = k.live_mut(owner, name, now)?;
-            for (id, _) in &sessions {
+            // Only sessions named by hand: a group's members are not.
+            for id in unbar {
                 key.barred.retain(|b| b.as_slice() != id.to_bytes());
             }
             widen(key, sessions, groups)?;
@@ -276,6 +325,8 @@ impl Keys {
         key.revoked_unix_ns = now;
         let key = key.clone();
         let id = key.id.clone();
+        self.tokens
+            .retain(|(k, _, _), _| k.to_bytes() != id.as_slice());
         for r in self
             .requests
             .iter_mut()
@@ -330,16 +381,8 @@ impl Keys {
         now: u64,
     ) -> Result<Exchange, String> {
         let key = self.held(secret, uid, now)?;
-        if key
-            .barred
-            .iter()
-            .any(|b| b.as_slice() == session.id.to_bytes())
-        {
-            return Err(
-                "a grant from this key on that session was preempted or revoked: its owner \
-                 clears that with `ttx key add`"
-                    .into(),
-            );
+        if barred(key, session.id) {
+            return Err(BARRED.into());
         }
         if !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!("bits are some of {BITS:?}"));
@@ -443,6 +486,9 @@ impl Keys {
         if !key.may_request {
             return Err("the key was not made with --may-request".into());
         }
+        if barred(&key, session) {
+            return Err(BARRED.into());
+        }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!("bits are some of {BITS:?}"));
         }
@@ -493,7 +539,9 @@ impl Keys {
     }
 
     /// Approve or deny pending request `id`, as `uid` (its key's owner, or
-    /// root). An approval is good for one exchange within a day.
+    /// root). An approval is good for one exchange within a day, whose grant
+    /// is then used again for its life (an hour at most). Never for a
+    /// session the key is barred from.
     pub fn decide(
         &mut self,
         uid: u32,
@@ -512,6 +560,14 @@ impl Keys {
             if r.state != "pending" {
                 return Err(format!("the request is {} already", r.state));
             }
+            let session = id_of(&r.session);
+            let barred_there = k
+                .keys
+                .iter()
+                .any(|(_, key)| key.id == r.key_id && barred(key, session));
+            if approve && barred_there {
+                return Err(BARRED.into());
+            }
             if approve {
                 r.state = "approved".into();
                 r.expires_unix_ns = now.saturating_add(REQUEST_SECS * NS);
@@ -525,13 +581,10 @@ impl Keys {
     /// Fill the bits of group entries that name none with what `owner`'s
     /// live key `name` gives that group already, so `ttx key add K --group G`
     /// captures G's members at G's bits, not `x`.
-    pub fn fill_group_bits(&self, owner: u32, name: &str, entries: &mut [KeyScope]) {
-        let Some(key) = self
-            .keys
-            .iter()
-            .map(|(_, k)| k)
-            .find(|k| k.owner_uid == owner && k.name == name && !k.revoked)
-        else {
+    pub fn fill_group_bits(&self, owner: u32, name: &str, entries: &mut [KeyScope], now: u64) {
+        let Some(key) = self.keys.iter().map(|(_, k)| k).find(|k| {
+            k.owner_uid == owner && k.name == name && !k.revoked && now < k.expires_unix_ns
+        }) else {
             return;
         };
         for e in entries
@@ -559,8 +612,11 @@ impl Keys {
             return Err("a group is 1 to 32 of a-z 0-9 . _ -".into());
         }
         let at = (owner, session);
-        if self.joined.len() >= MAX_JOINED && !self.joined.contains_key(&at) {
-            return Err("too many sessions have joined groups since the daemon started".into());
+        let of_owner = self.joined.keys().filter(|(uid, _)| *uid == owner).count();
+        if of_owner >= MAX_JOINED && !self.joined.contains_key(&at) {
+            return Err(format!(
+                "{MAX_JOINED} of uid {owner}'s running sessions have joined groups already"
+            ));
         }
         let groups = self.joined.entry(at).or_default();
         if groups.len() >= ttx_api::MAX_GROUPS && !groups.iter().any(|g| g == group) {
@@ -573,6 +629,12 @@ impl Keys {
             groups.push(group.to_owned());
         }
         Ok(())
+    }
+
+    /// Forget joins of `owner`'s sessions that no longer run (`live` are those that do).
+    pub fn prune_joins(&mut self, owner: u32, live: &[Id]) {
+        self.joined
+            .retain(|(uid, id), _| *uid != owner || live.contains(id));
     }
 
     /// Pending requests past their day lapse, as do approvals; a key's
@@ -699,14 +761,27 @@ fn scope_bits(key: &KeyInfo, session: &Session, joined: &[String]) -> String {
         .collect();
     if key.follow {
         for g in &key.groups {
-            let by_hand = joined.contains(&g.group);
-            let agent = session.agent && session.groups.contains(&g.group);
-            if by_hand || agent {
+            if joined.contains(&g.group) {
                 bits += &g.bits;
+            } else if session.agent && session.groups.contains(&g.group) {
+                // Started in the group, not joined by hand: any program of
+                // the owner's can start one, so it is read, never typed into,
+                // whatever its proxy would take.
+                bits += &g.bits.replace('x', "");
             }
         }
     }
     canonical(&bits)
+}
+
+/// Why a barred session is refused, and how it is cleared.
+pub(crate) const BARRED: &str = "a grant from this key on that session was preempted or revoked: its owner \
+                      clears that with `ttx key add NAME --session S`";
+
+fn barred(key: &KeyInfo, session: Id) -> bool {
+    key.barred
+        .iter()
+        .any(|b| b.as_slice() == session.to_bytes())
 }
 
 /// Some of `rx`, each once, in that order.
@@ -816,7 +891,7 @@ mod tests {
     #[test]
     fn a_followed_group_covers_only_agent_sessions_started_in_it_and_sessions_joined_by_hand() {
         let mut k = Keys::default();
-        let mut follow = new_key("deploy", &[], &[("prod", "x")]);
+        let mut follow = new_key("deploy", &[], &[("prod", "rx")]);
         follow.follow = true;
         let (_, followed) = k.create(follow, NOW).expect("create");
         let (_, captured) = k
@@ -832,9 +907,12 @@ mod tests {
         let claimed = session(false, &[]);
         k.join(OWNER + 1, claimed.id, "prod").expect("their join");
         assert!(bits(&k, &followed, &started).is_err());
-        assert_eq!(bits(&k, &followed, &agent), Ok("x".into()));
+        // An agent's terminal started in the group is read, never typed
+        // into, whatever its proxy would take.
+        assert_eq!(bits(&k, &followed, &agent), Ok("r".into()));
+        assert!(k.authorize(&followed, OWNER, &agent, "x", NOW).is_err());
         assert!(bits(&k, &followed, &other_group).is_err());
-        assert_eq!(bits(&k, &followed, &joined), Ok("x".into()));
+        assert_eq!(bits(&k, &followed, &joined), Ok("rx".into()));
         assert!(
             bits(&k, &followed, &claimed).is_err(),
             "not the owner's join"
@@ -927,12 +1005,26 @@ mod tests {
             .expect_err("barred");
         assert!(err.contains("ttx key add"), "{err}");
         // Added back with no bits: what it gave before, not `x` besides.
-        k.add(OWNER, "ci", vec![(s.id, String::new())], Vec::new(), NOW)
-            .expect("add back");
+        k.add(
+            OWNER,
+            "ci",
+            vec![(s.id, String::new())],
+            Vec::new(),
+            &[s.id],
+            NOW,
+        )
+        .expect("add back");
         assert_eq!(bits(&k, &secret, &s), Ok("r".into()));
         let new = session(false, &[]);
-        k.add(OWNER, "ci", vec![(new.id, String::new())], Vec::new(), NOW)
-            .expect("add a session");
+        k.add(
+            OWNER,
+            "ci",
+            vec![(new.id, String::new())],
+            Vec::new(),
+            &[new.id],
+            NOW,
+        )
+        .expect("add a session");
         assert_eq!(bits(&k, &secret, &new), Ok("x".into()), "a new one: x");
     }
 
@@ -951,9 +1043,16 @@ mod tests {
                 ..KeyScope::default()
             },
         ];
-        k.fill_group_bits(OWNER + 1, "ci", &mut entries);
+        k.fill_group_bits(OWNER + 1, "ci", &mut entries, NOW);
         assert_eq!(entries[0].bits, "", "another owner's key of that name");
-        k.fill_group_bits(OWNER, "ci", &mut entries);
+        // An expired key of that name gives nothing either.
+        let mut expired = Keys::default();
+        let mut old = new_key("ci", &[], &[("ci", "rx")]);
+        old.ttl_secs = 1;
+        expired.create(old, NOW).expect("create");
+        expired.fill_group_bits(OWNER, "ci", &mut entries, NOW + 2 * NS);
+        assert_eq!(entries[0].bits, "", "expired");
+        k.fill_group_bits(OWNER, "ci", &mut entries, NOW);
         assert_eq!(
             (entries[0].bits.as_str(), entries[1].bits.as_str()),
             ("r", "")
@@ -965,9 +1064,68 @@ mod tests {
             .iter()
             .map(|e| (e.group.clone(), e.bits.clone()))
             .collect();
-        let key = k.add(OWNER, "ci", sessions, groups, NOW).expect("add");
+        let key = k.add(OWNER, "ci", sessions, groups, &[], NOW).expect("add");
         assert_eq!(key.sessions[0].bits, "r");
         assert_eq!(key.groups[1].bits, "x");
+    }
+
+    #[test]
+    fn a_group_added_again_never_unbars_its_members_and_a_session_named_does() {
+        let mut k = Keys::default();
+        let member = session(false, &["ci"]);
+        let (key, secret) = k
+            .create(new_key("ci", &[(member.id, "x")], &[("ci", "x")]), NOW)
+            .expect("create");
+        assert_eq!(k.bar(id_of(&key.id), member.id), None);
+        // `ttx key add ci --group ci` captures the member again, by id.
+        k.add(
+            OWNER,
+            "ci",
+            vec![(member.id, "x".into())],
+            vec![("ci".into(), "x".into())],
+            &[],
+            NOW,
+        )
+        .expect("add the group");
+        assert!(
+            k.authorize(&secret, OWNER, &member, "", NOW).is_err(),
+            "still barred"
+        );
+        k.add(
+            OWNER,
+            "ci",
+            vec![(member.id, String::new())],
+            Vec::new(),
+            &[member.id],
+            NOW,
+        )
+        .expect("add the session");
+        assert!(k.authorize(&secret, OWNER, &member, "", NOW).is_ok());
+    }
+
+    #[test]
+    fn nothing_is_asked_or_approved_for_a_session_the_key_is_barred_from() {
+        let mut k = Keys::default();
+        let s = session(false, &[]);
+        let mut asking = new_key("ci", &[(s.id, "r")], &[]);
+        asking.may_request = true;
+        let (key, secret) = k.create(asking, NOW).expect("create");
+        let r = k
+            .request(&secret, OWNER, s.id, "x", "deploy", NOW)
+            .expect("request");
+        k.bar(id_of(&key.id), s.id);
+        let err = k
+            .request(&secret, OWNER, s.id, "x", "again", NOW)
+            .expect_err("barred");
+        assert!(err.contains("--session"), "{err}");
+        assert!(
+            k.decide(OWNER, id_of(&r.id), true, NOW).is_err(),
+            "no approval"
+        );
+        assert!(
+            k.decide(OWNER, id_of(&r.id), false, NOW).is_ok(),
+            "a denial is fine"
+        );
     }
 
     #[test]
@@ -1152,16 +1310,28 @@ mod tests {
         assert!(k.create(new_key("more", &[(s.id, "x")], &[]), NOW).is_err());
         assert!(k.list(OWNER, "more").is_empty(), "put back");
         assert!(
-            k.add(OWNER, "ci", vec![(s.id, "r".into())], Vec::new(), NOW)
+            k.add(OWNER, "ci", vec![(s.id, "r".into())], Vec::new(), &[], NOW)
                 .is_err()
         );
         assert_eq!(bits(&k, &secret, &s), Ok("x".into()), "put back");
         let (_, unsaved) = k.revoke(OWNER, "ci", NOW).expect("revoked");
-        assert!(unsaved.is_some(), "said");
+        assert!(
+            unsaved.is_some_and(|why| why.contains("written again")),
+            "said"
+        );
         assert!(
             k.authorize(&secret, OWNER, &s, "", NOW).is_err(),
             "and held"
         );
+        // The store comes back: the next try writes the revocation.
+        k.path = Some(dir.path().join("keys.pb"));
+        k.retry_save();
+        let again = Keys::load(dir.path().join("keys.pb"));
+        assert!(
+            again.authorize(&secret, OWNER, &s, "", NOW).is_err(),
+            "kept"
+        );
+        assert!(again.list(OWNER, "ci")[0].revoked);
     }
 
     impl NewKey {

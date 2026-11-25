@@ -735,8 +735,19 @@ mod tests {
         );
         let cli = parse(&["agent", "submit", "--session", "abc", "make", "test"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.session.as_deref() == Some("abc") && a.terminal == "make" && a.text == ["test"]),
+            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.session.as_deref() == Some("abc") && a.split().ok() == Some((None, &["make".to_owned(), "test".to_owned()][..]))),
             "{cli:?}"
+        );
+        // With --session the line is all there is, and `--` lets it start with '-'.
+        let cli = parse(&["agent", "submit", "--session", "abc", "--", "-n", "x"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.split().ok() == Some((None, &["-n".to_owned(), "x".to_owned()][..]))),
+            "{cli:?}"
+        );
+        let cli = parse(&["agent", "submit", "abc"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.split().is_err()),
+            "a terminal and no line: {cli:?}"
         );
         let cli = parse(&["agent", "watch", "abc"]);
         assert!(
@@ -750,7 +761,7 @@ mod tests {
         );
         let cli = parse(&["agent", "submit", "--raw", "abc", "q"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.raw && a.text == ["q"]),
+            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.raw && a.split().ok() == Some((Some("abc"), &["q".to_owned()][..]))),
             "{cli:?}"
         );
         let cli = parse(&["capture", "notify"]);
