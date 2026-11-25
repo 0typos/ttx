@@ -133,13 +133,23 @@ pub type RuleFile = ([u64; 2], [u32; 3]);
 /// The most files the kernel's table of rules holds.
 pub const RULE_FILES_MAX: usize = 1024;
 
-/// The most processes the kernel can have: the task-keyed maps are sized to it, so they are
-/// never full. A kernel that says nothing is taken at its largest.
-fn pid_max() -> u32 {
-    fs::read_to_string("/proc/sys/kernel/pid_max")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(1 << 22)
+/// The most processes there can be at once: the fewer of the pid space and the threads the
+/// kernel allows. The task-keyed maps are sized to it, so they are never full, and no larger:
+/// a hash map's buckets are allocated whole when it is made, entries or not.
+fn tasks_max() -> u32 {
+    let read = |name: &str| -> Option<u32> {
+        fs::read_to_string(format!("/proc/sys/kernel/{name}"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    match (read("pid_max"), read("threads-max")) {
+        (Some(pids), Some(threads)) => pids.min(threads),
+        (Some(n), None) | (None, Some(n)) => n,
+        (None, None) => 1 << 16,
+    }
+    .max(1 << 16)
 }
 
 const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
@@ -490,7 +500,7 @@ impl Capture {
                 }
             }
         }
-        let tasks = pid_max();
+        let tasks = tasks_max();
         for map in [PRIVATE_TASKS_MAP, DARK_TASKS_MAP, RULE_TASKS_MAP] {
             loader.map_max_entries(map, tasks);
         }
@@ -539,11 +549,10 @@ impl Capture {
         let mut rule_map: HashMap<MapData, [u64; 2], [u32; 3]> =
             HashMap::try_from(take_map(&mut ebpf, RULE_FILES_MAP)?)
                 .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
-        if reads_files {
-            if rules.len() > RULE_FILES_MAX {
-                return Err(LoadError::RulesFull(rules.len()));
-            }
-            fill_rules(&mut rule_map, rules)?;
+        // A table that cannot be written is left empty: the daemon, setting it again, is told,
+        // and stops recording rather than starting again and again.
+        if reads_files && rules.len() <= RULE_FILES_MAX {
+            let _ = fill_rules(&mut rule_map, rules);
         }
         let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
             .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;

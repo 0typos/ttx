@@ -52,13 +52,16 @@ pub(crate) struct RuleFile {
     allow_interpreter: Option<bool>,
 }
 
-/// Programs that run what they are given: a rule naming one holds every script, command line
-/// and program it runs, for every user, so any user could opt their own work out of capture by
-/// running it through it. Named only with `allow_interpreter = true`.
-const INTERPRETERS: [&str; 24] = [
+/// Programs that run what they are given, as interpreters or as launchers that exec it in place:
+/// a rule naming one holds every script, command line and program it runs, for every user, so
+/// any user could opt their own work out of capture by running it through it. Named only with
+/// `allow_interpreter = true`.
+const INTERPRETERS: &[&str] = &[
     "sh", "bash", "dash", "zsh", "fish", "ksh", "mksh", "tcsh", "csh", "busybox", "env", "python",
     "python2", "python3", "perl", "node", "nodejs", "ruby", "lua", "php", "deno", "bun", "Rscript",
-    "tclsh",
+    "tclsh", "awk", "gawk", "mawk", "expect", "make", "xargs", "nice", "nohup", "stdbuf",
+    "timeout", "setsid", "sudo", "su", "runuser", "doas", "chroot", "unshare", "nsenter", "flock",
+    "script", "tmux", "screen", "strace", "ltrace", "gdb",
 ];
 
 /// Whether the file name is an interpreter's, versioned or not (`python3.13`, `perl5.38`).
@@ -313,31 +316,41 @@ impl Rules {
     }
 }
 
-/// Each mount's superblock device as the kernel numbers it, by mount id
-/// (`/proc/self/mountinfo`: the id first, `major:minor` third).
+/// Each mount's superblock device as the kernel numbers it, by mount id (mountinfo: the id
+/// first, `major:minor` third): the daemon's own mounts, and the host's, which a sandboxed
+/// daemon (its own mount namespace, every mount another id) does not see as its own.
 fn mount_devices() -> HashMap<u64, u64> {
-    fs::read_to_string("/proc/self/mountinfo")
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
+    let mut devices = HashMap::new();
+    for path in ["/proc/self/mountinfo", "/proc/1/mountinfo"] {
+        for line in fs::read_to_string(path).unwrap_or_default().lines() {
             let mut words = line.split(' ');
-            let id = words.next()?.parse().ok()?;
-            let (major, minor) = words.nth(1)?.split_once(':')?;
-            let (major, minor): (u64, u64) = (major.parse().ok()?, minor.parse().ok()?);
-            Some((id, (major << 20) | minor))
-        })
-        .collect()
+            let parsed = (|| {
+                let id: u64 = words.next()?.parse().ok()?;
+                let (major, minor) = words.nth(1)?.split_once(':')?;
+                let (major, minor): (u64, u64) = (major.parse().ok()?, minor.parse().ok()?);
+                Some((id, (major << 20) | minor))
+            })();
+            if let Some((id, dev)) = parsed {
+                devices.entry(id).or_insert(dev);
+            }
+        }
+    }
+    devices
 }
 
-/// The kernel's device and the inode number of the file at `path`, following links.
-fn device_and_inode(path: &Path, mounts: &HashMap<u64, u64>) -> Result<(u64, u64), String> {
+/// The kernel's device and the inode number of the file at `path`, following links, or of the
+/// open file `fd` itself where one is given.
+fn device_and_inode(
+    path: &Path,
+    fd: Option<std::os::fd::BorrowedFd<'_>>,
+    mounts: &HashMap<u64, u64>,
+) -> Result<(u64, u64), String> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
-    let st = statx(
-        CWD,
-        path,
-        AtFlags::empty(),
-        StatxFlags::INO | StatxFlags::MNT_ID | StatxFlags::TYPE,
-    )
+    let wanted = StatxFlags::INO | StatxFlags::MNT_ID | StatxFlags::TYPE;
+    let st = match fd {
+        Some(fd) => statx(fd, "", AtFlags::EMPTY_PATH, wanted),
+        None => statx(CWD, path, AtFlags::empty(), wanted),
+    }
     .map_err(|e| e.to_string())?;
     if st.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
         return Err("the kernel did not say which mount it is on".into());
@@ -360,7 +373,7 @@ fn running_files(mounts: &HashMap<u64, u64>) -> HashSet<(u64, u64)> {
                 .to_str()
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
         })
-        .filter_map(|e| device_and_inode(&e.path().join("exe"), mounts).ok())
+        .filter_map(|e| device_and_inode(&e.path().join("exe"), None, mounts).ok())
         .collect()
 }
 
@@ -381,7 +394,11 @@ fn file(path: &Path, mounts: &HashMap<u64, u64>) -> Result<FileKey, String> {
                 .into(),
         );
     }
-    let (dev, ino) = device_and_inode(path, mounts)?;
+    // All of it from the one file opened: a file put at the path meanwhile is not mixed in.
+    let (dev, ino) = {
+        use std::os::fd::AsFd;
+        device_and_inode(path, Some(opened.as_fd()), mounts)?
+    };
     // The filesystem writes an int, or on some a long: room for either, read as the int.
     let mut generation: libc::c_long = 0;
     // SAFETY: the descriptor is open and the buffer outlives the call.
@@ -550,7 +567,8 @@ mod tests {
         assert_eq!(key.ino, meta.ino());
         // The kernel numbers a device major << 20 | minor; the mount it is on says which.
         assert!(mounts.values().any(|dev| *dev == key.dev), "{key:?}");
-        let (dev, ino) = device_and_inode(Path::new("/proc/self/exe"), &mounts).expect("self");
+        let (dev, ino) =
+            device_and_inode(Path::new("/proc/self/exe"), None, &mounts).expect("self");
         assert_ne!((dev, ino), (key.dev, key.ino));
         // Same number elsewhere, or another generation: another file, never held.
         let rule = Rule {

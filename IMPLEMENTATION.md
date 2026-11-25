@@ -76,7 +76,14 @@ explains itself without a reproduction loop.
   a number only after the first is gone, which the minute's pass and the
   directory watch notice. Rules that cannot reach the kernel stop host
   capture (fail closed). Rules are root's, from the file, read at start (no
-  reload of the file itself). Deferred: a user's own rules (`ttx rule add`,
+  reload of the file itself). A terminal span whose held process exits while
+  the daemon is down is never closed (the kernel no longer holds it, so the
+  next start cannot reopen or close it): the rest of that recording stays
+  out of search, fail closed. The task maps (private, dark, held) are sized
+  to the most processes there can be when the programs are loaded; a host
+  upgraded from an earlier build keeps its pinned private and dark maps at
+  their old 65,536 until the pin directory is cleared (a reboot clears it),
+  and a full one still stops recording. Deferred: a user's own rules (`ttx rule add`,
   which would need typed-by-hand attestation as a mute does), matching
   scripts by their path (the kernel runs the interpreter; only interpreters
   can be named, with `allow_interpreter`), and keeping `WatchCommands`

@@ -964,13 +964,20 @@ impl Store {
             }
             // Sent once the whole process has exited, by whichever thread was last.
             ttx_bpf_event::KIND_EXIT => {
+                self.spans_by_index.remove(&ev.tgid);
                 if let Some((tty, Some(id))) = self.spans.remove(&ev.tgid)
                     && self.terminals.get(&tty).is_some_and(|t| t.id == id)
                 {
                     self.mark_span(tty, ev.tgid, false, self.clock.time(ev.ts_ns), w)?;
                 }
             }
-            ttx_bpf_event::KIND_RELEASE => self.spans.retain(|_, (tty, _)| *tty != ev.tty_ptr),
+            ttx_bpf_event::KIND_RELEASE => {
+                self.spans.retain(|_, (tty, _)| *tty != ev.tty_ptr);
+                // Its pts index is another terminal's next: what waited for it is let go.
+                if let Some(index) = self.terminals.get(&ev.tty_ptr).map(|t| t.index) {
+                    self.spans_by_index.retain(|_, i| *i != index);
+                }
+            }
             _ => {}
         }
         // The session leader, on its own terminal: whose terminal it is.
@@ -1143,23 +1150,28 @@ impl Store {
             let Some(index) = pts_of(tgid) else {
                 continue;
             };
-            let bound = self
+            // A pts index is told apart only where one terminal has it: of two (another devpts,
+            // or one released and not yet drained), it waits for its terminal to speak.
+            let mut bound: Vec<u64> = self
                 .terminals
                 .iter()
-                .find(|(_, t)| t.index == index)
+                .filter(|(_, t)| t.index == index)
                 .map(|(ptr, _)| *ptr)
-                .or_else(|| {
+                .chain(
                     self.known
                         .iter()
-                        .find(|(_, k)| k.index == index)
-                        .map(|(ptr, _)| *ptr)
-                });
-            match bound {
-                Some(tty) => {
+                        .filter(|(_, k)| k.index == index)
+                        .map(|(ptr, _)| *ptr),
+                )
+                .collect();
+            bound.sort_unstable();
+            bound.dedup();
+            match bound[..] {
+                [tty] => {
                     self.spans.insert(tgid, (tty, None));
                     self.open_spans(tty, self.clock.current(), w)?;
                 }
-                None => {
+                _ => {
                     self.spans_by_index.insert(tgid, index);
                 }
             }
@@ -1448,8 +1460,15 @@ impl Store {
 
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
+        let mut failed = None;
         for dir in std::mem::take(&mut self.noted) {
-            ttx_log::unsearchable::sync(&dir)?;
+            if let Err(e) = ttx_log::unsearchable::sync(&dir) {
+                self.noted.insert(dir);
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         self.observed.retain(|_, fanout| fanout.has_viewers());
         // A recording deleted while open is not written to again: its tty's

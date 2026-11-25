@@ -550,11 +550,20 @@ impl Runs {
         for key in old {
             self.seal(key)?;
         }
+        // Notes before the frames they hide: a crash between leaves nothing on disk unhidden.
+        // One that fails is tried again at the next sync.
+        let mut failed = None;
+        for dir in std::mem::take(&mut self.noted) {
+            if let Err(e) = ttx_log::unsearchable::sync(&dir) {
+                self.noted.insert(dir);
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
         for run in self.open.values_mut() {
             run.segment.sync()?;
-        }
-        for dir in std::mem::take(&mut self.noted) {
-            ttx_log::unsearchable::sync(&dir)?;
         }
         Ok(())
     }

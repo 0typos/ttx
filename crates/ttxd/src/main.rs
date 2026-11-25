@@ -69,6 +69,8 @@ const RETRY_RESUME: Duration = Duration::from_secs(1);
 const STOP_DRAIN: Duration = Duration::from_secs(5);
 /// How often root's rules' paths are resolved again: an upgrade puts another file at one.
 const RULES_EVERY: Duration = Duration::from_secs(60);
+/// And at most this often when their directories change.
+const RULES_SOONEST: Duration = Duration::from_millis(250);
 
 fn main() -> anyhow::Result<()> {
     let opts = config::Options::from_env()?;
@@ -1112,8 +1114,11 @@ impl Daemon {
             }
             self.last_sync = Instant::now();
         }
-        if self.rules_resolved.elapsed() >= RULES_EVERY
-            || self.rules_watch.as_mut().is_some_and(changed)
+        // A directory changing as a package manager writes it is looked at no more than four
+        // times a second.
+        let due = self.rules_resolved.elapsed();
+        if due >= RULES_EVERY
+            || (due >= RULES_SOONEST && self.rules_watch.as_mut().is_some_and(changed))
         {
             self.resolve_rules()?;
         }
