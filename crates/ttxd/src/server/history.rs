@@ -11,6 +11,7 @@ use ttx_api::v1::{
 };
 use ttx_id::Id;
 use ttx_log::tombstone::{is_tombstoned, no_links};
+use ttx_log::unsearchable::Unsearchable;
 
 use crate::labels::Labels;
 
@@ -18,6 +19,39 @@ use super::{
     RecordingKey, allowed_keys, canonical_id, canonical_uid, history_child, owners_cached,
     resolve_store_hit, retain_recordings,
 };
+
+/// What root's rules keep out of search in each recording a reply names, read once a reply:
+/// the second word, after the indexer's, which kept it out of the index first.
+#[derive(Default)]
+struct Unsearchables(HashMap<String, Unsearchable>);
+
+impl Unsearchables {
+    fn of(&mut self, data: &Path, recording: &str) -> &Unsearchable {
+        self.0.entry(recording.to_owned()).or_insert_with(|| {
+            RecordingKey::parse(recording)
+                .map(|key| Unsearchable::read(&key.dir(data)))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Whether a hit, by where its lines began, is one the rules keep out.
+    fn hides_hit(&mut self, data: &Path, hit: &ttx_api::v1::StoreHit) -> bool {
+        let at = <[u8; 16]>::try_from(hit.segment.as_slice())
+            .ok()
+            .zip(hit.offset);
+        at.is_some_and(|(segment, offset)| {
+            self.of(data, &hit.recording)
+                .hides((Id::from_bytes(segment), offset))
+        })
+    }
+
+    /// Whether a command is one the rules keep out: a run's by its kernel id, a terminal's
+    /// by when it began.
+    fn hides_command(&mut self, data: &Path, row: &ttx_api::v1::StoreCommand) -> bool {
+        let u = self.of(data, &row.recording);
+        row.cid.is_some_and(|cid| u.hides_command(cid)) || u.hides_time(row.start_ns)
+    }
+}
 
 /// The recordings a history request may read.
 pub(super) enum HistoryScope {
@@ -111,9 +145,10 @@ pub(super) fn search_child(
         let keys: std::collections::HashSet<_> = keys.into_iter().collect();
         reply.hits.retain(|h| keys.contains(&h.recording));
     }
-    reply
-        .hits
-        .retain_mut(|hit| resolve_store_hit(data, hit, requires_root));
+    let mut unsearchable = Unsearchables::default();
+    reply.hits.retain_mut(|hit| {
+        !unsearchable.hides_hit(data, hit) && resolve_store_hit(data, hit, requires_root)
+    });
     Ok(reply)
 }
 
@@ -212,9 +247,11 @@ pub(super) fn commands_child(
             start_ns: row.start_ns,
             id: row.id.clone(),
         });
+    let mut unsearchable = Unsearchables::default();
     reply.commands.retain(|row| {
         RecordingKey::parse(&row.recording)
             .is_some_and(|key| recording_available(data, &key.dir(data)))
+            && !unsearchable.hides_command(data, row)
     });
     if req.command_id.is_none() {
         for row in &mut reply.commands {
@@ -1230,6 +1267,54 @@ exec /bin/cat "$index/reply"
             assert!(!result.hits[0].replay_requires_root);
             assert_eq!(result.hits[1].recording, other);
         });
+    }
+
+    #[test]
+    fn hits_and_commands_roots_rules_keep_out_are_dropped_whatever_the_index_says() {
+        use ttx_log::unsearchable;
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let (run_id, term_id, segment) = (Id::from_u128(1), Id::from_u128(2), Id::from_u128(3));
+        let run = format!("runs/1000/{run_id}");
+        let term = term_id.to_string();
+        let run_dir = data.join(&run);
+        let term_dir = data.join("terminals").join(&term);
+        for dir in [&run_dir, &term_dir] {
+            std::fs::create_dir_all(dir).expect("recording");
+        }
+        unsearchable::command(&run_dir, 77, (segment, 24)).expect("note");
+        unsearchable::span(&term_dir, true, 7, (segment, 30), 1_000).expect("open");
+        unsearchable::span(&term_dir, false, 7, (segment, 90), 2_000).expect("close");
+        let hit = |recording: &str, offset| StoreHit {
+            recording: recording.to_owned(),
+            segment: segment.to_bytes().to_vec(),
+            offset: Some(offset),
+            ..Default::default()
+        };
+        let mut notes = Unsearchables::default();
+        let shown: Vec<_> = [hit(&run, 24), hit(&run, 25), hit(&term, 60), hit(&term, 91)]
+            .into_iter()
+            .filter(|h| !notes.hides_hit(data, h))
+            .map(|h| (h.recording, h.offset))
+            .collect();
+        assert_eq!(shown, [(run.clone(), Some(25)), (term.clone(), Some(91))]);
+        let command = |recording: &str, cid, start_ns| StoreCommand {
+            recording: recording.to_owned(),
+            start_ns,
+            cid,
+            ..Default::default()
+        };
+        let shown: Vec<_> = [
+            command(&run, Some(77), 5),
+            command(&run, Some(78), 6),
+            command(&term, None, 1_500),
+            command(&term, None, 2_500),
+        ]
+        .into_iter()
+        .filter(|c| !notes.hides_command(data, c))
+        .map(|c| c.start_ns)
+        .collect();
+        assert_eq!(shown, [6, 2_500]);
     }
 
     #[test]

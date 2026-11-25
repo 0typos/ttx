@@ -1,0 +1,72 @@
+# Root's rules on this kernel: programs held by the file they run, never by name. A run rule
+# keeps a held command's output (and a held program's inside another command) and marks it
+# unsearchable; a renamed held program is still held, and a program named like one is not.
+# A terminal rule marks a span in the observed recording, whose bytes are still kept.
+mkdir -p /etc/ttx
+chmod 755 /etc/ttx
+for name in held shown; do
+    cat /bin/cat >/bin/$name
+    chmod 755 /bin/$name
+done
+cat /bin/cat >/bin/watched
+chmod 755 /bin/watched
+cat >/etc/ttx/ttxd.toml <<'EOF'
+[[rules]]
+on = "run"
+program = ["/bin/held", "/bin/missing"]
+no_output = true
+not_searchable = true
+
+[[rules]]
+on = "terminal"
+program = ["/bin/watched"]
+not_searchable = true
+EOF
+chmod 644 /etc/ttx/ttxd.toml
+for n in ONE TWO THREE; do echo "TTX-HELD-$n" >/tmp/secret-$n; done
+echo TTX-SHOWN-FOUR >/tmp/plain-FOUR
+echo TTX-SHOWN-TWO >/tmp/plain-TWO
+echo TTX-WATCHED-FIVE >/tmp/secret-FIVE
+start --config /etc/ttx/ttxd.toml --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+said 'rule program /bin/missing'
+ask 0 'on run: /bin/held, /bin/missing (output not kept, not searchable, with what it starts)' ttx rule list
+ask 0 '/bin/missing: not matched now' ttx rule list
+# A command of its own (it leads its session), one inside another, one renamed, one named like it.
+run() {
+    (
+        printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+        setsid "$@" | cat >/dev/null
+    )
+}
+run /bin/held /tmp/secret-ONE
+run bash -c '/bin/held /tmp/secret-TWO; /bin/shown /tmp/plain-TWO'
+run bash -c 'exec -a innocent /bin/held /tmp/secret-THREE'
+run bash -c 'exec -a held /bin/shown /tmp/plain-FOUR'
+settle 1
+grep -raqF '/tmp/secret-ONE' $data/runs || fail "a held command's arguments are not recorded"
+grep -raqF 'innocent' $data/runs || fail "a renamed command's arguments are not recorded"
+for n in ONE TWO THREE; do
+    ! grep -raqF "TTX-HELD-$n" $data/runs || fail "a held program's output was kept: $n"
+done
+grep -raqF 'TTX-SHOWN-TWO' $data/runs --include='*.out' || fail "the shell's own output was not kept"
+grep -raqF 'TTX-SHOWN-FOUR' $data/runs --include='*.out' || fail "a program named like a held one was held"
+[[ $(cat $data/runs/*/*/unsearchable 2>/dev/null | grep -c '^command ') -ge 2 ]] \
+    || fail "held commands are not noted unsearchable: $(cat $data/runs/*/*/unsearchable 2>&1)"
+
+###### An observed terminal: what shows while a held program runs is kept, and marked.
+mkfifo /tmp/a.in
+script -qfc 'bash --norc --noprofile -i' /dev/null </tmp/a.in >/tmp/a.out 2>&1 &
+exec 7>/tmp/a.in
+settle 0.5
+a 'echo TTX-BEFORE'
+a '/bin/watched /tmp/secret-FIVE'
+a 'echo TTX-AFTER'
+settle 0.5
+kept 'TTX-WATCHED-FIVE'
+spans=$(cat $data/terminals/*/unsearchable 2>/dev/null)
+[[ "$spans" == *"open "* && "$spans" == *"close "* ]] || fail "no span noted: $spans"
+for seg in $data/terminals/*/*.seg; do ttx debug dump "$seg"; done >/tmp/terminal.txt 2>&1
+grep -qF 'unsearchable' /tmp/terminal.txt || { head -40 /tmp/terminal.txt; fail "no span marker"; }
+stop
+echo TTX-CONTROL-OK
+exit 0

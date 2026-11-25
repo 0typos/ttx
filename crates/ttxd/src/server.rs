@@ -173,6 +173,8 @@ pub struct Tracking {
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Launchers not to record.
     pub mutes: Arc<Mutex<crate::mute::Mutes>>,
+    /// Root's rules, for listing.
+    pub rules: Arc<Mutex<crate::rules::Rules>>,
     /// Each running recorded command's run, by tgid.
     pub run_members: RunMembers,
     /// The recording level and whether terminals may be typed into, as root last set them.
@@ -2470,6 +2472,20 @@ impl Ttxd for Service {
             }));
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn list_rules(
+        &self,
+        request: Request<ttx_api::v1::ListRulesRequest>,
+    ) -> Result<Response<ttx_api::v1::ListRulesReply>, Status> {
+        caller(&request)?;
+        let rules = self
+            .tracking()?
+            .rules
+            .lock()
+            .map_err(|_| Status::internal("rules poisoned"))?
+            .listing();
+        Ok(Response::new(ttx_api::v1::ListRulesReply { rules }))
     }
 
     async fn set_level(

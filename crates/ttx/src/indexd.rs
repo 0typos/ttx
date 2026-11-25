@@ -603,6 +603,15 @@ fn index_one(
         !ended && expired.is_empty() && text_expired == 0 && !key.starts_with("runs/");
     let mut prefix = None;
     let mut indexed = 0;
+    // What root's rules keep out of search, as the frames and the daemon's note say: the
+    // records derived and logged, and those logged before a mark came, are held to it.
+    let hidden = open
+        .get(dir)
+        .context("open terminal")?
+        .session
+        .unsearchable()
+        .clone();
+    let shown = |segment: Id, offset: u64| !hidden.hides((segment, offset));
     let (mut derived, log): (Derived, &mut TextLog) = if ended {
         let o = open.remove(dir).context("open terminal")?;
         let d = o.session.finish(facts)?;
@@ -648,7 +657,9 @@ fn index_one(
     derived.commands.retain(|command| {
         expired.binary_search(&command.start.segment).is_err()
             && !frozen_commands.contains(&command.id)
+            && shown(command.start.segment, command.start.offset)
     });
+    commands.retain(|command| shown(command.start.segment, command.start.offset));
     log.records(&derived.submissions, &derived.commands)?;
     log.sync()?;
     // Rendered and logged: every segment of an ended terminal; of a live
@@ -692,6 +703,10 @@ fn index_one(
         chunks.extend(
             log.piped()
                 .filter(|(seen, _)| !derived_piped.contains(&(seen.from, seen.to)))
+                .filter(|(seen, _)| {
+                    seen.from
+                        .is_none_or(|(segment, offset)| shown(Id::from_bytes(segment), offset))
+                })
                 .cloned(),
         );
     }
@@ -1167,6 +1182,158 @@ mod tests {
         let recording = &open[&recording];
         let prefix = recording.indexed_prefix.as_ref().expect("updated prefix");
         assert_eq!(prefix.committed(), recording.session.final_chunks().len());
+    }
+
+    #[test]
+    fn commands_and_output_roots_rules_keep_out_are_neither_indexed_nor_logged() {
+        use ttx_log::piped::{Kind, Record};
+        use ttx_log::unsearchable;
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("run");
+        let segment = Id::from_u128(7);
+        let mut w =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("seg");
+        const S: u64 = 1_000_000_000;
+        let args = |tgid: u32, cid: u64, argv: &str, not_searchable: bool| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: S,
+                    unix_ns: S + u64::from(tgid),
+                }),
+                body: Some(Body::Args(v1::Args {
+                    pid: tgid,
+                    tgid,
+                    cid,
+                    argv: argv.split(' ').map(str::to_owned).collect(),
+                    stdio: vec![v1::Stdio {
+                        fd: 1,
+                        kind: v1::stdio::Kind::Pipe.into(),
+                        ..Default::default()
+                    }],
+                    not_searchable,
+                    ..Default::default()
+                })),
+            })
+        };
+        let mut at = HashMap::new();
+        for (tgid, cid, argv, hidden) in [
+            (10, 1, "ls shownword", false),
+            // Held at its own exec.
+            (20, 2, "vault heldword", true),
+            // `sh -c '...; exec vault'`: the command from its start.
+            (30, 3, "sh -c execword", false),
+            (30, 3, "vault execword", true),
+            // Marked by the daemon's note alone (its marking frame since gone).
+            (40, 4, "aws noteword", false),
+        ] {
+            at.entry(cid).or_insert(w.position());
+            w.append(&args(tgid, cid, argv, hidden)).expect("append");
+        }
+        w.sync().expect("sync");
+        unsearchable::command(&dir, 4, (segment, at[&4])).expect("note");
+        for cid in [1, 2, 3, 4] {
+            let records: Vec<u8> = [
+                Record {
+                    ts_unix_ns: 2 * S,
+                    offset: 0,
+                    kind: Kind::Data,
+                    data: format!("output{cid}word\n").into_bytes(),
+                },
+                Record {
+                    ts_unix_ns: 3 * S,
+                    offset: 12,
+                    kind: Kind::End,
+                    data: Vec::new(),
+                },
+            ]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+            fs::write(ttx_log::piped::path(&dir, cid, 0), records).expect("output");
+        }
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let texts: Vec<_> = idx
+            .commands(10)
+            .expect("commands")
+            .into_iter()
+            .filter_map(|c| c.text)
+            .collect();
+        assert_eq!(texts, ["ls shownword"]);
+        assert_eq!(hits(&idx, "output1word"), 1);
+        for word in [
+            "heldword",
+            "execword",
+            "noteword",
+            "output2word",
+            "output3word",
+            "output4word",
+        ] {
+            assert_eq!(hits(&idx, word), 0, "{word}");
+        }
+        // Nor logged: an index rebuilt from the text log alone has none of them either.
+        fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let logged = fs::read_dir(text_dir(data.path(), &dir).expect("text"))
+            .expect("text log")
+            .flatten()
+            .map(|e| fs::read(e.path()).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .concat();
+        let logged = String::from_utf8_lossy(&logged);
+        assert!(
+            logged.contains("output1word"),
+            "the log has the shown command"
+        );
+        for word in ["heldword", "execword", "output2word", "output3word"] {
+            assert!(!logged.contains(word), "{word} logged");
+        }
+    }
+
+    #[test]
+    fn what_a_terminal_shows_while_a_held_program_runs_is_not_indexed() {
+        use ttx_log::unsearchable;
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        let id = Id::from_u128(9);
+        let mut w = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).expect("seg");
+        let marker = |at: u64, kind: &str| {
+            ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: at,
+                    unix_ns: at,
+                }),
+                body: Some(Body::Marker(v1::Marker {
+                    kind: kind.into(),
+                    reason: "7".into(),
+                    ..Default::default()
+                })),
+            })
+        };
+        let lines = |word: &str| -> String { (0..40).map(|i| format!("{word}-{i}\r\n")).collect() };
+        for frame in [
+            output(1, lines("beforeword").as_bytes()),
+            marker(2, unsearchable::MARK_OPEN),
+            output(3, lines("secretword").as_bytes()),
+            // Left on the screen as the program ends: not cut later either.
+            output(4, b"lastsecretword\r\n"),
+            marker(5, unsearchable::MARK_CLOSE),
+            output(6, lines("afterword").as_bytes()),
+        ] {
+            w.append(&frame).expect("append");
+        }
+        w.sync().expect("sync");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert!(hits(&idx, "beforeword") > 0);
+        assert!(hits(&idx, "afterword") > 0);
+        assert_eq!(hits(&idx, "secretword"), 0);
+        assert_eq!(hits(&idx, "lastsecretword"), 0);
     }
 
     #[test]

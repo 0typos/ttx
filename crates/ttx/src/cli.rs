@@ -26,7 +26,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Access", &["agent", "grant", "key", "send"]),
     (
         "Manage",
-        &["capture", "store", "index", "dashboard", "debug"],
+        &["capture", "rule", "store", "index", "dashboard", "debug"],
     ),
 ];
 
@@ -196,6 +196,13 @@ pub enum Command {
         /// The capture command.
         #[command(subcommand)]
         command: Capture,
+    },
+    /// Root's rules: what is recorded of a program, restricted.
+    #[command(arg_required_else_help = true)]
+    Rule {
+        /// The rule command.
+        #[command(subcommand)]
+        command: Rule,
     },
     /// The store: its storage, exports, deletion and labels.
     #[command(arg_required_else_help = true)]
@@ -418,6 +425,15 @@ pub enum Capture {
     Mute(client::MuteArgs),
     /// Show the daemon's capture-health notices on the desktop.
     Notify,
+}
+
+/// The rule commands.
+#[derive(Subcommand, Debug)]
+pub enum Rule {
+    /// The rules in force, from the daemon's configuration file, and the paths of them that
+    /// match no program file now. They hold every user alike; root changes them in
+    /// /etc/ttx/ttxd.toml, and the daemon reads them when it starts.
+    List,
 }
 
 /// The store commands.

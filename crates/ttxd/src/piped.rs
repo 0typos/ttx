@@ -163,6 +163,21 @@ impl Piped {
         }
     }
 
+    /// Command `cid`, whose run is at `dir`, is held to a rule that keeps its output out (it
+    /// exec'd a held program in place): it is followed no further, and what was kept of it,
+    /// before the exec too, is dropped. Its chunks still to come are strays.
+    pub(crate) fn forget(&mut self, cid: u64, dir: &std::path::Path) {
+        if let Some(cmd) = self.cmds.remove(&cid) {
+            self.tgids.remove(&cmd.tgid);
+            for dest in cmd.slots.into_iter().flatten() {
+                self.tail_held -= dest.tail_len;
+            }
+        }
+        for slot in 0..2 {
+            let _ = fs::remove_file(piped::path(dir, cid, slot));
+        }
+    }
+
     /// A chunk the kernel sent: kept in the head as it comes, or held for the tail.
     pub(crate) fn data(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, offset: u64, bytes: &[u8]) {
         let half = self.max / 2;

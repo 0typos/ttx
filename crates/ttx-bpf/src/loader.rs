@@ -56,7 +56,7 @@ pub enum LoadError {
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 28] = [
+pub const OFFSETS: [(&str, &str, &str); 29] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -73,6 +73,7 @@ pub const OFFSETS: [(&str, &str, &str); 28] = [
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_ARG_START", "mm_struct", "arg_start"),
     ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
+    ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
     ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
     ("OFF_TASK_COMM", "task_struct", "comm"),
@@ -223,6 +224,9 @@ const RECORDING: [&str; 7] = [
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// The processes begun under dark terminals: kept with it too.
 const DARK_TASKS_MAP: &str = "DARK_TASKS";
+/// Root's rules by program file, and the processes they hold: kept with the dark set.
+const RULE_FILES_MAP: &str = "RULE_FILES";
+const RULE_TASKS_MAP: &str = "RULE_TASKS";
 /// A privacy mark failed. Preserve the stop across pinned replacements.
 const PRIVACY_STOP_MAP: &str = "PRIVACY_STOP";
 /// What recorded commands write. Added after the core set.
@@ -290,6 +294,8 @@ pub struct Capture {
     args: Option<RingBuf<MapData>>,
     out: Option<RingBuf<MapData>>,
     dark: Option<HashMap<MapData, u32, u8>>,
+    /// Root's rules, by the inode number of each program file.
+    rules: Option<HashMap<MapData, u64, u32>>,
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
     owners: Option<PtyOwners>,
@@ -439,6 +445,8 @@ impl Capture {
                 OWNERS_MAP,
                 PRIVATE_TASKS_MAP,
                 DARK_TASKS_MAP,
+                RULE_FILES_MAP,
+                RULE_TASKS_MAP,
                 ARGS_MAP,
                 OUT_MAP,
                 SETTINGS_MAP,
@@ -501,6 +509,8 @@ impl Capture {
         let out = ring(&mut ebpf, OUT_MAP)?;
         let dark = HashMap::try_from(take_map(&mut ebpf, DARK_TASKS_MAP)?)
             .map_err(|e| LoadError::Map(DARK_TASKS_MAP, e))?;
+        let rules = HashMap::try_from(take_map(&mut ebpf, RULE_FILES_MAP)?)
+            .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
@@ -519,6 +529,7 @@ impl Capture {
             args: Some(args),
             out: Some(out),
             dark: Some(dark),
+            rules: Some(rules),
             stats,
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),
@@ -657,6 +668,9 @@ impl Capture {
             dark: pinned_map(pins, DARK_TASKS_MAP)
                 .ok()
                 .and_then(|map| HashMap::try_from(map).ok()),
+            rules: pinned_map(pins, RULE_FILES_MAP)
+                .ok()
+                .and_then(|map| HashMap::try_from(map).ok()),
             stats,
             untracked: Capture::pinned_untracked(pins),
             owners: link_pin(pins, OWNER_HOOK.0)
@@ -730,6 +744,8 @@ impl Capture {
             paths.push(pins.join(UNTRACKED_MAP));
             paths.push(pins.join(PRIVATE_TASKS_MAP));
             paths.push(pins.join(DARK_TASKS_MAP));
+            paths.push(pins.join(RULE_FILES_MAP));
+            paths.push(pins.join(RULE_TASKS_MAP));
             paths.push(pins.join(PRIVACY_STOP_MAP));
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
@@ -821,6 +837,26 @@ impl Capture {
             Some(dark) => dark.insert(tgid, 1, 0),
             None => Err(aya::maps::MapError::KeyNotFound),
         }
+    }
+
+    /// Hold the processes that exec one of `files` (inode number, rule bits) to its rules from
+    /// here: the set is replaced. Processes already held stay so until they exit.
+    pub fn set_rules(&mut self, files: &[(u64, u32)]) -> Result<(), aya::maps::MapError> {
+        let Some(map) = self.rules.as_mut() else {
+            return Err(aya::maps::MapError::KeyNotFound);
+        };
+        let stale: Vec<u64> = map
+            .keys()
+            .filter_map(Result::ok)
+            .filter(|ino| !files.iter().any(|(f, _)| f == ino))
+            .collect();
+        for (ino, bits) in files {
+            map.insert(ino, bits, 0)?;
+        }
+        for ino in stale {
+            let _ = map.remove(&ino);
+        }
+        Ok(())
     }
 
     /// The ring of what programs were started with; none on a set pinned before there was one.

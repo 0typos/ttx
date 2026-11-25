@@ -63,6 +63,23 @@ explains itself without a reproduction loop.
   and group reporting go through the proxy's root-only control socket and
   have not run against a root daemon: add a key exchange and a relayed
   `ttx agent submit` to the root run.
+- Root's rules (2026-11-25, `[[rules]]` in ttxd.toml; see the operator
+  guide): the kernel side (programs held by the inode number of the file
+  they run, the mark given to what they start, a held program's writes
+  taken off the command that started it) is verified in a guest on this
+  kernel (`just kvm-acceptance rules`); the daemon's markers, the
+  indexer's and search's filters by unit tests. Not yet run as root
+  against a real store with an indexer. Matching is by inode number alone,
+  since btrfs gives `stat` a device the kernel's superblock does not carry:
+  another filesystem's file with the same number is held too. Rules are
+  root's, from the file, read at start (no reload). A terminal span open
+  when the daemon restarts is never closed (the new daemon did not see the
+  exec), so the rest of that recording stays out of search: fail closed,
+  more than needed. Deferred: a user's own
+  rules (`ttx rule add`, which would need typed-by-hand attestation as a
+  mute does), matching scripts by their path (the kernel runs the
+  interpreter; only interpreters can be named), and keeping `WatchCommands`
+  notices of hidden commands from a watcher (the index has none to show).
 - Detachable `ttx shell` sessions (the default, see the decision below) take
   attached terminals dark through each client's own untrack; that, and the
   daemon admitting `ttx private` under such a proxy, have not been run as

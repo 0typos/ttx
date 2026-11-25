@@ -169,6 +169,9 @@ pub struct Store {
     /// record by name. A plain untrack keeps them (process tracking
     /// continues).
     private: HashSet<u64>,
+    /// Processes root's terminal rules hold, by tgid: the terminal each runs on, and the
+    /// recording its span was last opened in (none yet: the terminal has no recording open).
+    spans: HashMap<u32, (u64, Option<Id>)>,
     /// What each live tty's events say of who it belongs to, written as an
     /// `Owner` frame when it is released.
     owners: HashMap<u64, Owners>,
@@ -294,6 +297,7 @@ impl Store {
             terminals: HashMap::new(),
             pending_gap: None,
             private: HashSet::new(),
+            spans: HashMap::new(),
             owners: HashMap::new(),
             // Resumed recordings saw execs this run did not.
             ownerless: known.keys().copied().collect(),
@@ -626,6 +630,9 @@ impl Store {
         }
         let time = self.clock.time(h.ts_ns);
         self.ensure_terminal(h, &time, environment, w)?;
+        if !self.spans.is_empty() {
+            self.open_spans(h.tty_ptr, time, w)?;
+        }
         let terminal = self
             .terminals
             .get_mut(&h.tty_ptr)
@@ -906,6 +913,27 @@ impl Store {
             w.skipped += 1;
             return Ok(());
         }
+        // Root's terminal rules: what the terminal shows while a held program runs is kept out
+        // of search, from its exec to its exit.
+        match ev.kind {
+            ttx_bpf_event::KIND_EXEC
+                if ev.ret & i64::from(ttx_bpf_event::RULE_TERMINAL) != 0
+                    && ev.tty_ptr != 0
+                    && !self.spans.contains_key(&ev.tgid) =>
+            {
+                self.spans.insert(ev.tgid, (ev.tty_ptr, None));
+                self.open_spans(ev.tty_ptr, self.clock.time(ev.ts_ns), w)?;
+            }
+            ttx_bpf_event::KIND_EXIT if ev.pid == ev.tgid => {
+                if let Some((tty, Some(id))) = self.spans.remove(&ev.tgid)
+                    && self.terminals.get(&tty).is_some_and(|t| t.id == id)
+                {
+                    self.mark_span(tty, ev.tgid, false, self.clock.time(ev.ts_ns), w)?;
+                }
+            }
+            ttx_bpf_event::KIND_RELEASE => self.spans.retain(|_, (tty, _)| *tty != ev.tty_ptr),
+            _ => {}
+        }
         // The session leader, on its own terminal: whose terminal it is.
         if ev.tty_ptr != 0 && ev.tgid == ev.sid {
             match ev.kind {
@@ -1053,6 +1081,81 @@ impl Store {
         }
         piped.data(at, h.cid, h.slot, h.offset, data);
         piped.run_of(h.cid).map(|(dir, command)| (at, dir, command))
+    }
+
+    /// Open the span of each process a terminal rule holds on `tty` whose recording, open
+    /// now, has not had it opened: the rule's exec came before the terminal's first bytes, or
+    /// a new recording took over the terminal since.
+    fn open_spans(&mut self, tty: u64, time: v1::Time, w: &mut Written) -> io::Result<()> {
+        let Some(id) = self.terminals.get(&tty).map(|t| t.id) else {
+            return Ok(());
+        };
+        let due: Vec<u32> = self
+            .spans
+            .iter()
+            .filter(|(_, (t, opened))| *t == tty && *opened != Some(id))
+            .map(|(tgid, _)| *tgid)
+            .collect();
+        for tgid in due {
+            self.mark_span(tty, tgid, true, time, w)?;
+            self.spans.insert(tgid, (tty, Some(id)));
+        }
+        Ok(())
+    }
+
+    /// Write where process `tgid`'s span opens or closes into the open recording of `tty`:
+    /// a marker frame, which the indexer obeys, and a line of the recording's
+    /// [`ttx_log::unsearchable`] note, which search obeys as well.
+    fn mark_span(
+        &mut self,
+        tty: u64,
+        tgid: u32,
+        open: bool,
+        time: v1::Time,
+        w: &mut Written,
+    ) -> io::Result<()> {
+        use ttx_log::unsearchable;
+        let Some(terminal) = self.terminals.get_mut(&tty) else {
+            return Ok(());
+        };
+        let frame = v1::Frame {
+            time: Some(time),
+            body: Some(Body::Marker(v1::Marker {
+                kind: if open {
+                    unsearchable::MARK_OPEN
+                } else {
+                    unsearchable::MARK_CLOSE
+                }
+                .into(),
+                tty: Some(v1::TtyRef {
+                    tty_ptr: tty,
+                    index: terminal.index,
+                }),
+                uid: 0,
+                reason: tgid.to_string(),
+                private: false,
+            })),
+        };
+        injected()?;
+        let mut at = None;
+        terminal.segment.inner.append_with(
+            Some(time.unix_ns / 1_000_000),
+            &ttx_frame::encode(&frame),
+            |segment, offset| {
+                at = Some((segment, offset));
+                Ok(())
+            },
+        )?;
+        terminal.segment.last = Some(time);
+        w.frames += 1;
+        let dir = self.root.join("terminals").join(terminal.id.to_string());
+        unsearchable::span(
+            &dir,
+            open,
+            tgid,
+            at.expect("an appended frame has a place"),
+            time.unix_ns,
+        )
     }
 
     /// Record a tracking change on the host segment and, when it is open,
@@ -2417,6 +2520,64 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_rules_program_is_kept_out_of_search_from_its_exec_to_its_exit() {
+        use ttx_log::unsearchable::{self, Unsearchable};
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        // Held by its file, at its exec, before the terminal has a recording open.
+        let held = MetaEvent {
+            ret: i64::from(ttx_bpf_event::RULE_TERMINAL),
+            ts_ns: 2,
+            ..exec(7, 0xabc, 3)
+        };
+        store.meta(&held, &mut w).expect("exec");
+        // Another exec on it, not held, opens nothing more.
+        store.meta(&exec(8, 0xabc, 3), &mut w).expect("exec");
+        let id = store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 3, 6), b"select", &mut w)
+            .expect("bytes")
+            .expect("recorded");
+        let exit = |pid| MetaEvent {
+            kind: ttx_bpf_event::KIND_EXIT,
+            pid,
+            tgid: pid,
+            ts_ns: 4,
+            ..release(0xabc, 3)
+        };
+        // Another process's exit closes nothing.
+        store.meta(&exit(8), &mut w).expect("exit");
+        store.meta(&exit(7), &mut w).expect("exit");
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 5, 2), b"$ ", &mut w)
+            .expect("bytes");
+        store.sync().expect("sync");
+        let dir = root.path().join("terminals").join(id.to_string());
+        let kinds: Vec<String> = frames(&dir)
+            .into_iter()
+            .map(|f| match f.body {
+                Some(Body::Marker(m)) => format!("{} {}", m.kind, m.reason),
+                Some(Body::Output(o)) => String::from_utf8_lossy(&o.data).into_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                format!("{} 7", unsearchable::MARK_OPEN),
+                "select".into(),
+                format!("{} 7", unsearchable::MARK_CLOSE),
+                "$ ".into(),
+            ]
+        );
+        let note = Unsearchable::read(&dir);
+        let [(_, from, Some((_, to)))] = note.spans[..] else {
+            panic!("one span, closed at the exit: {note:?}");
+        };
+        assert!(note.hides_time(from) && note.hides_time(to) && !note.hides_time(to + 1));
+    }
+
+    #[test]
     fn exec_goes_to_the_host_segment_with_its_tty() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
@@ -2467,7 +2628,7 @@ mod tests {
             ppid: 3,
             pgid: 7,
             sid: 7,
-            reserved: 0,
+            rules: 0,
             parent_start_ns: 99,
             parent_tty: 0,
             session_slice: 0,
@@ -2985,7 +3146,7 @@ mod tests {
             ppid: 3,
             pgid: tgid,
             sid: tgid,
-            reserved: 0,
+            rules: 0,
             parent_start_ns: 99,
             parent_tty,
             session_slice: 0,

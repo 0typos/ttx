@@ -520,6 +520,15 @@ impl Deriver {
         });
     }
 
+    /// Where the command process `tgid` is, still running, began: an exec in place is the
+    /// command it was.
+    pub fn launch_start(&self, tgid: u32) -> Option<Coord> {
+        self.running
+            .get(&tgid)
+            .and_then(|i| self.launches.get(*i))
+            .map(|command| command.start)
+    }
+
     /// The process a run recorded as a command ended with this wait status.
     pub fn launch_exited(&mut self, tgid: u32, unix_ns: u64, status: i32) {
         if let Some(command) = self

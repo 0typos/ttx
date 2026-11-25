@@ -151,6 +151,64 @@ typed into. What root sets outlasts a restart; `level` and `allow_input` in
 where it was not; commands being followed when the level leaves `pipes`
 are kept to their end, and cut where it goes to `shells`.
 
+### Hold programs to rules
+
+Root's rules restrict what is recorded of named programs, for every user
+alike. They live in `/etc/ttx/ttxd.toml` as `[[rules]]` tables (`ttxd
+--print-config --annotated` documents each key, and the shipped example
+has one of each kind); the daemon reads them when it starts, so a change
+needs `sudo systemctl restart ttxd`. `ttx rule list` shows them to anyone.
+
+```toml
+[[rules]]
+on = "run"                       # commands started without a terminal
+program = ["/usr/bin/aws", "/usr/bin/vault"]
+no_output = true                 # arguments recorded, output never kept
+not_searchable = true            # recorded, never in search or command listings
+
+[[rules]]
+on = "terminal"                  # observed terminals
+program = ["/usr/bin/psql"]
+not_searchable = true
+```
+
+A rule holds a process by the file the kernel runs (what `/proc/<pid>/exe`
+shows), never by its name, which a process sets itself: a held program
+renamed (`exec -a`) is still held, and another program named like it is
+not. Each path is resolved to its file when the daemon starts and each
+minute after, so a program an upgrade replaced is held again within the
+minute; a path that names nothing is warned of (in the journal, as a
+health notice, and in `ttx rule list`) and holds nothing until it does. A
+script is run by its interpreter, so a rule naming one would never hold
+anything: it is warned of and skipped. Name the interpreter instead, which
+holds everything that interpreter runs.
+
+A run rule holds the program from its exec and, unless `descendants =
+false`, everything it starts from then on. With `no_output` its output is
+not kept; with `not_searchable` its commands and their kept output are
+recorded but never indexed, searched or listed. A held program started
+inside another recorded command without leading its process group (`sh -c
+'vault read x; echo done'`) writes as that command, and cannot be told
+apart there, so its output is not kept at all, whichever restriction the
+rule names. What a rule cannot see: the command line of the shell that
+started a held program (`sh -c 'aws s3 cp ...'` is that shell's arguments,
+recorded and searchable), and what another program makes of a held one's
+output (`aws ... | jq`: jq's output is jq's, and kept).
+
+A terminal rule keeps out of search what an observed terminal shows from
+the held program's exec to its exit: the daemon writes a marker into the
+recording at each, and the indexer leaves out the text and commands
+between them (and what was still on the screen when the program ended).
+It does not apply to a `ttx shell`'s own recording, which its proxy
+writes.
+
+Not searchable is not unrecorded. The raw bytes stay in the recording, and
+replay, `ttx attach` and `ttx store export` still show them. Beside the
+indexer, the daemon checks each search hit and listed command against a
+note it keeps in the recording's directory (`unsearchable`). Rules are
+root's alone for now: a rule a user sets for their own commands would need
+the same keyboard attestation a mute does.
+
 Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
 startup failures, and `sudo ttx store status` for retention status. If required
 eBPF setup fails, the daemon exits. Existing managed proxies can spool

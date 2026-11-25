@@ -34,11 +34,12 @@ use aya_ebpf::{
 use ttx_bpf_event::{
     ARGS_LARGE, ARGS_VERSION, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
     KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
-    OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE, SMALL,
-    STAT_ARGS_DROP, STAT_BYTE_DROP, STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC,
-    STAT_EXIT, STAT_FD_HIT, STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES,
-    STAT_META_DROP, STAT_OUT_DROP, STAT_OUT_LOST_BYTES, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL,
-    STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
+    OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE,
+    RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP,
+    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
+    STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
+    STAT_OUT_DROP, STAT_OUT_LOST_BYTES, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS,
+    STAT_RELEASE, STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -101,6 +102,8 @@ static OFF_SB_MAGIC: u32 = 0;
 static OFF_MM_ARG_START: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_MM_ARG_END: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_MM_EXE_FILE: u32 = 0;
 /// The cgroup id of `user.slice`, the parent of every login user's processes; 0 where the
 /// daemon found none, and then no argument is read.
 #[unsafe(no_mangle)]
@@ -357,6 +360,20 @@ static PRIVATE_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 static DARK_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
 const PRIVATE: u8 = 2;
+
+/// Root's rules (`[[rules]]` in ttxd.toml), by the inode number of the program file each
+/// names: what a process running that file is held to ([`ttx_bpf_event::RULE_RUN`] and the
+/// rest). Written by the daemon, which resolves each path. Matched on the number alone:
+/// btrfs gives `stat` a device number the kernel's superblock does not carry, so another
+/// filesystem's file of the same number is matched too, which only restricts more.
+#[map]
+static RULE_FILES: HashMap<u64, u32> = HashMap::with_max_entries(1024, 0);
+
+/// Processes a rule holds, by tgid, with its bits: set at the exec of a matched file, and given
+/// to each process one makes when the rule covers [`RULE_DESCENDANTS`]. Pinned with
+/// [`UNTRACKED`], so a restart keeps them.
+#[map]
+static RULE_TASKS: HashMap<u32, u32> = HashMap::with_max_entries(65536, 0);
 
 /// What a recorded command writes, as it writes it, apart from the terminals' ring.
 #[map]
@@ -1328,6 +1345,7 @@ macro_rules! meta_init {
 pub fn on_exec(_ctx: TracePointContext) -> u32 {
     // Track privacy even if recording is disabled or the metadata ring is full.
     mark_at_exec();
+    let rules = rules_at_exec();
     if level() < LEVEL_PTYS {
         return 0;
     }
@@ -1335,11 +1353,53 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
     let info = current_task_info();
     // No event for a private process, and then no arguments either.
     if let Some((entry, slot)) = meta_init!(META, KIND_EXEC, info) {
-        let ts_ns = unsafe { (*slot).ts_ns };
+        let ts_ns = unsafe {
+            // An exec's `ret` is the rules its process is held to.
+            (&raw mut (*slot).ret).write(i64::from(rules));
+            (*slot).ts_ns
+        };
         entry.submit(0);
-        arguments(ts_ns, &info);
+        arguments(ts_ns, &info, rules);
     }
     0
+}
+
+/// The rules the process that just exec'd is held to, whatever the level: those of the file it
+/// now runs (`mm->exe_file`, which a process cannot set the way it sets its name), and those it
+/// was given at its making. A process a run rule holds by its own file no longer writes as the
+/// command that started it: what it writes cannot be told apart there, so it is not kept.
+#[inline(always)]
+fn rules_at_exec() -> u32 {
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let inherited = unsafe { RULE_TASKS.get(&tgid) }.copied().unwrap_or(0);
+    // Without the file offsets (`OFF_TASK_FILES` unresolved) an inode cannot be read.
+    let own = if off(&OFF_TASK_FILES) == 0 {
+        0
+    } else {
+        let mm: *const u8 = kptr(current_task(), &OFF_TASK_MM);
+        let exe: *const u8 = kptr(mm, &OFF_MM_EXE_FILE);
+        let inode: *const u8 = kptr(exe, &OFF_FILE_INODE);
+        let ino: u64 = kread(inode, off(&OFF_INODE_INO), 0u64);
+        if ino == 0 {
+            0
+        } else {
+            unsafe { RULE_FILES.get(&ino) }.copied().unwrap_or(0)
+        }
+    };
+    let rules = own | inherited;
+    if rules != 0 {
+        // Full, the process is held to no rule: counted as a failed privacy mark is.
+        if RULE_TASKS.insert(&tgid, &rules, 0).is_err() {
+            stat(STAT_PRIVATE_FULL);
+        }
+    }
+    if own & RULE_RUN != 0
+        && let Some(cmd) = unsafe { CMD_OF.get(&tgid) }.copied()
+        && cmd.owner != tgid
+    {
+        let _ = CMD_OF.remove(&tgid);
+    }
+    rules
 }
 
 /// What an exec marks whatever the level: a private tree's first process private, as the
@@ -1359,7 +1419,7 @@ fn mark_at_exec() {
 }
 
 /// Send what the current process, in a user's session, was just started with.
-fn arguments(ts_ns: u64, info: &TaskInfo) {
+fn arguments(ts_ns: u64, info: &TaskInfo, rules: u32) {
     if level() < LEVEL_PIPES {
         return;
     }
@@ -1432,12 +1492,14 @@ fn arguments(ts_ns: u64, info: &TaskInfo) {
         parent_start_ns,
         parent_tty,
         session_slice: unsafe { generated::bpf_get_current_ancestor_cgroup_id(2) },
+        rules,
     };
     if !emit_args::<ARGS_LARGE>(&m, start as *const u8, total.min(ARGS_LARGE as u32)) {
         stat(STAT_ARGS_DROP);
         return;
     }
-    if !own {
+    // Output a rule keeps out is not followed (the daemon decides the same at the arguments).
+    if !own && rules & RULE_NO_OUTPUT == 0 {
         follow(tgid, cid, &stdio);
     }
 }
@@ -1479,6 +1541,7 @@ struct ArgsMeta {
     parent_start_ns: u64,
     parent_tty: u64,
     session_slice: u64,
+    rules: u32,
 }
 
 /// Reserve an argument event of payload class `N` and fill it from the process's own memory.
@@ -1506,7 +1569,7 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
         (&raw mut (*h).ppid).write(m.ppid);
         (&raw mut (*h).pgid).write(m.pgid);
         (&raw mut (*h).sid).write(m.sid);
-        (&raw mut (*h).reserved).write(0);
+        (&raw mut (*h).rules).write(m.rules);
         (&raw mut (*h).parent_start_ns).write(m.parent_start_ns);
         (&raw mut (*h).parent_tty).write(m.parent_tty);
         (&raw mut (*h).session_slice).write(m.session_slice);
@@ -1631,6 +1694,7 @@ pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
         let _ = EXITED_GROUPS.remove(&tgid);
         let _ = PRIVATE_TASKS.remove(&tgid);
         let _ = DARK_TASKS.remove(&tgid);
+        let _ = RULE_TASKS.remove(&tgid);
         let _ = CMD_OF.remove(&tgid);
     }
     0
@@ -1667,6 +1731,20 @@ pub fn on_new_task(ctx: FEntryContext) -> u32 {
         }
     } else if made != tgid {
         let _ = DARK_TASKS.remove(&made);
+    }
+    // A run rule that covers what its program starts is given to each process it makes.
+    if made != tgid {
+        match unsafe { RULE_TASKS.get(&tgid) }.copied() {
+            Some(rules) if rules & RULE_DESCENDANTS != 0 => {
+                let given = rules & (RULE_RUN | RULE_DESCENDANTS);
+                if RULE_TASKS.insert(&made, &given, 0).is_err() {
+                    stat(STAT_PRIVATE_FULL);
+                }
+            }
+            _ => {
+                let _ = RULE_TASKS.remove(&made);
+            }
+        }
     }
     // What a followed command starts writes as that command, until it is a command itself.
     if made != tgid {

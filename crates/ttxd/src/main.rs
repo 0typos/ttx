@@ -26,6 +26,7 @@ mod proxyctl;
 mod receipts;
 mod retention;
 mod retention_policy;
+mod rules;
 mod runs;
 mod server;
 mod settings;
@@ -66,6 +67,8 @@ const STORAGE_RETELL: Duration = Duration::from_secs(600);
 const RETRY_RESUME: Duration = Duration::from_secs(1);
 /// How long a stop keeps draining rings that stay busy.
 const STOP_DRAIN: Duration = Duration::from_secs(5);
+/// How often root's rules' paths are resolved again: an upgrade puts another file at one.
+const RULES_EVERY: Duration = Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
     let opts = config::Options::from_env()?;
@@ -151,6 +154,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     store.record_commands = level == Level::Pipes;
     store.runs.piped = Some(piped::Piped::new(opts.output_max));
     let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
+    let rules = Arc::new(Mutex::new(rules::Rules::new(opts.rules.clone())));
     store.runs.mutes = Some(Arc::clone(&mutes));
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
@@ -265,6 +269,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
             mutes: Arc::clone(&mutes),
+            rules: Arc::clone(&rules),
             run_members: store.runs.members(),
             settings: Arc::clone(&settings),
             levels: level_tx,
@@ -359,7 +364,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     )?;
     eprintln!("ttxd: {} terminals to resume", store.bindings());
 
-    Ok(Daemon {
+    let mut daemon = Daemon {
         run: Loop {
             cap,
             store,
@@ -399,7 +404,12 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         told_bytes,
         told_meta,
         storage_told: None,
-    })
+        rules,
+        rules_told: Vec::new(),
+        rules_resolved: Instant::now(),
+    };
+    daemon.resolve_rules(true);
+    Ok(daemon)
 }
 
 /// Raise the soft descriptor limit to the hard one.
@@ -534,6 +544,10 @@ struct Daemon {
     told_meta: u64,
     /// When a storage outage was last told of.
     storage_told: Option<Instant>,
+    /// Root's rules, and what was last told of their paths, and when they were resolved.
+    rules: Arc<Mutex<rules::Rules>>,
+    rules_told: rules::Warnings,
+    rules_resolved: Instant,
 }
 
 impl Daemon {
@@ -985,7 +999,42 @@ impl Daemon {
             }
             self.last_sync = Instant::now();
         }
+        if self.rules_resolved.elapsed() >= RULES_EVERY {
+            self.resolve_rules(false);
+        }
         Ok(())
+    }
+
+    /// Resolve root's rules' paths again and give the kernel what changed (`first`: all of
+    /// it, replacing what an earlier start left pinned). What is wrong with a path is told
+    /// when it changes, not each minute it lasts.
+    fn resolve_rules(&mut self, first: bool) {
+        self.rules_resolved = Instant::now();
+        let mut rules = self
+            .rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rules.rules.is_empty() && !first {
+            return;
+        }
+        let (changed, mut warnings) = rules.resolve();
+        if (changed || first)
+            && let Err(error) = self.run.cap.set_rules(&rules.kernel())
+            && !rules.rules.is_empty()
+        {
+            warnings.push(format!(
+                "root's rules are not applied: the kernel's table of them: {error}"
+            ));
+        }
+        if warnings != self.rules_told {
+            for warning in &warnings {
+                eprintln!("ttxd: {warning}");
+            }
+            if !warnings.is_empty() {
+                self.health.emit("rules", 1, &warnings.join("; "));
+            }
+            self.rules_told = warnings;
+        }
     }
 
     /// Tell of a storage outage when it starts, and again every ten minutes it lasts.

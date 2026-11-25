@@ -17,6 +17,7 @@ use ttx_bpf::Level;
 use crate::retention_policy::{
     self, KIND_AGE_KEYS, KIND_CAP_KEYS, Kind, Policy, RAW_CAP_KEY, TEXT_CAP_KEY,
 };
+use crate::rules::{Rule, RuleFile};
 use crate::{indexer, live, settings};
 
 /// The configuration file read when `--config` names none; it need not exist.
@@ -162,6 +163,8 @@ struct File {
     indexer: IndexerFile,
     #[serde(default)]
     retention: RetentionFile,
+    #[serde(default)]
+    rules: Vec<RuleFile>,
 }
 
 /// The file's `[indexer]` table.
@@ -275,6 +278,8 @@ pub struct Options {
     pub output_max: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
+    /// Root's rules, from the file alone.
+    pub rules: Vec<Rule>,
     /// Print the configuration instead of starting: `Some(annotated)`.
     pub print_only: Option<bool>,
     /// The configuration file read, if one was.
@@ -311,6 +316,16 @@ impl Options {
         };
         let shown = path.as_deref().unwrap_or(default_file).display();
         let file: File = toml::from_str(&text).with_context(|| format!("configuration {shown}"))?;
+        let rules = file
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                rule.clone()
+                    .check()
+                    .map_err(|why| anyhow::anyhow!("rules[{i}] in {shown}: {why}"))
+            })
+            .collect::<anyhow::Result<Vec<Rule>>>()?;
         if file.retention.output_max.is_some_and(|max| max < 2) {
             anyhow::bail!("retention.output_max in {shown}: expected a size of at least 2 bytes");
         }
@@ -429,6 +444,7 @@ impl Options {
                 cli.output_max,
             ),
             retention,
+            rules,
             print_only: cli.print_config.then_some(cli.annotated),
             file: path,
             sources: std::mem::take(s),
@@ -671,7 +687,59 @@ pub(crate) const SETTINGS: &[Setting] = &[
         doc: "How long after its last write a shell segment is kept.",
         example: None,
     },
+    Setting {
+        key: "rules.on",
+        takes: "\"run\" or \"terminal\"",
+        flag: "",
+        doc: "Where the rule applies: commands run without a terminal (run), or observed \
+              terminals (terminal; not a `ttx shell`'s own recording, which its proxy writes).",
+        example: Some("\"run\""),
+    },
+    Setting {
+        key: "rules.program",
+        takes: "a list of absolute paths to program files",
+        flag: "",
+        doc: "The programs it holds, matched by the file the kernel runs (as /proc/<pid>/exe \
+              shows it), never by a process's name, which a process sets itself. Each path is \
+              resolved when the daemon starts and again each minute, so a program an upgrade \
+              replaced is matched too; a path that names no file is warned of and matches \
+              nothing until it does. A script is run by its interpreter: name the \
+              interpreter, which holds everything it runs.",
+        example: Some("[\"/usr/bin/aws\", \"/usr/bin/vault\"]"),
+    },
+    Setting {
+        key: "rules.descendants",
+        takes: "true or false; on = \"run\" only",
+        flag: "",
+        doc: "Hold what the program starts too, and what that starts, from the program's \
+              exec on. Default true. A program held by a run rule that is not itself a \
+              command of a run (started inside one without leading its process group, as in \
+              `sh -c 'aws ... | jq'`) writes as that command, which cannot be told apart: \
+              its output is not kept at all, whichever restriction the rule names.",
+        example: Some("true"),
+    },
+    Setting {
+        key: "rules.no_output",
+        takes: "true or false; on = \"run\" only",
+        flag: "",
+        doc: "Its arguments are recorded; its output is never kept.",
+        example: Some("true"),
+    },
+    Setting {
+        key: "rules.not_searchable",
+        takes: "true or false",
+        flag: "",
+        doc: "Recorded, and never in search or command listings: a run's commands and their \
+              kept output, or what a terminal shows while the program runs there. Not \
+              searchable is not unrecorded: replay and export still show the bytes.",
+        example: Some("true"),
+    },
 ];
+
+/// What the `[[rules]]` tables are for, in the example and the annotated configuration.
+const RULES_DOC: &str = "Root's rules: what is recorded of a program, restricted, never \
+    widened. Read from this file only, when the daemon starts: a change needs a restart. \
+    `ttx rule list` shows them, and which paths match nothing now.";
 
 /// The table a dotted key is in, and its name there.
 fn split(key: &str) -> (&str, &str) {
@@ -755,8 +823,10 @@ impl Options {
             let defaults =
                 defaults.rows(&defaults.retention, None, &retention_policy::Saved::Nothing);
             write(&mut out, &rows, &defaults, Shape::Annotated);
+            write_rules(&mut out, &self.rules, Shape::Annotated);
         } else {
             write(&mut out, &rows, &[], Shape::Plain);
+            write_rules(&mut out, &self.rules, Shape::Plain);
         }
         out
     }
@@ -865,7 +935,71 @@ fn example() -> String {
     let defaults = Options::defaults();
     let rows = defaults.rows(&defaults.retention, None, &retention_policy::Saved::Nothing);
     write(&mut out, &rows, &[], Shape::Example);
+    write_rules(&mut out, &[], Shape::Example);
     out
+}
+
+/// Root's rules in `shape`: those in force, or, where there are none, documented examples
+/// commented out (the example file's are always those).
+fn write_rules(out: &mut String, rules: &[Rule], shape: Shape) {
+    let keys = || SETTINGS.iter().filter(|s| split(s.key).0 == "rules");
+    if shape != Shape::Plain {
+        out.push('\n');
+        comment(out, RULES_DOC);
+        for setting in keys() {
+            out.push_str("#\n");
+            comment(out, &format!("{}: {}", split(setting.key).1, setting.doc));
+            comment(out, &format!("Takes {}.", setting.takes));
+        }
+    }
+    if rules.is_empty() {
+        if shape == Shape::Plain {
+            return;
+        }
+        // An example of each kind, for root to take up.
+        let examples: [&[(&str, &str)]; 2] = [
+            &[
+                ("on", "\"run\""),
+                ("program", "[\"/usr/bin/aws\", \"/usr/bin/vault\"]"),
+                ("descendants", "true"),
+                ("no_output", "true"),
+                ("not_searchable", "true"),
+            ],
+            &[
+                ("on", "\"terminal\""),
+                ("program", "[\"/usr/bin/psql\"]"),
+                ("not_searchable", "true"),
+            ],
+        ];
+        for example in examples {
+            out.push_str("\n# [[rules]]\n");
+            for (key, value) in example {
+                writeln!(out, "# {key} = {value}").expect("write to a string");
+            }
+        }
+        return;
+    }
+    let note = match shape {
+        Shape::Example => "",
+        _ => "  # file",
+    };
+    for rule in rules {
+        let program: Vec<String> = rule
+            .program
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        out.push_str("\n[[rules]]\n");
+        writeln!(out, "on = {}{note}", toml::Value::from(rule.on.name()))
+            .and_then(|()| writeln!(out, "program = {}{note}", toml::Value::from(program)))
+            .expect("write to a string");
+        if rule.on == crate::rules::On::Run {
+            writeln!(out, "descendants = {}{note}", rule.descendants)
+                .and_then(|()| writeln!(out, "no_output = {}{note}", rule.no_output))
+                .expect("write to a string");
+        }
+        writeln!(out, "not_searchable = {}{note}", rule.not_searchable).expect("write to a string");
+    }
 }
 
 /// The tables and keys of the file, in `shape`; `defaults` are the built-in values, which an
@@ -1066,10 +1200,10 @@ mod tests {
         );
         for setting in SETTINGS {
             let (table, name) = split(setting.key);
-            let header = if table.is_empty() {
-                0
-            } else {
-                text.find(&format!("\n[{table}]\n")).expect(setting.key)
+            let header = match table {
+                "" => 0,
+                "rules" => text.find("\n# [[rules]]\n").expect(setting.key),
+                table => text.find(&format!("\n[{table}]\n")).expect(setting.key),
             };
             let after = &text[header..];
             let section = &after[..after[1..].find("\n[").map_or(after.len(), |n| n + 1)];
@@ -1085,9 +1219,10 @@ mod tests {
     #[test]
     fn every_key_the_file_takes_is_a_documented_setting_and_each_is_taken() {
         // What the parser takes, from its own refusal of an unknown key in each table.
-        for (table, _) in TABLES {
+        for table in TABLES.iter().map(|(t, _)| *t).chain(["rules"]) {
             let file = match table {
                 "" => "unknown_key = 1\n".to_owned(),
+                "rules" => "[[rules]]\nunknown_key = 1\n".to_owned(),
                 table => format!("[{table}]\nunknown_key = 1\n"),
             };
             let error = format!("{:#}", parse(&[], &file).err().expect("refused"));
@@ -1102,15 +1237,16 @@ mod tests {
                     "" => field.to_owned(),
                     table => format!("{table}.{field}"),
                 };
-                let is_table = TABLES.iter().any(|(t, _)| *t == key);
+                let is_table = key == "rules" || TABLES.iter().any(|(t, _)| *t == key);
                 assert!(
                     is_table || SETTINGS.iter().any(|s| s.key == key),
                     "{key} is taken but not documented"
                 );
             }
         }
-        // And each documented one, alone in its table, is taken.
-        for setting in SETTINGS {
+        // And each documented one, alone in its table, is taken (a rule's are taken together,
+        // as the example's rules, below).
+        for setting in SETTINGS.iter().filter(|s| split(s.key).0 != "rules") {
             let (table, name) = split(setting.key);
             let value = setting.example.unwrap_or(match setting.takes {
                 SIZE => "\"1G\"",
@@ -1138,6 +1274,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_examples_rules_taken_up_are_rules_and_print_back() {
+        let text = fs::read_to_string(EXAMPLE_PATH).expect("read the example");
+        let rules = &text[text.find("\n# [[rules]]\n").expect("rules")..];
+        let taken: String = rules
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .filter(|line| line.starts_with("[[rules]]") || line.contains(" = "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let opts = parse(&[], &taken).expect("the example's rules");
+        assert_eq!(opts.rules.len(), 2);
+        assert_eq!(
+            opts.rules[0].program,
+            [Path::new("/usr/bin/aws"), Path::new("/usr/bin/vault")]
+        );
+        assert!(opts.rules[0].no_output && opts.rules[0].descendants);
+        assert_eq!(opts.rules[1].on, crate::rules::On::Terminal);
+        // Printed, they read back the same.
+        let data = tempfile::tempdir().expect("store");
+        let store = data.path().to_str().expect("utf-8 path");
+        let printed = parse(&["--data-dir", store], &taken)
+            .expect("options")
+            .print(false);
+        assert!(
+            printed.contains("[[rules]]\non = \"run\"  # file\n"),
+            "{printed}"
+        );
+        assert_eq!(parse(&[], &printed).expect("printed").rules, opts.rules);
+        let error = format!(
+            "{:#}",
+            parse(&[], "[[rules]]\non = \"run\"\nprogram = [\"/a\"]\n")
+                .err()
+                .expect("refused")
+        );
+        assert!(error.contains("rules[0] in "), "{error}");
     }
 
     #[test]

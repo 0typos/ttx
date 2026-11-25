@@ -39,7 +39,9 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Session, Store};
+use cli::{
+    Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Rule, Session, Store,
+};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -179,6 +181,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Capture::Level { level, input } => client::level(level, input),
             Capture::Mute(args) => client::mute(args),
             Capture::Notify => notify::run(),
+        },
+        Command::Rule { command } => match command {
+            Rule::List => client::rules(),
         },
         Command::Store { command } => match command {
             Store::Status { json } => client::storage(json),
