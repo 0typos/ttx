@@ -1050,7 +1050,7 @@ impl Service {
                     require_configured_proxy(proxy, &binary)?;
                     if key != RecordingKey::Owned(owner, id) {
                         return Err(Status::permission_denied(
-                            "the grant is for another recording",
+                            "the token is for another recording",
                         ));
                     }
                     lease = Some(socket);
@@ -1082,7 +1082,7 @@ impl Service {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock
                     )
                 {
-                    return Err(Status::permission_denied("the grant's recording has ended"));
+                    return Err(Status::permission_denied("the token's recording has ended"));
                 }
                 Ok(())
             }));
@@ -1608,10 +1608,10 @@ impl Ttxd for Service {
             )
             .map_err(Status::invalid_argument)?;
         self.audit(
-            "grant",
+            "token",
             uid,
             &format!(
-                "grant {} issued: {} holds {} on proxy {} for {} s, by {}",
+                "token {} issued: {} holds {} on proxy {} for {} s, by {}",
                 g.id, g.principal, g.bits, g.proxy.pid, req.ttl_secs, g.issuer
             ),
         );
@@ -1657,10 +1657,10 @@ impl Ttxd for Service {
             )
             .map_err(Status::invalid_argument)?;
         self.audit(
-            "grant",
+            "token",
             uid,
             &format!(
-                "grant {} narrowed from grant {}: {} holds {} on proxy {} until {}",
+                "token {} narrowed from token {}: {} holds {} on proxy {} until {}",
                 g.id,
                 g.parent.map_or_else(String::new, |p| p.to_string()),
                 g.principal,
@@ -1680,15 +1680,15 @@ impl Ttxd for Service {
     ) -> Result<Response<RevokeGrantReply>, Status> {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
-        let id = id_arg(&request.into_inner().id, "a grant id is 16 bytes")?;
+        let id = id_arg(&request.into_inner().id, "a token id is 16 bytes")?;
         let g = self
             .grants()?
             .revoke(id, uid)
             .map_err(Status::permission_denied)?;
         self.audit(
-            "grant",
+            "token",
             uid,
-            &format!("grant {} revoked ({})", g.id, g.principal),
+            &format!("token {} revoked ({})", g.id, g.principal),
         );
         // The owner's word, by hand, or root's, bars the key there: a key
         // holder of the owner's uid ending its own grant is not.
@@ -1696,7 +1696,7 @@ impl Ttxd for Service {
             let live = Arc::clone(&self.live);
             let by_hand = uid == 0
                 || tokio::task::spawn_blocking(move || {
-                    typed_by_hand(&live, pid, &peer, "grants are revoked").is_ok()
+                    typed_by_hand(&live, pid, &peer, "tokens are revoked").is_ok()
                 })
                 .await
                 .unwrap_or(false);
@@ -1845,7 +1845,7 @@ impl Ttxd for Service {
                             let notice = HealthNotice {
                                 unix_ns: crate::health::unix_ns(),
                                 kind: "lock-preempted".into(),
-                                text: "Your grant can no longer lock after preemption".into(),
+                                text: "Your token can no longer lock after preemption".into(),
                                 ..HealthNotice::default()
                             };
                             if tx.send(Ok(notice)).await.is_err() {
@@ -2012,7 +2012,7 @@ impl Ttxd for Service {
             let (proxy, owner) = granted_proxy(&grants, &req.token, uid, 'l')?;
             if proxy_recording(proxy, owner, &binary, RECORDING_ID)? != id {
                 return Err(Status::permission_denied(
-                    "the grant is for another recording",
+                    "the token is for another recording",
                 ));
             }
             let socket = crate::proxyctl::watch_output(proxy.pid)
@@ -2203,7 +2203,7 @@ impl Ttxd for Service {
                         "lock",
                         uid,
                         &format!(
-                            "{}'s lock on proxy {} preempted by the grant it was narrowed from",
+                            "{}'s lock on proxy {} preempted by the token it was narrowed from",
                             l.principal, proxy.pid
                         ),
                     );
@@ -2713,7 +2713,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         require_root(
             uid,
-            "typing through the daemon is root's; in a ttx shell use `ttx agent submit --raw` with a w grant",
+            "typing through the daemon is root's; in a ttx shell use `ttx agent submit --raw` with a w token",
         )?;
         let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {
@@ -3917,9 +3917,9 @@ fn granted_proxy(
         .map_err(Status::permission_denied)?;
     if grant.any_proxy || !grant.bits.contains(bit) {
         let message = if bit == 'l' {
-            "the grant does not allow live observation"
+            "the token does not allow live observation"
         } else {
-            "the grant does not identify readable history"
+            "the token does not identify readable history"
         };
         return Err(Status::permission_denied(message));
     }
@@ -3971,7 +3971,7 @@ fn require_read_proxy(proxy: crate::grants::Proxy, uid: u32) -> Result<(), Statu
     if crate::live::start_ticks(proxy.pid) != Some(proxy.start)
         || crate::live::uid_of(proxy.pid) != Some(uid)
     {
-        return Err(Status::failed_precondition("the grant's proxy has ended"));
+        return Err(Status::failed_precondition("the token's proxy has ended"));
     }
     Ok(())
 }
@@ -3981,7 +3981,7 @@ fn require_configured_proxy(proxy: crate::grants::Proxy, binary: &Path) -> Resul
     let exe = format!("/proc/{}/exe", proxy.pid);
     if !same_file(Path::new(&exe), binary) {
         return Err(Status::failed_precondition(
-            "the grant's proxy must run the daemon's configured ttx binary",
+            "the token's proxy must run the daemon's configured ttx binary",
         ));
     }
     Ok(())
@@ -4040,12 +4040,14 @@ fn issuer_of(
             own_proxy.unwrap_or(0)
         };
         if target == 0 {
-            return Err(Status::invalid_argument("name the proxy (--proxy PID)"));
+            return Err(Status::invalid_argument(
+                "name the session (--session S) or its proxy (--proxy PID)",
+            ));
         }
         let (proxy, owner) = grant_target(Path::new("/proc"), target, None)?;
         return Ok((proxy, owner, "root".into()));
     }
-    let (own, index) = typed_by_hand(live, pid, peer, "grants are issued")?;
+    let (own, index) = typed_by_hand(live, pid, peer, "tokens are issued")?;
     let target = if wanted != 0 { wanted } else { own };
     let (proxy, owner) = grant_target(Path::new("/proc"), target, Some(uid))?;
     Ok((proxy, owner, format!("uid {uid} on pts{index}")))
@@ -4629,7 +4631,7 @@ mod tests {
             granted_proxy(&grants, &token, uid, 'l')
                 .unwrap_err()
                 .message(),
-            "the grant does not allow live observation"
+            "the token does not allow live observation"
         );
         let (_, observer) = issue("l", proxy);
         assert_eq!(
@@ -4638,7 +4640,7 @@ mod tests {
         );
         assert_eq!(
             read_grant(&grants, &observer, uid).unwrap_err().message(),
-            "the grant does not identify readable history"
+            "the token does not identify readable history"
         );
         let (_, write_only) = issue("x", proxy);
         assert!(read_grant(&grants, &write_only, uid).is_err());

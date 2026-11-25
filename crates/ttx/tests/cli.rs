@@ -317,9 +317,9 @@ fn attach_dispatches_observed_and_granted_requests_to_the_daemon() {
             .env("TTX_SPOOL", dir.path())
             // `--observed` would otherwise ask sudo for its connection.
             .env("TTX_NO_SUDO", "1")
-            .env_remove("TTX_GRANT");
+            .env_remove("TTX_TOKEN");
         if let Some(grant) = grant {
-            command.env("TTX_GRANT", grant);
+            command.env("TTX_TOKEN", grant);
         }
         let out = command.output().expect("run attach");
         assert!(!out.status.success());
@@ -347,7 +347,7 @@ fn browse_requires_both_streams_to_be_terminals() {
         let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
             .arg("browse")
             .env("TTX_SOCKET", dir.path().join("absent.sock"))
-            .env_remove("TTX_GRANT")
+            .env_remove("TTX_TOKEN")
             .stdin(stdin)
             .stdout(stdout)
             .output()

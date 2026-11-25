@@ -164,14 +164,16 @@ one name and allows security-key sign-in. See
 ## Hand a terminal to an agent
 
 Make it a `ttx shell` (`sudo ttx send --wrap pts7` starts one in a running
-terminal), issue a grant from inside it with `ttx grant issue <name>`, and the
-holder types through the shell's own rules with `ttx agent submit`. The shell waits
+terminal), issue a token from inside it with `ttx token issue <name>` (or from
+another of your terminals, `ttx token issue --session NAME <name>`), and the
+holder sets it as `TTX_TOKEN` and types through the shell's own rules with
+`ttx agent submit`. The shell waits
 for the keyboard to fall quiet, refuses while a password is being read, and
-records every line with who sent it. There is deliberately no grant for typing
+records every line with who sent it. There is deliberately no token for typing
 straight into an ordinary terminal.
 
 A service that should keep working on your sessions holds a service key
-(`ttx key create`, typed at your keyboard). It exchanges the key for a grant
+(`ttx key create`, typed at your keyboard). It exchanges the key for a token
 of at most an hour on one session in the key's scope, set in a 0600 file it
 reads as `TTX_KEY_FILE`. Sessions join groups with `ttx shell --group`. See
 [service keys](docs/operator.md#service-keys-and-session-groups).

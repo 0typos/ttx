@@ -1589,7 +1589,7 @@ pub(crate) fn env(id: Id) -> anyhow::Result<Vec<CString>> {
         // children never inherit it. Nor a session's groups: a nested
         // `ttx shell` joins none unless it is told to.
         if k == "TTX_TERMINAL"
-            || k == "TTX_GRANT"
+            || k == "TTX_TOKEN"
             || k == "TTX_KEY"
             || k == ttx_api::proxy::GROUPS_ENV
         {

@@ -23,7 +23,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
-    ("Access", &["agent", "grant", "key", "send"]),
+    ("Access", &["agent", "token", "key", "send"]),
     (
         "Manage",
         &["capture", "store", "index", "dashboard", "debug"],
@@ -176,14 +176,14 @@ pub enum Command {
         #[command(subcommand)]
         command: Agent,
     },
-    /// Issue, list and revoke grants, and lock a terminal under one.
+    /// Issue, list and revoke tokens, and lock a terminal under one.
     #[command(arg_required_else_help = true)]
-    Grant {
-        /// The grant command.
+    Token {
+        /// The token command.
         #[command(subcommand)]
-        command: Grant,
+        command: Token,
     },
-    /// Service keys: a long-lived secret a service exchanges for a grant on a session.
+    /// Service keys: a long-lived secret a service exchanges for a token on a session.
     #[command(arg_required_else_help = true)]
     Key {
         /// The key command.
@@ -258,7 +258,7 @@ impl Command {
     /// Whether this command's daemon connection must be root's: anyone else would
     /// just be refused, so `main` has it made through `sudo ttx __root-relay`
     /// while the rest of the command runs as the user. A command whose answer
-    /// differs for root (a user's own recordings, terminals, index or grants) is
+    /// differs for root (a user's own recordings, terminals, index or tokens) is
     /// run as typed; so are the dashboard's server and its files on disk, which
     /// are root's work as a whole, not one connection.
     pub fn needs_root(&self) -> bool {
@@ -346,9 +346,9 @@ fn group(text: &str) -> Result<String, String> {
 pub enum Agent {
     /// An agent-owned terminal: no shell; `ttx agent run` executes exact argv on it.
     Shell {
-        /// The grant the agent's terminal answers to.
+        /// Issue the agent's terminal a token under this name.
         #[arg(long, value_name = "NAME")]
-        grant: Option<String>,
+        token: Option<String>,
         /// Start it in a group, for service keys (repeatable).
         #[arg(long, value_name = "GROUP", value_parser = group)]
         group: Vec<String>,
@@ -365,30 +365,30 @@ pub enum Agent {
     },
 }
 
-/// The grant commands.
+/// The token commands.
 #[derive(Subcommand, Debug)]
-pub enum Grant {
-    /// Issue a grant from your keyboard; prints the token an agent sets as TTX_GRANT.
+pub enum Token {
+    /// Issue a token from your keyboard; prints the secret an agent sets as TTX_TOKEN.
     Issue(grant::IssueArgs),
-    /// The grants issued, with their state.
+    /// The tokens issued, with their state.
     List,
-    /// Revoke a grant.
+    /// Revoke a token.
     Revoke {
-        /// The grant id.
+        /// The token id.
         id: String,
     },
-    /// With TTX_GRANT set: take or renew the lock on the grant's terminal.
+    /// With TTX_TOKEN set: take or renew the lock on the token's terminal.
     Lock {
         /// How long the lock lasts: 90s, 10m, 1h, or seconds.
         #[arg(long, default_value = "10m", value_parser = grant::ttl)]
         ttl: u32,
     },
-    /// Release TTX_GRANT's lock, or preempt one.
+    /// Release TTX_TOKEN's lock, or preempt one.
     Unlock {
         /// Preempt whatever lock this proxy's terminal has, as its owner or root.
         #[arg(long, value_name = "PID", conflicts_with = "below")]
         proxy: Option<u32>,
-        /// Preempt a lock held by a grant narrowed from TTX_GRANT.
+        /// Preempt a lock held by a token narrowed from TTX_TOKEN.
         #[arg(long)]
         below: bool,
     },
@@ -561,6 +561,8 @@ mod tests {
             &["storage"][..],
             &["untrack", "pts1"],
             &["grant", "--bits", "w", "agent-1"],
+            &["grant", "issue", "agent-1"],
+            &["agent", "shell", "--grant", "a"],
             &["index", "/a"],
             &["dashboard", "--port", "1"],
             &["run", "abc", "--", "true"],
@@ -579,7 +581,7 @@ mod tests {
     fn a_bare_group_shows_its_help() {
         for group in [
             "agent",
-            "grant",
+            "token",
             "capture",
             "store",
             "index",
@@ -727,9 +729,9 @@ mod tests {
 
     #[test]
     fn agent_commands_and_notify_parse_under_their_groups() {
-        let cli = parse(&["agent", "shell", "--grant", "ci", "--group", "prod"]);
+        let cli = parse(&["agent", "shell", "--token", "ci", "--group", "prod"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Shell { grant: Some(g), group } } if g == "ci" && group == &["prod"]),
+            matches!(&cli.command, Command::Agent { command: Agent::Shell { token: Some(g), group } } if g == "ci" && group == &["prod"]),
             "{cli:?}"
         );
         let cli = parse(&["agent", "submit", "--session", "abc", "make", "test"]);
@@ -806,10 +808,10 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_may_be_named_after_a_subcommand() {
-        let cli = parse(&["grant", "issue", "list"]);
+    fn a_token_may_be_named_after_a_subcommand() {
+        let cli = parse(&["token", "issue", "list"]);
         assert!(
-            matches!(&cli.command, Command::Grant { command: Grant::Issue(a) } if a.name == "list"),
+            matches!(&cli.command, Command::Token { command: Token::Issue(a) } if a.name == "list"),
             "{cli:?}"
         );
     }
@@ -1017,10 +1019,10 @@ mod tests {
             &["capture", "pause"],
             &["capture", "resume"],
             &["capture", "notify"],
-            &["agent", "shell", "--grant", "a"],
+            &["agent", "shell", "--token", "a"],
             &["agent", "run", "abc", "--", "true"],
             &["agent", "submit", "abc", "ls"],
-            &["grant", "unlock", "--proxy", "1"],
+            &["token", "unlock", "--proxy", "1"],
             // Mints through sudo, then opens the user's own browser.
             &["dashboard", "code", "--delete", "--control", "pts1"],
             &["debug", "cat", "a.seg"],

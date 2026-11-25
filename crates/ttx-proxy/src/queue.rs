@@ -434,7 +434,7 @@ impl Queue {
         }
         if token.is_empty() {
             return Some(Err(
-                "a grant is required: `ttx grant issue` from the terminal, then TTX_GRANT".into(),
+                "a token is required: `ttx token issue` from the terminal, then TTX_TOKEN".into(),
             ));
         }
         let c = &mut self.conns[i];
@@ -453,11 +453,11 @@ impl Queue {
                     c.grant = Grant::Checking(rx);
                     None
                 }
-                Err(_) => Some(Err("the grant check failed".into())),
+                Err(_) => Some(Err("the token check failed".into())),
             },
             Grant::Held(checked) => {
                 if now_unix_ns() >= checked.expires_unix_ns {
-                    return Some(Err("the grant has expired".into()));
+                    return Some(Err("the token has expired".into()));
                 }
                 c.grant = if now {
                     Grant::Rechecking(spawn_check(&self.verifier, &token, bit))
@@ -473,7 +473,7 @@ impl Queue {
                     c.grant = Grant::Rechecking(rx);
                     None
                 }
-                Err(_) => Some(Err("the grant check failed".into())),
+                Err(_) => Some(Err("the token check failed".into())),
             },
         }
     }
@@ -637,9 +637,9 @@ impl Drop for Queue {
 }
 
 /// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its
-/// first process, `__private`), `ttx
-/// grant ...`, `ttx key ...`, `ttx shell group ...`, `ttx agent shell --grant` (it issues a
-/// grant), `ttx store delete` and
+/// first process, `__private`), `ttx token ...` (and the older `ttx grant ...`, should an
+/// older ttx be installed), `ttx key ...`, `ttx shell group ...`, `ttx agent shell --token`
+/// (it issues a token; `--grant` of an older ttx too), `ttx store delete` and
 /// `prune`, and their old top-level names, however
 /// the line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
@@ -649,14 +649,16 @@ fn is_privacy_command(text: &str) -> bool {
         let then = words.get(at + 2).copied();
         prog == "ttx"
             && match w[1] {
-                "untrack" | "track" | "pause" | "resume" | "private" | "__private" | "grant"
-                | "revoke" | "delete" | "lock" | "unlock" | "key" => true,
+                "untrack" | "track" | "pause" | "resume" | "private" | "__private" | "token"
+                | "grant" | "revoke" | "delete" | "lock" | "unlock" | "key" => true,
                 "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
                 "store" => matches!(then, Some("delete" | "prune")),
                 "shell" => then == Some("group"),
                 "agent" => {
                     then == Some("shell")
-                        && words[at + 3..].iter().any(|w| w.starts_with("--grant"))
+                        && words[at + 3..]
+                            .iter()
+                            .any(|w| w.starts_with("--token") || w.starts_with("--grant"))
                 }
                 _ => false,
             }
@@ -801,10 +803,13 @@ mod tests {
             "ttx capture resume",
             "ttx store delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
             "ttx store prune --older-than 1h --yes",
+            "ttx token issue x",
+            "ttx token unlock --proxy 1",
+            "ttx token issue --session build ci",
             "ttx grant issue x",
-            "ttx grant unlock --proxy 1",
+            "ttx agent shell --token ci",
+            "/usr/bin/ttx agent shell --token=ci",
             "ttx agent shell --grant ci",
-            "/usr/bin/ttx agent shell --grant=ci",
             "ttx key create ci --session x",
             "ttx key approve 01M5TCQPD3NT98JMNFQZ4M7MZT",
             "ttx shell group add build deploy",
@@ -822,7 +827,7 @@ mod tests {
             "ttx capture",
             "ttx capture notify",
             "ttx agent shell",
-            "ttx agent run abc -- ls --grant",
+            "ttx agent run abc -- ls --token",
             "ttx agent submit abc ls",
         ] {
             assert!(!is_privacy_command(t), "{t}");
@@ -958,7 +963,7 @@ mod tests {
         assert_eq!(answer(&mut line, "good"), Ok("uid1/agent".into()));
         line.output(b"\x1b]133;C\x07\x1b]133;A\x07$ \x1b]133;B\x07");
         let refused = answer(&mut line, "stolen").expect_err("a bad grant");
-        assert!(refused.contains("no such grant"), "{refused}");
+        assert!(refused.contains("no such token"), "{refused}");
     }
 
     struct Stub(u64);
@@ -971,7 +976,7 @@ mod tests {
                     expires_unix_ns: self.0,
                 })
             } else {
-                Err("no such grant".into())
+                Err("no such token".into())
             }
         }
     }
@@ -1018,12 +1023,12 @@ mod tests {
     fn a_missing_unknown_or_expired_grant_is_refused_and_recorded() {
         let (req, refused) = exec_with("", u64::MAX);
         assert!(
-            req.is_none() && refused[0].contains("a grant is required"),
+            req.is_none() && refused[0].contains("a token is required"),
             "{refused:?}"
         );
         let (req, refused) = exec_with("bad", u64::MAX);
         assert!(
-            req.is_none() && refused[0].contains("no such grant"),
+            req.is_none() && refused[0].contains("no such token"),
             "{refused:?}"
         );
         // Checked once, then expired by the time it would be used.
@@ -1115,7 +1120,7 @@ mod tests {
         struct Nobody;
         impl Verifier for Nobody {
             fn check(&self, _: &str, _: char) -> Result<Checked, String> {
-                Err("no such grant".into())
+                Err("no such token".into())
             }
         }
         let mut q = Queue::open(&path, std::sync::Arc::new(Nobody)).expect("open");
@@ -1196,7 +1201,7 @@ mod tests {
         assert!(inj.raw && inj.bytes == b"y\r" && inj.principal == "root pid 7 (ttx)");
         // The same request from a local client names no grant, and its principal is not believed.
         let (inj, refused) = sent(b"y\r", false, false);
-        assert!(inj.is_none() && refused[0].contains("grant"), "{refused:?}");
+        assert!(inj.is_none() && refused[0].contains("token"), "{refused:?}");
         assert!(
             refused_vouched(Submit {
                 text: "make".into(),

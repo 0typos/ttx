@@ -18,7 +18,7 @@ fn submit(runtime: &std::path::Path, d: &common::Daemon, args: &[&str]) -> std::
         .args(args)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("TTX_SOCKET", &d.socket)
-        .env("TTX_GRANT", &d.token)
+        .env("TTX_TOKEN", &d.token)
         .output()
         .expect("run ttx agent submit")
 }

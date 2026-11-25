@@ -2,8 +2,8 @@
 //! desktop, through `notify-send` (libnotify's command), or on stderr where
 //! there is none. Meant to run as a user service (`systemctl --user`), so
 //! the root daemon never touches a user's session bus. Reconnects when the
-//! daemon goes, and says so once. With TTX_GRANT, also report whether
-//! preemption has barred that grant from taking another lock.
+//! daemon goes, and says so once. With TTX_TOKEN, also report whether
+//! preemption has barred that token from taking another lock.
 
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
@@ -65,7 +65,7 @@ pub(crate) fn spool_health_text(failing: bool) -> &'static str {
 /// Build the desktop notification command without exposing a grant.
 fn notification(title: &str, text: &str) -> Command {
     let mut cmd = Command::new("notify-send");
-    cmd.env_remove("TTX_GRANT")
+    cmd.env_remove("TTX_TOKEN")
         .env_remove("TTX_KEY")
         .env_remove("TTX_KEY_FILE")
         .args(["--app-name=ttx", "--urgency=critical", title, text]);

@@ -668,7 +668,7 @@ mod label_tests {
             "MYSQL_PWD",
             "GH_PAT",
             "SSH_KEY",
-            "TTX_GRANT",
+            "TTX_TOKEN",
             "SENTRY_DSN",
             "SLACK_WEBHOOK_URL",
             "DOCKER_AUTH_CONFIG",

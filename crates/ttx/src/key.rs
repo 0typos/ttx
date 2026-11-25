@@ -2,7 +2,7 @@
 //! session groups"): the owner makes, widens and revokes them and decides
 //! requests, typed at their own `ttx shell` (or root, naming the owner);
 //! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx agent submit --session`
-//! and `ttx agent watch` exchange it for a grant on the session they name.
+//! and `ttx agent watch` exchange it for a token on the session they name.
 //!
 //!   ttx key create NAME [--session S[:bits]]... [--group G[:bits]]... [--follow]
 //!       [--bits x] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
@@ -79,7 +79,7 @@ pub enum Key {
         #[command(flatten)]
         scope: ScopeArgs,
     },
-    /// Revoke a key, ending every grant it was exchanged for.
+    /// Revoke a key, ending every token it was exchanged for.
     Revoke {
         /// The key's name.
         name: String,
@@ -138,7 +138,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
         }
         Key::Revoke { name, uid } => {
             let key = call(async move |mut c| c.revoke_key(RevokeKeyRequest { name, uid }).await)?;
-            eprintln!("ttx: key {} revoked; its grants ended", key.name);
+            eprintln!("ttx: key {} revoked; its tokens ended", key.name);
             Ok(())
         }
         Key::List => {

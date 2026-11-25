@@ -15,7 +15,7 @@ pub struct SubmitArgs {
     /// How long to wait for the prompt to be clear, in seconds.
     #[arg(long, value_name = "SECS")]
     pub wait: Option<f64>,
-    /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the grant's w bit).
+    /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the token's w bit).
     #[arg(long)]
     pub raw: bool,
     /// With a service key (TTX_KEY_FILE or TTX_KEY): the session to type into, by id;

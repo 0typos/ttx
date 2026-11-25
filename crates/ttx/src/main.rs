@@ -39,7 +39,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Session, Store};
+use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Index, Raw, Session, Store, Token};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -145,9 +145,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Browse => browse::run(),
         Command::Replay(args) => replay::replay(args),
         Command::Agent { command } => match command {
-            Agent::Shell { grant, group } => {
+            Agent::Shell { token, group } => {
                 start_in(&group);
-                std::process::exit(agent::run(grant.as_deref())?)
+                std::process::exit(agent::run(token.as_deref())?)
             }
             Agent::Run(args) => std::process::exit(submit::run(args)?),
             Agent::Submit(args) => submit::submit(args),
@@ -162,12 +162,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             }
         },
         Command::Key { command } => key::run(command),
-        Command::Grant { command } => match command {
-            Grant::Issue(issue) => grant::grant(issue),
-            Grant::List => grant::grants(),
-            Grant::Revoke { id } => grant::revoke(&id),
-            Grant::Lock { ttl } => grant::lock(ttl),
-            Grant::Unlock { proxy, below } => grant::unlock(proxy, below),
+        Command::Token { command } => match command {
+            Token::Issue(issue) => grant::grant(issue),
+            Token::List => grant::grants(),
+            Token::Revoke { id } => grant::revoke(&id),
+            Token::Lock { ttl } => grant::lock(ttl),
+            Token::Unlock { proxy, below } => grant::unlock(proxy, below),
         },
         Command::Capture { command } => match command {
             Capture::Track(args) => client::set_tracking(Change::Track, 0, &args.words),

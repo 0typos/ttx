@@ -660,7 +660,7 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
             "human",
         ])
         .env("TTX_SOCKET", &d.socket)
-        .env("TTX_GRANT", &d.token)
+        .env("TTX_TOKEN", &d.token)
         .env("XDG_RUNTIME_DIR", &runtime)
         .stdout(Stdio::piped())
         .spawn()

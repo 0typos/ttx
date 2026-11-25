@@ -521,8 +521,8 @@ the shell's pty and records it whether or not a terminal is attached, so:
   types only when it handed the proxy its own controlling terminal, and not
   from an agent's terminal (`ttx agent shell`, or a terminal one started, or
   under a proxy the registry does not know): an agent types into your session
-  through the queue with a grant, and its `ttx attach` only watches. What the
-  typing terminal sends counts as your keyboard, for `ttx grant issue`,
+  through the queue with a token, and its `ttx attach` only watches. What the
+  typing terminal sends counts as your keyboard, for `ttx token issue`,
   deletion, history search and the other commands that must be typed by hand,
   only when the proxy has checked for itself that the client is yours, is the
   process that connected (pinned by its pidfd, start time and executable, no
@@ -596,10 +596,11 @@ took over kernel programs pinned by an earlier start, and from the moment
 it loses track of process events until it is restarted.
 
 To hand a terminal to an agent or another user, make it a `ttx shell`
-and grant that: `sudo ttx send --wrap pts7` starts one in the terminal's
-shell, and a grant issued for it (`ttx grant issue`, typed there, or by root
-with `--proxy`) lets its holder type through the shell's own rules with
-`ttx agent submit`. There is no grant for typing straight into an ordinary
+issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's
+shell, and a token issued for it (`ttx token issue`, typed there; or
+`ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
+root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
+through the shell's own rules with `ttx agent submit`. There is no token for typing straight into an ordinary
 terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
 
@@ -796,7 +797,7 @@ The store index refreshes a fraction of a second after a terminal speaks, and at
 least once a minute. A busy store is indexed in larger passes, each
 followed by a rest ten times its length, so indexing stays near a tenth
 of one core. Use `target/release/ttx index commands --store`
-for recent derived commands. With `TTX_GRANT` set, both use the grant's
+for recent derived commands. With `TTX_TOKEN` set, both use the token's
 `r` permission and cover its owned recording.
 
 Search emits a JSON array by default for both `--store` and local indexes.
@@ -891,7 +892,7 @@ and resume in the same scope. With no cursor the stream starts at the
 current head. If the cursor expires or your recording access changes,
 get a fresh checkpoint first, refresh your view from command history,
 then consume notices buffered since that checkpoint or resume from it.
-The stream follows index refreshes. Read grants limit it to the granted
+The stream follows index refreshes. Read tokens limit it to the granted
 recording.
 
 Metadata filters combine with each other and with recording and input
@@ -960,16 +961,16 @@ Record whether finding, correcting, and undoing the boundary felt natural.
 
 ### Service keys and session groups
 
-A grant lasts at most a day and is issued for one terminal at a time. A
+A token lasts at most a day and is issued for one terminal at a time. A
 service that should keep working on your sessions (a CI runner, a deploy
 bot) holds a service key instead: a long-lived secret it exchanges, one
-session at a time, for an ordinary grant of at most an hour. The key gives
-nothing by itself. Every line still goes through the grant, the session's
+session at a time, for an ordinary token of at most an hour. The key gives
+nothing by itself. Every line still goes through the token, the session's
 proxy, its line-clear check, locks, and its refusal of privacy commands
 and control characters.
 
 Put sessions in groups when you start them, then make a key from your own
-keyboard, typed at a `ttx shell` like `ttx grant issue`:
+keyboard, typed at a `ttx shell` like `ttx token issue`:
 
 ```sh
 ttx shell --name build --group ci        # later sessions can join too
@@ -1011,14 +1012,14 @@ TTX_KEY_FILE=... ttx agent watch SESSION_ID
 
 `TTX_KEY` holding the secret works too, and `ttx shell` keeps it out of the
 shell it starts. A holder of another uid cannot reach the session's queue
-socket, so the daemon passes the line, with the grant, to the session's
-proxy, which checks it as it would any client's. The grant's token stays in
-the daemon. A key's grants never go to `ttx send` or to the daemon's typing
+socket, so the daemon passes the line, with the token, to the session's
+proxy, which checks it as it would any client's. The token's secret stays in
+the daemon. A key's tokens never go to `ttx send` or to the daemon's typing
 into observed terminals.
 
-Each line, or watch, uses the grant the key last got for that session (and
+Each line, or watch, uses the token the key last got for that session (and
 `x` or `r`) again while it has a minute left, and the key is exchanged
-anew after that, about once an hour. A key has at most eight live grants at
+anew after that, about once an hour. A key has at most eight live tokens at
 once; one the owner revokes frees its place. At most four relayed lines
 wait for a clear prompt at once per holder uid, and 32 in all. More are
 refused at once: send them again later.
@@ -1027,18 +1028,18 @@ refused at once: send them again later.
 their names), groups, expiry, holder, creator and recent uses: when, the
 holder's uid and pid, the executable it ran (from `/proc`, not the name a
 process gives itself), session and bits. Only the key's owner and root see
-them. The host log marks every exchange, as it marks grant issues. That
+them. The host log marks every exchange, as it marks token issues. That
 mark is the audit record. The list of recent uses is a convenience, saved
 at most once a minute.
 
-`ttx key revoke NAME` ends the key and every grant it was exchanged for at
-once. Preempting a key grant's lock (`ttx grant unlock --proxy`), or revoking
-the grant by hand or as root, bars that key from that session until you add
+`ttx key revoke NAME` ends the key and every token it was exchanged for at
+once. Preempting a key token's lock (`ttx token unlock --proxy`), or revoking
+the token by hand or as root, bars that key from that session until you add
 the session back with `ttx key add NAME --session S`. The bar also reaches
-the key's other grants on that session: a preemption stops all of them from
+the key's other tokens on that session: a preemption stops all of them from
 locking, and a revocation ends all of them. A barred key is not exchanged
-there and its last grant there is not used again. A holder of another uid
-cannot revoke its grants at all. A holder of your uid can, and doing so
+there and its last token there is not used again. A holder of another uid
+cannot revoke its tokens at all. A holder of your uid can, and doing so
 does not bar the key.
 
 A key made with `--may-request` lets its holder ask for one exchange
@@ -1048,7 +1049,7 @@ sequences or invisible characters, and at most three requests wait at a
 time. `ttx key requests` lists them, with each session's name and owner from
 the daemon's records rather than from the holder. `ttx key approve ID` or
 `ttx key deny ID`, typed by hand, decides one. An approval allows one
-exchange for that key, session and bits within a day, and the grant it
+exchange for that key, session and bits within a day, and the token it
 gives serves the holder's later lines there for its life (an hour at most).
 It never widens the key. A request for, or an approval on, a session the
 key is barred from is refused.
@@ -1057,8 +1058,8 @@ What this protects against, in plain words:
 
 - **A leaked key file** gives its thief nothing unless the thief runs as
   the holder uid. Even then it reaches only the key's sessions, for an
-  hour at a time and up to eight grants at once. It cannot use up your own
-  grants. Revoke the key, and every grant from it ends.
+  hour at a time and up to eight tokens at once. It cannot use up your own
+  tokens. Revoke the key, and every token from it ends.
 - **An agent or script running as you** cannot make, widen or approve a
   key, because each of those needs a `ttx` typed at your keyboard. It also
   cannot add a session to a followed group by starting a `ttx shell
@@ -1071,7 +1072,7 @@ What this protects against, in plain words:
   is used once and lapses after a day.
 - **Not covered:** a root compromise; a holder's own machine account, if it
   is compromised, getting what the key gives; anything a submitted line does
-  once the shell runs it. A key gives what an `x` grant gives, for longer.
+  once the shell runs it. A key gives what an `x` token gives, for longer.
 
 Keys, their revocation records and requests are kept in `keys.pb` in the
 store and survive reboots. A change that cannot be written is refused. A
@@ -1085,7 +1086,7 @@ are kept by the session's proxy.
 
 ### Follow live output
 
-A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
+A live `l` token authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal output as it arrives. Use `ttx replay` to play what
 was recorded, and export for an asciicast.
 
@@ -1109,8 +1110,8 @@ exits before confirming completion, the daemon issues a health notice and
 whole-recording exports show an interruption marker. The retention sweep
 checks for exits when a watch is unavailable.
 
-Run `ttx capture notify` for capture-health notices. With a live `TTX_GRANT` set, it
-also reports when preemption bars that grant from taking another lock.
+Run `ttx capture notify` for capture-health notices. With a live `TTX_TOKEN` set, it
+also reports when preemption bars that token from taking another lock.
 
 `ttxd` creates its store with mode `0700`. An existing `--data-dir` must be
 owned by root and accessible only to root before `ttxd` starts.

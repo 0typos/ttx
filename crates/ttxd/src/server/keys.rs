@@ -414,14 +414,14 @@ impl Service {
             "key",
             uid,
             &format!(
-                "{} revoked by {by}; {} grants ended",
+                "{} revoked by {by}; {} tokens ended",
                 describe(&key),
                 ended.len()
             ),
         );
         if let Some(why) = unsaved {
             return Err(Status::internal(format!(
-                "the key is revoked and its grants ended, but {why}: a daemon restart would bring \
+                "the key is revoked and its tokens ended, but {why}: a daemon restart would bring \
                  it back; revoke it again once the store is writable"
             )));
         }
@@ -508,7 +508,7 @@ impl Service {
                 "key",
                 uid,
                 &format!(
-                    "key {} (uid {owner}) exchanged by uid {uid} pid {pid} ({exe}) for grant {}: \
+                    "key {} (uid {owner}) exchanged by uid {uid} pid {pid} ({exe}) for token {}: \
                      {} on session {id}, proxy {}{}",
                     ex.name,
                     out.grant.id,
@@ -747,7 +747,7 @@ impl Service {
             "key",
             uid,
             &format!(
-                "key {} barred from session {}; {ended} more of its grants there {}",
+                "key {} barred from session {}; {ended} more of its tokens there {}",
                 link.key,
                 link.session,
                 if revoke {

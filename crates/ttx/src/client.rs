@@ -358,11 +358,11 @@ pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
 
 /// The optional bearer grant. A malformed value must not broaden the request.
 pub(crate) fn optional_grant() -> anyhow::Result<Option<String>> {
-    std::env::var_os("TTX_GRANT")
+    std::env::var_os("TTX_TOKEN")
         .map(|token| {
             token
                 .into_string()
-                .map_err(|_| anyhow::anyhow!("TTX_GRANT is not valid UTF-8"))
+                .map_err(|_| anyhow::anyhow!("TTX_TOKEN is not valid UTF-8"))
         })
         .transpose()
 }

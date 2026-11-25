@@ -775,7 +775,7 @@ fn scope_bits(key: &KeyInfo, session: &Session, joined: &[String]) -> String {
 }
 
 /// Why a barred session is refused, and how it is cleared.
-pub(crate) const BARRED: &str = "a grant from this key on that session was preempted or revoked: its owner \
+pub(crate) const BARRED: &str = "a token from this key on that session was preempted or revoked: its owner \
                       clears that with `ttx key add NAME --session S`";
 
 fn barred(key: &KeyInfo, session: Id) -> bool {

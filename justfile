@@ -64,7 +64,7 @@ root-smoke:
     sudo chgrp root "$run"
     chmod 0710 "$run"
     export TTX_SOCKET="$run/ttxd.sock"
-    unset TTX_SPOOL TTX_GRANT
+    unset TTX_SPOOL TTX_TOKEN
     sudo sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$run/ttxd.pid" \
         env TTX_SOCKET="$TTX_SOCKET" "$bin/ttxd" --data-dir "$run/store" \
         --no-pin --level pipes --raw-cap 64M >"$run/ttxd.log" 2>&1 &

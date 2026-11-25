@@ -1,12 +1,14 @@
-//! Grants from the command line, and the daemon-backed check a proxy runs
-//! before it types or runs anything for a holder (decision 19).
+//! Tokens from the command line, and the daemon-backed check a proxy runs
+//! before it types or runs anything for a holder (decision 19). A token is
+//! what the code, the API and the decisions call a grant: the user-facing
+//! name changed, the internal one did not.
 //!
-//!   ttx grant issue [--bits x] [--ttl 1h] [--proxy PID] <name>
-//!   ttx grant issue --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_GRANT)
-//!   ttx grant list
-//!   ttx grant revoke <grant id>
-//!   ttx grant lock [--ttl 10m]     (with TTX_GRANT: hold the terminal's x)
-//!   ttx grant unlock [--proxy PID] (release it; with --proxy, preempt as owner)
+//!   ttx token issue [--bits x] [--ttl 1h] [--proxy PID] <name>
+//!   ttx token issue --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_TOKEN)
+//!   ttx token list
+//!   ttx token revoke <token id>
+//!   ttx token lock [--ttl 10m]     (with TTX_TOKEN: hold the terminal's x)
+//!   ttx token unlock [--proxy PID] (release it; with --proxy, preempt as owner)
 
 use std::time::Duration;
 
@@ -45,7 +47,7 @@ impl Verifier for Daemon {
                 expires_unix_ns: r.expires_unix_ns,
             }),
             Ok(Err(why)) => Err(why),
-            Err(e) => Err(format!("no daemon to check the grant: {e:#}")),
+            Err(e) => Err(format!("no daemon to check the token: {e:#}")),
         }
     }
 }
@@ -72,10 +74,10 @@ pub fn issue(
     })
 }
 
-/// `ttx grant issue`'s arguments, also the old `ttx grant NAME` form's.
+/// `ttx token issue`'s arguments.
 #[derive(clap::Args, Debug)]
 pub struct IssueArgs {
-    /// Narrow the grant in TTX_GRANT instead: same terminal, fewer bits, less time.
+    /// Narrow the token in TTX_TOKEN instead: same terminal, fewer bits, less time.
     #[arg(long)]
     pub from_env: bool,
     /// What the holder may do: x (submit and run), w (raw input).
@@ -91,8 +93,8 @@ pub struct IssueArgs {
     pub name: String,
 }
 
-/// `ttx grant issue`: prints the grant's id, its principal, and the token
-/// to set as TTX_GRANT for the holder.
+/// `ttx token issue`: prints the token's id, its principal, and the secret
+/// to set as TTX_TOKEN for the holder.
 pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
     let IssueArgs {
         from_env,
@@ -101,9 +103,9 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
         proxy,
         name,
     } = args;
-    refuse_terminal("export TTX_GRANT=$(ttx grant issue ...)")?;
+    refuse_terminal("export TTX_TOKEN=$(ttx token issue ...)")?;
     let parent = if from_env {
-        anyhow::ensure!(proxy == 0, "a narrowed grant keeps its parent's terminal");
+        anyhow::ensure!(proxy == 0, "a narrowed token keeps its parent's terminal");
         Some(token()?)
     } else {
         None
@@ -135,13 +137,13 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
     // The lifetime granted, which a narrowing may have cut to its parent's.
     let left = g.expires_unix_ns.saturating_sub(crate::now_unix_ns()) / 1_000_000_000;
     eprintln!(
-        "ttx: grant {} for {}: {} on proxy {} for {left} s",
+        "ttx: token {} for {}: {} on proxy {} for {left} s",
         id(&g.id),
         g.principal,
         g.bits,
         g.proxy_pid
     );
-    // The token alone on stdout, so `export TTX_GRANT=$(ttx grant issue ...)`.
+    // The secret alone on stdout, so `export TTX_TOKEN=$(ttx token issue ...)`.
     println!("{}", g.token);
     Ok(())
 }
@@ -159,7 +161,7 @@ pub(crate) fn refuse_terminal(instead: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx grant list`: the grants issued, with their state.
+/// `ttx token list`: the tokens issued, with their state.
 pub fn grants() -> anyhow::Result<()> {
     let list = with_daemon(async |mut c| {
         let r = c
@@ -187,7 +189,7 @@ pub fn grants() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx grant revoke <grant id>`.
+/// `ttx token revoke <token id>`.
 pub fn revoke(grant: &str) -> anyhow::Result<()> {
     let grant: Id = grant
         .parse()
@@ -200,12 +202,12 @@ pub fn revoke(grant: &str) -> anyhow::Result<()> {
         .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
         Ok(())
     })?;
-    eprintln!("ttx: grant {grant} revoked");
+    eprintln!("ttx: token {grant} revoked");
     Ok(())
 }
 
-/// `ttx grant lock [--ttl 10m]`: take or renew the lock, for `ttl`
-/// seconds, on the terminal the grant in `TTX_GRANT` is for.
+/// `ttx token lock [--ttl 10m]`: take or renew the lock, for `ttl`
+/// seconds, on the terminal the token in `TTX_TOKEN` is for.
 pub fn lock(ttl: u32) -> anyhow::Result<()> {
     let token = token()?;
     let l = with_daemon(async move |mut c| {
@@ -227,9 +229,9 @@ pub fn lock(ttl: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ttx grant unlock`: release the lock `TTX_GRANT` holds; with `proxy`,
+/// `ttx token unlock`: release the lock `TTX_TOKEN` holds; with `proxy`,
 /// preempt whatever lock that terminal has (its owner, typed by hand, or
-/// root); with `below`, one held by a grant narrowed from TTX_GRANT.
+/// root); with `below`, one held by a token narrowed from TTX_TOKEN.
 pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
     match (proxy, below) {
         (None, false) => {
@@ -246,7 +248,7 @@ pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
                 if released {
                     "lock released"
                 } else {
-                    "this grant held no lock"
+                    "this token held no lock"
                 }
             );
         }
@@ -270,7 +272,7 @@ pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
                 );
             }
         }
-        // By trust: TTX_GRANT's holder over a grant narrowed from it.
+        // By trust: TTX_TOKEN's holder over a token narrowed from it.
         (None, true) => {
             let token = token()?;
             let l = with_daemon(async move |mut c| {
@@ -296,10 +298,10 @@ pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The grant, from the environment only: an argument would be
+/// The token, from the environment only: an argument would be
 /// world-readable and recorded.
 fn token() -> anyhow::Result<String> {
-    std::env::var("TTX_GRANT").context("set TTX_GRANT to the grant `ttx grant issue` gave you")
+    std::env::var("TTX_TOKEN").context("set TTX_TOKEN to the token `ttx token issue` gave you")
 }
 
 fn id(b: &[u8]) -> String {

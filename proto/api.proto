@@ -1,5 +1,9 @@
 // ttxd's control API, version 1, served over a Unix socket: the live
 // picture of terminals and processes, tracking changes, and grants.
+//
+// A grant here is what `ttx` calls a token (`ttx token`, TTX_TOKEN): the
+// messages, fields and RPCs keep the name grant so that a client and a daemon
+// of either name still speak to each other; only the words users read changed.
 syntax = "proto3";
 
 package ttx.api.v1;
