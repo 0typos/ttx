@@ -677,10 +677,32 @@ is the last timestamp in the matched chunk, as a decimal string of Unix nanoseco
 has status `expired` when raw bytes have expired. Use `--pretty` for labeled
 sections with color on terminals. Set `NO_COLOR` to disable color. A local
 replay command containing `<dir>` uses that placeholder for the spool directory.
+For a store hit, `--pretty` and `ttx browse` show the command that plays from the hit,
+`ttx replay <recording key> --segment FIRST[..LAST] --from OFFSET`; the JSON
+`replay.command` is the same selection as a `ttx store export --store` to a file,
+which needs no terminal.
+
+`ttx replay <recording key>` plays the whole recording in your terminal, with
+the recorded timing. It plays the asciicast `ttx store export --store` writes,
+under the same permissions, and takes the same `--segment`, `--from` and
+`--command` selectors. `--speed 2` plays twice as fast; `--max-idle SECS`
+(default 2) shortens longer pauses. While it plays, space pauses and resumes,
+→ skips the current pause, and q, Ctrl-C, SIGTERM or SIGHUP quits. Whenever it
+stops it leaves the alternate screen if the recording is on it, sends a soft
+reset (DECSTR: attributes, scroll region, cursor-key and keypad modes), turns
+autowrap on, shows the cursor, turns off mouse reporting (modes 1000, 1002, 1003, 1005, 1006 and
+1015), bracketed paste and focus reporting, sets the kitty keyboard flags and
+modifyOtherKeys back to none, restores the default cursor shape and ASCII as
+the G0 character set, and discards terminal input not yet read. The recording
+is played without its queries (device attributes and status, mode, setting and
+window reports, colour and other OSC queries, DCS and APC strings, ENQ) and
+without OSC 52 clipboard writes, so the terminal does not answer into your
+input or change your clipboard. A recording made at another size is played as
+it is, after a one-line note. Replay refuses when its output is not a terminal.
 
 Use `ttx store export --store <recording key> > recording.cast` to export
-the whole recording with the same permissions. Play either with
-`asciinema play recording.cast`.
+the whole recording with the same permissions, and play it with
+`asciinema play recording.cast` or render it with agg.
 
 Type `ttx browse` from a managed shell to explore the daemon store with the
 same access rules as `ttx search --store`. Use `1` for sessions, `2` for command
@@ -718,8 +740,8 @@ To play one command's recorded output, take its recording key and command ID
 from the command list or detail view.
 
 ```sh
-ttx store export --store "$key" --command "$command_id" > command.cast &&
-  asciinema play command.cast
+ttx replay "$key" --command "$command_id"
+ttx store export --store "$key" --command "$command_id" > command.cast
 ```
 
 Command export needs retained raw output and recorded start and end bounds.
@@ -810,7 +832,8 @@ Record whether finding, correcting, and undoing the boundary felt natural.
 ### Follow live output
 
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
-Attach shows new terminal output as it arrives. Use export for an asciicast.
+Attach shows new terminal output as it arrives. Use `ttx replay` to play what
+was recorded, and export for an asciicast.
 
 For a shell opened in an ordinary terminal, run `sudo ttx list --tree` to find its
 recording ID. From a separate terminal, run `sudo ttx attach --observed

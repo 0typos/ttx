@@ -272,7 +272,10 @@ pub(crate) struct SearchResult {
 /// An available replay or an explicit expiry marker.
 enum SearchReplay {
     Available {
+        /// The command a script can run: an export, which writes to any output.
         command: String,
+        /// What a person types instead, where it differs: `ttx replay` needs a terminal.
+        play: Option<String>,
         offset: u64,
         segment: Option<String>,
     },
@@ -302,6 +305,7 @@ impl From<Hit> for SearchResult {
             };
             SearchReplay::Available {
                 command,
+                play: None,
                 offset,
                 segment: Some(segment),
             }
@@ -335,17 +339,28 @@ impl From<StoreHit> for SearchResult {
             Some(SearchReplay::Expired)
         } else {
             h.offset.and_then(|offset| {
-                let command = if h.replay_via_store && let Some(segment) = &selection {
+                let (command, play) = if h.replay_via_store
+                    && let Some(segment) = &selection
+                {
                     let recording = shell_quote(&h.recording);
-                    format!("ttx store export --store {recording} --segment {segment} --from {offset} > recording.cast")
+                    let selector = format!("{recording} --segment {segment} --from {offset}");
+                    (
+                        format!("ttx store export --store {selector} > recording.cast"),
+                        Some(format!("ttx replay {selector}")),
+                    )
                 } else if !h.replay_path.is_empty() {
                     let path = shell_quote(&h.replay_path);
                     let sudo = if h.replay_requires_root { "sudo " } else { "" };
-                    format!("{sudo}ttx debug cat --from {offset} {path}")
+                    (format!("{sudo}ttx debug cat --from {offset} {path}"), None)
                 } else {
                     return None;
                 };
-                Some(SearchReplay::Available { command, offset, segment: selection })
+                Some(SearchReplay::Available {
+                    command,
+                    play,
+                    offset,
+                    segment: selection,
+                })
             })
         };
         Self {
@@ -365,7 +380,9 @@ impl SearchResult {
     /// Show the same replay instruction in the browse view and CLI.
     pub(crate) fn replay_hint(&self) -> Option<&str> {
         match &self.replay {
-            Some(SearchReplay::Available { command, .. }) => Some(command),
+            Some(SearchReplay::Available { command, play, .. }) => {
+                Some(play.as_deref().unwrap_or(command))
+            }
             Some(SearchReplay::Expired) => Some("Raw output has expired."),
             None => None,
         }
@@ -378,6 +395,7 @@ impl SearchResult {
                 command,
                 offset,
                 segment,
+                ..
             }) => json!({
                 "status": "available", "command": command, "offset": offset, "segment": segment,
             }),
@@ -435,7 +453,7 @@ impl SearchResult {
 }
 
 /// Quote recording names and paths embedded in replay commands.
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
@@ -1962,7 +1980,16 @@ mod tests {
         let replay = &SearchResult::from(hit.clone()).json()["replay"];
         assert_eq!(replay["segment"], range);
         assert_eq!(replay["offset"], 42);
-        assert!(replay["command"].as_str().unwrap().contains("--from 42"));
+        assert_eq!(
+            replay["command"],
+            format!(
+                "ttx store export --store '{first}' --segment {range} --from 42 > recording.cast"
+            )
+        );
+        assert_eq!(
+            SearchResult::from(hit.clone()).replay_hint(),
+            Some(format!("ttx replay '{first}' --segment {range} --from 42").as_str())
+        );
 
         let expired = SearchResult::from(StoreHit {
             raw_expired: true,
@@ -1992,7 +2019,7 @@ mod tests {
         let remote = SearchResult::from(hit.clone());
         assert_eq!(
             remote.replay_hint(),
-            Some(format!("ttx store export --store 'user'\\''s terminal' --segment {segment} --from 7 > recording.cast").as_str())
+            Some(format!("ttx replay 'user'\\''s terminal' --segment {segment} --from 7").as_str())
         );
         assert_eq!(remote.json()["replay"]["segment"], segment.to_string());
         assert_eq!(remote.directory.as_deref(), Some("/srv/project"));

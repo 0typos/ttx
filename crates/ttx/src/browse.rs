@@ -513,7 +513,7 @@ impl Browser {
             lines.push((METADATA, "\nReplay recording".into()));
             lines.push((
                 TEXT,
-                format!("ttx store export --store {key} > recording.cast"),
+                format!("ttx replay {}", crate::ingest::shell_quote(key)),
             ));
         }
         lines
@@ -871,6 +871,11 @@ mod tests {
             rows: Rows::Sessions(vec!["one".into(), "two".into(), "three".into()]),
             selected: 0,
         });
+        assert!(
+            browser
+                .preview()
+                .contains(&(TEXT, "ttx replay 'one'".into()))
+        );
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(browser.key(key(KeyCode::PageUp)).unwrap());
         assert_eq!(browser.screen.selected, 0);
