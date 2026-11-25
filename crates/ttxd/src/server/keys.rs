@@ -185,7 +185,7 @@ impl Service {
         (uid, pid): (u32, u32),
         peer: PeerPin,
         named: Option<u32>,
-        entries: Vec<KeyScope>,
+        (name, mut entries): (String, Vec<KeyScope>),
         bits: String,
         what: &'static str,
     ) -> Result<(u32, String, Scope), Status> {
@@ -194,10 +194,13 @@ impl Service {
         let keys = Arc::clone(&self.keys);
         tokio::task::spawn_blocking(move || {
             let (owner, by) = owner_of(&live, uid, pid, &peer, named, what)?;
-            let joined = keys
-                .lock()
-                .map_err(|_| Status::internal("keys poisoned"))?
-                .joined(owner);
+            let joined = {
+                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                // A group the key has, named again without bits, gives its
+                // members now what it gives already.
+                keys.fill_group_bits(owner, &name, &mut entries);
+                keys.joined(owner)
+            };
             Ok((
                 owner,
                 by,
@@ -220,7 +223,14 @@ impl Service {
             req.bits.clone()
         };
         let (owner, by, (sessions, groups)) = self
-            .key_change(uid, peer, req.uid, req.scope, bits, "keys are made")
+            .key_change(
+                uid,
+                peer,
+                req.uid,
+                (req.name.clone(), req.scope),
+                bits,
+                "keys are made",
+            )
             .await?;
         let uid = uid.0;
         let new = NewKey {
@@ -260,7 +270,7 @@ impl Service {
                 uid,
                 peer,
                 req.uid,
-                req.scope,
+                (req.name.clone(), req.scope),
                 // No bits: what the key gives there already (`x` if new).
                 String::new(),
                 "keys are widened",

@@ -522,6 +522,28 @@ impl Keys {
         })
     }
 
+    /// Fill the bits of group entries that name none with what `owner`'s
+    /// live key `name` gives that group already, so `ttx key add K --group G`
+    /// captures G's members at G's bits, not `x`.
+    pub fn fill_group_bits(&self, owner: u32, name: &str, entries: &mut [KeyScope]) {
+        let Some(key) = self
+            .keys
+            .iter()
+            .map(|(_, k)| k)
+            .find(|k| k.owner_uid == owner && k.name == name && !k.revoked)
+        else {
+            return;
+        };
+        for e in entries
+            .iter_mut()
+            .filter(|e| e.session.is_empty() && e.bits.is_empty())
+        {
+            if let Some(g) = key.groups.iter().find(|g| g.group == e.group) {
+                e.bits.clone_from(&g.bits);
+            }
+        }
+    }
+
     /// Groups `owner`'s sessions joined by hand since the daemon started, by session.
     pub fn joined(&self, owner: u32) -> HashMap<Id, Vec<String>> {
         self.joined
@@ -912,6 +934,40 @@ mod tests {
         k.add(OWNER, "ci", vec![(new.id, String::new())], Vec::new(), NOW)
             .expect("add a session");
         assert_eq!(bits(&k, &secret, &new), Ok("x".into()), "a new one: x");
+    }
+
+    #[test]
+    fn a_group_added_again_without_bits_captures_its_members_at_the_groups_bits() {
+        let mut k = Keys::default();
+        k.create(new_key("ci", &[], &[("ci", "r")]), NOW)
+            .expect("create");
+        let mut entries = vec![
+            KeyScope {
+                group: "ci".into(),
+                ..KeyScope::default()
+            },
+            KeyScope {
+                group: "new".into(),
+                ..KeyScope::default()
+            },
+        ];
+        k.fill_group_bits(OWNER + 1, "ci", &mut entries);
+        assert_eq!(entries[0].bits, "", "another owner's key of that name");
+        k.fill_group_bits(OWNER, "ci", &mut entries);
+        assert_eq!(
+            (entries[0].bits.as_str(), entries[1].bits.as_str()),
+            ("r", "")
+        );
+        // As the server then passes them: the members at `r`, the new group at `x`.
+        let member = session(false, &[]);
+        let sessions = vec![(member.id, entries[0].bits.clone())];
+        let groups = entries
+            .iter()
+            .map(|e| (e.group.clone(), e.bits.clone()))
+            .collect();
+        let key = k.add(OWNER, "ci", sessions, groups, NOW).expect("add");
+        assert_eq!(key.sessions[0].bits, "r");
+        assert_eq!(key.groups[1].bits, "x");
     }
 
     #[test]
