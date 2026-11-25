@@ -148,7 +148,8 @@ pub enum Command {
         /// Only watch the session: nothing typed here reaches it.
         #[arg(long, conflicts_with = "observed")]
         view: bool,
-        /// The session's name or id, or a recording id.
+        /// The session's name, id or the start of its id (6 characters at least), or a
+        /// recording id.
         #[arg(value_name = "ID|NAME")]
         recording: String,
     },
@@ -300,12 +301,22 @@ pub enum Session {
         /// Every field as JSON, for scripts.
         #[arg(short, long)]
         json: bool,
+        /// Only the sessions in this group.
+        #[arg(long, value_name = "GROUP", value_parser = group)]
+        group: Option<String>,
     },
-    /// End a running shell as closing its terminal would, and say how it exited.
+    /// End running shells as closing their terminals would, and say how each exited.
     Stop {
-        /// The session's name or recording id.
-        #[arg(value_name = "ID|NAME")]
-        target: String,
+        /// The session's name, id or the start of its id; `@GROUP` for every session in a
+        /// group, listed and asked first.
+        #[arg(value_name = "ID|NAME|@GROUP", required_unless_present = "group")]
+        target: Option<String>,
+        /// Every session in this group, as `@GROUP`.
+        #[arg(long, value_name = "GROUP", value_parser = group, conflicts_with = "target")]
+        group: Option<String>,
+        /// Stop a group's sessions without asking.
+        #[arg(short, long)]
+        yes: bool,
         /// Kill it if it is still running 5 s after the hangup.
         #[arg(long)]
         force: bool,
@@ -359,8 +370,8 @@ pub enum Agent {
     Submit(submit::SubmitArgs),
     /// With a service key (TTX_KEY_FILE or TTX_KEY): follow a session's output as it runs.
     Watch {
-        /// The session's id.
-        #[arg(value_name = "ID")]
+        /// The session's id; its name or the start of its id where it is yours to see.
+        #[arg(value_name = "ID|NAME")]
         session: String,
     },
 }
@@ -820,6 +831,22 @@ mod tests {
     }
 
     #[test]
+    fn a_token_is_issued_for_a_session_by_name_or_a_proxy_but_not_both() {
+        let cli = parse(&["token", "issue", "--session", "build", "ci"]);
+        assert!(
+            matches!(&cli.command, Command::Token { command: Token::Issue(a) } if a.session.as_deref() == Some("build") && a.proxy == 0 && a.name == "ci"),
+            "{cli:?}"
+        );
+        for line in [
+            &["token", "issue", "--session", "build", "--proxy", "1", "ci"][..],
+            &["token", "issue", "--session", "build", "--from-env", "ci"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
     fn a_token_may_be_named_after_a_subcommand() {
         let cli = parse(&["token", "issue", "list"]);
         assert!(
@@ -851,12 +878,27 @@ mod tests {
     fn shell_list_and_stop_are_ttxs_unless_after_a_separator_or_an_option() {
         let cli = parse(&["shell", "list", "--json"]);
         assert!(
-            matches!(&cli.command, Command::Shell { session: Some(Session::List { json: true }), command, .. } if command.is_empty()),
+            matches!(&cli.command, Command::Shell { session: Some(Session::List { json: true, group: None }), command, .. } if command.is_empty()),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "list", "--group", "ci"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::List { group: Some(g), .. }), .. } if g == "ci"),
             "{cli:?}"
         );
         let cli = parse(&["shell", "stop", "--force", "--now", "build"]);
         assert!(
-            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target, force: true, now: true }), .. } if target == "build"),
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target: Some(target), force: true, now: true, yes: false, group: None }), .. } if target == "build"),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "stop", "--group", "ci", "--yes"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target: None, group: Some(g), yes: true, .. }), .. } if g == "ci"),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "stop", "@ci"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target: Some(t), .. }), .. } if t == "@ci"),
             "{cli:?}"
         );
         for line in [
@@ -882,6 +924,9 @@ mod tests {
         for line in [
             &["shell", "stop", "--now", "build"][..],
             &["shell", "stop"],
+            &["shell", "stop", "build", "--group", "ci"],
+            &["shell", "stop", "--group", "Bad"],
+            &["shell", "list", "--group", "a,b"],
             &["shell", "--name", "two words"],
             &["shell", "--label", "x"],
         ] {

@@ -672,6 +672,15 @@ impl Keys {
             .collect()
     }
 
+    /// Every join by hand: `uid`'s sessions' (every user's for root), with their owner.
+    pub fn joins(&self, uid: u32) -> Vec<(u32, Id, Vec<String>)> {
+        self.joined
+            .iter()
+            .filter(|((owner, _), _)| uid == 0 || *owner == uid)
+            .map(|((owner, id), groups)| (*owner, *id, groups.clone()))
+            .collect()
+    }
+
     /// `owner`'s running session joined `group` by its owner's hand, or root's.
     pub fn join(&mut self, owner: u32, session: Id, group: &str) -> Result<(), String> {
         if !ttx_api::group_name(group) {
@@ -1182,6 +1191,16 @@ mod tests {
             .is_err(),
             "never w"
         );
+    }
+
+    #[test]
+    fn joins_are_listed_to_their_owner_and_root_alone() {
+        let mut k = Keys::default();
+        let (mine, theirs) = (session(false, &[]), session(false, &[]));
+        k.join(OWNER, mine.id, "ci").expect("join");
+        k.join(OWNER + 1, theirs.id, "ci").expect("join");
+        assert_eq!(k.joins(OWNER), [(OWNER, mine.id, vec!["ci".to_owned()])]);
+        assert_eq!(k.joins(0).len(), 2);
     }
 
     #[test]

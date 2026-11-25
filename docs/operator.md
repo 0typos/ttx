@@ -486,6 +486,24 @@ read from `/run/user/*/ttx/sessions` and `/tmp/ttx-*/sessions`, and root
 with CAP_KILL may stop any of them: the owner is the file's, and a session
 counts only while its proxy runs as that owner.
 
+Every command that takes a running session (`ttx attach`, `ttx shell stop`,
+`ttx shell group add`, `ttx token issue --session`, `ttx agent submit` and
+`watch --session`, `ttx key create`, `add` and `request --session`) names it
+the same way: by its name, its recording id, or the start of its id, six
+characters at least and in either case, that no other session's id shares.
+A name or a whole id is matched first, so a session's name keeps working
+when another's id happens to start with it. When a name or a start matches
+more than one session (root sees every user's, so two users' `build`), the
+command is refused and lists each, with its owner; give the whole id. A key's
+holder of another uid cannot see the owner's sessions and gives the whole id.
+
+`ttx shell list --group ci` shows only the sessions in group `ci` (started
+in it with `--group`, or joined by `ttx shell group add`; the JSON lists the
+groups each started in). `ttx shell stop @ci`, or `--group ci`, stops each of
+them: it lists them and asks first, at a terminal, and elsewhere stops
+nothing without `--yes`. Groups joined by hand are known only to the daemon:
+without it, `@ci` matches the groups sessions started in, and says so.
+
 #### Detach and attach
 
 `ttx shell [--name NAME] [CMD]` at a terminal starts its proxy as a process of its own (its own

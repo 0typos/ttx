@@ -10,7 +10,8 @@ use ttx_api::v1::{
     AddSessionGroupReply, AddSessionGroupRequest, AddToKeyRequest, CreateKeyReply,
     CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, ExtendKeyRequest,
     KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope, KeySession, KeyUse, ListKeyRequestsReply,
-    ListKeysReply, ListKeysRequest, RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest,
+    ListKeysReply, ListKeysRequest, ListSessionGroupsReply, ListSessionGroupsRequest,
+    RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest, SessionGroups,
 };
 
 /// A key's scope from a request.
@@ -896,6 +897,24 @@ impl Service {
             &format!("session {id} joined group {} by hand", req.group),
         );
         Ok(Response::new(AddSessionGroupReply {}))
+    }
+
+    pub(super) async fn list_session_groups_rpc(
+        &self,
+        request: Request<ListSessionGroupsRequest>,
+    ) -> Result<Response<ListSessionGroupsReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        let sessions = self
+            .keys()?
+            .joins(uid)
+            .into_iter()
+            .map(|(owner_uid, id, groups)| SessionGroups {
+                session: id.to_bytes().to_vec(),
+                owner_uid,
+                groups,
+            })
+            .collect();
+        Ok(Response::new(ListSessionGroupsReply { sessions }))
     }
 
     /// A request as shown: its session named from the daemon's own labels.

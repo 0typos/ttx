@@ -290,8 +290,9 @@ impl Control {
 }
 
 /// The groups `ttx shell --group` passed this proxy: valid names only, at
-/// most [`ttx_api::MAX_GROUPS`], comma-separated.
-fn start_groups() -> String {
+/// most [`ttx_api::MAX_GROUPS`], comma-separated. Its registry entry says the
+/// same, so `ttx shell stop @G` finds what the daemon is told.
+pub fn start_groups() -> String {
     let named = std::env::var(ttx_api::proxy::GROUPS_ENV).unwrap_or_default();
     let mut groups: Vec<&str> = named
         .split(',')

@@ -88,7 +88,9 @@ ttx shell --name release-night
 ```
 
 `ttx shell list` shows your running shells, and `ttx shell stop release-night`
-ends one from any terminal as closing its own would.
+ends one from any terminal as closing its own would; `ttx shell stop @ci` ends
+every session in group `ci`, once you confirm. A session is named by its name,
+its id, or the start of its id (six characters or more), in every command.
 
 The session outlives its terminal, one terminal per session as in tmux but without
 panes: Ctrl-] d detaches (closing the window does too), the shell keeps running and

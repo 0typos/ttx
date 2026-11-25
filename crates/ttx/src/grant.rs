@@ -3,7 +3,7 @@
 //! what the code, the API and the decisions call a grant: the user-facing
 //! name changed, the internal one did not.
 //!
-//!   ttx token issue [--bits x] [--ttl 1h] [--proxy PID] <name>
+//!   ttx token issue [--bits x] [--ttl 1h] [--session S | --proxy PID] <name>
 //!   ttx token issue --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_TOKEN)
 //!   ttx token list
 //!   ttx token revoke <token id>
@@ -86,7 +86,11 @@ pub struct IssueArgs {
     /// How long it lasts: 90s, 10m, 1h, or seconds.
     #[arg(long, default_value = "1h", value_parser = ttl)]
     pub ttl: u32,
-    /// The proxy whose terminal it is for (default: your own terminal's).
+    /// The session it is for, by name, id or the start of its id (default: your own
+    /// terminal's); typed by hand at another of your `ttx shell`s.
+    #[arg(long, value_name = "ID|NAME", conflicts_with_all = ["proxy", "from_env"])]
+    pub session: Option<String>,
+    /// The proxy whose terminal it is for, by pid (--session names it instead).
     #[arg(long, value_name = "PID", default_value_t = 0)]
     pub proxy: u32,
     /// The holder's name.
@@ -100,10 +104,17 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
         from_env,
         bits,
         ttl,
+        session,
         proxy,
         name,
     } = args;
     refuse_terminal("export TTX_TOKEN=$(ttx token issue ...)")?;
+    // shortcut: the pid is read from the registry and the daemon checks it is the
+    // owner's proxy, not that it is still this session's; pass the id through if that bites.
+    let proxy = match session {
+        Some(s) => crate::session::require(&s)?.entry.proxy_pid,
+        None => proxy,
+    };
     let parent = if from_env {
         anyhow::ensure!(proxy == 0, "a narrowed token keeps its parent's terminal");
         Some(token()?)

@@ -1530,6 +1530,13 @@ impl Ttxd for Service {
         self.revoke_key_rpc(request).await
     }
 
+    async fn list_session_groups(
+        &self,
+        request: Request<ttx_api::v1::ListSessionGroupsRequest>,
+    ) -> Result<Response<ttx_api::v1::ListSessionGroupsReply>, Status> {
+        self.list_session_groups_rpc(request).await
+    }
+
     async fn extend_key(
         &self,
         request: Request<ttx_api::v1::ExtendKeyRequest>,

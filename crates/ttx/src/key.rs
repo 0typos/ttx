@@ -30,7 +30,8 @@ use crate::client::{clean, with_daemon};
 /// What a key covers, as given to `create` and `add`.
 #[derive(clap::Args, Debug)]
 pub struct ScopeArgs {
-    /// A running session by id or name, with the bits it gives there (r, x).
+    /// A running session by name, id or the start of its id, with the bits it gives there
+    /// (r, x).
     #[arg(long, value_name = "S[:BITS]")]
     pub session: Vec<String>,
     /// A group's running members now, by id, with the bits (and with --follow, later ones);
@@ -198,7 +199,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             reason,
         } => {
             let key = secret()?.context("set TTX_KEY_FILE (or TTX_KEY) to the key")?;
-            let session = session_id(&session)?;
+            let session = crate::session::id_of(&session)?;
             let r = call(async move |mut c| {
                 c.request_key_access(KeyAccessRequest {
                     key,
@@ -326,7 +327,7 @@ fn decide(request: &str, approve: bool) -> anyhow::Result<()> {
 
 /// `ttx shell group add SESSION GROUP`.
 pub fn join(session: &str, group: String) -> anyhow::Result<()> {
-    let id = session_id(session)?;
+    let id = crate::session::id_of(session)?;
     call(async move |mut c| {
         c.add_session_group(AddSessionGroupRequest {
             session: id.to_bytes().to_vec(),
@@ -338,13 +339,14 @@ pub fn join(session: &str, group: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A grant on `session` for the key in TTX_KEY_FILE or TTX_KEY, with
-/// `bits` (empty: all the key gives there); `None` without a key set.
-pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
+/// The session `session` names, and a token on it for the key in TTX_KEY_FILE
+/// or TTX_KEY, with `bits` (empty: all the key gives there); `None` without a
+/// key set.
+pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)>> {
     let Some(key) = secret()? else {
         return Ok(None);
     };
-    let session = session_id(session)?;
+    let session = crate::session::id_of(session)?;
     let bits = bits.to_owned();
     let g = call(async move |mut c| {
         c.exchange_key(ExchangeKeyRequest {
@@ -354,7 +356,7 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
         })
         .await
     })?;
-    Ok(Some(g.token))
+    Ok(Some((session, g.token)))
 }
 
 /// `ttx agent submit --session S`: the daemon exchanges the key (or uses
@@ -364,7 +366,7 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
 pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<()> {
     let key =
         secret()?.context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
-    let session = session_id(session)?;
+    let session = crate::session::id_of(session)?;
     let r = call(async move |mut c| {
         c.relay_submit(RelaySubmitRequest {
             key,
@@ -398,27 +400,13 @@ fn secret() -> anyhow::Result<Option<String>> {
         .transpose()
 }
 
-/// A session by id, or by name among the sessions this user may see.
-fn session_id(session: &str) -> anyhow::Result<Id> {
-    if let Ok(id) = session.parse::<Id>() {
-        return Ok(id);
-    }
-    let found = crate::session::find(session)?
-        .with_context(|| format!("no running session {session}: give its id"))?;
-    found
-        .entry
-        .id
-        .parse()
-        .map_err(|e| anyhow::anyhow!("{}: {e:?}", found.entry.id))
-}
-
 /// `--session S[:bits]` and `--group G[:bits]` as scope entries.
 fn entries(scope: ScopeArgs) -> anyhow::Result<(Vec<KeyScope>, Option<u32>)> {
     let mut out = Vec::new();
     for s in &scope.session {
         let (name, bits) = s.split_once(':').unwrap_or((s, ""));
         out.push(KeyScope {
-            session: session_id(name)?.to_bytes().to_vec(),
+            session: crate::session::id_of(name)?.to_bytes().to_vec(),
             bits: bits.into(),
             ..KeyScope::default()
         });

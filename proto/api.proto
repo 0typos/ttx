@@ -141,6 +141,11 @@ service Ttxd {
   // `ttx shell group add`: a running session joins a group, by its owner
   // typed by hand, or root; until the daemon restarts or the session ends.
   rpc AddSessionGroup(AddSessionGroupRequest) returns (AddSessionGroupReply);
+  // The groups running sessions joined by hand since the daemon started:
+  // the caller's own sessions', every user's for root. `ttx shell stop @G`
+  // and `ttx shell list --group G` add them to the groups a session's
+  // registry entry says it started in.
+  rpc ListSessionGroups(ListSessionGroupsRequest) returns (ListSessionGroupsReply);
 }
 
 // One entry of a key's scope: a session by id, or a group by name, and the
@@ -309,6 +314,18 @@ message AddSessionGroupRequest {
 }
 
 message AddSessionGroupReply {}
+
+message ListSessionGroupsRequest {}
+
+message SessionGroups {
+  bytes session = 1;
+  uint32 owner_uid = 2;
+  repeated string groups = 3;
+}
+
+message ListSessionGroupsReply {
+  repeated SessionGroups sessions = 1;
+}
 
 // ttxd's own: its service keys, kept across restarts and reboots (hashes
 // only), with revoked ones, and the requests made of them.

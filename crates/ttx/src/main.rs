@@ -78,13 +78,26 @@ fn main() -> anyhow::Result<()> {
 fn dispatch(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Shell {
-            session: Some(Session::List { json }),
+            session: Some(Session::List { json, group }),
             ..
-        } => session::list(json),
+        } => session::list(json, group.as_deref()),
         Command::Shell {
-            session: Some(Session::Stop { target, force, now }),
+            session:
+                Some(Session::Stop {
+                    target,
+                    group,
+                    yes,
+                    force,
+                    now,
+                }),
             ..
-        } => session::stop(&target, force, now),
+        } => {
+            // clap requires one of the two.
+            let target = target
+                .or(group.map(|g| format!("@{g}")))
+                .unwrap_or_default();
+            session::stop(&target, force, now, yes)
+        }
         Command::Shell {
             session: Some(Session::Group(cli::Group::Add { session, group })),
             ..
@@ -152,12 +165,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Agent::Run(args) => std::process::exit(submit::run(args)?),
             Agent::Submit(args) => submit::submit(args),
             Agent::Watch { session } => {
-                let token = key::exchange(&session, "r")?.context(
+                let (id, token) = key::exchange(&session, "r")?.context(
                     "`ttx agent watch` exchanges a service key: set TTX_KEY_FILE (or TTX_KEY)",
                 )?;
-                let id = session
-                    .parse::<ttx_id::Id>()
-                    .map_err(|e| anyhow::anyhow!("{session}: {e:?}"))?;
                 attach::attach_granted(id, token)
             }
         },

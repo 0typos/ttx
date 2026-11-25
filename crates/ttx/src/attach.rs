@@ -17,7 +17,7 @@ use ttx_log::{Index, ReadError, Reader};
 /// root), else a recording, watched.
 pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     let mut id = target.to_owned();
-    if !observed && let Some(live) = crate::session::find(target)? {
+    if !observed && let Some(live) = crate::session::resolve(target)? {
         if live.entry.detachable {
             std::process::exit(crate::detach::attach(&live, view)?);
         }
