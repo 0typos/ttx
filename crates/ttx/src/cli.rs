@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::{client, dashboard, export, grant, ingest, submit};
 
@@ -15,6 +15,55 @@ pub struct Cli {
     /// The command to run.
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// The top-level commands under the heading `ttx --help` lists each by: what a person
+/// does with them, not how they are built.
+const HEADINGS: [(&str, &[&str]); 5] = [
+    ("Start a terminal", &["shell", "exec", "private"]),
+    ("See what is running", &["list", "tree", "attach"]),
+    ("Find history", &["search", "browse"]),
+    ("Agents and access", &["agent", "grant", "send"]),
+    (
+        "Administer",
+        &["capture", "store", "index", "dashboard", "debug"],
+    ),
+];
+
+impl Cli {
+    /// Parse a command line as [`Parser::parse_from`] does, with the help grouped.
+    pub fn parse_grouped(args: Vec<std::ffi::OsString>) -> Cli {
+        let matches = Self::grouped().get_matches_from(args);
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+    }
+
+    /// The command tree with its top-level commands listed under [`HEADINGS`]: clap lists
+    /// subcommands under one heading only, so the listing is written into the template.
+    pub fn grouped() -> clap::Command {
+        let cmd = Cli::command();
+        let width = HEADINGS
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .map(|name| name.len())
+            .max()
+            .unwrap_or(0);
+        let mut listing = String::new();
+        for (heading, names) in HEADINGS {
+            listing += &format!("{heading}:\n");
+            for name in names {
+                let about = cmd
+                    .find_subcommand(name)
+                    .and_then(clap::Command::get_about)
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                listing += &format!("  {name:<width$}  {about}\n");
+            }
+            listing += "\n";
+        }
+        cmd.help_template(format!(
+            "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{listing}Options:\n{{options}}{{after-help}}"
+        ))
+    }
 }
 
 /// Every top-level command.
@@ -679,5 +728,36 @@ mod tests {
             matches!(&cli.command, Command::Send(a) if a.wait.is_none() && a.words == ["pts1", "--wait", "3", "x"]),
             "{cli:?}"
         );
+    }
+    #[test]
+    fn the_help_lists_every_command_under_exactly_one_heading() {
+        let cmd = Cli::command();
+        let mut listed: Vec<&str> = HEADINGS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        listed.sort_unstable();
+        let mut visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        visible.sort_unstable();
+        assert_eq!(
+            listed, visible,
+            "a command missing from, or twice in, the headings"
+        );
+        // A brace in an about would be read as a template placeholder.
+        assert!(
+            cmd.get_subcommands()
+                .all(|s| s.get_about().is_none_or(|a| !a.to_string().contains('{')))
+        );
+        let help = Cli::grouped().render_help().to_string();
+        for (heading, names) in HEADINGS {
+            assert!(help.contains(&format!("{heading}:")), "{help}");
+            for name in names {
+                assert!(help.contains(&format!("  {name} ")), "{name} in {help}");
+            }
+        }
     }
 }

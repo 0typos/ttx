@@ -32,7 +32,6 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use clap::Parser;
 use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Store};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
@@ -52,7 +51,7 @@ fn main() -> anyhow::Result<()> {
             "this is a private terminal: leave it to start a recorded or another private one"
         );
     }
-    let command = Cli::parse_from(args).command;
+    let command = Cli::parse_grouped(args).command;
     if command.needs_root() {
         relay::enable();
     }
