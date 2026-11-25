@@ -67,6 +67,8 @@ pub struct NewKey {
     pub sessions: Vec<(Id, String)>,
     pub groups: Vec<(String, String)>,
     pub follow: bool,
+    /// The bits for entries that name none, kept for `ttx key add`.
+    pub bits: String,
     pub ttl_secs: u64,
     pub holder: u32,
     pub may_request: bool,
@@ -248,6 +250,9 @@ impl Keys {
         if new.follow && new.groups.is_empty() {
             return Err("--follow follows a group: name one".into());
         }
+        if new.bits.is_empty() || !new.bits.chars().all(|b| BITS.contains(b)) {
+            return Err(format!("a key gives some of {BITS:?} (never w)"));
+        }
         let live = |k: &KeyInfo| k.owner_uid == new.owner && !k.revoked && now < k.expires_unix_ns;
         if self.keys.iter().any(|(_, k)| live(k) && k.name == new.name) {
             return Err(format!("you have a key named {} already", new.name));
@@ -271,6 +276,7 @@ impl Keys {
             created_by: new.created_by,
             created_unix_ns: now,
             may_request: new.may_request,
+            bits: canonical(&new.bits),
             ..KeyInfo::default()
         };
         widen(&mut key, new.sessions, new.groups)?;
@@ -309,6 +315,37 @@ impl Keys {
             widen(key, sessions, groups)?;
             Ok(key.clone())
         })
+    }
+
+    /// Move `owner`'s live key `name` to expire `ttl_secs` from now, earlier
+    /// or later; says whether that is earlier. Brought earlier, the tokens
+    /// it was given are forgotten here and are the caller's to end, so none
+    /// outlives it.
+    pub fn extend(
+        &mut self,
+        owner: u32,
+        name: &str,
+        ttl_secs: u64,
+        now: u64,
+    ) -> Result<(KeyInfo, bool), String> {
+        if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
+            return Err(format!(
+                "a key lives 1 s to {} days from now",
+                MAX_TTL_SECS / 86_400
+            ));
+        }
+        let (key, earlier) = self.saved(|k| {
+            let key = k.live_mut(owner, name, now)?;
+            let until = now.saturating_add(ttl_secs.saturating_mul(NS));
+            let earlier = until < key.expires_unix_ns;
+            key.expires_unix_ns = until;
+            Ok((key.clone(), earlier))
+        })?;
+        if earlier {
+            self.tokens
+                .retain(|(k, _, _), _| k.to_bytes() != key.id.as_slice());
+        }
+        Ok((key, earlier))
     }
 
     /// Revoke `owner`'s key `name`: at once, in memory, whether or not that
@@ -578,22 +615,41 @@ impl Keys {
         })
     }
 
-    /// Fill the bits of group entries that name none with what `owner`'s
-    /// live key `name` gives that group already, so `ttx key add K --group G`
-    /// captures G's members at G's bits, not `x`.
-    pub fn fill_group_bits(&self, owner: u32, name: &str, entries: &mut [KeyScope], now: u64) {
+    /// Fill the bits of `ttx key add`'s entries that name none: a group or
+    /// session `owner`'s live key `name` names already keeps what it gives
+    /// there (so `--group G` captures G's members at G's bits); anything new
+    /// gets `bits` when given, else the bits the key was made with (`x` for a
+    /// key older than those), never more.
+    pub fn fill_bits(
+        &self,
+        owner: u32,
+        name: &str,
+        entries: &mut [KeyScope],
+        bits: &str,
+        now: u64,
+    ) {
         let Some(key) = self.keys.iter().map(|(_, k)| k).find(|k| {
             k.owner_uid == owner && k.name == name && !k.revoked && now < k.expires_unix_ns
         }) else {
             return;
         };
-        for e in entries
-            .iter_mut()
-            .filter(|e| e.session.is_empty() && e.bits.is_empty())
-        {
-            if let Some(g) = key.groups.iter().find(|g| g.group == e.group) {
-                e.bits.clone_from(&g.bits);
-            }
+        let default = [bits, &key.bits, "x"]
+            .into_iter()
+            .find(|b| !b.is_empty())
+            .unwrap_or("x");
+        for e in entries.iter_mut().filter(|e| e.bits.is_empty()) {
+            let held = if e.session.is_empty() {
+                key.groups
+                    .iter()
+                    .find(|g| g.group == e.group)
+                    .map(|g| &g.bits)
+            } else {
+                key.sessions
+                    .iter()
+                    .find(|s| s.id == e.session)
+                    .map(|s| &s.bits)
+            };
+            e.bits = held.map_or(default, String::as_str).to_owned();
         }
     }
 
@@ -850,6 +906,7 @@ mod tests {
                 .map(|(g, b)| ((*g).into(), (*b).into()))
                 .collect(),
             follow: false,
+            bits: "x".into(),
             ttl_secs: 30 * 86_400,
             holder: OWNER,
             may_request: false,
@@ -1043,19 +1100,20 @@ mod tests {
                 ..KeyScope::default()
             },
         ];
-        k.fill_group_bits(OWNER + 1, "ci", &mut entries, NOW);
+        k.fill_bits(OWNER + 1, "ci", &mut entries, "", NOW);
         assert_eq!(entries[0].bits, "", "another owner's key of that name");
         // An expired key of that name gives nothing either.
         let mut expired = Keys::default();
         let mut old = new_key("ci", &[], &[("ci", "rx")]);
         old.ttl_secs = 1;
         expired.create(old, NOW).expect("create");
-        expired.fill_group_bits(OWNER, "ci", &mut entries, NOW + 2 * NS);
+        expired.fill_bits(OWNER, "ci", &mut entries, "", NOW + 2 * NS);
         assert_eq!(entries[0].bits, "", "expired");
-        k.fill_group_bits(OWNER, "ci", &mut entries, NOW);
+        k.fill_bits(OWNER, "ci", &mut entries, "", NOW);
         assert_eq!(
             (entries[0].bits.as_str(), entries[1].bits.as_str()),
-            ("r", "")
+            ("r", "x"),
+            "the group's own bits; a new group the key's"
         );
         // As the server then passes them: the members at `r`, the new group at `x`.
         let member = session(false, &[]);
@@ -1067,6 +1125,85 @@ mod tests {
         let key = k.add(OWNER, "ci", sessions, groups, &[], NOW).expect("add");
         assert_eq!(key.sessions[0].bits, "r");
         assert_eq!(key.groups[1].bits, "x");
+    }
+
+    #[test]
+    fn an_entry_added_without_bits_gets_the_keys_own_bits_and_never_more() {
+        let mut k = Keys::default();
+        let (old, new) = (session(false, &[]), session(false, &[]));
+        let mut made = new_key("ci", &[(old.id, "x")], &[]);
+        made.bits = "r".into();
+        let (key, _) = k.create(made, NOW).expect("create");
+        assert_eq!(key.bits, "r");
+        let entry = |s: &Session| KeyScope {
+            session: s.id.to_bytes().to_vec(),
+            ..KeyScope::default()
+        };
+        let group = KeyScope {
+            group: "ci".into(),
+            ..KeyScope::default()
+        };
+        let mut entries = vec![entry(&old), entry(&new), group.clone()];
+        k.fill_bits(OWNER, "ci", &mut entries, "", NOW);
+        let filled: Vec<&str> = entries.iter().map(|e| e.bits.as_str()).collect();
+        assert_eq!(
+            filled,
+            ["x", "r", "r"],
+            "kept where named; else the key's r, not x"
+        );
+        // `--bits` given to the add is for what is new only.
+        let mut entries = vec![entry(&old), group];
+        k.fill_bits(OWNER, "ci", &mut entries, "rx", NOW);
+        let filled: Vec<&str> = entries.iter().map(|e| e.bits.as_str()).collect();
+        assert_eq!(filled, ["x", "rx"]);
+        // A key made before its bits were kept gives x, as it did.
+        k.keys[0].1.bits.clear();
+        let mut entries = vec![entry(&new)];
+        k.fill_bits(OWNER, "ci", &mut entries, "", NOW);
+        assert_eq!(entries[0].bits, "x");
+        assert!(
+            k.create(
+                NewKey {
+                    bits: "w".into(),
+                    ..new_key("raw", &[(new.id, "")], &[])
+                },
+                NOW
+            )
+            .is_err(),
+            "never w"
+        );
+    }
+
+    #[test]
+    fn a_key_is_extended_from_now_within_a_year_and_only_while_it_lives() {
+        let mut k = Keys::default();
+        let s = session(false, &[]);
+        let (_, secret) = k
+            .create(new_key("ci", &[(s.id, "x")], &[]), NOW)
+            .expect("create");
+        let (key, earlier) = k.extend(OWNER, "ci", 90 * 86_400, NOW).expect("longer");
+        assert!(!earlier);
+        assert_eq!(key.expires_unix_ns, NOW + 90 * 86_400 * NS);
+        assert_eq!(key.sessions.len(), 1, "the scope unchanged");
+        k.cache(id_of(&key.id), s.id, "x", "tok".into());
+        let (key, earlier) = k.extend(OWNER, "ci", 60, NOW).expect("shorter");
+        assert!(earlier && key.expires_unix_ns == NOW + 60 * NS);
+        assert!(
+            k.cached(id_of(&key.id), s.id, "x").is_none(),
+            "no token given again past the new end"
+        );
+        assert!(k.extend(OWNER, "ci", 0, NOW).is_err(), "now is not a life");
+        assert!(k.extend(OWNER, "ci", MAX_TTL_SECS + 1, NOW).is_err());
+        assert!(k.extend(OWNER + 1, "ci", 60, NOW).is_err(), "another's");
+        // Once it has expired, or is revoked, it stays so.
+        assert!(k.extend(OWNER, "ci", 60, NOW + 61 * NS).is_err());
+        assert!(k.authorize(&secret, OWNER, &s, "", NOW + 61 * NS).is_err());
+        let (_, second) = k
+            .create(new_key("cd", &[(s.id, "x")], &[]), NOW)
+            .expect("create");
+        k.revoke(OWNER, "cd", NOW).expect("revoke");
+        assert!(k.extend(OWNER, "cd", 60, NOW).is_err());
+        assert!(k.authorize(&second, OWNER, &s, "", NOW).is_err());
     }
 
     #[test]
@@ -1342,6 +1479,7 @@ mod tests {
                 sessions: self.sessions.clone(),
                 groups: self.groups.clone(),
                 follow: self.follow,
+                bits: self.bits.clone(),
                 ttl_secs: self.ttl_secs,
                 holder: self.holder,
                 may_request: self.may_request,

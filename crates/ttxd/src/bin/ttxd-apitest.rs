@@ -114,6 +114,7 @@ fn main() -> anyhow::Result<()> {
                     sessions: vec![(ttx_id::Id::try_now()?, "rx".into())],
                     groups: Vec::new(),
                     follow: false,
+                    bits: "rx".into(),
                     ttl_secs: 3600,
                     holder,
                     may_request: args.iter().any(|a| a == "--key-may-request"),

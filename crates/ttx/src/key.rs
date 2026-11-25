@@ -6,7 +6,8 @@
 //!
 //!   ttx key create NAME [--session S[:bits]]... [--group G[:bits]]... [--follow]
 //!       [--bits x] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
-//!   ttx key add NAME [--session S[:bits]]... [--group G[:bits]]...
+//!   ttx key add NAME [--session S[:bits]]... [--group G[:bits]]... [--bits r]
+//!   ttx key extend NAME --expires 90d
 //!   ttx key revoke NAME
 //!   ttx key list | ttx key show NAME
 //!   ttx key request --session S --bits x REASON   (the holder)
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use ttx_api::v1::{
     AddSessionGroupRequest, AddToKeyRequest, CreateKeyRequest, DecideKeyRequestRequest,
-    ExchangeKeyRequest, KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope,
+    ExchangeKeyRequest, ExtendKeyRequest, KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope,
     ListKeyRequestsRequest, ListKeysRequest, RelaySubmitRequest, RevokeKeyRequest,
 };
 use ttx_id::Id;
@@ -32,7 +33,8 @@ pub struct ScopeArgs {
     /// A running session by id or name, with the bits it gives there (r, x).
     #[arg(long, value_name = "S[:BITS]")]
     pub session: Vec<String>,
-    /// A group's running members now, by id, with the bits (and with --follow, later ones).
+    /// A group's running members now, by id, with the bits (and with --follow, later ones);
+    /// never an agent's session, which --session names.
     #[arg(long, value_name = "G[:BITS]")]
     pub group: Vec<String>,
     /// Root: the owner whose sessions these are.
@@ -50,7 +52,8 @@ pub struct CreateArgs {
     /// Groups also cover sessions that join later: agent-owned ones, and ones joined by hand.
     #[arg(long)]
     pub follow: bool,
-    /// The bits for sessions and groups that name none: r (history and live output), x.
+    /// The bits for sessions and groups that name none: r (history and live output), x;
+    /// kept as the key's own, for what `ttx key add` names without bits.
     #[arg(long, default_value = "x")]
     pub bits: String,
     /// How long the key lives: 90d, 12h, or seconds.
@@ -78,6 +81,20 @@ pub enum Key {
         name: String,
         #[command(flatten)]
         scope: ScopeArgs,
+        /// The bits for new sessions and groups that name none (default: the key's own).
+        #[arg(long, default_value = "")]
+        bits: String,
+    },
+    /// Move a key's expiry to a time from now, earlier or later; its scope is unchanged.
+    Extend {
+        /// The key's name.
+        name: String,
+        /// How long from now it lives: 90d, 12h, or seconds; at most 366d.
+        #[arg(long, value_parser = lifetime)]
+        expires: u64,
+        /// Root: the key's owner.
+        #[arg(long, value_name = "UID")]
+        uid: Option<u32>,
     },
     /// Revoke a key, ending every token it was exchanged for.
     Revoke {
@@ -123,17 +140,36 @@ pub enum Key {
 pub fn run(command: Key) -> anyhow::Result<()> {
     match command {
         Key::Create(args) => create(args),
-        Key::Add { name, scope } => {
+        Key::Add { name, scope, bits } => {
+            let groups = !scope.group.is_empty();
             let (entries, uid) = entries(scope)?;
             let key = call(async move |mut c| {
                 c.add_to_key(AddToKeyRequest {
                     name,
                     scope: entries,
                     uid,
+                    bits,
                 })
                 .await
             })?;
             print!("{}", show(&key, false));
+            eprint!("{}", captured(&key, groups));
+            Ok(())
+        }
+        Key::Extend { name, expires, uid } => {
+            let key = call(async move |mut c| {
+                c.extend_key(ExtendKeyRequest {
+                    name,
+                    ttl_secs: expires,
+                    uid,
+                })
+                .await
+            })?;
+            eprintln!(
+                "ttx: key {} lives until {}",
+                key.name,
+                crate::time(key.expires_unix_ns)
+            );
             Ok(())
         }
         Key::Revoke { name, uid } => {
@@ -223,6 +259,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
                 .with_context(|| format!("create {} for the key's secret", out.display()))?,
         )
     };
+    let groups = !scope.group.is_empty();
     let (entries, uid) = entries(scope)?;
     let made = call(async move |mut c| {
         c.create_key(CreateKeyRequest {
@@ -256,6 +293,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
         None => println!("{}", reply.secret),
     }
     eprint!("{}", show(&key, false));
+    eprint!("{}", captured(&key, groups));
     if holder_uid.is_none() {
         eprintln!(
             "ttx: only uid {} (you) may exchange it: --holder-uid names another",
@@ -440,14 +478,16 @@ fn line(k: &KeyInfo) -> String {
 /// A key in full; with `uses`, its recent uses.
 fn show(k: &KeyInfo, uses: bool) -> String {
     let mut out = format!(
-        "key {} ({})\n  owner uid {}, holder uid {}\n  created {} by {}\n  {}\n",
+        "key {} ({})\n  owner uid {}, holder uid {}\n  created {} by {}\n  {}, giving {} where \
+         nothing else is named\n",
         k.name,
         id(&k.id),
         k.owner_uid,
         k.holder_uid,
         crate::time(k.created_unix_ns),
         clean(&k.created_by),
-        state(k)
+        state(k),
+        if k.bits.is_empty() { "x" } else { &k.bits }
     );
     for s in &k.sessions {
         let barred = k.barred.contains(&s.id);
@@ -491,6 +531,24 @@ fn show(k: &KeyInfo, uses: bool) -> String {
     out
 }
 
+/// What a create or add's groups took in, for the owner to check: every
+/// session the key now reaches through them, by name and id.
+fn captured(k: &KeyInfo, groups: bool) -> String {
+    if !groups {
+        return String::new();
+    }
+    if k.captured.is_empty() {
+        return "ttx: the groups took in no running session (never an agent's: name one with \
+                --session)\n"
+            .into();
+    }
+    let mut out = "ttx: the groups took in, for this key:\n".to_owned();
+    for s in &k.captured {
+        out += &format!("  {} {} {}\n", id(&s.id), s.bits, clean(&s.name));
+    }
+    out
+}
+
 fn request_line(r: &KeyRequestInfo) -> String {
     format!(
         "{}  {:<8} key {} (uid {}) by uid {}: {} on session {} {}  \"{}\"",
@@ -515,4 +573,30 @@ fn lifetime(s: &str) -> Result<u64, String> {
     ttx_log::parse_age(s)
         .filter(|&s| s > 0)
         .ok_or_else(|| "takes 90d, 12h, 10m, or seconds".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_owner_is_told_what_a_group_took_in_and_when_it_took_in_nothing() {
+        let mut k = KeyInfo::default();
+        assert_eq!(captured(&k, false), "", "no group named");
+        assert!(captured(&k, true).contains("never an agent's"));
+        k.captured.push(ttx_api::v1::KeySession {
+            id: Id::from_bytes([1; 16]).to_bytes().to_vec(),
+            bits: "x".into(),
+            name: "build\x1b".into(),
+        });
+        let said = captured(&k, true);
+        assert!(
+            said.contains(&Id::from_bytes([1; 16]).to_string()),
+            "{said}"
+        );
+        assert!(
+            said.contains(" x build") && !said.contains('\x1b'),
+            "{said}"
+        );
+    }
 }

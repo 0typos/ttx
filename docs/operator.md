@@ -980,10 +980,15 @@ ttx key create ci-runner --session build:rx --group ci:x --expires 30d \
 ```
 
 `--session S[:bits]` names a running session by id or name and
-`--group G[:bits]` takes the group's running members now. Each is stored
+`--group G[:bits]` takes the group's running members now, except sessions
+an agent owns: any program running as you could start one in the group
+just before you make the key, so name one with `--session` to have it.
+`ttx key create` and `ttx key add` print the sessions the groups took in,
+by id and name, so you see exactly what the key reaches. Each is stored
 by its session id, so a session started later under the same name is not
 covered. Bits are `r` (history and live output) and `x` (submit lines).
-Without bits, `--bits` applies (default `x`). There is no `w`. With
+Without bits, `--bits` applies (default `x`), and the key keeps it as its
+own. There is no `w`. With
 `--follow`, a group also covers sessions that join it later. That covers
 only `ttx agent shell --group G` sessions and sessions added with
 `ttx shell group add` by you or root. A plain `ttx shell --group G` started
@@ -993,9 +998,16 @@ that session is covered, but for reading only: the daemon gives a followed
 group's `r` there and never its `x`, whatever bits the group has. (The
 terminal's proxy would refuse a relayed line too; the daemon does not rely
 on it.)
-`ttx key add NAME --session S` widens a key. Without bits, a session the key
-already names keeps its bits, and a new one gets `x`. Root makes keys for a
-user with `sudo ttx key create --uid 1000 ...`.
+`ttx key add NAME --session S` widens a key. Without bits, a session or
+group the key already names keeps its bits, and a new one gets the key's
+own bits (those it was made with), never more; `ttx key add --bits` gives
+new ones other bits. `ttx key extend NAME --expires 30d` moves the key's
+expiry to 30 days from now, earlier or later, at most 366 days, and leaves
+its scope alone. It is typed by hand, like `create`, and marked in the host
+log. Brought earlier, it ends the tokens the key was exchanged for, so none
+outlives it; a revoked or expired key cannot be extended: make a new one.
+The tokens a key gives last an hour at most whatever its expiry. Root makes
+keys for a user with `sudo ttx key create --uid 1000 ...`.
 
 The secret (`ttxk_<id>_<random>`) is written once to a `0600` file,
 `./NAME.key` by default. The daemon keeps only its hash. `--out -` prints

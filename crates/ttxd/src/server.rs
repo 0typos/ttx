@@ -1530,6 +1530,13 @@ impl Ttxd for Service {
         self.revoke_key_rpc(request).await
     }
 
+    async fn extend_key(
+        &self,
+        request: Request<ttx_api::v1::ExtendKeyRequest>,
+    ) -> Result<Response<ttx_api::v1::KeyInfo>, Status> {
+        self.extend_key_rpc(request).await
+    }
+
     async fn list_keys(
         &self,
         request: Request<ttx_api::v1::ListKeysRequest>,

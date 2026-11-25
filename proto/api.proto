@@ -118,6 +118,10 @@ service Ttxd {
   rpc AddToKey(AddToKeyRequest) returns (KeyInfo);
   rpc RevokeKey(RevokeKeyRequest) returns (KeyInfo);
   rpc ListKeys(ListKeysRequest) returns (ListKeysReply);
+  // Move a live key's expiry to `ttl_secs` from now (at most 366 days),
+  // earlier or later, its scope unchanged: by its owner typed by hand, or
+  // root. Brought earlier, the tokens it was exchanged for end with it.
+  rpc ExtendKey(ExtendKeyRequest) returns (KeyInfo);
   // The holder (a process of the key's holder uid): a grant on one session,
   // `key:NAME` under the owner, ended with the key. The grant last exchanged
   // for that session and bits is given again while it has a minute left.
@@ -173,6 +177,15 @@ message AddToKeyRequest {
   string name = 1;
   repeated KeyScope scope = 2;
   optional uint32 uid = 3;
+  // Bits for scope entries that name none and the key does not name already;
+  // empty for the key's own (`KeyInfo.bits`).
+  string bits = 4;
+}
+
+message ExtendKeyRequest {
+  string name = 1;
+  uint64 ttl_secs = 2;
+  optional uint32 uid = 3;
 }
 
 message RevokeKeyRequest {
@@ -227,6 +240,12 @@ message KeyInfo {
   // them back: a grant from it there was preempted or revoked.
   repeated bytes barred = 15;
   uint64 revoked_unix_ns = 16;
+  // The bits the key was made with, for entries that name none; empty for a
+  // key made before they were kept (`x`).
+  string bits = 17;
+  // In a create or add reply only, never stored: the running sessions its
+  // groups took in just now, which agent-owned sessions never are.
+  repeated KeySession captured = 18;
 }
 
 message ExchangeKeyRequest {

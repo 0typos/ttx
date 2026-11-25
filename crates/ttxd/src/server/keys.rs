@@ -8,14 +8,23 @@ use super::*;
 use crate::keys::{Keys, NewKey, Session, id_of};
 use ttx_api::v1::{
     AddSessionGroupReply, AddSessionGroupRequest, AddToKeyRequest, CreateKeyReply,
-    CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, KeyAccessRequest, KeyInfo,
-    KeyRequestInfo, KeyScope, KeyUse, ListKeyRequestsReply, ListKeysReply, ListKeysRequest,
-    RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest,
+    CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, ExtendKeyRequest,
+    KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope, KeySession, KeyUse, ListKeyRequestsReply,
+    ListKeysReply, ListKeysRequest, RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest,
 };
 
-/// Sessions by id and groups by name, each with the bits it gives, and the
-/// sessions named by hand (not as a group's members).
-type Scope = (Vec<(Id, String)>, Vec<(String, String)>, Vec<Id>);
+/// A key's scope from a request.
+#[derive(Debug, Default)]
+struct Scope {
+    /// Sessions by id, each with the bits it gives.
+    sessions: Vec<(Id, String)>,
+    /// Groups by name, each with its bits.
+    groups: Vec<(String, String)>,
+    /// The sessions named by hand (not as a group's members).
+    named: Vec<Id>,
+    /// The sessions a group took in, each once: shown to the owner.
+    captured: Vec<Id>,
+}
 
 /// Relayed lines waiting on a proxy at once: each holds a blocking thread
 /// for as long as it waits for a clear prompt.
@@ -210,7 +219,9 @@ fn one_claim(all: &[(Proxy, u32, Session)], id: Id) -> Result<&(Proxy, u32, Sess
 
 /// A key's scope from a request: each session as named (one of `live`, the
 /// owner's), each group with its live members now, by id; bits from the
-/// entry, else `default`.
+/// entry, else `default`. A group never takes in a session an agent owns:
+/// any program of the owner's can start one in the group just before the key
+/// is made. The owner names one with `--session` to have it.
 fn scope_of(
     owner: u32,
     entries: &[KeyScope],
@@ -218,22 +229,28 @@ fn scope_of(
     joined: &HashMap<Id, Vec<String>>,
     live: &[(Proxy, u32, Session)],
 ) -> Result<Scope, Status> {
-    let (mut sessions, mut groups, mut named) = (Vec::new(), Vec::new(), Vec::new());
+    let mut scope = Scope::default();
     for e in entries {
         let bits = if e.bits.is_empty() { default } else { &e.bits }.to_owned();
         if e.session.is_empty() {
             let members = live.iter().filter(|(_, _, s)| {
-                s.groups.contains(&e.group)
-                    || joined.get(&s.id).is_some_and(|j| j.contains(&e.group))
+                !s.agent
+                    && (s.groups.contains(&e.group)
+                        || joined.get(&s.id).is_some_and(|j| j.contains(&e.group)))
             });
-            sessions.extend(members.map(|(_, _, s)| (s.id, bits.clone())));
-            groups.push((e.group.clone(), bits));
+            for (_, _, s) in members {
+                scope.sessions.push((s.id, bits.clone()));
+                if !scope.captured.contains(&s.id) {
+                    scope.captured.push(s.id);
+                }
+            }
+            scope.groups.push((e.group.clone(), bits));
         } else {
             let id = id_arg(&e.session, "a session id is 16 bytes")?;
             match live.iter().filter(|(_, _, s)| s.id == id).count() {
                 1 => {
-                    sessions.push((id, bits));
-                    named.push(id);
+                    scope.sessions.push((id, bits));
+                    scope.named.push(id);
                 }
                 0 => {
                     return Err(Status::not_found(format!(
@@ -248,7 +265,7 @@ fn scope_of(
             }
         }
     }
-    Ok((sessions, groups, named))
+    Ok(scope)
 }
 
 impl Service {
@@ -275,6 +292,26 @@ impl Service {
         key
     }
 
+    /// A create's or add's reply: the key as shown, with the sessions its
+    /// groups took in just now.
+    fn shown_with(&self, key: KeyInfo, captured: &[Id]) -> KeyInfo {
+        let mut key = self.shown(key);
+        key.captured = captured
+            .iter()
+            .map(|id| {
+                key.sessions
+                    .iter()
+                    .find(|s| s.id == id.to_bytes())
+                    .cloned()
+                    .unwrap_or_else(|| KeySession {
+                        id: id.to_bytes().to_vec(),
+                        ..KeySession::default()
+                    })
+            })
+            .collect();
+        key
+    }
+
     /// The owner and scope of a create or add, decided off the async thread.
     async fn key_change(
         &self,
@@ -295,9 +332,9 @@ impl Service {
             let running = live_sessions(Some(owner), &binary);
             let joined = {
                 let mut keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                // A group the key has, named again without bits, gives its
-                // members now what it gives already.
-                keys.fill_group_bits(owner, &name, &mut entries, now_unix_ns());
+                // What the key names already, named again without bits, keeps
+                // its bits; anything new gets `bits`, else the key's own.
+                keys.fill_bits(owner, &name, &mut entries, &bits, now_unix_ns());
                 let ids: Vec<Id> = running.iter().map(|(_, _, s)| s.id).collect();
                 keys.prune_joins(owner, &ids);
                 keys.joined(owner)
@@ -323,13 +360,13 @@ impl Service {
         } else {
             req.bits.clone()
         };
-        let (owner, by, (sessions, groups, _)) = self
+        let (owner, by, scope) = self
             .key_change(
                 uid,
                 peer,
                 req.uid,
                 (req.name.clone(), req.scope),
-                bits,
+                bits.clone(),
                 "keys are made",
             )
             .await?;
@@ -337,9 +374,10 @@ impl Service {
         let new = NewKey {
             owner,
             name: req.name,
-            sessions,
-            groups,
+            sessions: scope.sessions,
+            groups: scope.groups,
             follow: req.follow,
+            bits,
             ttl_secs: req.ttl_secs,
             holder: req.holder_uid.unwrap_or(owner),
             may_request: req.may_request,
@@ -355,7 +393,7 @@ impl Service {
             &format!("{} created: {}", describe(&key), scope_text(&key)),
         );
         Ok(Response::new(CreateKeyReply {
-            key: Some(self.shown(key)),
+            key: Some(self.shown_with(key, &scope.captured)),
             secret,
         }))
     }
@@ -366,26 +404,74 @@ impl Service {
     ) -> Result<Response<KeyInfo>, Status> {
         let (uid, peer) = (caller(&request)?, peer_handle(&request));
         let req = request.into_inner();
-        let (owner, _, (sessions, groups, named)) = self
+        let (owner, _, scope) = self
             .key_change(
                 uid,
                 peer,
                 req.uid,
                 (req.name.clone(), req.scope),
-                // No bits: what the key gives there already (`x` if new).
-                String::new(),
+                // Empty: what the key gives there already, else its own bits.
+                req.bits,
                 "keys are widened",
             )
             .await?;
         let uid = uid.0;
         let key = self
             .keys()?
-            .add(owner, &req.name, sessions, groups, &named, now_unix_ns())
+            .add(
+                owner,
+                &req.name,
+                scope.sessions,
+                scope.groups,
+                &scope.named,
+                now_unix_ns(),
+            )
             .map_err(Status::failed_precondition)?;
         self.audit(
             "key",
             uid,
             &format!("{} widened: {}", describe(&key), scope_text(&key)),
+        );
+        Ok(Response::new(self.shown_with(key, &scope.captured)))
+    }
+
+    pub(super) async fn extend_key_rpc(
+        &self,
+        request: Request<ExtendKeyRequest>,
+    ) -> Result<Response<KeyInfo>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
+        let req = request.into_inner();
+        let live = Arc::clone(&self.live);
+        let (owner, by) = tokio::task::spawn_blocking(move || {
+            owner_of(&live, uid, pid, &peer, req.uid, "keys are extended")
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        // Held while the tokens go, so no exchange lands between the two.
+        let mut keys = self.keys()?;
+        let (key, earlier) = keys
+            .extend(owner, &req.name, req.ttl_secs, now_unix_ns())
+            .map_err(Status::failed_precondition)?;
+        let ended = if earlier {
+            self.grants()?.revoke_key(id_of(&key.id)).len()
+        } else {
+            0
+        };
+        drop(keys);
+        self.audit(
+            "key",
+            uid,
+            &format!(
+                "{} extended by {by} until {}{}",
+                describe(&key),
+                key.expires_unix_ns,
+                if earlier {
+                    format!(", earlier: {ended} tokens ended")
+                } else {
+                    String::new()
+                }
+            ),
         );
         Ok(Response::new(self.shown(key)))
     }
@@ -822,11 +908,56 @@ mod tests {
             sessions: vec![(session, bits.into())],
             groups: Vec::new(),
             follow: false,
+            bits: "x".into(),
             ttl_secs: 86_400,
             holder: owner + 1,
             may_request,
             created_by: "test".into(),
         }
+    }
+
+    #[test]
+    fn a_group_never_takes_in_an_agents_session_but_naming_it_does() {
+        let (proxy, owner) = me();
+        let in_ci = |agent| Session {
+            id: Id::try_now().expect("id"),
+            agent,
+            groups: vec!["ci".into()],
+        };
+        let (planted, build) = (in_ci(true), in_ci(false));
+        let live = vec![
+            (proxy, owner, planted.clone()),
+            (proxy, owner, build.clone()),
+        ];
+        let group = KeyScope {
+            group: "ci".into(),
+            ..KeyScope::default()
+        };
+        let scope = scope_of(
+            owner,
+            std::slice::from_ref(&group),
+            "x",
+            &HashMap::new(),
+            &live,
+        )
+        .expect("scope");
+        assert_eq!(scope.sessions, [(build.id, "x".to_owned())]);
+        assert_eq!(scope.captured, [build.id], "shown to the owner");
+        assert_eq!(scope.groups, [("ci".to_owned(), "x".to_owned())]);
+        // Joined by hand or not, an agent's session is the owner's to name.
+        let joined = HashMap::from([(planted.id, vec!["ci".to_owned()])]);
+        let scope =
+            scope_of(owner, std::slice::from_ref(&group), "x", &joined, &live).expect("scope");
+        assert_eq!(scope.captured, [build.id]);
+        let named = KeyScope {
+            session: planted.id.to_bytes().to_vec(),
+            bits: "r".into(),
+            ..KeyScope::default()
+        };
+        let scope = scope_of(owner, &[named, group], "x", &HashMap::new(), &live).expect("scope");
+        assert_eq!(scope.named, [planted.id]);
+        assert_eq!(scope.captured, [build.id]);
+        assert!(scope.sessions.contains(&(planted.id, "r".to_owned())));
     }
 
     #[test]

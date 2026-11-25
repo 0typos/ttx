@@ -705,6 +705,16 @@ mod tests {
             matches!(&cli.command, Command::Key { command: key::Key::Request { reason, .. } } if reason == &["deploy", "v2"]),
             "{cli:?}"
         );
+        let cli = parse(&["key", "extend", "ci", "--expires", "30d", "--uid", "1000"]);
+        assert!(
+            matches!(&cli.command, Command::Key { command: key::Key::Extend { name, expires, uid: Some(1000) } } if name == "ci" && *expires == 30 * 86_400),
+            "{cli:?}"
+        );
+        let cli = parse(&["key", "add", "ci", "--session", "build"]);
+        assert!(
+            matches!(&cli.command, Command::Key { command: key::Key::Add { bits, .. } } if bits.is_empty()),
+            "no bits: the key's own: {cli:?}"
+        );
         let cli = parse(&["shell", "--group", "prod", "--group", "ci.1", "--", "make"]);
         assert!(
             matches!(&cli.command, Command::Shell { group, command, .. } if group == &["prod", "ci.1"] && command == &["make"]),
@@ -721,6 +731,8 @@ mod tests {
             &["shell", "--group", "a,b"],
             &["agent", "submit", "--session", "abc", "--raw", "q"],
             &["key", "create", "ci", "--expires", "0"],
+            &["key", "extend", "ci"],
+            &["key", "extend", "ci", "--expires", "0"],
         ] {
             let args = std::iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
