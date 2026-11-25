@@ -62,8 +62,10 @@ sudo mkdir -m 0700 /var/lib/ttx
 ```
 
 The daemon's settings live in `/etc/ttx/ttxd.toml`, which is optional:
-without it the built-in defaults apply. Start from the example, which
-documents every key with its default; `ttxd --config PATH` reads another
+without it the built-in defaults apply. `ttxd --print-config --annotated`
+documents every key: what it is for, what it takes, its flag, its default
+and the value in force. Start from the example, which is written from the
+same table (`just config-example`); `ttxd --config PATH` reads another
 file, which must then exist. An unknown key or a bad value stops the daemon
 with the file's line. The file names a binary the daemon runs as root, so a
 root daemon refuses one, or one in a directory, that is not root's or that
@@ -208,7 +210,8 @@ saved while the daemon ran (`ttx capture level`, the dashboard's Storage tab).
 `ttxd --print-config` prints the configuration the daemon would start with as
 TOML, each value followed by its source (`default`, `file`, `flag`, `saved in
 store`); it reads the store's saved settings when it can, so run it with
-`sudo` to see them.
+`sudo` to see them. With `--annotated` it documents each key beside its
+value.
 
 | Daemon option | File key | Default | What it controls |
 |---|---|---|---|

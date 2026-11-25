@@ -1,60 +1,122 @@
 # ttxd's configuration: copy to /etc/ttx/ttxd.toml (or start ttxd with --config PATH).
-# Every key is optional; the values shown are the built-in defaults. An unknown key is
-# refused. A flag of the same name (`ttxd --help`) overrides the file, and a capture level,
-# input permission or retention limit saved with `ttx` or the dashboard overrides both.
-# `ttxd --print-config` shows what the daemon would start with and where each value came from.
+# Written by `just config-example` from the daemon's own table of settings: do not edit it
+# by hand.
 #
-# Sizes are strings with a binary unit ("20G", "512M", "4K", "1T") or whole bytes.
-# Ages are strings with a unit ("30d", "12h", "90m", "45s") or whole seconds. Zero is no limit.
+# Every key is optional; the values shown are the built-in defaults, and a key shown
+# commented out is unset by default. An unknown key is refused. A flag (`ttxd --help`)
+# overrides the file, and a capture level, input permission or retention limit saved with
+# `ttx` or the dashboard overrides both. `ttxd --print-config` shows what the daemon would
+# start with and where each value came from; `ttxd --print-config --annotated` shows this
+# documentation beside it.
 
-# The root-only recording store (--data-dir).
+# The root-only recording store.
+# Takes a directory.
+# Flag: --data-dir.
 data_dir = "/var/lib/ttx"
 
-# Where the eBPF programs are pinned, so a restart loses nothing the kernel held (--pin-dir).
-# `pin = false` pins nothing (--no-pin); it cannot be set with pin_dir.
+# Where the eBPF programs are pinned, so a restart loses nothing the kernel held.
+# Takes a directory on bpffs.
+# Flag: --pin-dir.
 pin_dir = "/sys/fs/bpf/ttx"
+
+# Pin nothing: a restart starts capture afresh. It cannot be set with pin_dir.
+# Takes false.
+# Flag: --no-pin.
 # pin = false
 
-# What is recorded at first: "pipes", "ptys" or "shells" (--level).
+# What is recorded at first: every terminal and the commands run without one (pipes), every
+# terminal (ptys), or only `ttx shell` (shells). `ttx capture level` changes it while the
+# daemon runs, and what it sets is saved ahead of this.
+# Takes "pipes", "ptys" or "shells".
+# Flag: --level.
 level = "ptys"
 
-# Whether administrators may type into observed terminals, at first (--allow-input).
+# Whether administrators may type into observed terminals, at first.
+# Takes true or false.
+# Flag: --allow-input.
 allow_input = false
 
-# Commands taken as relays to another terminal (--relay-commands A,B).
+# Commands taken as relays to another terminal.
+# Takes a list of command names.
+# Flag: --relay-commands.
 relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl"]
 
+# The indexer derives text and commands from the store and answers searches.
 [indexer]
-# The `ttx` binary whose indexer gives derived text and search (--indexer). The default is the
-# `ttx` beside `ttxd`, when there is one. `enabled = false` runs none (--no-indexer); it cannot
-# be set with path.
+
+# The `ttx` binary whose indexer gives derived text and search. The default is the `ttx`
+# beside `ttxd`, when there is one.
+# Takes a path to a `ttx` binary.
+# Flag: --indexer.
 # path = "/usr/local/bin/ttx"
+
+# false runs no indexer: no derived text, no search. It cannot be set with path.
+# Takes true or false.
+# Flag: --no-indexer.
 # enabled = false
 
+# How much is kept. Each kind's table below gives its share of raw_cap (cap, no more than
+# raw_cap) and how long after its last write a segment of it is kept (max_age).
 [retention]
-# Recorded terminal bytes and their segment indexes (--raw-cap).
+
+# Recorded terminal bytes and their segment indexes.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --raw-cap.
 raw_cap = "20G"
-# Derived text and its segment indexes (--text-cap). Unset, four times raw_cap.
+
+# Derived text and its segment indexes. Unset, four times raw_cap.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --text-cap.
 # text_cap = "80G"
-# Kept output one user's runs may hold (--output-cap).
+
+# Kept output one user's runs may hold.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --output-cap.
 output_cap = "1G"
-# Output kept per destination of a run, half its start and half its end; 2 bytes at least
-# (--output-max).
+
+# Output kept per destination of a run, half its start and half its end.
+# Takes a size of at least 2 bytes.
+# Flag: --output-max.
 output_max = "256K"
 
-# Each kind's share of raw_cap (cap, no more than raw_cap) and how long after its last write a
-# segment is kept (max_age): --pipes-cap, --pipes-max-age, and so on.
-[retention.pipes]
 # Runs: commands started without a terminal, with their kept output.
+[retention.pipes]
+
+# Runs' share of raw_cap, kept output included; zero is none.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --pipes-cap.
 cap = "0"
+
+# How long after its last write a run's segment is kept.
+# Takes an age: a string with a unit ("30d", "12h", "90m", "45s") or whole seconds; zero is
+# no limit.
+# Flag: --pipes-max-age.
 max_age = "0"
 
-[retention.ptys]
 # Observed terminals but a `ttx shell`'s.
+[retention.ptys]
+
+# Observed terminals' share of raw_cap; zero is none.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --ptys-cap.
 cap = "0"
+
+# How long after its last write an observed terminal's segment is kept.
+# Takes an age: a string with a unit ("30d", "12h", "90m", "45s") or whole seconds; zero is
+# no limit.
+# Flag: --ptys-max-age.
 max_age = "0"
 
-[retention.shells]
 # `ttx shell` recordings.
+[retention.shells]
+
+# `ttx shell` recordings' share of raw_cap; zero is none.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --shells-cap.
 cap = "0"
+
+# How long after its last write a shell segment is kept.
+# Takes an age: a string with a unit ("30d", "12h", "90m", "45s") or whole seconds; zero is
+# no limit.
+# Flag: --shells-max-age.
 max_age = "0"
