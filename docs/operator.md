@@ -543,11 +543,13 @@ the shell's pty and records it whether or not a terminal is attached, so:
   proxy tells every attached client the session is dark and shows it nothing
   more until the client holds its own terminal dark through the daemon, as
   `ttx capture untrack` would. While it is held, nothing else tracks that
-  terminal (`ttx capture track` on it is refused); when the session is
+  terminal or the ones relaying it (`ttx capture track` on them is refused; a
+  timed pause ending meanwhile ends with the hold); when the session is
   recorded again the client lets go, and the terminal is tracked again only
   if the hold darkened it: a terminal you paused before or during the dark
   stays paused. A client that cannot (no daemon, a refusal, output not on its
-  own controlling terminal, an agent's terminal, root's watcher) is shown
+  own controlling terminal, a terminal tmux or screen draws, an agent's
+  terminal, root's watcher) is shown
   nothing until the session is recorded again, and says why. A client killed
   while it holds leaves its terminal untracked until you track it. The daemon
   allows `ttx private` in an attached session when every process on a

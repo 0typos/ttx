@@ -910,8 +910,12 @@ impl Clients {
         let welcome = self.welcome(standing);
         let dark = self.dark.then(|| self.dark_frame());
         let c = &mut self.conns[i];
-        c.may_darken =
-            checked.same_exe && checked.terminal && checked.on != Terminal::Agent && !traced;
+        // Root's watchers among those that may not: their terminals are root's to hold.
+        c.may_darken = c.uid == self.owner
+            && checked.same_exe
+            && checked.terminal
+            && checked.on != Terminal::Agent
+            && !traced;
         c.hello = Some(standing);
         c.tty = hello.tty.clone();
         c.send(&welcome);
@@ -1220,11 +1224,12 @@ fn client(
         &mut say,
         &mut shader,
     );
+    // The terminal back as it was first: letting go may wait on the daemon.
+    drop(raw);
     // What this client holds dark, it lets go of however it leaves.
     if let Err(why) = shader.finish() {
         eprintln!("\r\nttx: {why}");
     }
-    drop(raw);
     if let Some(f) = filter.as_ref() {
         let _ = crate::shell::write_all(1, f.leave_alternate().as_bytes());
     }
@@ -1299,7 +1304,7 @@ impl Shade {
                 why
             } else {
                 format!(
-                    "this terminal was not let go of ({why}): it stays dark until this client exits"
+                    "this terminal was not let go of ({why}): it stays untracked until `ttx capture track`"
                 )
             }
         })

@@ -766,6 +766,43 @@ fn ttx_shell_at_a_terminal_is_detachable_and_closing_the_terminal_detaches_it() 
 }
 
 #[test]
+fn ttx_shell_at_a_terminal_with_its_output_redirected_keeps_its_proxy_in_process() {
+    let f = Fixture::new();
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: valid out-pointers; no termios or size.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty");
+    // SAFETY: fresh descriptors from openpty.
+    let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let child = f
+        .ttx()
+        .args(["shell", "/bin/sh", "-c", "echo $PPID; exit 4"])
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run");
+    let me = child.id();
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(4));
+    let parent: u32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("the shell's parent");
+    assert_eq!(
+        parent, me,
+        "stdin a terminal, stdout a pipe: no session of its own"
+    );
+}
+
+#[test]
 fn ttx_shell_on_pipes_keeps_its_proxy_in_process() {
     let f = Fixture::new();
     let child = f

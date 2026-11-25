@@ -125,13 +125,17 @@ again. The client holds its terminal dark through the daemon
 (`SetTrackingRequest.hold`, authorised as any `ttx capture untrack` is: the
 client's owner from that terminal's foreground, its proxy vouching if it is
 owned, or root), from a thread of its own, asking again while capture is too
-busy. While a hold lasts nothing else tracks that terminal (root's `ttx
-capture track`, a timed pause's end, a relay group's end are refused or left
-dark); the last holder to let go tracks it again only if the first hold
-darkened it and nothing else asked for it dark meanwhile, so a terminal the
-person paused before or during the dark stays paused. A holder that exits
-holds nothing; a client killed mid-dark leaves its terminal dark until it is
-tracked. The daemon no longer refuses `ttx private` as "drawn through a
+busy. A hold covers the client's terminal and every terminal relaying it, and
+is refused for a terminal another program draws through a socket (tmux,
+screen), whose client would record it: that client stays blind. While a hold
+lasts nothing else tracks those terminals (root's `ttx capture track` and a
+relay group's end are refused or left dark; a timed pause's end is deferred to
+the hold's); the last holder to let go tracks them again only if the first
+hold darkened them and nothing else asked for them dark meanwhile, so a
+terminal the person paused before or during the dark stays paused. What a
+hold does to the holds is done only once its change is, so a release capture
+was too busy for is asked again. A holder that exits holds nothing; a client
+killed mid-dark leaves its terminal dark until it is tracked. The daemon no longer refuses `ttx private` as "drawn through a
 socket" when the socket's master writer is the proxy the request pauses (the
 pty's owner), leads its own session, runs the configured `ttx`, and every
 process on a terminal it talks to by socket runs the configured `ttx` too (all
@@ -143,8 +147,9 @@ before. Residuals: the owner's own client could claim a dark it does not hold
 (the same uid can stop the recording anyway); a rule-2 partner of a client's
 terminal (a tmux client showing it) keeps recording, as for `ttx capture
 pause` in a tmux pane; holds do not survive a daemon restart or a loss of
-terminal identity (the terminals stay dark); none of this has been run as
-root.
+terminal identity: the terminals stay dark, can be tracked by anyone
+meanwhile, and the client's release says the daemon held nothing; none of
+this has been run as root.
 
 Prior acceptance runs covered fidelity, correction and rebuild, and selected
 recovery paths. The [experiment record](DISCOVERY.md#experiments-queued)

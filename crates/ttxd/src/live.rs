@@ -341,6 +341,27 @@ impl Live {
         out
     }
 
+    /// Whether `w`, a writer of `t`'s master on no terminal, is a detachable `ttx shell`'s
+    /// proxy, which shows a dark session only to clients holding their own terminal dark:
+    /// the proxy owning `t` (the one a request on it pauses), leading a session of its
+    /// own, `configured` (the daemon's `ttx`), and every process on a terminal it talks to
+    /// by socket `configured` too (its `ttx attach` clients, nothing else).
+    pub fn darkens_its_clients(
+        &self,
+        t: u64,
+        w: u32,
+        sockets: &Sockets,
+        configured: &dyn Fn(u32) -> bool,
+    ) -> bool {
+        self.owner_proxy(t) == Some(w)
+            && self.leads_session(w)
+            && configured(w)
+            && self
+                .socket_peers_on_terminals(w, sockets)
+                .into_iter()
+                .all(configured)
+    }
+
     /// Whether `pid` leads a session of its own, as a detachable `ttx shell`'s proxy does.
     pub fn leads_session(&self, pid: u32) -> bool {
         self.processes.get(&pid).is_some_and(|p| p.sid == pid)
@@ -1493,6 +1514,29 @@ mod tests {
         assert!(
             live.socket_relayed(0xb, &s, &|w| w == 999),
             "only the writer vouched for is left out"
+        );
+    }
+
+    #[test]
+    fn only_the_terminals_own_detachable_proxy_talking_only_to_ttx_clients_darkens_them() {
+        // tmux's shape, its server a `ttx` proxy leading its own session.
+        let (mut live, s) = tmux();
+        let mut proxy = meta(KIND_EXEC, 400, 1, 400, 400, 0, -1);
+        proxy.comm = *b"ttx\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        live.meta(&proxy);
+        let both = |p: u32| p == 400 || p == 300;
+        assert!(live.darkens_its_clients(0xb, 400, &s, &both));
+        assert!(
+            !live.darkens_its_clients(0xb, 400, &s, &|p| p == 400),
+            "a client on a terminal that is not the configured ttx (a tmux client)"
+        );
+        assert!(
+            !live.darkens_its_clients(0xb, 400, &s, &|p| p == 300),
+            "a proxy that is not the configured ttx"
+        );
+        assert!(
+            !live.darkens_its_clients(0xa, 400, &s, &both),
+            "not the proxy owning the terminal asked about"
         );
     }
     #[test]
