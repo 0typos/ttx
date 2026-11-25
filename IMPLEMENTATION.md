@@ -59,6 +59,10 @@ explains itself without a reproduction loop.
   still running when its run is sealed is listed nowhere.
 - Interactive latency, sustained resource budgets, and coverage across
   supported kernels are unmeasured beyond Linux 7.3.3.
+- Detachable `ttx shell` sessions (see the decision below) cannot be paused,
+  untracked or made private while a terminal is attached without blanking it;
+  the client-side darkening proposed there is unbuilt, and the root run has
+  not exercised detachable sessions against the daemon.
 
 The [discovery backlog](DISCOVERY.md#session-discovery-backlog) holds
 additional filters, directory search, launch attribution, and value ranking
@@ -69,12 +73,36 @@ for later iterations. Fleet and muxd remain deferred.
 | Component | Activation and responsibility | Known limits and operator visibility |
 |---|---|---|
 | Kernel capture and daemon | Starting `ttxd` attaches eBPF hooks and drains terminal and process events into the root-owned store. The system service runs it at boot once enabled. | Ring overruns produce gaps and health notices. `ttx status` shows whether the daemon answers, its level, the past hour's notices, and whether the caller's terminal is recorded. Required capture setup failure aborts startup and is reported in the service log. Serving managed recordings and history through that failure is open. |
-| PTY proxy and spool | Invoking `ttx shell` creates a managed terminal. The proxy forwards terminal I/O and hands frames to a bounded spool queue. | The spool can buffer locally during daemon outages. Queue and storage failures can leave recording gaps. A proxy crash can end its terminal. |
+| PTY proxy and spool | Invoking `ttx shell` creates a managed terminal. The proxy forwards terminal I/O and hands frames to a bounded spool queue. At a terminal the proxy runs detached from it, and terminals attach to it (`ttx attach`, one writer, any viewers); on pipes, and for `ttx private` and `ttx agent shell`, it stays in the starting process. | The spool can buffer locally during daemon outages. Queue and storage failures can leave recording gaps. A proxy crash can end its terminal. An attach shows output from then on, with no screen replay. A paused session shows attached terminals nothing, and `ttx private` is refused in an attached one. |
 | Store and retention | The daemon owns segment commits, expiry and whole-recording deletion. The raw and derived-text targets are configurable, and each kind (shells, ptys, pipes) can have its own cap within the raw cap and a maximum age per segment. Over the raw cap pipes go first, then ptys, then shells. | Targets are eviction thresholds. Active segments, indexes and host logs can add disk usage. Emergency expiry can remove raw before indexing. Raw expiry can make replay unavailable while derived history survives. A managed terminal is stored twice, by its proxy and by kernel capture; once the proxy has closed with its final upload, the observed copy is the first raw to expire over the target, and under the target both stay. |
 | Renderer, indexer and history | The daemon can start an adjacent `ttx` binary as its sandboxed indexer. `--indexer` selects it and `--no-indexer` disables it. The worker derives searchable history from recorded evidence. | Results lag capture. Retained evidence and derived archives govern rebuild coverage. The daemon reports indexer failures through health notices. |
 | Runs and command output | At level `pipes` (`ttx capture level`), commands launched without a terminal in a login user's session are recorded per launcher under `runs/<uid>/`. What each writes to the file, pipe or socket it was started with is kept beside them, `--output-max` per destination and `--output-cap` per user. `ttx exec CMD` with stdout not at a terminal runs CMD this way, on its own descriptors in a new session, as its launcher (at a terminal it is `ttx shell CMD`). `ttx capture mute` stops recording a launcher. `ttx list` and `ttx list --tree` show the open runs whose launcher still runs, and their commands that wrote in the last ten seconds. | `splice`, `sendfile` and `copy_file_range` are read from the pipe they fill, through the kernel's direct map (x86-64 only; elsewhere those bytes are a gap); `sendmsg`, `vmsplice`, `tee`, pipe-to-pipe splices and io_uring writes are missed (an io_uring splice from a file is kept). A regular file on a local filesystem is also read back, when the command still runs as the daemon takes it up. Kept output is stored as written. Measured 2026-11-22 (1-byte `dd` writes, best of 3, kernel 7.3.3, a second daemon's hooks also loaded, so upper bounds): about +0.17 µs a write not followed, +0.63 µs a followed one. |
 | Recording level | `ttx capture level pipes|ptys|shells` changes what the daemon records while it runs: one value in a kernel map between `pipes` and `ptys`; at `shells` the recording hooks are detached and attached again on the way back up, the bookkeeping hooks (new and reaped tasks, terminal release, controlling terminal, PTY owner, job control) staying. `--input on|off` turns typing into observed terminals on or off. Root only; saved in `<data>/settings` ahead of the startup flags; the dashboard's Storage tab sets both for a managing sign-in. | Programs taken over from an earlier pinned start cannot be detached: at `shells` they stay attached and do nothing. A terminal's replay has no mark across a time at `shells`. |
 | API and dashboard | The daemon serves its Unix socket. `ttx dashboard serve` starts a separate loopback listener with browser approval. Observed-terminal input also requires typing allowed (`sudo ttx capture level --input on`, or `ttxd --allow-input` at first start). | Session discovery is bounded and can omit older matches. Operator signals include the service log, capture notices, and storage status. |
+
+### Decision: detachable shell sessions
+
+2026-11-24, the owner's decision (stage 3 of the terminal-stack work): a `ttx
+shell` started at a terminal outlives it, tmux-style but one terminal per
+session and still one proxy process per terminal (decision 9, muxd still
+deferred per decision 26). The proxy runs in a session of its own with no
+controlling terminal and serves `<registry>/<id>.sock` (0600; owner, or root by
+SO_PEERCRED). Clients relay bytes; the proxy never holds a client's terminal
+beyond checking it. The keyboard attestation (decisions 17, 19) moves to the
+one writing client and holds only when the proxy itself verified the client's
+uid is the owner's, its executable is the proxy's, and the descriptor it
+handed over is a terminal and its controlling one; root types as root (with
+CAP_SYS_ADMIN, recorded with bytes, never attested). `ttx private` stays
+undetachable. Not built, and open for a decision: an attached client's
+terminal is not a rule-1 relay of the session's pty (the proxy has no
+terminal), so pause, untrack and private cannot darken it. Until that is
+decided the proxy shows clients nothing while the session is dark, and the
+daemon's existing socket-relay check refuses `ttx private` in an attached
+session. The proposal: the proxy tells clients when the session goes dark and
+withholds output from each until it confirms it has untracked its own
+terminal through the daemon (re-tracking it on resume, and only if it was
+tracked before), and the daemon exempts proxies running its configured `ttx`
+binary from the socket-relay refusal, as their clients darken themselves.
 
 Prior acceptance runs covered fidelity, correction and rebuild, and selected
 recovery paths. The [experiment record](DISCOVERY.md#experiments-queued)

@@ -13,8 +13,17 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::{Index, ReadError, Reader};
 
-/// `ttx attach [--observed] <recording id>`.
-pub fn attach(id: &str, observed: bool) -> anyhow::Result<()> {
+/// `ttx attach [--observed | --view] ID|NAME`: a running detachable session (owner or
+/// root), else a recording, watched.
+pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
+    let mut id = target.to_owned();
+    if !observed && let Some(live) = crate::session::find(target)? {
+        if live.entry.detachable {
+            std::process::exit(crate::detach::attach(&live, view)?);
+        }
+        // A session that stays with its terminal is watched as its recording.
+        id = live.entry.id;
+    }
     let id = id
         .parse::<Id>()
         .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;

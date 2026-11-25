@@ -79,6 +79,9 @@ impl Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run a shell, or one command, in an owned, recorded terminal; leave with its exit code.
+    ///
+    /// At a terminal the session outlives it: Ctrl-] d, or closing the terminal, detaches,
+    /// and `ttx attach NAME` comes back to it.
     #[command(
         args_conflicts_with_subcommands = true,
         disable_help_subcommand = true,
@@ -92,6 +95,9 @@ pub enum Command {
         /// among your running sessions.
         #[arg(long, value_name = "NAME", value_parser = crate::session::name)]
         name: Option<String>,
+        /// Start it detached: `ttx attach` it later.
+        #[arg(short, long)]
+        detach: bool,
         /// The command to run instead of your shell.
         // Not `allow_hyphen_values`: an unknown option, such as the old `--agent`, is
         // refused rather than run as a program; `--` still passes one through.
@@ -123,12 +129,19 @@ pub enum Command {
         #[arg(long)]
         tree: bool,
     },
-    /// Watch one of your recordings as it runs; nothing typed here reaches it.
+    /// Attach to a running `ttx shell` session, or watch one of your recordings as it runs.
+    ///
+    /// A session (by name or id) is typed into, one writer at a time: attaching takes the
+    /// keys over, and Ctrl-] d detaches. Any other recording is watched only.
     Attach {
         /// Follow the observed recording of a terminal rather than an owned one.
         #[arg(long)]
         observed: bool,
-        /// The recording id.
+        /// Only watch the session: nothing typed here reaches it.
+        #[arg(long, conflicts_with = "observed")]
+        view: bool,
+        /// The session's name or id, or a recording id.
+        #[arg(value_name = "ID|NAME")]
         recording: String,
     },
     /// Whether ttxd is up and capturing, and whether this terminal is recorded.
@@ -197,6 +210,9 @@ pub enum Command {
         #[command(subcommand)]
         command: Debug,
     },
+    /// A detachable session's proxy, started by `ttx shell`.
+    #[command(name = "__session", hide = true, disable_help_flag = true)]
+    SessionProxy(Raw),
     /// The first process of a private terminal: untrack it, then run the shell.
     #[command(name = "__private", hide = true, disable_help_flag = true)]
     PrivateChild(Raw),
@@ -703,7 +719,7 @@ mod tests {
         );
         let cli = parse(&["shell", "--name", "release-night"]);
         assert!(
-            matches!(&cli.command, Command::Shell { session: None, name: Some(n), command } if n == "release-night" && command.is_empty()),
+            matches!(&cli.command, Command::Shell { session: None, name: Some(n), command, .. } if n == "release-night" && command.is_empty()),
             "{cli:?}"
         );
         for line in [

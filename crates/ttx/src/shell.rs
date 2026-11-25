@@ -51,7 +51,18 @@ const VEOF: u8 = 0x04;
 /// the exit status to leave with. A name (`ttx shell --name`) is the
 /// session's, unique among the user's running ones, and its recording's label.
 pub fn run(command: &[String], name: Option<&str>) -> anyhow::Result<i32> {
-    run_as(command, false, name)
+    run_as(command, false, name, None)
+}
+
+/// A detachable session's proxy (see `detach`): run as its own process with no terminal,
+/// its first client `first` (from `ttx shell`) attached with the hello it sent.
+pub(crate) fn run_session(
+    command: &[String],
+    name: Option<&str>,
+    first: UnixStream,
+    hello: crate::detach::Hello,
+) -> anyhow::Result<i32> {
+    run_as(command, false, name, Some((first, hello)))
 }
 
 /// `ttx private [command...]` (DELIVERABLES section 8, acceptance criterion
@@ -61,14 +72,26 @@ pub fn run(command: &[String], name: Option<&str>) -> anyhow::Result<i32> {
 /// and exits instead when the daemon refuses or is not there. Only that
 /// first process is vouched for by this proxy; the terminal `ttx private`
 /// was typed at must vouch, strictly, for the proxy itself.
+///
+/// Never detachable: its proxy relays the terminal it was typed in, so the daemon darkens
+/// that terminal with it, and it ends when that terminal closes.
 pub fn private(command: &[String]) -> anyhow::Result<i32> {
-    run_as(command, true, None)
+    run_as(command, true, None, None)
 }
 
-fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Result<i32> {
+fn run_as(
+    command: &[String],
+    private: bool,
+    name: Option<&str>,
+    launch: Option<(UnixStream, crate::detach::Hello)>,
+) -> anyhow::Result<i32> {
     protect_proxy()?;
 
-    let (interactive, outer, size) = outer_terminal()?;
+    let (interactive, outer, size) = match &launch {
+        // Detached: the first client's terminal lends the pty its modes and size.
+        Some((_, hello)) => (false, hello.termios(), hello.size().unwrap_or(DEFAULT_SIZE)),
+        None => outer_terminal()?,
+    };
     // A private terminal echoes nothing until it is dark: typeahead would
     // otherwise be recorded before the untrack lands. `ttx __private`
     // turns echo back on once it has.
@@ -105,7 +128,16 @@ fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Resu
     let mut session = if private {
         None
     } else {
-        crate::session::Registration::claim(name, id, false)?
+        crate::session::Registration::claim(name, id, false, launch.is_some())?
+    };
+    // A session one attaches to is found through its registry entry, beside its socket.
+    let (mut clients, first) = match launch {
+        Some(first) => {
+            let shown = name.map_or_else(|| id.to_string(), str::to_owned);
+            let clients = crate::detach::Clients::open(&id.to_string(), &shown, slave.as_raw_fd())?;
+            (Some(clients), Some(first))
+        }
+        None => (None, None),
     };
     let recording = if private { None } else { Some(open_spool(id)?) };
     let control = match Control::open_with_recording((!private).then(|| id.to_bytes())) {
@@ -157,7 +189,12 @@ fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Resu
         })));
     }
 
-    let raw = outer.as_ref().map(RawMode::enter).transpose();
+    // A detachable session's terminal is its clients'; they set their own modes.
+    let raw = outer
+        .as_ref()
+        .filter(|_| clients.is_none())
+        .map(RawMode::enter)
+        .transpose();
     // The queue is a convenience: without it the terminal still works. A
     // private terminal has none: nothing is submitted into it.
     let queue = if private {
@@ -174,6 +211,10 @@ fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Resu
             }
         }
     };
+    // Started: the first client is told so, and attached.
+    if let (Some(c), Some((stream, hello))) = (clients.as_mut(), first) {
+        c.add(stream, hello);
+    }
     let mut relay = Relay {
         bootstrap: private.then_some(pid),
         queue,
@@ -191,11 +232,12 @@ fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Resu
         withholding: false,
         pending: Vec::new(),
         // A human's terminal only (stdout too: not a file); a private one
-        // shows them as well.
+        // shows them as well; a detachable session to its writer.
         // SAFETY: isatty only queries the descriptor.
-        notices: (interactive && unsafe { libc::isatty(1) } == 1)
+        notices: (clients.is_some() || (interactive && unsafe { libc::isatty(1) } == 1))
             .then(crate::notices::Notices::start)
             .flatten(),
+        clients,
         last_output: std::time::Instant::now(),
         spool_failing: false,
         raw_taint: None,
@@ -245,13 +287,16 @@ fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Resu
     if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
         let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
     }
-    // Gone from the list before anyone stopping it hears the end.
+    // Gone from the list before anyone stopping it, or attached, hears the end.
     drop(relay.session);
     let mut stoppers = relay.stopping.map(|s| s.clients).unwrap_or_default();
     if let Some(control) = &relay.control {
         stoppers.extend(control.take_hang_ups().into_iter().map(|(s, _)| s));
     }
     answer_stoppers(stoppers, exit_code(status));
+    if let Some(clients) = relay.clients {
+        clients.end(exit_code(status));
+    }
     Ok(exit_code(status))
 }
 
@@ -267,6 +312,21 @@ pub(crate) fn answer_stoppers(stoppers: Vec<UnixStream>, code: i32) {
             },
         );
     }
+}
+
+/// A client of a detachable session attached, detached, or lost the keys, and who.
+fn client_marker(kind: &str, uid: u32, reason: String) -> v1::Frame {
+    frame(Body::Marker(v1::Marker {
+        kind: kind.into(),
+        uid,
+        reason,
+        ..v1::Marker::default()
+    }))
+}
+
+/// A terminal's name as a client gave it, `-` for none.
+fn shown_tty(tty: &str) -> &str {
+    if tty.is_empty() { "-" } else { tty }
 }
 
 /// The record of a `ttx shell stop`, with the stopper's uid.
@@ -350,6 +410,9 @@ struct Relay {
     stopping: Option<Stopping>,
     /// The shell has been reaped.
     reaped: bool,
+    /// A detachable session's clients; None where the proxy relays its own stdin and
+    /// stdout (`ttx private`, and `ttx shell` on pipes).
+    clients: Option<crate::detach::Clients>,
 }
 
 impl Relay {
@@ -362,16 +425,20 @@ impl Relay {
     /// status if the command was reaped.
     fn run(&mut self, pid: u32, wake: &Wake) -> anyhow::Result<Option<i32>> {
         set_nonblocking(self.master())?;
-        let mut stdin_open = true;
+        // A detachable session reads its clients, never its own stdin (/dev/null).
+        let mut stdin_open = self.clients.is_none();
         let mut status: Option<i32> = None;
         let mut buf = vec![0u8; 64 * 1024];
         let mut fds = Vec::new();
         self.note_state();
         loop {
             fds.clear();
+            // The writer far behind holds the program back, as a slow terminal does; once
+            // the command has exited, what it left is drained regardless.
+            let held = status.is_none() && self.clients.as_ref().is_some_and(|c| c.backlogged());
             fds.extend([
                 pollfd(self.master(), {
-                    let mut e = libc::POLLIN;
+                    let mut e = if held { 0 } else { libc::POLLIN };
                     if !self.pending.is_empty() {
                         e |= libc::POLLOUT;
                     }
@@ -400,6 +467,10 @@ impl Relay {
                 fds.push(pollfd(n.fd(), libc::POLLIN));
                 fds.len() - 1
             });
+            let clients_at = fds.len();
+            if let Some(c) = &self.clients {
+                c.fds(&mut fds, self.pending.len() < CLIENT_ROOM);
+            }
             // Once the command has exited, drain what it left and stop; a
             // queued line waiting for the prompt is retried every 50 ms.
             let timeout = if status.is_some() {
@@ -481,7 +552,8 @@ impl Relay {
                             session.output();
                         }
                         let master = self.master();
-                        if self.resume_output.accepts(self.paused, master) {
+                        let recorded = self.resume_output.accepts(self.paused, master);
+                        if recorded {
                             if let Some(control) = &self.control {
                                 control.publish_output(&buf[..n]);
                             }
@@ -491,7 +563,12 @@ impl Relay {
                                 ..v1::Output::default()
                             })));
                         }
-                        if !write_all(1, &buf[..n]) {
+                        if let Some(clients) = self.clients.as_mut() {
+                            // What is not recorded is not shown to clients either (see `set_dark`).
+                            if recorded {
+                                clients.publish(&buf[..n]);
+                            }
+                        } else if !write_all(1, &buf[..n]) {
                             // The outer terminal is gone; closing the master
                             // hangs up the command.
                             break;
@@ -534,6 +611,9 @@ impl Relay {
             }
             if ci.is_some_and(|i| fds[i].revents != 0) {
                 self.serve_control();
+            }
+            if self.clients.is_some() {
+                self.serve_clients(&fds[clients_at..]);
             }
             if let Some(f) = ni.map(|i| fds[i])
                 && self.notices.is_some()
@@ -608,9 +688,16 @@ impl Relay {
                     self.paused = pause;
                     // Input arriving behind this request in the same pass is judged by it.
                     c.take_input(self.input_refusal());
+                    if let Some(clients) = self.clients.as_mut() {
+                        clients.set_dark(pause);
+                    }
                     if !pause {
                         let master = self.master();
                         self.resume_output.begin(master);
+                        // Clients saw nothing meanwhile: the program redraws.
+                        if self.clients.is_some() {
+                            self.nudge();
+                        }
                     }
                 }
                 true
@@ -740,10 +827,24 @@ impl Relay {
         {
             return;
         }
+        // A detachable session shows them to its writer, once one is attached.
+        if self.clients.as_ref().is_some_and(|c| !c.has_writer()) {
+            return;
+        }
         let Some(n) = self.notices.as_mut() else {
             return;
         };
-        for text in n.show() {
+        let clients = &mut self.clients;
+        let shown = n.show(&mut |text| match clients.as_mut() {
+            Some(c) => {
+                c.notify_writer(text);
+            }
+            None => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(text).and_then(|()| out.flush());
+            }
+        });
+        for text in shown {
             self.spool.record(frame(Body::Marker(v1::Marker {
                 kind: "notice".into(),
                 reason: text,
@@ -859,6 +960,139 @@ impl Relay {
         };
         if !self.paused {
             self.spool.record(frame(Body::Input(input)));
+        }
+    }
+
+    /// Act on what happened among a detachable session's clients, and record it.
+    fn serve_clients(&mut self, fds: &[libc::pollfd]) {
+        let Some(mut clients) = self.clients.take() else {
+            return;
+        };
+        let room = self.pending.len() < CLIENT_ROOM;
+        let events = clients.serve(fds, room);
+        let changed = !events.is_empty();
+        for event in events {
+            match event {
+                crate::detach::Event::Attached {
+                    uid,
+                    standing,
+                    tty,
+                    size,
+                    redraw,
+                } => {
+                    let role = if standing.writer { "writer" } else { "viewer" };
+                    let vouch = if standing.writer && !standing.keyboard {
+                        ", not the owner's keyboard"
+                    } else {
+                        ""
+                    };
+                    self.spool.record(client_marker(
+                        "attached",
+                        uid,
+                        format!("{role} on {}{vouch}", shown_tty(&tty)),
+                    ));
+                    // The pty takes the writer's size; then the program is asked to redraw.
+                    if standing.writer
+                        && let Some(size) = size
+                    {
+                        self.resize(size);
+                    }
+                    if redraw {
+                        self.nudge();
+                    }
+                }
+                crate::detach::Event::ViewOnly { uid, tty, by } => {
+                    self.spool.record(client_marker(
+                        "view-only",
+                        uid,
+                        format!("on {}, taken over by uid {by}", shown_tty(&tty)),
+                    ));
+                }
+                crate::detach::Event::Detached { uid, tty, writer } => {
+                    let role = if writer { "writer" } else { "viewer" };
+                    self.spool.record(client_marker(
+                        "detached",
+                        uid,
+                        format!("{role} on {}", shown_tty(&tty)),
+                    ));
+                }
+                crate::detach::Event::Input {
+                    uid,
+                    keyboard,
+                    bytes,
+                } => {
+                    if keyboard {
+                        self.admit(&bytes);
+                    } else {
+                        self.admit_as(uid, &bytes);
+                    }
+                }
+                crate::detach::Event::Resize(size) => self.resize(size),
+            }
+        }
+        if changed && let Some(session) = self.session.as_mut() {
+            let (writer, viewers) = clients.summary();
+            session.clients(writer, viewers);
+        }
+        self.clients = Some(clients);
+    }
+
+    /// Give the pty the writer's size; the kernel signals its foreground on a change.
+    fn resize(&mut self, size: libc::winsize) {
+        // SAFETY: TIOCSWINSZ with a valid winsize.
+        unsafe { libc::ioctl(self.master(), libc::TIOCSWINSZ, &size) };
+        self.note_state();
+    }
+
+    /// Ask the foreground program to redraw (SIGWINCH): a shell at its prompt redraws
+    /// the prompt, a full-screen program the screen. shortcut: no screen is replayed to
+    /// a client that attaches; a program that ignores SIGWINCH leaves it blank until it
+    /// draws again. Replay the rendered screen if that matters.
+    fn nudge(&self) {
+        if self.reaped {
+            return;
+        }
+        // SAFETY: tcgetpgrp on the master reports the slave's foreground.
+        let fg = unsafe { libc::tcgetpgrp(self.master()) };
+        if fg > 0 {
+            // SAFETY: a signal to the terminal's own foreground group.
+            unsafe { libc::killpg(fg, libc::SIGWINCH) };
+        }
+    }
+
+    /// Keys from a writer that is not the owner's keyboard (root, or a `ttx` the proxy
+    /// could not vouch for): typed, recorded with its bytes under its uid as `ttx send`'s
+    /// keys are, and never attested; the line they touch stays unattested until it has
+    /// run, as queued raw input's does.
+    fn admit_as(&mut self, uid: u32, data: &[u8]) {
+        self.last_keyboard = false;
+        self.typed_at = None;
+        self.attested_job = None;
+        self.raw_taint = Some(self.line.executed());
+        // Typing all the same: the queue waits for it to go quiet.
+        self.line.keys();
+        self.note_state();
+        self.pending.extend_from_slice(data);
+        let lflag = self.state.map_or(0, |s| s.lflag);
+        // A password being read: its bytes are not kept, whoever types it.
+        let withheld = lflag & ICANON != 0 && lflag & ECHO == 0;
+        let len = if withheld {
+            0
+        } else {
+            u32::try_from(data.len()).unwrap_or(u32::MAX)
+        };
+        if !self.paused {
+            self.spool.record(frame(Body::Input(v1::Input {
+                total: len,
+                len,
+                enters: if withheld { 0 } else { enters(data) },
+                withheld,
+                raw: true,
+                source: v1::Source::Api.into(),
+                principal: format!("uid{uid} by ttx attach"),
+                admitted: if withheld { Vec::new() } else { data.to_vec() },
+                ..v1::Input::default()
+            })));
         }
     }
 
@@ -1376,15 +1610,21 @@ pub(crate) fn outer_terminal() -> anyhow::Result<(bool, Option<libc::termios>, l
     let size = if interactive {
         winsize(0)?
     } else {
-        libc::winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        }
+        DEFAULT_SIZE
     };
     Ok((interactive, outer, size))
 }
+
+/// Keys waiting for the slave past which a detachable session's clients are not read.
+const CLIENT_ROOM: usize = 64 * 1024;
+
+/// A pty's size when nothing says otherwise.
+const DEFAULT_SIZE: libc::winsize = libc::winsize {
+    ws_row: 24,
+    ws_col: 80,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
 
 /// The frame that names an owned terminal: its id, pty, boot, and proxy.
 pub(crate) fn terminal_frame(id: Id, index: i32) -> v1::Frame {

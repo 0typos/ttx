@@ -78,6 +78,13 @@ pub(crate) struct Entry {
     /// A `ttx agent shell`.
     #[serde(default)]
     pub agent: bool,
+    /// A session one attaches to (`ttx attach`) through its socket; then `terminal` is
+    /// its writer's, empty while none is attached.
+    #[serde(default)]
+    pub detachable: bool,
+    /// Clients attached that only watch.
+    #[serde(default)]
+    pub viewers: u32,
 }
 
 /// A running proxy's entry, removed when dropped.
@@ -91,15 +98,24 @@ pub(crate) struct Registration {
 impl Registration {
     /// Register a proxy before its command starts. A named one is refused
     /// if the name is running already or cannot be checked; an unnamed one
-    /// runs unlisted when the registry cannot be written.
+    /// runs unlisted when the registry cannot be written, unless it is
+    /// `detachable`: it could not be found again.
     pub(crate) fn claim(
         name: Option<&str>,
         id: Id,
         agent: bool,
+        detachable: bool,
     ) -> anyhow::Result<Option<Registration>> {
         match claim_in(&dir(), name, id, agent) {
-            Ok(r) => Ok(Some(r)),
-            Err(e) if name.is_some() => Err(e),
+            Ok(mut r) => {
+                if detachable {
+                    r.entry.detachable = true;
+                    r.entry.terminal.clear();
+                    write_entry(&r.path, &r.entry)?;
+                }
+                Ok(Some(r))
+            }
+            Err(e) if name.is_some() || detachable => Err(e),
             Err(e) => {
                 eprintln!("ttx: not in `ttx shell list`: {e:#}");
                 Ok(None)
@@ -110,6 +126,16 @@ impl Registration {
     /// The command started: its pid.
     pub(crate) fn started(&mut self, shell_pid: u32) {
         self.entry.shell_pid = shell_pid;
+        if let Err(e) = write_entry(&self.path, &self.entry) {
+            eprintln!("ttx: update {}: {e}", self.path.display());
+        }
+    }
+
+    /// A detachable session's clients changed: its writer's terminal (empty for none)
+    /// and how many watch.
+    pub(crate) fn clients(&mut self, writer: String, viewers: u32) {
+        self.entry.terminal = writer;
+        self.entry.viewers = viewers;
         if let Err(e) = write_entry(&self.path, &self.entry) {
             eprintln!("ttx: update {}: {e}", self.path.display());
         }
@@ -132,7 +158,7 @@ impl Drop for Registration {
 }
 
 /// This user's registry: beside the queue sockets.
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     ttx_proxy::queue::socket_path("x").with_file_name("sessions")
 }
 
@@ -179,6 +205,8 @@ fn claim_in(dir: &Path, name: Option<&str>, id: Id, agent: bool) -> anyhow::Resu
         terminal,
         started_unix: unix_now(),
         agent,
+        detachable: false,
+        viewers: 0,
     };
     let path = dir.join(format!("{}.json", entry.id));
     write_entry(&path, &entry).with_context(|| format!("write {}", path.display()))?;
@@ -210,6 +238,24 @@ pub(crate) struct Live {
     /// The entry file's owner, whom the proxy was checked to run as.
     pub owner: u32,
     pub last_output_unix: u64,
+    /// The registry it was found in.
+    pub dir: PathBuf,
+}
+
+impl Live {
+    /// A detachable session's socket, beside its entry.
+    pub(crate) fn socket(&self) -> PathBuf {
+        self.dir.join(format!("{}.sock", self.entry.id))
+    }
+
+    /// What `ttx shell list` says of it.
+    fn state(&self) -> &'static str {
+        match (self.entry.detachable, self.entry.terminal.is_empty()) {
+            (false, _) => "running",
+            (true, true) => "detached",
+            (true, false) => "attached",
+        }
+    }
 }
 
 /// Whose registry `dir` is: a real directory (not a link, nor reached
@@ -252,6 +298,8 @@ fn scan(dir: &Path, prune: bool) -> Vec<Live> {
             Some(l) if l.owner == owner && alive(&l.entry, l.owner) => live.push(l),
             _ if prune => {
                 let _ = fs::remove_file(&path);
+                // A proxy killed outright leaves its session's socket too.
+                let _ = fs::remove_file(path.with_extension("sock"));
             }
             _ => {}
         }
@@ -287,6 +335,7 @@ fn read_entry(path: &Path) -> Option<Live> {
         entry,
         owner: meta.uid(),
         last_output_unix: u64::try_from(meta.mtime()).unwrap_or(0),
+        dir: path.parent()?.to_path_buf(),
     })
 }
 
@@ -369,7 +418,9 @@ fn json_rows(live: &[Live]) -> serde_json::Value {
                 "proxy_pid": e.proxy_pid,
                 "started_unix": e.started_unix,
                 "last_output_unix": l.last_output_unix,
-                "state": "running",
+                "state": l.state(),
+                "detachable": e.detachable,
+                "viewers": e.viewers,
                 "owner": l.owner,
             })
         })
@@ -396,7 +447,7 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
         .unwrap_or(0)
         .max(4);
     let mut out = format!(
-        "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} STATE{}\n",
+        "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<8} VIEWERS{}\n",
         "NAME",
         "ID",
         "KIND",
@@ -404,7 +455,8 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
         "PID",
         "STARTED",
         "LAST OUT",
-        if owners { "   OWNER" } else { "" }
+        "STATE",
+        if owners { " OWNER" } else { "" }
     );
     for l in live {
         let e = &l.entry;
@@ -413,8 +465,8 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
         } else {
             e.shell_pid.to_string()
         };
-        out += &format!(
-            "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} running{}\n",
+        let row = format!(
+            "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<8} {:<7}{}",
             shown(&e.name),
             shown(&e.id),
             kind(e),
@@ -422,36 +474,49 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
             pid,
             crate::client::age(now.saturating_sub(e.started_unix)),
             crate::client::age(now.saturating_sub(l.last_output_unix)),
+            l.state(),
+            if e.detachable {
+                e.viewers.to_string()
+            } else {
+                "-".to_owned()
+            },
             if owners {
                 format!(" uid{}", l.owner)
             } else {
                 String::new()
             }
         );
+        out += row.trim_end();
+        out += "\n";
     }
     out
 }
 
-/// `ttx shell stop`: hang a session up from anywhere and say how it ended.
-pub(crate) fn stop(target: &str, force: bool, now: bool) -> anyhow::Result<()> {
-    let live = visible();
-    let found: Vec<&Live> = live
-        .iter()
+/// The running session `target` names, by id or name, among those the caller may see.
+pub(crate) fn find(target: &str) -> anyhow::Result<Option<Live>> {
+    let mut found: Vec<Live> = visible()
+        .into_iter()
         .filter(|l| l.entry.id == target || (!l.entry.name.is_empty() && l.entry.name == target))
         .collect();
-    let l = match found[..] {
-        [] => anyhow::bail!("no running session {target}: see `ttx shell list`"),
-        [one] => one,
-        // Root's view spans users, and a user can copy another's id or name.
-        _ => anyhow::bail!(
-            "{target} names more than one session, of uids {}: give the id, or stop it by its pid",
-            found
-                .iter()
-                .map(|l| l.owner.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    // Root's view spans users, and a user can copy another's id or name.
+    anyhow::ensure!(
+        found.len() < 2,
+        "{target} names more than one session, of uids {}: give the id",
+        found
+            .iter()
+            .map(|l| l.owner.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(found.pop())
+}
+
+/// `ttx shell stop`: hang a session up from anywhere and say how it ended.
+pub(crate) fn stop(target: &str, force: bool, now: bool) -> anyhow::Result<()> {
+    let Some(l) = find(target)? else {
+        anyhow::bail!("no running session {target}: see `ttx shell list`");
     };
+    let l = &l;
     let pid = l.entry.proxy_pid;
     let addr = SocketAddr::from_abstract_name(ttx_api::proxy::name(pid))?;
     let mut s = UnixStream::connect_addr(&addr)
@@ -680,9 +745,29 @@ mod tests {
                     terminal: "/dev/pts/3".into(),
                     started_unix: 10_000 - 7200,
                     agent: false,
+                    detachable: true,
+                    viewers: 1,
                 },
                 owner: 1000,
                 last_output_unix: 10_000 - 5,
+                dir: PathBuf::new(),
+            },
+            Live {
+                entry: Entry {
+                    name: "build".into(),
+                    id: "0kx3qgz8f5m2a7r9c1d4e6h8j1".into(),
+                    proxy_pid: 920,
+                    proxy_start: 1,
+                    shell_pid: 921,
+                    terminal: String::new(),
+                    started_unix: 10_000 - 600,
+                    agent: false,
+                    detachable: true,
+                    viewers: 0,
+                },
+                owner: 1000,
+                last_output_unix: 10_000 - 60,
+                dir: PathBuf::new(),
             },
             Live {
                 entry: Entry {
@@ -694,9 +779,12 @@ mod tests {
                     terminal: String::new(),
                     started_unix: 10_000 - 90,
                     agent: true,
+                    detachable: false,
+                    viewers: 0,
                 },
                 owner: 1001,
                 last_output_unix: 10_000 - 90,
+                dir: PathBuf::new(),
             },
         ]
     }
@@ -706,9 +794,10 @@ mod tests {
         assert_eq!(
             table(&sample(), 10_000, false),
             "\
-NAME          ID                         KIND  TERMINAL  PID     STARTED LAST OUT STATE
-release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s       running
--             0kx3qh1b2c3d4e5f6g7h8j9k0m agent -         -       1m      1m       running
+NAME          ID                         KIND  TERMINAL  PID     STARTED LAST OUT STATE    VIEWERS
+release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s       attached 1
+build         0kx3qgz8f5m2a7r9c1d4e6h8j1 shell -         921     10m     1m       detached 0
+-             0kx3qh1b2c3d4e5f6g7h8j9k0m agent -         -       1m      1m       running  -
 "
         );
         let root = table(&sample(), 10_000, true);
@@ -716,13 +805,13 @@ release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s     
             root.lines()
                 .next()
                 .expect("header")
-                .ends_with("STATE   OWNER")
+                .ends_with("VIEWERS OWNER")
         );
         assert!(
             root.lines()
-                .nth(2)
+                .nth(3)
                 .expect("row")
-                .ends_with("running uid1001")
+                .ends_with("-       uid1001")
         );
     }
 
@@ -733,10 +822,15 @@ release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s     
         assert_eq!(rows[0]["terminal"], "/dev/pts/3");
         assert_eq!(rows[0]["pid"], 901);
         assert_eq!(rows[0]["kind"], "shell");
-        assert_eq!(rows[1]["name"], serde_json::Value::Null);
-        assert_eq!(rows[1]["pid"], serde_json::Value::Null);
-        assert_eq!(rows[1]["kind"], "agent");
-        assert_eq!(rows[1]["owner"], 1001);
-        assert_eq!(rows[1]["state"], "running");
+        assert_eq!(rows[0]["state"], "attached");
+        assert_eq!(rows[0]["viewers"], 1);
+        assert_eq!(rows[1]["state"], "detached");
+        assert_eq!(rows[1]["terminal"], serde_json::Value::Null);
+        assert_eq!(rows[2]["name"], serde_json::Value::Null);
+        assert_eq!(rows[2]["pid"], serde_json::Value::Null);
+        assert_eq!(rows[2]["kind"], "agent");
+        assert_eq!(rows[2]["owner"], 1001);
+        assert_eq!(rows[2]["state"], "running");
+        assert_eq!(rows[2]["detachable"], false);
     }
 }

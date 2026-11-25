@@ -464,9 +464,11 @@ one label from the first time a signed-in dashboard lists the running
 session; a shell that ran with no dashboard open keeps them apart.
 
 `ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
-`ttx agent shell`s: name, recording id, kind, the terminal each was started
-on, the shell's pid, when it started, its last output (to the second), and
-its state. `ttx shell stop ID|NAME` ends one from any terminal as closing
+`ttx agent shell`s: name, recording id, kind, the terminal typing into it (for
+one that stays with its terminal, the one it was started on), the shell's pid,
+when it started, its last output (to the second), its state (`attached`,
+`detached`, or `running` for one that cannot detach) and how many attached
+terminals only watch. `ttx shell stop ID|NAME` ends one from any terminal as closing
 its own terminal would: the proxy sends SIGHUP and SIGCONT to the shell and
 its foreground job, keeps recording while they exit, closes the recording,
 and the stop prints the exit code (129 for a shell the hangup killed).
@@ -481,6 +483,57 @@ daemon. Root's `ttx shell list` shows every user's (with an OWNER column),
 read from `/run/user/*/ttx/sessions` and `/tmp/ttx-*/sessions`, and root
 with CAP_KILL may stop any of them: the owner is the file's, and a session
 counts only while its proxy runs as that owner.
+
+#### Detach and attach
+
+`ttx shell` at a terminal starts its proxy as a process of its own (its own
+session, no controlling terminal, standard streams on `/dev/null`, the working
+directory it was started in) and attaches the terminal to it. The proxy holds
+the shell's pty and records it whether or not a terminal is attached, so:
+
+- Ctrl-] then `d` detaches and prints `detached from NAME (ttx attach NAME)`;
+  closing the terminal detaches too. Ctrl-] then any other key sends both, and
+  Ctrl-] Ctrl-] sends one Ctrl-].
+- `ttx shell -d [--name NAME] [CMD]` starts a session detached and prints its
+  name (its id when unnamed).
+- `ttx attach NAME` (or its id) attaches; `ttx attach --view NAME` only
+  watches. One terminal types at a time: a new attach takes the keys, and the
+  terminal that had them is told and only watches from then on. The pty takes
+  the typing terminal's size when it attaches and whenever it is resized, and
+  the program in front is sent SIGWINCH to redraw. Nothing earlier is replayed:
+  a shell at its prompt redraws the prompt, a full-screen program its screen,
+  and other output shows from then on.
+- When the shell exits, every attached terminal is told `NAME ended, exit N`
+  and its `ttx attach` leaves with that code; a `ttx shell` still attached
+  leaves with it silently, as before. Attaching, detaching and taking over are
+  recorded as `attached`, `detached` and `view-only` markers, with the uid and
+  terminal.
+- Only the owner and root may attach (the socket is
+  `$XDG_RUNTIME_DIR/ttx/sessions/<id>.sock`, mode 0600, and the proxy checks
+  the peer's uid). What the typing terminal sends counts as your keyboard, for
+  `ttx grant issue`, deletion, history search and the other commands that must
+  be typed by hand, only when the proxy has checked for itself that the client
+  is yours, runs the same `ttx` executable as the proxy (after an upgrade,
+  start a new session), and handed over its own controlling terminal. Root may
+  watch anyone's session, and with CAP_SYS_ADMIN type into it: root's keys
+  are recorded with their bytes as root's (as `ttx send` records), never as
+  the owner's keyboard, and a line they touch vouches for nothing until it
+  has run.
+- While the session is paused or untracked, attached terminals are shown
+  nothing: ttx cannot pause the terminals clients run on along with the
+  session, and their own recordings would keep what the pause hides. Type
+  `ttx capture resume` blind, or detach. `ttx private` is refused in an
+  attached session (its terminal is drawn through a socket, as under tmux);
+  run it from the terminal itself.
+- `ttx private` never detaches: it ends with the terminal it was typed in.
+  `ttx shell` on pipes (a script, `ttx exec`) and `ttx agent shell` stay with
+  the process that started them, as before.
+- A session outlives your logout only if systemd keeps your processes and
+  `$XDG_RUNTIME_DIR` (where it is found again): `loginctl enable-linger`, and
+  `KillUserProcesses=no` in `logind.conf` (the default on most distributions).
+  With the daemon down when a detached session's shell exits, its proxy waits
+  to save the recording with nobody to tell; `kill -INT` its proxy (the
+  `proxy_pid` in `ttx shell list --json`) to discard what is unsaved.
 
 Root can type into a running `ttx shell` through the daemon:
 `sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,

@@ -87,9 +87,9 @@ impl Notices {
         !self.pending.is_empty()
     }
 
-    /// Print the waiting notices on the terminal the proxy runs on; the
-    /// texts shown.
-    pub fn show(&mut self) -> Vec<String> {
+    /// Write the waiting notices with `out` (the terminal the proxy runs on, or a
+    /// detachable session's writer); the texts shown.
+    pub fn show(&mut self, out: &mut dyn FnMut(&[u8])) -> Vec<String> {
         let shown: Vec<String> = self.pending.drain(..).collect();
         // One write: the terminal sees the notices whole.
         let mut text = Vec::new();
@@ -100,8 +100,7 @@ impl Notices {
                 crate::client::clean(t)
             );
         }
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(&text).and_then(|()| out.flush());
+        out(&text);
         shown
     }
 }

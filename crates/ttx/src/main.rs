@@ -14,6 +14,7 @@ mod browse;
 mod cli;
 mod client;
 mod dashboard;
+mod detach;
 mod exec;
 mod export;
 mod grant;
@@ -54,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let starts_terminal = match (word(1), word(2)) {
         // `ttx shell list` and `stop` start nothing.
         (Some("shell"), Some("list" | "stop")) => false,
-        (Some("shell" | "private"), _) | (Some("agent"), Some("shell")) => true,
+        (Some("shell" | "private" | "__session"), _) | (Some("agent"), Some("shell")) => true,
         _ => false,
     };
     if starts_terminal && std::env::var_os("TTX_PRIVATE").is_some() {
@@ -86,8 +87,20 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Shell {
             session: None,
             name,
+            detach,
             command,
-        } => std::process::exit(shell::run(&command, name.as_deref())?),
+        } => {
+            // SAFETY: isatty only queries the descriptor.
+            let tty = unsafe { libc::isatty(0) } == 1;
+            // On pipes there is no terminal to leave or come back to: the proxy stays here.
+            let code = if detach || tty {
+                detach::start(&command, name.as_deref(), detach)?
+            } else {
+                shell::run(&command, name.as_deref())?
+            };
+            std::process::exit(code)
+        }
+        Command::SessionProxy(Raw { args }) => detach::proxy_main(&args),
         Command::Exec {
             pty,
             no_pty,
@@ -106,8 +119,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::List { tree: true } => client::tree(),
         Command::Attach {
             observed,
+            view,
             recording,
-        } => attach::attach(&recording, observed),
+        } => attach::attach(&recording, observed, view),
         Command::Status { json, storage } => status::run(json, storage),
         Command::Send(args) => client::send(args),
         Command::Search(args) => ingest::search(args),

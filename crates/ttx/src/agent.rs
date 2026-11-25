@@ -69,7 +69,7 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         std::sync::Arc::new(crate::grant::Daemon),
     )?;
     eprintln!("ttx: agent terminal {id} on pts{index}");
-    let mut session = crate::session::Registration::claim(None, id, true)?;
+    let mut session = crate::session::Registration::claim(None, id, true, false)?;
     // `ttx shell stop` requests, answered once the record is closed.
     let mut stoppers = Vec::new();
     let grant_file = match grant {

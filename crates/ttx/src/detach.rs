@@ -1,0 +1,1328 @@
+//! Detachable `ttx shell` sessions: one proxy process per terminal (decision 9) that
+//! outlives the terminal it was started from, and the clients that attach to it.
+//!
+//! `ttx shell` at a terminal starts the proxy as its own session (`ttx __session`: no
+//! controlling terminal, stdio on /dev/null) and attaches to it over a socketpair; `ttx
+//! attach NAME` attaches later over the session's socket, `<registry>/<id>.sock` (0600, in
+//! the user's 0700 registry). The proxy holds the pty and records it whether or not anyone
+//! is attached.
+//!
+//! Who counts as the keyboard (decisions 17 and 19): only the writer, and only when the
+//! proxy itself verified that it is the session's owner (SO_PEERCRED), runs the proxy's
+//! own executable (as the daemon's `typed_by_hand` asks of a caller), and sent, over
+//! SCM_RIGHTS, a terminal that is its controlling terminal and not the session's own pty.
+//! Nothing the client says about itself is believed. Root may attach to anyone's session
+//! and, holding CAP_SYS_ADMIN (as `ttx send` asks), type; what root types is recorded as
+//! root's, with its bytes, as `ttx send`'s keys are, and never vouches for the owner.
+//! Viewers never type.
+//!
+//! The wire: frames of a kind byte, a little-endian u32 length, and the payload. The
+//! client's first frame is its hello, sent with its terminal descriptor when it may vouch.
+
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+
+use crate::shell::{RawMode, Wake, pollfd, tcgetattr, winsize};
+
+/// Client: the first frame (flags, rows, cols, then the terminal's name).
+const HELLO: u8 = b'H';
+/// Client: keys, from the writer.
+const INPUT: u8 = b'I';
+/// Client: the writer's window size changed (rows, cols).
+const RESIZE: u8 = b'Z';
+/// Proxy: attached (role, keyboard, then the session's name).
+const WELCOME: u8 = b'W';
+/// Proxy: not attached, and why.
+const REFUSED: u8 = b'R';
+/// Proxy: what the terminal wrote.
+const OUTPUT: u8 = b'O';
+/// Proxy: a line to show the person attached.
+const NOTICE: u8 = b'N';
+/// Proxy: this client is a viewer now (then why).
+const VIEW_ONLY: u8 = b'V';
+/// Proxy: the command ended with this exit code (i32).
+const ENDED: u8 = b'X';
+
+/// Hello flag: watch only.
+const VIEW: u8 = 1;
+/// Hello flag: `ttx shell -d`: start the session, then leave at once.
+const LAUNCH: u8 = 2;
+
+/// No frame is larger: a peer that says otherwise is dropped.
+const MAX_FRAME: usize = 64 * 1024;
+/// A viewer this far behind is dropped rather than held for.
+const VIEWER_BACKLOG: usize = 1 << 20;
+/// Past this much unsent to the writer, the proxy stops reading the terminal, as a
+/// terminal that is slow to draw holds the program back.
+const WRITER_BACKLOG: usize = 256 * 1024;
+/// At most this many connections at once; more are closed unanswered.
+const MAX_CLIENTS: usize = 16;
+/// Ctrl-]: the detach prefix.
+const PREFIX: u8 = 0x1d;
+
+fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.push(kind);
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Frames out of a byte stream that arrives in pieces.
+#[derive(Default)]
+struct Decoder {
+    buf: Vec<u8>,
+}
+
+impl Decoder {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next whole frame; an error for one larger than [`MAX_FRAME`].
+    fn next(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let Some(head) = self.buf.get(..5) else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if len > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        if self.buf.len() < 5 + len {
+            return Ok(None);
+        }
+        let kind = self.buf[0];
+        let payload = self.buf[5..5 + len].to_vec();
+        self.buf.drain(..5 + len);
+        Ok(Some((kind, payload)))
+    }
+}
+
+/// A client's hello, as it arrived.
+pub(crate) struct Hello {
+    flags: u8,
+    rows: u16,
+    cols: u16,
+    /// The terminal's name, for `ttx shell list`: shown, never trusted.
+    tty: String,
+    /// The terminal itself, when the client offers it to vouch for its keys.
+    fd: Option<OwnedFd>,
+}
+
+/// Rows then columns, as a hello and a resize carry them; None for a zero size.
+fn parse_size(payload: &[u8]) -> Option<libc::winsize> {
+    let rows = u16::from_le_bytes(payload.get(..2)?.try_into().ok()?);
+    let cols = u16::from_le_bytes(payload.get(2..4)?.try_into().ok()?);
+    (rows > 0 && cols > 0).then_some(libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    })
+}
+
+impl Hello {
+    fn parse(payload: &[u8], fd: Option<OwnedFd>) -> Option<Hello> {
+        let (&flags, rest) = payload.split_first()?;
+        let rows = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
+        let cols = u16::from_le_bytes(rest.get(2..4)?.try_into().ok()?);
+        let tty: String = String::from_utf8_lossy(rest.get(4..)?)
+            .chars()
+            .filter(char::is_ascii_graphic)
+            .take(64)
+            .collect();
+        Some(Hello {
+            flags,
+            rows,
+            cols,
+            tty,
+            fd,
+        })
+    }
+
+    /// The window size the client's terminal has, if it said.
+    pub(crate) fn size(&self) -> Option<libc::winsize> {
+        parse_size(&[self.rows.to_le_bytes(), self.cols.to_le_bytes()].concat())
+    }
+
+    /// The client's terminal modes, which a new pty starts with as today's `ttx shell`'s does.
+    pub(crate) fn termios(&self) -> Option<libc::termios> {
+        self.fd
+            .as_ref()
+            .and_then(|fd| tcgetattr(fd.as_raw_fd()).ok())
+    }
+}
+
+/// Send `data` in one message, with `fd` attached when given.
+fn send_with_fd(stream: &UnixStream, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    // u64s, so the control buffer is aligned for a cmsghdr.
+    let mut control = [0u64; 4];
+    // SAFETY: msghdr is plain data; the fields used are set below.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    if let Some(fd) = fd {
+        // SAFETY: CMSG_SPACE only computes a size.
+        let space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space;
+        // SAFETY: the control buffer is aligned and at least `space` bytes long.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
+        }
+    }
+    // SAFETY: msg points at live buffers for the call's duration.
+    let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const msg, libc::MSG_NOSIGNAL) };
+    match usize::try_from(n) {
+        Ok(n) if n == data.len() => Ok(()),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::WriteZero, "short send")),
+        Err(_) => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Read what is there, and a descriptor that came with it (any more are closed).
+fn recv_with_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut control = [0u64; 8];
+    // SAFETY: msghdr is plain data; the fields used are set below.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = size_of_val(&control);
+    let n = loop {
+        // SAFETY: msg points at live buffers for the call's duration.
+        let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    let mut fd = None;
+    // SAFETY: the kernel filled msg's control buffer; the macros walk only it.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                let count = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
+                for i in 0..count {
+                    let got = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
+                    if fd.is_none() {
+                        fd = Some(got);
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+    Ok((n, fd))
+}
+
+/// A terminal device as (major, minor), from `/proc/<pid>/stat`'s `tty_nr` (the kernel's
+/// `new_encode_dev`); None for no terminal.
+fn decode_tty_nr(nr: u64) -> Option<(u32, u32)> {
+    let major = ((nr >> 8) & 0xfff) as u32;
+    let minor = ((nr & 0xff) | ((nr >> 12) & 0xfff00)) as u32;
+    (nr != 0).then_some((major, minor))
+}
+
+/// The controlling terminal of `pid`, as (major, minor).
+fn ctty_of(pid: i32) -> Option<(u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    // After the comm: state(0) ppid(1) pgrp(2) session(3) tty_nr(4).
+    let nr: i64 = rest.split_whitespace().nth(4)?.parse().ok()?;
+    decode_tty_nr(u64::try_from(nr).ok()?)
+}
+
+/// The terminal device a descriptor is open on, as (major, minor), if it is a terminal.
+fn tty_device(fd: RawFd) -> Option<(u32, u32)> {
+    // SAFETY: isatty only queries the descriptor.
+    if unsafe { libc::isatty(fd) } != 1 {
+        return None;
+    }
+    // SAFETY: stat is plain data; fstat fills it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out-pointer.
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return None;
+    }
+    Some((libc::major(st.st_rdev), libc::minor(st.st_rdev)))
+}
+
+/// Whether `pid` runs the executable this process runs (device and inode).
+fn same_exe(pid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: String| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+    matches!(
+        (identity(format!("/proc/{pid}/exe")), identity("/proc/self/exe".into())),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Whether `pid` holds CAP_SYS_ADMIN in effect, as `ttx send`'s sender must.
+fn holds_admin(pid: i32) -> bool {
+    const CAP_SYS_ADMIN: u32 = 21;
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:"))
+            .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+            .is_some_and(|caps| (caps >> CAP_SYS_ADMIN) & 1 == 1)
+    })
+}
+
+/// What a client may do, judged from what the proxy checked itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Standing {
+    /// It may type (it asked to, and is the owner or an administrating root).
+    pub writer: bool,
+    /// What it types is the owner's keyboard (decision 19's attestation).
+    pub keyboard: bool,
+}
+
+/// The checks a peer passed: who it is, whether it runs this executable, whether it
+/// handed over its own controlling terminal, and whether it holds CAP_SYS_ADMIN.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Checked {
+    pub uid: u32,
+    pub same_exe: bool,
+    pub own_terminal: bool,
+    pub admin: bool,
+}
+
+/// May this peer attach, and as what. None: not the owner nor root, refused. Only the
+/// owner's own `ttx`, on its own controlling terminal, is the keyboard; root never is.
+pub(crate) fn standing(owner: u32, peer: Checked, wants_to_type: bool) -> Option<Standing> {
+    let is_owner = peer.uid == owner;
+    if !is_owner && peer.uid != 0 {
+        return None;
+    }
+    let writer = wants_to_type && (is_owner || peer.admin);
+    Some(Standing {
+        writer,
+        keyboard: writer && is_owner && peer.same_exe && peer.own_terminal,
+    })
+}
+
+/// What happened among the clients, for the proxy to act on and record.
+pub(crate) enum Event {
+    Attached {
+        uid: u32,
+        standing: Standing,
+        tty: String,
+        size: Option<libc::winsize>,
+        /// The program is asked to redraw: not for the first client, which saw it start.
+        redraw: bool,
+    },
+    /// A writer became a viewer: `by` took over.
+    ViewOnly {
+        uid: u32,
+        tty: String,
+        by: u32,
+    },
+    Detached {
+        uid: u32,
+        tty: String,
+        writer: bool,
+    },
+    Input {
+        uid: u32,
+        keyboard: bool,
+        bytes: Vec<u8>,
+    },
+    Resize(libc::winsize),
+}
+
+struct Conn {
+    stream: UnixStream,
+    uid: u32,
+    pid: i32,
+    /// Set once its hello is taken.
+    hello: Option<Standing>,
+    tty: String,
+    decoder: Decoder,
+    out: Vec<u8>,
+    gone: bool,
+}
+
+impl Conn {
+    fn writer(&self) -> bool {
+        self.hello.is_some_and(|s| s.writer)
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        while !self.out.is_empty() && !self.gone {
+            match self.stream.write(&self.out) {
+                Ok(0) => self.gone = true,
+                Ok(n) => {
+                    self.out.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => self.gone = true,
+            }
+        }
+    }
+}
+
+/// The proxy's side: the session's socket and its clients.
+pub(crate) struct Clients {
+    listener: UnixListener,
+    path: PathBuf,
+    owner: u32,
+    /// The session's own pty: a client running on it would read its own output.
+    slave: Option<(u32, u32)>,
+    name: String,
+    conns: Vec<Conn>,
+    /// Paused or private: nothing is shown to clients (see `dark`).
+    dark: bool,
+    events: Vec<Event>,
+}
+
+/// Where a session's socket is: beside its registry entry.
+pub(crate) fn socket_path(id: &str) -> PathBuf {
+    crate::session::dir().join(format!("{id}.sock"))
+}
+
+impl Clients {
+    /// Listen on the session's socket; `slave` is the session's pty.
+    pub(crate) fn open(id: &str, name: &str, slave: RawFd) -> anyhow::Result<Clients> {
+        let path = socket_path(id);
+        // Only the owner may connect; root reaches it by overriding permissions.
+        // SAFETY: umask only swaps the process mask; restored at once.
+        let old = unsafe { libc::umask(0o177) };
+        let bound = UnixListener::bind(&path);
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        let listener = bound.with_context(|| format!("listen on {}", path.display()))?;
+        listener.set_nonblocking(true)?;
+        Ok(Clients {
+            listener,
+            path,
+            // SAFETY: getuid cannot fail.
+            owner: unsafe { libc::getuid() },
+            slave: tty_device(slave),
+            name: name.to_owned(),
+            conns: Vec::new(),
+            dark: false,
+            events: Vec::new(),
+        })
+    }
+
+    /// Take a connected client with the hello it sent: the first, from `ttx shell`.
+    pub(crate) fn add(&mut self, stream: UnixStream, hello: Hello) {
+        if let Some(conn) = self.accept_stream(stream) {
+            self.conns.push(conn);
+            let at = self.conns.len() - 1;
+            self.take_hello(at, hello);
+            if let Some(Event::Attached { redraw, .. }) = self.events.last_mut() {
+                *redraw = false;
+            }
+        }
+    }
+
+    fn accept_stream(&self, stream: UnixStream) -> Option<Conn> {
+        let cred = ttx_proxy::control::peer(&stream)?;
+        if cred.uid != self.owner && cred.uid != 0 {
+            return None;
+        }
+        stream.set_nonblocking(true).ok()?;
+        Some(Conn {
+            stream,
+            uid: cred.uid,
+            pid: cred.pid,
+            hello: None,
+            tty: String::new(),
+            decoder: Decoder::default(),
+            out: Vec::new(),
+            gone: false,
+        })
+    }
+
+    /// The descriptors to poll, appended to `fds`; `room` as for [`serve`](Self::serve):
+    /// without it an attached client's keys wait in its socket, unpolled, not spun on.
+    pub(crate) fn fds(&self, fds: &mut Vec<libc::pollfd>, room: bool) {
+        fds.push(pollfd(self.listener.as_raw_fd(), libc::POLLIN));
+        for c in &self.conns {
+            let mut events = if room || c.hello.is_none() {
+                libc::POLLIN
+            } else {
+                0
+            };
+            if !c.out.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            fds.push(pollfd(c.stream.as_raw_fd(), events));
+        }
+    }
+
+    /// Serve what `fds` (from [`fds`](Self::fds), in order) says is ready; `room` is
+    /// whether the terminal takes more input now.
+    pub(crate) fn serve(&mut self, fds: &[libc::pollfd], room: bool) -> Vec<Event> {
+        for (c, f) in self.conns.iter_mut().zip(fds.iter().skip(1)) {
+            if f.revents & libc::POLLOUT != 0 {
+                c.flush();
+            }
+            if f.revents & (libc::POLLHUP | libc::POLLERR) != 0 && f.revents & libc::POLLIN == 0 {
+                c.gone = true;
+            }
+        }
+        let readable: Vec<usize> = self
+            .conns
+            .iter()
+            .zip(fds.iter().skip(1))
+            .enumerate()
+            .filter(|(_, (c, f))| f.revents & libc::POLLIN != 0 && (room || c.hello.is_none()))
+            .map(|(i, _)| i)
+            .collect();
+        for i in readable {
+            self.read(i);
+        }
+        if fds.first().is_some_and(|f| f.revents & libc::POLLIN != 0) {
+            while let Ok((stream, _)) = self.listener.accept() {
+                if self.conns.len() >= MAX_CLIENTS {
+                    continue;
+                }
+                if let Some(conn) = self.accept_stream(stream) {
+                    self.conns.push(conn);
+                }
+            }
+        }
+        self.reap();
+        std::mem::take(&mut self.events)
+    }
+
+    fn read(&mut self, i: usize) {
+        let mut buf = [0u8; 16 * 1024];
+        let (n, fd) = match recv_with_fd(&self.conns[i].stream, &mut buf) {
+            Ok(got) => got,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+            Err(_) => (0, None),
+        };
+        if n == 0 {
+            self.conns[i].gone = true;
+            return;
+        }
+        self.conns[i].decoder.push(&buf[..n]);
+        // A descriptor is taken only with the hello; any later one is closed here.
+        let mut fd = if self.conns[i].hello.is_none() {
+            fd
+        } else {
+            None
+        };
+        loop {
+            let next = self.conns[i].decoder.next();
+            let (kind, payload) = match next {
+                Ok(Some(f)) => f,
+                Ok(None) => return,
+                Err(_) => {
+                    self.conns[i].gone = true;
+                    return;
+                }
+            };
+            match (self.conns[i].hello, kind) {
+                (None, HELLO) => match Hello::parse(&payload, fd.take()) {
+                    Some(hello) => self.take_hello(i, hello),
+                    None => self.conns[i].gone = true,
+                },
+                (None, _) => self.conns[i].gone = true,
+                (Some(s), INPUT) if s.writer => self.events.push(Event::Input {
+                    uid: self.conns[i].uid,
+                    keyboard: s.keyboard,
+                    bytes: payload,
+                }),
+                (Some(s), RESIZE) if s.writer => {
+                    if let Some(size) = parse_size(&payload) {
+                        self.events.push(Event::Resize(size));
+                    }
+                }
+                // A viewer's keys, and anything unknown, go nowhere.
+                _ => {}
+            }
+        }
+    }
+
+    /// Judge a hello: refuse, or attach as writer or viewer.
+    fn take_hello(&mut self, i: usize, hello: Hello) {
+        let c = &self.conns[i];
+        let ctty = ctty_of(c.pid);
+        if ctty.is_some() && ctty == self.slave {
+            self.refuse(i, "that is this session's own terminal");
+            return;
+        }
+        let own_terminal = c.uid == self.owner
+            && ctty.is_some()
+            && hello.fd.as_ref().and_then(|f| tty_device(f.as_raw_fd())) == ctty;
+        // The terminal served its purpose: the proxy keeps none of a client's terminals.
+        let checked = Checked {
+            uid: c.uid,
+            same_exe: same_exe(c.pid),
+            own_terminal,
+            admin: c.uid == 0 && holds_admin(c.pid),
+        };
+        let Some(standing) = standing(self.owner, checked, hello.flags & VIEW == 0) else {
+            self.refuse(i, "not your session");
+            return;
+        };
+        if hello.flags & LAUNCH != 0 {
+            let welcome = self.welcome(Standing {
+                writer: false,
+                keyboard: false,
+            });
+            let c = &mut self.conns[i];
+            c.send(&welcome);
+            // Answered: it leaves now, which is no attach.
+            c.gone = true;
+            return;
+        }
+        if standing.writer {
+            let by = self.conns[i].uid;
+            for (j, other) in self.conns.iter_mut().enumerate() {
+                if j != i && other.writer() {
+                    other.hello = Some(Standing {
+                        writer: false,
+                        keyboard: false,
+                    });
+                    other.send(&frame(
+                        VIEW_ONLY,
+                        format!("{} took over typing; this terminal only watches now (Ctrl-] d detaches)", who(by)).as_bytes(),
+                    ));
+                    self.events.push(Event::ViewOnly {
+                        uid: other.uid,
+                        tty: other.tty.clone(),
+                        by,
+                    });
+                }
+            }
+        }
+        let welcome = self.welcome(standing);
+        let dark = self.dark;
+        let c = &mut self.conns[i];
+        c.hello = Some(standing);
+        c.tty = hello.tty.clone();
+        c.send(&welcome);
+        if dark {
+            c.send(&frame(NOTICE, DARK_NOTICE.as_bytes()));
+        }
+        self.events.push(Event::Attached {
+            uid: c.uid,
+            standing,
+            tty: hello.tty.clone(),
+            size: hello.size(),
+            redraw: true,
+        });
+    }
+
+    fn welcome(&self, s: Standing) -> Vec<u8> {
+        let mut payload = vec![u8::from(s.writer), u8::from(s.keyboard)];
+        payload.extend_from_slice(self.name.as_bytes());
+        frame(WELCOME, &payload)
+    }
+
+    fn refuse(&mut self, i: usize, why: &str) {
+        let c = &mut self.conns[i];
+        c.send(&frame(REFUSED, why.as_bytes()));
+        c.gone = true;
+        c.hello = None;
+    }
+
+    /// Drop closed connections, noting the attached ones as detached.
+    fn reap(&mut self) {
+        let mut i = 0;
+        while i < self.conns.len() {
+            if self.conns[i].gone {
+                let c = self.conns.remove(i);
+                if let Some(s) = c.hello {
+                    self.events.push(Event::Detached {
+                        uid: c.uid,
+                        tty: c.tty,
+                        writer: s.writer,
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Show the terminal's output to every attached client, unless the session is dark.
+    pub(crate) fn publish(&mut self, bytes: &[u8]) {
+        if self.dark {
+            return;
+        }
+        for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
+            for chunk in bytes.chunks(MAX_FRAME) {
+                c.out.extend_from_slice(&frame(OUTPUT, chunk));
+            }
+            c.flush();
+            if !c.writer() && c.out.len() > VIEWER_BACKLOG {
+                c.gone = true;
+            }
+        }
+    }
+
+    /// Show a line to the writer, as the proxy's capture-health notices once were shown on
+    /// its terminal; false when no one types here.
+    pub(crate) fn notify_writer(&mut self, text: &[u8]) -> bool {
+        let Some(c) = self.conns.iter_mut().find(|c| c.writer()) else {
+            return false;
+        };
+        c.send(&frame(OUTPUT, text));
+        true
+    }
+
+    /// Whether a writer is attached.
+    pub(crate) fn has_writer(&self) -> bool {
+        self.conns.iter().any(Conn::writer)
+    }
+
+    /// Whether the writer is so far behind that the terminal should wait for it.
+    pub(crate) fn backlogged(&self) -> bool {
+        self.conns
+            .iter()
+            .any(|c| c.writer() && c.out.len() > WRITER_BACKLOG)
+    }
+
+    /// The writer's terminal (empty without one) and the viewers, for `ttx shell list`.
+    pub(crate) fn summary(&self) -> (String, u32) {
+        let writer = self
+            .conns
+            .iter()
+            .find(|c| c.writer())
+            .map(|c| c.tty.clone())
+            .unwrap_or_default();
+        let viewers = self
+            .conns
+            .iter()
+            .filter(|c| c.hello.is_some_and(|s| !s.writer))
+            .count();
+        (writer, u32::try_from(viewers).unwrap_or(u32::MAX))
+    }
+
+    /// The daemon paused or resumed the session. While it is dark, nothing reaches a
+    /// client: ttx cannot pause the terminals clients run on along with it (they are not
+    /// rule-1 relays), and their own recordings would keep what the pause hides.
+    pub(crate) fn set_dark(&mut self, dark: bool) {
+        if dark == self.dark {
+            return;
+        }
+        self.dark = dark;
+        let text = if dark {
+            DARK_NOTICE
+        } else {
+            "the session is recorded again: shown here again"
+        };
+        for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
+            c.send(&frame(NOTICE, text.as_bytes()));
+        }
+    }
+
+    /// The command ended: tell every client how, giving each a moment to take the rest.
+    pub(crate) fn end(mut self, code: i32) {
+        for c in &mut self.conns {
+            let _ = c.stream.set_nonblocking(false);
+            let _ = c.stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let mut rest = std::mem::take(&mut c.out);
+            if c.hello.is_some() {
+                rest.extend_from_slice(&frame(ENDED, &code.to_le_bytes()));
+            }
+            let _ = c.stream.write_all(&rest);
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for Clients {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+const DARK_NOTICE: &str = "the session is paused: nothing is shown here until it resumes \
+     (this terminal would record it); `ttx capture resume`, typed blind, or Ctrl-] d";
+
+fn who(uid: u32) -> String {
+    if uid == 0 {
+        "root".into()
+    } else {
+        format!("uid {uid}")
+    }
+}
+
+/// The detach key: Ctrl-] then `d`. A lone Ctrl-] before any other key passes both on,
+/// and Ctrl-] Ctrl-] sends one.
+#[derive(Default)]
+pub(crate) struct DetachKey {
+    held: bool,
+}
+
+impl DetachKey {
+    /// The keys to pass on, and whether the detach key was typed (keys after it are dropped).
+    pub(crate) fn feed(&mut self, keys: &[u8]) -> (Vec<u8>, bool) {
+        let mut out = Vec::with_capacity(keys.len());
+        for &b in keys {
+            if self.held {
+                self.held = false;
+                match b {
+                    b'd' => return (out, true),
+                    PREFIX => out.push(PREFIX),
+                    _ => out.extend_from_slice(&[PREFIX, b]),
+                }
+            } else if b == PREFIX {
+                self.held = true;
+            } else {
+                out.push(b);
+            }
+        }
+        (out, false)
+    }
+}
+
+/// How a client ended.
+enum End {
+    Detached,
+    Ended(i32),
+}
+
+/// The client's side, until it detaches or the session ends: the exit code to leave with.
+/// `name` names the session in messages; `quiet` leaves out the end message, as
+/// `ttx shell` printed nothing of its own when its command ended.
+fn client(
+    mut stream: UnixStream,
+    owner: u32,
+    name: &str,
+    view: bool,
+    quiet: bool,
+) -> anyhow::Result<i32> {
+    // SAFETY: isatty and geteuid only query.
+    let (tty, me) = (unsafe { libc::isatty(0) } == 1, unsafe { libc::geteuid() });
+    anyhow::ensure!(
+        tty || view,
+        "typing into a session needs a terminal: --view only watches"
+    );
+    let size = if tty { winsize(0).ok() } else { None };
+    let tty_name = std::fs::read_link("/proc/self/fd/0")
+        .ok()
+        .filter(|_| tty)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut hello = vec![if view { VIEW } else { 0 }];
+    hello.extend_from_slice(&size.map_or(0, |s| s.ws_row).to_le_bytes());
+    hello.extend_from_slice(&size.map_or(0, |s| s.ws_col).to_le_bytes());
+    hello.extend_from_slice(tty_name.as_bytes());
+    // Only to a proxy of our own: root's terminal is never handed to a user's process.
+    let vouch = (tty && !view && me == owner).then_some(0);
+    let wake = Wake::install()?;
+    let saved = if tty { Some(tcgetattr(0)?) } else { None };
+    // Raw before the hello, so no key typed once the session answers is lost to the
+    // change; but a session starting takes its pty's modes from this terminal, cooked.
+    let mut raw = None;
+    if !quiet {
+        raw = saved.as_ref().map(RawMode::enter).transpose()?;
+    }
+    send_with_fd(&stream, &frame(HELLO, &hello), vouch).context("reach the session")?;
+    let (writer, keyboard, shown) = welcome(&mut stream)?;
+    if raw.is_none() {
+        raw = saved.as_ref().map(RawMode::enter).transpose()?;
+    }
+    let name = if shown.is_empty() {
+        name.to_owned()
+    } else {
+        shown
+    };
+    // What a user's proxy sends reaches root's terminal only filtered, as a replay does.
+    let mut filter = (me != owner).then(crate::termfilter::Filter::default);
+    let mut say = |text: &str| {
+        let line = format!("\r\n[ttx] {}\r\n", crate::client::clean(text));
+        let _ = crate::shell::write_all(1, line.as_bytes());
+    };
+    if writer && !keyboard {
+        say(if me == owner {
+            "your keys here do not count as typed by hand (another ttx than the session's, or not your terminal)"
+        } else {
+            "you type as root here: recorded as root's, never as the owner's keyboard"
+        });
+    } else if !writer && !view {
+        say("this terminal only watches (Ctrl-] d detaches)");
+    }
+    let end = relay(&mut stream, &wake, writer, &mut filter, &mut say);
+    drop(raw);
+    if let Some(f) = filter.as_ref() {
+        let _ = crate::shell::write_all(1, f.leave_alternate().as_bytes());
+    }
+    match end? {
+        End::Detached => {
+            eprintln!("\r\nttx: detached from {name} (ttx attach {name})");
+            Ok(0)
+        }
+        End::Ended(code) => {
+            if !quiet {
+                eprintln!("\r\nttx: {name} ended, exit {code}");
+            }
+            Ok(code)
+        }
+    }
+}
+
+/// Read the proxy's answer to a hello: (writer, keyboard, name), or why it refused.
+fn welcome(stream: &mut UnixStream) -> anyhow::Result<(bool, bool, String)> {
+    // A proxy starting up may wait on the daemon for its spool.
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut decoder = Decoder::default();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some((kind, payload)) = decoder.next()? {
+            stream.set_read_timeout(None)?;
+            let text = |p: &[u8]| crate::client::clean(&String::from_utf8_lossy(p));
+            match (kind, payload.as_slice()) {
+                (WELCOME, [writer, keyboard, name @ ..]) => {
+                    return Ok((*writer != 0, *keyboard != 0, text(name)));
+                }
+                (REFUSED, why) => anyhow::bail!("{}", text(why)),
+                _ => anyhow::bail!("the session answered out of turn"),
+            }
+        }
+        let n = stream.read(&mut buf).context("hear from the session")?;
+        anyhow::ensure!(n > 0, "the session went away before answering");
+        decoder.push(&buf[..n]);
+    }
+}
+
+/// Relay between this terminal and the session until either ends.
+fn relay(
+    stream: &mut UnixStream,
+    wake: &Wake,
+    mut writer: bool,
+    filter: &mut Option<crate::termfilter::Filter>,
+    say: &mut dyn FnMut(&str),
+) -> anyhow::Result<End> {
+    stream.set_nonblocking(true)?;
+    let mut key = DetachKey::default();
+    let mut decoder = Decoder::default();
+    let mut to_proxy: Vec<u8> = Vec::new();
+    let mut stdin_open = true;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut fds = [
+            pollfd(stream.as_raw_fd(), {
+                let mut e = libc::POLLIN;
+                if !to_proxy.is_empty() {
+                    e |= libc::POLLOUT;
+                }
+                e
+            }),
+            pollfd(wake.read_fd(), libc::POLLIN),
+            pollfd(
+                if stdin_open && to_proxy.len() < MAX_FRAME {
+                    0
+                } else {
+                    -1
+                },
+                libc::POLLIN,
+            ),
+        ];
+        // SAFETY: a valid array of three pollfds.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e).context("poll");
+        }
+        if fds[1].revents != 0 {
+            let woke = wake.take();
+            // The terminal closed (SIGHUP), or someone asked this client to go: detach.
+            if woke.hangup {
+                return Ok(End::Detached);
+            }
+            if woke.winch
+                && writer
+                && let Ok(size) = winsize(0)
+            {
+                let mut p = size.ws_row.to_le_bytes().to_vec();
+                p.extend_from_slice(&size.ws_col.to_le_bytes());
+                to_proxy.extend_from_slice(&frame(RESIZE, &p));
+            }
+        }
+        if fds[2].revents != 0 {
+            match crate::shell::read(0, &mut buf[..MAX_FRAME]) {
+                // A viewer reading from no terminal just stops reading it.
+                Ok(0) | Err(_) if !writer => stdin_open = false,
+                // The terminal hung up.
+                Ok(0) | Err(_) => return Ok(End::Detached),
+                Ok(n) => {
+                    let (keys, detach) = key.feed(&buf[..n]);
+                    if writer && !keys.is_empty() {
+                        to_proxy.extend_from_slice(&frame(INPUT, &keys));
+                    }
+                    if detach {
+                        flush_blocking(stream, &to_proxy);
+                        return Ok(End::Detached);
+                    }
+                }
+            }
+        }
+        if fds[0].revents & libc::POLLOUT != 0 {
+            match stream.write(&to_proxy) {
+                Ok(n) => {
+                    to_proxy.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => anyhow::bail!("lost the session"),
+            }
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            match stream.read(&mut buf) {
+                Ok(0) => anyhow::bail!("lost the session: its proxy went away"),
+                Ok(n) => decoder.push(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e).context("lost the session"),
+            }
+            while let Some((kind, payload)) = decoder.next()? {
+                match kind {
+                    OUTPUT => {
+                        let shown = match filter.as_mut() {
+                            Some(f) => {
+                                let mut out = Vec::with_capacity(payload.len());
+                                f.push(&payload, &mut out);
+                                out
+                            }
+                            None => payload,
+                        };
+                        anyhow::ensure!(crate::shell::write_all(1, &shown), "the terminal is gone");
+                    }
+                    NOTICE => say(&String::from_utf8_lossy(&payload)),
+                    VIEW_ONLY => {
+                        writer = false;
+                        to_proxy.clear();
+                        say(&String::from_utf8_lossy(&payload));
+                    }
+                    ENDED => {
+                        let code = payload
+                            .get(..4)
+                            .and_then(|b| b.try_into().ok())
+                            .map_or(1, i32::from_le_bytes);
+                        return Ok(End::Ended(code));
+                    }
+                    REFUSED => anyhow::bail!(
+                        "{}",
+                        crate::client::clean(&String::from_utf8_lossy(&payload))
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Send what is left before leaving, for at most a moment.
+fn flush_blocking(stream: &mut UnixStream, bytes: &[u8]) {
+    if stream.set_nonblocking(false).is_ok()
+        && stream
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .is_ok()
+    {
+        let _ = stream.write_all(bytes);
+    }
+}
+
+/// `ttx shell [-d] [--name N] [command]` at a terminal: start the session's proxy as a
+/// process of its own and attach to it (or, detached, only start it).
+pub(crate) fn start(command: &[String], name: Option<&str>, detached: bool) -> anyhow::Result<i32> {
+    let (ours, theirs) = UnixStream::pair().context("socket pair")?;
+    let mut proxy = std::process::Command::new(std::env::current_exe().context("find ttx")?);
+    // The name first, empty for none, so no command can pass for it.
+    proxy
+        .args(["__session", name.unwrap_or_default(), "--"])
+        .args(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let fd = theirs.as_raw_fd();
+    // SAFETY: setsid and dup2 are async-signal-safe; nothing else runs in the child.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut proxy, move || {
+            // Its own session, with no controlling terminal: closing ours does not reach it.
+            if libc::setsid() < 0 || libc::dup2(fd, 3) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = proxy.spawn().context("start the session's proxy")?;
+    drop(theirs);
+    // Reaped by whoever inherits it once this client leaves; while it stays, it is ours.
+    std::mem::forget(child);
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if detached {
+        // SAFETY: isatty only queries.
+        let tty = unsafe { libc::isatty(0) } == 1;
+        let mut hello = vec![LAUNCH];
+        hello.extend_from_slice(&[0; 4]);
+        send_with_fd(&ours, &frame(HELLO, &hello), tty.then_some(0))
+            .context("reach the session")?;
+        let mut stream = ours;
+        let (_, _, name) = welcome(&mut stream)?;
+        println!("started {name} (ttx attach {name})");
+        return Ok(0);
+    }
+    client(ours, me, name.unwrap_or("the session"), false, true)
+}
+
+/// `ttx __session NAME -- [command]` (NAME empty for none): the detached proxy, with its first client's
+/// socket on descriptor 3.
+pub(crate) fn proxy_main(args: &[String]) -> ! {
+    // Nothing of the caller's stays open here but what it handed over on purpose.
+    // SAFETY: close_range on descriptors this process does not use.
+    unsafe { libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32) };
+    // SAFETY: descriptor 3 is the socket `start` put there; nothing else owns it. The
+    // command must not inherit it.
+    let stream = unsafe {
+        libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
+        UnixStream::from_raw_fd(3)
+    };
+    let answer = stream.try_clone();
+    let result = (|| {
+        let (name, command) = args.split_first().context("no session name")?;
+        let name = Some(name.as_str()).filter(|n| !n.is_empty());
+        // Whether or not the parser kept the `--` before the command.
+        let command = command.strip_prefix(&["--".to_owned()]).unwrap_or(command);
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut buf = [0u8; 4096];
+        let (n, fd) = recv_with_fd(&stream, &mut buf)?;
+        let mut decoder = Decoder::default();
+        decoder.push(&buf[..n]);
+        let hello = match decoder.next()? {
+            Some((HELLO, payload)) => Hello::parse(&payload, fd),
+            _ => None,
+        }
+        .context("no hello from ttx shell")?;
+        stream.set_read_timeout(None)?;
+        crate::shell::run_session(command, name, stream, hello)
+    })();
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            if let Ok(mut s) = answer {
+                let _ = s.write_all(&frame(REFUSED, format!("{e:#}").as_bytes()));
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `ttx attach [--view] ID|NAME` for a live session: owner or root.
+pub(crate) fn attach(live: &crate::session::Live, view: bool) -> anyhow::Result<i32> {
+    let e = &live.entry;
+    let name = if e.name.is_empty() { &e.id } else { &e.name };
+    let path = live.socket();
+    let stream = UnixStream::connect(&path).with_context(|| format!("reach session {name}"))?;
+    // Anyone could bind there before a proxy that had gone: it must be the entry's proxy,
+    // run by its owner, checked now that it is connected (the pid could have been reused).
+    let pid = e.proxy_pid;
+    anyhow::ensure!(
+        ttx_proxy::control::peer(&stream)
+            .is_some_and(|c| u32::try_from(c.pid).ok() == Some(pid) && c.uid == live.owner)
+            && crate::shell::start_ticks(&pid.to_string()) == Some(e.proxy_start),
+        "the socket of {name} is held by another process"
+    );
+    anyhow::ensure!(
+        std::env::var("TTX_TERMINAL").ok().as_deref() != Some(e.id.as_str()),
+        "you are in {name} already"
+    );
+    client(stream, live.owner, name, view, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_arrive_whole_however_they_are_cut() {
+        let mut wire = frame(INPUT, b"abc");
+        wire.extend(frame(ENDED, &7i32.to_le_bytes()));
+        let mut d = Decoder::default();
+        let mut got = Vec::new();
+        for b in wire {
+            d.push(&[b]);
+            while let Some(f) = d.next().expect("frame") {
+                got.push(f);
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                (INPUT, b"abc".to_vec()),
+                (ENDED, 7i32.to_le_bytes().to_vec())
+            ]
+        );
+        let mut huge = Decoder::default();
+        huge.push(&[OUTPUT, 0xff, 0xff, 0xff, 0x7f]);
+        assert!(huge.next().is_err(), "an oversized frame is refused");
+    }
+
+    #[test]
+    fn ctrl_bracket_d_detaches_and_any_other_key_passes_both_on() {
+        let mut k = DetachKey::default();
+        assert_eq!(k.feed(b"ls\r"), (b"ls\r".to_vec(), false));
+        assert_eq!(k.feed(b"a\x1dd z"), (b"a".to_vec(), true));
+        let mut k = DetachKey::default();
+        assert_eq!(k.feed(b"\x1dx"), (b"\x1dx".to_vec(), false));
+        assert_eq!(k.feed(b"\x1d\x1d"), (b"\x1d".to_vec(), false));
+        // Held across reads until the next key says what it was.
+        assert_eq!(k.feed(b"\x1d"), (Vec::new(), false));
+        assert_eq!(k.feed(b"d"), (Vec::new(), true));
+        let mut k = DetachKey::default();
+        assert_eq!(k.feed(b"\x1d"), (Vec::new(), false));
+        assert_eq!(k.feed(b"q"), (b"\x1dq".to_vec(), false));
+    }
+
+    #[test]
+    fn only_the_owners_own_ttx_on_its_own_terminal_types_as_the_keyboard() {
+        let owner = 1000;
+        let all = Checked {
+            uid: owner,
+            same_exe: true,
+            own_terminal: true,
+            admin: false,
+        };
+        let yes = Standing {
+            writer: true,
+            keyboard: true,
+        };
+        assert_eq!(standing(owner, all, true), Some(yes));
+        let typing_only = Some(Standing {
+            writer: true,
+            keyboard: false,
+        });
+        assert_eq!(
+            standing(
+                owner,
+                Checked {
+                    same_exe: false,
+                    ..all
+                },
+                true
+            ),
+            typing_only,
+            "another ttx (an upgrade, or an agent's own program)"
+        );
+        assert_eq!(
+            standing(
+                owner,
+                Checked {
+                    own_terminal: false,
+                    ..all
+                },
+                true
+            ),
+            typing_only,
+            "no terminal handed over, or not its controlling one"
+        );
+        let viewer = Some(Standing {
+            writer: false,
+            keyboard: false,
+        });
+        assert_eq!(standing(owner, all, false), viewer, "--view never types");
+        assert_eq!(
+            standing(owner, Checked { uid: 1001, ..all }, true),
+            None,
+            "another user is refused"
+        );
+        let root = Checked {
+            uid: 0,
+            admin: true,
+            ..all
+        };
+        assert_eq!(
+            standing(owner, root, true),
+            typing_only,
+            "root types as root"
+        );
+        assert_eq!(
+            standing(
+                owner,
+                Checked {
+                    admin: false,
+                    ..root
+                },
+                true
+            ),
+            viewer,
+            "a root without CAP_SYS_ADMIN only watches"
+        );
+        assert_eq!(standing(0, root, true), Some(yes), "root's own session");
+    }
+
+    #[test]
+    fn a_tty_nr_decodes_to_the_device_fstat_reports() {
+        for (major, minor) in [(136u32, 3u32), (136, 300), (4, 1), (143, 1_048_575)] {
+            let nr = u64::from(minor & 0xff)
+                | (u64::from(major & 0xfff) << 8)
+                | (u64::from(minor & !0xff) << 12);
+            assert_eq!(decode_tty_nr(nr), Some((major, minor)));
+            let dev = libc::makedev(major, minor);
+            assert_eq!((libc::major(dev), libc::minor(dev)), (major, minor));
+        }
+        assert_eq!(decode_tty_nr(0), None);
+    }
+
+    #[test]
+    fn a_descriptor_sent_with_the_hello_arrives_with_it() {
+        let (a, b) = UnixStream::pair().expect("pair");
+        let (r, _w) = io::pipe().expect("pipe");
+        let mut hello = vec![VIEW, 24, 0, 80, 0];
+        hello.extend_from_slice(b"/dev/pts/9");
+        send_with_fd(&a, &frame(HELLO, &hello), Some(r.as_raw_fd())).expect("send");
+        let mut buf = [0u8; 256];
+        let (n, fd) = recv_with_fd(&b, &mut buf).expect("recv");
+        let mut d = Decoder::default();
+        d.push(&buf[..n]);
+        let (kind, payload) = d.next().expect("frame").expect("whole");
+        assert_eq!(kind, HELLO);
+        let h = Hello::parse(&payload, fd).expect("hello");
+        assert_eq!(
+            (h.flags, h.rows, h.cols, h.tty.as_str()),
+            (VIEW, 24, 80, "/dev/pts/9")
+        );
+        assert!(h.fd.is_some(), "the descriptor came along");
+        assert!(
+            tty_device(h.fd.as_ref().expect("fd").as_raw_fd()).is_none(),
+            "a pipe is no terminal"
+        );
+    }
+}
