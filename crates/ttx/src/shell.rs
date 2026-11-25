@@ -298,16 +298,18 @@ fn run_as(
         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
         exit_code: status,
     })));
-    // Clients hear the end before the recording is saved, which waits on the daemon:
-    // one that is down would leave them waiting with no word.
-    if let Some(mut clients) = relay.clients.take() {
-        if delivery.is_some() {
-            clients.notify("the command ended; its recording is being saved");
-        }
+    // Clients hear the end once the recording is closed, as `ttx shell` left only then;
+    // but before a daemon's save, which a daemon that is down would hold with no word.
+    if delivery.as_ref().is_some_and(Delivery::needs_control)
+        && let Some(clients) = relay.clients.take()
+    {
         clients.end(exit_code(status));
     }
     if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
         let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
+    }
+    if let Some(clients) = relay.clients.take() {
+        clients.end(exit_code(status));
     }
     // Gone from the list before anyone stopping it, or attached, hears the end.
     drop(relay.session);
@@ -1058,6 +1060,8 @@ impl Relay {
                     }
                 }
                 crate::detach::Event::Resize(size) => self.resize(size),
+                // Shown the session again after a stretch of nothing: it redraws.
+                crate::detach::Event::Darkened => self.nudge(),
             }
         }
         if changed && let Some(session) = self.session.as_mut() {

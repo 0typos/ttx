@@ -89,6 +89,9 @@ pub struct TrackRequest {
     pub pause: bool,
     /// A pause the daemon ends after this many seconds (0: none).
     pub for_secs: u32,
+    /// The configured `ttx`, whose detachable proxies darken their clients (none: no
+    /// proxy is trusted to).
+    pub binary: Option<PathBuf>,
     /// The pts indexes changed, target first, or why not.
     pub done: tokio::sync::oneshot::Sender<Result<Vec<i32>, String>>,
 }
@@ -1472,6 +1475,7 @@ impl Ttxd for Service {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
+        let binary = tracking.proxy_binary().ok();
         // Authorization happens in the drain loop, after it has seen the
         // caller's own exec, and with the live model it changes.
         let (done, result) = tokio::sync::oneshot::channel();
@@ -1488,6 +1492,7 @@ impl Ttxd for Service {
                 private: req.private,
                 pause: req.pause,
                 for_secs: req.for_secs,
+                binary,
                 done,
             })
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
@@ -3995,7 +4000,7 @@ fn same_exe(a: u32, b: u32) -> bool {
 }
 
 /// Whether both paths refer to the same device and inode.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let identity = |path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
     matches!((identity(a), identity(b)), (Ok(x), Ok(y)) if x == y)

@@ -25,7 +25,11 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         // no terminal nothing is typed, so that is what was asked.
         // SAFETY: isatty only queries the descriptor.
         let typing = !view && unsafe { libc::isatty(0) } == 1;
-        anyhow::ensure!(!typing, "not detachable: started without --detachable");
+        anyhow::ensure!(
+            !typing,
+            "not detachable: it stays with its terminal (--fixed, nested in another ttx shell, \
+             or on pipes); --view watches it"
+        );
         id = live.entry.id;
     }
     let id = id

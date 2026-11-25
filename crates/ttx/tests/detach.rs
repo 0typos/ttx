@@ -503,13 +503,7 @@ fn a_shell_ending_while_attached_ends_the_client_with_its_exit_code() {
 #[test]
 fn ttx_shell_at_a_terminal_leaves_with_its_commands_exit_code_and_says_nothing_of_its_own() {
     let f = Fixture::new();
-    let mut a = f.term(&[
-        "shell",
-        "--detachable",
-        "sh",
-        "-c",
-        "echo started-$((6*7)); exit 7",
-    ]);
+    let mut a = f.term(&["shell", "sh", "-c", "echo started-$((6*7)); exit 7"]);
     assert_eq!(a.exit(), 7);
     assert!(a.text().contains("started-42"), "{}", a.text());
     assert!(!a.text().contains("ttx:"), "{}", a.text());
@@ -518,7 +512,7 @@ fn ttx_shell_at_a_terminal_leaves_with_its_commands_exit_code_and_says_nothing_o
 #[test]
 fn ttx_shell_at_a_terminal_detaches_and_is_attached_again() {
     let f = Fixture::new();
-    let mut a = f.term(&["shell", "--detachable", "--name", "fg", "/bin/sh"]);
+    let mut a = f.term(&["shell", "--name", "fg", "/bin/sh"]);
     a.wait_for("$ ");
     a.write(b"echo in-$((5+5))\r");
     a.wait_for("in-10");
@@ -573,7 +567,6 @@ fn a_large_paste_reaches_the_command_whole_through_the_client() {
     let f = Fixture::new();
     let mut a = f.term(&[
         "shell",
-        "--detachable",
         "/bin/sh",
         "-c",
         "stty raw -echo; echo ready; head -c 300000 | wc -c; exit 4",
@@ -707,9 +700,9 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
 }
 
 #[test]
-fn a_plain_ttx_shell_stays_with_its_terminal_and_is_not_attached_to() {
+fn a_fixed_ttx_shell_stays_with_its_terminal_and_is_not_attached_to() {
     let f = Fixture::new();
-    let mut a = f.term(&["shell", "--name", "fixed", "/bin/sh"]);
+    let mut a = f.term(&["shell", "--fixed", "--name", "fixed", "/bin/sh"]);
     a.wait_for("$ ");
     let row = f.until_state("fixed", "fixed");
     assert_eq!(row["detachable"], false);
@@ -718,7 +711,7 @@ fn a_plain_ttx_shell_stays_with_its_terminal_and_is_not_attached_to() {
     assert_eq!(row["terminal"], a.tty.as_str());
     let mut b = f.term(&["attach", "fixed"]);
     assert_eq!(b.exit(), 1);
-    b.wait_for("not detachable: started without --detachable");
+    b.wait_for("not detachable: it stays with its terminal");
     // Closing its terminal ends it, as before.
     a.close();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -739,17 +732,50 @@ fn a_plain_ttx_shell_stays_with_its_terminal_and_is_not_attached_to() {
 }
 
 #[test]
-fn detachable_needs_a_terminal_unless_started_detached() {
+fn ttx_shell_at_a_terminal_is_detachable_and_closing_the_terminal_detaches_it() {
+    let f = Fixture::new();
+    let mut a = f.term(&["shell", "--name", "dflt", "/bin/sh"]);
+    a.wait_for("$ ");
+    let row = f.until_state("dflt", "attached");
+    assert_eq!(row["detachable"], true);
+    assert_ne!(
+        row["proxy_pid"].as_u64(),
+        u64::try_from(a.pid).ok(),
+        "its proxy is a process of its own"
+    );
+    a.close();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while a.status.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the client outlived its terminal"
+        );
+        a.drain();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.until_state("dflt", "detached");
+    let mut b = f.attach(&["dflt"], 0);
+    b.write(b"exit 6\r");
+    assert_eq!(b.exit(), 6);
+}
+
+#[test]
+fn ttx_shell_on_pipes_keeps_its_proxy_in_process() {
     let f = Fixture::new();
     let out = f
         .ttx()
-        .args(["shell", "--detachable", "true"])
+        .args(["shell", "/bin/sh", "-c", "echo $PPID; exit 4"])
         .stdin(Stdio::null())
         .output()
         .expect("run");
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(4));
+    // The shell's parent, its proxy, is no `__session`: it is the `ttx shell` itself,
+    // which has gone with it. No session socket is left either.
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("-d starts it detached"),
-        "{out:?}"
+        !std::fs::read_dir(f.dir.path().join("runtime/ttx/sessions"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "sock"))
     );
 }

@@ -321,6 +321,11 @@ impl Live {
         self.processes.get(&pid).is_some_and(|p| p.comm == "ttx")
     }
 
+    /// Whether `pid` leads a session of its own, as a detachable `ttx shell`'s proxy does.
+    pub fn leads_session(&self, pid: u32) -> bool {
+        self.processes.get(&pid).is_some_and(|p| p.sid == pid)
+    }
+
     /// The listing, sorted by pts index, including unresolved startup sessions.
     pub fn list(&self, sockets: &Sockets, uid: u32) -> Vec<api::Terminal> {
         let mut sessions = HashMap::new();
@@ -635,7 +640,15 @@ impl Live {
     /// Whether a writer of this terminal's master with no terminal of its
     /// own (a tmux, screen, or zellij server; conmon) talks over a socket
     /// to a process on a terminal: a relay `private_hops` cannot follow.
-    pub fn socket_relayed(&self, tty_ptr: u64, sockets: &Sockets) -> bool {
+    /// Writers `darkens_its_clients` vouches for are left out: a detachable
+    /// `ttx shell`'s proxy shows its clients nothing while it is dark until
+    /// each has untracked its own terminal.
+    pub fn socket_relayed(
+        &self,
+        tty_ptr: u64,
+        sockets: &Sockets,
+        darkens_its_clients: &dyn Fn(u32) -> bool,
+    ) -> bool {
         let on_a_terminal = |pid: u32| {
             self.processes
                 .get(&pid)
@@ -644,7 +657,7 @@ impl Live {
         self.terminals.get(&tty_ptr).is_some_and(|t| {
             t.master_writers
                 .iter()
-                .filter(|&&w| !on_a_terminal(w))
+                .filter(|&&w| !on_a_terminal(w) && !darkens_its_clients(w))
                 .any(|&w| {
                     // Either side of the pair, as the dump may list it.
                     sockets.peers_of(w).any(on_a_terminal)
@@ -1441,15 +1454,26 @@ mod tests {
         live.bytes(&bytes(0xc, 9, PTY_TYPE_MASTER, 500), 1, None);
         assert_eq!(live.private_hops(0xc), Some(vec![(0xb, 500), (0xa, 300)]));
         assert_eq!(live.private_hops(0xa), None);
-        assert!(!live.socket_relayed(0xb, &Sockets::default()));
+        assert!(!live.socket_relayed(0xb, &Sockets::default(), &|_| false));
     }
 
     #[test]
     fn a_terminal_drawn_by_a_tmux_server_is_socket_relayed() {
         let (live, s) = tmux();
-        assert!(live.socket_relayed(0xb, &s));
-        assert!(!live.socket_relayed(0xa, &s));
-        assert!(!live.socket_relayed(0xb, &Sockets::default()));
+        assert!(live.socket_relayed(0xb, &s, &|_| false));
+        assert!(!live.socket_relayed(0xa, &s, &|_| false));
+        assert!(!live.socket_relayed(0xb, &Sockets::default(), &|_| false));
+    }
+
+    #[test]
+    fn a_detachable_ttx_shells_clients_are_not_a_foreign_relay() {
+        // The same shape, with the server a verified detachable session's proxy.
+        let (live, s) = tmux();
+        assert!(!live.socket_relayed(0xb, &s, &|w| w == 400));
+        assert!(
+            live.socket_relayed(0xb, &s, &|w| w == 999),
+            "only the writer vouched for is left out"
+        );
     }
     #[test]
     fn output_drained_after_its_writers_exit_is_kept_for_the_run_only() {

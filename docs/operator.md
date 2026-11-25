@@ -488,17 +488,7 @@ counts only while its proxy runs as that owner.
 
 #### Detach and attach
 
-Detachable sessions are opt-in for now. A plain `ttx shell` runs its proxy in
-the process you started, on your terminal, and ends with it; pause, untrack
-and `ttx private` work in it as they always have, and `ttx attach NAME` on it
-is refused (`--view` watches its recording). Inside a detachable session,
-pausing or untracking blanks the attached view and `ttx private` is refused
-(below), because ttx cannot yet darken the terminals attached to it. The next
-step is for each attached terminal to untrack itself through the daemon when
-the session goes dark, and for the daemon to allow `ttx private` under a proxy
-running its configured `ttx`; then detachable becomes the default.
-
-`ttx shell --detachable [--name NAME] [CMD]` starts its proxy as a process of its own (its own
+`ttx shell [--name NAME] [CMD]` at a terminal starts its proxy as a process of its own (its own
 session, no controlling terminal, standard streams on `/dev/null`, the working
 directory it was started in) and attaches the terminal to it. The proxy holds
 the shell's pty and records it whether or not a terminal is attached, so:
@@ -506,9 +496,13 @@ the shell's pty and records it whether or not a terminal is attached, so:
 - Ctrl-] then `d` detaches and prints `detached from NAME (ttx attach NAME)`;
   closing the terminal detaches too. Ctrl-] then any other key sends both, and
   Ctrl-] Ctrl-] sends one Ctrl-].
-- `ttx shell -d [--name NAME] [CMD]` (`--detach`, which implies
-  `--detachable`) starts a session detached and prints its name (its id when
-  unnamed). `--detachable` without `-d` needs a terminal to attach.
+- `ttx shell -d [--name NAME] [CMD]` (`--detach`) starts a session detached
+  and prints its name (its id when unnamed).
+- `ttx shell --fixed` keeps the proxy in the process you started, on your
+  terminal: it ends when the terminal closes, and `ttx attach NAME` on it is
+  refused (`--view` watches its recording). So do a `ttx shell` on pipes (a
+  script), one nested in a terminal another `ttx shell` owns (which relays it,
+  as before), `ttx exec`, and `ttx agent shell`.
 - `ttx attach NAME` (or its id) attaches; `ttx attach --view NAME` only
   watches. One terminal types at a time: a new attach takes the keys, and the
   terminal that had them is told and only watches from then on. The pty takes
@@ -543,15 +537,21 @@ the shell's pty and records it whether or not a terminal is attached, so:
   are recorded with their bytes as root's (as `ttx send` records), never as
   the owner's keyboard, and a line they touch vouches for nothing until it
   has run.
-- While the session is paused or untracked, attached terminals are shown
-  nothing: ttx cannot pause the terminals clients run on along with the
-  session, and their own recordings would keep what the pause hides. Type
-  `ttx capture resume` blind, or detach. `ttx private` is refused in an
-  attached session (its terminal is drawn through a socket, as under tmux);
-  run it from the terminal itself.
+- Pause, untrack and `ttx private` take attached terminals dark with the
+  session. The daemon darkens the session's own pty (and the proxy stops its
+  recording), but an attached terminal is not a relay it can see; so the
+  proxy tells every attached client the session is dark and shows it nothing
+  more until the client has untracked its own terminal through the daemon,
+  as `ttx capture untrack` would (yours, or root's for root's client). When
+  the session is recorded again, each client tracks its terminal again, but
+  only if it was the one that darkened it: a terminal you paused yourself
+  stays paused. A client that cannot darken its terminal (no daemon, a
+  refusal, output not on its own controlling terminal) is shown nothing until
+  the session is recorded again, and says why. The daemon allows `ttx
+  private` in an attached session when the session's proxy leads its own
+  session and runs its configured `ttx`; a terminal drawn by tmux, screen or
+  a container is refused as before.
 - `ttx private` never detaches: it ends with the terminal it was typed in.
-  `ttx exec` and `ttx agent shell` stay with the process that started them,
-  as before.
 - A session outlives your logout only if systemd keeps your processes and
   `$XDG_RUNTIME_DIR` (where it is found again): `loginctl enable-linger`, and
   `KillUserProcesses=no` in `logind.conf` (the default on most distributions).

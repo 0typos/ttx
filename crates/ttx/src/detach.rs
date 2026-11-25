@@ -1,10 +1,14 @@
 //! Detachable `ttx shell` sessions: one proxy process per terminal (decision 9) that
 //! outlives the terminal it was started from, and the clients that attach to it.
 //!
-//! Opt-in (`ttx shell --detachable`, or `-d`) until pause, untrack and private can darken
-//! attached terminals: a plain `ttx shell` keeps its proxy in-process.
+//! The default at a terminal; `ttx shell --fixed`, a `ttx shell` nested in another, one
+//! on pipes, `ttx exec --pty` and `ttx private` keep their proxy in-process.
 //!
-//! `ttx shell --detachable` at a terminal starts the proxy as its own session (`ttx __session`: no
+//! While the session is dark (paused, untracked, private) each attached client is told,
+//! and shown nothing until it has untracked its own terminal through the daemon, which
+//! it tracks again when the session is recorded again (see `Clients::set_dark`, `Shade`).
+//!
+//! `ttx shell` at a terminal starts the proxy as its own session (`ttx __session`: no
 //! controlling terminal, stdio on /dev/null) and attaches to it over a socketpair; `ttx
 //! attach NAME` attaches later over the session's socket, `<registry>/<id>.sock` (0600, in
 //! the user's 0700 registry). The proxy holds the pty and records it whether or not anyone
@@ -50,6 +54,11 @@ const NOTICE: u8 = b'N';
 const VIEW_ONLY: u8 = b'V';
 /// Proxy: the command ended with this exit code (i32).
 const ENDED: u8 = b'X';
+/// Proxy: the session went dark (1) or is recorded again (0), then the dark's number
+/// (u32): darken your own terminal to see it.
+const DARK: u8 = b'K';
+/// Client: my terminal is dark for the dark numbered so (u32).
+const DARKENED: u8 = b'D';
 
 /// Hello flag: watch only.
 const VIEW: u8 = 1;
@@ -559,6 +568,8 @@ pub(crate) enum Event {
         bytes: Vec<u8>,
     },
     Resize(libc::winsize),
+    /// A client darkened its terminal and is shown the session again: redraw it.
+    Darkened,
 }
 
 /// One client's connection.
@@ -580,6 +591,8 @@ struct Conn {
     decoder: Decoder,
     out: Vec<u8>,
     gone: bool,
+    /// Its terminal is dark for the session's present dark: it is shown output.
+    darkened: bool,
 }
 
 impl Conn {
@@ -616,8 +629,11 @@ pub(crate) struct Clients {
     slave: Option<(u32, u32)>,
     name: String,
     conns: Vec<Conn>,
-    /// Paused or private: nothing is shown to clients (see `dark`).
+    /// Paused, untracked or private: a client is shown output only once its own terminal
+    /// is dark too (see [`set_dark`](Self::set_dark)).
     dark: bool,
+    /// Which dark this is: a client's word on an earlier one counts for nothing.
+    epoch: u32,
     events: Vec<Event>,
     next_id: std::cell::Cell<u64>,
 }
@@ -650,6 +666,7 @@ impl Clients {
             name: name.to_owned(),
             conns: Vec::new(),
             dark: false,
+            epoch: 0,
             events: Vec::new(),
             next_id: std::cell::Cell::new(0),
         })
@@ -689,6 +706,7 @@ impl Clients {
             decoder: Decoder::default(),
             out: Vec::new(),
             gone: false,
+            darkened: false,
         })
     }
 
@@ -797,6 +815,19 @@ impl Clients {
                     keyboard: s.keyboard,
                     bytes: payload,
                 }),
+                (Some(_), DARKENED) => {
+                    // [1][the dark's number]: its terminal is dark for that one.
+                    let said = payload
+                        .get(1..5)
+                        .filter(|_| payload.first() == Some(&1))
+                        .and_then(|b| b.try_into().ok())
+                        .map(u32::from_le_bytes);
+                    let c = &mut self.conns[i];
+                    if self.dark && said == Some(self.epoch) && !c.darkened {
+                        c.darkened = true;
+                        self.events.push(Event::Darkened);
+                    }
+                }
                 (Some(s), RESIZE) if s.writer => {
                     if let Some(size) = parse_size(&payload) {
                         self.events.push(Event::Resize(size));
@@ -872,13 +903,13 @@ impl Clients {
             }
         }
         let welcome = self.welcome(standing);
-        let dark = self.dark;
+        let dark = self.dark.then(|| self.dark_frame());
         let c = &mut self.conns[i];
         c.hello = Some(standing);
         c.tty = hello.tty.clone();
         c.send(&welcome);
-        if dark {
-            c.send(&frame(NOTICE, DARK_NOTICE.as_bytes()));
+        if let Some(dark) = dark {
+            c.send(&dark);
         }
         self.events.push(Event::Attached {
             uid: c.uid,
@@ -926,12 +957,15 @@ impl Clients {
         }
     }
 
-    /// Show the terminal's output to every attached client, unless the session is dark.
+    /// Show the terminal's output to every attached client; while the session is dark,
+    /// only to those whose own terminal is dark too.
     pub(crate) fn publish(&mut self, bytes: &[u8]) {
-        if self.dark {
-            return;
-        }
-        for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
+        let dark = self.dark;
+        for c in self
+            .conns
+            .iter_mut()
+            .filter(|c| c.hello.is_some() && (!dark || c.darkened))
+        {
             for chunk in bytes.chunks(MAX_FRAME) {
                 c.out.extend_from_slice(&frame(OUTPUT, chunk));
             }
@@ -994,22 +1028,29 @@ impl Clients {
         (writer, u32::try_from(viewers).unwrap_or(u32::MAX))
     }
 
-    /// The daemon paused or resumed the session. While it is dark, nothing reaches a
-    /// client: ttx cannot pause the terminals clients run on along with it (they are not
-    /// rule-1 relays), and their own recordings would keep what the pause hides.
+    /// The daemon paused, untracked or resumed the session. The terminals clients run on
+    /// are not rule-1 relays of it, so the daemon does not darken them with it, and their
+    /// own recordings would keep what the session's does not: each client is told, and
+    /// shown nothing more until it says its own terminal is dark (through the daemon, as
+    /// `ttx capture untrack` would). Each dark is numbered, so a word on an earlier one
+    /// counts for nothing.
     pub(crate) fn set_dark(&mut self, dark: bool) {
         if dark == self.dark {
             return;
         }
         self.dark = dark;
-        let text = if dark {
-            DARK_NOTICE
-        } else {
-            "the session is recorded again: shown here again"
-        };
+        self.epoch = self.epoch.wrapping_add(1);
+        let tell = self.dark_frame();
         for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
-            c.send(&frame(NOTICE, text.as_bytes()));
+            c.darkened = false;
+            c.send(&tell);
         }
+    }
+
+    fn dark_frame(&self) -> Vec<u8> {
+        let mut payload = vec![u8::from(self.dark)];
+        payload.extend_from_slice(&self.epoch.to_le_bytes());
+        frame(DARK, &payload)
     }
 
     /// The command ended: tell every client how, giving each a moment to take the rest.
@@ -1047,9 +1088,6 @@ impl Drop for Clients {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-
-const DARK_NOTICE: &str = "the session is paused: nothing is shown here until it resumes \
-     (this terminal would record it); `ttx capture resume`, typed blind, or Ctrl-] d";
 
 fn who(uid: u32) -> String {
     if uid == 0 {
@@ -1161,7 +1199,23 @@ fn client(
     } else if !writer && !view {
         say("this terminal only watches (Ctrl-] d detaches)");
     }
-    let end = relay(&mut stream, decoder, &wake, writer, &mut filter, &mut say);
+    let mut own = Daemon {
+        reason: format!("ttx attach: {name} is not being recorded"),
+    };
+    let mut shade = Shade::default();
+    let end = relay(
+        &mut stream,
+        decoder,
+        &wake,
+        writer,
+        &mut filter,
+        &mut say,
+        &mut |dark| shade.follow(dark, &mut own),
+    );
+    // What this client darkened, it lights again however it leaves.
+    if let Err(why) = shade.follow(false, &mut own) {
+        eprintln!("\r\nttx: {why}");
+    }
     drop(raw);
     if let Some(f) = filter.as_ref() {
         let _ = crate::shell::write_all(1, f.leave_alternate().as_bytes());
@@ -1205,7 +1259,106 @@ fn welcome(stream: &mut UnixStream, decoder: &mut Decoder) -> anyhow::Result<(bo
     }
 }
 
-/// Relay between this terminal and the session until either ends.
+/// This client's own terminal, as the daemon tracks it.
+pub(crate) trait OwnTerminal {
+    /// Whether the daemon records it now: false when it is dark already.
+    fn recorded(&mut self) -> anyhow::Result<bool>;
+    /// Untrack it, or track it again, as `ttx capture untrack` and `track` would.
+    fn set_tracked(&mut self, tracked: bool) -> anyhow::Result<()>;
+}
+
+/// What a client did to its own terminal for the session's dark.
+#[derive(Default)]
+pub(crate) struct Shade {
+    /// It untracked its terminal itself, and has not tracked it again.
+    ours: bool,
+}
+
+impl Shade {
+    /// Follow the session dark (true) or recorded again (false). Dark: this terminal
+    /// goes dark too (Ok once it is), unless it is already, which is not ours to undo.
+    /// Recorded again: what this client darkened is tracked again, and nothing else.
+    pub(crate) fn follow(&mut self, dark: bool, own: &mut dyn OwnTerminal) -> Result<(), String> {
+        let failed = |e: anyhow::Error| format!("{e:#}");
+        if !dark {
+            if !std::mem::take(&mut self.ours) {
+                return Ok(());
+            }
+            return own.set_tracked(true).map_err(|e| {
+                format!(
+                    "this terminal was not tracked again ({}): `ttx capture track` does",
+                    failed(e)
+                )
+            });
+        }
+        if self.ours || !own.recorded().map_err(failed)? {
+            return Ok(());
+        }
+        own.set_tracked(false).map_err(failed)?;
+        self.ours = true;
+        Ok(())
+    }
+}
+
+/// The client's terminal through the daemon, as the caller's own terminal: the one it
+/// is the controlling process group on, which must be where its output goes.
+struct Daemon {
+    reason: String,
+}
+
+/// How long a client waits on the daemon for its own terminal.
+const DAEMON_PATIENCE: Duration = Duration::from_secs(10);
+
+impl Daemon {
+    /// Output goes to this process's controlling terminal, the one the daemon would change.
+    fn shown_on_own_terminal() -> anyhow::Result<()> {
+        let ctty = proc_stat(i64::from(std::process::id())).and_then(|s| s.ctty);
+        anyhow::ensure!(
+            ctty.is_some() && tty_device(1) == ctty,
+            "this client's output does not go to its own controlling terminal"
+        );
+        Ok(())
+    }
+}
+
+impl OwnTerminal for Daemon {
+    fn recorded(&mut self) -> anyhow::Result<bool> {
+        Self::shown_on_own_terminal()?;
+        let tty = crate::status::controlling_pts(std::path::Path::new("/proc"));
+        let terminals = crate::client::daemon_call(Some(DAEMON_PATIENCE), async |mut c| {
+            Ok(
+                c.list_terminals(ttx_api::v1::ListTerminalsRequest::default())
+                    .await
+                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+                    .into_inner()
+                    .terminals,
+            )
+        })?;
+        // One the daemon does not list is untracked all the same, should it be recorded.
+        Ok(crate::status::here(terminals, tty).is_none_or(|t| !t.untracked))
+    }
+
+    fn set_tracked(&mut self, tracked: bool) -> anyhow::Result<()> {
+        Self::shown_on_own_terminal()?;
+        let reason = self.reason.clone();
+        crate::client::daemon_call(Some(DAEMON_PATIENCE), async move |mut c| {
+            c.set_tracking(ttx_api::v1::SetTrackingRequest {
+                index: -1,
+                tracked,
+                reason,
+                private: false,
+                pause: false,
+                for_secs: 0,
+            })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            Ok(())
+        })
+    }
+}
+
+/// Relay between this terminal and the session until either ends. `shade` follows the
+/// session's dark with this terminal's (see [`Shade::follow`]).
 fn relay(
     stream: &mut UnixStream,
     mut decoder: Decoder,
@@ -1213,6 +1366,7 @@ fn relay(
     mut writer: bool,
     filter: &mut Option<crate::termfilter::Filter>,
     say: &mut dyn FnMut(&str),
+    shade: &mut dyn FnMut(bool) -> Result<(), String>,
 ) -> anyhow::Result<End> {
     stream.set_nonblocking(true)?;
     let mut key = DetachKey::default();
@@ -1236,9 +1390,29 @@ fn relay(
                 }
                 NOTICE => say(&String::from_utf8_lossy(&payload)),
                 VIEW_ONLY => {
+                    // Keys already queued are dropped by the proxy; a word on the dark is not.
                     writer = false;
-                    to_proxy.clear();
                     say(&String::from_utf8_lossy(&payload));
+                }
+                DARK => {
+                    let (Some(&dark), Some(epoch)) = (payload.first(), payload.get(1..5)) else {
+                        continue;
+                    };
+                    match shade(dark != 0) {
+                        // Dark with the session: say so, and be shown it again.
+                        Ok(()) if dark != 0 => {
+                            let mut word = vec![1];
+                            word.extend_from_slice(epoch);
+                            to_proxy.extend_from_slice(&frame(DARKENED, &word));
+                        }
+                        Ok(()) => {}
+                        Err(why) if dark != 0 => say(&format!(
+                            "the session is not being recorded, and this terminal could not \
+                             stop being recorded with it ({why}): nothing is shown here until \
+                             it is recorded again (Ctrl-] d detaches)"
+                        )),
+                        Err(why) => say(&why),
+                    }
                 }
                 ENDED => {
                     let code = payload
@@ -1623,10 +1797,9 @@ mod tests {
         assert!(!pin.holds(me, &later), "another process with the same pid");
     }
 
-    #[test]
-    fn a_dark_session_shows_its_clients_nothing() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("s.sock");
+    /// Clients on a socket pair: the proxy's end, and each client's.
+    fn clients_for_test(dir: &std::path::Path, n: usize) -> (Clients, Vec<UnixStream>) {
+        let path = dir.join("s.sock");
         let mut c = Clients {
             listener: UnixListener::bind(&path).expect("listen"),
             path,
@@ -1636,32 +1809,198 @@ mod tests {
             name: "s".into(),
             conns: Vec::new(),
             dark: false,
+            epoch: 0,
             events: Vec::new(),
             next_id: std::cell::Cell::new(0),
         };
-        let (proxy_end, mut client) = UnixStream::pair().expect("pair");
-        let hello = Hello::parse(&[VIEW, 24, 0, 80, 0], None, None).expect("hello");
-        c.add(proxy_end, hello);
-        c.publish(b"before");
-        c.set_dark(true);
-        c.publish(b"hidden");
-        c.set_dark(false);
-        c.publish(b"after");
-        c.end(3);
+        let mut ends = Vec::new();
+        for _ in 0..n {
+            let (proxy_end, client) = UnixStream::pair().expect("pair");
+            let hello = Hello::parse(&[VIEW, 24, 0, 80, 0], None, None).expect("hello");
+            c.add(proxy_end, hello);
+            ends.push(client);
+        }
+        (c, ends)
+    }
+
+    /// Every frame a client was sent, once the proxy has ended.
+    fn received(mut client: UnixStream) -> Vec<(u8, Vec<u8>)> {
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).expect("read");
         let mut d = Decoder::default();
         d.push(&wire);
-        let mut kinds = Vec::new();
-        let mut shown = Vec::new();
-        while let Some((kind, payload)) = d.next().expect("frame") {
-            kinds.push(kind);
-            if kind == OUTPUT {
-                shown.extend(payload);
-            }
+        std::iter::from_fn(|| d.next().expect("frame")).collect()
+    }
+
+    fn shown(frames: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        frames
+            .iter()
+            .filter(|(k, _)| *k == OUTPUT)
+            .flat_map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// Let the proxy read what its clients sent.
+    fn serve_all(c: &mut Clients) -> Vec<Event> {
+        let mut fds = Vec::new();
+        c.fds(&mut fds, true);
+        // SAFETY: a valid array of the stated length.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        c.serve(&fds, true)
+    }
+
+    #[test]
+    fn a_dark_session_shows_a_client_only_what_follows_its_own_terminal_going_dark() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut c, mut ends) = clients_for_test(dir.path(), 2);
+        c.publish(b"before ");
+        c.set_dark(true);
+        c.publish(b"hidden ");
+        // The first client darkens its terminal; the second cannot (no daemon, refused).
+        let mut word = vec![1];
+        word.extend_from_slice(&c.epoch.to_le_bytes());
+        ends[0].write_all(&frame(DARKENED, &word)).expect("say");
+        let events = serve_all(&mut c);
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Darkened)),
+            "it is redrawn"
+        );
+        c.publish(b"dark-but-shown ");
+        c.set_dark(false);
+        c.publish(b"after");
+        c.end(0);
+        let second = ends.pop().expect("second");
+        let first = ends.pop().expect("first");
+        let first = received(first);
+        let second = received(second);
+        assert_eq!(shown(&first), b"before dark-but-shown after");
+        assert_eq!(shown(&second), b"before after");
+        let darks: Vec<&[u8]> = second
+            .iter()
+            .filter(|(k, _)| *k == DARK)
+            .map(|(_, p)| p.as_slice())
+            .collect();
+        assert_eq!(darks.len(), 2, "told of the dark and of its end");
+        assert_eq!((darks[0][0], darks[1][0]), (1, 0));
+    }
+
+    #[test]
+    fn a_word_on_an_earlier_dark_counts_for_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut c, mut ends) = clients_for_test(dir.path(), 1);
+        c.set_dark(true);
+        let stale = c.epoch;
+        c.set_dark(false);
+        c.set_dark(true);
+        let mut word = vec![1];
+        word.extend_from_slice(&stale.to_le_bytes());
+        ends[0].write_all(&frame(DARKENED, &word)).expect("say");
+        assert!(
+            !serve_all(&mut c)
+                .iter()
+                .any(|e| matches!(e, Event::Darkened))
+        );
+        c.publish(b"hidden");
+        c.end(0);
+        assert!(shown(&received(ends.pop().expect("client"))).is_empty());
+    }
+
+    #[test]
+    fn a_client_attaching_to_a_dark_session_is_told_at_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut c, _) = clients_for_test(dir.path(), 0);
+        c.set_dark(true);
+        let (proxy_end, client) = UnixStream::pair().expect("pair");
+        c.add(
+            proxy_end,
+            Hello::parse(&[VIEW, 24, 0, 80, 0], None, None).expect("hello"),
+        );
+        c.publish(b"hidden");
+        c.end(0);
+        let got = received(client);
+        assert_eq!(
+            got.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            [WELCOME, DARK, ENDED]
+        );
+    }
+
+    /// A terminal as the daemon would keep it: recorded or not, and every change asked.
+    struct Fake {
+        recorded: bool,
+        refuse: bool,
+        asked: Vec<bool>,
+    }
+
+    impl OwnTerminal for Fake {
+        fn recorded(&mut self) -> anyhow::Result<bool> {
+            Ok(self.recorded)
         }
-        assert_eq!(kinds, [WELCOME, OUTPUT, NOTICE, NOTICE, OUTPUT, ENDED]);
-        assert_eq!(shown, b"beforeafter");
+        fn set_tracked(&mut self, tracked: bool) -> anyhow::Result<()> {
+            self.asked.push(tracked);
+            anyhow::ensure!(!self.refuse, "refused");
+            self.recorded = tracked;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_client_darkens_its_terminal_with_the_session_and_lights_only_what_it_darkened() {
+        let mut t = Fake {
+            recorded: true,
+            refuse: false,
+            asked: Vec::new(),
+        };
+        let mut shade = Shade::default();
+        assert_eq!(shade.follow(true, &mut t), Ok(()));
+        assert_eq!(
+            shade.follow(true, &mut t),
+            Ok(()),
+            "dark again: nothing more to do"
+        );
+        assert_eq!(shade.follow(false, &mut t), Ok(()));
+        assert_eq!(t.asked, [false, true]);
+        assert!(t.recorded);
+        assert_eq!(
+            shade.follow(false, &mut t),
+            Ok(()),
+            "leaving later touches nothing"
+        );
+        assert_eq!(t.asked, [false, true]);
+    }
+
+    #[test]
+    fn a_terminal_already_dark_is_left_dark_when_the_session_is_recorded_again() {
+        // The person paused it themselves before the session went dark.
+        let mut t = Fake {
+            recorded: false,
+            refuse: false,
+            asked: Vec::new(),
+        };
+        let mut shade = Shade::default();
+        assert_eq!(
+            shade.follow(true, &mut t),
+            Ok(()),
+            "dark already: shown the session"
+        );
+        assert_eq!(shade.follow(false, &mut t), Ok(()));
+        assert!(t.asked.is_empty(), "never tracked by the client");
+        assert!(!t.recorded);
+    }
+
+    #[test]
+    fn a_terminal_the_daemon_will_not_darken_is_shown_nothing_and_never_lit() {
+        let mut t = Fake {
+            recorded: true,
+            refuse: true,
+            asked: Vec::new(),
+        };
+        let mut shade = Shade::default();
+        assert!(
+            shade.follow(true, &mut t).is_err(),
+            "no word that it is dark"
+        );
+        assert_eq!(shade.follow(false, &mut t), Ok(()));
+        assert_eq!(t.asked, [false], "nothing to light again");
     }
 
     #[test]

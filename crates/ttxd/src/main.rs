@@ -689,6 +689,7 @@ impl Daemon {
                 private: false,
                 pause: true,
                 for_secs: 0,
+                binary: None,
                 done,
             };
             // Its timer is gone either way: a pause that stays is said, not left silent.
@@ -1720,8 +1721,20 @@ impl Loop {
                             targets.push((t, i));
                         }
                     }
+                    // A detachable `ttx shell`'s proxy (no terminal of its own, the
+                    // configured ttx, by its executable as a grant's proxy is checked)
+                    // darkens its clients itself before showing them a dark session.
+                    let darkens = |w: u32| {
+                        live.is_proxy(w)
+                            && live.leads_session(w)
+                            && req.binary.as_deref().is_some_and(|b| {
+                                server::same_file(Path::new(&format!("/proc/{w}/exe")), b)
+                            })
+                    };
                     if let Some(&(_, i)) = targets.iter().find(|&&(t, _)| {
-                        sockets.as_ref().is_some_and(|s| live.socket_relayed(t, s))
+                        sockets
+                            .as_ref()
+                            .is_some_and(|s| live.socket_relayed(t, s, &darkens))
                     }) {
                         return Ok(Err(format!(
                             "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \

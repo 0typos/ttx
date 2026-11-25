@@ -160,7 +160,7 @@ async fn recent_notices(
 /// its index with the live one, so the live one wins.
 // shortcut: a pts number from a private devpts (a container) names some other host
 // terminal here; matching by kernel object needs the daemon to resolve the caller.
-fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Option<Terminal> {
+pub(crate) fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Option<Terminal> {
     let mut rows: Vec<Terminal> = terminals
         .into_iter()
         .filter(|t| Some(t.index) == tty)
@@ -172,7 +172,7 @@ fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Option<Terminal> {
 /// The person's terminal as `ptsN`'s N, from the controlling terminal in `stat`, which
 /// holds when stdin is redirected. Under `sudo` with `use_pty` that is sudo's own pty:
 /// the topmost of the `sudo` processes above this one holds the person's.
-fn controlling_pts(proc: &Path) -> Option<i32> {
+pub(crate) fn controlling_pts(proc: &Path) -> Option<i32> {
     let (_, mut ppid, mut tty) = stat(&proc.join("self/stat"))?;
     while let Some((comm, parent, parent_tty)) = stat(&proc.join(ppid.to_string()).join("stat"))
         && comm == "sudo"

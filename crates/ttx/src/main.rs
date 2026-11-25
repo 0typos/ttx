@@ -87,19 +87,17 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Shell {
             session: None,
             name,
-            detachable,
+            fixed,
             detach,
             command,
         } => {
-            // Detachable sessions are opt-in until pause, untrack and private can darken
-            // the terminals attached to them; without the flags the proxy stays here.
-            let code = if detach || detachable {
-                // SAFETY: isatty only queries the descriptor.
-                let tty = unsafe { libc::isatty(0) } == 1;
-                anyhow::ensure!(
-                    detach || tty,
-                    "--detachable attaches this terminal, and this is none: -d starts it detached"
-                );
+            // SAFETY: isatty only queries the descriptor.
+            let tty = unsafe { libc::isatty(0) } == 1;
+            // The proxy stays in this process where there is no terminal to leave and come
+            // back to (pipes, as for a script), and nested in a terminal a ttx shell owns,
+            // which relays it so the daemon can ask the outer proxy to vouch for it.
+            let nested = std::env::var_os("TTX_TERMINAL").is_some();
+            let code = if detach || (tty && !fixed && !nested) {
                 detach::start(&command, name.as_deref(), detach)?
             } else {
                 shell::run(&command, name.as_deref())?
