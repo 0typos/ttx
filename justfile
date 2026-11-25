@@ -76,12 +76,12 @@ root-smoke:
     check "daemon up" "[ -S '$TTX_SOCKET' ]"
     check "ttx list" "'$bin/ttx' list"
     check "managed owned command runs" \
-        "timeout --kill-after=2s 15s '$bin/ttx' exec -- sh -c 'echo SMOKE-OWNED-42' </dev/null >'$run/owned.txt'"
+        "timeout --kill-after=2s 15s '$bin/ttx' shell -- sh -c 'echo SMOKE-OWNED-42' </dev/null >'$run/owned.txt'"
     check "owned output reaches the terminal" "grep -qF SMOKE-OWNED-42 '$run/owned.txt'"
     SHELL=/bin/sh script -qec 'echo SMOKE-OBSERVED-42; sleep 4' /dev/null </dev/null >"$run/observed.txt" &
     observed=$!
     sleep 1
-    check "ttx tree shows recording ids" "'$bin/ttx' tree | grep recording"
+    check "ttx list --tree shows recording ids" "'$bin/ttx' list --tree | grep recording"
     wait "$observed"
     sleep 3
     check "observed bytes in the store" "sudo grep -rqa SMOKE-OBSERVED-42 '$run/store/terminals'"

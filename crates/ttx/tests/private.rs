@@ -57,16 +57,16 @@ fn no_terminal_is_started_inside_a_private_one() {
 }
 
 #[test]
-fn exec_runs_one_command_under_a_proxy_and_passes_its_exit_code_on() {
+fn a_shell_command_runs_under_a_proxy_and_passes_its_exit_code_on() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["exec", "--", "sh", "-c", "echo EXEC-$((40+2)); exit 3"])
+        .args(["shell", "--", "sh", "-c", "echo EXEC-$((40+2)); exit 3"])
         .env("TTX_SPOOL", &spool)
         .env("TTX_SOCKET", tmp.path().join("none.sock"))
         .stdin(Stdio::null())
         .output()
-        .expect("run ttx exec");
+        .expect("run ttx shell");
     assert_eq!(out.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&out.stdout).contains("EXEC-42"));
     assert!(spool.exists(), "an owned recording");

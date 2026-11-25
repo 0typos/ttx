@@ -598,6 +598,10 @@ message LevelReply {
   // The kernel's recording hooks are detached.
   bool detached = 3;
   repeated string notes = 4;
+  // This daemon's crate version and when it started, for `ttx status`: here because
+  // anyone may read the level. Empty and zero from a daemon before them.
+  string version = 5;
+  uint64 started_unix_ns = 6;
 }
 
 message MuteReply {

@@ -79,6 +79,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ttxd.service
 ```
 
+`ttx status` then shows, on one screen, whether the daemon answers (with its
+version and uptime from a daemon that reports them), the recording level and
+whether typing is allowed, indexer failures and other capture-health notices
+of the past hour, and whether the terminal you run it in is recorded, under
+which recording id. The store's usage is root's: root sees it, and `ttx
+status --storage` asks `sudo` for it. `--json` prints every section for
+scripts, a section that could not be read as `{"error": ...}`.
+
 ### What runs on the host
 
 Installation and upgrade currently use the manual commands on this page.
@@ -94,7 +102,7 @@ observed terminals requires `sudo ttx capture level --input on` (or `ttxd
 
 A command whose request only root may make asks `sudo` itself when a user
 runs it, so `sudo` in front of it is optional: `ttx send`, `ttx store
-status`, `ttx attach --observed`, `ttx capture level <level>` or `--input`,
+status`, `ttx status --storage`, `ttx attach --observed`, `ttx capture level <level>` or `--input`,
 `ttx capture mute --program`, and the code `ttx dashboard code` mints. Only
 the connection is root's: the command runs as you and starts `sudo ttx
 __root-relay`, which, after your usual sudo prompt, connects to the
@@ -107,7 +115,7 @@ installed relay. The daemon sees the relay, root started from your login,
 as its caller, as it saw `sudo ttx` before. A refused or cancelled sudo is
 reported as such (`sudo exited 1: no root connection`).
 
-A command whose answer differs for root (`ttx list`, `tree`, `search
+A command whose answer differs for root (`ttx list`, `status`, `search
 --store`, `store prune`, `delete` and `label`, `index ... --store`,
 tracking and pausing your own terminal) runs as you unless you type `sudo`.
 `ttx dashboard serve`, `sessions`, `revoke` and `passkeys` are root's work
@@ -803,14 +811,14 @@ Record whether finding, correcting, and undoing the boundary felt natural.
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal output as it arrives. Use export for an asciicast.
 
-For a shell opened in an ordinary terminal, run `sudo ttx tree` to find its
+For a shell opened in an ordinary terminal, run `sudo ttx list --tree` to find its
 recording ID. From a separate terminal, run `sudo ttx attach --observed
 RECORDING_ID`. The viewer shows new output from that recording and accepts
 no input. Terminal echo can appear in the output. Pausing capture or detecting
-kernel drops ends the stream with an error. After resuming, use `ttx tree`
+kernel drops ends the stream with an error. After resuming, use `ttx list --tree`
 again before attaching. An observed recording can be followed live by root.
 
-By default `ttx shell`, `ttx exec`, and `ttx agent shell` keep local spool
+By default `ttx shell`, with or without a command, and `ttx agent shell` keep local spool
 files anonymous until the daemon saves them. If the daemon is down when a
 command ends, the proxy restores the terminal and waits to finish saving.
 During that wait, Ctrl-C discards the uncommitted data. To save ordinary

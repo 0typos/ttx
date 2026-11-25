@@ -20,8 +20,8 @@ pub struct Cli {
 /// The top-level commands under the heading `ttx --help` lists each by: what a person
 /// does with them, not how they are built.
 const HEADINGS: [(&str, &[&str]); 5] = [
-    ("Run", &["shell", "exec", "private"]),
-    ("View", &["list", "tree", "attach"]),
+    ("Run", &["shell", "private"]),
+    ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse"]),
     ("Access", &["agent", "grant", "send"]),
     (
@@ -78,7 +78,7 @@ impl Cli {
 /// Every top-level command.
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run a shell, or a command, in an owned, recorded terminal.
+    /// Run a shell, or one command, in an owned, recorded terminal; leave with its exit code.
     Shell {
         /// Name the recording from the start.
         #[arg(long, value_name = "NAME")]
@@ -89,12 +89,6 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
-    /// Run one command in an owned terminal and leave with its exit code.
-    Exec {
-        /// The command and its arguments.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
     /// Open a terminal nothing records (needs the daemon).
     Private {
         /// The command to run instead of your shell.
@@ -102,9 +96,11 @@ pub enum Command {
         command: Vec<String>,
     },
     /// The terminals the daemon sees right now.
-    List,
-    /// The same, with each terminal's processes and recording ids.
-    Tree,
+    List {
+        /// Each terminal's processes and recording id instead.
+        #[arg(long)]
+        tree: bool,
+    },
     /// Watch one of your recordings as it runs; nothing typed here reaches it.
     Attach {
         /// Follow the observed recording of a terminal rather than an owned one.
@@ -112,6 +108,15 @@ pub enum Command {
         observed: bool,
         /// The recording id.
         recording: String,
+    },
+    /// Whether ttxd is up and capturing, and whether this terminal is recorded.
+    Status {
+        /// Every field as JSON, for scripts.
+        #[arg(short, long)]
+        json: bool,
+        /// Add the store's usage, which is root's: asks sudo for it.
+        #[arg(long)]
+        storage: bool,
     },
     /// Root: have the daemon type keys into a running terminal.
     Send(client::SendArgs),
@@ -208,6 +213,7 @@ impl Command {
                 command: Store::Status { .. },
             } => true,
             Command::Attach { observed, .. } => *observed,
+            Command::Status { storage, .. } => *storage,
             // Showing the level is anyone's; setting it is root's.
             Command::Capture {
                 command: Capture::Level { level, input },
@@ -317,7 +323,7 @@ pub enum Store {
     Prune(client::PruneArgs),
     /// Delete a whole owned recording, tombstoned.
     Delete {
-        /// The recording id (`ttx tree` shows them).
+        /// The recording id (`ttx list --tree` shows them).
         id: String,
     },
     /// Name a recording, or with no text take its name away.
@@ -449,6 +455,8 @@ mod tests {
             &["notify"],
             &["shell", "--agent"],
             &["shell", "--grant", "a", "--agent"],
+            &["exec", "--", "true"],
+            &["tree"],
         ] {
             let args = std::iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
@@ -573,6 +581,26 @@ mod tests {
     }
 
     #[test]
+    fn list_takes_tree_and_status_takes_json_and_storage() {
+        let cli = parse(&["list", "--tree"]);
+        assert!(
+            matches!(cli.command, Command::List { tree: true }),
+            "{cli:?}"
+        );
+        let cli = parse(&["status", "-j", "--storage"]);
+        assert!(
+            matches!(
+                cli.command,
+                Command::Status {
+                    json: true,
+                    storage: true
+                }
+            ),
+            "{cli:?}"
+        );
+    }
+
+    #[test]
     fn a_grant_may_be_named_after_a_subcommand() {
         let cli = parse(&["grant", "issue", "list"]);
         assert!(
@@ -583,9 +611,9 @@ mod tests {
 
     #[test]
     fn trailing_commands_pass_through_verbatim() {
-        let cli = parse(&["exec", "--", "sh", "-c", "exit 3", "--", "--help"]);
+        let cli = parse(&["shell", "--", "sh", "-c", "exit 3", "--", "--help"]);
         assert!(
-            matches!(&cli.command, Command::Exec { command } if command == &["sh", "-c", "exit 3", "--", "--help"]),
+            matches!(&cli.command, Command::Shell { command, .. } if command == &["sh", "-c", "exit 3", "--", "--help"]),
             "{cli:?}"
         );
         let cli = parse(&["shell", "vim", "-u", "NONE", "--agent"]);
@@ -687,6 +715,7 @@ mod tests {
             &["store", "status"],
             &["store", "status", "--json"],
             &["attach", "--observed", "abc"],
+            &["status", "--storage"],
             &["capture", "level", "pipes"],
             &["capture", "level", "--input", "on"],
             &["capture", "mute", "--program", "make"],
@@ -696,7 +725,9 @@ mod tests {
         }
         let anyone = [
             &["list"][..],
-            &["tree"],
+            &["list", "--tree"],
+            &["status"],
+            &["status", "-j"],
             &["attach", "abc"],
             &["search", "--store", "word"],
             &["store", "prune", "--older-than", "1h"],

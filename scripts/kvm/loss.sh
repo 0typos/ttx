@@ -6,7 +6,7 @@ script -qfc 'bash --norc --noprofile -i' /dev/null </tmp/a.in >/dev/null 2>&1 &
 exec 7>/tmp/a.in
 settle 0.5
 a 'echo LIT-ONE'; kept 'LIT-ONE'
-first=$(ttx tree | sed -n 's/^pts0  recording //p')
+first=$(ttx list --tree | sed -n 's/^pts0  recording //p')
 ttx attach --observed "$first" >/tmp/viewer.out 2>/tmp/viewer.err &
 viewer=$!
 settle 0.3
@@ -22,7 +22,7 @@ settle 3
 a 'echo LIT-AFTER' 0.5; kept 'LIT-AFTER'
 wait "$viewer" && fail "the observed viewer outlived the loss"
 grep -qF 'lost' /tmp/viewer.err || fail "viewer: $(cat /tmp/viewer.err)"
-[[ "$(ttx tree | sed -n 's/^pts0  recording //p')" != "$first" ]] || fail "the terminal kept its recording across lost process events"
+[[ "$(ttx list --tree | sed -n 's/^pts0  recording //p')" != "$first" ]] || fail "the terminal kept its recording across lost process events"
 # One gap and one notice per loss, agreeing on the counts.
 losses() {
     host

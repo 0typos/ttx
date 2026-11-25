@@ -1,4 +1,4 @@
-//! `ttx list` and `ttx tree`: the daemon's live picture over its socket.
+//! `ttx list` and `ttx list --tree`: the daemon's live picture over its socket.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -323,7 +323,7 @@ fn storage_text(s: &ttx_api::v1::StorageStatus) -> String {
 
 /// Bytes in binary units, one decimal past a KiB. The unit is chosen after rounding,
 /// so just under a MiB reads `1.0 MiB`, not `1024.0 KiB`; EiB holds any u64.
-fn human(bytes: u64) -> String {
+pub(crate) fn human(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -582,14 +582,10 @@ pub fn level(level: Option<String>, input: Option<bool>) -> anyhow::Result<()> {
     for note in &reply.notes {
         println!("{note}");
     }
-    let what = match reply.level.as_str() {
-        "pipes" => "every terminal, and commands without one with what they write",
-        "ptys" => "every terminal",
-        _ => "only ttx shell sessions",
-    };
     println!(
-        "level {}: {what}{}",
+        "level {}: {}{}",
         reply.level,
+        level_meaning(&reply.level),
         if reply.detached {
             " (kernel recording hooks detached)"
         } else {
@@ -601,6 +597,15 @@ pub fn level(level: Option<String>, input: Option<bool>) -> anyhow::Result<()> {
         if reply.input { "on" } else { "off" }
     );
     Ok(())
+}
+
+/// What a recording level records, in a person's words.
+pub(crate) fn level_meaning(level: &str) -> &'static str {
+    match level {
+        "pipes" => "every terminal, and commands without one with what they write",
+        "ptys" => "every terminal",
+        _ => "only ttx shell sessions",
+    }
 }
 
 /// `ttx capture mute`'s arguments: a launcher by pid, or a program, or `--list`.
@@ -725,7 +730,7 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
     }
     eprintln!(
         "ttx: the terminal `ttx shell` ran in showed the same screen: delete its recording too \
-         once it ends (`ttx tree` shows recording ids); exports and other indexes are not touched"
+         once it ends (`ttx list --tree` shows recording ids); exports and other indexes are not touched"
     );
     Ok(())
 }
@@ -1159,7 +1164,7 @@ pub fn tree() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A run in `ttx tree`: only what is writing, hung from its launcher by its parents.
+/// A run in `ttx list --tree`: only what is writing, hung from its launcher by its parents.
 fn print_run(out: &mut impl Write, r: &Run, now: u64) -> anyhow::Result<()> {
     let writing = writing(r, now);
     writeln!(

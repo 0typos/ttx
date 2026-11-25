@@ -66,7 +66,7 @@ sudo install -m 0644 crates/ttxd/systemd/ttxd.service /etc/systemd/system/
 sudo mkdir -m 0700 /var/lib/ttx
 sudo systemctl daemon-reload
 sudo systemctl enable --now ttxd.service
-ttx list
+ttx status
 ```
 
 Recordings live in the root-only store at `/var/lib/ttx`. The daemon reads

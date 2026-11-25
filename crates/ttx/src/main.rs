@@ -23,6 +23,7 @@ mod notify;
 mod relay;
 mod shell;
 mod spool;
+mod status;
 mod submit;
 mod textlog;
 mod watch;
@@ -44,7 +45,7 @@ fn main() -> anyhow::Result<()> {
     let word = |i: usize| args.get(i).and_then(|a| a.to_str());
     if matches!(
         (word(1), word(2)),
-        (Some("shell" | "private" | "exec"), _) | (Some("agent"), Some("shell"))
+        (Some("shell" | "private"), _) | (Some("agent"), Some("shell"))
     ) && std::env::var_os("TTX_PRIVATE").is_some()
     {
         anyhow::bail!(
@@ -73,8 +74,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Shell {
             label: None,
             command,
-        }
-        | Command::Exec { command } => std::process::exit(shell::run(&command)?),
+        } => std::process::exit(shell::run(&command)?),
         Command::Private { command } => std::process::exit(shell::private(&command)?),
         Command::PrivateChild(Raw { args }) => private_child(&args),
         Command::Indexd(Raw { args }) => indexd::run(&args),
@@ -84,12 +84,13 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::ExportChild(Raw { args }) => export::export_child(&args),
         Command::ExportCommandChild(Raw { args }) => export::command_child(&args),
         Command::RootRelay(Raw { args }) => relay::child(&args),
-        Command::List => client::list(),
-        Command::Tree => client::tree(),
+        Command::List { tree: false } => client::list(),
+        Command::List { tree: true } => client::tree(),
         Command::Attach {
             observed,
             recording,
         } => attach::attach(&recording, observed),
+        Command::Status { json, storage } => status::run(json, storage),
         Command::Send(args) => client::send(args),
         Command::Search(args) => ingest::search(args),
         Command::Browse => browse::run(),

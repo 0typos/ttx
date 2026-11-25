@@ -2392,6 +2392,8 @@ impl Ttxd for Service {
                 input: s.input,
                 detached: s.detached,
                 notes: Vec::new(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                started_unix_ns: tracking.health.started_unix_ns,
             })
         };
         if req.level.is_none() && req.input.is_none() {
@@ -2423,6 +2425,7 @@ impl Ttxd for Service {
             })
             .map_err(|_| Status::unavailable("the capture loop has stopped"))?;
         let audit = tracking.audit.clone();
+        let started_unix_ns = tracking.health.started_unix_ns;
         let input = req.input;
         // On a task of its own: a caller that stops waiting must not leave a change
         // made for everyone off the record.
@@ -2453,6 +2456,8 @@ impl Ttxd for Service {
             input: state.input,
             detached: state.detached,
             notes,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            started_unix_ns,
         }))
         })
         .await

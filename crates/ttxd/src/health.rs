@@ -37,6 +37,8 @@ struct Ring {
 pub struct Health {
     /// This daemon run: a client holding another run's cursor starts over.
     pub run: String,
+    /// When this run began, for its uptime.
+    pub started_unix_ns: u64,
     ring: Mutex<Ring>,
     pub changed: tokio::sync::Notify,
     streams: Arc<Mutex<HashMap<u32, usize>>>,
@@ -74,6 +76,7 @@ impl Health {
     pub fn new(run: String) -> Health {
         Health {
             run,
+            started_unix_ns: unix_ns(),
             ring: Mutex::new(Ring {
                 next: 1,
                 ..Ring::default()

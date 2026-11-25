@@ -135,8 +135,8 @@ settle 1.5
 a 'echo LIT-TIMER'; kept 'LIT-TIMER'
 count 'the timed pause ended' 4
 # An open recording cannot be deleted; an ended one can.
-open_one=$(ttx tree | sed -n 's/^pts0  recording //p')
-[[ -n "$open_one" ]] || fail "no recording for pts0: $(ttx tree)"
+open_one=$(ttx list --tree | sed -n 's/^pts0  recording //p')
+[[ -n "$open_one" ]] || fail "no recording for pts0: $(ttx list --tree)"
 ask 1 'is still open' ttx store delete "$open_one"
 for ended in $(ls $data/terminals); do
     [[ "$ended" == "$open_one" ]] || ask 0 '' ttx store delete "$ended"

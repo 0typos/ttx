@@ -1,0 +1,594 @@
+//! `ttx status`: one screen on whether capture works here. Each line is read on its
+//! own, so an old daemon, a refusal or a slow answer costs that line, not the screen.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use ttx_api::v1::{
+    GetStorageRequest, HealthNotice, LevelReply, ListTerminalsRequest, SetLevelRequest,
+    StorageStatus, Terminal, WatchHealthRequest,
+};
+
+use crate::client::{clean, human, level_meaning};
+
+/// How long one answer may take: the screen should come back in well under a second.
+const PATIENCE: Duration = Duration::from_millis(500);
+/// The daemon sends the notices it holds at once, then waits for news: a pause this
+/// long means the backlog is read.
+const BACKLOG_PAUSE: Duration = Duration::from_millis(100);
+/// Older notices are history, not health.
+const RECENT_NS: u64 = 3600 * 1_000_000_000;
+/// Notices listed, newest last.
+const SHOWN: usize = 5;
+/// Why the storage line is missing for someone who is not root.
+const STORAGE_HINT: &str = "root's: `ttx status --storage` asks sudo for it";
+
+/// What `ttx status` learned; each `Err` says why that part is missing.
+#[derive(Debug)]
+struct Report {
+    socket: String,
+    /// Why ttxd could not be reached, if it could not.
+    down: Option<String>,
+    level: Result<LevelReply, String>,
+    /// This process's controlling terminal, `ptsN`'s N.
+    tty: Option<i32>,
+    /// The daemon's row for it.
+    terminal: Result<Option<Terminal>, String>,
+    /// `TTX_TERMINAL`: the owned recording of the ttx shell this runs in.
+    shell: Option<String>,
+    /// The past hour's notices, oldest first.
+    notices: Result<Vec<HealthNotice>, String>,
+    storage: Result<StorageStatus, String>,
+    now_unix_ns: u64,
+}
+
+/// `ttx status [--json] [--storage]`.
+pub fn run(json: bool, storage: bool) -> anyhow::Result<()> {
+    let report = gather(storage);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report.json())?);
+    } else {
+        print!("{}", report.text());
+    }
+    Ok(())
+}
+
+fn gather(storage: bool) -> Report {
+    let now = crate::now_unix_ns();
+    let tty = own_tty();
+    // SAFETY: geteuid has no preconditions.
+    let ask_storage = storage || unsafe { libc::geteuid() } == 0;
+    // Through sudo the connection waits on its prompt: no deadline then.
+    let deadline = (!crate::relay::enabled()).then_some(Duration::from_secs(2));
+    let answered = crate::client::daemon_call(deadline, async |client| {
+        Ok(tokio::join!(
+            async { answer(client.clone().set_level(SetLevelRequest::default())).await },
+            async {
+                answer(
+                    client
+                        .clone()
+                        .list_terminals(ListTerminalsRequest::default()),
+                )
+                .await
+            },
+            recent_notices(client.clone(), now),
+            async {
+                if ask_storage {
+                    answer(client.clone().get_storage(GetStorageRequest {})).await
+                } else {
+                    Err(STORAGE_HINT.to_owned())
+                }
+            },
+        ))
+    });
+    let mut report = Report {
+        socket: ttx_api::socket_path().display().to_string(),
+        down: None,
+        level: Err(String::new()),
+        tty,
+        terminal: Err(String::new()),
+        shell: std::env::var("TTX_TERMINAL").ok(),
+        notices: Err(String::new()),
+        storage: Err(String::new()),
+        now_unix_ns: now,
+    };
+    match answered {
+        Ok((level, terminals, notices, storage)) => {
+            report.level = level;
+            report.terminal =
+                terminals.map(|reply| reply.terminals.into_iter().find(|t| Some(t.index) == tty));
+            report.notices = notices;
+            report.storage = storage;
+        }
+        Err(error) => {
+            let down = "ttxd is not reachable".to_owned();
+            // The context names the socket, which the line already does.
+            report.down = Some(error.root_cause().to_string());
+            report.level = Err(down.clone());
+            report.terminal = Err(down.clone());
+            report.notices = Err(down.clone());
+            report.storage = Err(down);
+        }
+    }
+    report
+}
+
+/// One answer within [`PATIENCE`], or why not.
+async fn answer<T>(
+    call: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(PATIENCE, call).await {
+        Ok(Ok(reply)) => Ok(reply.into_inner()),
+        Ok(Err(status)) => Err(status.message().to_owned()),
+        Err(_) => Err(format!("no answer within {} ms", PATIENCE.as_millis())),
+    }
+}
+
+/// The notices of the past hour the daemon holds for this run.
+async fn recent_notices(
+    mut client: ttx_api::v1::ttxd_client::TtxdClient<tonic::transport::Channel>,
+    now: u64,
+) -> Result<Vec<HealthNotice>, String> {
+    let mut stream = answer(client.watch_health(WatchHealthRequest::default())).await?;
+    let mut recent = Vec::new();
+    while let Ok(Ok(Some(n))) = tokio::time::timeout(BACKLOG_PAUSE, stream.message()).await {
+        if n.kind != "lost" && n.unix_ns.saturating_add(RECENT_NS) >= now {
+            recent.push(n);
+        }
+    }
+    Ok(recent)
+}
+
+/// This process's controlling terminal as `ptsN`'s N, from `/proc/self/stat`: it
+/// holds even when stdin is redirected.
+fn own_tty() -> Option<i32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    // After the name: state, ppid, pgrp, session, tty_nr.
+    pts_index(rest.split_whitespace().nth(4)?.parse().ok()?)
+}
+
+/// A device number's pts index: Unix98 pty slaves are majors 136 to 143.
+fn pts_index(dev: u32) -> Option<i32> {
+    let major = (dev >> 8) & 0xfff;
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    (136..=143)
+        .contains(&major)
+        .then(|| i32::try_from((major - 136) * 256 + minor).ok())
+        .flatten()
+}
+
+/// A span of seconds in its two largest units.
+fn span(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600),
+    }
+}
+
+/// A terminal's recording id, once it has written anything.
+fn recording(t: &Terminal) -> Option<String> {
+    <[u8; 16]>::try_from(t.id.as_slice())
+        .ok()
+        .map(|b| ttx_id::Id::from_bytes(b).to_string())
+}
+
+impl Report {
+    fn ago(&self, unix_ns: u64) -> String {
+        span(self.now_unix_ns.saturating_sub(unix_ns) / 1_000_000_000)
+    }
+
+    fn text(&self) -> String {
+        let Some(why) = &self.down else {
+            let mut lines = vec![("ttxd", self.daemon())];
+            lines.extend(self.capture());
+            lines.push(("indexer", self.indexer()));
+            lines.extend(self.here());
+            lines.extend(self.notices());
+            lines.push(("storage", self.storage()));
+            return render(&lines);
+        };
+        let mut lines = vec![("ttxd", format!("not reachable at {}: {why}", self.socket))];
+        lines.extend(self.here());
+        render(&lines)
+    }
+
+    fn capture(&self) -> Vec<(&'static str, String)> {
+        let l = match &self.level {
+            Ok(l) => l,
+            Err(e) => return vec![("capture", format!("unknown: {e}"))],
+        };
+        let detached = if l.detached {
+            " (kernel recording hooks detached)"
+        } else {
+            ""
+        };
+        vec![
+            (
+                "capture",
+                format!("level {}: {}{detached}", l.level, level_meaning(&l.level)),
+            ),
+            (
+                "",
+                format!(
+                    "typing into terminals that are not a ttx shell: {}",
+                    if l.input { "on" } else { "off" }
+                ),
+            ),
+        ]
+    }
+
+    fn daemon(&self) -> String {
+        let mut text = "up".to_owned();
+        if let Ok(l) = &self.level {
+            if l.started_unix_ns > 0 {
+                text += &format!(" {}", self.ago(l.started_unix_ns));
+            }
+            if !l.version.is_empty() {
+                text += &format!(", version {}", clean(&l.version));
+            }
+        }
+        text + &format!(", at {}", self.socket)
+    }
+
+    fn indexer(&self) -> String {
+        let path = match &self.storage {
+            Ok(s) => match &s.indexer {
+                Some(path) => format!("{}, ", clean(path)),
+                None => return "none: nothing is indexed for search".to_owned(),
+            },
+            Err(_) => String::new(),
+        };
+        let notices = match &self.notices {
+            Ok(notices) => notices,
+            Err(e) => return format!("{path}failures unknown: {e}"),
+        };
+        let failures: Vec<&HealthNotice> = notices.iter().filter(|n| n.kind == "indexer").collect();
+        match failures.last() {
+            None => format!("{path}no failures in the past hour"),
+            Some(last) => format!(
+                "{path}{} failure notice{} in the past hour, the last {} ago: {}",
+                failures.len(),
+                if failures.len() == 1 { "" } else { "s" },
+                self.ago(last.unix_ns),
+                clean(&last.text)
+            ),
+        }
+    }
+
+    /// This terminal, and the ttx shell it is, if it is one.
+    fn here(&self) -> Vec<(&'static str, String)> {
+        let Some(tty) = self.tty else {
+            return vec![("here", "no controlling terminal".to_owned())];
+        };
+        let mut text = format!("pts{tty}");
+        match &self.terminal {
+            Err(_) if self.down.is_some() => {}
+            Err(e) => text += &format!(", unknown to ttxd: {e}"),
+            Ok(None) => text += ", not seen by ttxd",
+            Ok(Some(t)) => {
+                let shells_only = self
+                    .level
+                    .as_ref()
+                    .is_ok_and(|l| l.level == "shells" && self.shell.is_none());
+                if t.untracked {
+                    text += ", not recorded now (untracked or paused)";
+                } else if shells_only {
+                    text += ", not recorded (level shells)";
+                }
+                text += &recording(t).map_or_else(
+                    || ", no output recorded yet".to_owned(),
+                    |id| format!(", recording {id}"),
+                );
+                if let Some(uid) = t.owner_uid {
+                    text += &format!(", owner uid {uid}");
+                }
+                if let Some(label) = &t.label {
+                    text += &format!(", labelled {}", clean(label));
+                }
+            }
+        }
+        let mut lines = vec![("here", text)];
+        if let Some(shell) = &self.shell {
+            lines.push(("", format!("a ttx shell, recorded as {}", clean(shell))));
+        }
+        lines
+    }
+
+    fn notices(&self) -> Vec<(&'static str, String)> {
+        let notices = match &self.notices {
+            Ok(notices) => notices,
+            Err(e) => return vec![("notices", format!("unknown: {e}"))],
+        };
+        if notices.is_empty() {
+            return vec![("notices", "none in the past hour".to_owned())];
+        }
+        let shown = &notices[notices.len().saturating_sub(SHOWN)..];
+        let mut lines = vec![(
+            "notices",
+            format!(
+                "{} in the past hour{}",
+                notices.len(),
+                if shown.len() < notices.len() {
+                    format!(", the last {}", shown.len())
+                } else {
+                    String::new()
+                }
+            ),
+        )];
+        for n in shown {
+            lines.push((
+                "",
+                format!(
+                    "{:>7} ago  {}: {}",
+                    self.ago(n.unix_ns),
+                    clean(&n.kind),
+                    clean(&n.text)
+                ),
+            ));
+        }
+        lines
+    }
+
+    fn storage(&self) -> String {
+        let s = match &self.storage {
+            Ok(s) => s,
+            Err(e) => return e.clone(),
+        };
+        let mut text = format!(
+            "raw {} of {}",
+            s.raw_bytes.map_or_else(|| "-".to_owned(), human),
+            if s.raw_cap_bytes == 0 {
+                "no limit".to_owned()
+            } else {
+                human(s.raw_cap_bytes)
+            }
+        );
+        if let Some(free) = s.filesystem_available_bytes {
+            text += &format!(", {} free on its filesystem", human(free));
+        }
+        text
+    }
+
+    fn json(&self) -> Value {
+        let error = |e: &String| json!({ "error": e });
+        let level = self.level.as_ref().ok();
+        let mut here = json!({
+            "tty": self.tty.map(|i| format!("pts{i}")),
+            "shell_recording": self.shell,
+        });
+        match &self.terminal {
+            Ok(Some(t)) => {
+                here["seen"] = true.into();
+                here["recording"] = recording(t).into();
+                here["untracked"] = t.untracked.into();
+                here["owner_uid"] = t.owner_uid.into();
+                here["label"] = t.label.clone().into();
+            }
+            Ok(None) if self.tty.is_some() => here["seen"] = false.into(),
+            Ok(None) => {}
+            Err(e) => here["error"] = e.clone().into(),
+        }
+        json!({
+            "daemon": {
+                "socket": self.socket,
+                "up": self.down.is_none(),
+                "error": self.down,
+                "version": level.map(|l| l.version.clone()).filter(|v| !v.is_empty()),
+                "started_unix_ns": level
+                    .map(|l| l.started_unix_ns)
+                    .filter(|&ns| ns != 0)
+                    .map(|ns| ns.to_string()),
+            },
+            "capture": match &self.level {
+                Ok(l) => json!({ "level": l.level, "input": l.input, "detached": l.detached }),
+                Err(e) => error(e),
+            },
+            "terminal": here,
+            "notices": match &self.notices {
+                Ok(notices) => json!({
+                    "past_hour": notices
+                        .iter()
+                        .map(|n| json!({
+                            "kind": n.kind,
+                            "text": n.text,
+                            "unix_ns": n.unix_ns.to_string(),
+                        }))
+                        .collect::<Vec<_>>(),
+                }),
+                Err(e) => error(e),
+            },
+            "storage": match &self.storage {
+                Ok(s) => crate::client::storage_json(s.clone()),
+                Err(e) => error(e),
+            },
+        })
+    }
+}
+
+/// Labelled lines, the labels in a column.
+fn render(lines: &[(&str, String)]) -> String {
+    lines
+        .iter()
+        .map(|(label, text)| format!("{label:<9} {text}\n"))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEC: u64 = 1_000_000_000;
+    const NOW: u64 = 1_800_000_000 * SEC;
+
+    fn healthy() -> Report {
+        let notice = |ago: u64, kind: &str, text: &str| HealthNotice {
+            unix_ns: NOW - ago * SEC,
+            kind: kind.into(),
+            text: text.into(),
+            ..Default::default()
+        };
+        Report {
+            socket: "/run/ttx/ttxd.sock".into(),
+            down: None,
+            level: Ok(LevelReply {
+                level: "ptys".into(),
+                version: "0.1.0".into(),
+                started_unix_ns: NOW - (3 * 3600 + 12 * 60) * SEC,
+                ..Default::default()
+            }),
+            tty: Some(4),
+            terminal: Ok(Some(Terminal {
+                id: vec![1; 16],
+                index: 4,
+                owner_uid: Some(1000),
+                label: Some("build".into()),
+                ..Default::default()
+            })),
+            shell: None,
+            notices: Ok(vec![
+                notice(1500, "byte-drop", "3 bytes lost"),
+                notice(240, "indexer", "the indexer exited (signal 9): search lags"),
+            ]),
+            storage: Err(STORAGE_HINT.into()),
+            now_unix_ns: NOW,
+        }
+    }
+
+    #[test]
+    fn a_healthy_daemon_reads_as_one_screen() {
+        let id = ttx_id::Id::from_bytes([1; 16]);
+        assert_eq!(
+            healthy().text(),
+            format!(
+                "ttxd      up 3h 12m, version 0.1.0, at /run/ttx/ttxd.sock\n\
+                 capture   level ptys: every terminal\n\
+                 \x20         typing into terminals that are not a ttx shell: off\n\
+                 indexer   1 failure notice in the past hour, the last 4m ago: the indexer exited (signal 9): search lags\n\
+                 here      pts4, recording {id}, owner uid 1000, labelled build\n\
+                 notices   2 in the past hour\n\
+                 \x20             25m ago  byte-drop: 3 bytes lost\n\
+                 \x20              4m ago  indexer: the indexer exited (signal 9): search lags\n\
+                 storage   root's: `ttx status --storage` asks sudo for it\n"
+            )
+        );
+    }
+
+    #[test]
+    fn root_sees_storage_and_an_untracked_ttx_shell_says_so() {
+        let mut report = healthy();
+        report.shell = Some("01ABC".into());
+        report.notices = Ok(Vec::new());
+        if let Ok(Some(t)) = &mut report.terminal {
+            t.untracked = true;
+            t.id.clear();
+            t.label = None;
+        }
+        report.storage = Ok(StorageStatus {
+            indexer: Some("/usr/local/bin/ttx".into()),
+            raw_bytes: Some(3 << 30),
+            raw_cap_bytes: 8 << 30,
+            filesystem_available_bytes: Some(120 << 30),
+            ..Default::default()
+        });
+        let text = report.text();
+        let lines: Vec<&str> = text.lines().skip(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "indexer   /usr/local/bin/ttx, no failures in the past hour",
+                "here      pts4, not recorded now (untracked or paused), no output recorded yet, owner uid 1000",
+                "          a ttx shell, recorded as 01ABC",
+                "notices   none in the past hour",
+                "storage   raw 3.0 GiB of 8.0 GiB, 120.0 GiB free on its filesystem",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_daemon_leaves_only_what_is_known_here() {
+        let report = Report {
+            socket: "/run/ttx/ttxd.sock".into(),
+            down: Some("No such file or directory (os error 2)".into()),
+            level: Err("ttxd is not reachable".into()),
+            tty: Some(7),
+            terminal: Err("ttxd is not reachable".into()),
+            shell: None,
+            notices: Err("ttxd is not reachable".into()),
+            storage: Err("ttxd is not reachable".into()),
+            now_unix_ns: NOW,
+        };
+        assert_eq!(
+            report.text(),
+            "ttxd      not reachable at /run/ttx/ttxd.sock: No such file or directory (os error 2)\n\
+             here      pts7\n"
+        );
+        let json = report.json();
+        assert_eq!(json["daemon"]["up"], false);
+        assert_eq!(json["capture"]["error"], "ttxd is not reachable");
+    }
+
+    #[test]
+    fn an_old_daemon_without_a_version_or_level_costs_only_those() {
+        let mut report = healthy();
+        report.level = Err("this daemon keeps no settings".into());
+        let text = report.text();
+        assert!(
+            text.starts_with(
+                "ttxd      up, at /run/ttx/ttxd.sock\ncapture   unknown: this daemon keeps no settings\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_json_has_a_section_per_line_with_errors_in_place() {
+        let json = healthy().json();
+        let id = ttx_id::Id::from_bytes([1; 16]).to_string();
+        assert_eq!(
+            json["daemon"],
+            json!({
+                "socket": "/run/ttx/ttxd.sock",
+                "up": true,
+                "error": null,
+                "version": "0.1.0",
+                "started_unix_ns": (NOW - (3 * 3600 + 12 * 60) * SEC).to_string(),
+            })
+        );
+        assert_eq!(
+            json["capture"],
+            json!({ "level": "ptys", "input": false, "detached": false })
+        );
+        assert_eq!(
+            json["terminal"],
+            json!({
+                "tty": "pts4",
+                "shell_recording": null,
+                "seen": true,
+                "recording": id,
+                "untracked": false,
+                "owner_uid": 1000,
+                "label": "build",
+            })
+        );
+        assert_eq!(json["notices"]["past_hour"][1]["kind"], "indexer");
+        assert_eq!(
+            json["notices"]["past_hour"][1]["unix_ns"],
+            (NOW - 240 * SEC).to_string()
+        );
+        assert_eq!(json["storage"], json!({ "error": STORAGE_HINT }));
+    }
+
+    #[test]
+    fn a_pts_device_number_gives_its_index_and_nothing_else_does() {
+        let dev = |major: u32, minor: u32| (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
+        assert_eq!(pts_index(dev(136, 3)), Some(3));
+        assert_eq!(pts_index(dev(136, 300)), Some(300));
+        assert_eq!(pts_index(dev(137, 1)), Some(257));
+        // tty1, a virtual console.
+        assert_eq!(pts_index(dev(4, 1)), None);
+        assert_eq!(pts_index(0), None);
+    }
+}
