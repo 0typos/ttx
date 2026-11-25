@@ -1159,8 +1159,9 @@ TTX_KEY_FILE=... ttx attach --view SESSION_ID
 shell it starts. A holder of another uid cannot reach the session's queue
 socket, so the daemon passes the line, with the token, to the session's
 proxy, which checks it as it would any client's. The token's secret stays in
-the daemon. A key's tokens never go to `ttx send` or to the daemon's typing
-into observed terminals.
+the daemon. A key's tokens type only lines at a session's clear prompt
+(`ttx send --line`): never root's raw keys (`ttx send` without `--line`), and
+never into observed terminals.
 
 Each line, or watch, uses the token the key last got for that session (and
 `x` or `r`) again while it has a minute left, and the key is exchanged

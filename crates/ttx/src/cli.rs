@@ -215,7 +215,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Agent,
     },
-    /// Issue, list and revoke tokens, and lock a terminal under one.
+    /// Short-lived access to one session: issue, list, revoke, lock (a key gets its own).
     #[command(arg_required_else_help = true)]
     Token {
         /// The token command.
