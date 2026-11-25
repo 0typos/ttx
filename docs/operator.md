@@ -466,9 +466,10 @@ session; a shell that ran with no dashboard open keeps them apart.
 `ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
 `ttx agent shell`s: name, recording id, kind, the terminal typing into it (for
 one that stays with its terminal, the one it was started on), the shell's pid,
-when it started, its last output (to the second), its state (`attached`,
-`detached`, or `running` for one that cannot detach) and how many attached
-terminals only watch. `ttx shell stop ID|NAME` ends one from any terminal as closing
+when it started, its last output (to the second), its state (`attached` or
+`detached` for a detachable session, `attached (fixed)` for one that stays with
+its terminal, `running` for an agent's; `detachable` in the JSON) and how many
+attached terminals only watch. `ttx shell stop ID|NAME` ends one from any terminal as closing
 its own terminal would: the proxy sends SIGHUP and SIGCONT to the shell and
 its foreground job, keeps recording while they exit, closes the recording,
 and the stop prints the exit code (129 for a shell the hangup killed).
@@ -486,7 +487,17 @@ counts only while its proxy runs as that owner.
 
 #### Detach and attach
 
-`ttx shell` at a terminal starts its proxy as a process of its own (its own
+Detachable sessions are opt-in for now. A plain `ttx shell` runs its proxy in
+the process you started, on your terminal, and ends with it; pause, untrack
+and `ttx private` work in it as they always have, and `ttx attach NAME` on it
+is refused (`--view` watches its recording). Inside a detachable session,
+pausing or untracking blanks the attached view and `ttx private` is refused
+(below), because ttx cannot yet darken the terminals attached to it. The next
+step is for each attached terminal to untrack itself through the daemon when
+the session goes dark, and for the daemon to allow `ttx private` under a proxy
+running its configured `ttx`; then detachable becomes the default.
+
+`ttx shell --detachable [--name NAME] [CMD]` starts its proxy as a process of its own (its own
 session, no controlling terminal, standard streams on `/dev/null`, the working
 directory it was started in) and attaches the terminal to it. The proxy holds
 the shell's pty and records it whether or not a terminal is attached, so:
@@ -494,8 +505,9 @@ the shell's pty and records it whether or not a terminal is attached, so:
 - Ctrl-] then `d` detaches and prints `detached from NAME (ttx attach NAME)`;
   closing the terminal detaches too. Ctrl-] then any other key sends both, and
   Ctrl-] Ctrl-] sends one Ctrl-].
-- `ttx shell -d [--name NAME] [CMD]` starts a session detached and prints its
-  name (its id when unnamed).
+- `ttx shell -d [--name NAME] [CMD]` (`--detach`, which implies
+  `--detachable`) starts a session detached and prints its name (its id when
+  unnamed). `--detachable` without `-d` needs a terminal to attach.
 - `ttx attach NAME` (or its id) attaches; `ttx attach --view NAME` only
   watches. One terminal types at a time: a new attach takes the keys, and the
   terminal that had them is told and only watches from then on. The pty takes
@@ -516,9 +528,9 @@ the shell's pty and records it whether or not a terminal is attached, so:
   is yours, sent that itself, runs the same `ttx` executable as the proxy
   (after an upgrade, start a new session), and handed over its own controlling
   terminal, one no other `ttx shell` owns. From a terminal that is itself a
-  `ttx shell`'s, `ttx attach` types but not as your keyboard (the daemon could
-  not ask that shell's proxy to vouch for it); a `ttx shell` started there
-  nests in it and stays with it, as before. What is typed without counting as
+  `ttx shell`'s, `ttx attach` (and `ttx shell --detachable`) types but not as
+  your keyboard (the daemon could not ask that shell's proxy to vouch for it).
+  What is typed without counting as
   your keyboard is counted, never kept. Root may
   watch anyone's session, and with CAP_SYS_ADMIN type into it: root's keys
   are recorded with their bytes as root's (as `ttx send` records), never as
@@ -531,9 +543,8 @@ the shell's pty and records it whether or not a terminal is attached, so:
   attached session (its terminal is drawn through a socket, as under tmux);
   run it from the terminal itself.
 - `ttx private` never detaches: it ends with the terminal it was typed in.
-  `ttx shell` on pipes (a script, `ttx exec`), `ttx shell` inside another `ttx
-  shell`, and `ttx agent shell` stay with the process that started them, as
-  before.
+  `ttx exec` and `ttx agent shell` stay with the process that started them,
+  as before.
 - A session outlives your logout only if systemd keeps your processes and
   `$XDG_RUNTIME_DIR` (where it is found again): `loginctl enable-linger`, and
   `KillUserProcesses=no` in `logind.conf` (the default on most distributions).

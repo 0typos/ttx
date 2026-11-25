@@ -250,10 +250,15 @@ impl Live {
 
     /// What `ttx shell list` says of it.
     fn state(&self) -> &'static str {
-        match (self.entry.detachable, self.entry.terminal.is_empty()) {
-            (false, _) => "running",
-            (true, true) => "detached",
-            (true, false) => "attached",
+        match (
+            self.entry.agent,
+            self.entry.detachable,
+            self.entry.terminal.is_empty(),
+        ) {
+            (true, ..) => "running",
+            (false, false, _) => "attached (fixed)",
+            (false, true, true) => "detached",
+            (false, true, false) => "attached",
         }
     }
 }
@@ -447,7 +452,7 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
         .unwrap_or(0)
         .max(4);
     let mut out = format!(
-        "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<8} VIEWERS{}\n",
+        "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<16} VIEWERS{}\n",
         "NAME",
         "ID",
         "KIND",
@@ -466,7 +471,7 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
             e.shell_pid.to_string()
         };
         let row = format!(
-            "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<8} {:<7}{}",
+            "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<16} {:<7}{}",
             shown(&e.name),
             shown(&e.id),
             kind(e),
@@ -786,6 +791,23 @@ mod tests {
                 last_output_unix: 10_000 - 90,
                 dir: PathBuf::new(),
             },
+            Live {
+                entry: Entry {
+                    name: "fixed".into(),
+                    id: "0kx3qh1b2c3d4e5f6g7h8j9k0n".into(),
+                    proxy_pid: 960,
+                    proxy_start: 1,
+                    shell_pid: 961,
+                    terminal: "/dev/pts/7".into(),
+                    started_unix: 10_000 - 30,
+                    agent: false,
+                    detachable: false,
+                    viewers: 0,
+                },
+                owner: 1000,
+                last_output_unix: 10_000 - 30,
+                dir: PathBuf::new(),
+            },
         ]
     }
 
@@ -794,10 +816,11 @@ mod tests {
         assert_eq!(
             table(&sample(), 10_000, false),
             "\
-NAME          ID                         KIND  TERMINAL  PID     STARTED LAST OUT STATE    VIEWERS
-release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s       attached 1
-build         0kx3qgz8f5m2a7r9c1d4e6h8j1 shell -         921     10m     1m       detached 0
--             0kx3qh1b2c3d4e5f6g7h8j9k0m agent -         -       1m      1m       running  -
+NAME          ID                         KIND  TERMINAL  PID     STARTED LAST OUT STATE            VIEWERS
+release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s       attached         1
+build         0kx3qgz8f5m2a7r9c1d4e6h8j1 shell -         921     10m     1m       detached         0
+-             0kx3qh1b2c3d4e5f6g7h8j9k0m agent -         -       1m      1m       running          -
+fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s      attached (fixed) -
 "
         );
         let root = table(&sample(), 10_000, true);
@@ -832,5 +855,7 @@ build         0kx3qgz8f5m2a7r9c1d4e6h8j1 shell -         921     10m     1m     
         assert_eq!(rows[2]["owner"], 1001);
         assert_eq!(rows[2]["state"], "running");
         assert_eq!(rows[2]["detachable"], false);
+        assert_eq!(rows[3]["state"], "attached (fixed)");
+        assert_eq!(rows[3]["detachable"], false);
     }
 }

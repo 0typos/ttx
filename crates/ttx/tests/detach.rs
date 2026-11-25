@@ -494,7 +494,13 @@ fn a_shell_ending_while_attached_ends_the_client_with_its_exit_code() {
 #[test]
 fn ttx_shell_at_a_terminal_leaves_with_its_commands_exit_code_and_says_nothing_of_its_own() {
     let f = Fixture::new();
-    let mut a = f.term(&["shell", "sh", "-c", "echo started-$((6*7)); exit 7"]);
+    let mut a = f.term(&[
+        "shell",
+        "--detachable",
+        "sh",
+        "-c",
+        "echo started-$((6*7)); exit 7",
+    ]);
     assert_eq!(a.exit(), 7);
     assert!(a.text().contains("started-42"), "{}", a.text());
     assert!(!a.text().contains("ttx:"), "{}", a.text());
@@ -503,7 +509,7 @@ fn ttx_shell_at_a_terminal_leaves_with_its_commands_exit_code_and_says_nothing_o
 #[test]
 fn ttx_shell_at_a_terminal_detaches_and_is_attached_again() {
     let f = Fixture::new();
-    let mut a = f.term(&["shell", "--name", "fg", "/bin/sh"]);
+    let mut a = f.term(&["shell", "--detachable", "--name", "fg", "/bin/sh"]);
     a.wait_for("$ ");
     a.write(b"echo in-$((5+5))\r");
     a.wait_for("in-10");
@@ -558,6 +564,7 @@ fn a_large_paste_reaches_the_command_whole_through_the_client() {
     let f = Fixture::new();
     let mut a = f.term(&[
         "shell",
+        "--detachable",
         "/bin/sh",
         "-c",
         "stty raw -echo; echo ready; head -c 300000 | wc -c; exit 4",
@@ -617,4 +624,52 @@ fn a_client_whose_terminal_is_not_its_own_types_but_not_as_the_keyboard_and_is_n
             "the owner's keys are never kept: {i:?}"
         );
     }
+}
+
+#[test]
+fn a_plain_ttx_shell_stays_with_its_terminal_and_is_not_attached_to() {
+    let f = Fixture::new();
+    let mut a = f.term(&["shell", "--name", "fixed", "/bin/sh"]);
+    a.wait_for("$ ");
+    let row = f.until_state("fixed", "attached (fixed)");
+    assert_eq!(row["detachable"], false);
+    // The proxy is the process started at the terminal: no `__session` of its own.
+    assert_eq!(row["proxy_pid"].as_u64(), u64::try_from(a.pid).ok());
+    assert_eq!(row["terminal"], a.tty.as_str());
+    let mut b = f.term(&["attach", "fixed"]);
+    assert_eq!(b.exit(), 1);
+    b.wait_for("not detachable: started without --detachable");
+    // Closing its terminal ends it, as before.
+    a.close();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.row("fixed").is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the session outlived its terminal"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    a.drain();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while a.status.is_none() {
+        assert!(Instant::now() < deadline, "the proxy outlived its terminal");
+        a.drain();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn detachable_needs_a_terminal_unless_started_detached() {
+    let f = Fixture::new();
+    let out = f
+        .ttx()
+        .args(["shell", "--detachable", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("-d starts it detached"),
+        "{out:?}"
+    );
 }

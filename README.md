@@ -90,12 +90,15 @@ ttx shell --name release-night
 `ttx shell list` shows your running shells, and `ttx shell stop release-night`
 ends one from any terminal as closing its own would.
 
-A shell started at a terminal outlives it, one terminal per session as in tmux but
-without panes: Ctrl-] d detaches (closing the window does too), the shell keeps
-running and recording, and `ttx attach release-night` takes it back from any
-terminal. `ttx shell -d --name build make` starts one detached. A second attach takes
-the keys over and the first only watches; `--view` only watches. Sessions survive
-logout only where systemd lets your processes linger (`loginctl enable-linger`).
+`ttx shell --detachable --name release-night` outlives its terminal, one terminal
+per session as in tmux but without panes: Ctrl-] d detaches (closing the window does
+too), the shell keeps running and recording, and `ttx attach release-night` takes it
+back from any terminal. `ttx shell -d --name build make` starts one detached. A second
+attach takes the keys over and the first only watches; `--view` only watches. This is
+opt-in for now: inside a detachable session, pausing or untracking blanks the attached
+view and `ttx private` is refused, until attached terminals can go dark with the
+session. Sessions survive logout only where systemd lets your processes linger
+(`loginctl enable-linger`).
 
 For one command, `ttx exec make test` prints its output and leaves with its exit
 code: at a terminal on a recorded pty, and from a script or an agent on plain pipes,

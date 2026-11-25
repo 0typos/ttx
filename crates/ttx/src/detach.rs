@@ -1,7 +1,10 @@
 //! Detachable `ttx shell` sessions: one proxy process per terminal (decision 9) that
 //! outlives the terminal it was started from, and the clients that attach to it.
 //!
-//! `ttx shell` at a terminal starts the proxy as its own session (`ttx __session`: no
+//! Opt-in (`ttx shell --detachable`, or `-d`) until pause, untrack and private can darken
+//! attached terminals: a plain `ttx shell` keeps its proxy in-process.
+//!
+//! `ttx shell --detachable` at a terminal starts the proxy as its own session (`ttx __session`: no
 //! controlling terminal, stdio on /dev/null) and attaches to it over a socketpair; `ttx
 //! attach NAME` attaches later over the session's socket, `<registry>/<id>.sock` (0600, in
 //! the user's 0700 registry). The proxy holds the pty and records it whether or not anyone

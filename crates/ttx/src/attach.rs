@@ -21,7 +21,8 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         if live.entry.detachable {
             std::process::exit(crate::detach::attach(&live, view)?);
         }
-        // A session that stays with its terminal is watched as its recording.
+        // A session that stays with its terminal is only watched, as its recording.
+        anyhow::ensure!(view, "not detachable: started without --detachable");
         id = live.entry.id;
     }
     let id = id

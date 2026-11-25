@@ -80,8 +80,8 @@ impl Cli {
 pub enum Command {
     /// Run a shell, or one command, in an owned, recorded terminal; leave with its exit code.
     ///
-    /// At a terminal the session outlives it: Ctrl-] d, or closing the terminal, detaches,
-    /// and `ttx attach NAME` comes back to it.
+    /// With --detachable the session outlives the terminal: Ctrl-] d, or closing the
+    /// terminal, detaches, and `ttx attach NAME` comes back to it.
     #[command(
         args_conflicts_with_subcommands = true,
         disable_help_subcommand = true,
@@ -95,7 +95,12 @@ pub enum Command {
         /// among your running sessions.
         #[arg(long, value_name = "NAME", value_parser = crate::session::name)]
         name: Option<String>,
-        /// Start it detached: `ttx attach` it later.
+        /// Let the session outlive this terminal (Ctrl-] d detaches; `ttx attach` returns).
+        /// Opt-in for now: in one, pause and untrack blank the attached view and `ttx
+        /// private` is refused.
+        #[arg(long)]
+        detachable: bool,
+        /// Start it detached (implies --detachable): `ttx attach` it later.
         #[arg(short, long)]
         detach: bool,
         /// The command to run instead of your shell.
@@ -131,8 +136,9 @@ pub enum Command {
     },
     /// Attach to a running `ttx shell` session, or watch one of your recordings as it runs.
     ///
-    /// A session (by name or id) is typed into, one writer at a time: attaching takes the
-    /// keys over, and Ctrl-] d detaches. Any other recording is watched only.
+    /// A detachable session (by name or id) is typed into, one writer at a time:
+    /// attaching takes the keys over, and Ctrl-] d detaches. Any other session or
+    /// recording is watched only, with --view.
     Attach {
         /// Follow the observed recording of a terminal rather than an owned one.
         #[arg(long)]
