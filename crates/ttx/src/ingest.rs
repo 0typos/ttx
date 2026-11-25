@@ -335,9 +335,11 @@ impl From<StoreHit> for SearchResult {
             Some(SearchReplay::Expired)
         } else {
             h.offset.and_then(|offset| {
-                let command = if h.replay_via_store && let Some(segment) = &selection {
+                let command = if h.replay_via_store
+                    && let Some(segment) = &selection
+                {
                     let recording = shell_quote(&h.recording);
-                    format!("ttx store export --store {recording} --segment {segment} --from {offset} > recording.cast")
+                    format!("ttx replay {recording} --segment {segment} --from {offset}")
                 } else if !h.replay_path.is_empty() {
                     let path = shell_quote(&h.replay_path);
                     let sudo = if h.replay_requires_root { "sudo " } else { "" };
@@ -345,7 +347,11 @@ impl From<StoreHit> for SearchResult {
                 } else {
                     return None;
                 };
-                Some(SearchReplay::Available { command, offset, segment: selection })
+                Some(SearchReplay::Available {
+                    command,
+                    offset,
+                    segment: selection,
+                })
             })
         };
         Self {
@@ -1962,7 +1968,10 @@ mod tests {
         let replay = &SearchResult::from(hit.clone()).json()["replay"];
         assert_eq!(replay["segment"], range);
         assert_eq!(replay["offset"], 42);
-        assert!(replay["command"].as_str().unwrap().contains("--from 42"));
+        assert_eq!(
+            replay["command"],
+            format!("ttx replay '{first}' --segment {range} --from 42")
+        );
 
         let expired = SearchResult::from(StoreHit {
             raw_expired: true,
@@ -1992,7 +2001,7 @@ mod tests {
         let remote = SearchResult::from(hit.clone());
         assert_eq!(
             remote.replay_hint(),
-            Some(format!("ttx store export --store 'user'\\''s terminal' --segment {segment} --from 7 > recording.cast").as_str())
+            Some(format!("ttx replay 'user'\\''s terminal' --segment {segment} --from 7").as_str())
         );
         assert_eq!(remote.json()["replay"]["segment"], segment.to_string());
         assert_eq!(remote.directory.as_deref(), Some("/srv/project"));

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::{client, dashboard, export, grant, ingest, submit};
+use crate::{client, dashboard, export, grant, ingest, replay, submit};
 
 /// Record terminals, and inspect, search and export what ttxd recorded.
 #[derive(Parser, Debug)]
@@ -22,7 +22,7 @@ pub struct Cli {
 const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "tree", "attach"]),
-    ("Find", &["search", "browse"]),
+    ("Find", &["search", "browse", "replay"]),
     ("Access", &["agent", "grant", "send"]),
     (
         "Manage",
@@ -119,6 +119,8 @@ pub enum Command {
     Search(ingest::SearchArgs),
     /// Browse authorized session history in the terminal.
     Browse,
+    /// Play a recording in this terminal at its own pace.
+    Replay(replay::ReplayArgs),
     /// Open an agent-owned terminal, and run or type commands on owned ones.
     #[command(arg_required_else_help = true)]
     Agent {
@@ -738,6 +740,45 @@ mod tests {
             "{cli:?}"
         );
     }
+    #[test]
+    fn replay_takes_the_selectors_search_prints_and_its_pace() {
+        let cli = parse(&[
+            "replay",
+            "owned/1000/r",
+            "--segment",
+            "a..b",
+            "--from",
+            "42",
+            "--speed",
+            "2.5",
+            "--max-idle",
+            "0.5",
+        ]);
+        let Command::Replay(a) = &cli.command else {
+            panic!("{cli:?}");
+        };
+        assert_eq!(
+            (
+                a.recording.as_str(),
+                a.segment.as_deref(),
+                a.from,
+                a.speed,
+                a.max_idle
+            ),
+            ("owned/1000/r", Some("a..b"), Some(42), 2.5, 0.5)
+        );
+        let cli = parse(&["replay", "r"]);
+        assert!(
+            matches!(&cli.command, Command::Replay(a) if a.speed == 1.0 && a.max_idle == 2.0 && a.command.is_none()),
+            "{cli:?}"
+        );
+        assert!(Cli::try_parse_from(["ttx", "replay", "r", "--from", "1"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ttx", "replay", "r", "--command", "c", "--segment", "s"])
+                .is_err()
+        );
+    }
+
     #[test]
     fn the_help_lists_every_command_under_exactly_one_heading() {
         let cmd = Cli::command();

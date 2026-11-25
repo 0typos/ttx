@@ -511,10 +511,7 @@ impl Browser {
             }
         } else if let Some(key) = recording {
             lines.push((METADATA, "\nReplay recording".into()));
-            lines.push((
-                TEXT,
-                format!("ttx store export --store {key} > recording.cast"),
-            ));
+            lines.push((TEXT, format!("ttx replay {key}")));
         }
         lines
     }
@@ -871,6 +868,7 @@ mod tests {
             rows: Rows::Sessions(vec!["one".into(), "two".into(), "three".into()]),
             selected: 0,
         });
+        assert!(browser.preview().contains(&(TEXT, "ttx replay one".into())));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(browser.key(key(KeyCode::PageUp)).unwrap());
         assert_eq!(browser.screen.selected, 0);

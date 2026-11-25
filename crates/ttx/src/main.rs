@@ -21,6 +21,7 @@ mod ingest;
 mod notices;
 mod notify;
 mod relay;
+mod replay;
 mod shell;
 mod spool;
 mod submit;
@@ -93,6 +94,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Send(args) => client::send(args),
         Command::Search(args) => ingest::search(args),
         Command::Browse => browse::run(),
+        Command::Replay(args) => replay::replay(args),
         Command::Agent { command } => match command {
             Agent::Shell { grant } => std::process::exit(agent::run(grant.as_deref())?),
             Agent::Run(args) => std::process::exit(submit::run(args)?),

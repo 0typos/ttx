@@ -63,14 +63,32 @@ pub fn export(args: ExportArgs) -> anyhow::Result<()> {
         from: offset,
         command,
     } = args;
-    if let Some(id) = command {
-        return export_command(&key, id.parse().context("invalid command ID")?);
-    }
     let segment = segment.as_deref();
     if store {
-        export_store(&key, segment, offset)
+        daemon_cast(
+            &key,
+            segment,
+            offset,
+            command.as_deref(),
+            &mut io::stdout().lock(),
+        )
     } else {
         export_local(&key, segment, offset, false)
+    }
+}
+
+/// The daemon's asciicast of a recording, a range of it, or one of its commands, into
+/// `out`: `ttx replay` plays what this exports, so it can read nothing export could not.
+pub(crate) fn daemon_cast(
+    recording: &str,
+    segment: Option<&str>,
+    offset: Option<u64>,
+    command: Option<&str>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
+    match command {
+        Some(id) => export_command(recording, id.parse().context("invalid command ID")?, out),
+        None => export_store(recording, segment, offset, out),
     }
 }
 
@@ -84,8 +102,13 @@ pub fn export_child(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// Write the daemon's asciicast stream to stdout.
-fn export_store(recording: &str, segment: Option<&str>, offset: Option<u64>) -> anyhow::Result<()> {
+/// Write the daemon's asciicast stream to `out`.
+fn export_store(
+    recording: &str,
+    segment: Option<&str>,
+    offset: Option<u64>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     let request = ExportStoreRequest {
         recording: recording.to_owned(),
         segment: segment.map(str::to_owned),
@@ -94,26 +117,27 @@ fn export_store(recording: &str, segment: Option<&str>, offset: Option<u64>) -> 
         environment: false,
     };
     crate::client::with_daemon(async move |mut client| {
-        copy_cast(client.export_store(request).await?.into_inner()).await
+        copy_cast(client.export_store(request).await?.into_inner(), out).await
     })
 }
 
 /// Request the separately negotiated bounded export method.
-fn export_command(recording: &str, id: Id) -> anyhow::Result<()> {
+fn export_command(recording: &str, id: Id, out: &mut impl Write) -> anyhow::Result<()> {
     let request = ExportCommandRequest {
         recording: recording.to_owned(),
         command_id: id.to_bytes().into(),
         token: crate::client::optional_grant()?,
     };
     crate::client::with_daemon(async move |mut client| {
-        copy_cast(client.export_command(request).await?.into_inner()).await
+        copy_cast(client.export_command(request).await?.into_inner(), out).await
     })
 }
 
 /// Copy a daemon export as an asciicast without rewriting its events.
-async fn copy_cast(mut stream: tonic::Streaming<ExportStoreChunk>) -> anyhow::Result<()> {
-    let out = std::io::stdout();
-    let mut out = out.lock();
+async fn copy_cast(
+    mut stream: tonic::Streaming<ExportStoreChunk>,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     while let Some(chunk) = stream.message().await? {
         out.write_all(&chunk.data)?;
     }
