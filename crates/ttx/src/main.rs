@@ -25,6 +25,7 @@ mod replay;
 mod shell;
 mod spool;
 mod submit;
+mod termfilter;
 mod textlog;
 mod watch;
 

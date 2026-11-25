@@ -511,7 +511,10 @@ impl Browser {
             }
         } else if let Some(key) = recording {
             lines.push((METADATA, "\nReplay recording".into()));
-            lines.push((TEXT, format!("ttx replay {key}")));
+            lines.push((
+                TEXT,
+                format!("ttx replay {}", crate::ingest::shell_quote(key)),
+            ));
         }
         lines
     }
@@ -868,7 +871,11 @@ mod tests {
             rows: Rows::Sessions(vec!["one".into(), "two".into(), "three".into()]),
             selected: 0,
         });
-        assert!(browser.preview().contains(&(TEXT, "ttx replay one".into())));
+        assert!(
+            browser
+                .preview()
+                .contains(&(TEXT, "ttx replay 'one'".into()))
+        );
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(browser.key(key(KeyCode::PageUp)).unwrap());
         assert_eq!(browser.screen.selected, 0);

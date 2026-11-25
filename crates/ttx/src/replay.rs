@@ -2,12 +2,19 @@
 //! the asciicast `ttx store export --store` writes, fetched by the same code, so the
 //! daemon authorizes it as it does an export and it shows nothing an export would not.
 
+use std::fs::File;
 use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+use crate::termfilter::Filter;
 
 /// `ttx replay`'s arguments: export's daemon selectors, and how to play.
 #[derive(clap::Args, Debug)]
@@ -31,13 +38,18 @@ pub struct ReplayArgs {
     pub max_idle: f64,
 }
 
-/// Switches the terminal into or out of its alternate screen.
-const ALTERNATE_ON: [&str; 3] = ["\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"];
-const ALTERNATE_OFF: [&str; 3] = ["\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l"];
-/// What a recording may have left set when playback stops: attributes, a hidden cursor,
-/// mouse reporting, bracketed paste, application cursor keys and keypad.
-const RESET: &str =
-    "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>";
+/// What a recording may have left set when playback stops: a soft reset (DECSTR:
+/// attributes, scroll region, cursor-key and keypad modes) with autowrap back on, as the
+/// VT220's DECSTR turns it off; the cursor shown; mouse reporting, bracketed paste and
+/// focus reporting off; kitty keyboard flags and modifyOtherKeys back to none; the default
+/// cursor shape; and ASCII as G0.
+const RESET: &str = concat!(
+    "\x1b[!p\x1b[?7h\x1b[?25h",
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l",
+    "\x1b[?2004l\x1b[?1004l\x1b[=0u\x1b[>4m\x1b[0 q\x1b(B",
+);
+/// How often a wait looks for a signal to stop.
+const SLICE: Duration = Duration::from_millis(100);
 
 /// `ttx replay <recording> [--segment FIRST[..LAST] [--from OFFSET] | --command ID]`.
 pub fn replay(args: ReplayArgs) -> anyhow::Result<()> {
@@ -64,6 +76,7 @@ pub fn replay(args: ReplayArgs) -> anyhow::Result<()> {
     )?;
     let Cast { size, events } =
         parse(std::str::from_utf8(&cast).context("the cast is not UTF-8")?)?;
+    drop(cast);
     if let Ok(here) = terminal::size()
         && here != size
     {
@@ -74,13 +87,20 @@ pub fn replay(args: ReplayArgs) -> anyhow::Result<()> {
     }
     eprintln!("ttx: replaying (space pauses, → skips a pause, q quits)");
     let delays = delays(events.iter().map(|(at, _)| *at), args.speed, args.max_idle);
+    // Registered only now: until the terminal is raw, an interrupt may end ttx as usual.
+    let stopped = Arc::new(AtomicBool::new(false));
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&stopped))?;
+    }
     let mut raw = Raw::enter()?;
+    let mut safe = Vec::new();
     for ((_, data), delay) in events.iter().zip(delays) {
-        if !wait(delay)? {
+        if !wait(delay, &stopped)? {
             break;
         }
-        raw.alternate = alternate_after(data, raw.alternate);
-        raw.out.write_all(data.as_bytes())?;
+        safe.clear();
+        raw.filter.push(data.as_bytes(), &mut safe);
+        raw.out.write_all(&safe)?;
         raw.out.flush()?;
     }
     Ok(())
@@ -162,36 +182,32 @@ fn action(event: &Event) -> Option<Action> {
     }
 }
 
-/// Wait out one pause, answering keys meanwhile; false when the viewer quits. Paused, the
-/// pause's remainder stands still; → ends the pause, and a pause by space too.
-fn wait(delay: Duration) -> io::Result<bool> {
+/// Wait out one pause, answering keys meanwhile; false when the viewer quits or a signal
+/// stops playback. Paused, the pause's remainder stands still; → ends the pause, and a
+/// pause by space too.
+fn wait(delay: Duration, stopped: &AtomicBool) -> io::Result<bool> {
     let mut left = delay;
     let mut paused = false;
     loop {
+        if stopped.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let start = Instant::now();
         // Polled even with nothing left, so a burst of output cannot hold off q.
-        if !paused && !event::poll(left)? {
-            return Ok(true);
-        }
-        let event = event::read()?;
+        let ready = event::poll(if paused { SLICE } else { left.min(SLICE) })?;
         if !paused {
             left = left.saturating_sub(start.elapsed());
         }
-        match action(&event) {
-            Some(Action::Quit) => return Ok(false),
-            Some(Action::Pause) => paused = !paused,
-            Some(Action::Skip) => return Ok(true),
-            None => {}
+        if ready {
+            match action(&event::read()?) {
+                Some(Action::Quit) => return Ok(false),
+                Some(Action::Pause) => paused = !paused,
+                Some(Action::Skip) => return Ok(true),
+                None => {}
+            }
+        } else if !paused && left.is_zero() {
+            return Ok(true);
         }
-    }
-}
-
-/// Whether the terminal is on its alternate screen after `data`, given whether it was before.
-fn alternate_after(data: &str, before: bool) -> bool {
-    let last = |set: [&str; 3]| set.iter().filter_map(|s| data.rfind(s)).max();
-    match (last(ALTERNATE_ON), last(ALTERNATE_OFF)) {
-        (None, None) => before,
-        (on, off) => on > off,
     }
 }
 
@@ -199,8 +215,8 @@ fn alternate_after(data: &str, before: bool) -> bool {
 /// puts the terminal back as the recording found it.
 struct Raw {
     out: io::Stdout,
-    /// Left only when the recording is on it: leaving otherwise restores a cursor never saved.
-    alternate: bool,
+    /// What of the recording reaches the terminal, and which alternate screen it is on.
+    filter: Filter,
 }
 
 impl Raw {
@@ -208,16 +224,21 @@ impl Raw {
         terminal::enable_raw_mode()?;
         Ok(Self {
             out: io::stdout(),
-            alternate: false,
+            filter: Filter::default(),
         })
     }
 }
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        let leave = if self.alternate { ALTERNATE_OFF[0] } else { "" };
+        let leave = self.filter.leave_alternate();
         let _ = write!(self.out, "{leave}{RESET}\r\n");
         let _ = self.out.flush();
+        // Any answer the terminal still sends is not typed into the shell after ttx.
+        if let Ok(tty) = File::open("/dev/tty") {
+            // SAFETY: the descriptor is open for the call's length; tcflush only discards input.
+            unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
+        }
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -271,15 +292,6 @@ mod tests {
         );
         assert!(parse("").is_err());
         assert!(parse("{\"version\": 2}\n[1, \"o\"]\n").is_err());
-    }
-
-    #[test]
-    fn the_alternate_screen_is_tracked_by_its_last_switch() {
-        assert!(alternate_after("x\x1b[?1049hvim", false));
-        assert!(!alternate_after("\x1b[?1049h\x1b[?1049l$ ", false));
-        assert!(alternate_after("\x1b[?47l then \x1b[?1047h", false));
-        assert!(alternate_after("plain", true));
-        assert!(!alternate_after("plain", false));
     }
 
     #[test]
