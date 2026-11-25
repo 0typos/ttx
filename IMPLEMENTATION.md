@@ -134,7 +134,7 @@ existing installations before changing those defaults.
   the private index and authenticates the journal epoch and caller scope.
   The daemon rechecks authorization before each delivery. Root can follow
   discovered shells with `ttx attach --observed` and the recording ID
-  shown by `ttx tree`. The capture loop checks for drops before forwarding
+  shown by `ttx list --tree`. The capture loop checks for drops before forwarding
   a batch of output.
 - Acceptance. Exercise the install, upgrade, recording, search, and recovery
   workflows on retained data. The automated native-terminal fidelity and

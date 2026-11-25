@@ -1,6 +1,8 @@
 //! `ttx status`: one screen on whether capture works here. Each line is read on its
 //! own, so an old daemon, a refusal or a slow answer costs that line, not the screen.
 
+use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -13,6 +15,8 @@ use crate::client::{clean, human, level_meaning};
 
 /// How long one answer may take: the screen should come back in well under a second.
 const PATIENCE: Duration = Duration::from_millis(500);
+/// How long reaching the daemon may take, when no sudo prompt is in the way.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(2);
 /// The daemon sends the notices it holds at once, then waits for news: a pause this
 /// long means the backlog is read.
 const BACKLOG_PAUSE: Duration = Duration::from_millis(100);
@@ -42,24 +46,30 @@ struct Report {
     now_unix_ns: u64,
 }
 
-/// `ttx status [--json] [--storage]`.
+/// `ttx status [--json] [--storage]`: the report, then exit 1 if ttxd did not answer,
+/// so `ttx status` alone checks an install.
 pub fn run(json: bool, storage: bool) -> anyhow::Result<()> {
     let report = gather(storage);
+    let mut out = std::io::stdout().lock();
     if json {
-        println!("{}", serde_json::to_string_pretty(&report.json())?);
+        writeln!(out, "{}", serde_json::to_string_pretty(&report.json())?)?;
     } else {
-        print!("{}", report.text());
+        write!(out, "{}", report.text())?;
+    }
+    out.flush()?;
+    if report.down.is_some() {
+        std::process::exit(1);
     }
     Ok(())
 }
 
 fn gather(storage: bool) -> Report {
     let now = crate::now_unix_ns();
-    let tty = own_tty();
+    let tty = controlling_pts(Path::new("/proc"));
     // SAFETY: geteuid has no preconditions.
     let ask_storage = storage || unsafe { libc::geteuid() } == 0;
     // Through sudo the connection waits on its prompt: no deadline then.
-    let deadline = (!crate::relay::enabled()).then_some(Duration::from_secs(2));
+    let deadline = (!crate::relay::enabled()).then_some(CONNECT_PATIENCE);
     let answered = crate::client::daemon_call(deadline, async |client| {
         Ok(tokio::join!(
             async { answer(client.clone().set_level(SetLevelRequest::default())).await },
@@ -95,15 +105,22 @@ fn gather(storage: bool) -> Report {
     match answered {
         Ok((level, terminals, notices, storage)) => {
             report.level = level;
-            report.terminal =
-                terminals.map(|reply| reply.terminals.into_iter().find(|t| Some(t.index) == tty));
+            report.terminal = terminals.map(|reply| here(reply.terminals, tty));
             report.notices = notices;
             report.storage = storage;
         }
         Err(error) => {
             let down = "ttxd is not reachable".to_owned();
-            // The context names the socket, which the line already does.
-            report.down = Some(error.root_cause().to_string());
+            report.down = Some(if error.is::<tokio::time::error::Elapsed>() {
+                format!("did not answer within {} s", CONNECT_PATIENCE.as_secs())
+            } else if crate::relay::enabled() {
+                let why = error.to_string();
+                let why = why.strip_suffix(": no root connection").unwrap_or(&why);
+                format!("no root connection: {why}")
+            } else {
+                // The context names the socket, which the line already does.
+                format!("not reachable at {}: {}", report.socket, error.root_cause())
+            });
             report.level = Err(down.clone());
             report.terminal = Err(down.clone());
             report.notices = Err(down.clone());
@@ -139,23 +156,53 @@ async fn recent_notices(
     Ok(recent)
 }
 
-/// This process's controlling terminal as `ptsN`'s N, from `/proc/self/stat`: it
-/// holds even when stdin is redirected.
-fn own_tty() -> Option<i32> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    // After the name: state, ppid, pgrp, session, tty_nr.
-    pts_index(rest.split_whitespace().nth(4)?.parse().ok()?)
+/// The daemon's row for this terminal. A census row (no kernel object yet) can share
+/// its index with the live one, so the live one wins.
+// shortcut: a pts number from a private devpts (a container) names some other host
+// terminal here; matching by kernel object needs the daemon to resolve the caller.
+fn here(terminals: Vec<Terminal>, tty: Option<i32>) -> Option<Terminal> {
+    let mut rows: Vec<Terminal> = terminals
+        .into_iter()
+        .filter(|t| Some(t.index) == tty)
+        .collect();
+    let live = rows.iter().position(|t| t.tty_ptr != 0).unwrap_or(0);
+    (!rows.is_empty()).then(|| rows.swap_remove(live))
 }
 
-/// A device number's pts index: Unix98 pty slaves are majors 136 to 143.
+/// The person's terminal as `ptsN`'s N, from the controlling terminal in `stat`, which
+/// holds when stdin is redirected. Under `sudo` with `use_pty` that is sudo's own pty:
+/// the topmost of the `sudo` processes above this one holds the person's.
+fn controlling_pts(proc: &Path) -> Option<i32> {
+    let (_, mut ppid, mut tty) = stat(&proc.join("self/stat"))?;
+    while let Some((comm, parent, parent_tty)) = stat(&proc.join(ppid.to_string()).join("stat"))
+        && comm == "sudo"
+    {
+        (ppid, tty) = (parent, parent_tty);
+    }
+    pts_index(tty)
+}
+
+/// A `stat` file's command name, parent pid and controlling terminal.
+fn stat(path: &Path) -> Option<(String, u32, u32)> {
+    let stat = std::fs::read_to_string(path).ok()?;
+    let comm = stat.get(stat.find('(')? + 1..stat.rfind(')')?)?.to_owned();
+    // After the name: state, ppid, pgrp, session, tty_nr.
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 2..)?
+        .split_whitespace()
+        .collect();
+    Some((
+        comm,
+        fields.get(1)?.parse().ok()?,
+        fields.get(4)?.parse().ok()?,
+    ))
+}
+
+/// A device number's pts index: pty slaves are major 136, with a 20-bit minor.
 fn pts_index(dev: u32) -> Option<i32> {
     let major = (dev >> 8) & 0xfff;
     let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
-    (136..=143)
-        .contains(&major)
-        .then(|| i32::try_from((major - 136) * 256 + minor).ok())
-        .flatten()
+    (major == 136).then(|| i32::try_from(minor).ok()).flatten()
 }
 
 /// A span of seconds in its two largest units.
@@ -181,7 +228,7 @@ impl Report {
     }
 
     fn text(&self) -> String {
-        let Some(why) = &self.down else {
+        let Some(why) = self.down.clone() else {
             let mut lines = vec![("ttxd", self.daemon())];
             lines.extend(self.capture());
             lines.push(("indexer", self.indexer()));
@@ -190,7 +237,7 @@ impl Report {
             lines.push(("storage", self.storage()));
             return render(&lines);
         };
-        let mut lines = vec![("ttxd", format!("not reachable at {}: {why}", self.socket))];
+        let mut lines = vec![("ttxd", why)];
         lines.extend(self.here());
         render(&lines)
     }
@@ -269,14 +316,12 @@ impl Report {
             Err(e) => text += &format!(", unknown to ttxd: {e}"),
             Ok(None) => text += ", not seen by ttxd",
             Ok(Some(t)) => {
-                let shells_only = self
-                    .level
-                    .as_ref()
-                    .is_ok_and(|l| l.level == "shells" && self.shell.is_none());
+                // At `shells` the kernel records no terminal; a ttx shell records its own.
+                let shells_only = self.level.as_ref().is_ok_and(|l| l.level == "shells");
                 if t.untracked {
                     text += ", not recorded now (untracked or paused)";
                 } else if shells_only {
-                    text += ", not recorded (level shells)";
+                    text += ", not observed (level shells)";
                 }
                 text += &recording(t).map_or_else(
                     || ", no output recorded yet".to_owned(),
@@ -292,7 +337,15 @@ impl Report {
         }
         let mut lines = vec![("here", text)];
         if let Some(shell) = &self.shell {
-            lines.push(("", format!("a ttx shell, recorded as {}", clean(shell))));
+            // Inherited by whatever the shell started (a tmux server, say): not proof
+            // that this terminal is the shell's.
+            lines.push((
+                "",
+                format!(
+                    "inside a ttx shell (TTX_TERMINAL), recorded as {}",
+                    clean(shell)
+                ),
+            ));
         }
         lines
     }
@@ -500,7 +553,7 @@ mod tests {
             [
                 "indexer   /usr/local/bin/ttx, no failures in the past hour",
                 "here      pts4, not recorded now (untracked or paused), no output recorded yet, owner uid 1000",
-                "          a ttx shell, recorded as 01ABC",
+                "          inside a ttx shell (TTX_TERMINAL), recorded as 01ABC",
                 "notices   none in the past hour",
                 "storage   raw 3.0 GiB of 8.0 GiB, 120.0 GiB free on its filesystem",
             ]
@@ -511,7 +564,10 @@ mod tests {
     fn a_missing_daemon_leaves_only_what_is_known_here() {
         let report = Report {
             socket: "/run/ttx/ttxd.sock".into(),
-            down: Some("No such file or directory (os error 2)".into()),
+            down: Some(
+                "not reachable at /run/ttx/ttxd.sock: No such file or directory (os error 2)"
+                    .into(),
+            ),
             level: Err("ttxd is not reachable".into()),
             tty: Some(7),
             terminal: Err("ttxd is not reachable".into()),
@@ -582,11 +638,48 @@ mod tests {
     }
 
     #[test]
+    fn the_live_row_wins_over_a_census_row_of_the_same_pts() {
+        let row = |index, tty_ptr| Terminal {
+            index,
+            tty_ptr,
+            ..Default::default()
+        };
+        let rows = vec![row(4, 0), row(5, 9), row(4, 7)];
+        assert_eq!(here(rows.clone(), Some(4)).map(|t| t.tty_ptr), Some(7));
+        assert_eq!(here(vec![row(4, 0)], Some(4)).map(|t| t.tty_ptr), Some(0));
+        assert_eq!(here(rows.clone(), Some(6)), None);
+        assert_eq!(here(rows, None), None);
+    }
+
+    #[test]
+    fn under_sudo_the_terminal_is_the_topmost_sudos() {
+        let proc = tempfile::tempdir().expect("tempdir");
+        let pts = |n: u32| (136 << 8) | n;
+        let write = |pid: &str, comm: &str, ppid: u32, tty: u32| {
+            let dir = proc.path().join(pid);
+            std::fs::create_dir(&dir).expect("mkdir");
+            std::fs::write(
+                dir.join("stat"),
+                format!("{pid} ({comm}) S {ppid} 1 1 {tty} 0 4194304 0\n"),
+            )
+            .expect("write stat");
+        };
+        // fish on pts/3 > sudo on pts/3 > sudo's monitor on pts/9 > ttx on pts/9.
+        write("self", "ttx", 30, pts(9));
+        write("30", "sudo", 20, pts(9));
+        write("20", "sudo", 10, pts(3));
+        write("10", "fish (x)", 1, pts(3));
+        assert_eq!(controlling_pts(proc.path()), Some(3));
+        // Without sudo above it, its own.
+        std::fs::remove_dir_all(proc.path().join("30")).expect("rm");
+        assert_eq!(controlling_pts(proc.path()), Some(9));
+    }
+
+    #[test]
     fn a_pts_device_number_gives_its_index_and_nothing_else_does() {
         let dev = |major: u32, minor: u32| (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
         assert_eq!(pts_index(dev(136, 3)), Some(3));
         assert_eq!(pts_index(dev(136, 300)), Some(300));
-        assert_eq!(pts_index(dev(137, 1)), Some(257));
         // tty1, a virtual console.
         assert_eq!(pts_index(dev(4, 1)), None);
         assert_eq!(pts_index(0), None);

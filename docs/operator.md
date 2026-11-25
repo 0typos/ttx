@@ -85,7 +85,8 @@ whether typing is allowed, indexer failures and other capture-health notices
 of the past hour, and whether the terminal you run it in is recorded, under
 which recording id. The store's usage is root's: root sees it, and `ttx
 status --storage` asks `sudo` for it. `--json` prints every section for
-scripts, a section that could not be read as `{"error": ...}`.
+scripts, a section that could not be read as `{"error": ...}`. It exits 1,
+after the report, when the daemon does not answer.
 
 ### What runs on the host
 
