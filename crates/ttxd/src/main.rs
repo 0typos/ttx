@@ -462,7 +462,9 @@ fn apply_rules(
         && !rules.rules.is_empty()
     {
         warnings.push(format!(
-            "root's rules cannot be given to the kernel, so host capture stops: {why}"
+            "root's rules cannot be given to the kernel, so host capture stops: {why}. The stop \
+             holds across restarts: correct the rules, stop ttxd, remove the pinned programs \
+             (the pin directory, /sys/fs/bpf/ttx by default; a reboot does too) and start it"
         ));
         cap.stop_for_privacy()
             .context("stop host capture: root's rules cannot be applied")?;

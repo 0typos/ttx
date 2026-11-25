@@ -194,9 +194,9 @@ impl Rule {
 }
 
 /// A program file as the kernel matches it: its superblock's device as the kernel numbers it
-/// (major << 20 | minor, from the file's mount in /proc/self/mountinfo, not `st_dev`, which
-/// btrfs gives per subvolume), its inode number, and its generation where the filesystem says
-/// (ext4, btrfs, xfs do). A file elsewhere with the same number, or another file at a number
+/// (major << 20 | minor, from the file's mount in the daemon's or the host's mountinfo, not
+/// `st_dev`, which btrfs gives per subvolume), its inode number, and its generation where the
+/// filesystem says (ext4, btrfs, xfs do). A file elsewhere with the same number, or another file at a number
 /// reused, is not this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileKey {
@@ -339,12 +339,12 @@ fn mount_devices() -> HashMap<u64, u64> {
 }
 
 /// The kernel's device and the inode number of the file at `path`, following links, or of the
-/// open file `fd` itself where one is given.
+/// open file `fd` itself where one is given; and whether it is a regular file.
 fn device_and_inode(
     path: &Path,
     fd: Option<std::os::fd::BorrowedFd<'_>>,
     mounts: &HashMap<u64, u64>,
-) -> Result<(u64, u64), String> {
+) -> Result<(u64, u64, bool), String> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
     let wanted = StatxFlags::INO | StatxFlags::MNT_ID | StatxFlags::TYPE;
     let st = match fd {
@@ -358,8 +358,9 @@ fn device_and_inode(
     let dev = mounts
         .get(&st.stx_mnt_id)
         .copied()
-        .ok_or("its mount is not in /proc/self/mountinfo")?;
-    Ok((dev, st.stx_ino))
+        .ok_or("its mount is in neither the daemon's mountinfo nor the host's")?;
+    let regular = u32::from(st.stx_mode) & libc::S_IFMT == libc::S_IFREG;
+    Ok((dev, st.stx_ino, regular))
 }
 
 /// The files every process runs now, by device and inode number.
@@ -374,18 +375,26 @@ fn running_files(mounts: &HashMap<u64, u64>) -> HashSet<(u64, u64)> {
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
         })
         .filter_map(|e| device_and_inode(&e.path().join("exe"), None, mounts).ok())
+        .map(|(dev, ino, _)| (dev, ino))
         .collect()
 }
 
 /// The program file at `path` as the kernel matches it: a regular file the kernel can run
 /// itself, not a script it would hand to an interpreter.
 fn file(path: &Path, mounts: &HashMap<u64, u64>) -> Result<FileKey, String> {
-    use std::os::fd::AsRawFd;
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+    // Without waiting: a FIFO put at the path would hold the opening, and the drain with it.
+    let mut opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    // All of it from the one file opened: a file put at the path meanwhile is not mixed in.
+    let (dev, ino, regular) = device_and_inode(path, Some(opened.as_fd()), mounts)?;
+    if !regular {
         return Err("not a regular file".into());
     }
-    let mut opened = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut head = [0u8; 2];
     if opened.read_exact(&mut head).is_ok() && head == *b"#!" {
         return Err(
@@ -394,11 +403,6 @@ fn file(path: &Path, mounts: &HashMap<u64, u64>) -> Result<FileKey, String> {
                 .into(),
         );
     }
-    // All of it from the one file opened: a file put at the path meanwhile is not mixed in.
-    let (dev, ino) = {
-        use std::os::fd::AsFd;
-        device_and_inode(path, Some(opened.as_fd()), mounts)?
-    };
     // The filesystem writes an int, or on some a long: room for either, read as the int.
     let mut generation: libc::c_long = 0;
     // SAFETY: the descriptor is open and the buffer outlives the call.
@@ -567,7 +571,7 @@ mod tests {
         assert_eq!(key.ino, meta.ino());
         // The kernel numbers a device major << 20 | minor; the mount it is on says which.
         assert!(mounts.values().any(|dev| *dev == key.dev), "{key:?}");
-        let (dev, ino) =
+        let (dev, ino, _) =
             device_and_inode(Path::new("/proc/self/exe"), None, &mounts).expect("self");
         assert_ne!((dev, ino), (key.dev, key.ino));
         // Same number elsewhere, or another generation: another file, never held.

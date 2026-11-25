@@ -144,8 +144,9 @@ fn tasks_max() -> u32 {
             .parse()
             .ok()
     };
+    // The kernel rounds the buckets up to a power of two: so is the bound, or the room is lost.
     match (read("pid_max"), read("threads-max")) {
-        (Some(pids), Some(threads)) => pids.min(threads),
+        (Some(pids), Some(threads)) => pids.min(threads.next_power_of_two()),
         (Some(n), None) | (None, Some(n)) => n,
         (None, None) => 1 << 16,
     }
@@ -545,19 +546,28 @@ impl Capture {
             }
         }
         let mut ebpf = loader.load(object)?;
-        // Root's rules are in place before anything is attached.
+        let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
+            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
+        let mut privacy_stop: Array<MapData, u32> =
+            Array::try_from(take_map(&mut ebpf, PRIVACY_STOP_MAP)?)
+                .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
+        // Root's rules are in place before anything is attached. A table that cannot be
+        // written (fill_rules empties it) or read (no file offsets) holds no one: recording is
+        // stopped before the programs attach, as for a failed privacy mark, and the daemon,
+        // setting the table again, says why (rather than exiting and starting again and again).
         let mut rule_map: HashMap<MapData, [u64; 2], [u32; 3]> =
             HashMap::try_from(take_map(&mut ebpf, RULE_FILES_MAP)?)
                 .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
-        // A table that cannot be written is left empty: the daemon, setting it again, is told,
-        // and stops recording rather than starting again and again.
-        if reads_files && rules.len() <= RULE_FILES_MAX {
-            let _ = fill_rules(&mut rule_map, rules);
+        let filled = if reads_files && rules.len() <= RULE_FILES_MAX {
+            fill_rules(&mut rule_map, rules).is_ok()
+        } else {
+            rules.is_empty()
+        };
+        if !filled {
+            privacy_stop
+                .set(0, 1, 0)
+                .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
         }
-        let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
-            .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
-        let privacy_stop = Array::try_from(take_map(&mut ebpf, PRIVACY_STOP_MAP)?)
-            .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
         let level = starts_at();
         settings
             .set(0, level as u64, 0)

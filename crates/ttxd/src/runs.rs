@@ -550,8 +550,10 @@ impl Runs {
         for key in old {
             self.seal(key)?;
         }
-        // Notes before the frames they hide: a crash between leaves nothing on disk unhidden.
-        // One that fails is tried again at the next sync.
+        // Notes before the segments. Writeback may still make a frame durable before its note:
+        // the frame says it is unsearchable itself, except an exec in place's first, whose
+        // command only the note hides until the frame that marks it is read. One that fails is
+        // tried again at the next sync.
         let mut failed = None;
         for dir in std::mem::take(&mut self.noted) {
             if let Err(e) = ttx_log::unsearchable::sync(&dir) {

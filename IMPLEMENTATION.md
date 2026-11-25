@@ -75,7 +75,12 @@ explains itself without a reproduction loop.
   without generations (tmpfs, FUSE), two files on one superblock can share
   a number only after the first is gone, which the minute's pass and the
   directory watch notice. Rules that cannot reach the kernel stop host
-  capture (fail closed). Rules are root's, from the file, read at start (no
+  capture (fail closed): the stop is the shared, pinned privacy stop, which
+  is not cleared automatically since a fresh load cannot tell what set it;
+  recovery is to fix the rules, stop ttxd, remove the pin directory (or
+  reboot) and start it. After a program is replaced at its path, a run of
+  the new file within the quarter second the directory watch is throttled
+  to (plus a loop pass) is not held. Rules are root's, from the file, read at start (no
   reload of the file itself). A terminal span whose held process exits while
   the daemon is down is never closed (the kernel no longer holds it, so the
   next start cannot reopen or close it): the rest of that recording stays

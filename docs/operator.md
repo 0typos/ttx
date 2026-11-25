@@ -197,7 +197,16 @@ an interpreter under another name is not caught, and is root's to avoid.
 The rules are given to the kernel before its programs attach. If they
 cannot be (the kernel programs have no table for them, or more than 1,024
 files are named), host capture stops, as it does when a privacy mark
-fails: what the rules would keep out is never recorded unheld.
+fails: what the rules would keep out is never recorded unheld. The stop is
+kept in the pinned programs and outlasts a restart, so it is not cleared
+by itself (it cannot tell a rules failure from a failed privacy mark). To
+recover, correct the rules, `sudo systemctl stop ttxd`, remove the pin
+directory (`sudo rm -r /sys/fs/bpf/ttx`, or reboot) and start ttxd again.
+
+A program replaced at its path (a package upgrade) is held again when the
+daemon next looks: at most a quarter of a second after its directory
+changes, and the daemon's loop takes as long as one pass more. A run of the
+new file in that moment is not held.
 
 A run rule holds the program from its exec and, unless `descendants =
 false`, everything it starts from then on. With `no_output` its output is

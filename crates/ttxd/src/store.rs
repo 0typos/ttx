@@ -652,16 +652,7 @@ impl Store {
         let time = self.clock.time(h.ts_ns);
         self.ensure_terminal(h, &time, environment, w)?;
         if !self.spans_by_index.is_empty() {
-            let found: Vec<u32> = self
-                .spans_by_index
-                .iter()
-                .filter(|(_, index)| **index == h.tty_index)
-                .map(|(tgid, _)| *tgid)
-                .collect();
-            for tgid in found {
-                self.spans_by_index.remove(&tgid);
-                self.spans.entry(tgid).or_insert((h.tty_ptr, None));
-            }
+            self.bind_waiters(None);
         }
         if !self.spans.is_empty() {
             self.open_spans(h.tty_ptr, time, w)?;
@@ -973,10 +964,9 @@ impl Store {
             }
             ttx_bpf_event::KIND_RELEASE => {
                 self.spans.retain(|_, (tty, _)| *tty != ev.tty_ptr);
-                // Its pts index is another terminal's next: what waited for it is let go.
-                if let Some(index) = self.terminals.get(&ev.tty_ptr).map(|t| t.index) {
-                    self.spans_by_index.retain(|_, i| *i != index);
-                }
+                // One terminal fewer of its index: a wait may be told apart now. A wait is never
+                // dropped here, or a held process's own terminal would go unmarked.
+                self.bind_waiters(Some(ev.tty_ptr));
             }
             _ => {}
         }
@@ -1150,23 +1140,7 @@ impl Store {
             let Some(index) = pts_of(tgid) else {
                 continue;
             };
-            // A pts index is told apart only where one terminal has it: of two (another devpts,
-            // or one released and not yet drained), it waits for its terminal to speak.
-            let mut bound: Vec<u64> = self
-                .terminals
-                .iter()
-                .filter(|(_, t)| t.index == index)
-                .map(|(ptr, _)| *ptr)
-                .chain(
-                    self.known
-                        .iter()
-                        .filter(|(_, k)| k.index == index)
-                        .map(|(ptr, _)| *ptr),
-                )
-                .collect();
-            bound.sort_unstable();
-            bound.dedup();
-            match bound[..] {
+            match self.live_with_index(index, None)[..] {
                 [tty] => {
                     self.spans.insert(tgid, (tty, None));
                     self.open_spans(tty, self.clock.current(), w)?;
@@ -1177,6 +1151,47 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The terminals known to be live with pts index `index`, but `except`. A pts index names a
+    /// terminal only where one has it: two are another devpts's, or one released and not yet
+    /// drained.
+    fn live_with_index(&self, index: i32, except: Option<u64>) -> Vec<u64> {
+        let mut found: Vec<u64> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| t.index == index)
+            .map(|(ptr, _)| *ptr)
+            .chain(
+                self.known
+                    .iter()
+                    .filter(|(_, k)| k.index == index)
+                    .map(|(ptr, _)| *ptr),
+            )
+            .filter(|ptr| Some(*ptr) != except)
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// Bind each held process waiting for its terminal (`except` aside, as it goes) where one
+    /// live terminal alone has its index; the others wait on.
+    fn bind_waiters(&mut self, except: Option<u64>) {
+        let bound: Vec<(u32, u64)> = self
+            .spans_by_index
+            .iter()
+            .filter_map(
+                |(tgid, index)| match self.live_with_index(*index, except)[..] {
+                    [tty] => Some((*tgid, tty)),
+                    _ => None,
+                },
+            )
+            .collect();
+        for (tgid, tty) in bound {
+            self.spans_by_index.remove(&tgid);
+            self.spans.entry(tgid).or_insert((tty, None));
+        }
     }
 
     /// Open the span of each process a terminal rule holds on `tty` whose recording, open
@@ -1252,8 +1267,13 @@ impl Store {
             at.expect("an appended frame has a place"),
             time.unix_ns,
         )?;
-        self.noted.insert(dir);
-        Ok(())
+        // A span's opening is synced at once (they are few); its close with the segment.
+        if open {
+            unsearchable::sync(&dir)
+        } else {
+            self.noted.insert(dir);
+            Ok(())
+        }
     }
 
     /// Record a tracking change on the host segment and, when it is open,
@@ -2703,6 +2723,84 @@ mod tests {
             panic!("one span, closed at the exit: {note:?}");
         };
         assert!(note.hides_time(from) && note.hides_time(to) && !note.hides_time(to + 1));
+    }
+
+    /// The span markers in the recording `id`, as `kind reason`.
+    fn span_marks(root: &Path, id: Id) -> Vec<String> {
+        frames(&root.join("terminals").join(id.to_string()))
+            .into_iter()
+            .filter_map(|f| match f.body {
+                Some(Body::Marker(m)) => Some(format!("{} {}", m.kind, m.reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_held_process_waits_for_its_pts_while_two_terminals_have_it_and_is_never_let_go() {
+        use ttx_log::unsearchable::MARK_OPEN;
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        // Two terminals of pts 3: another devpts's, or an old one not yet released.
+        let old = store
+            .bytes(&header(0xa, 3, PTY_TYPE_SLAVE, 1, 1), b"o", &mut w)
+            .expect("bytes")
+            .expect("old");
+        let new = store
+            .bytes(&header(0xb, 3, PTY_TYPE_SLAVE, 1, 1), b"n", &mut w)
+            .expect("bytes")
+            .expect("new");
+        // Held on pts 3, its exec unseen: which terminal cannot be told.
+        store.spans_by_index.insert(7, 3);
+        store
+            .bytes(&header(0xa, 3, PTY_TYPE_SLAVE, 2, 1), b"o", &mut w)
+            .expect("bytes");
+        assert!(
+            store.spans_by_index.contains_key(&7),
+            "an ambiguous index waits"
+        );
+        // The old one is released: the wait is not dropped, and binds to the one left.
+        store.meta(&release(0xa, 3), &mut w).expect("release");
+        assert!(store.spans_by_index.is_empty());
+        store
+            .bytes(&header(0xb, 3, PTY_TYPE_SLAVE, 3, 1), b"s", &mut w)
+            .expect("bytes");
+        store.sync().expect("sync");
+        assert_eq!(span_marks(root.path(), new), [format!("{MARK_OPEN} 7")]);
+        assert!(span_marks(root.path(), old).is_empty());
+    }
+
+    #[test]
+    fn a_held_process_whose_only_terminal_is_released_still_waits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xa, 4, PTY_TYPE_SLAVE, 1, 1), b"o", &mut w)
+            .expect("bytes");
+        // Waiting for pts 5, which no terminal has yet: pts 4's release lets nothing go.
+        store.spans_by_index.insert(9, 5);
+        store.meta(&release(0xa, 4), &mut w).expect("release");
+        assert_eq!(store.spans_by_index.get(&9), Some(&5));
+        // pts 5 speaks, alone: bound, and its span opens before the bytes.
+        let id = store
+            .bytes(&header(0xc, 5, PTY_TYPE_SLAVE, 2, 1), b"x", &mut w)
+            .expect("bytes")
+            .expect("recorded");
+        store.sync().expect("sync");
+        assert!(store.spans_by_index.is_empty());
+        assert_eq!(span_marks(root.path(), id).len(), 1);
+        // Its exit closes it.
+        let exit = MetaEvent {
+            kind: ttx_bpf_event::KIND_EXIT,
+            pid: 9,
+            tgid: 9,
+            ..release(0xc, 5)
+        };
+        store.meta(&exit, &mut w).expect("exit");
+        store.sync().expect("sync");
+        assert_eq!(span_marks(root.path(), id).len(), 2);
     }
 
     #[test]
