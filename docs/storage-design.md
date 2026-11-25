@@ -11,9 +11,11 @@ state it leads to (decision 44 in [Discovery](../DISCOVERY.md)).
 ttx answers the storage question: store recorded bytes efficiently and
 safely, reproduce any command's output exactly and quickly, and delete or
 retract it immediately. Meaning (which entity a command belongs to) is a
-higher system's job. ttx takes its associations only as **hints**: stable
-ids with renamable names, attached to sessions or individual commands. A
-hint never changes what is stored, only how it is encoded.
+higher system's job. ttx takes its associations only as **tags** (decision 47
+in [Discovery](../DISCOVERY.md)): stable ids with renamable names, attached
+to any recording or command by anyone who can read it, retroactively. A tag
+never changes what is stored or who may see it, only how it is encoded,
+found and (within the caps) how long it is kept.
 
 ## Invariants
 
@@ -118,9 +120,12 @@ delta = zstd 19 `--patch-from` the baseline:
 - **Raw export:** any output can be materialized as an independent file on
   request. Each output's alone-size is recorded, so the saving is always
   reportable.
-- **Catalog:** objects, baselines, hints and versions in a small table that
-  can be rebuilt by scanning the self-describing cold files. It stays out
-  of the search index, which is derived; the catalog is authoritative.
+- **Catalog:** objects, baselines, tags and versions in redb (decision 46),
+  rebuildable by scanning the self-describing cold files. It stays apart
+  from the search index, which is derived (Tantivy over unique text chunks
+  in the end state); the catalog is authoritative.
+- **Terminal unit:** a command's derived range of raw bytes (decision 48);
+  spans without a reliable boundary are cold-compressed only.
 - **Cache:** in memory, keyed by object, view and deletion generation. No
   spill to disk until misses are measured as costly; rendered text is
   already stored, and the page cache serves repeated reads.
@@ -135,7 +140,7 @@ delta = zstd 19 `--patch-from` the baseline:
 | 1 | Seal segments on age or idle (64 MiB rotation alone never seals a long-lived terminal); cold format v2 with seekable zstd blocks; readers take both | none |
 | 2 | The same for the rendered-text archive | none |
 | 3 | A columnar look at the host process stream | measure |
-| 4 | Hints: stable ids with renamable names on sessions and commands, fed by the higher system | none |
+| 4 | Tags: stable ids with renamable names on any recording or command, audited, read right to attach (decision 47) | none |
 | 5 | Delta history for pipe output: candidates, trial encode, star baselines, synchronous re-encode on delete | step 1 |
 | 6 | Column split for tabular output; delta history for terminal command output | step 5 measured |
 | 7 | Background rehoming and similarity candidates (MinHash/LSH) | step 5 measured |
@@ -147,14 +152,9 @@ cache, and per-pack parity.
 
 ## Open questions
 
-- How a command's output is delimited for terminal recordings (pipe output
-  already has a file per command and destination).
-- Which compression level the compactor can afford under load.
-- Whether hints arrive through the daemon API (service keys with a new
-  bit) or only from root.
-- The search index backend. The owner prefers a Rust-native store tuned to
-  this workload over SQLite. SQLite stays while it is only the rebuildable
-  index; revisit (Tantivy, or redb or fjall with an own inverted index) when
-  search latency, indexer lag or index size calls for it. The index is
-  already larger than the text it indexes. The fast in-memory layer with
-  opportunistic, ordered writes the owner described is the hot segment log.
+- Which compression level the compactor can afford under load; measure.
+
+Settled 2026-11-25: the terminal unit (decision 48), who may tag (decision
+47), and the index and catalog end state (decision 46). The fast in-memory
+layer with opportunistic, ordered writes the owner described is the hot
+segment log, and Tantivy's in-memory writer with explicit commits.
