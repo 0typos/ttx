@@ -99,7 +99,10 @@ uid is the owner's, the hello came from the process that connected
 (SCM_CREDENTIALS), its executable is the proxy's, and the descriptor it handed
 over is its controlling terminal and not one another `ttx shell` owns (whose
 proxy's queue could have typed the keys, and which the daemon, finding no
-rule-1 relay, cannot ask to vouch); root types as root (with CAP_SYS_ADMIN,
+rule-1 relay, cannot ask to vouch); the client is pinned at accept (pidfd, start,
+executable) and each read must come from it, and a traced client is never the
+keyboard. A client on an agent's terminal (or under an unregistered proxy) may
+only watch: agents type through the queue under a grant; root types as root (with CAP_SYS_ADMIN,
 recorded with bytes, never attested; the proxy cannot read a root peer's user
 namespace, which the daemon's `administrator()` also checks). A plain `ttx
 shell` nested inside an owned terminal stays in-process and keeps its relay

@@ -248,17 +248,22 @@ impl Live {
         self.dir.join(format!("{}.sock", self.entry.id))
     }
 
-    /// What `ttx shell list` says of it.
+    /// Whether a terminal is attached: `fixed` for a proxy that stays with the one it
+    /// started on.
+    fn attachment(&self) -> &'static str {
+        match (self.entry.detachable, self.entry.terminal.is_empty()) {
+            (false, _) => "fixed",
+            (true, true) => "detached",
+            (true, false) => "attached",
+        }
+    }
+
+    /// The STATE column: a detachable session's attachment, else that it runs.
     fn state(&self) -> &'static str {
-        match (
-            self.entry.agent,
-            self.entry.detachable,
-            self.entry.terminal.is_empty(),
-        ) {
-            (true, ..) => "running",
-            (false, false, _) => "attached (fixed)",
-            (false, true, true) => "detached",
-            (false, true, false) => "attached",
+        match (self.entry.agent, self.entry.detachable) {
+            (true, _) => "running",
+            (false, false) => "attached (fixed)",
+            (false, true) => self.attachment(),
         }
     }
 }
@@ -357,6 +362,17 @@ fn alive(entry: &Entry, owner: u32) -> bool {
             == Some(owner)
 }
 
+/// This user's running proxies, as their own registry says, unpruned.
+pub(crate) fn own_entries() -> Vec<Entry> {
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    scan(&dir(), false)
+        .into_iter()
+        .filter(|l| l.owner == me)
+        .map(|l| l.entry)
+        .collect()
+}
+
 /// The sessions the caller may see: their own, or everyone's for root.
 fn visible() -> Vec<Live> {
     // SAFETY: geteuid cannot fail.
@@ -423,7 +439,9 @@ fn json_rows(live: &[Live]) -> serde_json::Value {
                 "proxy_pid": e.proxy_pid,
                 "started_unix": e.started_unix,
                 "last_output_unix": l.last_output_unix,
-                "state": l.state(),
+                // Scripts read "running" for any live session, as before detaching existed.
+                "state": "running",
+                "attachment": l.attachment(),
                 "detachable": e.detachable,
                 "viewers": e.viewers,
                 "owner": l.owner,
@@ -845,9 +863,10 @@ fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s    
         assert_eq!(rows[0]["terminal"], "/dev/pts/3");
         assert_eq!(rows[0]["pid"], 901);
         assert_eq!(rows[0]["kind"], "shell");
-        assert_eq!(rows[0]["state"], "attached");
+        assert_eq!(rows[0]["state"], "running");
+        assert_eq!(rows[0]["attachment"], "attached");
         assert_eq!(rows[0]["viewers"], 1);
-        assert_eq!(rows[1]["state"], "detached");
+        assert_eq!(rows[1]["attachment"], "detached");
         assert_eq!(rows[1]["terminal"], serde_json::Value::Null);
         assert_eq!(rows[2]["name"], serde_json::Value::Null);
         assert_eq!(rows[2]["pid"], serde_json::Value::Null);
@@ -855,7 +874,8 @@ fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s    
         assert_eq!(rows[2]["owner"], 1001);
         assert_eq!(rows[2]["state"], "running");
         assert_eq!(rows[2]["detachable"], false);
-        assert_eq!(rows[3]["state"], "attached (fixed)");
+        assert_eq!(rows[3]["state"], "running");
+        assert_eq!(rows[3]["attachment"], "fixed");
         assert_eq!(rows[3]["detachable"], false);
     }
 }

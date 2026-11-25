@@ -468,7 +468,8 @@ session; a shell that ran with no dashboard open keeps them apart.
 one that stays with its terminal, the one it was started on), the shell's pid,
 when it started, its last output (to the second), its state (`attached` or
 `detached` for a detachable session, `attached (fixed)` for one that stays with
-its terminal, `running` for an agent's; `detachable` in the JSON) and how many
+its terminal, `running` for an agent's; in the JSON `state` stays `running` and
+`attachment` says `fixed`, `attached` or `detached`, beside `detachable`) and how many
 attached terminals only watch. `ttx shell stop ID|NAME` ends one from any terminal as closing
 its own terminal would: the proxy sends SIGHUP and SIGCONT to the shell and
 its foreground job, keeps recording while they exit, closes the recording,
@@ -522,16 +523,22 @@ the shell's pty and records it whether or not a terminal is attached, so:
   terminal.
 - Only the owner and root may attach (the socket is
   `$XDG_RUNTIME_DIR/ttx/sessions/<id>.sock`, mode 0600, and the proxy checks
-  the peer's uid). What the typing terminal sends counts as your keyboard, for
-  `ttx grant issue`, deletion, history search and the other commands that must
-  be typed by hand, only when the proxy has checked for itself that the client
-  is yours, sent that itself, runs the same `ttx` executable as the proxy
-  (after an upgrade, start a new session), and handed over its own controlling
-  terminal, one no other `ttx shell` owns. From a terminal that is itself a
-  `ttx shell`'s, `ttx attach` (and `ttx shell --detachable`) types but not as
-  your keyboard (the daemon could not ask that shell's proxy to vouch for it).
-  What is typed without counting as
-  your keyboard is counted, never kept. Root may
+  the peer's uid; the socket must be the owner's, not a link). Your attach
+  types only when it handed the proxy its own controlling terminal, and not
+  from an agent's terminal (`ttx agent shell`, or a terminal one started, or
+  under a proxy the registry does not know): an agent types into your session
+  through the queue with a grant, and its `ttx attach` only watches. What the
+  typing terminal sends counts as your keyboard, for `ttx grant issue`,
+  deletion, history search and the other commands that must be typed by hand,
+  only when the proxy has checked for itself that the client is yours, is the
+  process that connected (pinned by its pidfd, start time and executable, no
+  exec since, no debugger attached), sent each read itself, runs the same `ttx`
+  executable as the proxy (after an upgrade, start a new session), and is on a
+  terminal no other `ttx shell` owns. From a terminal a human's `ttx shell`
+  owns, `ttx attach` types but not as your keyboard (the daemon could not ask
+  that shell's proxy to vouch for it). What is typed without counting as your
+  keyboard is counted, never kept; while the session is paused or untracked
+  it is refused, as `ttx send`'s keys are. Root may
   watch anyone's session, and with CAP_SYS_ADMIN type into it: root's keys
   are recorded with their bytes as root's (as `ttx send` records), never as
   the owner's keyboard, and a line they touch vouches for nothing until it

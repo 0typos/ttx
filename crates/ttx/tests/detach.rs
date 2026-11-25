@@ -10,6 +10,12 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
+#[expect(
+    dead_code,
+    reason = "the agent test needs the daemon, not the principal helper"
+)]
+mod common;
+
 /// A spool, runtime directory (the registry) and absent daemon of its own; whatever
 /// session is still running at the end is killed.
 struct Fixture {
@@ -70,14 +76,17 @@ impl Fixture {
     }
 
     /// Wait until the session's row says `state`.
-    fn until_state(&self, name: &str, state: &str) -> serde_json::Value {
+    fn until_state(&self, name: &str, attachment: &str) -> serde_json::Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let row = self.row(name);
-            if let Some(row) = row.as_ref().filter(|r| r["state"] == state) {
+            if let Some(row) = row.as_ref().filter(|r| r["attachment"] == attachment) {
                 return row.clone();
             }
-            assert!(Instant::now() < deadline, "{name} never {state}: {row:?}");
+            assert!(
+                Instant::now() < deadline,
+                "{name} never {attachment}: {row:?}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -591,39 +600,110 @@ fn a_large_paste_reaches_the_command_whole_through_the_client() {
 }
 
 #[test]
-fn a_client_whose_terminal_is_not_its_own_types_but_not_as_the_keyboard_and_is_not_kept() {
+fn a_client_that_hands_over_no_controlling_terminal_only_watches() {
     let f = Fixture::new();
     f.start("loose", &["/bin/sh"]);
-    // The pty is its stdio, not its controlling terminal: the proxy cannot vouch for it.
+    // The pty is its stdio, not its controlling terminal: the proxy cannot tie its keys
+    // to a terminal, so it gives it none to type with.
     let mut a = Term::spawn_on(&f, &["attach", "loose"], false);
-    a.wait_for("do not count as typed by hand");
+    a.wait_for("this terminal only watches");
     a.write(b"echo typed-$((2+3))\r");
-    a.wait_for("typed-5");
+    let w = f.attach(&["loose"], 1);
+    w.write(b"echo writer-$((1+1))\r");
+    a.wait_for("writer-2");
+    assert!(!w.text().contains("typed-5"), "{}", w.text());
     a.write(b"\x1dd");
     assert_eq!(a.exit(), 0);
     assert!(f.stop("loose").status.success());
     let frames = f.frames();
     let attached = markers(&frames, "attached");
-    assert_eq!(attached.len(), 1);
-    assert!(
-        attached[0].reason.ends_with("not the owner's keyboard"),
-        "{attached:?}"
-    );
-    let typed: Vec<&v1::Input> = frames
+    assert!(attached[0].reason.starts_with("viewer on"), "{attached:?}");
+}
+
+#[test]
+fn a_command_in_an_agent_terminal_only_watches_a_session() {
+    let f = Fixture::new();
+    let d = common::daemon(f.dir.path(), "agent");
+    f.start("human", &["/bin/sh"]);
+    let runtime = f.dir.path().join("runtime");
+    let agent_spool = f.dir.path().join("agent-spool");
+    let mut agent = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["agent", "shell"])
+        .env("TTX_SPOOL", &agent_spool)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &d.socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("agent shell");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let id = loop {
+        let found = std::fs::read_dir(&agent_spool)
+            .ok()
+            .and_then(|mut d| d.next())
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"));
+        if let Some(id) = found.filter(|id| runtime.join("ttx").join(format!("{id}.sock")).exists())
+        {
+            break id;
+        }
+        assert!(Instant::now() < deadline, "no agent terminal");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let run = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args([
+            "agent",
+            "run",
+            &id,
+            "--",
+            env!("CARGO_BIN_EXE_ttx"),
+            "attach",
+            "human",
+        ])
+        .env("TTX_SOCKET", &d.socket)
+        .env("TTX_GRANT", &d.token)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("agent run");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.row("human").is_none_or(|r| r["viewers"] != 1) {
+        assert!(
+            Instant::now() < deadline,
+            "the agent's attach was never counted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // It is a viewer: no one types into the human's session.
+    assert_eq!(f.row("human").expect("row")["attachment"], "detached");
+    // Keys reaching the agent's terminal go nowhere.
+    use std::io::Write;
+    agent
+        .stdin
+        .as_mut()
+        .expect("agent stdin")
+        .write_all(b"echo agent-typed\r")
+        .expect("type");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(f.stop("human").status.success());
+    let out = run.wait_with_output().expect("run ends with the session");
+    // The forced stop kills the shell: its attached viewer leaves with 128 + SIGKILL.
+    assert_eq!(out.status.code(), Some(137), "{out:?}");
+    let _ = agent.kill();
+    let _ = agent.wait();
+    let frames = f.frames();
+    let attached = markers(&frames, "attached");
+    assert_eq!(attached.len(), 1, "{attached:?}");
+    assert!(attached[0].reason.starts_with("viewer on"), "{attached:?}");
+    let shown: Vec<u8> = frames
         .iter()
         .filter_map(|f| match &f.body {
-            Some(Body::Input(i)) if i.enters > 0 => Some(i),
+            Some(Body::Output(o)) => Some(o.data.clone()),
             _ => None,
         })
+        .flatten()
         .collect();
-    assert!(!typed.is_empty());
-    for i in typed {
-        assert_ne!(i.source, i32::from(v1::Source::Keyboard), "{i:?}");
-        assert!(
-            i.admitted.is_empty(),
-            "the owner's keys are never kept: {i:?}"
-        );
-    }
+    assert!(!String::from_utf8_lossy(&shown).contains("agent-typed"));
 }
 
 #[test]
@@ -631,7 +711,7 @@ fn a_plain_ttx_shell_stays_with_its_terminal_and_is_not_attached_to() {
     let f = Fixture::new();
     let mut a = f.term(&["shell", "--name", "fixed", "/bin/sh"]);
     a.wait_for("$ ");
-    let row = f.until_state("fixed", "attached (fixed)");
+    let row = f.until_state("fixed", "fixed");
     assert_eq!(row["detachable"], false);
     // The proxy is the process started at the terminal: no `__session` of its own.
     assert_eq!(row["proxy_pid"].as_u64(), u64::try_from(a.pid).ok());

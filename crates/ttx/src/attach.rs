@@ -21,8 +21,11 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         if live.entry.detachable {
             std::process::exit(crate::detach::attach(&live, view)?);
         }
-        // A session that stays with its terminal is only watched, as its recording.
-        anyhow::ensure!(view, "not detachable: started without --detachable");
+        // A session that stays with its terminal is only watched, as its recording; from
+        // no terminal nothing is typed, so that is what was asked.
+        // SAFETY: isatty only queries the descriptor.
+        let typing = !view && unsafe { libc::isatty(0) } == 1;
+        anyhow::ensure!(!typing, "not detachable: started without --detachable");
         id = live.entry.id;
     }
     let id = id

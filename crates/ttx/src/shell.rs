@@ -139,9 +139,17 @@ fn run_as(
         }
         None => (None, None),
     };
-    // Said on stderr, which a detachable session's proxy has none of: its first client
-    // is told instead.
+    // Said on stderr at once, as always; a detachable session's proxy has none, and
+    // tells its first client instead.
     let mut warnings: Vec<String> = Vec::new();
+    let detachable = clients.is_some();
+    let mut warn = |text: String| {
+        if detachable {
+            warnings.push(text);
+        } else {
+            let _ = writeln!(io::stderr().lock(), "ttx: {text}");
+        }
+    };
     let recording = if private { None } else { Some(open_spool(id)?) };
     let control = match Control::open_with_recording((!private).then(|| id.to_bytes())) {
         Ok(control) => Some(control),
@@ -149,7 +157,7 @@ fn run_as(
             return Err(error).context("open private recording's control socket");
         }
         Err(error) => {
-            warnings.push(format!("no control socket for the daemon: {error:#}"));
+            warn(format!("no control socket for the daemon: {error:#}"));
             None
         }
     };
@@ -209,7 +217,7 @@ fn run_as(
         ) {
             Ok(q) => Some(q),
             Err(e) => {
-                warnings.push(format!("no submission queue: {e:#}"));
+                warn(format!("no submission queue: {e:#}"));
                 None
             }
         }
@@ -220,9 +228,6 @@ fn run_as(
         for w in &warnings {
             c.notify(w);
         }
-    }
-    for w in &warnings {
-        let _ = writeln!(io::stderr().lock(), "ttx: {w}");
     }
     let mut relay = Relay {
         bootstrap: private.then_some(pid),
@@ -293,11 +298,16 @@ fn run_as(
         ctty: Some(v1::TtyRef { tty_ptr: 0, index }),
         exit_code: status,
     })));
+    // Clients hear the end before the recording is saved, which waits on the daemon:
+    // one that is down would leave them waiting with no word.
+    if let Some(mut clients) = relay.clients.take() {
+        if delivery.is_some() {
+            clients.notify("the command ended; its recording is being saved");
+        }
+        clients.end(exit_code(status));
+    }
     if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
         let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
-        if let Some(c) = relay.clients.as_mut() {
-            c.notify(&format!("{error:#}"));
-        }
     }
     // Gone from the list before anyone stopping it, or attached, hears the end.
     drop(relay.session);
@@ -306,9 +316,6 @@ fn run_as(
         stoppers.extend(control.take_hang_ups().into_iter().map(|(s, _)| s));
     }
     answer_stoppers(stoppers, exit_code(status));
-    if let Some(clients) = relay.clients {
-        clients.end(exit_code(status));
-    }
     Ok(exit_code(status))
 }
 
@@ -324,6 +331,12 @@ pub(crate) fn answer_stoppers(stoppers: Vec<UnixStream>, code: i32) {
             },
         );
     }
+}
+
+/// Why keys from a writer that is not the owner's keyboard are not typed now, or None:
+/// the reason the queue gives `ttx send` (`input_refusal`), which they are held to.
+fn foreign_keys_refused(refusal: &'static str) -> Option<&'static str> {
+    (!refusal.is_empty()).then_some(refusal)
 }
 
 /// A client of a detachable session attached, detached, or lost the keys, and who.
@@ -1029,12 +1042,17 @@ impl Relay {
                     ));
                 }
                 crate::detach::Event::Input {
+                    client,
                     uid,
                     keyboard,
                     bytes,
                 } => {
                     if keyboard {
                         self.admit(&bytes);
+                    } else if let Some(why) = foreign_keys_refused(self.input_refusal()) {
+                        // Typed for someone else, as `ttx send` is, and refused as it is:
+                        // while untracked, keys that are not the owner's go unrecorded.
+                        clients.notify_one(client, why);
                     } else {
                         self.admit_as(uid, &bytes);
                     }
@@ -1196,6 +1214,13 @@ fn master_empty(master: RawFd) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn keys_not_the_owners_are_refused_whenever_queued_keys_would_be() {
+        assert_eq!(foreign_keys_refused(""), None);
+        let paused = "the terminal is not being recorded: no typed input then";
+        assert_eq!(foreign_keys_refused(paused), Some(paused));
+    }
 
     #[test]
     fn an_exit_code_passes_on_and_a_signal_reads_as_128_plus_it() {

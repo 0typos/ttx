@@ -285,24 +285,167 @@ fn pass_credentials(fd: &impl AsRawFd) -> io::Result<()> {
     }
 }
 
-/// Whether `pid`'s terminal is itself a ttx shell's, its session leader a proxy's child:
-/// its keys may be another's (that proxy's queue types raw keys), and the daemon, which
-/// asks such a proxy to vouch for a relay into a session it does not see, cannot here.
-fn on_an_owned_terminal(pid: i32) -> bool {
-    let field = |pid: i64, n: usize| -> Option<i64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = stat.get(stat.rfind(')')? + 2..)?;
-        rest.split_whitespace().nth(n)?.parse().ok()
+/// One read of `/proc/<pid>/stat`: what the checks of a client use, from one moment.
+#[derive(Debug, Clone, Copy)]
+struct Stat {
+    ppid: i64,
+    /// Its session leader.
+    session: i64,
+    /// Its controlling terminal, as (major, minor).
+    ctty: Option<(u32, u32)>,
+    /// Clock ticks since boot: with the pid, which process it is.
+    start: u64,
+}
+
+fn proc_stat(pid: i64) -> Option<Stat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let f: Vec<&str> = stat
+        .get(stat.rfind(')')? + 2..)?
+        .split_whitespace()
+        .collect();
+    // After the comm: state(0) ppid(1) pgrp(2) session(3) tty_nr(4) ... starttime(19).
+    Some(Stat {
+        ppid: f.get(1)?.parse().ok()?,
+        session: f.get(3)?.parse().ok()?,
+        ctty: decode_tty_nr(u64::try_from(f.get(4)?.parse::<i64>().ok()?).ok()?),
+        start: f.get(19)?.parse().ok()?,
+    })
+}
+
+/// Whose terminal a client runs on, judged by the proxies above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Terminal {
+    /// No `ttx` proxy owns it: the human's own (a window, an ssh login).
+    Own,
+    /// A human's `ttx shell` owns it, or one above it: its keys may be that proxy's
+    /// queue's, and the daemon, finding no relay into this session, cannot ask it.
+    Nested,
+    /// An agent's terminal owns it, or one above it, or a proxy the registry does not
+    /// know: an agent types there, and must ask for a grant to type here.
+    Agent,
+}
+
+/// Walk out from the session led by `leader`: each terminal's proxy is its session
+/// leader's parent; a proxy in a terminal of its own is the next step out.
+fn terminal_of(mut leader: i64, shells: &[crate::session::Entry]) -> Terminal {
+    let mut nested = false;
+    // Bounded: no real nesting is this deep, and /proc could loop.
+    for _ in 0..16 {
+        let Some(parent) = proc_stat(leader).map(|s| s.ppid) else {
+            return Terminal::Agent;
+        };
+        // By name, as the daemon tells a proxy: a false name can only add a refusal.
+        if !std::fs::read_to_string(format!("/proc/{parent}/comm")).is_ok_and(|c| c.trim() == "ttx")
+        {
+            return if nested {
+                Terminal::Nested
+            } else {
+                Terminal::Own
+            };
+        }
+        let Some(proxy) = proc_stat(parent) else {
+            return Terminal::Agent;
+        };
+        let known = shells
+            .iter()
+            .find(|e| i64::from(e.proxy_pid) == parent && e.proxy_start == proxy.start);
+        if known.is_none_or(|e| e.agent) {
+            return Terminal::Agent;
+        }
+        nested = true;
+        // A detachable session's proxy leads a session of its own, on no terminal.
+        if proxy.session == parent {
+            return Terminal::Nested;
+        }
+        leader = proxy.session;
+    }
+    Terminal::Agent
+}
+
+/// A connected process, pinned when it connected: its pidfd (from the socket where the
+/// kernel gives one), start, and executable. What /proc says later is believed only of
+/// the same process, still alive, still running the same file.
+struct Pin {
+    pidfd: Option<OwnedFd>,
+    start: Option<u64>,
+    exe: Option<(u64, u64)>,
+}
+
+/// linux/socket.h, newer than the libc crate in places.
+const SO_PEERPIDFD: libc::c_int = 77;
+
+impl Pin {
+    fn take(stream: &UnixStream, pid: i32) -> Pin {
+        let mut fd: libc::c_int = -1;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: SO_PEERPIDFD fills an int of the stated length.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERPIDFD,
+                (&raw mut fd).cast(),
+                &mut len,
+            )
+        };
+        let pidfd = if rc == 0 && fd >= 0 {
+            // SAFETY: the kernel handed us this descriptor.
+            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        } else {
+            // An older kernel: the pid now, which the start time below pins as well.
+            // SAFETY: pidfd_open takes a pid and flags.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            // SAFETY: a fresh descriptor when non-negative.
+            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+        };
+        Pin {
+            pidfd,
+            start: proc_stat(i64::from(pid)).map(|s| s.start),
+            exe: exe_identity(pid),
+        }
+    }
+
+    /// Whether `pid`, as `stat` read it just now, is still the process pinned: alive,
+    /// started when it was, and running the file it ran (no exec since it connected).
+    fn holds(&self, pid: i32, stat: &Stat) -> bool {
+        let alive = self.pidfd.as_ref().is_some_and(|fd| {
+            // SAFETY: signal 0 to a pidfd only checks the process is there.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    0,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            rc == 0
+        });
+        alive
+            && self.start == Some(stat.start)
+            && self.exe.is_some()
+            && exe_identity(pid) == self.exe
+    }
+}
+
+/// The executable a process runs, by device and inode.
+fn exe_identity(pid: i32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let path = if pid == 0 {
+        "/proc/self/exe".to_owned()
+    } else {
+        format!("/proc/{pid}/exe")
     };
-    // After the comm: state(0) ppid(1) pgrp(2) session(3).
-    let Some(leader) = field(i64::from(pid), 3) else {
-        return true;
-    };
-    let Some(parent) = field(leader, 1) else {
-        return true;
-    };
-    // By name, as the daemon tells a proxy: a name can only add a refusal here.
-    std::fs::read_to_string(format!("/proc/{parent}/comm")).is_ok_and(|c| c.trim() == "ttx")
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Whether a debugger is attached to `pid`: what it sends may be the debugger's.
+fn traced(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).map_or(true, |s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("TracerPid:"))
+            .is_none_or(|t| t.trim() != "0")
+    })
 }
 
 /// A terminal device as (major, minor), from `/proc/<pid>/stat`'s `tty_nr` (the kernel's
@@ -311,15 +454,6 @@ fn decode_tty_nr(nr: u64) -> Option<(u32, u32)> {
     let major = ((nr >> 8) & 0xfff) as u32;
     let minor = ((nr & 0xff) | ((nr >> 12) & 0xfff00)) as u32;
     (nr != 0).then_some((major, minor))
-}
-
-/// The controlling terminal of `pid`, as (major, minor).
-fn ctty_of(pid: i32) -> Option<(u32, u32)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    // After the comm: state(0) ppid(1) pgrp(2) session(3) tty_nr(4).
-    let nr: i64 = rest.split_whitespace().nth(4)?.parse().ok()?;
-    decode_tty_nr(u64::try_from(nr).ok()?)
 }
 
 /// The terminal device a descriptor is open on, as (major, minor), if it is a terminal.
@@ -335,16 +469,6 @@ fn tty_device(fd: RawFd) -> Option<(u32, u32)> {
         return None;
     }
     Some((libc::major(st.st_rdev), libc::minor(st.st_rdev)))
-}
-
-/// Whether `pid` runs the executable this process runs (device and inode).
-fn same_exe(pid: i32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let identity = |path: String| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
-    matches!(
-        (identity(format!("/proc/{pid}/exe")), identity("/proc/self/exe".into())),
-        (Ok(a), Ok(b)) if a == b
-    )
 }
 
 /// Whether `pid` holds CAP_SYS_ADMIN in effect, as `ttx send`'s sender must.
@@ -368,27 +492,41 @@ pub(crate) struct Standing {
     pub keyboard: bool,
 }
 
-/// The checks a peer passed: who it is, whether it runs this executable, whether it
-/// handed over its own controlling terminal, and whether it holds CAP_SYS_ADMIN.
-#[derive(Debug, Clone, Copy, Default)]
+/// The checks a peer passed, each of the process pinned when it connected (see [`Pin`]).
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Checked {
     pub uid: u32,
+    /// It runs this executable.
     pub same_exe: bool,
-    pub own_terminal: bool,
+    /// It handed over a terminal, and that is its controlling one.
+    pub terminal: bool,
+    /// Whose that terminal is.
+    pub on: Terminal,
+    /// A debugger is attached to it.
+    pub traced: bool,
+    /// It holds CAP_SYS_ADMIN (root only).
     pub admin: bool,
 }
 
-/// May this peer attach, and as what. None: not the owner nor root, refused. Only the
-/// owner's own `ttx`, on its own controlling terminal, is the keyboard; root never is.
+/// May this peer attach, and as what. None: not the owner nor root, refused. The owner
+/// types only from its own controlling terminal and never from an agent's, which asks
+/// for a grant instead; its keys are the keyboard only from its own `ttx`, untraced, on
+/// a terminal no other `ttx shell` owns. Root types with CAP_SYS_ADMIN, never as the
+/// keyboard.
 pub(crate) fn standing(owner: u32, peer: Checked, wants_to_type: bool) -> Option<Standing> {
     let is_owner = peer.uid == owner;
     if !is_owner && peer.uid != 0 {
         return None;
     }
-    let writer = wants_to_type && (is_owner || peer.admin);
+    let writer = wants_to_type
+        && if is_owner {
+            peer.terminal && peer.on != Terminal::Agent
+        } else {
+            peer.admin
+        };
     Some(Standing {
         writer,
-        keyboard: writer && is_owner && peer.same_exe && peer.own_terminal,
+        keyboard: writer && is_owner && peer.same_exe && peer.on == Terminal::Own && !peer.traced,
     })
 }
 
@@ -414,6 +552,8 @@ pub(crate) enum Event {
         writer: bool,
     },
     Input {
+        /// The client, for [`Clients::notify_one`].
+        client: u64,
         uid: u32,
         keyboard: bool,
         bytes: Vec<u8>,
@@ -423,10 +563,12 @@ pub(crate) enum Event {
 
 /// One client's connection.
 struct Conn {
+    id: u64,
     stream: UnixStream,
     uid: u32,
     /// The process that connected (SO_PEERCRED).
     pid: i32,
+    pin: Pin,
     /// Set once its hello is taken.
     hello: Option<Standing>,
     /// What came with the hello's first bytes, should the hello arrive in pieces.
@@ -477,6 +619,7 @@ pub(crate) struct Clients {
     /// Paused or private: nothing is shown to clients (see `dark`).
     dark: bool,
     events: Vec<Event>,
+    next_id: std::cell::Cell<u64>,
 }
 
 /// Where a session's socket is: beside its registry entry.
@@ -508,6 +651,7 @@ impl Clients {
             conns: Vec::new(),
             dark: false,
             events: Vec::new(),
+            next_id: std::cell::Cell::new(0),
         })
     }
 
@@ -525,12 +669,15 @@ impl Clients {
 
     fn accept_stream(&self, stream: UnixStream) -> Option<Conn> {
         let cred = ttx_proxy::control::peer(&stream)?;
+        self.next_id.set(self.next_id.get() + 1);
         if cred.uid != self.owner && cred.uid != 0 {
             return None;
         }
         stream.set_nonblocking(true).ok()?;
         pass_credentials(&stream).ok()?;
         Some(Conn {
+            id: self.next_id.get(),
+            pin: Pin::take(&stream, cred.pid),
             stream,
             uid: cred.uid,
             pid: cred.pid,
@@ -615,6 +762,14 @@ impl Clients {
             c.hello_fd = fd;
             c.hello_sender = sender;
         }
+        // Keys are the keyboard only as the pinned process sends them: a socket handed on
+        // is not, from then on.
+        if let Some(s) = c.hello.as_mut()
+            && s.keyboard
+            && sender != Some(c.pid)
+        {
+            s.keyboard = false;
+        }
         c.decoder.push(&buf[..n]);
         loop {
             let next = self.conns[i].decoder.next();
@@ -637,6 +792,7 @@ impl Clients {
                 },
                 (None, _) => self.conns[i].gone = true,
                 (Some(s), INPUT) if s.writer => self.events.push(Event::Input {
+                    client: self.conns[i].id,
                     uid: self.conns[i].uid,
                     keyboard: s.keyboard,
                     bytes: payload,
@@ -655,28 +811,29 @@ impl Clients {
     /// Judge a hello: refuse, or attach as writer or viewer.
     fn take_hello(&mut self, i: usize, hello: Hello) {
         let c = &self.conns[i];
-        let ctty = ctty_of(c.pid);
+        let stat = proc_stat(i64::from(c.pid));
+        let ctty = stat.and_then(|s| s.ctty);
         if ctty.is_some() && ctty == self.slave {
             self.refuse(i, "that is this session's own terminal");
             return;
         }
-        // What /proc says is of the process that connected, sent the hello itself, and
-        // still is the process it was when the reads began.
-        let pid = c.pid.to_string();
-        let started = crate::shell::start_ticks(&pid);
-        let own_terminal = c.uid == self.owner
-            && ctty.is_some()
-            && hello.fd.as_ref().and_then(|f| tty_device(f.as_raw_fd())) == ctty
-            && !on_an_owned_terminal(c.pid);
-        let exe = same_exe(c.pid);
-        let pinned = hello.sender == Some(c.pid)
-            && started.is_some()
-            && crate::shell::start_ticks(&pid) == started;
+        // What /proc says counts only of the process that connected and sent the hello
+        // itself, unchanged since; the reads that judge it come before that is confirmed.
+        let terminal =
+            ctty.is_some() && hello.fd.as_ref().and_then(|f| tty_device(f.as_raw_fd())) == ctty;
+        let on = stat.map_or(Terminal::Agent, |s| {
+            terminal_of(s.session, &crate::session::own_entries())
+        });
+        let traced = traced(c.pid);
+        let same_exe = c.pin.exe.is_some() && c.pin.exe == exe_identity(0);
+        let pinned = hello.sender == Some(c.pid) && stat.is_some_and(|s| c.pin.holds(c.pid, &s));
         // The terminal served its purpose: the proxy keeps none of a client's terminals.
         let checked = Checked {
             uid: c.uid,
-            same_exe: pinned && exe,
-            own_terminal: pinned && own_terminal,
+            same_exe: pinned && same_exe,
+            terminal: pinned && terminal,
+            on,
+            traced,
             admin: c.uid == 0 && holds_admin(c.pid),
         };
         let Some(standing) = standing(self.owner, checked, hello.flags & VIEW == 0) else {
@@ -793,6 +950,13 @@ impl Clients {
         };
         c.send(&frame(OUTPUT, text));
         true
+    }
+
+    /// Show a line to one client.
+    pub(crate) fn notify_one(&mut self, client: u64, text: &str) {
+        if let Some(c) = self.conns.iter_mut().find(|c| c.id == client) {
+            c.send(&frame(NOTICE, text.as_bytes()));
+        }
     }
 
     /// Show a line to every attached client.
@@ -1286,6 +1450,17 @@ pub(crate) fn attach(live: &crate::session::Live, view: bool) -> anyhow::Result<
     let e = &live.entry;
     let name = if e.name.is_empty() { &e.id } else { &e.name };
     let path = live.socket();
+    // The owner's own socket, not a link to another's, before anything goes over it.
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta =
+            std::fs::symlink_metadata(&path).with_context(|| format!("reach session {name}"))?;
+        anyhow::ensure!(
+            meta.file_type().is_socket() && meta.uid() == live.owner,
+            "{} is not {name}'s socket",
+            path.display()
+        );
+    }
     let stream = UnixStream::connect(&path).with_context(|| format!("reach session {name}"))?;
     // Anyone could bind there before a proxy that had gone: it must be the entry's proxy,
     // run by its owner, checked now that it is connected (the pid could have been reused).
@@ -1355,52 +1530,52 @@ mod tests {
         let all = Checked {
             uid: owner,
             same_exe: true,
-            own_terminal: true,
+            terminal: true,
+            on: Terminal::Own,
+            traced: false,
             admin: false,
         };
-        let yes = Standing {
+        let with = |f: &dyn Fn(&mut Checked)| {
+            let mut c = all;
+            f(&mut c);
+            standing(owner, c, true)
+        };
+        let keyboard = Some(Standing {
             writer: true,
             keyboard: true,
-        };
-        assert_eq!(standing(owner, all, true), Some(yes));
+        });
         let typing_only = Some(Standing {
             writer: true,
             keyboard: false,
         });
-        assert_eq!(
-            standing(
-                owner,
-                Checked {
-                    same_exe: false,
-                    ..all
-                },
-                true
-            ),
-            typing_only,
-            "another ttx (an upgrade, or an agent's own program)"
-        );
-        assert_eq!(
-            standing(
-                owner,
-                Checked {
-                    own_terminal: false,
-                    ..all
-                },
-                true
-            ),
-            typing_only,
-            "no terminal handed over, or not its controlling one"
-        );
         let viewer = Some(Standing {
             writer: false,
             keyboard: false,
         });
-        assert_eq!(standing(owner, all, false), viewer, "--view never types");
+        assert_eq!(standing(owner, all, true), keyboard);
         assert_eq!(
-            standing(owner, Checked { uid: 1001, ..all }, true),
-            None,
-            "another user is refused"
+            with(&|c| c.same_exe = false),
+            typing_only,
+            "another ttx (an upgrade)"
         );
+        assert_eq!(
+            with(&|c| c.on = Terminal::Nested),
+            typing_only,
+            "a terminal a human's ttx shell owns"
+        );
+        assert_eq!(with(&|c| c.traced = true), typing_only, "under a debugger");
+        assert_eq!(
+            with(&|c| c.terminal = false),
+            viewer,
+            "no controlling terminal handed over: no typing at all"
+        );
+        assert_eq!(
+            with(&|c| c.on = Terminal::Agent),
+            viewer,
+            "from an agent's terminal: a grant and the queue, not an attach"
+        );
+        assert_eq!(standing(owner, all, false), viewer, "--view never types");
+        assert_eq!(with(&|c| c.uid = 1001), None, "another user is refused");
         let root = Checked {
             uid: 0,
             admin: true,
@@ -1423,7 +1598,29 @@ mod tests {
             viewer,
             "a root without CAP_SYS_ADMIN only watches"
         );
-        assert_eq!(standing(0, root, true), Some(yes), "root's own session");
+        assert_eq!(standing(0, root, true), keyboard, "root's own session");
+    }
+
+    #[test]
+    fn a_terminal_no_ttx_proxy_owns_is_the_humans_own() {
+        // This test's session leads up to no `ttx` proxy.
+        // SAFETY: getsid cannot fail for this process.
+        let session = i64::from(unsafe { libc::getsid(0) });
+        assert_eq!(terminal_of(session, &[]), Terminal::Own);
+    }
+
+    #[test]
+    fn a_client_is_pinned_while_it_lives_as_itself() {
+        let (a, _b) = UnixStream::pair().expect("pair");
+        let me = i32::try_from(std::process::id()).expect("pid");
+        let pin = Pin::take(&a, me);
+        let stat = proc_stat(i64::from(me)).expect("stat");
+        assert!(pin.holds(me, &stat));
+        let later = Stat {
+            start: stat.start + 1,
+            ..stat
+        };
+        assert!(!pin.holds(me, &later), "another process with the same pid");
     }
 
     #[test]
@@ -1440,6 +1637,7 @@ mod tests {
             conns: Vec::new(),
             dark: false,
             events: Vec::new(),
+            next_id: std::cell::Cell::new(0),
         };
         let (proxy_end, mut client) = UnixStream::pair().expect("pair");
         let hello = Hello::parse(&[VIEW, 24, 0, 80, 0], None, None).expect("hello");
