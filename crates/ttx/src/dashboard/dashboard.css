@@ -86,7 +86,12 @@ input[type=checkbox] { accent-color: var(--cyan); }
 
 #unlock { max-width: 52rem; margin: clamp(2rem, 11vh, 8rem) auto 0; padding: clamp(1.25rem, 4vw, 2.5rem); background: var(--surface); border: 1px solid var(--stroke); border-inline-start: 3px solid var(--cyan); }
 #unlock > p { margin-block: .7rem 1.15rem; }
-#code-form { margin-bottom: 1.2rem; }
+.unlock-paths { display: flex; flex-direction: column; gap: 1.6rem; margin-top: 1.2rem; }
+.unlock-path h2 { font-size: 1rem; margin: 0 0 .3rem; }
+.unlock-path > .meta { margin: 0 0 .75rem; }
+/* First use: registering with a code leads, the passkey path follows. */
+#unlock.first-time #code-path { order: -1; }
+#code-form { margin-bottom: .4rem; }
 #code-form label { display: block; margin-bottom: .55rem; font-weight: 650; }
 #code-input { font-family: var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 

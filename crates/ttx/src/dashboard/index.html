@@ -79,17 +79,26 @@
 </header>
 <main class="shell">
   <section id="unlock" aria-labelledby="unlock-title">
-    <h1 id="unlock-title">Unlock your dashboard</h1>
-    <p>Get a code from a terminal on this host. Your sudo password stays there.</p>
-    <form id="code-form">
-      <label for="code-input">Code from <code>ttx dashboard code</code></label>
-      <div class="copy-field">
-        <input id="code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="32" required>
-        <button id="sign-in" type="submit">Sign in</button>
+    <h1 id="unlock-title">Sign in to your dashboard</h1>
+    <div class="unlock-paths">
+      <div id="passkey-path" class="unlock-path">
+        <h2>Sign in with a passkey</h2>
+        <p id="passkey-note" class="meta">Use the passkey you saved for this dashboard.</p>
+        <button id="key-sign-in" type="button">Sign in with passkey</button>
       </div>
-      <p class="meta">Add <code>--manage-retention</code> to the command to allow changes to storage limits.</p>
-    </form>
-    <button id="key-sign-in" type="button" hidden>Sign in with security key</button>
+      <div id="code-path" class="unlock-path">
+        <h2>First time? Register with a code</h2>
+        <p class="meta">Run <code>ttx dashboard code</code> on this host, enter the code here, then save a passkey for next time. Your sudo password stays on the host.</p>
+        <form id="code-form">
+          <label for="code-input">Code</label>
+          <div class="copy-field">
+            <input id="code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="32" required>
+            <button id="sign-in" type="submit">Sign in</button>
+          </div>
+          <p class="meta">Add <code>--manage-retention</code> to the command to allow changes to storage limits.</p>
+        </form>
+      </div>
+    </div>
     <p id="unlock-error" class="error" role="alert"></p>
   </section>
   <div id="dashboard" hidden>

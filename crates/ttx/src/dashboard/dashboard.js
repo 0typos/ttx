@@ -2469,12 +2469,28 @@ const bytesIn = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/
 const posted = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 // Offer the security key where this dashboard has any registered and the browser can use one.
+// Both ways in are always shown. With a passkey saved, it leads; on first use the code leads and the
+// passkey button says why it cannot be used yet.
+function showKeyPath(usable, note) {
+  byId("unlock").classList.toggle("first-time", !usable);
+  byId("key-sign-in").disabled = !usable;
+  byId("key-sign-in").classList.toggle("secondary", !usable);
+  byId("sign-in").classList.toggle("secondary", usable);
+  label("passkey-note", note);
+}
+
 async function offerKey() {
-  if (!window.PublicKeyCredential) return;
+  if (!window.PublicKeyCredential) {
+    showKeyPath(false, "This browser cannot use passkeys: sign in with a code.");
+    return;
+  }
   try {
-    byId("key-sign-in").hidden = !(await api("/api/passkey/begin", { method: "POST" })).credentials.length;
+    const saved = (await api("/api/passkey/begin", { method: "POST" })).credentials.length > 0;
+    showKeyPath(saved, saved
+      ? "Use the passkey you saved for this dashboard."
+      : "No passkey is saved for this dashboard yet: register with a code first.");
   } catch {
-    // A busy server says nothing about which keys there are: leave the button as it was.
+    // A busy server says nothing about which keys there are: leave both paths as they were.
   }
 }
 
