@@ -16,6 +16,9 @@ use ttx_log::{Index, ReadError, Reader};
 /// `ttx attach [--observed | --view] ID|NAME`: a running detachable session (owner or
 /// root), else a recording, watched.
 pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
+    if view && let Some((id, token)) = crate::key::exchange(target, "r")? {
+        return attach_granted(id, token);
+    }
     let mut id = target.to_owned();
     if !observed && let Some(live) = crate::session::resolve(target)? {
         if live.entry.detachable {

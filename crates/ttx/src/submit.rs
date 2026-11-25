@@ -71,8 +71,22 @@ pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
         let session = args.session.as_deref().unwrap_or_default();
         return crate::key::submit(session, words.join(" "), wait);
     };
-    let mut req = request(args.wait, Vec::new())?;
-    let raw = args.raw;
+    submit_to(terminal, words, args.wait, args.raw)
+}
+
+/// Submit prompt-aware input to a shell by name or id.
+pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
+    if crate::key::configured() {
+        let wait_ms = wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
+        return crate::key::submit(target, words.join(" "), wait_ms);
+    }
+    let terminal = crate::session::id_of(target)?;
+    submit_to(&terminal.to_string(), words, wait, false)
+}
+
+/// Send a line or raw keys through the terminal's queue.
+fn submit_to(terminal: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyhow::Result<()> {
+    let mut req = request(wait, Vec::new())?;
     if raw {
         // Raw input (the grant's `w` bit): escapes for what a key sends,
         // `\r`, `\n`, `\t`, `\e`, `\\`, and `\xNN`.

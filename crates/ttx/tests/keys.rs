@@ -79,6 +79,8 @@ fn a_key_held_for_another_uid_is_refused_before_any_session_is_looked_for() {
     for args in [
         &["agent", "submit", "--session", SESSION, "echo", "hi"][..],
         &["agent", "watch", SESSION],
+        &["send", "--line", SESSION, "echo", "hi"],
+        &["attach", "--view", SESSION],
     ] {
         let why = refused(&ttx(&d, args));
         assert!(why.contains(&format!("uid {other}'s use")), "{why}");

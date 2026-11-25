@@ -61,7 +61,15 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     };
     std::thread::sleep(Duration::from_millis(500));
 
-    let typed = submit(&runtime, &daemon, &[&id, "echo queued-$((6*7))"]);
+    let typed = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["send", "--line", &id, "echo queued-$((6*7))"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_TOKEN", &daemon.token)
+        .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_KEY")
+        .output()
+        .expect("run ttx send --line");
     assert!(
         typed.status.success(),
         "{}",

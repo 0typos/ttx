@@ -183,7 +183,7 @@ pub enum Command {
         /// Follow the observed recording of a terminal rather than an owned one.
         #[arg(long)]
         observed: bool,
-        /// Only watch the session: nothing typed here reaches it.
+        /// Only watch the session; accepts a service key (TTX_KEY_FILE or TTX_KEY).
         #[arg(long, conflicts_with = "observed")]
         view: bool,
         /// The session's name, id or the start of its id (6 characters at least), or a
@@ -200,7 +200,7 @@ pub enum Command {
         #[arg(long)]
         storage: bool,
     },
-    /// Root: have the daemon type keys into a running terminal.
+    /// Send a line with a grant, or have the daemon type keys as root.
     Send(client::SendArgs),
     /// Search rendered text across every indexed terminal.
     Search(ingest::SearchArgs),

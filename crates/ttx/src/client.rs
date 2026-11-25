@@ -55,12 +55,16 @@ pub struct SendArgs {
     #[arg(long, value_name = "SECS")]
     pub wait: Option<f64>,
     /// Start a ttx shell on the terminal instead of typing keys.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "line")]
     pub wrap: bool,
-    /// The terminal (ptsN or its id), then the keys; \r is return, one at the end.
+    /// Submit a line at a clear shell prompt with TTX_TOKEN or a service key.
+    #[arg(long)]
+    pub line: bool,
+    /// With --line: the session name or id, then the line. Otherwise: the terminal
+    /// (ptsN or id), then the keys; \r is return, one at the end.
     #[arg(
         required = true,
-        value_name = "TERMINAL KEYS",
+        value_name = "TARGET INPUT",
         trailing_var_arg = true,
         allow_hyphen_values = true
     )]
@@ -72,11 +76,17 @@ pub struct SendArgs {
 /// last: what follows a return would be read by whatever runs next.
 pub fn send(args: SendArgs) -> anyhow::Result<()> {
     const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id>   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
-    let mut wait_ms = 5000;
     if let Some(secs) = args.wait {
         anyhow::ensure!(secs > 0.0 && secs <= 30.0, "--wait takes 0 to 30 seconds");
-        wait_ms = (secs * 1000.0) as u32;
     }
+    if args.line {
+        let [target, text @ ..] = args.words.as_slice() else {
+            anyhow::bail!("usage: ttx send --line [--wait SECS] SESSION TEXT");
+        };
+        anyhow::ensure!(!text.is_empty(), "give the session and the line to submit");
+        return crate::submit::send_line(target, text, args.wait);
+    }
+    let wait_ms = args.wait.map_or(5000, |secs| (secs * 1000.0) as u32);
     // `--wrap`: start a `ttx shell` there, so that grants can be issued for
     // the terminal and what holders type goes through the shell's own rules.
     // The path is typed into someone's shell, and the shell it starts can be

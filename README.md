@@ -169,7 +169,7 @@ Make it a `ttx shell` (`sudo ttx send --wrap pts7` starts one in a running
 terminal), issue a token from inside it with `ttx token issue <name>` (or from
 another of your terminals, `ttx token issue --session NAME <name>`), and the
 holder sets it as `TTX_TOKEN` and types through the shell's own rules with
-`ttx agent submit`. The shell waits
+`ttx send --line SESSION TEXT`. The shell waits
 for the keyboard to fall quiet, refuses while a password is being read, and
 records every line with who sent it. There is deliberately no token for typing
 straight into an ordinary terminal.

@@ -706,7 +706,11 @@ issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's
 shell, and a token issued for it (`ttx token issue`, typed there; or
 `ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
-through the shell's own rules with `ttx agent submit`. There is no token for typing straight into an ordinary
+through the shell's own rules with `ttx send --line SESSION TEXT`.
+This reports whether the proxy accepted the line and returns without waiting
+for the command to complete.
+For both `send --line` and `attach --view`, a configured service key takes
+precedence over a session token. There is no token for typing straight into an ordinary
 terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
 
@@ -1146,8 +1150,8 @@ says so. The holder passes the key in a file, never as an argument:
 
 ```sh
 # systemd: LoadCredential=ttx.key:/etc/ci/ttx.key
-TTX_KEY_FILE=$CREDENTIALS_DIRECTORY/ttx.key ttx agent submit --session SESSION_ID 'make test'
-TTX_KEY_FILE=... ttx agent watch SESSION_ID
+TTX_KEY_FILE=$CREDENTIALS_DIRECTORY/ttx.key ttx send --line SESSION_ID 'make test'
+TTX_KEY_FILE=... ttx attach --view SESSION_ID
 ```
 
 `TTX_KEY` holding the secret works too, and `ttx shell` keeps it out of the
