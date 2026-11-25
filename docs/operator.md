@@ -513,8 +513,13 @@ the shell's pty and records it whether or not a terminal is attached, so:
   the peer's uid). What the typing terminal sends counts as your keyboard, for
   `ttx grant issue`, deletion, history search and the other commands that must
   be typed by hand, only when the proxy has checked for itself that the client
-  is yours, runs the same `ttx` executable as the proxy (after an upgrade,
-  start a new session), and handed over its own controlling terminal. Root may
+  is yours, sent that itself, runs the same `ttx` executable as the proxy
+  (after an upgrade, start a new session), and handed over its own controlling
+  terminal, one no other `ttx shell` owns. From a terminal that is itself a
+  `ttx shell`'s, `ttx attach` types but not as your keyboard (the daemon could
+  not ask that shell's proxy to vouch for it); a `ttx shell` started there
+  nests in it and stays with it, as before. What is typed without counting as
+  your keyboard is counted, never kept. Root may
   watch anyone's session, and with CAP_SYS_ADMIN type into it: root's keys
   are recorded with their bytes as root's (as `ttx send` records), never as
   the owner's keyboard, and a line they touch vouches for nothing until it
@@ -526,8 +531,9 @@ the shell's pty and records it whether or not a terminal is attached, so:
   attached session (its terminal is drawn through a socket, as under tmux);
   run it from the terminal itself.
 - `ttx private` never detaches: it ends with the terminal it was typed in.
-  `ttx shell` on pipes (a script, `ttx exec`) and `ttx agent shell` stay with
-  the process that started them, as before.
+  `ttx shell` on pipes (a script, `ttx exec`), `ttx shell` inside another `ttx
+  shell`, and `ttx agent shell` stay with the process that started them, as
+  before.
 - A session outlives your logout only if systemd keeps your processes and
   `$XDG_RUNTIME_DIR` (where it is found again): `loginctl enable-linger`, and
   `KillUserProcesses=no` in `logind.conf` (the default on most distributions).

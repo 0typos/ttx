@@ -157,6 +157,11 @@ struct Term {
 
 impl Term {
     fn spawn(f: &Fixture, args: &[&str]) -> Term {
+        Term::spawn_on(f, args, true)
+    }
+
+    /// As [`spawn`](Self::spawn); without `controlling`, the pty is only its stdio.
+    fn spawn_on(f: &Fixture, args: &[&str], controlling: bool) -> Term {
         let (mut master, mut slave) = (-1, -1);
         let size = libc::winsize {
             ws_row: 24,
@@ -188,7 +193,8 @@ impl Term {
         ptrs.push(std::ptr::null());
         let extra = f.env();
         let env: Vec<CString> = std::env::vars_os()
-            .filter(|(k, _)| !extra.iter().any(|(e, _)| k == e.as_str()))
+            // Run from inside a ttx shell, the tests' own would make `ttx shell` nest.
+            .filter(|(k, _)| k != "TTX_TERMINAL" && !extra.iter().any(|(e, _)| k == e.as_str()))
             .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
             .chain(extra.iter().map(|(k, v)| format!("{k}={}", v.display())))
             .chain(["SHELL=/bin/sh".into(), "PS1=$ ".into(), "TERM=dumb".into()])
@@ -204,7 +210,9 @@ impl Term {
             unsafe {
                 libc::close(master.as_raw_fd());
                 libc::setsid();
-                libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0);
+                if controlling {
+                    libc::ioctl(slave.as_raw_fd(), libc::TIOCSCTTY, 0);
+                }
                 libc::dup2(slave.as_raw_fd(), 0);
                 libc::dup2(slave.as_raw_fd(), 1);
                 libc::dup2(slave.as_raw_fd(), 2);
@@ -573,4 +581,40 @@ fn a_large_paste_reaches_the_command_whole_through_the_client() {
     }
     a.wait_for("300000");
     assert_eq!(a.exit(), 4);
+}
+
+#[test]
+fn a_client_whose_terminal_is_not_its_own_types_but_not_as_the_keyboard_and_is_not_kept() {
+    let f = Fixture::new();
+    f.start("loose", &["/bin/sh"]);
+    // The pty is its stdio, not its controlling terminal: the proxy cannot vouch for it.
+    let mut a = Term::spawn_on(&f, &["attach", "loose"], false);
+    a.wait_for("do not count as typed by hand");
+    a.write(b"echo typed-$((2+3))\r");
+    a.wait_for("typed-5");
+    a.write(b"\x1dd");
+    assert_eq!(a.exit(), 0);
+    assert!(f.stop("loose").status.success());
+    let frames = f.frames();
+    let attached = markers(&frames, "attached");
+    assert_eq!(attached.len(), 1);
+    assert!(
+        attached[0].reason.ends_with("not the owner's keyboard"),
+        "{attached:?}"
+    );
+    let typed: Vec<&v1::Input> = frames
+        .iter()
+        .filter_map(|f| match &f.body {
+            Some(Body::Input(i)) if i.enters > 0 => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert!(!typed.is_empty());
+    for i in typed {
+        assert_ne!(i.source, i32::from(v1::Source::Keyboard), "{i:?}");
+        assert!(
+            i.admitted.is_empty(),
+            "the owner's keys are never kept: {i:?}"
+        );
+    }
 }

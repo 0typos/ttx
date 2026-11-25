@@ -92,8 +92,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         } => {
             // SAFETY: isatty only queries the descriptor.
             let tty = unsafe { libc::isatty(0) } == 1;
-            // On pipes there is no terminal to leave or come back to: the proxy stays here.
-            let code = if detach || tty {
+            // On pipes there is no terminal to leave or come back to, and in a terminal a
+            // ttx shell owns a nested one relays it as before (the daemon asks the outer
+            // proxy to vouch for it): the proxy stays here.
+            let nested = std::env::var_os("TTX_TERMINAL").is_some();
+            let code = if detach || (tty && !nested) {
                 detach::start(&command, name.as_deref(), detach)?
             } else {
                 shell::run(&command, name.as_deref())?

@@ -90,10 +90,19 @@ controlling terminal and serves `<registry>/<id>.sock` (0600; owner, or root by
 SO_PEERCRED). Clients relay bytes; the proxy never holds a client's terminal
 beyond checking it. The keyboard attestation (decisions 17, 19) moves to the
 one writing client and holds only when the proxy itself verified the client's
-uid is the owner's, its executable is the proxy's, and the descriptor it
-handed over is a terminal and its controlling one; root types as root (with
-CAP_SYS_ADMIN, recorded with bytes, never attested). `ttx private` stays
-undetachable. Not built, and open for a decision: an attached client's
+uid is the owner's, the hello came from the process that connected
+(SCM_CREDENTIALS), its executable is the proxy's, and the descriptor it handed
+over is its controlling terminal and not one another `ttx shell` owns (whose
+proxy's queue could have typed the keys, and which the daemon, finding no
+rule-1 relay, cannot ask to vouch); root types as root (with CAP_SYS_ADMIN,
+recorded with bytes, never attested; the proxy cannot read a root peer's user
+namespace, which the daemon's `administrator()` also checks). A `ttx shell`
+started inside an owned terminal stays in-process, so nesting keeps its relay
+chain. `ttx private` stays undetachable. Residual, the same class as one
+already open: a same-uid process can drive `script -qc 'ttx attach NAME'`
+and be the keyboard, as it can type `ttx grant issue --proxy PID` into a
+`ttx shell` it starts under `script`; closing either needs the daemon to know
+which terminal feeds a proxy, not only the proxy. Not built, and open for a decision: an attached client's
 terminal is not a rule-1 relay of the session's pty (the proxy has no
 terminal), so pause, untrack and private cannot darken it. Until that is
 decided the proxy shows clients nothing while the session is dark, and the

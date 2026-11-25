@@ -139,6 +139,9 @@ fn run_as(
         }
         None => (None, None),
     };
+    // Said on stderr, which a detachable session's proxy has none of: its first client
+    // is told instead.
+    let mut warnings: Vec<String> = Vec::new();
     let recording = if private { None } else { Some(open_spool(id)?) };
     let control = match Control::open_with_recording((!private).then(|| id.to_bytes())) {
         Ok(control) => Some(control),
@@ -146,7 +149,7 @@ fn run_as(
             return Err(error).context("open private recording's control socket");
         }
         Err(error) => {
-            eprintln!("ttx: no control socket for the daemon: {error:#}");
+            warnings.push(format!("no control socket for the daemon: {error:#}"));
             None
         }
     };
@@ -206,7 +209,7 @@ fn run_as(
         ) {
             Ok(q) => Some(q),
             Err(e) => {
-                eprintln!("ttx: no submission queue: {e:#}");
+                warnings.push(format!("no submission queue: {e:#}"));
                 None
             }
         }
@@ -214,6 +217,12 @@ fn run_as(
     // Started: the first client is told so, and attached.
     if let (Some(c), Some((stream, hello))) = (clients.as_mut(), first) {
         c.add(stream, hello);
+        for w in &warnings {
+            c.notify(w);
+        }
+    }
+    for w in &warnings {
+        let _ = writeln!(io::stderr().lock(), "ttx: {w}");
     }
     let mut relay = Relay {
         bootstrap: private.then_some(pid),
@@ -286,6 +295,9 @@ fn run_as(
     })));
     if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
         let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
+        if let Some(c) = relay.clients.as_mut() {
+            c.notify(&format!("{error:#}"));
+        }
     }
     // Gone from the list before anyone stopping it, or attached, hears the end.
     drop(relay.session);
@@ -1060,11 +1072,14 @@ impl Relay {
         }
     }
 
-    /// Keys from a writer that is not the owner's keyboard (root, or a `ttx` the proxy
-    /// could not vouch for): typed, recorded with its bytes under its uid as `ttx send`'s
-    /// keys are, and never attested; the line they touch stays unattested until it has
-    /// run, as queued raw input's does.
+    /// Keys from a writer that is not the owner's keyboard: typed, never attested, and
+    /// the line they touch stays unattested until it has run, as queued raw input's does.
+    /// Root's are recorded with their bytes as `ttx send`'s are; the owner's own, from a
+    /// `ttx` the proxy could not vouch for, only counted, as keyboard input is (they may
+    /// be a password no line discipline marks).
     fn admit_as(&mut self, uid: u32, data: &[u8]) {
+        // SAFETY: getuid cannot fail.
+        let owner = uid == unsafe { libc::getuid() };
         self.last_keyboard = false;
         self.typed_at = None;
         self.attested_job = None;
@@ -1090,7 +1105,11 @@ impl Relay {
                 raw: true,
                 source: v1::Source::Api.into(),
                 principal: format!("uid{uid} by ttx attach"),
-                admitted: if withheld { Vec::new() } else { data.to_vec() },
+                admitted: if withheld || owner {
+                    Vec::new()
+                } else {
+                    data.to_vec()
+                },
                 ..v1::Input::default()
             })));
         }

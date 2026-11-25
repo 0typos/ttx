@@ -65,6 +65,7 @@ const MAX_CLIENTS: usize = 16;
 /// Ctrl-]: the detach prefix.
 const PREFIX: u8 = 0x1d;
 
+/// One frame on the wire: kind, length, payload.
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 5);
     out.push(kind);
@@ -119,6 +120,8 @@ pub(crate) struct Hello {
     tty: String,
     /// The terminal itself, when the client offers it to vouch for its keys.
     fd: Option<OwnedFd>,
+    /// The process that sent it, as the kernel says.
+    sender: Option<i32>,
 }
 
 /// Rows then columns, as a hello and a resize carry them; None for a zero size.
@@ -134,7 +137,7 @@ fn parse_size(payload: &[u8]) -> Option<libc::winsize> {
 }
 
 impl Hello {
-    fn parse(payload: &[u8], fd: Option<OwnedFd>) -> Option<Hello> {
+    fn parse(payload: &[u8], fd: Option<OwnedFd>, sender: Option<i32>) -> Option<Hello> {
         let (&flags, rest) = payload.split_first()?;
         let rows = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?);
         let cols = u16::from_le_bytes(rest.get(2..4)?.try_into().ok()?);
@@ -149,6 +152,7 @@ impl Hello {
             cols,
             tty,
             fd,
+            sender,
         })
     }
 
@@ -200,8 +204,12 @@ fn send_with_fd(stream: &UnixStream, data: &[u8], fd: Option<RawFd>) -> io::Resu
     }
 }
 
-/// Read what is there, and a descriptor that came with it (any more are closed).
-fn recv_with_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+/// What one read brought: the count, a descriptor that came with it (any more are
+/// closed), and the sending process's pid when the socket passes credentials.
+type Received = (usize, Option<OwnedFd>, Option<i32>);
+
+/// Read what is there; see [`Received`].
+fn recv_with_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<Received> {
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -225,10 +233,17 @@ fn recv_with_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, Optio
         }
     };
     let mut fd = None;
+    let mut sender = None;
     // SAFETY: the kernel filled msg's control buffer; the macros walk only it.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_CREDENTIALS
+            {
+                let cred: libc::ucred =
+                    std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::ucred>());
+                sender = Some(cred.pid);
+            }
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                 let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 let count = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
@@ -242,7 +257,49 @@ fn recv_with_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, Optio
             cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
         }
     }
-    Ok((n, fd))
+    Ok((n, fd, sender))
+}
+
+/// Have the kernel say which process sent each message (SCM_CREDENTIALS): the one that
+/// connected may have handed the socket on. Either end setting it, or a listener before
+/// the connection is accepted, makes the kernel note the sender of what is sent.
+fn pass_credentials(fd: &impl AsRawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: SO_PASSCRED takes an int of the stated length.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&raw const on).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether `pid`'s terminal is itself a ttx shell's, its session leader a proxy's child:
+/// its keys may be another's (that proxy's queue types raw keys), and the daemon, which
+/// asks such a proxy to vouch for a relay into a session it does not see, cannot here.
+fn on_an_owned_terminal(pid: i32) -> bool {
+    let field = |pid: i64, n: usize| -> Option<i64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.get(stat.rfind(')')? + 2..)?;
+        rest.split_whitespace().nth(n)?.parse().ok()
+    };
+    // After the comm: state(0) ppid(1) pgrp(2) session(3).
+    let Some(leader) = field(i64::from(pid), 3) else {
+        return true;
+    };
+    let Some(parent) = field(leader, 1) else {
+        return true;
+    };
+    // By name, as the daemon tells a proxy: a name can only add a refusal here.
+    std::fs::read_to_string(format!("/proc/{parent}/comm")).is_ok_and(|c| c.trim() == "ttx")
 }
 
 /// A terminal device as (major, minor), from `/proc/<pid>/stat`'s `tty_nr` (the kernel's
@@ -361,12 +418,19 @@ pub(crate) enum Event {
     Resize(libc::winsize),
 }
 
+/// One client's connection.
 struct Conn {
     stream: UnixStream,
     uid: u32,
+    /// The process that connected (SO_PEERCRED).
     pid: i32,
     /// Set once its hello is taken.
     hello: Option<Standing>,
+    /// What came with the hello's first bytes, should the hello arrive in pieces.
+    hello_fd: Option<OwnedFd>,
+    hello_sender: Option<i32>,
+    /// When it connected: one that sends no hello is not kept long.
+    since: std::time::Instant,
     tty: String,
     decoder: Decoder,
     out: Vec<u8>,
@@ -429,6 +493,8 @@ impl Clients {
         unsafe { libc::umask(old) };
         let listener = bound.with_context(|| format!("listen on {}", path.display()))?;
         listener.set_nonblocking(true)?;
+        // Accepted connections take it from the listener.
+        pass_credentials(&listener)?;
         Ok(Clients {
             listener,
             path,
@@ -460,11 +526,15 @@ impl Clients {
             return None;
         }
         stream.set_nonblocking(true).ok()?;
+        pass_credentials(&stream).ok()?;
         Some(Conn {
             stream,
             uid: cred.uid,
             pid: cred.pid,
             hello: None,
+            hello_fd: None,
+            hello_sender: None,
+            since: std::time::Instant::now(),
             tty: String::new(),
             decoder: Decoder::default(),
             out: Vec::new(),
@@ -527,22 +597,22 @@ impl Clients {
 
     fn read(&mut self, i: usize) {
         let mut buf = [0u8; 16 * 1024];
-        let (n, fd) = match recv_with_fd(&self.conns[i].stream, &mut buf) {
+        let (n, fd, sender) = match recv_with_fd(&self.conns[i].stream, &mut buf) {
             Ok(got) => got,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-            Err(_) => (0, None),
+            Err(_) => (0, None, None),
         };
         if n == 0 {
             self.conns[i].gone = true;
             return;
         }
-        self.conns[i].decoder.push(&buf[..n]);
-        // A descriptor is taken only with the hello; any later one is closed here.
-        let mut fd = if self.conns[i].hello.is_none() {
-            fd
-        } else {
-            None
-        };
+        // A descriptor is taken only with the hello's first bytes; any later one is closed.
+        let c = &mut self.conns[i];
+        if c.hello.is_none() && c.decoder.buf.is_empty() {
+            c.hello_fd = fd;
+            c.hello_sender = sender;
+        }
+        c.decoder.push(&buf[..n]);
         loop {
             let next = self.conns[i].decoder.next();
             let (kind, payload) = match next {
@@ -554,7 +624,11 @@ impl Clients {
                 }
             };
             match (self.conns[i].hello, kind) {
-                (None, HELLO) => match Hello::parse(&payload, fd.take()) {
+                (None, HELLO) => match Hello::parse(
+                    &payload,
+                    self.conns[i].hello_fd.take(),
+                    self.conns[i].hello_sender,
+                ) {
                     Some(hello) => self.take_hello(i, hello),
                     None => self.conns[i].gone = true,
                 },
@@ -583,14 +657,23 @@ impl Clients {
             self.refuse(i, "that is this session's own terminal");
             return;
         }
+        // What /proc says is of the process that connected, sent the hello itself, and
+        // still is the process it was when the reads began.
+        let pid = c.pid.to_string();
+        let started = crate::shell::start_ticks(&pid);
         let own_terminal = c.uid == self.owner
             && ctty.is_some()
-            && hello.fd.as_ref().and_then(|f| tty_device(f.as_raw_fd())) == ctty;
+            && hello.fd.as_ref().and_then(|f| tty_device(f.as_raw_fd())) == ctty
+            && !on_an_owned_terminal(c.pid);
+        let exe = same_exe(c.pid);
+        let pinned = hello.sender == Some(c.pid)
+            && started.is_some()
+            && crate::shell::start_ticks(&pid) == started;
         // The terminal served its purpose: the proxy keeps none of a client's terminals.
         let checked = Checked {
             uid: c.uid,
-            same_exe: same_exe(c.pid),
-            own_terminal,
+            same_exe: pinned && exe,
+            own_terminal: pinned && own_terminal,
             admin: c.uid == 0 && holds_admin(c.pid),
         };
         let Some(standing) = standing(self.owner, checked, hello.flags & VIEW == 0) else {
@@ -661,6 +744,11 @@ impl Clients {
 
     /// Drop closed connections, noting the attached ones as detached.
     fn reap(&mut self) {
+        for c in &mut self.conns {
+            if c.hello.is_none() && c.since.elapsed() > Duration::from_secs(5) {
+                c.gone = true;
+            }
+        }
         let mut i = 0;
         while i < self.conns.len() {
             if self.conns[i].gone {
@@ -702,6 +790,13 @@ impl Clients {
         };
         c.send(&frame(OUTPUT, text));
         true
+    }
+
+    /// Show a line to every attached client.
+    pub(crate) fn notify(&mut self, text: &str) {
+        for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
+            c.send(&frame(NOTICE, text.as_bytes()));
+        }
     }
 
     /// Whether a writer is attached.
@@ -751,15 +846,30 @@ impl Clients {
     }
 
     /// The command ended: tell every client how, giving each a moment to take the rest.
+    /// One deadline for them all: a stuck viewer does not hold the others' exit codes.
     pub(crate) fn end(mut self, code: i32) {
-        for c in &mut self.conns {
-            let _ = c.stream.set_nonblocking(false);
-            let _ = c.stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let mut rest = std::mem::take(&mut c.out);
-            if c.hello.is_some() {
-                rest.extend_from_slice(&frame(ENDED, &code.to_le_bytes()));
+        for c in self.conns.iter_mut().filter(|c| c.hello.is_some()) {
+            c.out.extend_from_slice(&frame(ENDED, &code.to_le_bytes()));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut fds: Vec<libc::pollfd> = self
+                .conns
+                .iter()
+                .filter(|c| !c.out.is_empty() && !c.gone)
+                .map(|c| pollfd(c.stream.as_raw_fd(), libc::POLLOUT))
+                .collect();
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if fds.is_empty() || left.is_zero() {
+                break;
             }
-            let _ = c.stream.write_all(&rest);
+            let wait = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+            let nfds = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
+            // SAFETY: fds is a valid array of the stated length.
+            unsafe { libc::poll(fds.as_mut_ptr(), nfds, wait) };
+            for c in &mut self.conns {
+                c.flush();
+            }
         }
         let _ = std::fs::remove_file(&self.path);
     }
@@ -853,8 +963,14 @@ fn client(
     if !quiet {
         raw = saved.as_ref().map(RawMode::enter).transpose()?;
     }
+    pass_credentials(&stream)?;
     send_with_fd(&stream, &frame(HELLO, &hello), vouch).context("reach the session")?;
-    let (writer, keyboard, shown) = welcome(&mut stream)?;
+    // What arrives behind the welcome (the shell's first output) is kept for the relay.
+    let mut decoder = Decoder::default();
+    let (writer, keyboard, shown) = welcome(&mut stream, &mut decoder)?;
+    // The proxy has read what it checks of this process: from now on a same-uid tracer
+    // cannot attach to type through it (as the proxy keeps itself, DISCOVERY Actors).
+    crate::shell::protect_proxy()?;
     if raw.is_none() {
         raw = saved.as_ref().map(RawMode::enter).transpose()?;
     }
@@ -871,14 +987,14 @@ fn client(
     };
     if writer && !keyboard {
         say(if me == owner {
-            "your keys here do not count as typed by hand (another ttx than the session's, or not your terminal)"
+            "your keys here do not count as typed by hand: another ttx than the session's (after an upgrade, start a new session), or a terminal that is another ttx shell's"
         } else {
             "you type as root here: recorded as root's, never as the owner's keyboard"
         });
     } else if !writer && !view {
         say("this terminal only watches (Ctrl-] d detaches)");
     }
-    let end = relay(&mut stream, &wake, writer, &mut filter, &mut say);
+    let end = relay(&mut stream, decoder, &wake, writer, &mut filter, &mut say);
     drop(raw);
     if let Some(f) = filter.as_ref() {
         let _ = crate::shell::write_all(1, f.leave_alternate().as_bytes());
@@ -898,10 +1014,9 @@ fn client(
 }
 
 /// Read the proxy's answer to a hello: (writer, keyboard, name), or why it refused.
-fn welcome(stream: &mut UnixStream) -> anyhow::Result<(bool, bool, String)> {
+fn welcome(stream: &mut UnixStream, decoder: &mut Decoder) -> anyhow::Result<(bool, bool, String)> {
     // A proxy starting up may wait on the daemon for its spool.
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut decoder = Decoder::default();
     let mut buf = [0u8; 4096];
     loop {
         if let Some((kind, payload)) = decoder.next()? {
@@ -915,7 +1030,9 @@ fn welcome(stream: &mut UnixStream) -> anyhow::Result<(bool, bool, String)> {
                 _ => anyhow::bail!("the session answered out of turn"),
             }
         }
-        let n = stream.read(&mut buf).context("hear from the session")?;
+        let n = stream
+            .read(&mut buf)
+            .context("hear from the session (if it is still starting, see `ttx shell list`)")?;
         anyhow::ensure!(n > 0, "the session went away before answering");
         decoder.push(&buf[..n]);
     }
@@ -924,6 +1041,7 @@ fn welcome(stream: &mut UnixStream) -> anyhow::Result<(bool, bool, String)> {
 /// Relay between this terminal and the session until either ends.
 fn relay(
     stream: &mut UnixStream,
+    mut decoder: Decoder,
     wake: &Wake,
     mut writer: bool,
     filter: &mut Option<crate::termfilter::Filter>,
@@ -931,11 +1049,44 @@ fn relay(
 ) -> anyhow::Result<End> {
     stream.set_nonblocking(true)?;
     let mut key = DetachKey::default();
-    let mut decoder = Decoder::default();
     let mut to_proxy: Vec<u8> = Vec::new();
     let mut stdin_open = true;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        // First what has arrived already, the welcome's tail included.
+        while let Some((kind, payload)) = decoder.next()? {
+            match kind {
+                OUTPUT => {
+                    let shown = match filter.as_mut() {
+                        Some(f) => {
+                            let mut out = Vec::with_capacity(payload.len());
+                            f.push(&payload, &mut out);
+                            out
+                        }
+                        None => payload,
+                    };
+                    anyhow::ensure!(crate::shell::write_all(1, &shown), "the terminal is gone");
+                }
+                NOTICE => say(&String::from_utf8_lossy(&payload)),
+                VIEW_ONLY => {
+                    writer = false;
+                    to_proxy.clear();
+                    say(&String::from_utf8_lossy(&payload));
+                }
+                ENDED => {
+                    let code = payload
+                        .get(..4)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(1, i32::from_le_bytes);
+                    return Ok(End::Ended(code));
+                }
+                REFUSED => anyhow::bail!(
+                    "{}",
+                    crate::client::clean(&String::from_utf8_lossy(&payload))
+                ),
+                _ => {}
+            }
+        }
         let mut fds = [
             pollfd(stream.as_raw_fd(), {
                 let mut e = libc::POLLIN;
@@ -1011,39 +1162,6 @@ fn relay(
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e).context("lost the session"),
             }
-            while let Some((kind, payload)) = decoder.next()? {
-                match kind {
-                    OUTPUT => {
-                        let shown = match filter.as_mut() {
-                            Some(f) => {
-                                let mut out = Vec::with_capacity(payload.len());
-                                f.push(&payload, &mut out);
-                                out
-                            }
-                            None => payload,
-                        };
-                        anyhow::ensure!(crate::shell::write_all(1, &shown), "the terminal is gone");
-                    }
-                    NOTICE => say(&String::from_utf8_lossy(&payload)),
-                    VIEW_ONLY => {
-                        writer = false;
-                        to_proxy.clear();
-                        say(&String::from_utf8_lossy(&payload));
-                    }
-                    ENDED => {
-                        let code = payload
-                            .get(..4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(1, i32::from_le_bytes);
-                        return Ok(End::Ended(code));
-                    }
-                    REFUSED => anyhow::bail!(
-                        "{}",
-                        crate::client::clean(&String::from_utf8_lossy(&payload))
-                    ),
-                    _ => {}
-                }
-            }
         }
     }
 }
@@ -1063,6 +1181,8 @@ fn flush_blocking(stream: &mut UnixStream, bytes: &[u8]) {
 /// process of its own and attach to it (or, detached, only start it).
 pub(crate) fn start(command: &[String], name: Option<&str>, detached: bool) -> anyhow::Result<i32> {
     let (ours, theirs) = UnixStream::pair().context("socket pair")?;
+    // The proxy's end notes who sends the hello from the start, before it runs.
+    pass_credentials(&theirs)?;
     let mut proxy = std::process::Command::new(std::env::current_exe().context("find ttx")?);
     // The name first, empty for none, so no command can pass for it.
     proxy
@@ -1076,7 +1196,13 @@ pub(crate) fn start(command: &[String], name: Option<&str>, detached: bool) -> a
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut proxy, move || {
             // Its own session, with no controlling terminal: closing ours does not reach it.
-            if libc::setsid() < 0 || libc::dup2(fd, 3) < 0 {
+            // dup2 onto itself is a no-op that would leave close-on-exec set.
+            let moved = if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, 3)
+            };
+            if libc::setsid() < 0 || moved < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -1096,7 +1222,7 @@ pub(crate) fn start(command: &[String], name: Option<&str>, detached: bool) -> a
         send_with_fd(&ours, &frame(HELLO, &hello), tty.then_some(0))
             .context("reach the session")?;
         let mut stream = ours;
-        let (_, _, name) = welcome(&mut stream)?;
+        let (_, _, name) = welcome(&mut stream, &mut Decoder::default())?;
         println!("started {name} (ttx attach {name})");
         return Ok(0);
     }
@@ -1112,6 +1238,11 @@ pub(crate) fn proxy_main(args: &[String]) -> ! {
     // SAFETY: descriptor 3 is the socket `start` put there; nothing else owns it. The
     // command must not inherit it.
     let stream = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(3, &raw mut st) != 0 || st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+            eprintln!("ttx: __session is started by `ttx shell`");
+            std::process::exit(2);
+        }
         libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
         UnixStream::from_raw_fd(3)
     };
@@ -1122,12 +1253,14 @@ pub(crate) fn proxy_main(args: &[String]) -> ! {
         // Whether or not the parser kept the `--` before the command.
         let command = command.strip_prefix(&["--".to_owned()]).unwrap_or(command);
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        // Set before the hello is read: the kernel noted its sender when it was sent.
+        pass_credentials(&stream)?;
         let mut buf = [0u8; 4096];
-        let (n, fd) = recv_with_fd(&stream, &mut buf)?;
+        let (n, fd, sender) = recv_with_fd(&stream, &mut buf)?;
         let mut decoder = Decoder::default();
         decoder.push(&buf[..n]);
         let hello = match decoder.next()? {
-            Some((HELLO, payload)) => Hello::parse(&payload, fd),
+            Some((HELLO, payload)) => Hello::parse(&payload, fd, sender),
             _ => None,
         }
         .context("no hello from ttx shell")?;
@@ -1164,6 +1297,8 @@ pub(crate) fn attach(live: &crate::session::Live, view: bool) -> anyhow::Result<
         std::env::var("TTX_TERMINAL").ok().as_deref() != Some(e.id.as_str()),
         "you are in {name} already"
     );
+    // SAFETY: isatty only queries the descriptor.
+    let view = view || unsafe { libc::isatty(0) } != 1;
     client(stream, live.owner, name, view, false)
 }
 
@@ -1289,6 +1424,46 @@ mod tests {
     }
 
     #[test]
+    fn a_dark_session_shows_its_clients_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("s.sock");
+        let mut c = Clients {
+            listener: UnixListener::bind(&path).expect("listen"),
+            path,
+            // SAFETY: getuid cannot fail.
+            owner: unsafe { libc::getuid() },
+            slave: None,
+            name: "s".into(),
+            conns: Vec::new(),
+            dark: false,
+            events: Vec::new(),
+        };
+        let (proxy_end, mut client) = UnixStream::pair().expect("pair");
+        let hello = Hello::parse(&[VIEW, 24, 0, 80, 0], None, None).expect("hello");
+        c.add(proxy_end, hello);
+        c.publish(b"before");
+        c.set_dark(true);
+        c.publish(b"hidden");
+        c.set_dark(false);
+        c.publish(b"after");
+        c.end(3);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).expect("read");
+        let mut d = Decoder::default();
+        d.push(&wire);
+        let mut kinds = Vec::new();
+        let mut shown = Vec::new();
+        while let Some((kind, payload)) = d.next().expect("frame") {
+            kinds.push(kind);
+            if kind == OUTPUT {
+                shown.extend(payload);
+            }
+        }
+        assert_eq!(kinds, [WELCOME, OUTPUT, NOTICE, NOTICE, OUTPUT, ENDED]);
+        assert_eq!(shown, b"beforeafter");
+    }
+
+    #[test]
     fn a_tty_nr_decodes_to_the_device_fstat_reports() {
         for (major, minor) in [(136u32, 3u32), (136, 300), (4, 1), (143, 1_048_575)] {
             let nr = u64::from(minor & 0xff)
@@ -1307,14 +1482,22 @@ mod tests {
         let (r, _w) = io::pipe().expect("pipe");
         let mut hello = vec![VIEW, 24, 0, 80, 0];
         hello.extend_from_slice(b"/dev/pts/9");
+        pass_credentials(&a).expect("credentials");
         send_with_fd(&a, &frame(HELLO, &hello), Some(r.as_raw_fd())).expect("send");
         let mut buf = [0u8; 256];
-        let (n, fd) = recv_with_fd(&b, &mut buf).expect("recv");
+        // The receiver asks too, or the kernel does not say.
+        pass_credentials(&b).expect("credentials");
+        let (n, fd, sender) = recv_with_fd(&b, &mut buf).expect("recv");
+        assert_eq!(
+            sender,
+            i32::try_from(std::process::id()).ok(),
+            "the kernel names the sender"
+        );
         let mut d = Decoder::default();
         d.push(&buf[..n]);
         let (kind, payload) = d.next().expect("frame").expect("whole");
         assert_eq!(kind, HELLO);
-        let h = Hello::parse(&payload, fd).expect("hello");
+        let h = Hello::parse(&payload, fd, sender).expect("hello");
         assert_eq!(
             (h.flags, h.rows, h.cols, h.tty.as_str()),
             (VIEW, 24, 80, "/dev/pts/9")
