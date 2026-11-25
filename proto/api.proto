@@ -105,6 +105,198 @@ service Ttxd {
   // kernel confirms which terminal it holds, never while a line is read
   // without echo, and recorded in that terminal's recording.
   rpc SendInput(SendInputRequest) returns (SendInputReply);
+  // Service keys (docs/operator.md, "Service keys and session groups"): a
+  // long-lived, daemon-stored secret its holder exchanges for an ordinary
+  // grant of at most an hour on one live session in the key's scope; never
+  // an authority of its own. Created, widened and revoked by the sessions'
+  // owner typed by hand, or root; shown to that owner and root only.
+  rpc CreateKey(CreateKeyRequest) returns (CreateKeyReply);
+  rpc AddToKey(AddToKeyRequest) returns (KeyInfo);
+  rpc RevokeKey(RevokeKeyRequest) returns (KeyInfo);
+  rpc ListKeys(ListKeysRequest) returns (ListKeysReply);
+  // The holder (a process of the key's holder uid): a grant on one session,
+  // `key:NAME` under the owner, ended with the key. The grant last exchanged
+  // for that session and bits is given again while it has a minute left.
+  rpc ExchangeKey(ExchangeKeyRequest) returns (Grant);
+  // A key's holder (of another uid it cannot reach the proxy's queue
+  // socket): the daemon exchanges the key, or uses again the grant it last
+  // exchanged it for there, and hands the line with that grant to the
+  // session's proxy, whose own grant check, line-clear and lock rules decide
+  // it. The grant's token never leaves the daemon.
+  rpc RelaySubmit(RelaySubmitRequest) returns (RelaySubmitReply);
+  // A holder asks the owner for one exchange outside the key's scope
+  // (keys created with --may-request); the owner approves or denies it by
+  // hand. An approval is for one exchange on one session with those bits.
+  rpc RequestKeyAccess(KeyAccessRequest) returns (KeyRequestInfo);
+  rpc ListKeyRequests(ListKeyRequestsRequest) returns (ListKeyRequestsReply);
+  rpc DecideKeyRequest(DecideKeyRequestRequest) returns (KeyRequestInfo);
+  // `ttx shell group add`: a running session joins a group, by its owner
+  // typed by hand, or root; until the daemon restarts or the session ends.
+  rpc AddSessionGroup(AddSessionGroupRequest) returns (AddSessionGroupReply);
+}
+
+// One entry of a key's scope: a session by id, or a group by name, and the
+// bits (some of `rx`) it gives there.
+message KeyScope {
+  bytes session = 1;
+  string group = 2;
+  string bits = 3;
+}
+
+message CreateKeyRequest {
+  string name = 1;
+  repeated KeyScope scope = 2;
+  // Groups also cover sessions that join later: agent-owned ones, and ones
+  // whose join was typed by hand (or made by root).
+  bool follow = 3;
+  // Bits for scope entries that name none.
+  string bits = 4;
+  uint64 ttl_secs = 5;
+  // Only this uid may exchange the key; the owner's when absent.
+  optional uint32 holder_uid = 6;
+  bool may_request = 7;
+  // Root names the owner; anyone else is the owner.
+  optional uint32 uid = 8;
+}
+
+message CreateKeyReply {
+  KeyInfo key = 1;
+  // `ttxk_<key id>_<secret>`, returned once and kept only as a hash.
+  string secret = 2;
+}
+
+message AddToKeyRequest {
+  string name = 1;
+  repeated KeyScope scope = 2;
+  optional uint32 uid = 3;
+}
+
+message RevokeKeyRequest {
+  string name = 1;
+  optional uint32 uid = 2;
+}
+
+// Empty name: every key the caller may see.
+message ListKeysRequest {
+  string name = 1;
+}
+
+message ListKeysReply {
+  repeated KeyInfo keys = 1;
+}
+
+message KeySession {
+  bytes id = 1;
+  string bits = 2;
+  // The session's label, shown only.
+  string name = 3;
+}
+
+message KeyUse {
+  uint64 unix_ns = 1;
+  uint32 holder_uid = 2;
+  uint32 pid = 3;
+  // `/proc/<pid>/exe`, not the name a process gives itself.
+  string exe = 4;
+  bytes session = 5;
+  string bits = 6;
+}
+
+message KeyInfo {
+  bytes id = 1;
+  string name = 2;
+  uint32 owner_uid = 3;
+  uint32 holder_uid = 4;
+  repeated KeySession sessions = 5;
+  // Group entries (`group` and `bits`), which matter only with `follow`.
+  repeated KeyScope groups = 6;
+  bool follow = 7;
+  uint64 expires_unix_ns = 8;
+  string created_by = 9;
+  uint64 created_unix_ns = 10;
+  uint64 last_used_unix_ns = 11;
+  // The most recent exchanges, newest last.
+  repeated KeyUse uses = 12;
+  bool revoked = 13;
+  bool may_request = 14;
+  // Sessions this key may not be exchanged for again until its owner adds
+  // them back: a grant from it there was preempted or revoked.
+  repeated bytes barred = 15;
+  uint64 revoked_unix_ns = 16;
+}
+
+message ExchangeKeyRequest {
+  string key = 1;
+  bytes session = 2;
+  // Some of `rx`; empty for all the key gives on that session.
+  string bits = 3;
+}
+
+message RelaySubmitRequest {
+  string key = 1;
+  bytes session = 2;
+  string text = 3;
+  uint32 wait_ms = 4;
+}
+
+message RelaySubmitReply {
+  bool typed = 1;
+  string refused = 2;
+}
+
+message KeyAccessRequest {
+  string key = 1;
+  bytes session = 2;
+  string bits = 3;
+  string reason = 4;
+}
+
+message KeyRequestInfo {
+  bytes id = 1;
+  bytes key_id = 2;
+  string key_name = 3;
+  uint32 owner_uid = 4;
+  bytes session = 5;
+  // From the daemon's own records at listing, never from the holder.
+  string session_name = 6;
+  string bits = 7;
+  string reason = 8;
+  uint64 created_unix_ns = 9;
+  // `pending`, `approved`, `denied` or `used`.
+  string state = 10;
+  // A pending request lapses, and an approval is good until, this.
+  uint64 expires_unix_ns = 11;
+  uint32 holder_uid = 12;
+}
+
+message ListKeyRequestsRequest {}
+
+message ListKeyRequestsReply {
+  repeated KeyRequestInfo requests = 1;
+}
+
+message DecideKeyRequestRequest {
+  bytes id = 1;
+  bool approve = 2;
+}
+
+message AddSessionGroupRequest {
+  bytes session = 1;
+  string group = 2;
+}
+
+message AddSessionGroupReply {}
+
+// ttxd's own: its service keys, kept across restarts and reboots (hashes
+// only), with revoked ones, and the requests made of them.
+message KeysFile {
+  repeated StoredKey keys = 1;
+  repeated KeyRequestInfo requests = 2;
+}
+
+message StoredKey {
+  bytes hash = 1;
+  KeyInfo key = 2;
 }
 
 message GetStorageRequest {}
@@ -637,9 +829,11 @@ message Grant {
   string bits = 4;
   uint32 proxy_pid = 5;
   uint64 expires_unix_ns = 6;
-  // Who issued it: "uid N on ptsM" or "root".
+  // Who issued it: "uid N on ptsM", "root", or "key NAME".
   string issuer = 7;
   bool revoked = 8;
+  // A key-derived grant's holder uid when it is not the owner's.
+  optional uint32 holder_uid = 9;
 }
 
 message WhoHoldsRequest {
@@ -810,6 +1004,11 @@ message StoredGrant {
   bool no_lock = 11;
   uint32 owner_uid = 12;
   bytes parent = 13;
+  // Set for a grant a service key was exchanged for: the uid that may use
+  // it (the proxy's owner checks it), the key, and the session.
+  optional uint32 holder_uid = 14;
+  bytes key = 15;
+  bytes key_session = 16;
 }
 
 message StoredLock {

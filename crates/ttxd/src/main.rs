@@ -15,6 +15,7 @@ mod delete;
 mod grants;
 mod health;
 mod indexer;
+mod keys;
 mod labels;
 mod live;
 mod mute;
@@ -272,6 +273,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             data_dir.join("grants.pb"),
             boot_id.clone(),
         ))),
+        // Unlike grants, keys outlive a reboot: they name sessions by id.
+        Arc::new(Mutex::new(keys::Keys::load(data_dir.join("keys.pb")))),
     )?;
     install_signals();
     {

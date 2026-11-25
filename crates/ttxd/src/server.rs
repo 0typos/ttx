@@ -57,6 +57,8 @@ use crate::sockets::Sockets;
 
 #[path = "server/history.rs"]
 mod history;
+#[path = "server/keys.rs"]
+mod key_rpc;
 
 use history::{
     HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
@@ -386,10 +388,10 @@ impl CommandWatchAccess {
             return Err(Status::permission_denied("the command watcher has ended"));
         }
         match &self.request.token {
-            Some(token) => Ok(HistoryScope::OwnedRecording {
-                uid: self.uid,
-                id: grant_recording(&self.grants, token, self.uid, &self.binary)?,
-            }),
+            Some(token) => {
+                let (uid, id) = grant_recording(&self.grants, token, self.uid, &self.binary)?;
+                Ok(HistoryScope::OwnedRecording { uid, id })
+            }
             None => owner_history_scope(
                 &self.live,
                 self.uid,
@@ -943,6 +945,7 @@ struct Service {
     tracking: Option<Tracking>,
     grants: Arc<Mutex<crate::grants::Grants>>,
     labels: Arc<Mutex<crate::labels::Labels>>,
+    keys: Arc<Mutex<crate::keys::Keys>>,
 }
 
 /// The grants, written out when they change once this is dropped.
@@ -1037,15 +1040,15 @@ impl Service {
             let authorize = || {
                 let mut lease = None;
                 if let Some(token) = &token {
-                    let proxy = read_grant(&grants, token, uid)?;
+                    let (proxy, owner) = read_grant(&grants, token, uid)?;
                     require_configured_proxy(proxy, &binary)?;
                     let (id, socket) =
                         crate::proxyctl::history_lease(proxy.pid).ok_or_else(|| {
                             Status::unavailable("the proxy did not grant a history lease")
                         })?;
-                    require_read_proxy(proxy, uid)?;
+                    require_read_proxy(proxy, owner)?;
                     require_configured_proxy(proxy, &binary)?;
-                    if key != RecordingKey::Owned(uid, id) {
+                    if key != RecordingKey::Owned(owner, id) {
                         return Err(Status::permission_denied(
                             "the grant is for another recording",
                         ));
@@ -1506,6 +1509,76 @@ impl Ttxd for Service {
         let index = changed.first().copied().unwrap_or(-1);
         Ok(Response::new(SetTrackingReply { index, changed }))
     }
+    async fn create_key(
+        &self,
+        request: Request<ttx_api::v1::CreateKeyRequest>,
+    ) -> Result<Response<ttx_api::v1::CreateKeyReply>, Status> {
+        self.create_key_rpc(request).await
+    }
+
+    async fn add_to_key(
+        &self,
+        request: Request<ttx_api::v1::AddToKeyRequest>,
+    ) -> Result<Response<ttx_api::v1::KeyInfo>, Status> {
+        self.add_to_key_rpc(request).await
+    }
+
+    async fn revoke_key(
+        &self,
+        request: Request<ttx_api::v1::RevokeKeyRequest>,
+    ) -> Result<Response<ttx_api::v1::KeyInfo>, Status> {
+        self.revoke_key_rpc(request).await
+    }
+
+    async fn list_keys(
+        &self,
+        request: Request<ttx_api::v1::ListKeysRequest>,
+    ) -> Result<Response<ttx_api::v1::ListKeysReply>, Status> {
+        self.list_keys_rpc(request).await
+    }
+
+    async fn exchange_key(
+        &self,
+        request: Request<ttx_api::v1::ExchangeKeyRequest>,
+    ) -> Result<Response<ttx_api::v1::Grant>, Status> {
+        self.exchange_key_rpc(request).await
+    }
+
+    async fn relay_submit(
+        &self,
+        request: Request<ttx_api::v1::RelaySubmitRequest>,
+    ) -> Result<Response<ttx_api::v1::RelaySubmitReply>, Status> {
+        self.relay_submit_rpc(request).await
+    }
+
+    async fn request_key_access(
+        &self,
+        request: Request<ttx_api::v1::KeyAccessRequest>,
+    ) -> Result<Response<ttx_api::v1::KeyRequestInfo>, Status> {
+        self.request_key_access_rpc(request).await
+    }
+
+    async fn list_key_requests(
+        &self,
+        request: Request<ttx_api::v1::ListKeyRequestsRequest>,
+    ) -> Result<Response<ttx_api::v1::ListKeyRequestsReply>, Status> {
+        self.list_key_requests_rpc(request).await
+    }
+
+    async fn decide_key_request(
+        &self,
+        request: Request<ttx_api::v1::DecideKeyRequestRequest>,
+    ) -> Result<Response<ttx_api::v1::KeyRequestInfo>, Status> {
+        self.decide_key_request_rpc(request).await
+    }
+
+    async fn add_session_group(
+        &self,
+        request: Request<ttx_api::v1::AddSessionGroupRequest>,
+    ) -> Result<Response<ttx_api::v1::AddSessionGroupReply>, Status> {
+        self.add_session_group_rpc(request).await
+    }
+
     async fn issue_grant(
         &self,
         request: Request<IssueGrantRequest>,
@@ -1605,7 +1678,8 @@ impl Ttxd for Service {
         &self,
         request: Request<RevokeGrantRequest>,
     ) -> Result<Response<RevokeGrantReply>, Status> {
-        let (uid, _) = caller(&request)?;
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let id = id_arg(&request.into_inner().id, "a grant id is 16 bytes")?;
         let g = self
             .grants()?
@@ -1616,6 +1690,20 @@ impl Ttxd for Service {
             uid,
             &format!("grant {} revoked ({})", g.id, g.principal),
         );
+        // The owner's word, by hand, or root's, bars the key there: a key
+        // holder of the owner's uid ending its own grant is not.
+        if g.key.is_some() {
+            let live = Arc::clone(&self.live);
+            let by_hand = uid == 0
+                || tokio::task::spawn_blocking(move || {
+                    typed_by_hand(&live, pid, &peer, "grants are revoked").is_ok()
+                })
+                .await
+                .unwrap_or(false);
+            if by_hand {
+                self.bar_key_of(g.id, uid, true)?;
+            }
+        }
         Ok(Response::new(RevokeGrantReply {}))
     }
 
@@ -1804,8 +1892,8 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let grants = Arc::clone(&self.grants);
         self.run_history(uid, move |binary, data| {
-            let id = grant_recording(&grants, &req.token, uid, binary)?;
-            let scope = HistoryScope::OwnedRecording { uid, id };
+            let (owner, id) = grant_recording(&grants, &req.token, uid, binary)?;
+            let scope = HistoryScope::OwnedRecording { uid: owner, id };
             let reply = search_child(
                 binary,
                 data,
@@ -1833,10 +1921,10 @@ impl Ttxd for Service {
         let labels = Arc::clone(&self.labels);
         self.run_history(uid, move |binary, data| {
             let scope = match &req.token {
-                Some(token) => HistoryScope::OwnedRecording {
-                    uid,
-                    id: grant_recording(&grants, token, uid, binary)?,
-                },
+                Some(token) => {
+                    let (uid, id) = grant_recording(&grants, token, uid, binary)?;
+                    HistoryScope::OwnedRecording { uid, id }
+                }
                 None => owner_history_scope(&live, uid, pid, &peer, "store commands are listed")?,
             };
             let reply = commands_child(binary, data, scope, &req, &labels)?;
@@ -1921,15 +2009,15 @@ impl Ttxd for Service {
             .ok_or_else(|| Status::resource_exhausted("too many live observers"))?;
         let grants = Arc::clone(&self.grants);
         let (socket, slot, token) = tokio::task::spawn_blocking(move || {
-            let proxy = granted_proxy(&grants, &req.token, uid, 'l')?;
-            if proxy_recording(proxy, uid, &binary, RECORDING_ID)? != id {
+            let (proxy, owner) = granted_proxy(&grants, &req.token, uid, 'l')?;
+            if proxy_recording(proxy, owner, &binary, RECORDING_ID)? != id {
                 return Err(Status::permission_denied(
                     "the grant is for another recording",
                 ));
             }
             let socket = crate::proxyctl::watch_output(proxy.pid)
                 .ok_or_else(|| Status::unavailable("the proxy did not accept a live observer"))?;
-            require_read_proxy(proxy, uid)?;
+            require_read_proxy(proxy, owner)?;
             require_configured_proxy(proxy, &binary)?;
             granted_proxy(&grants, &req.token, uid, 'l')?;
             Ok((socket, slot, req.token))
@@ -2151,6 +2239,7 @@ impl Ttxd for Service {
                     uid,
                     &format!("{}'s lock on proxy {} preempted", l.principal, proxy.pid),
                 );
+                self.bar_key_of(l.holder, uid, false)?;
                 lock_reply(proxy, l)
             }
             None => LockReply {
@@ -3204,6 +3293,7 @@ pub fn spawn(
     live: SharedLive,
     tracking: Option<Tracking>,
     grants: Arc<Mutex<crate::grants::Grants>>,
+    keys: Arc<Mutex<crate::keys::Keys>>,
 ) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -3237,6 +3327,18 @@ pub fn spawn(
                 if let Some(t) = &tracking {
                     t.private_watches.restore();
                 }
+                // A revocation, bar or use the store would not take is
+                // written again every minute, as at every key operation.
+                let unsaved = Arc::clone(&keys);
+                tokio::spawn(async move {
+                    let mut minute = tokio::time::interval(Duration::from_secs(60));
+                    loop {
+                        minute.tick().await;
+                        if let Ok(mut keys) = unsaved.lock() {
+                            keys.retry_save();
+                        }
+                    }
+                });
                 let result = tonic::transport::Server::builder()
                     .add_service(TtxdServer::new(Service {
                         live,
@@ -3250,6 +3352,7 @@ pub fn spawn(
                         )),
                         tracking,
                         grants,
+                        keys,
                     }))
                     .serve_with_incoming(
                         UnixListenerStream::new(listener).map(|s| s.map(ApiSocket)),
@@ -3797,13 +3900,15 @@ fn owner_history_scope(
     Ok(HistoryScope::Owner(uid))
 }
 
-/// Authorize a granted operation under the requested permission bit.
+/// Authorize a granted operation under the requested permission bit: the
+/// grant's proxy, and its owner (the holder's uid, unless a service key's
+/// holder of another uid holds it).
 fn granted_proxy(
     grants: &Mutex<crate::grants::Grants>,
     token: &str,
     uid: u32,
     bit: char,
-) -> Result<crate::grants::Proxy, Status> {
+) -> Result<(crate::grants::Proxy, u32), Status> {
     let grants = grants
         .lock()
         .map_err(|_| Status::internal("grants poisoned"))?;
@@ -3818,7 +3923,7 @@ fn granted_proxy(
         };
         return Err(Status::permission_denied(message));
     }
-    Ok(grant.proxy)
+    Ok((grant.proxy, grant.owner_uid))
 }
 
 /// Authorize read access with a grant bound to a live owned proxy.
@@ -3826,26 +3931,23 @@ fn read_grant(
     grants: &Mutex<crate::grants::Grants>,
     token: &str,
     uid: u32,
-) -> Result<crate::grants::Proxy, Status> {
-    let proxy = granted_proxy(grants, token, uid, 'r')?;
-    require_read_proxy(proxy, uid)?;
-    Ok(proxy)
+) -> Result<(crate::grants::Proxy, u32), Status> {
+    let (proxy, owner) = granted_proxy(grants, token, uid, 'r')?;
+    require_read_proxy(proxy, owner)?;
+    Ok((proxy, owner))
 }
 
-/// Bind a live read grant to the recording named by the configured proxy.
+/// Bind a live read grant to the recording named by the configured proxy:
+/// the recording's owner, and its id.
 fn grant_recording(
     grants: &Mutex<crate::grants::Grants>,
     token: &str,
     uid: u32,
     binary: &Path,
-) -> Result<Id, Status> {
+) -> Result<(u32, Id), Status> {
     // proxy_recording checks the proxy as read_grant would.
-    proxy_recording(
-        granted_proxy(grants, token, uid, 'r')?,
-        uid,
-        binary,
-        RECORDING_ID,
-    )
+    let (proxy, owner) = granted_proxy(grants, token, uid, 'r')?;
+    Ok((owner, proxy_recording(proxy, owner, binary, RECORDING_ID)?))
 }
 
 /// Verify the proxy lifetime and binary around its recording lookup.
@@ -4028,6 +4130,7 @@ fn to_api(g: &crate::grants::Grant) -> ttx_api::v1::Grant {
         expires_unix_ns: g.expires_unix_ns,
         issuer: g.issuer.clone(),
         revoked: g.revoked,
+        holder_uid: g.holder_uid,
     }
 }
 
@@ -4517,7 +4620,10 @@ mod tests {
                 .expect("grant")
         };
         let (grant, token) = issue("r", proxy);
-        assert_eq!(read_grant(&grants, &token, uid).expect("own read"), proxy);
+        assert_eq!(
+            read_grant(&grants, &token, uid).expect("own read"),
+            (proxy, uid)
+        );
         assert!(read_grant(&grants, &token, uid + 1).is_err());
         assert_eq!(
             granted_proxy(&grants, &token, uid, 'l')
@@ -4528,7 +4634,7 @@ mod tests {
         let (_, observer) = issue("l", proxy);
         assert_eq!(
             granted_proxy(&grants, &observer, uid, 'l').expect("live observer"),
-            proxy
+            (proxy, uid)
         );
         assert_eq!(
             read_grant(&grants, &observer, uid).unwrap_err().message(),
@@ -4550,6 +4656,34 @@ mod tests {
             .revoke(grant.id, uid)
             .expect("revoke");
         assert!(read_grant(&grants, &token, uid).is_err());
+    }
+
+    #[test]
+    fn a_key_holder_of_another_uid_reads_the_owners_session_and_the_owner_cannot_use_its_grant() {
+        let grants = Mutex::new(Grants::default());
+        let pid = std::process::id();
+        let uid = crate::live::uid_of(pid).expect("current UID");
+        let proxy = Proxy {
+            pid,
+            start: crate::live::start_ticks(pid).expect("current process start"),
+        };
+        let link = crate::grants::KeyLink {
+            key: Id::try_now().expect("id"),
+            session: Id::try_now().expect("id"),
+        };
+        let holder = uid + 1;
+        let (grant, token) = grants
+            .lock()
+            .expect("grants")
+            .issue_for_key(uid, "ci", "lrx", 60, proxy, holder, link, now_unix_ns())
+            .expect("grant");
+        assert_eq!(grant.principal, format!("uid{uid}/key:ci"));
+        // The proxy, and the owner's checks of it, stay the owner's.
+        assert_eq!(
+            read_grant(&grants, &token, holder).expect("holder reads"),
+            (proxy, uid)
+        );
+        assert!(read_grant(&grants, &token, uid).is_err(), "not the holder");
     }
 
     fn owner(uids: &[u32]) -> v1::Owner {

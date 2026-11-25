@@ -52,7 +52,24 @@ pub struct Grant {
     pub parent: Option<Id>,
     /// The uid the grant was issued by and for.
     pub owner_uid: u32,
+    /// The uid that uses it, when not the owner's: a service key's holder.
+    /// The proxy (the owner's) still checks it as its own.
+    pub holder_uid: Option<u32>,
+    /// The service key it was exchanged for, and the session: revoking the
+    /// key ends it, and preempting or revoking it bars the key there.
+    pub key: Option<KeyLink>,
 }
+
+/// What ties a grant to the service key it was exchanged for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyLink {
+    pub key: Id,
+    pub session: Id,
+}
+
+/// Live grants one service key may have out at once, apart from its owner's
+/// own cap: a leaked key cannot fill the owner's table.
+pub const MAX_PER_KEY: usize = 8;
 
 /// A timed exclusive hold on a terminal's `x` (decision 11): while it
 /// lasts, no other grant may submit there. Never the keyboard.
@@ -118,6 +135,10 @@ impl Grants {
                         no_lock: s.no_lock,
                         parent: id(&s.parent),
                         owner_uid: s.owner_uid,
+                        holder_uid: s.holder_uid,
+                        key: id(&s.key)
+                            .zip(id(&s.key_session))
+                            .map(|(key, session)| KeyLink { key, session }),
                     },
                 );
             }
@@ -174,6 +195,12 @@ impl Grants {
                         no_lock: g.no_lock,
                         owner_uid: g.owner_uid,
                         parent: g.parent.map(|p| p.to_bytes().to_vec()).unwrap_or_default(),
+                        holder_uid: g.holder_uid,
+                        key: g.key.map(|k| k.key.to_bytes().to_vec()).unwrap_or_default(),
+                        key_session: g
+                            .key
+                            .map(|k| k.session.to_bytes().to_vec())
+                            .unwrap_or_default(),
                     })
                     .collect();
                 all.sort_by(|a, b| a.id.cmp(&b.id));
@@ -254,6 +281,7 @@ impl Grants {
             false,
             issuer,
             now_unix_ns,
+            None,
         )
     }
 
@@ -277,6 +305,7 @@ impl Grants {
             true,
             "test".into(),
             now_unix_ns,
+            None,
         )
     }
 
@@ -291,6 +320,7 @@ impl Grants {
         any_proxy: bool,
         issuer: String,
         now_unix_ns: u64,
+        key: Option<KeyLink>,
     ) -> Result<(Grant, String), String> {
         let valid_name = !name.is_empty()
             && name.len() <= 64
@@ -307,14 +337,30 @@ impl Grants {
             return Err(format!("a grant lives 1 s to {MAX_TTL_SECS} s"));
         }
         self.prune(now_unix_ns);
-        let held = self
+        // Revoked ones too, until pruned: a holder narrowing and revoking
+        // in a loop must meet the cap. A service key's grants, and what they
+        // narrowed, count against that key alone: its holder cannot use up
+        // the owner's own. Its holder (of another uid) cannot revoke them, so
+        // a revoked one frees its place; a looser bound on all of them keeps
+        // the table bounded.
+        let live = self
             .by_hash
             .values()
-            // Revoked ones too, until pruned: a holder narrowing and
-            // revoking in a loop must meet the cap.
-            .filter(|g| g.owner_uid == owner_uid && now_unix_ns < g.expires_unix_ns)
-            .count();
-        if held >= MAX_PER_UID {
+            .filter(|g| now_unix_ns < g.expires_unix_ns);
+        if let Some(link) = key {
+            let of_key: Vec<_> = live
+                .filter(|g| g.key.is_some_and(|k| k.key == link.key))
+                .collect();
+            if of_key.iter().filter(|g| !g.revoked).count() >= MAX_PER_KEY
+                || of_key.len() >= MAX_PER_KEY * 8
+            {
+                return Err(format!("the key has {MAX_PER_KEY} live grants out already"));
+            }
+        } else if live
+            .filter(|g| g.owner_uid == owner_uid && g.key.is_none())
+            .count()
+            >= MAX_PER_UID
+        {
             return Err(format!(
                 "uid {owner_uid} holds {MAX_PER_UID} live grants already"
             ));
@@ -333,6 +379,8 @@ impl Grants {
             no_lock: false,
             parent: None,
             owner_uid,
+            holder_uid: None,
+            key,
         };
         self.by_hash.insert(hash(&token), grant.clone());
         Ok((grant, token))
@@ -401,9 +449,13 @@ impl Grants {
             parent.any_proxy,
             parent.principal.clone(),
             now_unix_ns,
+            // Still the key's to end, and within its cap.
+            parent.key,
         )?;
         g.principal = format!("{}/{name}", parent.principal);
         g.parent = Some(parent.id);
+        // Still the key holder's.
+        g.holder_uid = parent.holder_uid;
         // A holder barred from locking passes the bar on.
         g.no_lock = parent.no_lock;
         if let Some(stored) = self.by_hash.get_mut(&hash(&token)) {
@@ -591,6 +643,104 @@ impl Grants {
         Ok(revoked)
     }
 
+    /// A grant exchanged for service key `link.key` (named `key:NAME`
+    /// under its owner), for `holder_uid` to use on `proxy`: at most
+    /// [`MAX_PER_KEY`] live at once, narrowed ones too, apart from the
+    /// owner's own cap. The key's own checks come before.
+    #[expect(clippy::too_many_arguments, reason = "one grant's fields")]
+    pub fn issue_for_key(
+        &mut self,
+        owner_uid: u32,
+        key_name: &str,
+        bits: &str,
+        ttl_secs: u32,
+        proxy: Proxy,
+        holder_uid: u32,
+        link: KeyLink,
+        now_unix_ns: u64,
+    ) -> Result<(Grant, String), String> {
+        if proxy.pid == 0 {
+            return Err("a grant is for one proxy".into());
+        }
+        let (mut g, token) = self.issue_inner(
+            owner_uid,
+            key_name,
+            bits,
+            ttl_secs,
+            proxy,
+            false,
+            format!("key {key_name}"),
+            now_unix_ns,
+            Some(link),
+        )?;
+        g.principal = format!("uid{owner_uid}/key:{key_name}");
+        g.holder_uid = (holder_uid != owner_uid).then_some(holder_uid);
+        if let Some(stored) = self.by_hash.get_mut(&hash(&token)) {
+            stored.clone_from(&g);
+        }
+        Ok((g, token))
+    }
+
+    /// Revoke every grant service key `key` was exchanged for, and what
+    /// they narrowed (which carries the link too); returns them.
+    pub fn revoke_key(&mut self, key: Id) -> Vec<Grant> {
+        let mut out = Vec::new();
+        for g in self
+            .by_hash
+            .values_mut()
+            .filter(|g| !g.revoked && g.key.is_some_and(|k| k.key == key))
+        {
+            g.revoked = true;
+            out.push(g.clone());
+        }
+        out
+    }
+
+    /// Every live grant service key `link.key` has on `link.session` (and
+    /// what they narrowed): revoked, or barred from locking. A key holder
+    /// can hold several, and the owner's word reaches them all.
+    pub fn end_key_session(&mut self, link: KeyLink, revoke: bool) -> usize {
+        let mut n = 0;
+        for g in self
+            .by_hash
+            .values_mut()
+            .filter(|g| g.key == Some(link) && !g.revoked)
+        {
+            if revoke {
+                g.revoked = true;
+            } else {
+                g.no_lock = true;
+            }
+            n += 1;
+        }
+        // A lock one of them still holds goes too.
+        let held: Vec<Proxy> = self
+            .locks
+            .iter()
+            .filter(|(_, l)| {
+                self.by_hash
+                    .values()
+                    .any(|g| g.id == l.holder && g.key == Some(link))
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        for p in held {
+            self.locks.remove(&p);
+        }
+        n
+    }
+
+    /// Forget grant `id` as if it had never been issued: an exchange that
+    /// could not be completed holds no place in its key's cap.
+    pub fn forget(&mut self, id: Id) {
+        self.by_hash.retain(|_, g| g.id != id);
+    }
+
+    /// The service key and session grant `id` was exchanged under.
+    pub fn key_of(&self, id: Id) -> Option<KeyLink> {
+        self.by_hash.values().find(|g| g.id == id)?.key
+    }
+
     /// `uid`'s grants (every grant for root), and drops long-dead ones.
     pub fn list(&mut self, uid: u32, now_unix_ns: u64) -> Vec<Grant> {
         self.prune(now_unix_ns);
@@ -624,7 +774,7 @@ impl Grants {
         if g.revoked || now_unix_ns >= g.expires_unix_ns {
             return Err("the grant is revoked or expired".into());
         }
-        if uid != g.owner_uid {
+        if uid != g.holder_uid.unwrap_or(g.owner_uid) {
             return Err("the grant is another user's".into());
         }
         Ok(g)
@@ -644,7 +794,7 @@ fn hash(token: &str) -> [u8; 32] {
 }
 
 /// 128 random bits, hex: the bearer secret.
-fn random_token() -> std::io::Result<String> {
+pub(crate) fn random_token() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -1097,6 +1247,134 @@ mod tests {
         // A restored lock may outlast its holder in an inconsistent snapshot.
         g.locks.get_mut(&P).unwrap().expires_unix_ns = holder.expires_unix_ns + 1;
         assert!(g.live_lock(P, holder.expires_unix_ns).is_none());
+    }
+
+    fn key_grant(g: &mut Grants, link: KeyLink, holder: u32) -> Result<(Grant, String), String> {
+        g.issue_for_key(1000, "ci", "lrx", 60, P, holder, link, NOW)
+    }
+
+    #[test]
+    fn a_key_grant_is_its_holders_to_use_and_the_proxys_to_check() {
+        let mut g = Grants::default();
+        let link = KeyLink {
+            key: Id::try_now().expect("id"),
+            session: Id::try_now().expect("id"),
+        };
+        let (grant, token) = key_grant(&mut g, link, 2000).expect("issue");
+        assert_eq!(grant.principal, "uid1000/key:ci");
+        assert_eq!(grant.issuer, "key ci");
+        assert_eq!(grant.holder_uid, Some(2000));
+        assert!(g.usable(&token, 2000, NOW).is_ok(), "the holder");
+        assert!(g.usable(&token, 1000, NOW).is_err(), "not the owner");
+        // The owner's proxy checks it, as for any grant on its terminal.
+        assert!(g.check(&token, 'x', P, 1000, NOW).is_ok());
+        assert!(g.check(&token, 'x', P, 2000, NOW).is_err());
+        assert_eq!(g.key_of(grant.id), Some(link));
+        // The owner's own key grant names no other holder.
+        let (own, _) = key_grant(&mut g, link, 1000).expect("issue");
+        assert_eq!(own.holder_uid, None);
+    }
+
+    #[test]
+    fn a_key_has_a_few_grants_out_at_once_narrowings_too_and_never_the_owners_places() {
+        let mut g = Grants::default();
+        let link = KeyLink {
+            key: Id::try_now().expect("id"),
+            session: Id::try_now().expect("id"),
+        };
+        let (_, first) = key_grant(&mut g, link, 2000).expect("issue");
+        let (child, narrowed) = g
+            .attenuate(&first, 2000, "tests", "x", 30, NOW)
+            .expect("the holder narrows");
+        assert_eq!((child.holder_uid, child.key), (Some(2000), Some(link)));
+        let mut tokens = vec![first, narrowed];
+        while let Ok((_, t)) = key_grant(&mut g, link, 2000) {
+            tokens.push(t);
+        }
+        assert_eq!(tokens.len(), MAX_PER_KEY, "the narrowing took a place");
+        assert!(g.attenuate(&tokens[0], 2000, "more", "x", 30, NOW).is_err());
+        let other = KeyLink {
+            key: Id::try_now().expect("id"),
+            ..link
+        };
+        let (_, other_token) = key_grant(&mut g, other, 2000).expect("another key's own cap");
+        for i in 0..MAX_PER_UID {
+            issue(&mut g, &format!("own{i}"), "x").expect("the owner's own places");
+        }
+        let ended = g.revoke_key(link.key);
+        assert_eq!(ended.len(), MAX_PER_KEY);
+        for t in &tokens {
+            assert!(g.check(t, 'x', P, 1000, NOW).is_err());
+        }
+        assert!(
+            g.check(&other_token, 'x', P, 1000, NOW).is_ok(),
+            "another key's"
+        );
+        // Revoked, they free their places: a holder of another uid cannot
+        // revoke its own, so only the owner's word frees them early.
+        for _ in 0..MAX_PER_KEY {
+            key_grant(&mut g, link, 2000).expect("a revoked grant frees its place");
+        }
+        assert!(key_grant(&mut g, link, 2000).is_err());
+    }
+
+    #[test]
+    fn the_owners_word_on_one_key_grant_reaches_the_keys_other_grants_on_that_session() {
+        let mut g = Grants::default();
+        let link = KeyLink {
+            key: Id::try_now().expect("id"),
+            session: Id::try_now().expect("id"),
+        };
+        let elsewhere = KeyLink {
+            session: Id::try_now().expect("id"),
+            ..link
+        };
+        let (_, first) = key_grant(&mut g, link, 2000).expect("issue");
+        let (_, second) = key_grant(&mut g, link, 2000).expect("issue");
+        let (_, other) = key_grant(&mut g, elsewhere, 2000).expect("issue");
+        g.lock(&first, 2000, 60, NOW).expect("lock");
+        let (_, l) = g.preempt(P, NOW).expect("preempt");
+        assert_eq!(g.key_of(l.holder), Some(link));
+        // Preempted: no other grant of the key there relocks.
+        g.lock(&second, 2000, 60, NOW)
+            .expect("before the bar reaches it");
+        assert_eq!(g.end_key_session(link, false), 2);
+        assert!(
+            g.locked_against(&g.usable(&other, 2000, NOW).expect("live").clone(), NOW)
+                .is_none(),
+            "its lock went"
+        );
+        assert!(g.lock(&second, 2000, 60, NOW).is_err());
+        assert!(
+            g.check(&second, 'x', P, 1000, NOW).is_ok(),
+            "it still submits"
+        );
+        // Revoked: they all end; the key's grant on another session stays.
+        assert_eq!(g.end_key_session(link, true), 2);
+        assert!(g.check(&second, 'x', P, 1000, NOW).is_err());
+        assert!(g.check(&other, 'x', P, 1000, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_key_grant_and_its_link_are_kept_across_a_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("grants.pb");
+        let me = Proxy {
+            pid: std::process::id(),
+            start: crate::live::start_ticks(std::process::id()).expect("own start"),
+        };
+        let link = KeyLink {
+            key: Id::try_now().expect("id"),
+            session: Id::try_now().expect("id"),
+        };
+        let mut g = Grants::persisted(path.clone(), "b1".into());
+        let (grant, token) = g
+            .issue_for_key(1000, "ci", "x", 60, me, 2000, link, NOW)
+            .expect("issue");
+        g.save();
+        let again = Grants::persisted(path, "b1".into());
+        assert!(again.usable(&token, 2000, NOW).is_ok());
+        assert_eq!(again.key_of(grant.id), Some(link));
     }
 
     #[test]

@@ -158,7 +158,7 @@ fn read_to_complete_tail(mut reader: Reader) -> Result<u64, ReadError> {
 }
 
 /// Print the authorized proxy stream. Only the observer's stdout is used.
-fn attach_granted(id: Id, token: String) -> anyhow::Result<()> {
+pub(crate) fn attach_granted(id: Id, token: String) -> anyhow::Result<()> {
     crate::client::with_daemon(async move |mut daemon| {
         let response = daemon
             .watch_live(WatchLiveRequest {

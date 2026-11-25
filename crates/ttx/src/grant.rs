@@ -101,14 +101,7 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
         proxy,
         name,
     } = args;
-    // The token on a terminal would be in that terminal's recording.
-    // SAFETY: isatty only queries the descriptor.
-    if unsafe { libc::isatty(1) } == 1 {
-        anyhow::bail!(
-            "the token would be shown, and recorded: run `export TTX_GRANT=$(ttx grant issue ...)` \
-             or redirect it to a file only the holder reads"
-        );
-    }
+    refuse_terminal("export TTX_GRANT=$(ttx grant issue ...)")?;
     let parent = if from_env {
         anyhow::ensure!(proxy == 0, "a narrowed grant keeps its parent's terminal");
         Some(token()?)
@@ -150,6 +143,19 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
     );
     // The token alone on stdout, so `export TTX_GRANT=$(ttx grant issue ...)`.
     println!("{}", g.token);
+    Ok(())
+}
+
+/// Refuse to write a secret to a terminal, where it would be shown and
+/// recorded; `instead` is how to run it.
+pub(crate) fn refuse_terminal(instead: &str) -> anyhow::Result<()> {
+    // SAFETY: isatty only queries the descriptor.
+    if unsafe { libc::isatty(1) } == 1 {
+        anyhow::bail!(
+            "the secret would be shown, and recorded: run `{instead}` or redirect it to a file \
+             only the holder reads"
+        );
+    }
     Ok(())
 }
 

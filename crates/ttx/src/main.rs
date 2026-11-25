@@ -20,6 +20,7 @@ mod export;
 mod grant;
 mod indexd;
 mod ingest;
+mod key;
 mod notices;
 mod notify;
 mod relay;
@@ -54,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     let word = |i: usize| args.get(i).and_then(|a| a.to_str());
     let starts_terminal = match (word(1), word(2)) {
         // `ttx shell list` and `stop` start nothing.
-        (Some("shell"), Some("list" | "stop")) => false,
+        (Some("shell"), Some("list" | "stop" | "group")) => false,
         (Some("shell" | "private" | "__session"), _) | (Some("agent"), Some("shell")) => true,
         _ => false,
     };
@@ -85,12 +86,18 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             ..
         } => session::stop(&target, force, now),
         Command::Shell {
+            session: Some(Session::Group(cli::Group::Add { session, group })),
+            ..
+        } => key::join(&session, group),
+        Command::Shell {
             session: None,
             name,
             fixed,
             detach,
+            group,
             command,
         } => {
+            start_in(&group);
             // SAFETY: isatty only queries the descriptors.
             let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
             // The proxy stays in this process where there is no terminal to leave and come
@@ -111,7 +118,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             pty,
             no_pty,
             command,
-        } => std::process::exit(exec::run(&command, pty, no_pty)?),
+        } => {
+            // `ttx exec --pty` runs a proxy too, in no group.
+            start_in(&[]);
+            std::process::exit(exec::run(&command, pty, no_pty)?)
+        }
         Command::Private { command } => std::process::exit(shell::private(&command)?),
         Command::PrivateChild(Raw { args }) => private_child(&args),
         Command::Indexd(Raw { args }) => indexd::run(&args),
@@ -134,10 +145,23 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Browse => browse::run(),
         Command::Replay(args) => replay::replay(args),
         Command::Agent { command } => match command {
-            Agent::Shell { grant } => std::process::exit(agent::run(grant.as_deref())?),
+            Agent::Shell { grant, group } => {
+                start_in(&group);
+                std::process::exit(agent::run(grant.as_deref())?)
+            }
             Agent::Run(args) => std::process::exit(submit::run(args)?),
             Agent::Submit(args) => submit::submit(args),
+            Agent::Watch { session } => {
+                let token = key::exchange(&session, "r")?.context(
+                    "`ttx agent watch` exchanges a service key: set TTX_KEY_FILE (or TTX_KEY)",
+                )?;
+                let id = session
+                    .parse::<ttx_id::Id>()
+                    .map_err(|e| anyhow::anyhow!("{session}: {e:?}"))?;
+                attach::attach_granted(id, token)
+            }
         },
+        Command::Key { command } => key::run(command),
         Command::Grant { command } => match command {
             Grant::Issue(issue) => grant::grant(issue),
             Grant::List => grant::grants(),
@@ -435,6 +459,22 @@ fn describe(frame: &v1::Frame) -> String {
             clean_opt(c.text.as_deref())
         ),
         None => String::new(),
+    }
+}
+
+/// Hand `ttx shell --group`'s groups to the proxy (and a detachable one's
+/// `ttx __session`), which says them to the daemon; the shell it starts
+/// never inherits them (`shell::env`).
+fn start_in(groups: &[String]) {
+    // Never groups this command was not given: one inherited from a login
+    // environment would join a session to a followed key unasked.
+    // SAFETY: called from dispatch before any thread is started.
+    unsafe {
+        if groups.is_empty() {
+            std::env::remove_var(ttx_api::proxy::GROUPS_ENV);
+        } else {
+            std::env::set_var(ttx_api::proxy::GROUPS_ENV, groups.join(","));
+        }
     }
 }
 
