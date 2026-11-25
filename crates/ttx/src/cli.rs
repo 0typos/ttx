@@ -10,7 +10,7 @@ use crate::{client, dashboard, export, grant, ingest, submit};
 
 /// Record terminals, and inspect, search and export what ttxd recorded.
 #[derive(Parser, Debug)]
-#[command(name = "ttx", arg_required_else_help = true)]
+#[command(name = "ttx", version, arg_required_else_help = true)]
 pub struct Cli {
     /// The command to run.
     #[command(subcommand)]
@@ -20,12 +20,12 @@ pub struct Cli {
 /// The top-level commands under the heading `ttx --help` lists each by: what a person
 /// does with them, not how they are built.
 const HEADINGS: [(&str, &[&str]); 5] = [
-    ("Start a terminal", &["shell", "exec", "private"]),
-    ("See what is running", &["list", "tree", "attach"]),
-    ("Find history", &["search", "browse"]),
-    ("Agents and access", &["agent", "grant", "send"]),
+    ("Run", &["shell", "exec", "private"]),
+    ("View", &["list", "tree", "attach"]),
+    ("Find", &["search", "browse"]),
+    ("Access", &["agent", "grant", "send"]),
     (
-        "Administer",
+        "Manage",
         &["capture", "store", "index", "dashboard", "debug"],
     ),
 ];
@@ -47,16 +47,25 @@ impl Cli {
             .map(|name| name.len())
             .max()
             .unwrap_or(0);
+        // Styled as clap styles its own `Usage:` and `Options:`; plain where colour is off.
+        let style = cmd.get_styles().get_header();
+        let literal = cmd.get_styles().get_literal();
         let mut listing = String::new();
         for (heading, names) in HEADINGS {
-            listing += &format!("{heading}:\n");
+            listing += &format!("{}{heading}:{}\n", style.render(), style.render_reset());
             for name in names {
                 let about = cmd
                     .find_subcommand(name)
                     .and_then(clap::Command::get_about)
                     .map(ToString::to_string)
                     .unwrap_or_default();
-                listing += &format!("  {name:<width$}  {about}\n");
+                let pad = width - name.len();
+                listing += &format!(
+                    "  {}{name}{}{:pad$}  {about}\n",
+                    literal.render(),
+                    literal.render_reset(),
+                    ""
+                );
             }
             listing += "\n";
         }
