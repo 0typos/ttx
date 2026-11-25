@@ -200,7 +200,7 @@ pub enum Command {
         #[arg(long)]
         storage: bool,
     },
-    /// Send a line with a grant, or have the daemon type keys as root.
+    /// Type a line at a session's clear prompt with a token or key, or, as root, keys into a terminal.
     Send(client::SendArgs),
     /// Search rendered text across every indexed terminal.
     Search(ingest::SearchArgs),
@@ -309,10 +309,11 @@ impl Command {
     /// are root's work as a whole, not one connection.
     pub fn needs_root(&self) -> bool {
         match self {
-            Command::Send(_)
-            | Command::Store {
+            Command::Store {
                 command: Store::Status { .. },
             } => true,
+            // A line goes through the session's own rules, with the holder's token or key.
+            Command::Send(args) => !args.line,
             Command::Attach { observed, .. } => *observed,
             Command::Status { storage, .. } => *storage,
             // Showing the level is anyone's; setting it is root's.
@@ -1179,6 +1180,8 @@ mod tests {
             &["agent", "shell", "--token", "a"],
             &["agent", "run", "abc", "--", "true"],
             &["agent", "submit", "abc", "ls"],
+            &["send", "--line", "build", "make", "test"],
+            &["attach", "--view", "build"],
             &["token", "unlock", "--proxy", "1"],
             // Mints through sudo, then opens the user's own browser.
             &["dashboard", "code", "--delete", "--control", "pts1"],

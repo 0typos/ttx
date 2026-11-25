@@ -16,11 +16,11 @@ use ttx_log::{Index, ReadError, Reader};
 /// `ttx attach [--observed | --view] ID|NAME`: a running detachable session (owner or
 /// root), else a recording, watched.
 pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
-    if view && let Some((id, token)) = crate::key::exchange(target, "r")? {
-        return attach_granted(id, token);
-    }
     let mut id = target.to_owned();
+    // The caller's own session is theirs to watch, whatever key is configured.
+    let mut own = false;
     if !observed && let Some(live) = crate::session::resolve(target)? {
+        own = true;
         if live.entry.detachable {
             std::process::exit(crate::detach::attach(&live, view)?);
         }
@@ -45,6 +45,13 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
             "TTX_TOKEN only applies to managed recordings"
         );
         return attach_observed(id);
+    }
+    // A key, where configured, before a token: it is what the holder was given.
+    if view
+        && !own
+        && let Some((id, token)) = crate::key::exchange(&id.to_string(), "r")?
+    {
+        return attach_granted(id, token);
     }
     if let Some(token) = grant {
         return attach_granted(id, token);

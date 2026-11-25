@@ -400,7 +400,8 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)
 /// proxy, which checks the grant and the line as from any client. No token
 /// reaches this process.
 pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<()> {
-    let key = secret()?.context("service-key submission requires TTX_KEY_FILE (or TTX_KEY)")?;
+    let key =
+        secret()?.context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
     let session = crate::session::id_of(session)?;
     let r = call(async move |mut c| {
         c.relay_submit(RelaySubmitRequest {

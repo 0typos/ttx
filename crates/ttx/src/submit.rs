@@ -76,6 +76,10 @@ pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
 
 /// Submit prompt-aware input to a shell by name or id.
 pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::key::configured() || crate::client::optional_grant()?.is_some(),
+        "send --line needs TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY"
+    );
     if crate::key::configured() {
         let wait_ms = wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
         return crate::key::submit(target, words.join(" "), wait_ms);

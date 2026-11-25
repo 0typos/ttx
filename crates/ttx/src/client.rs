@@ -51,7 +51,8 @@ pub fn label(recording: &str, text: &[String]) -> anyhow::Result<()> {
 /// an option after the terminal reaches the refusal instead of being taken.
 #[derive(clap::Args, Debug)]
 pub struct SendArgs {
-    /// How long to wait for the terminal to be clear, in seconds (up to 30).
+    /// How long to wait for the terminal to be clear, in seconds: up to 30; 5 for keys,
+    /// 10 for a line unless given.
     #[arg(long, value_name = "SECS")]
     pub wait: Option<f64>,
     /// Start a ttx shell on the terminal instead of typing keys.
@@ -71,19 +72,33 @@ pub struct SendArgs {
     pub words: Vec<String>,
 }
 
-/// `ttx send [--wait SECS] <ptsN | terminal id> <keys...>`: have the daemon
-/// type keys into a running `ttx shell`. Root's. One return at most, and
+/// `ttx send --line SESSION TEXT`: a line at the session's clear prompt, with the
+/// holder's token or key. Otherwise `ttx send [--wait SECS] <ptsN | terminal id> <keys...>`:
+/// root has the daemon type keys into a running `ttx shell`. One return at most, and
 /// last: what follows a return would be read by whatever runs next.
 pub fn send(args: SendArgs) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id>   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
+    const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id> | ttx send --line [--wait SECS] SESSION [--] TEXT   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
     if let Some(secs) = args.wait {
-        anyhow::ensure!(secs > 0.0 && secs <= 30.0, "--wait takes 0 to 30 seconds");
+        anyhow::ensure!(
+            secs > 0.0 && secs <= 30.0,
+            "--wait takes more than 0, up to 30 seconds"
+        );
     }
     if args.line {
-        let [target, text @ ..] = args.words.as_slice() else {
-            anyhow::bail!("usage: ttx send --line [--wait SECS] SESSION TEXT");
+        const LINE: &str = "usage: ttx send --line [--wait SECS] SESSION [--] TEXT   (with TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY; after `--` the line may start with '-')";
+        let (target, text) = match args.words.as_slice() {
+            [target, dashes, text @ ..] if dashes == "--" => (target, text),
+            // An option after the session would be typed into it.
+            [target, text @ ..]
+                if !text
+                    .first()
+                    .is_some_and(|word| word.starts_with("--") || word == "-h") =>
+            {
+                (target, text)
+            }
+            _ => anyhow::bail!(LINE),
         };
-        anyhow::ensure!(!text.is_empty(), "give the session and the line to submit");
+        anyhow::ensure!(!target.starts_with('-') && !text.is_empty(), LINE);
         return crate::submit::send_line(target, text, args.wait);
     }
     let wait_ms = args.wait.map_or(5000, |secs| (secs * 1000.0) as u32);

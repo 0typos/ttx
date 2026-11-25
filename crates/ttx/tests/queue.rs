@@ -1,5 +1,5 @@
 //! The owned terminal's submission queue end to end: a bash whose prompt
-//! carries OSC 133 marks runs under `ttx shell`; `ttx agent submit` types a line
+//! carries OSC 133 marks runs under `ttx shell`; `ttx send --line` (and `agent submit`) types a line
 //! when the prompt is clear and is refused while another program holds the
 //! foreground; the spool records the injection with its source.
 
@@ -62,7 +62,13 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     std::thread::sleep(Duration::from_millis(500));
 
     let typed = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["send", "--line", &id, "echo queued-$((6*7))"])
+        // The start of the id, lowercased: `send --line` resolves it as a name or prefix.
+        .args([
+            "send",
+            "--line",
+            &id[..10].to_lowercase(),
+            "echo queued-$((6*7))",
+        ])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", &daemon.token)

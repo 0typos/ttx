@@ -706,7 +706,8 @@ issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's
 shell, and a token issued for it (`ttx token issue`, typed there; or
 `ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
-through the shell's own rules with `ttx send --line SESSION TEXT`.
+through the shell's own rules with `ttx send --line SESSION TEXT` (as the
+session's owner: a holder with another uid uses a service key).
 This reports whether the proxy accepted the line and returns without waiting
 for the command to complete.
 For both `send --line` and `attach --view`, a configured service key takes

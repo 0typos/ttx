@@ -152,3 +152,34 @@ fn a_new_keys_secret_never_replaces_a_file_already_there() {
     assert!(why.contains("for the key's secret"), "{why}");
     assert_eq!(std::fs::read_to_string(&out).expect("kept"), "precious");
 }
+
+#[test]
+fn a_line_is_refused_before_it_could_be_typed_wrong_or_without_a_credential() {
+    let send = |args: &[&str], key: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .args(["send", "--line"])
+            .args(args)
+            .env("TTX_SOCKET", "/nonexistent/ttxd.sock")
+            .env_remove("TTX_KEY")
+            .env_remove("TTX_TOKEN");
+        if key {
+            command.env("TTX_KEY", "unused");
+        } else {
+            command.env_remove("TTX_KEY_FILE");
+        }
+        command.output().expect("run ttx")
+    };
+    // An option after the session would have been typed into the shell.
+    for args in [
+        &["build", "--help"][..],
+        &["build", "--wait", "3", "ls"],
+        &["build", "-h"],
+        &["-x", "ls"],
+    ] {
+        let why = refused(&send(args, true));
+        assert!(why.contains("usage: ttx send --line"), "{args:?}: {why}");
+    }
+    let why = refused(&send(&["build", "make"], false));
+    assert!(why.contains("needs TTX_TOKEN, or a service key"), "{why}");
+}
