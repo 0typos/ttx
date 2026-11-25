@@ -999,13 +999,19 @@ ttx key create ci-runner --session build:rx --group ci:x --expires 30d \
 
 `--session S[:bits]` names a running session by id or name and
 `--group G[:bits]` takes the group's running members now, except sessions
-an agent owns (`ttx agent shell --group G`), which a program running as you
-could start just before you make the key; name one with `--session` to have
-it. That is not a wall: such a program can as well start a plain
-`ttx shell --group G` in the background, and that one is taken in. So
-`ttx key create` and `ttx key add` print every session the groups took in,
-by id and name: check the list, and `ttx key revoke` a key that reaches more
-than you meant. Each is stored
+an agent owns (`ttx agent shell --group G`); name one with `--session` to
+have it. Any program running as you could put a session in the group just
+before you make the key, so `ttx key create` and `ttx key add` with
+`--group` first ask the daemon what the groups would take in, change
+nothing, and show each session: its name, id, terminal, when it started and
+where from (the terminal its proxy runs on, or `detached`), from the
+daemon's and the kernel's records rather than what the session says of
+itself. One started in the last 5 minutes is flagged. They then ask
+`Create it? [y/N]` (`Add them? [y/N]`) at your terminal; the daemon checks
+the confirming request is typed by hand like the first, and takes in exactly
+the sessions shown: one that joined the group since is not taken in, and
+one that ended is skipped. There is no `--yes` for a user, and nothing is
+confirmed away from a terminal; root's `--yes` skips the question. Each is stored
 by its session id, so a session started later under the same name is not
 covered. Bits are `r` (history and live output) and `x` (submit lines).
 Without bits, `--bits` applies (default `x`), and the key keeps it as its
@@ -1016,7 +1022,8 @@ only `ttx agent shell --group G` sessions and sessions added with
 later is not covered, because any program running as you could start one.
 A program running as you can also start a `ttx agent shell --group G`, and
 that session is covered, but for reading only: the daemon gives a followed
-group's `r` there and never its `x`, whatever bits the group has. (The
+group's `r` there and never its `x`, whatever bits the group has, and so for
+an agent's session you join to the group by hand. (The
 terminal's proxy would refuse a relayed line too; the daemon does not rely
 on it.)
 `ttx key add NAME --session S` widens a key. Without bits, a session or

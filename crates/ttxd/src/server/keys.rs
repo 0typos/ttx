@@ -8,7 +8,7 @@ use super::*;
 use crate::keys::{Keys, NewKey, Session, id_of};
 use ttx_api::v1::{
     AddSessionGroupReply, AddSessionGroupRequest, AddToKeyRequest, CreateKeyReply,
-    CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, ExtendKeyRequest,
+    CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, ExtendKeyRequest, GroupMember,
     KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope, KeyUse, ListKeyRequestsReply,
     ListKeysReply, ListKeysRequest, ListSessionGroupsReply, ListSessionGroupsRequest,
     RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest, SessionGroups,
@@ -23,8 +23,95 @@ struct Scope {
     groups: Vec<(String, String)>,
     /// The sessions named by hand (not as a group's members).
     named: Vec<Id>,
-    /// The sessions a group took in, each once: shown to the owner.
-    captured: Vec<Id>,
+    /// The sessions a group took in, each once, with their proxies: shown to the owner.
+    captured: Vec<(Id, Proxy)>,
+    /// Whose sessions these are.
+    owner: u32,
+}
+
+/// What a create or add does with the members of the groups it names.
+#[derive(Debug, Clone)]
+enum Members {
+    /// Takes in every member: shown, nothing changed (a dry run), or no group is named.
+    All,
+    /// Takes in only these, as the owner confirmed them from a dry run.
+    Confirmed(Vec<Id>),
+}
+
+impl Members {
+    /// From a request: a change that names a group and is no dry run must
+    /// carry the members its owner confirmed, so nothing is taken in unseen.
+    fn of(
+        scope: &[KeyScope],
+        dry_run: bool,
+        confirmed: bool,
+        ids: &[Vec<u8>],
+    ) -> Result<Members, Status> {
+        if confirmed {
+            let ids = ids
+                .iter()
+                .map(|id| id_arg(id, "a session id is 16 bytes"))
+                .collect::<Result<_, _>>()?;
+            return Ok(Members::Confirmed(ids));
+        }
+        if dry_run || scope.iter().all(|e| !e.session.is_empty()) {
+            return Ok(Members::All);
+        }
+        Err(Status::failed_precondition(
+            "a group's members are confirmed before they are taken in: `ttx key` shows them \
+             and asks",
+        ))
+    }
+
+    fn admits(&self, id: Id) -> bool {
+        match self {
+            Members::All => true,
+            Members::Confirmed(ids) => ids.contains(&id),
+        }
+    }
+}
+
+/// When process `pid` started, in Unix nanoseconds, and its controlling
+/// terminal (empty: none), from `/proc`; nothing for a process gone.
+fn proxy_origin(pid: u32) -> Option<(u64, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (tty_nr, start) = stat_origin(&stat)?;
+    // SAFETY: sysconf reads a constant.
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .unwrap_or(100)
+        .max(1);
+    let mut boot = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) };
+    let since_boot = u64::try_from(boot.tv_sec).unwrap_or(0) * 1_000_000_000
+        + u64::try_from(boot.tv_nsec).unwrap_or(0);
+    let age = since_boot.saturating_sub(start.saturating_mul(1_000_000_000 / hz));
+    Some((now_unix_ns().saturating_sub(age), tty_name(tty_nr)))
+}
+
+/// `tty_nr` and `starttime` of a `/proc/<pid>/stat` line.
+fn stat_origin(stat: &str) -> Option<(u32, u64)> {
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 2..)?
+        .split_whitespace()
+        .collect();
+    Some((fields.get(4)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+}
+
+/// A terminal's name from its device number as `/proc` gives it: `pts/N`,
+/// `ttyN`, or the numbers; empty for none.
+fn tty_name(tty_nr: u32) -> String {
+    let major = (tty_nr >> 8) & 0xfff;
+    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
+    match major {
+        0 => String::new(),
+        4 => format!("tty{minor}"),
+        136..=143 => format!("pts/{}", (major - 136) * 256 + minor),
+        _ => format!("tty {major}:{minor}"),
+    }
 }
 
 /// Relayed lines waiting on a proxy at once: each holds a blocking thread
@@ -299,20 +386,22 @@ fn scope_of(
     default: &str,
     joined: &HashMap<Id, Vec<String>>,
     live: &[(Proxy, u32, Session)],
+    members: &Members,
 ) -> Result<Scope, Status> {
     let mut scope = Scope::default();
     for e in entries {
         let bits = if e.bits.is_empty() { default } else { &e.bits }.to_owned();
         if e.session.is_empty() {
-            let members = live.iter().filter(|(_, _, s)| {
+            let found = live.iter().filter(|(_, _, s)| {
                 !s.agent
+                    && members.admits(s.id)
                     && (s.groups.contains(&e.group)
                         || joined.get(&s.id).is_some_and(|j| j.contains(&e.group)))
             });
-            for (_, _, s) in members {
+            for (proxy, _, s) in found {
                 scope.sessions.push((s.id, bits.clone()));
-                if !scope.captured.contains(&s.id) {
-                    scope.captured.push(s.id);
+                if !scope.captured.iter().any(|(id, _)| *id == s.id) {
+                    scope.captured.push((s.id, *proxy));
                 }
             }
             scope.groups.push((e.group.clone(), bits));
@@ -365,15 +454,54 @@ impl Service {
 
     /// A create's or add's reply: the key as shown, with the sessions its
     /// groups took in just now.
-    fn shown_with(&self, key: KeyInfo, captured: &[Id]) -> KeyInfo {
+    fn shown_with(&self, key: KeyInfo, scope: &Scope) -> KeyInfo {
         let mut key = self.shown(key);
-        // Each is one of the key's sessions now: `widen` put it there.
-        key.captured = captured
-            .iter()
-            .filter_map(|id| key.sessions.iter().find(|s| s.id == id.to_bytes()))
-            .cloned()
-            .collect();
+        key.captured = self.members(&key.sessions, scope);
         key
+    }
+
+    /// The sessions `scope`'s groups take in, as the owner is shown them:
+    /// names from the daemon's labels, terminals from its live model, starts
+    /// and where from the kernel's; bits as `sessions` (the key's) give them,
+    /// else as the scope does.
+    fn members(&self, sessions: &[ttx_api::v1::KeySession], scope: &Scope) -> Vec<GroupMember> {
+        let labels = self.labels.lock().ok();
+        let live = self.live.lock().ok();
+        scope
+            .captured
+            .iter()
+            .map(|(id, proxy)| {
+                let bits = sessions
+                    .iter()
+                    .find(|s| s.id == id.to_bytes())
+                    .map(|s| s.bits.clone())
+                    .unwrap_or_else(|| {
+                        let given: String = scope
+                            .sessions
+                            .iter()
+                            .filter(|(s, _)| s == id)
+                            .map(|(_, b)| b.as_str())
+                            .collect();
+                        "rx".chars().filter(|b| given.contains(*b)).collect()
+                    });
+                let (started_unix_ns, started_from) = proxy_origin(proxy.pid).unwrap_or_default();
+                let terminal = live
+                    .as_ref()
+                    .and_then(|l| l.on_terminal(l.tty_of(*id)?))
+                    .map_or_else(String::new, |(index, _)| format!("pts/{index}"));
+                GroupMember {
+                    id: id.to_bytes().to_vec(),
+                    name: labels
+                        .as_ref()
+                        .and_then(|l| l.get(&format!("owned/{}/{id}", scope.owner)).cloned())
+                        .unwrap_or_default(),
+                    bits,
+                    terminal,
+                    started_unix_ns,
+                    started_from,
+                }
+            })
+            .collect()
     }
 
     /// The owner and scope of a create or add, decided off the async thread.
@@ -382,9 +510,9 @@ impl Service {
         (uid, pid): (u32, u32),
         peer: PeerPin,
         named: Option<u32>,
-        (name, mut entries): (String, Vec<KeyScope>),
-        bits: String,
+        (name, mut entries, bits): (String, Vec<KeyScope>, String),
         (what, widening): (&'static str, bool),
+        (members, dry_run): (Members, bool),
     ) -> Result<(u32, String, Scope), Status> {
         let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
@@ -408,20 +536,17 @@ impl Service {
                 Some(all) => all.into_iter().filter(|(_, u, _)| *u == owner).collect(),
                 None => live_sessions(Some(owner), &binary),
             };
-            let joined = {
-                let mut keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                // What the key names already, named again without bits, keeps
-                // its bits; anything new gets `bits`, else the key's own.
-                keys.fill_bits(owner, &name, &mut entries, &bits, now_unix_ns());
-                let ids: Vec<Id> = running.iter().map(|(_, _, s)| s.id).collect();
-                keys.prune_joins(owner, &ids);
-                keys.joined(owner)
-            };
-            Ok((
-                owner,
-                by,
-                scope_of(owner, &entries, &bits, &joined, &running)?,
-            ))
+            let mut keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+            let scope = plan(
+                &mut keys,
+                (owner, &name),
+                &mut entries,
+                &bits,
+                &running,
+                (&members, dry_run),
+                now_unix_ns(),
+            )?;
+            Ok((owner, by, scope))
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?
@@ -438,22 +563,44 @@ impl Service {
         } else {
             req.bits.clone()
         };
+        let members = Members::of(&req.scope, req.dry_run, req.confirmed, &req.members)?;
         let (owner, by, scope) = self
             .key_change(
                 uid,
                 peer,
                 req.uid,
-                (req.name.clone(), req.scope),
-                bits.clone(),
+                (req.name.clone(), req.scope, bits.clone()),
                 ("keys are made", false),
+                (members, req.dry_run),
             )
             .await?;
+        if req.dry_run {
+            if self
+                .keys()?
+                .owners(&req.name, now_unix_ns())
+                .contains(&owner)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "you have a key named {} already",
+                    req.name
+                )));
+            }
+            return Ok(Response::new(CreateKeyReply {
+                key: Some(KeyInfo {
+                    name: req.name,
+                    owner_uid: owner,
+                    captured: self.members(&[], &scope),
+                    ..KeyInfo::default()
+                }),
+                secret: String::new(),
+            }));
+        }
         let uid = uid.0;
         let new = NewKey {
             owner,
             name: req.name,
-            sessions: scope.sessions,
-            groups: scope.groups,
+            sessions: scope.sessions.clone(),
+            groups: scope.groups.clone(),
             follow: req.follow,
             bits,
             ttl_secs: req.ttl_secs,
@@ -471,7 +618,7 @@ impl Service {
             &format!("{} created: {}", describe(&key), scope_text(&key)),
         );
         Ok(Response::new(CreateKeyReply {
-            key: Some(self.shown_with(key, &scope.captured)),
+            key: Some(self.shown_with(key, &scope)),
             secret,
         }))
     }
@@ -482,25 +629,41 @@ impl Service {
     ) -> Result<Response<KeyInfo>, Status> {
         let (uid, peer) = (caller(&request)?, peer_handle(&request));
         let req = request.into_inner();
+        let members = Members::of(&req.scope, req.dry_run, req.confirmed, &req.members)?;
         let (owner, _, scope) = self
             .key_change(
                 uid,
                 peer,
                 req.uid,
-                (req.name.clone(), req.scope),
-                // Empty: what the key gives there already, else its own bits.
-                req.bits,
+                // No bits: what the key gives there already, else its own.
+                (req.name.clone(), req.scope, req.bits),
                 ("keys are widened", true),
+                (members, req.dry_run),
             )
             .await?;
+        if req.dry_run {
+            let mut key = self
+                .keys()?
+                .list(owner, &req.name)
+                .into_iter()
+                .find(|k| !k.revoked && now_unix_ns() < k.expires_unix_ns)
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "uid {owner} has no live key named {}",
+                        req.name
+                    ))
+                })?;
+            key.captured = self.members(&[], &scope);
+            return Ok(Response::new(key));
+        }
         let uid = uid.0;
         let key = self
             .keys()?
             .add(
                 owner,
                 &req.name,
-                scope.sessions,
-                scope.groups,
+                scope.sessions.clone(),
+                scope.groups.clone(),
                 &scope.named,
                 now_unix_ns(),
             )
@@ -510,7 +673,7 @@ impl Service {
             uid,
             &format!("{} widened: {}", describe(&key), scope_text(&key)),
         );
-        Ok(Response::new(self.shown_with(key, &scope.captured)))
+        Ok(Response::new(self.shown_with(key, &scope)))
     }
 
     pub(super) async fn extend_key_rpc(
@@ -981,6 +1144,30 @@ fn extend(
     Ok((key, ended, unsaved))
 }
 
+/// The scope a create or add of `owner`'s key `name` comes to, over its
+/// `running` sessions: what the key names already, named again without bits,
+/// keeps its bits, and anything new gets `bits`, else the key's own; a
+/// group's members as `members` admits them. A dry run changes nothing, not
+/// even forgetting ended sessions' joins.
+fn plan(
+    keys: &mut Keys,
+    (owner, name): (u32, &str),
+    entries: &mut [KeyScope],
+    bits: &str,
+    running: &[(Proxy, u32, Session)],
+    (members, dry_run): (&Members, bool),
+    now: u64,
+) -> Result<Scope, Status> {
+    keys.fill_bits(owner, name, entries, bits, now);
+    if !dry_run {
+        let ids: Vec<Id> = running.iter().map(|(_, _, s)| s.id).collect();
+        keys.prune_joins(owner, &ids);
+    }
+    let mut scope = scope_of(owner, entries, bits, &keys.joined(owner), running, members)?;
+    scope.owner = owner;
+    Ok(scope)
+}
+
 /// A key for the record: its name, id, owner and holder.
 fn describe(key: &KeyInfo) -> String {
     format!(
@@ -1167,6 +1354,90 @@ mod tests {
     }
 
     #[test]
+    fn a_group_is_taken_in_only_as_confirmed_and_a_dry_run_changes_nothing() {
+        let (proxy, owner) = me();
+        let in_ci = || Session {
+            id: Id::try_now().expect("id"),
+            agent: false,
+            groups: vec!["ci".into()],
+        };
+        let (shown, ended, late) = (in_ci(), in_ci(), in_ci());
+        let group = KeyScope {
+            group: "ci".into(),
+            ..KeyScope::default()
+        };
+        // Naming a group, a change must carry what its owner confirmed.
+        assert!(Members::of(std::slice::from_ref(&group), false, false, &[]).is_err());
+        let named = KeyScope {
+            session: shown.id.to_bytes().to_vec(),
+            ..KeyScope::default()
+        };
+        assert!(matches!(
+            Members::of(&[named], false, false, &[]),
+            Ok(Members::All)
+        ));
+        let mut keys = Keys::default();
+        // A join of a session since ended, which a change would forget.
+        keys.join(owner, ended.id, "ci").expect("join");
+        let at_dry_run = vec![(proxy, owner, shown.clone()), (proxy, owner, ended.clone())];
+        let dry = Members::of(std::slice::from_ref(&group), true, false, &[]).expect("dry run");
+        let scope = plan(
+            &mut keys,
+            (owner, "ci"),
+            &mut [group.clone()],
+            "x",
+            &at_dry_run,
+            (&dry, true),
+            NOW,
+        )
+        .expect("dry run");
+        let shown_ids: Vec<Id> = scope.captured.iter().map(|(id, _)| *id).collect();
+        assert_eq!(shown_ids, [shown.id, ended.id]);
+        assert!(keys.list(owner, "").is_empty(), "no key made");
+        assert_eq!(keys.joins(owner).len(), 1, "no join forgotten");
+        // Confirmed: one ended since, one joined late; only what was shown and runs.
+        let confirmed = shown_ids
+            .iter()
+            .map(|id| id.to_bytes().to_vec())
+            .collect::<Vec<_>>();
+        let members =
+            Members::of(std::slice::from_ref(&group), false, true, &confirmed).expect("confirmed");
+        let at_confirm = vec![(proxy, owner, shown.clone()), (proxy, owner, late.clone())];
+        let scope = plan(
+            &mut keys,
+            (owner, "ci"),
+            &mut [group],
+            "x",
+            &at_confirm,
+            (&members, false),
+            NOW,
+        )
+        .expect("confirm");
+        assert_eq!(
+            scope.sessions,
+            [(shown.id, "x".to_owned())],
+            "not the late one"
+        );
+        assert_eq!(scope.captured.len(), 1);
+        assert!(
+            keys.joins(owner).is_empty(),
+            "the ended session's join forgotten"
+        );
+    }
+
+    #[test]
+    fn a_proxys_start_and_terminal_are_read_from_the_kernels_record() {
+        let stat = "42 (ttx (odd)) S 1 42 42 34819 42 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
+        assert_eq!(stat_origin(stat), Some((34819, 98765)));
+        assert_eq!(tty_name(34819), "pts/3");
+        assert_eq!(tty_name(0), "", "detached");
+        assert_eq!(tty_name(1025), "tty1");
+        assert_eq!(tty_name((137 << 8) | 4), "pts/260");
+        let (started, _) = proxy_origin(std::process::id()).expect("this process");
+        assert!(started <= now_unix_ns() && started > now_unix_ns() - 3_600_000_000_000);
+    }
+
+    #[test]
     fn a_group_never_takes_in_an_agents_session_but_naming_it_does() {
         let (proxy, owner) = me();
         let in_ci = |agent| Session {
@@ -1189,24 +1460,50 @@ mod tests {
             "x",
             &HashMap::new(),
             &live,
+            &Members::All,
         )
         .expect("scope");
         assert_eq!(scope.sessions, [(build.id, "x".to_owned())]);
-        assert_eq!(scope.captured, [build.id], "shown to the owner");
+        assert_eq!(
+            scope.captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [build.id],
+            "shown to the owner"
+        );
         assert_eq!(scope.groups, [("ci".to_owned(), "x".to_owned())]);
         // Joined by hand or not, an agent's session is the owner's to name.
         let joined = HashMap::from([(planted.id, vec!["ci".to_owned()])]);
-        let scope =
-            scope_of(owner, std::slice::from_ref(&group), "x", &joined, &live).expect("scope");
-        assert_eq!(scope.captured, [build.id]);
+        let scope = scope_of(
+            owner,
+            std::slice::from_ref(&group),
+            "x",
+            &joined,
+            &live,
+            &Members::All,
+        )
+        .expect("scope");
+        assert_eq!(
+            scope.captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [build.id]
+        );
         let named = KeyScope {
             session: planted.id.to_bytes().to_vec(),
             bits: "r".into(),
             ..KeyScope::default()
         };
-        let scope = scope_of(owner, &[named, group], "x", &HashMap::new(), &live).expect("scope");
+        let scope = scope_of(
+            owner,
+            &[named, group],
+            "x",
+            &HashMap::new(),
+            &live,
+            &Members::All,
+        )
+        .expect("scope");
         assert_eq!(scope.named, [planted.id]);
-        assert_eq!(scope.captured, [build.id]);
+        assert_eq!(
+            scope.captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [build.id]
+        );
         assert!(scope.sessions.contains(&(planted.id, "r".to_owned())));
     }
 

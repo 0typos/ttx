@@ -831,7 +831,9 @@ fn widen(
 
 /// The bits `key` gives on `session` by its scope alone: as named by id;
 /// by a followed group only for a session an agent owns that started in
-/// it, or one that `joined` it by hand.
+/// it, or one that `joined` it by hand. An agent's session, however it came
+/// into the group, is read and never typed into through it, as a group
+/// never takes one in at create or add: only `--session` gives it `x`.
 fn scope_bits(key: &KeyInfo, session: &Session, joined: &[String]) -> String {
     let mut bits: String = key
         .sessions
@@ -841,13 +843,17 @@ fn scope_bits(key: &KeyInfo, session: &Session, joined: &[String]) -> String {
         .collect();
     if key.follow {
         for g in &key.groups {
-            if joined.contains(&g.group) {
-                bits += &g.bits;
-            } else if session.agent && session.groups.contains(&g.group) {
-                // Started in the group, not joined by hand: any program of
-                // the owner's can start one, so it is read, never typed into,
-                // whatever its proxy would take.
+            let member =
+                joined.contains(&g.group) || (session.agent && session.groups.contains(&g.group));
+            if !member {
+                continue;
+            }
+            if session.agent {
+                // Any program of the owner's can start one: read, never typed
+                // into, whatever its proxy would take.
                 bits += &g.bits.replace('x', "");
+            } else {
+                bits += &g.bits;
             }
         }
     }
@@ -994,6 +1000,11 @@ mod tests {
         assert!(k.authorize(&followed, OWNER, &agent, "x", NOW).is_err());
         assert!(bits(&k, &followed, &other_group).is_err());
         assert_eq!(bits(&k, &followed, &joined), Ok("rx".into()));
+        // An agent's session joined by hand is still an agent's: read only, as a
+        // group never takes one in at create.
+        let agent_joined = session(true, &[]);
+        k.join(OWNER, agent_joined.id, "prod").expect("join");
+        assert_eq!(bits(&k, &followed, &agent_joined), Ok("r".into()));
         assert!(
             bits(&k, &followed, &claimed).is_err(),
             "not the owner's join"
