@@ -293,7 +293,14 @@ impl Options {
     pub fn from_env() -> anyhow::Result<Options> {
         // SAFETY: geteuid has no preconditions.
         let root = unsafe { libc::geteuid() } == 0;
-        Options::new(Cli::parse(), Path::new(DEFAULT_FILE), root)
+        let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        // `ttxd help` is `ttxd --help`, as `ttx help` is.
+        if let [_, word] = &mut args[..]
+            && word == "help"
+        {
+            *word = "--help".into();
+        }
+        Options::new(Cli::parse_from(args), Path::new(DEFAULT_FILE), root)
     }
 
     /// Options from `cli` and the file it names, else `default_file` if that exists. `strict`

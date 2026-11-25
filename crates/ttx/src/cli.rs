@@ -32,15 +32,17 @@ const HEADINGS: [(&str, &[&str]); 5] = [
 
 impl Cli {
     /// Parse a command line as [`Parser::parse_from`] does, with the help grouped.
-    pub fn parse_grouped(args: Vec<std::ffi::OsString>) -> Cli {
-        let matches = Self::grouped().get_matches_from(args);
+    pub fn parse_grouped(mut args: Vec<std::ffi::OsString>) -> Cli {
+        let cmd = Self::grouped();
+        help_word(&cmd, &mut args);
+        let matches = cmd.get_matches_from(args);
         Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
     }
 
     /// The command tree with its top-level commands listed under [`HEADINGS`]: clap lists
     /// subcommands under one heading only, so the listing is written into the template.
     pub fn grouped() -> clap::Command {
-        let cmd = Cli::command();
+        let cmd = long_help(Cli::command());
         let width = HEADINGS
             .iter()
             .flat_map(|(_, names)| names.iter())
@@ -75,6 +77,38 @@ impl Cli {
     }
 }
 
+/// `-h` prints what `--help` and `ttx help` do: the whole help, not a summary of it.
+fn long_help(cmd: clap::Command) -> clap::Command {
+    cmd.disable_help_flag(true)
+        .arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .help("Print help")
+                .action(clap::ArgAction::HelpLong),
+        )
+        .mut_subcommands(long_help)
+}
+
+/// `ttx P help` is `ttx P --help` where P names commands only, even a command that
+/// takes one to run: `ttx shell -- help` runs a program named help.
+fn help_word(cmd: &clap::Command, args: &mut [std::ffi::OsString]) {
+    let Some((last, [_, path @ ..])) = args.split_last_mut() else {
+        return;
+    };
+    if last != "help" {
+        return;
+    }
+    let mut at = cmd;
+    for word in path.iter() {
+        match word.to_str().and_then(|w| at.find_subcommand(w)) {
+            Some(sub) => at = sub,
+            None => return,
+        }
+    }
+    *last = "--help".into();
+}
+
 /// Every top-level command.
 #[derive(Subcommand, Debug)]
 pub enum Command {
@@ -85,7 +119,7 @@ pub enum Command {
     #[command(
         args_conflicts_with_subcommands = true,
         disable_help_subcommand = true,
-        after_help = "`list`, `stop` and `group` are ttx's own: `ttx shell -- list` runs a program named list."
+        after_help = "`list`, `stop`, `group` and `help` are ttx's own: `ttx shell -- list` runs a program named list."
     )]
     Shell {
         /// List or stop running shells.
@@ -562,6 +596,49 @@ mod tests {
     fn parse(line: &[&str]) -> Cli {
         let args = std::iter::once("ttx").chain(line.iter().copied());
         Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{line:?}: {e}"))
+    }
+
+    /// The help a command line prints, or why it printed none.
+    fn help(line: &[&str]) -> String {
+        let mut args: Vec<std::ffi::OsString> = std::iter::once("ttx")
+            .chain(line.iter().copied())
+            .map(Into::into)
+            .collect();
+        let cmd = Cli::grouped();
+        help_word(&cmd, &mut args);
+        match cmd.try_get_matches_from(args) {
+            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.render().to_string(),
+            other => panic!("{line:?} printed no help: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_way_of_asking_for_help_prints_the_same() {
+        fn walk(cmd: &clap::Command, path: &mut Vec<String>) {
+            let words: Vec<&str> = path.iter().map(String::as_str).collect();
+            let long = help(&[&words[..], &["--help"]].concat());
+            assert_eq!(help(&[&words[..], &["-h"]].concat()), long, "{words:?} -h");
+            assert_eq!(
+                help(&[&words[..], &["help"]].concat()),
+                long,
+                "{words:?} help"
+            );
+            for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+                path.push(sub.get_name().to_owned());
+                walk(sub, path);
+                path.pop();
+            }
+        }
+        walk(&Cli::grouped(), &mut Vec::new());
+        // Only a command's own words before `help`: a query, a value, or after `--`, it is not.
+        for line in [&["shell", "--", "help"][..], &["exec", "ls", "help"]] {
+            let mut args: Vec<std::ffi::OsString> = std::iter::once("ttx")
+                .chain(line.iter().copied())
+                .map(Into::into)
+                .collect();
+            help_word(&Cli::grouped(), &mut args);
+            assert_eq!(args.last().unwrap(), "help", "{line:?}");
+        }
     }
 
     #[test]
