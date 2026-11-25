@@ -14,6 +14,7 @@ mod browse;
 mod cli;
 mod client;
 mod dashboard;
+mod exec;
 mod export;
 mod grant;
 mod indexd;
@@ -47,7 +48,7 @@ fn main() -> anyhow::Result<()> {
     let word = |i: usize| args.get(i).and_then(|a| a.to_str());
     if matches!(
         (word(1), word(2)),
-        (Some("shell" | "private"), _) | (Some("agent"), Some("shell"))
+        (Some("shell" | "exec" | "private"), _) | (Some("agent"), Some("shell"))
     ) && std::env::var_os("TTX_PRIVATE").is_some()
     {
         anyhow::bail!(
@@ -77,6 +78,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             label: None,
             command,
         } => std::process::exit(shell::run(&command)?),
+        Command::Exec {
+            pty,
+            no_pty,
+            command,
+        } => std::process::exit(exec::run(&command, pty, no_pty)?),
         Command::Private { command } => std::process::exit(shell::private(&command)?),
         Command::PrivateChild(Raw { args }) => private_child(&args),
         Command::Indexd(Raw { args }) => indexd::run(&args),

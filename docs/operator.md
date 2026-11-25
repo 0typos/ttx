@@ -338,6 +338,19 @@ command's standard output and standard error pointed as it started (a file
 and its path, a pipe, a socket, a device, or closed, and whether the two
 were one), which the dashboard shows as **Output went to**.
 
+`ttx exec CMD...` runs one command so that it is recorded, prints its output
+and leaves with its exit code (128 plus the signal that ended it). With
+standard output at a terminal it is `ttx shell CMD`: an owned, recorded
+terminal. Anywhere else (a pipe, a file, a script, an agent) it runs the
+command on the standard input, output and error it was given, stdout and
+stderr apart and byte for byte, in a session of its own with no terminal,
+so the daemon records it as a run launched by `ttx exec`, with what it
+writes. That happens at level `pipes` only: at another level, or when the
+daemon does not answer within a second, one line on stderr says the command
+is not recorded, and it runs anyway. Ctrl-C, SIGTERM and SIGHUP sent to
+`ttx exec` are passed to the command's process group. `--pty` and
+`--no-pty` choose the mode instead.
+
 What each such command writes there is kept as well, when it is a file, a pipe or a socket: the first and last halves
 of `--output-max` bytes of each (default 256K), with a line where bytes in
 between were not kept, beside the run as `<cid>-<slot>.out`. A file on a

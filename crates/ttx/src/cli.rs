@@ -20,7 +20,7 @@ pub struct Cli {
 /// The top-level commands under the heading `ttx --help` lists each by: what a person
 /// does with them, not how they are built.
 const HEADINGS: [(&str, &[&str]); 5] = [
-    ("Run", &["shell", "private"]),
+    ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
     ("Access", &["agent", "grant", "send"]),
@@ -87,6 +87,19 @@ pub enum Command {
         // Not `allow_hyphen_values`: an unknown option, such as the old `--agent`, is
         // refused rather than run as a program; `--` still passes one through.
         #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Run one command, recorded; print its output and leave with its exit code.
+    Exec {
+        /// Run it on a recorded pty even when stdout is not a terminal.
+        #[arg(long, conflicts_with = "no_pty")]
+        pty: bool,
+        /// Run it on this process's own stdin, stdout and stderr even at a terminal.
+        #[arg(long)]
+        no_pty: bool,
+        /// The command and its arguments.
+        // As `shell`'s: an unknown option is refused; `--` passes one through.
+        #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
     /// Open a terminal nothing records (needs the daemon).
@@ -457,7 +470,6 @@ mod tests {
             &["notify"],
             &["shell", "--agent"],
             &["shell", "--grant", "a", "--agent"],
-            &["exec", "--", "true"],
             &["tree"],
         ] {
             let args = std::iter::once("ttx").chain(line.iter().copied());
@@ -628,6 +640,29 @@ mod tests {
             matches!(&cli.command, Command::Shell { command, .. } if command == &["--odd", "-x"]),
             "{cli:?}"
         );
+    }
+
+    #[test]
+    fn exec_takes_a_mode_and_passes_its_command_through() {
+        let cli = parse(&["exec", "--no-pty", "sh", "-c", "exit 3", "--pty"]);
+        assert!(
+            matches!(&cli.command, Command::Exec { pty: false, no_pty: true, command }
+                if command == &["sh", "-c", "exit 3", "--pty"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["exec", "--pty", "--", "--odd"]);
+        assert!(
+            matches!(&cli.command, Command::Exec { pty: true, no_pty: false, command } if command == &["--odd"]),
+            "{cli:?}"
+        );
+        for line in [
+            &["exec"][..],
+            &["exec", "--pty", "--no-pty", "true"],
+            &["exec", "--odd"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
     }
 
     #[test]

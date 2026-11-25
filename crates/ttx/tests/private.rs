@@ -44,7 +44,12 @@ fn a_daemon_that_cannot_untrack_is_refused_too() {
 
 #[test]
 fn no_terminal_is_started_inside_a_private_one() {
-    for line in [["shell", "true"], ["private", "true"], ["agent", "shell"]] {
+    for line in [
+        ["shell", "true"],
+        ["exec", "true"],
+        ["private", "true"],
+        ["agent", "shell"],
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
             .args(line)
             .env("TTX_PRIVATE", "1")

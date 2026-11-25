@@ -87,6 +87,10 @@ session recorded byte for byte, start a managed shell:
 ttx shell --label release-night
 ```
 
+For one command, `ttx exec make test` prints its output and leaves with its exit
+code: at a terminal on a recorded pty, and from a script or an agent on plain pipes,
+recorded as a run at level `pipes`.
+
 Find something later, from any managed shell:
 
 ```console
