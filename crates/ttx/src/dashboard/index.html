@@ -88,14 +88,28 @@
       </div>
       <div id="code-path" class="unlock-path">
         <h2>First time? Register with a code</h2>
-        <p class="meta">Run <code>ttx dashboard code</code> on this host, enter the code here, then save a passkey for next time. Your sudo password stays on the host.</p>
+        <p class="meta">Run this on the host, enter the code it prints, then save a passkey for next time. Your sudo password stays on the host.</p>
+        <fieldset id="code-builder">
+          <legend>What this sign-in may do</legend>
+          <label><input type="checkbox" id="opt-manage"> Change storage limits, the recording level and typing</label>
+          <label><input type="checkbox" id="opt-delete"> Delete recordings (includes the above)</label>
+          <label><input type="checkbox" id="opt-control"> Type into one terminal for 15 minutes:
+            <input type="text" id="opt-control-tty" placeholder="pts3" size="10" spellcheck="false" aria-label="Terminal, as ptsN or its id"></label>
+          <label><input type="checkbox" id="opt-enroll"> Name the passkey it may save:
+            <input type="text" id="opt-enroll-name" placeholder="passkey" size="14" spellcheck="false" aria-label="Passkey name"></label>
+          <label><input type="checkbox" id="opt-no-open" checked> Print the code here rather than open another tab</label>
+          <div class="copy-field">
+            <code id="code-command">ttx dashboard code --no-open</code>
+            <button id="copy-code-command" class="secondary" type="button">Copy</button>
+          </div>
+          <p id="code-command-note" class="meta" role="status"></p>
+        </fieldset>
         <form id="code-form">
           <label for="code-input">Code</label>
           <div class="copy-field">
             <input id="code-input" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="32" required>
             <button id="sign-in" type="submit">Sign in</button>
           </div>
-          <p class="meta">Add <code>--manage-retention</code> to the command to allow changes to storage limits.</p>
         </form>
       </div>
     </div>

@@ -2469,6 +2469,49 @@ const bytesIn = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/
 const posted = body => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
 // Offer the security key where this dashboard has any registered and the browser can use one.
+// The command a first sign-in asks for, built from what it should be allowed: only values that
+// pass the same shapes the command accepts go in, so what is copied always runs.
+function codeCommand() {
+  const parts = ["ttx", "dashboard", "code"];
+  const notes = [];
+  const del = byId("opt-delete").checked;
+  byId("opt-manage").disabled = del;
+  if (del) parts.push("--delete");
+  else if (byId("opt-manage").checked) parts.push("--manage-retention");
+  const tty = byId("opt-control-tty");
+  const terminal = tty.value.trim();
+  const goodTty = /^(pts\d{1,6}|[0-9A-Za-z]{26})$/.test(terminal);
+  tty.setAttribute("aria-invalid", byId("opt-control").checked && !goodTty ? "true" : "false");
+  if (byId("opt-control").checked) {
+    if (goodTty) parts.push("--control", terminal);
+    else notes.push("Name the terminal as ptsN or its recording id.");
+  }
+  const named = byId("opt-enroll-name");
+  const name = named.value.trim();
+  const goodName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name);
+  named.setAttribute("aria-invalid", byId("opt-enroll").checked && !goodName ? "true" : "false");
+  if (byId("opt-enroll").checked) {
+    if (goodName) parts.push("--enroll", name);
+    else notes.push("A passkey name is letters, digits, dots, dashes and underscores.");
+  }
+  if (byId("opt-no-open").checked) parts.push("--no-open");
+  byId("code-command").textContent = parts.join(" ");
+  label("code-command-note", notes.join(" "));
+}
+
+for (const id of ["opt-manage", "opt-delete", "opt-control", "opt-control-tty", "opt-enroll", "opt-enroll-name", "opt-no-open"]) {
+  byId(id).addEventListener("input", codeCommand);
+}
+// Typing a terminal or a name means wanting it.
+for (const [field, box] of [["opt-control-tty", "opt-control"], ["opt-enroll-name", "opt-enroll"]]) {
+  byId(field).addEventListener("input", () => {
+    byId(box).checked = byId(field).value.trim() !== "";
+    codeCommand();
+  });
+}
+byId("copy-code-command").addEventListener("click", (e) => copy(e.currentTarget, byId("code-command").textContent));
+codeCommand();
+
 // Both ways in are always shown. With a passkey saved, it leads; on first use the code leads and the
 // passkey button says why it cannot be used yet.
 function showKeyPath(usable, note) {

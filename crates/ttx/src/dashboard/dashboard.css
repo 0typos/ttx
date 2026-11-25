@@ -92,6 +92,12 @@ input[type=checkbox] { accent-color: var(--cyan); }
 /* First use: registering with a code leads, the passkey path follows. */
 #unlock.first-time #code-path { order: -1; }
 #code-form { margin-bottom: .4rem; }
+#code-builder { border: 1px solid var(--stroke); padding: .7rem .9rem .5rem; margin: 0 0 1rem; display: flex; flex-direction: column; gap: .35rem; }
+#code-builder legend { font-weight: 650; padding: 0 .3rem; }
+#code-builder label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+#code-builder input[aria-invalid=true] { border-color: var(--red, #d33); }
+#code-builder .copy-field { margin-top: .35rem; }
+#code-command { flex: 1; padding: .3rem .5rem; background: var(--raised); overflow-wrap: anywhere; font-family: var(--mono); }
 #code-form label { display: block; margin-bottom: .55rem; font-weight: 650; }
 #code-input { font-family: var(--mono); letter-spacing: .08em; text-transform: uppercase; }
 
