@@ -188,7 +188,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         keep_pinned_evidence,
     )?;
     // Root's rules hold processes from here, before anything is drained.
-    let mut rules_applied = false;
+    let mut rules_applied = Err("not yet given to the kernel".to_owned());
     let rules_warnings = apply_rules(&mut cap, &rules, &mut rules_applied);
     let privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
     if privacy_stopped {
@@ -417,26 +417,29 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
 }
 
 /// Resolve root's rules' paths again and give the kernel their files when they changed or are
-/// not applied yet (`applied`: the kernel has the current table; false at start, so what an
-/// earlier start left pinned is replaced). Returns what is wrong, a line each.
+/// not applied yet (`applied`: the kernel has the current table, or why not; not yet at start,
+/// so what an earlier start left pinned is replaced). Returns what is wrong, a line each.
 fn apply_rules(
     cap: &mut Capture,
     rules: &Mutex<rules::Rules>,
-    applied: &mut bool,
+    applied: &mut Result<(), String>,
 ) -> rules::Warnings {
     let mut rules = rules
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (changed, mut warnings) = rules.resolve();
-    if changed || !*applied {
-        *applied = cap.set_rules(&rules.kernel()).is_ok();
+    if changed || applied.is_err() {
+        *applied = cap
+            .set_rules(&rules.kernel())
+            .map_err(|e| format!("{:#}", anyhow::Error::from(e)));
     }
-    if !*applied && !rules.rules.is_empty() {
-        warnings.push(
-            "root's rules are not applied: the kernel programs have no table of them (an \
-             older set taken over, or a kernel whose file offsets did not resolve)"
-                .into(),
-        );
+    if let Err(why) = applied
+        && !rules.rules.is_empty()
+    {
+        warnings.push(format!(
+            "root's rules are not applied: {why} (a missing map: an older set taken over, or a \
+             kernel whose file offsets did not resolve)"
+        ));
     }
     warnings
 }
@@ -577,7 +580,7 @@ struct Daemon {
     rules: Arc<Mutex<rules::Rules>>,
     rules_told: rules::Warnings,
     rules_resolved: Instant,
-    rules_applied: bool,
+    rules_applied: Result<(), String>,
 }
 
 impl Daemon {
@@ -1181,6 +1184,10 @@ fn drain(
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
     account_meta_loss(cap, store, &mut live, totals, meta_drops, untracked)?;
+    store.out_lost(
+        cap.stat(ttx_bpf_event::STAT_OUT_DROP)
+            .context("read output drop counter")?,
+    );
     store.args_lost([
         cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,
         cap.stat(STAT_PRIVATE_FULL)

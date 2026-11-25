@@ -31,7 +31,7 @@ program = ["/bin/watched"]
 not_searchable = true
 EOF
 chmod 644 /etc/ttx/ttxd.toml
-for n in ONE TWO THREE; do echo "TTX-HELD-$n" >/tmp/secret-$n; done
+for n in ONE TWO THREE NINE TEN; do echo "TTX-HELD-$n" >/tmp/secret-$n; done
 echo TTX-SHOWN-FOUR >/tmp/plain-FOUR
 echo TTX-SHOWN-TWO >/tmp/plain-TWO
 for n in SIX SEVEN EIGHT; do echo "TTX-PLAIN-$n" >/tmp/plain-$n; done
@@ -55,12 +55,28 @@ run bash -c 'exec -a held /bin/shown /tmp/plain-FOUR'
 run /bin/heldsh -c '/bin/shown /tmp/plain-SIX; setsid /bin/shown /tmp/plain-SEVEN; /bin/shown /tmp/plain-SIX'
 # Recorded with its output, and noted unsearchable.
 run /bin/quiet /tmp/plain-EIGHT
+# Into a file on a local filesystem (tmpfs), which is read back at a command's end: not what
+# a held program wrote there.
+# The file is the user's own: a root daemon reads back only a file of the run's user.
+mkdir -p /tmp/files
+mount -t tmpfs tmpfs /tmp/files
+chmod 1777 /tmp/files
+to_file() {
+    (
+        printf '%s\n' "$BASHPID" >"$session/cgroup.procs"
+        setpriv --reuid 1000 --regid 1000 --clear-groups \
+            bash -c 'exec setsid "$@" >"$0"' "/tmp/files/out-$RANDOM" "$@"
+    )
+}
+to_file bash -c '/bin/held /tmp/secret-NINE; echo TTX-SHOWN-NINE'
+to_file bash -c 'echo TTX-SHOWN-TEN; exec /bin/held /tmp/secret-TEN' 
 settle 1
 grep -raqF '/tmp/secret-ONE' $data/runs || fail "a held command's arguments are not recorded"
 grep -raqF 'innocent' $data/runs || fail "a renamed command's arguments are not recorded"
-for n in ONE TWO THREE; do
+for n in ONE TWO THREE NINE TEN; do
     ! grep -raqF "TTX-HELD-$n" $data/runs || fail "a held program's output was kept: $n"
 done
+grep -raqF 'TTX-SHOWN-NINE' $data/runs --include='*.out' || fail "the shell's own output to a file was not kept"
 grep -raqF 'TTX-SHOWN-TWO' $data/runs --include='*.out' || fail "the shell's own output was not kept"
 grep -raqF 'TTX-SHOWN-FOUR' $data/runs --include='*.out' || fail "a program named like a held one was held"
 for n in SIX SEVEN; do

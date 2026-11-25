@@ -181,6 +181,24 @@ impl Piped {
         }
     }
 
+    /// What command `cid` (every one, for none) writes to a file is not read back at its end:
+    /// a program root's rules hold writes there too, or may, and only what the kernel sent of
+    /// the command's own is kept.
+    pub(crate) fn not_read_back(&mut self, cid: Option<u64>) {
+        for (_, cmd) in self
+            .cmds
+            .iter_mut()
+            .filter(|(c, _)| cid.is_none_or(|cid| **c == cid))
+        {
+            for dest in cmd.slots.iter_mut().flatten() {
+                if dest.held.take().is_some() {
+                    // What the kernel missed is not filled in: said as a gap.
+                    dest.gaps = true;
+                }
+            }
+        }
+    }
+
     /// A chunk the kernel sent: kept in the head as it comes, or held for the tail.
     pub(crate) fn data(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, offset: u64, bytes: &[u8]) {
         let half = self.max / 2;

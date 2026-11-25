@@ -843,9 +843,9 @@ impl Capture {
 
     /// Hold the processes that exec one of `files` (inode number, rule bits) to its rules from
     /// here: the set is replaced. Processes already held stay so until they exit.
-    pub fn set_rules(&mut self, files: &[(u64, u32)]) -> Result<(), aya::maps::MapError> {
+    pub fn set_rules(&mut self, files: &[(u64, u32)]) -> Result<(), LoadError> {
         let Some(map) = self.rules.as_mut() else {
-            return Err(aya::maps::MapError::KeyNotFound);
+            return Err(LoadError::MissingMap(RULE_FILES_MAP));
         };
         let stale: Vec<u64> = map
             .keys()
@@ -853,7 +853,8 @@ impl Capture {
             .filter(|ino| !files.iter().any(|(f, _)| f == ino))
             .collect();
         for (ino, bits) in files {
-            map.insert(ino, bits, 0)?;
+            map.insert(ino, bits, 0)
+                .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
         }
         for ino in stale {
             let _ = map.remove(&ino);

@@ -155,6 +155,8 @@ pub struct Store {
     /// The kernel's counts, as last read, of commands its queue had no room for and of
     /// private processes it had no room to mark.
     args_lost: Option<[u64; 3]>,
+    /// The kernel's count, as last read, of output records its ring had no room for.
+    out_lost: Option<u64>,
     terminals: HashMap<u64, Terminal>,
     observed: HashMap<Id, crate::observed::Fanout>,
     observed_drops: (u64, u64),
@@ -290,6 +292,7 @@ impl Store {
             runs,
             record_commands: false,
             args_lost: None,
+            out_lost: None,
             root: root.to_path_buf(),
             boot_id,
             clock,
@@ -327,6 +330,17 @@ impl Store {
     /// The kernel's counts of what it could not hand over for commands without a terminal:
     /// argument lists, privacy marks, and commands whose output it could not follow. A lost
     /// command's exit would be read as another's, so open runs end here.
+    /// The kernel's count of output records it had no room for: one lost may have said a held
+    /// program writes to a command's file, so after a loss no file is read back.
+    pub fn out_lost(&mut self, lost: u64) {
+        if self.out_lost.is_some_and(|before| lost > before)
+            && let Some(piped) = self.runs.piped.as_mut()
+        {
+            piped.not_read_back(None);
+        }
+        self.out_lost = Some(lost);
+    }
+
     pub fn args_lost(&mut self, lost: [u64; 3]) {
         // Pinned counts outlive a daemon: the first reading is where this one starts from.
         let seen = self.args_lost.replace(lost).unwrap_or(lost);
@@ -1081,6 +1095,13 @@ impl Store {
     pub fn out(&mut self, h: &ttx_bpf_event::OutHeader, data: &[u8]) -> Option<(u64, &Path, u32)> {
         let piped = self.runs.piped.as_mut()?;
         let at = self.clock.time(h.ts_ns).unix_ns;
+        // A held program wrote, or may, as this command: its files are not read back.
+        if h.flags & ttx_bpf_event::OUT_HELD != 0 {
+            piped.not_read_back(Some(h.cid));
+            if h.flags & ttx_bpf_event::OUT_END == 0 {
+                return None;
+            }
+        }
         if h.flags & ttx_bpf_event::OUT_END != 0 {
             piped.end(at, h.cid, h.slot, h.offset);
             return None;

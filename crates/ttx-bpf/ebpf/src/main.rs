@@ -34,7 +34,7 @@ use aya_ebpf::{
 use ttx_bpf_event::{
     ARGS_LARGE, ARGS_VERSION, ArgsEvent, ByteEvent, EVENT_VERSION, FD_UNKNOWN, KIND_CTTY,
     KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
-    OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE,
+    OUT_HELD, OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE,
     RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP,
     STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
     STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
@@ -1037,7 +1037,7 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2]) {
 /// The command `tgid` registered has ended: say how much each destination saw, and stop
 /// following them. What it started and left running writes on unfollowed.
 #[inline(never)]
-fn end_out(tgid: u32) {
+fn end_out(tgid: u32, flags: u8) {
     let Some(cmd) = unsafe { CMD_OF.get(&tgid) }.copied() else {
         return;
     };
@@ -1068,9 +1068,40 @@ fn end_out(tgid: u32) {
         };
         match OUT.reserve::<OutHeader>(0) {
             Some(mut entry) => {
-                unsafe { out_header(entry.as_mut_ptr(), &out, seen, 0, OUT_END) };
+                unsafe { out_header(entry.as_mut_ptr(), &out, seen, 0, OUT_END | flags) };
                 entry.submit(0);
             }
+            None => stat(STAT_OUT_DROP),
+        }
+    }
+}
+
+/// Tell the daemon a held program, `tgid`, was started on command `cmd`'s destinations: what
+/// lands in them from here is not all the command's, so a file there is not read back.
+#[inline(never)]
+fn held_out(cmd: &OutCmd, tgid: u32) {
+    if level() < LEVEL_PTYS {
+        return;
+    }
+    let now = unsafe { bpf_ktime_get_ns() };
+    for slot in 0..2u64 {
+        if cmd.files[slot as usize] == 0 {
+            continue;
+        }
+        let out = Out {
+            ts_ns: now,
+            cid: cmd.cid,
+            tgid,
+            slot: slot as u8,
+            offset: 0,
+            n: 0,
+        };
+        match OUT.reserve::<OutHeader>(0) {
+            Some(mut entry) => {
+                unsafe { out_header(entry.as_mut_ptr(), &out, 0, 0, OUT_HELD) };
+                entry.submit(0);
+            }
+            // The daemon reads no file back after a drop it is told of.
             None => stat(STAT_OUT_DROP),
         }
     }
@@ -1403,7 +1434,9 @@ fn rules_at_exec() -> u32 {
         && let Some(cmd) = unsafe { CMD_OF.get(&tgid) }.copied()
     {
         if cmd.owner == tgid {
-            end_out(tgid);
+            end_out(tgid, OUT_HELD);
+        } else {
+            held_out(&cmd, tgid);
         }
         let _ = CMD_OF.remove(&tgid);
     }
@@ -1603,7 +1636,7 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
     if !group_exited(&ctx, tgid) {
         return 0;
     }
-    end_out(tgid);
+    end_out(tgid, 0);
     stat(STAT_EXIT);
     if level() < LEVEL_PTYS {
         return 0;
@@ -1698,7 +1731,7 @@ pub fn on_task_reaped(ctx: FEntryContext) -> u32 {
     let task: *const u8 = ctx.arg(0);
     let tgid: u32 = kread(task, off(&OFF_TASK_TGID), 0u32);
     if tgid != 0 && kread(task, off(&OFF_TASK_PID), 0u32) == tgid {
-        end_out(tgid);
+        end_out(tgid, 0);
         let _ = EXITED_GROUPS.remove(&tgid);
         let _ = PRIVATE_TASKS.remove(&tgid);
         let _ = DARK_TASKS.remove(&tgid);

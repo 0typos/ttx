@@ -340,6 +340,10 @@ pub const OUT_VERSION: u32 = 1;
 /// [`OutHeader::flags`]: the command's thread group exited; `offset` is every byte the kernel saw
 /// written to this destination, and no data follows.
 pub const OUT_END: u8 = 1;
+/// [`OutHeader::flags`]: a program root's rules hold wrote, or may write, to this destination
+/// as this command (an exec in place of it, or one it started): what the file holds there is
+/// not all the command's, so it is never read back, only what the kernel sent is kept.
+pub const OUT_HELD: u8 = 2;
 
 /// What a command wrote to the standard output or error it was started with, in a chunk of
 /// payload class `N` ([`SMALL`], [`MID`], [`LARGE`]), or the end of it ([`OUT_END`]).

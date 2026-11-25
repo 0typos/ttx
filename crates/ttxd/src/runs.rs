@@ -1145,6 +1145,49 @@ mod tests {
     }
 
     #[test]
+    fn a_file_a_held_program_wrote_to_is_not_read_back_and_after_a_loss_none_is() {
+        use std::os::unix::fs::MetadataExt;
+        use ttx_log::piped::{Found, find};
+
+        // Told of the held program for this command, or of a lost notice for any.
+        for whose in [Some(89), None] {
+            let root = tempfile::tempdir().expect("store");
+            let out = tempfile::NamedTempFile::new().expect("output");
+            fs::write(out.path(), b"secret").expect("what the held program wrote");
+            let metadata = out.as_file().metadata().expect("output metadata");
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("5")
+                .stdout(out.as_file().try_clone().expect("output descriptor"))
+                .spawn()
+                .expect("command holding the file");
+            let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+            runs.piped = Some(crate::piped::Piped::new(256));
+            let mut command = header(child.id(), 5, 77);
+            command.uid = metadata.uid();
+            command.cid = 89;
+            command.stdio[0] = StdioFact {
+                file: 1,
+                ino: metadata.ino(),
+                magic: 0xef53,
+                mode: libc::S_IFREG as u16,
+                ..StdioFact::default()
+            };
+            let archived = runs.args(time(1), &command, b"", true, None);
+            child.kill().expect("stop fixture");
+            child.wait().expect("reap fixture");
+            archived.expect("record command");
+            let output = runs.piped.as_mut().expect("pipe capture");
+            output.not_read_back(whose);
+            output.end(3, command.cid, 0, 6);
+            let recordings = run_dirs(root.path(), command.uid);
+            let Found::Piped(kept) = find(&recordings[0], command.cid, 0) else {
+                panic!("missing command output");
+            };
+            assert_eq!((kept.seen(), kept.kept()), (Some(6), 0), "{whose:?}");
+        }
+    }
+
+    #[test]
     fn what_a_recorded_command_starts_joins_that_commands_run() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut runs = Runs::open(root.path(), "boot".into()).expect("open");

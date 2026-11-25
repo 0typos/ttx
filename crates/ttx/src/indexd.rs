@@ -1339,6 +1339,9 @@ mod tests {
         };
         for frame in [
             output(1, lines("beforeword").as_bytes()),
+            output(1, b"$ echo shownquery"),
+            enter(1),
+            output(1, b"\r\n"),
             marker(2, unsearchable::MARK_OPEN),
             output(3, lines("secretword").as_bytes()),
             output(3, b"db=> select secretquery"),
@@ -1367,6 +1370,10 @@ mod tests {
         assert!(
             submitted.iter().all(|s| !s.contains("secretquery")),
             "{submitted:?}"
+        );
+        assert!(
+            submitted.iter().any(|s| s.contains("shownquery")),
+            "a line entered outside the span is a submission: {submitted:?}"
         );
     }
 
