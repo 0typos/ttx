@@ -1726,16 +1726,19 @@ impl Loop {
                 targets.extend(live.relay_partners(ptr));
                 // Held dark for a session, a terminal another program draws through a socket
                 // (tmux, screen) would still show and record what the session hides there.
+                // So would one relaying it (a `script` inside a tmux pane).
                 if req.hold
-                    && sockets.as_ref().is_some_and(|s| {
-                        live.socket_relayed(ptr, s, &|w| {
-                            live.darkens_its_clients(ptr, w, s, &configured)
+                    && let Some(&(_, i)) = targets.iter().find(|&&(t, _)| {
+                        sockets.as_ref().is_some_and(|s| {
+                            live.socket_relayed(t, s, &|w| {
+                                live.darkens_its_clients(t, w, s, &configured)
+                            })
                         })
                     })
                 {
                     return Ok(Err(format!(
-                        "pts{index} is drawn through a socket (tmux, screen, zellij, a \
-                         container): it cannot be held dark with the session, which stays \
+                        "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
+                         this terminal cannot be held dark with the session, which stays \
                          hidden here"
                     )));
                 }
@@ -2348,7 +2351,15 @@ impl Loop {
                 })?;
                 lock_mirror(mirror)?.insert(ptr);
             }
-            groups.insert(targets[0].0, fresh);
+            // Added to what earlier requests on this target darkened with it: a second
+            // untrack (a client's hold retried, a pause before it) finds those partners
+            // dark already and must not drop them from what the target's track restores.
+            let group = groups.entry(targets[0].0).or_default();
+            for partner in fresh {
+                if !group.contains(&partner) {
+                    group.push(partner);
+                }
+            }
         }
         Ok(Ok(()))
     }
