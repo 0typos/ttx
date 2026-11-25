@@ -954,6 +954,105 @@ ttx index commands --db "$review/restored.sqlite"
 
 Record whether finding, correcting, and undoing the boundary felt natural.
 
+### Service keys and session groups
+
+A grant lasts at most a day and is issued for one terminal at a time. A
+service that should keep working on your sessions (a CI runner, a deploy
+bot) holds a service key instead: a long-lived secret it exchanges, one
+session at a time, for an ordinary grant of at most an hour. The key gives
+nothing by itself. Every line still goes through the grant, the session's
+proxy, its line-clear check, locks, and its refusal of privacy commands
+and control characters.
+
+Put sessions in groups when you start them, then make a key from your own
+keyboard, typed at a `ttx shell` like `ttx grant issue`:
+
+```sh
+ttx shell --name build --group ci        # later sessions can join too
+ttx shell group add build deploy         # typed by hand at your ttx shell
+ttx key create ci-runner --session build:rx --group ci:x --expires 30d \
+    --holder-uid 980 --out /etc/ci/ttx.key
+```
+
+`--session S[:bits]` names a running session by id or name and
+`--group G[:bits]` takes the group's running members now. Each is stored
+by its session id, so a session started later under the same name is not
+covered. Bits are `r` (history and live output) and `x` (submit lines).
+Without bits, `--bits` applies (default `x`). There is no `w`. With
+`--follow`, a group also covers sessions that join it later. That covers
+only `ttx agent shell --group G` sessions and sessions added with
+`ttx shell group add` by you or root. A plain `ttx shell --group G` started
+later is not covered, because any program running as you could start one.
+`ttx key add NAME --session S` widens a key. Root makes keys for a user
+with `sudo ttx key create --uid 1000 ...`.
+
+The secret (`ttxk_<id>_<random>`) is written once to a `0600` file,
+`./NAME.key` by default. The daemon keeps only its hash. `--out -` prints
+the secret to standard output, but `ttx` refuses when that is a terminal,
+because the terminal would record it. Only the uid given by `--holder-uid`
+may exchange the key. The default is your own uid, and `ttx key create`
+says so. The holder passes the key in a file, never as an argument:
+
+```sh
+# systemd: LoadCredential=ttx.key:/etc/ci/ttx.key
+TTX_KEY_FILE=$CREDENTIALS_DIRECTORY/ttx.key ttx agent submit --session SESSION_ID 'make test'
+TTX_KEY_FILE=... ttx agent watch SESSION_ID
+```
+
+`TTX_KEY` holding the secret works too, and `ttx shell` keeps it out of the
+shell it starts. A holder of another uid cannot reach the session's queue
+socket, so the daemon passes the line, with the grant, to the session's
+proxy, which checks it as it would any client's. A key's grants never go to
+`ttx send` or to the daemon's typing into observed terminals.
+
+`ttx key list` and `ttx key show NAME` show a key's bits, sessions (with
+their names), groups, expiry, holder, creator and recent uses: when, the
+holder's uid and pid, the executable it ran (from `/proc`, not the name a
+process gives itself), session and bits. Only the key's owner and root see
+them. The host log marks every exchange, as it marks grant issues. That
+mark is the audit record. The list of recent uses is a convenience, saved
+at most once a minute.
+
+`ttx key revoke NAME` ends the key and every grant it was exchanged for at
+once. Preempting a key grant's lock (`ttx grant unlock --proxy`) or revoking
+the grant bars that key from that session until you add the session back
+with `ttx key add`.
+
+A key made with `--may-request` lets its holder ask for one exchange
+outside its scope: `ttx key request --session S --bits x "deploy v2"`. The
+reason must be plain text of at most 200 characters, with no escape
+sequences or invisible characters, and at most three requests wait at a
+time. `ttx key requests` lists them, with each session's name and owner from
+the daemon's records rather than from the holder. `ttx key approve ID` or
+`ttx key deny ID`, typed by hand, decides one. An approval allows one
+exchange for that key, session and bits within a day. It never widens the
+key.
+
+What this protects against, in plain words:
+
+- **A leaked key file** gives its thief nothing unless the thief runs as
+  the holder uid. Even then it reaches only the key's sessions, for an
+  hour at a time and up to eight grants at once. It cannot use up your own
+  grants. Revoke the key, and every grant from it ends.
+- **An agent or script running as you** cannot make, widen or approve a
+  key, because each of those needs a `ttx` typed at your keyboard. It also
+  cannot add a session to a followed group by starting a `ttx shell
+  --group`.
+- **A holder asking for more** cannot word a request to look like
+  something else, and it cannot leave a request lying around: an approval
+  is used once and lapses after a day.
+- **Not covered:** a root compromise; a holder's own machine account, if it
+  is compromised, getting what the key gives; anything a submitted line does
+  once the shell runs it. A key gives what an `x` grant gives, for longer.
+
+Keys, their revocation records and requests are kept in `keys.pb` in the
+store and survive reboots. A change that cannot be written is refused. A
+revocation or bar that cannot be written still applies at once, and the
+command reports that the store must be writable again. A `keys.pb` that
+cannot be read loads no keys and is never written over. Groups joined with
+`ttx shell group add` last until the daemon restarts. Groups given at start
+are kept by the session's proxy.
+
 ### Follow live output
 
 A live `l` grant authorizes `ttx attach <terminal id>` over the daemon socket.
