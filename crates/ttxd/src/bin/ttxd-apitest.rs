@@ -16,6 +16,9 @@ mod health;
 #[path = "../indexer.rs"]
 mod indexer;
 #[allow(dead_code)]
+#[path = "../keys.rs"]
+mod keys;
+#[allow(dead_code)]
 #[path = "../labels.rs"]
 mod labels;
 #[allow(dead_code)]
@@ -82,7 +85,46 @@ fn main() -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
         println!("{token}");
     }
-    server::spawn(std::path::Path::new(&path), live, None, grants)?;
+    // `--key NAME [--key-holder UID] [--key-may-request]`: a service key on
+    // one made-up session (this server sees none), its secret printed after
+    // any grant's token.
+    let keys = Arc::new(Mutex::new(keys::Keys::default()));
+    if let Some(name) = args
+        .iter()
+        .position(|a| a == "--key")
+        .and_then(|i| args.get(i + 1))
+    {
+        // SAFETY: getuid cannot fail.
+        let me = unsafe { libc::getuid() };
+        let holder = args
+            .iter()
+            .position(|a| a == "--key-holder")
+            .and_then(|i| args.get(i + 1))
+            .map_or(Ok(me), |u| u.parse())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let (_, secret) = keys
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .create(
+                keys::NewKey {
+                    owner: me,
+                    name: name.clone(),
+                    sessions: vec![(ttx_id::Id::try_now()?, "rx".into())],
+                    groups: Vec::new(),
+                    follow: false,
+                    ttl_secs: 3600,
+                    holder,
+                    may_request: args.iter().any(|a| a == "--key-may-request"),
+                    created_by: "test".into(),
+                },
+                u64::try_from(now)?,
+            )
+            .map_err(anyhow::Error::msg)?;
+        println!("{secret}");
+    }
+    server::spawn(std::path::Path::new(&path), live, None, grants, keys)?;
     loop {
         std::thread::park();
     }

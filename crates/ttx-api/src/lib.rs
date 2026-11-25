@@ -394,6 +394,18 @@ pub fn clean_label(label: &str) -> Result<String, &'static str> {
     Ok(label.to_owned())
 }
 
+/// A session group's name (`ttx shell --group`): 1 to 32 of a-z 0-9 . _ -,
+/// so a list of them joins on commas and reads the same to everyone.
+pub fn group_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-_".contains(&b))
+}
+
+/// The most groups one session is started in.
+pub const MAX_GROUPS: usize = 8;
+
 /// Where ttxd listens by default. Root-owned, world-connectable for now;
 /// scoping arrives with grants.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/ttx/ttxd.sock";
@@ -440,6 +452,16 @@ pub mod proxy {
     /// whose `principal` the daemon wrote), answered by one length and
     /// `Reply` once the proxy has typed or refused it by its own rules.
     pub const INJECT: u8 = b'k';
+    /// What the session says of itself, for service keys: its 16-byte
+    /// recording id, one byte (1 for a `ttx agent shell`), a little-endian
+    /// u16 length, and the groups it was started in (`ttx shell --group`),
+    /// comma-separated. An unrecorded or ended terminal closes the
+    /// connection without an answer.
+    pub const SESSION_INFO: u8 = b'g';
+    /// The groups a session is started in, from `ttx shell --group` to its
+    /// proxy (and through `ttx __session` to a detachable one's); the
+    /// shell's own environment never carries it on.
+    pub const GROUPS_ENV: &str = "TTX_GROUPS";
     /// `ttx shell stop`: hang the command up as closing its terminal would,
     /// from the proxy's owner or a root that could kill it anyway. The
     /// argument holds [`HANG_UP_FORCE`] and [`HANG_UP_NOW`]. Answered by one

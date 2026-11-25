@@ -18,10 +18,18 @@ pub struct SubmitArgs {
     /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the grant's w bit).
     #[arg(long)]
     pub raw: bool,
-    /// The owned terminal's id.
+    /// With a service key (TTX_KEY_FILE or TTX_KEY): the session to type into, by id;
+    /// the daemon hands the line to it, and no terminal id is given.
+    #[arg(long, value_name = "ID", conflicts_with = "raw")]
+    pub session: Option<String>,
+    /// The owned terminal's id (with --session, the line starts here).
     pub terminal: String,
     /// The line to type.
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(
+        required_unless_present = "session",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
     pub text: Vec<String>,
 }
 
@@ -43,6 +51,14 @@ pub struct RunArgs {
 
 /// `ttx agent submit [--wait SECS] [--raw] <terminal id> <text...>`.
 pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
+    if let Some(session) = &args.session {
+        let line = std::iter::once(args.terminal.as_str())
+            .chain(args.text.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wait = args.wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
+        return crate::key::submit(session, line, wait);
+    }
     let mut req = request(args.wait, Vec::new())?;
     let (terminal, words, raw) = (&args.terminal, &args.text, args.raw);
     if raw {

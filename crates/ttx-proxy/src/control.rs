@@ -12,6 +12,8 @@
 //!   proxy stops or resumes its own spool and marks the change in it.
 //! - `o 0`: subscribe to framed live output after a positive reply.
 //! - `k 0`: input the daemon vouches for, handed to the submission queue.
+//! - `g 0`: the session's recording id, whether an agent owns it, and the
+//!   groups it was started in, for service keys.
 //! - `q <flags>`: `ttx shell stop`, the one request served to others: the
 //!   proxy's owner, or a root that holds CAP_KILL. Either could kill the
 //!   command itself, so asking the proxy to hang it up grants nothing new;
@@ -39,6 +41,10 @@ pub struct Control {
     /// Why typed input is not taken now, or empty when it is.
     no_input: Mutex<&'static str>,
     finished: AtomicBool,
+    /// A `ttx agent shell`'s.
+    agent: bool,
+    /// The groups the session was started in, comma-separated.
+    groups: String,
 }
 
 /// Root's subscriptions to a proxy are bounded independently of the daemon.
@@ -63,7 +69,17 @@ impl Control {
             hang_ups: Mutex::default(),
             no_input: Mutex::new("this terminal takes no typed input"),
             finished: AtomicBool::default(),
+            agent: false,
+            groups: start_groups(),
         })
+    }
+
+    /// The session is a `ttx agent shell`'s: said to the daemon, as a service
+    /// key following a group covers such a session when it starts in it.
+    #[must_use]
+    pub fn for_agent(mut self) -> Self {
+        self.agent = true;
+        self
     }
 
     pub fn fd(&self) -> RawFd {
@@ -111,6 +127,16 @@ impl Control {
             ) {
                 if let Some(recording) = self.recording_for(req[0]) {
                     let _ = s.write_all(&recording);
+                }
+                continue;
+            }
+            if req[0] == ttx_api::proxy::SESSION_INFO {
+                if let Some(recording) = self.recording_for(req[0]) {
+                    let mut info = recording.to_vec();
+                    info.push(u8::from(self.agent));
+                    info.extend_from_slice(&(self.groups.len() as u16).to_le_bytes());
+                    info.extend_from_slice(self.groups.as_bytes());
+                    let _ = s.write_all(&info);
                 }
                 continue;
             }
@@ -261,6 +287,20 @@ impl Control {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The groups `ttx shell --group` passed this proxy: valid names only, at
+/// most [`ttx_api::MAX_GROUPS`], comma-separated.
+fn start_groups() -> String {
+    let named = std::env::var(ttx_api::proxy::GROUPS_ENV).unwrap_or_default();
+    let mut groups: Vec<&str> = named
+        .split(',')
+        .filter(|g| ttx_api::group_name(g))
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups.truncate(ttx_api::MAX_GROUPS);
+    groups.join(",")
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -453,6 +493,8 @@ mod tests {
             hang_ups: Mutex::default(),
             no_input: Mutex::new(""),
             finished: AtomicBool::default(),
+            agent: false,
+            groups: String::new(),
         }
     }
 

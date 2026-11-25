@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::{client, dashboard, export, grant, ingest, replay, submit};
+use crate::{client, dashboard, export, grant, ingest, key, replay, submit};
 
 /// Record terminals, and inspect, search and export what ttxd recorded.
 #[derive(Parser, Debug)]
@@ -23,7 +23,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
-    ("Access", &["agent", "grant", "send"]),
+    ("Access", &["agent", "grant", "key", "send"]),
     (
         "Manage",
         &["capture", "store", "index", "dashboard", "debug"],
@@ -85,7 +85,7 @@ pub enum Command {
     #[command(
         args_conflicts_with_subcommands = true,
         disable_help_subcommand = true,
-        after_help = "`list` and `stop` are ttx's own: `ttx shell -- list` runs a program named list."
+        after_help = "`list`, `stop` and `group` are ttx's own: `ttx shell -- list` runs a program named list."
     )]
     Shell {
         /// List or stop running shells.
@@ -103,6 +103,9 @@ pub enum Command {
         /// Start it detached (implies --detachable): `ttx attach` it later.
         #[arg(short, long)]
         detach: bool,
+        /// Start it in a group, for service keys (repeatable): a-z 0-9 . _ -, up to 32.
+        #[arg(long, value_name = "GROUP", value_parser = group)]
+        group: Vec<String>,
         /// The command to run instead of your shell.
         // Not `allow_hyphen_values`: an unknown option, such as the old `--agent`, is
         // refused rather than run as a program; `--` still passes one through.
@@ -180,6 +183,13 @@ pub enum Command {
         /// The grant command.
         #[command(subcommand)]
         command: Grant,
+    },
+    /// Service keys: a long-lived secret a service exchanges for a grant on a session.
+    #[command(arg_required_else_help = true)]
+    Key {
+        /// The key command.
+        #[command(subcommand)]
+        command: key::Key,
     },
     /// Change what is captured: stop, pause and resume a terminal, the level, mutes.
     #[command(arg_required_else_help = true)]
@@ -304,6 +314,32 @@ pub enum Session {
         #[arg(long, requires = "force")]
         now: bool,
     },
+    /// Session groups, for service keys.
+    #[command(subcommand)]
+    Group(Group),
+}
+
+/// The session group commands.
+#[derive(Subcommand, Debug)]
+pub enum Group {
+    /// Have a running session of yours join a group, typed at your own `ttx shell`.
+    Add {
+        /// The session's name or id.
+        #[arg(value_name = "ID|NAME")]
+        session: String,
+        /// The group.
+        #[arg(value_parser = group)]
+        group: String,
+    },
+}
+
+/// A session group's name.
+fn group(text: &str) -> Result<String, String> {
+    if ttx_api::group_name(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("a group is 1 to 32 of a-z 0-9 . _ -".into())
+    }
 }
 
 /// The agent commands.
@@ -314,11 +350,20 @@ pub enum Agent {
         /// The grant the agent's terminal answers to.
         #[arg(long, value_name = "NAME")]
         grant: Option<String>,
+        /// Start it in a group, for service keys (repeatable).
+        #[arg(long, value_name = "GROUP", value_parser = group)]
+        group: Vec<String>,
     },
     /// Execute an exact argv on an agent-owned terminal and leave with its exit code.
     Run(submit::RunArgs),
     /// Type a line into an owned terminal when its prompt is clear.
     Submit(submit::SubmitArgs),
+    /// With a service key (TTX_KEY_FILE or TTX_KEY): follow a session's output as it runs.
+    Watch {
+        /// The session's id.
+        #[arg(value_name = "ID")]
+        session: String,
+    },
 }
 
 /// The grant commands.
@@ -610,10 +655,92 @@ mod tests {
     }
 
     #[test]
-    fn agent_commands_and_notify_parse_under_their_groups() {
-        let cli = parse(&["agent", "shell", "--grant", "ci"]);
+    fn keys_and_session_groups_parse_and_bad_group_names_do_not() {
+        let cli = parse(&[
+            "key",
+            "create",
+            "ci",
+            "--session",
+            "build:rx",
+            "--group",
+            "prod",
+            "--follow",
+            "--expires",
+            "30d",
+            "--holder-uid",
+            "998",
+            "--may-request",
+        ]);
+        let Command::Key {
+            command: key::Key::Create(a),
+        } = cli.command
+        else {
+            panic!("{cli:?}");
+        };
+        assert_eq!(
+            (
+                a.name.as_str(),
+                a.scope.session.as_slice(),
+                a.scope.group.as_slice()
+            ),
+            ("ci", &["build:rx".to_owned()][..], &["prod".to_owned()][..])
+        );
+        assert!(a.follow && a.may_request);
+        assert_eq!(
+            (a.expires, a.holder_uid, a.bits.as_str()),
+            (30 * 86_400, Some(998), "x")
+        );
+        let cli = parse(&[
+            "key",
+            "request",
+            "--session",
+            "abc",
+            "--bits",
+            "x",
+            "deploy",
+            "v2",
+        ]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Shell { grant: Some(g) } } if g == "ci"),
+            matches!(&cli.command, Command::Key { command: key::Key::Request { reason, .. } } if reason == &["deploy", "v2"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "--group", "prod", "--group", "ci.1", "--", "make"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { group, command, .. } if group == &["prod", "ci.1"] && command == &["make"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "group", "add", "build", "prod"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::Group(Group::Add { session, group })), .. } if session == "build" && group == "prod"),
+            "{cli:?}"
+        );
+        for line in [
+            &["shell", "--group", "Prod"][..],
+            &["shell", "--group", ""],
+            &["shell", "--group", "a,b"],
+            &["agent", "submit", "--session", "abc", "--raw", "q"],
+            &["key", "create", "ci", "--expires", "0"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn agent_commands_and_notify_parse_under_their_groups() {
+        let cli = parse(&["agent", "shell", "--grant", "ci", "--group", "prod"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Shell { grant: Some(g), group } } if g == "ci" && group == &["prod"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["agent", "submit", "--session", "abc", "make", "test"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.session.as_deref() == Some("abc") && a.terminal == "make" && a.text == ["test"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["agent", "watch", "abc"]);
+        assert!(
+            matches!(&cli.command, Command::Agent { command: Agent::Watch { session } } if session == "abc"),
             "{cli:?}"
         );
         let cli = parse(&["agent", "run", "--wait", "2", "abc", "--", "ls", "-l"]);

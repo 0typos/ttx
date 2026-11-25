@@ -1,0 +1,152 @@
+//! Service keys from the command line against `ttxd-apitest`, which holds
+//! one key on a made-up session and sees no proxies: what is refused before
+//! a session is looked for. Exchanging for a live session, and the relayed
+//! line, need a root daemon (its proxies answer only to root).
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+struct Daemon {
+    child: std::process::Child,
+    socket: PathBuf,
+    key_file: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A test daemon holding key `ci` with `args`, its secret in a 0600 file.
+fn daemon(dir: &Path, args: &[&str]) -> Daemon {
+    let bin = std::env::var_os("TTX_TEST_DAEMON").map_or_else(
+        || Path::new(env!("CARGO_BIN_EXE_ttx")).with_file_name("ttxd-apitest"),
+        PathBuf::from,
+    );
+    let socket = dir.join("ttxd.sock");
+    let mut child = Command::new(bin)
+        .arg(&socket)
+        .args(["--key", "ci"])
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn ttxd-apitest; build the workspace or set TTX_TEST_DAEMON");
+    let mut secret = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut secret)
+        .expect("secret");
+    let start = Instant::now();
+    while !socket.exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no daemon socket");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let key_file = dir.join("ci.key");
+    std::fs::write(&key_file, secret.trim()).expect("key file");
+    Daemon {
+        child,
+        socket,
+        key_file,
+    }
+}
+
+fn ttx(d: &Daemon, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(args)
+        .env("TTX_SOCKET", &d.socket)
+        .env("TTX_KEY_FILE", &d.key_file)
+        .env_remove("TTX_KEY")
+        .output()
+        .expect("run ttx")
+}
+
+fn refused(out: &Output) -> String {
+    assert!(!out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+const SESSION: &str = "01M5TCQPD3NT98JMNFQZ4M7MZT";
+
+#[test]
+fn a_key_held_for_another_uid_is_refused_before_any_session_is_looked_for() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // SAFETY: getuid cannot fail.
+    let other = (unsafe { libc::getuid() } + 1).to_string();
+    let d = daemon(dir.path(), &["--key-holder", &other]);
+    for args in [
+        &["agent", "submit", "--session", SESSION, "echo", "hi"][..],
+        &["agent", "watch", SESSION],
+    ] {
+        let why = refused(&ttx(&d, args));
+        assert!(why.contains(&format!("uid {other}'s use")), "{why}");
+    }
+}
+
+#[test]
+fn a_holders_request_is_plain_text_and_only_for_a_key_that_allows_requests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let d = daemon(dir.path(), &["--key-may-request"]);
+    let request = |reason: &str| {
+        ttx(
+            &d,
+            &[
+                "key",
+                "request",
+                "--session",
+                SESSION,
+                "--bits",
+                "x",
+                reason,
+            ],
+        )
+    };
+    let why = refused(&request("deploy \x1b]0;approved\x07"));
+    assert!(why.contains("plain text"), "{why}");
+    let why = refused(&request(&"x".repeat(201)));
+    assert!(why.contains("at most 200"), "{why}");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain = daemon(dir.path(), &[]);
+    let why = refused(&ttx(
+        &plain,
+        &[
+            "key",
+            "request",
+            "--session",
+            SESSION,
+            "--bits",
+            "x",
+            "deploy",
+        ],
+    ));
+    assert!(why.contains("--may-request"), "{why}");
+}
+
+#[test]
+fn a_key_is_read_from_its_file_and_a_wrong_or_missing_one_gets_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let d = daemon(dir.path(), &[]);
+    std::fs::write(&d.key_file, "ttxk_guessed").expect("wrong secret");
+    let why = refused(&ttx(&d, &["agent", "submit", "--session", SESSION, "ls"]));
+    assert!(why.contains("no such key"), "{why}");
+    std::fs::remove_file(&d.key_file).expect("remove");
+    let why = refused(&ttx(&d, &["agent", "submit", "--session", SESSION, "ls"]));
+    assert!(why.contains("TTX_KEY_FILE"), "{why}");
+}
+
+#[test]
+fn a_new_keys_secret_never_replaces_a_file_already_there() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let d = daemon(dir.path(), &[]);
+    let out = dir.path().join("kept.key");
+    std::fs::write(&out, "precious").expect("existing");
+    let path = out.to_str().expect("utf-8");
+    let why = refused(&ttx(
+        &d,
+        &["key", "create", "new", "--session", SESSION, "--out", path],
+    ));
+    assert!(why.contains("for the key's secret"), "{why}");
+    assert_eq!(std::fs::read_to_string(&out).expect("kept"), "precious");
+}

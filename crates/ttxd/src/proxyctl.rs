@@ -23,6 +23,33 @@ pub fn recording_id(pid: u32, op: u8) -> Option<ttx_id::Id> {
     request(pid, op, 0).map(ttx_id::Id::from_bytes)
 }
 
+/// What the proxy `pid` says of its session (`SESSION_INFO`): its
+/// recording id, whether an agent owns it, and the groups it was started
+/// in (names that are not a group's are dropped).
+pub fn session_info(pid: u32) -> Option<(ttx_id::Id, bool, Vec<String>)> {
+    let mut s = open_verified(pid)?;
+    s.write_all(&[ttx_api::proxy::SESSION_INFO, 0, 0, 0, 0])
+        .ok()?;
+    let mut head = [0u8; 19];
+    fill(&s, pid, &mut head)?;
+    let len = usize::from(u16::from_le_bytes([head[17], head[18]]));
+    // Eight groups of 32 and their commas.
+    if len > 512 {
+        return None;
+    }
+    let mut groups = vec![0u8; len];
+    fill(&s, pid, &mut groups)?;
+    let groups = std::str::from_utf8(&groups)
+        .ok()?
+        .split(',')
+        .filter(|g| ttx_api::group_name(g))
+        .take(ttx_api::MAX_GROUPS)
+        .map(str::to_owned)
+        .collect();
+    let id = ttx_id::Id::from_bytes(head[..16].try_into().ok()?);
+    Some((id, head[16] == 1, groups))
+}
+
 /// Hold a nonblocking socket which closes as soon as the recorded terminal ends.
 pub fn history_lease(pid: u32) -> Option<(ttx_id::Id, UnixStream)> {
     let mut socket = open_verified(pid)?;

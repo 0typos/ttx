@@ -421,7 +421,9 @@ impl Queue {
     fn grant(&mut self, i: usize, now: bool) -> Option<Result<String, String>> {
         let token = self.conns[i].request.as_ref()?.0.grant.clone();
         let bit = bit_for(&self.conns[i].request.as_ref()?.0);
-        if self.conns[i].vouched {
+        // A line the daemon relays for a service key's holder carries its
+        // grant, and is checked like any other client's.
+        if self.conns[i].vouched && token.is_empty() {
             // The daemon vouches for keys alone: never a line run for a
             // principal it named, never an argv.
             return Some(if bit == 'w' {
@@ -636,7 +638,8 @@ impl Drop for Queue {
 
 /// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its
 /// first process, `__private`), `ttx
-/// grant ...`, `ttx agent shell --grant` (it issues a grant), `ttx store delete` and
+/// grant ...`, `ttx key ...`, `ttx shell group ...`, `ttx agent shell --grant` (it issues a
+/// grant), `ttx store delete` and
 /// `prune`, and their old top-level names, however
 /// the line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
@@ -647,9 +650,10 @@ fn is_privacy_command(text: &str) -> bool {
         prog == "ttx"
             && match w[1] {
                 "untrack" | "track" | "pause" | "resume" | "private" | "__private" | "grant"
-                | "revoke" | "delete" | "lock" | "unlock" => true,
+                | "revoke" | "delete" | "lock" | "unlock" | "key" => true,
                 "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
                 "store" => matches!(then, Some("delete" | "prune")),
+                "shell" => then == Some("group"),
                 "agent" => {
                     then == Some("shell")
                         && words[at + 3..].iter().any(|w| w.starts_with("--grant"))
@@ -801,6 +805,9 @@ mod tests {
             "ttx grant unlock --proxy 1",
             "ttx agent shell --grant ci",
             "/usr/bin/ttx agent shell --grant=ci",
+            "ttx key create ci --session x",
+            "ttx key approve 01M5TCQPD3NT98JMNFQZ4M7MZT",
+            "ttx shell group add build deploy",
         ] {
             assert!(is_privacy_command(t), "{t}");
         }
@@ -809,6 +816,7 @@ mod tests {
             "echo ttx",
             "cargo test untrack",
             "ttx capture level",
+            "ttx shell list",
             "ttx store status",
             "ttx store status --json",
             "ttx capture",
@@ -861,6 +869,62 @@ mod tests {
         assert!("ls\u{202e}".chars().any(deceptive));
         assert!("a\u{2028}b".chars().any(deceptive));
         assert!(!"ls -l ü".chars().any(deceptive));
+    }
+
+    #[test]
+    fn every_character_the_queue_refuses_a_key_request_reason_refuses_too() {
+        // ttxd checks a key request's reason with `ttx_api::hidden`, which
+        // must refuse at least what a submitted line may not hold.
+        let refused = (0..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|&c| deceptive(c));
+        for c in refused {
+            assert!(ttx_api::hidden(c), "{:?}", c);
+        }
+    }
+
+    #[test]
+    fn a_relayed_line_with_a_grant_is_checked_as_any_clients_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut q = Queue::open(
+            &dir.path().join("q.sock"),
+            std::sync::Arc::new(Stub(u64::MAX)),
+        )
+        .expect("open");
+        let mut line = Line::default();
+        line.output(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        let mut answer = |line: &mut Line, grant: &str| {
+            let (mut ours, theirs) = UnixStream::pair().expect("pair");
+            theirs.set_nonblocking(true).expect("nonblocking");
+            q.admit(theirs);
+            let msg = Submit {
+                text: "make test".into(),
+                grant: grant.into(),
+                // The daemon cannot name the principal of a relayed line.
+                principal: "root pid 7 (ttx)".into(),
+                wait_ms: 5000,
+                ..Submit::default()
+            }
+            .encode_to_vec();
+            ours.write_all(&u32::try_from(msg.len()).expect("len").to_le_bytes())
+                .expect("write");
+            ours.write_all(&msg).expect("write");
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if let Some(inj) = q.service(line, false, || None) {
+                    return Ok(inj.principal);
+                }
+                if let Some(why) = q.take_refusals().pop() {
+                    return Err(why);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the queue never answered");
+        };
+        assert_eq!(answer(&mut line, "good"), Ok("uid1/agent".into()));
+        line.output(b"\x1b]133;C\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        let refused = answer(&mut line, "stolen").expect_err("a bad grant");
+        assert!(refused.contains("no such grant"), "{refused}");
     }
 
     struct Stub(u64);

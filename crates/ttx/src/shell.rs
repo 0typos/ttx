@@ -1583,9 +1583,14 @@ fn argv(command: &[String]) -> anyhow::Result<Vec<CString>> {
 pub(crate) fn env(id: Id) -> anyhow::Result<Vec<CString>> {
     let mut out = Vec::new();
     for (k, v) in std::env::vars_os() {
-        // The grant is a bearer secret: the shell and its children never
-        // inherit it.
-        if k == "TTX_TERMINAL" || k == "TTX_GRANT" {
+        // A grant or a service key is a bearer secret: the shell and its
+        // children never inherit it. Nor a session's groups: a nested
+        // `ttx shell` joins none unless it is told to.
+        if k == "TTX_TERMINAL"
+            || k == "TTX_GRANT"
+            || k == "TTX_KEY"
+            || k == ttx_api::proxy::GROUPS_ENV
+        {
             continue;
         }
         let mut kv = k.as_bytes().to_vec();
