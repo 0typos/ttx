@@ -7,7 +7,7 @@
 //! - `a <pid>`: attest. 1 when `pid` is in the owned terminal's foreground
 //!   and the terminal's most recent input came from the keyboard, so a
 //!   privileged `ttx` command it runs was typed by the human; 0 otherwise
-//!   (a queued line, an agent's `ttx agent run`, a background job).
+//!   (a queued line, an agent's `ttx exec --session`, a background job).
 //! - `p 0` / `r 0`: the daemon untracked or re-tracked this terminal; the
 //!   proxy stops or resumes its own spool and marks the change in it.
 //! - `o 0`: subscribe to framed live output after a positive reply.
@@ -41,7 +41,7 @@ pub struct Control {
     /// Why typed input is not taken now, or empty when it is.
     no_input: Mutex<&'static str>,
     finished: AtomicBool,
-    /// A `ttx agent shell`'s.
+    /// A `ttx shell --agent`'s.
     agent: bool,
     /// The groups the session was started in, comma-separated.
     groups: String,
@@ -74,7 +74,7 @@ impl Control {
         })
     }
 
-    /// The session is a `ttx agent shell`'s: said to the daemon, as a service
+    /// The session is a `ttx shell --agent`'s: said to the daemon, as a service
     /// key following a group covers such a session when it starts in it.
     #[must_use]
     pub fn for_agent(mut self) -> Self {

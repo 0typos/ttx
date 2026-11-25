@@ -15,6 +15,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -369,7 +370,7 @@ impl Queue {
             {
                 self.refuse(
                     i,
-                    "an agent-owned terminal executes argv: use `ttx agent run`",
+                    "an agent-owned terminal executes argv: use `ttx exec --session`",
                 );
                 return None;
             }
@@ -636,12 +637,28 @@ impl Drop for Queue {
     }
 }
 
-/// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its
-/// first process, `__private`), `ttx token ...` (and the older `ttx grant ...`, should an
-/// older ttx be installed), `ttx key ...`, `ttx shell group ...`, `ttx agent shell --token`
-/// (it issues a token; `--grant` of an older ttx too), `ttx store delete` and
-/// `prune`, and their old top-level names, however
-/// the line starts the program (a path, `command`, `exec`, an env assignment).
+/// `ttx shell`'s options and their values: from `--` or the first other word on,
+/// the words are a command's.
+fn shell_options<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut value = false;
+    rest.iter()
+        .copied()
+        .take_while(|word| {
+            let was = mem::replace(
+                &mut value,
+                matches!(*word, "--group" | "--token" | "--grant" | "--name"),
+            );
+            was || (word.starts_with('-') && *word != "--")
+        })
+        .collect()
+}
+
+/// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its first
+/// process, `__private`), `ttx token ...` (and the older `ttx grant ...`, should an
+/// older ttx be installed), `ttx key ...`, `ttx shell group ...`, `ttx shell --agent
+/// --token` (it issues a token; the older `ttx agent shell --token`, and `--grant`,
+/// too), `ttx store delete` and `prune`, and their old top-level names, however the
+/// line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
     words.windows(2).enumerate().any(|(at, w)| {
@@ -653,7 +670,15 @@ fn is_privacy_command(text: &str) -> bool {
                 | "grant" | "revoke" | "delete" | "lock" | "unlock" | "key" => true,
                 "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
                 "store" => matches!(then, Some("delete" | "prune")),
-                "shell" => then == Some("group"),
+                "shell" => {
+                    then == Some("group") || {
+                        let opts = shell_options(&words[at + 2..]);
+                        opts.contains(&"--agent")
+                            && opts
+                                .iter()
+                                .any(|w| w.starts_with("--token") || w.starts_with("--grant"))
+                    }
+                }
                 "agent" => {
                     then == Some("shell")
                         && words[at + 3..]
@@ -810,6 +835,9 @@ mod tests {
             "ttx agent shell --token ci",
             "/usr/bin/ttx agent shell --token=ci",
             "ttx agent shell --grant ci",
+            "ttx shell --agent --token ci",
+            "/usr/bin/ttx shell --token=ci --group prod --agent",
+            "ttx shell --group prod --token ci --agent",
             "ttx key create ci --session x",
             "ttx key approve 01M5TCQPD3NT98JMNFQZ4M7MZT",
             "ttx shell group add build deploy",
@@ -829,6 +857,12 @@ mod tests {
             "ttx agent shell",
             "ttx agent run abc -- ls --token",
             "ttx agent submit abc ls",
+            "ttx shell --agent",
+            "ttx shell -- prog --agent --token x",
+            "ttx shell prog --agent --token x",
+            "ttx shell --group prod prog --agent --token x",
+            "ttx exec --session abc -- ls --token",
+            "ttx send --raw abc q",
         ] {
             assert!(!is_privacy_command(t), "{t}");
         }
@@ -899,7 +933,7 @@ mod tests {
         ours.write_all(&msg).expect("write");
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
-            // An agent's terminal runs argv only, as `ttx agent shell` serves it.
+            // An agent's terminal runs argv only, as `ttx shell --agent` serves it.
             assert!(q.take_exec(true).is_none(), "nothing runs");
             if let Some(why) = q.take_refusals().pop() {
                 assert!(why.contains("executes argv"), "{why}");

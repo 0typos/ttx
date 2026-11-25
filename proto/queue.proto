@@ -14,7 +14,7 @@ message Submit {
   string principal = 2;
   // How long to wait for a clear line before refusing.
   uint32 wait_ms = 3;
-  // Agent-owned terminals only (`ttx agent shell`): the exact argv to
+  // Agent-owned terminals only (`ttx shell --agent`): the exact argv to
   // execute on the terminal, and its working directory; `text` is unused.
   repeated string argv = 4;
   string cwd = 5;

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::{client, dashboard, export, grant, ingest, key, replay, submit};
+use crate::{client, dashboard, export, grant, ingest, key, replay};
 
 /// Record terminals, and inspect, search and export what ttxd recorded.
 #[derive(Parser, Debug)]
@@ -23,7 +23,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
-    ("Access", &["agent", "token", "key", "send"]),
+    ("Access", &["token", "key", "send"]),
     (
         "Manage",
         &["capture", "rule", "store", "index", "dashboard", "debug"],
@@ -94,8 +94,11 @@ fn long_help(cmd: clap::Command) -> clap::Command {
         .mut_subcommands(long_help)
 }
 
-/// `ttx P help` is `ttx P --help` where P names commands only, even a command that
-/// takes one to run: `ttx shell -- help` runs a program named help.
+/// `ttx P help` is `ttx P --help` where P names commands and switches only, even a
+/// command that takes one to run: `ttx shell -- help` runs a program named help,
+/// `ttx shell --name help` names a session help. Of switches only `--agent`, which
+/// makes `shell` another command, is skipped: `ttx shell --agent help` asks for help,
+/// `ttx shell --fixed help` and `ttx exec --pty help` run a program named help.
 fn help_word(cmd: &clap::Command, args: &mut [std::ffi::OsString]) {
     let Some((last, [_, path @ ..])) = args.split_last_mut() else {
         return;
@@ -105,7 +108,11 @@ fn help_word(cmd: &clap::Command, args: &mut [std::ffi::OsString]) {
     }
     let mut at = cmd;
     for word in path.iter() {
-        match word.to_str().and_then(|w| at.find_subcommand(w)) {
+        let Some(word) = word.to_str() else { return };
+        if word == "--agent" && at.get_arguments().any(|a| a.get_long() == Some("agent")) {
+            continue;
+        }
+        match at.find_subcommand(word) {
             Some(sub) => at = sub,
             None => return,
         }
@@ -143,13 +150,28 @@ pub enum Command {
         /// Start it in a group, for service keys (repeatable): a-z 0-9 . _ -, up to 32.
         #[arg(long, value_name = "GROUP", value_parser = group)]
         group: Vec<String>,
+        /// An agent-owned terminal: no shell; `ttx exec --session` executes exact argv on it.
+        #[arg(long, conflicts_with_all = ["name", "fixed", "detach", "command"])]
+        agent: bool,
+        /// With --agent: issue the agent's terminal a token under this name.
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "agent",
+            conflicts_with_all = ["name", "fixed", "detach", "command"]
+        )]
+        token: Option<String>,
         /// The command to run instead of your shell.
-        // Not `allow_hyphen_values`: an unknown option, such as the old `--agent`, is
-        // refused rather than run as a program; `--` still passes one through.
+        // Not `allow_hyphen_values`: an unknown option is refused rather than run as a
+        // program; `--` still passes one through.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
     /// Run one command, recorded; print its output and leave with its exit code.
+    ///
+    /// With --session it executes on an agent-owned terminal (`ttx shell --agent`), with
+    /// TTX_TOKEN: that exact argv, one command at a time, recorded as the input that
+    /// started it; 125 if refused, 127 if not found.
     Exec {
         /// Run it on a recorded pty even when stdout is not a terminal.
         #[arg(long, conflicts_with = "no_pty")]
@@ -157,6 +179,16 @@ pub enum Command {
         /// Run it on this process's own stdin, stdout and stderr even at a terminal.
         #[arg(long)]
         no_pty: bool,
+        /// Execute it on this agent-owned session: its name, id or the start of its id.
+        #[arg(long, value_name = "ID|NAME", conflicts_with_all = ["pty", "no_pty"])]
+        session: Option<String>,
+        /// With --session: how long to wait for the terminal to be free, in seconds (0: try
+        /// once; the proxy waits 600 at most).
+        #[arg(long, value_name = "SECS", requires = "session")]
+        wait: Option<f64>,
+        /// With --session: set a variable for the command; the last value of a name wins.
+        #[arg(long, value_name = "NAME=value", requires = "session")]
+        env: Vec<String>,
         /// The command and its arguments.
         // As `shell`'s: an unknown option is refused; `--` passes one through.
         #[arg(required = true, trailing_var_arg = true)]
@@ -200,7 +232,7 @@ pub enum Command {
         #[arg(long)]
         storage: bool,
     },
-    /// Type a line at a session's clear prompt with a token or key, or, as root, keys into a terminal.
+    /// Type a line (token or key) or keys (token) into a session, or, as root, keys into a terminal.
     Send(client::SendArgs),
     /// Search rendered text across every indexed terminal.
     Search(ingest::SearchArgs),
@@ -208,13 +240,6 @@ pub enum Command {
     Browse,
     /// Play a recording in this terminal at its own pace.
     Replay(replay::ReplayArgs),
-    /// Open an agent-owned terminal, and run or type commands on owned ones.
-    #[command(arg_required_else_help = true)]
-    Agent {
-        /// The agent command.
-        #[command(subcommand)]
-        command: Agent,
-    },
     /// Short-lived access to one session: issue, list, revoke, lock (a key gets its own).
     #[command(arg_required_else_help = true)]
     Token {
@@ -312,8 +337,9 @@ impl Command {
             Command::Store {
                 command: Store::Status { .. },
             } => true,
-            // A line goes through the session's own rules, with the holder's token or key.
-            Command::Send(args) => !args.line,
+            // A line or raw keys go through the session's own rules, with the holder's
+            // token or key.
+            Command::Send(args) => !args.line && !args.raw,
             Command::Attach { observed, .. } => *observed,
             Command::Status { storage, .. } => *storage,
             // Showing the level is anyone's; setting it is root's.
@@ -396,30 +422,6 @@ fn group(text: &str) -> Result<String, String> {
     } else {
         Err("a group is 1 to 32 of a-z 0-9 . _ -".into())
     }
-}
-
-/// The agent commands.
-#[derive(Subcommand, Debug)]
-pub enum Agent {
-    /// An agent-owned terminal: no shell; `ttx agent run` executes exact argv on it.
-    Shell {
-        /// Issue the agent's terminal a token under this name.
-        #[arg(long, value_name = "NAME")]
-        token: Option<String>,
-        /// Start it in a group, for service keys (repeatable).
-        #[arg(long, value_name = "GROUP", value_parser = group)]
-        group: Vec<String>,
-    },
-    /// Execute an exact argv on an agent-owned terminal and leave with its exit code.
-    Run(submit::RunArgs),
-    /// Type a line into an owned terminal when its prompt is clear.
-    Submit(submit::SubmitArgs),
-    /// With a service key (TTX_KEY_FILE or TTX_KEY): follow a session's output as it runs.
-    Watch {
-        /// The session's id; its name or the start of its id where it is yours to see.
-        #[arg(value_name = "ID|NAME")]
-        session: String,
-    },
 }
 
 /// The token commands.
@@ -636,7 +638,16 @@ mod tests {
         }
         walk(&Cli::grouped(), &mut Vec::new());
         // Only a command's own words before `help`: a query, a value, or after `--`, it is not.
-        for line in [&["shell", "--", "help"][..], &["exec", "ls", "help"]] {
+        for line in [
+            &["shell", "--", "help"][..],
+            &["exec", "ls", "help"],
+            &["shell", "--name", "help"],
+            &["shell", "--fixed", "help"],
+            &["shell", "--detach", "help"],
+            &["shell", "-d", "help"],
+            &["exec", "--pty", "help"],
+            &["exec", "--no-pty", "help"],
+        ] {
             let mut args: Vec<std::ffi::OsString> = std::iter::once("ttx")
                 .chain(line.iter().copied())
                 .map(Into::into)
@@ -644,6 +655,11 @@ mod tests {
             help_word(&Cli::grouped(), &mut args);
             assert_eq!(args.last().unwrap(), "help", "{line:?}");
         }
+        // `--agent` makes `shell` another command: `help` after it asks for help.
+        assert_eq!(
+            help(&["shell", "--agent", "help"]),
+            help(&["shell", "--agent", "--help"])
+        );
         // A child's arguments are data, `--help` among them.
         let relay = Cli::grouped().try_get_matches_from(["ttx", "__root-relay", "--help"]);
         assert!(relay.is_ok(), "{relay:?}");
@@ -680,8 +696,13 @@ mod tests {
             &["run", "abc", "--", "true"],
             &["submit", "abc", "ls"],
             &["notify"],
-            &["shell", "--agent"],
             &["shell", "--grant", "a", "--agent"],
+            // The `agent` group: `shell --agent`, `exec --session`, `send --line|--raw`
+            // and `attach --view` took its place.
+            &["agent", "shell"],
+            &["agent", "run", "abc", "--", "true"],
+            &["agent", "submit", "abc", "ls"],
+            &["agent", "watch", "abc"],
             &["tree"],
         ] {
             let args = std::iter::once("ttx").chain(line.iter().copied());
@@ -691,15 +712,7 @@ mod tests {
 
     #[test]
     fn a_bare_group_shows_its_help() {
-        for group in [
-            "agent",
-            "token",
-            "capture",
-            "store",
-            "index",
-            "dashboard",
-            "debug",
-        ] {
+        for group in ["token", "capture", "store", "index", "dashboard", "debug"] {
             let error = Cli::try_parse_from(["ttx", group]).expect_err("help, not a command");
             assert_eq!(
                 error.kind(),
@@ -841,7 +854,6 @@ mod tests {
             &["shell", "--group", "Prod"][..],
             &["shell", "--group", ""],
             &["shell", "--group", "a,b"],
-            &["agent", "submit", "--session", "abc", "--raw", "q"],
             &["key", "create", "ci", "--expires", "0"],
             &["key", "extend", "ci"],
             &["key", "extend", "ci", "--expires", "0"],
@@ -852,43 +864,77 @@ mod tests {
     }
 
     #[test]
-    fn agent_commands_and_notify_parse_under_their_groups() {
-        let cli = parse(&["agent", "shell", "--token", "ci", "--group", "prod"]);
+    fn agent_forms_and_notify_parse_where_they_live() {
+        let cli = parse(&["shell", "--agent", "--token", "ci", "--group", "prod"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Shell { token: Some(g), group } } if g == "ci" && group == &["prod"]),
+            matches!(&cli.command, Command::Shell { session: None, agent: true, token: Some(t), group, command, .. }
+                if t == "ci" && group == &["prod"] && command.is_empty()),
             "{cli:?}"
         );
-        let cli = parse(&["agent", "submit", "--session", "abc", "make", "test"]);
+        let cli = parse(&["shell", "--agent"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.session.as_deref() == Some("abc") && a.split().ok() == Some((None, &["make".to_owned(), "test".to_owned()][..]))),
+            matches!(
+                &cli.command,
+                Command::Shell {
+                    agent: true,
+                    token: None,
+                    ..
+                }
+            ),
             "{cli:?}"
         );
-        // With --session the line is all there is, and `--` lets it start with '-'.
-        let cli = parse(&["agent", "submit", "--session", "abc", "--", "-n", "x"]);
+        let cli = parse(&[
+            "exec",
+            "--session",
+            "abc",
+            "--wait",
+            "2",
+            "--env",
+            "A=1",
+            "--",
+            "ls",
+            "-l",
+        ]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.split().ok() == Some((None, &["-n".to_owned(), "x".to_owned()][..]))),
+            matches!(&cli.command, Command::Exec { session: Some(s), wait: Some(w), env, command, pty: false, no_pty: false }
+                if s == "abc" && *w == 2.0 && env == &["A=1"] && command == &["ls", "-l"]),
             "{cli:?}"
         );
-        let cli = parse(&["agent", "submit", "abc"]);
+        let cli = parse(&["exec", "--session", "abc", "--", "--odd"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.split().is_err()),
-            "a terminal and no line: {cli:?}"
-        );
-        let cli = parse(&["agent", "watch", "abc"]);
-        assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Watch { session } } if session == "abc"),
+            matches!(&cli.command, Command::Exec { session: Some(_), command, .. } if command == &["--odd"]),
             "{cli:?}"
         );
-        let cli = parse(&["agent", "run", "--wait", "2", "abc", "--", "ls", "-l"]);
+        let cli = parse(&["exec", "ls"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Run(a) } if a.terminal == "abc" && a.argv == ["ls", "-l"]),
+            matches!(&cli.command, Command::Exec { session: None, wait: None, env, .. } if env.is_empty()),
             "{cli:?}"
         );
-        let cli = parse(&["agent", "submit", "--raw", "abc", "q"]);
+        let cli = parse(&["send", "--raw", "abc", "q\\r"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Submit(a) } if a.raw && a.split().ok() == Some((Some("abc"), &["q".to_owned()][..]))),
+            matches!(&cli.command, Command::Send(a) if a.raw && !a.line && a.words == ["abc", "q\\r"]),
             "{cli:?}"
         );
+        for line in [
+            &["shell", "--token", "a"][..],
+            &["shell", "--agent", "--fixed"],
+            &["shell", "--agent", "-d"],
+            &["shell", "--agent", "--name", "x"],
+            &["shell", "--token", "a", "--", "true"],
+            &["shell", "--token", "a", "list"],
+            &["shell", "--agent", "--", "sh"],
+            &["shell", "--agent", "sh"],
+            &["exec", "--session", "abc", "--pty", "--", "true"],
+            &["exec", "--session", "abc", "--no-pty", "--", "true"],
+            &["exec", "--wait", "1", "true"],
+            &["exec", "--env", "A=1", "true"],
+            &["exec", "--session", "abc"],
+            &["send", "--raw", "--line", "abc", "q"],
+            &["send", "--raw", "--wrap", "abc"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
         let cli = parse(&["capture", "notify"]);
         assert!(
             matches!(
@@ -1040,13 +1086,13 @@ mod tests {
     fn exec_takes_a_mode_and_passes_its_command_through() {
         let cli = parse(&["exec", "--no-pty", "sh", "-c", "exit 3", "--pty"]);
         assert!(
-            matches!(&cli.command, Command::Exec { pty: false, no_pty: true, command }
+            matches!(&cli.command, Command::Exec { pty: false, no_pty: true, session: None, command, .. }
                 if command == &["sh", "-c", "exit 3", "--pty"]),
             "{cli:?}"
         );
         let cli = parse(&["exec", "--pty", "--", "--odd"]);
         assert!(
-            matches!(&cli.command, Command::Exec { pty: true, no_pty: false, command } if command == &["--odd"]),
+            matches!(&cli.command, Command::Exec { pty: true, no_pty: false, session: None, command, .. } if command == &["--odd"]),
             "{cli:?}"
         );
         for line in [
@@ -1177,9 +1223,10 @@ mod tests {
             &["capture", "pause"],
             &["capture", "resume"],
             &["capture", "notify"],
-            &["agent", "shell", "--token", "a"],
-            &["agent", "run", "abc", "--", "true"],
-            &["agent", "submit", "abc", "ls"],
+            &["shell", "--agent", "--token", "a"],
+            &["exec", "--session", "abc", "--", "true"],
+            &["send", "--raw", "abc", "q"],
+            &["send", "--raw", "--wait", "1", "abc", "q"],
             &["send", "--line", "build", "make", "test"],
             &["attach", "--view", "build"],
             &["token", "unlock", "--proxy", "1"],
@@ -1204,6 +1251,22 @@ mod tests {
             matches!(&cli.command, Command::Send(a) if a.wait.is_none() && a.words == ["pts1", "--wait", "3", "x"]),
             "{cli:?}"
         );
+        // --raw refuses it as --line does, before any credential or session is looked for.
+        for words in [
+            &["build", "--wait", "3", "x"][..],
+            &["build", "--help"],
+            &["build", "-h"],
+            &["-x", "q"],
+            &["build"],
+            &["build", "--"],
+        ] {
+            let line = [&["ttx", "send", "--raw"][..], words].concat();
+            let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
+                panic!("not send");
+            };
+            let why = client::send(args).expect_err("refused").to_string();
+            assert!(why.starts_with("usage: ttx send --raw"), "{words:?}: {why}");
+        }
     }
     #[test]
     fn replay_takes_the_selectors_search_prints_and_its_pace() {

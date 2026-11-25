@@ -21,10 +21,10 @@ impl Drop for Daemon {
 }
 
 pub fn daemon(dir: &Path, name: &str) -> Daemon {
-    daemon_for(dir, name, 3600)
+    daemon_for(dir, name, 3600, "rx")
 }
 
-pub fn daemon_for(dir: &Path, name: &str, ttl_secs: u32) -> Daemon {
+pub fn daemon_for(dir: &Path, name: &str, ttl_secs: u32, bits: &str) -> Daemon {
     let bin = std::env::var_os("TTX_TEST_DAEMON").map_or_else(
         || Path::new(env!("CARGO_BIN_EXE_ttx")).with_file_name("ttxd-apitest"),
         PathBuf::from,
@@ -32,7 +32,14 @@ pub fn daemon_for(dir: &Path, name: &str, ttl_secs: u32) -> Daemon {
     let socket = dir.join("ttxd.sock");
     let child = Command::new(bin)
         .arg(&socket)
-        .args(["--grant", name, "--ttl", &ttl_secs.to_string()])
+        .args([
+            "--grant",
+            name,
+            "--ttl",
+            &ttl_secs.to_string(),
+            "--bits",
+            bits,
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn ttxd-apitest; build the workspace or set TTX_TEST_DAEMON");

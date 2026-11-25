@@ -453,7 +453,7 @@ pub mod proxy {
     /// `Reply` once the proxy has typed or refused it by its own rules.
     pub const INJECT: u8 = b'k';
     /// What the session says of itself, for service keys: its 16-byte
-    /// recording id, one byte (1 for a `ttx agent shell`), a little-endian
+    /// recording id, one byte (1 for a `ttx shell --agent`), a little-endian
     /// u16 length, and the groups it was started in (`ttx shell --group`),
     /// comma-separated. An unrecorded or ended terminal closes the
     /// connection without an answer.

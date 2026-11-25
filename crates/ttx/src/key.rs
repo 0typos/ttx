@@ -1,8 +1,8 @@
 //! Service keys from the command line (docs/operator.md, "Service keys and
 //! session groups"): the owner makes, widens and revokes them and decides
 //! requests, typed at their own `ttx shell` (or root, naming the owner);
-//! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx agent submit --session`
-//! and `ttx agent watch` exchange it for a token on the session they name.
+//! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx send --line`
+//! and `ttx attach --view` exchange it for a token on the session they name.
 //!
 //!   ttx key create NAME [--session S[:bits]]... [--group G[:bits]]... [--follow]
 //!       [--bits x] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
@@ -395,7 +395,7 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)
     Ok(Some((session, g.token)))
 }
 
-/// `ttx agent submit --session S`: the daemon exchanges the key (or uses
+/// `ttx send --line S`: the daemon exchanges the key (or uses
 /// again the grant it last did there) and hands the line to the session's
 /// proxy, which checks the grant and the line as from any client. No token
 /// reaches this process.

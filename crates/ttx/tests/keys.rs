@@ -77,9 +77,7 @@ fn a_key_held_for_another_uid_is_refused_before_any_session_is_looked_for() {
     let other = (unsafe { libc::getuid() } + 1).to_string();
     let d = daemon(dir.path(), &["--key-holder", &other]);
     for args in [
-        &["agent", "submit", "--session", SESSION, "echo", "hi"][..],
-        &["agent", "watch", SESSION],
-        &["send", "--line", SESSION, "echo", "hi"],
+        &["send", "--line", SESSION, "echo", "hi"][..],
         &["attach", "--view", SESSION],
     ] {
         let why = refused(&ttx(&d, args));
@@ -131,10 +129,10 @@ fn a_key_is_read_from_its_file_and_a_wrong_or_missing_one_gets_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let d = daemon(dir.path(), &[]);
     std::fs::write(&d.key_file, "ttxk_guessed").expect("wrong secret");
-    let why = refused(&ttx(&d, &["agent", "submit", "--session", SESSION, "ls"]));
+    let why = refused(&ttx(&d, &["send", "--line", SESSION, "ls"]));
     assert!(why.contains("no such key"), "{why}");
     std::fs::remove_file(&d.key_file).expect("remove");
-    let why = refused(&ttx(&d, &["agent", "submit", "--session", SESSION, "ls"]));
+    let why = refused(&ttx(&d, &["send", "--line", SESSION, "ls"]));
     assert!(why.contains("TTX_KEY_FILE"), "{why}");
 }
 
@@ -154,11 +152,11 @@ fn a_new_keys_secret_never_replaces_a_file_already_there() {
 }
 
 #[test]
-fn a_line_is_refused_before_it_could_be_typed_wrong_or_without_a_credential() {
-    let send = |args: &[&str], key: bool| {
+fn a_line_or_keys_are_refused_before_they_could_be_typed_wrong_or_without_a_credential() {
+    let send_as = |mode: &str, args: &[&str], key: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
         command
-            .args(["send", "--line"])
+            .args(["send", mode])
             .args(args)
             .env("TTX_SOCKET", "/nonexistent/ttxd.sock")
             .env_remove("TTX_KEY")
@@ -177,9 +175,14 @@ fn a_line_is_refused_before_it_could_be_typed_wrong_or_without_a_credential() {
         &["build", "-h"],
         &["-x", "ls"],
     ] {
-        let why = refused(&send(args, true));
+        let why = refused(&send_as("--line", args, true));
         assert!(why.contains("usage: ttx send --line"), "{args:?}: {why}");
     }
-    let why = refused(&send(&["build", "make"], false));
+    let why = refused(&send_as("--raw", &["build", "--help"], true));
+    assert!(why.contains("usage: ttx send --raw"), "{why}");
+    let why = refused(&send_as("--line", &["build", "make"], false));
     assert!(why.contains("needs TTX_TOKEN, or a service key"), "{why}");
+    // Keys take a token's w bit: a service key types lines only.
+    let why = refused(&send_as("--raw", &["build", "q"], true));
+    assert!(why.contains("send --raw needs TTX_TOKEN"), "{why}");
 }

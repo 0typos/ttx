@@ -76,7 +76,7 @@ pub(crate) struct Entry {
     #[serde(default)]
     pub terminal: String,
     pub started_unix: u64,
-    /// A `ttx agent shell`.
+    /// A `ttx shell --agent`.
     #[serde(default)]
     pub agent: bool,
     /// A session one attaches to (`ttx attach`) through its socket; then `terminal` is

@@ -518,7 +518,7 @@ fn a_stop_without_force_leaves_a_command_that_ignores_the_hangup_running() {
 fn an_agent_terminal_is_listed_as_one_and_stopped_by_its_owner() {
     let fixture = tempfile::tempdir().expect("fixture");
     let child = ttx(fixture.path())
-        .args(["agent", "shell"])
+        .args(["shell", "--agent"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

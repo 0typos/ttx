@@ -1,5 +1,5 @@
 //! The owned terminal's submission queue end to end: a bash whose prompt
-//! carries OSC 133 marks runs under `ttx shell`; `ttx send --line` (and `agent submit`) types a line
+//! carries OSC 133 marks runs under `ttx shell`; `ttx send --line` types a line
 //! when the prompt is clear and is refused while another program holds the
 //! foreground; the spool records the injection with its source.
 
@@ -10,17 +10,20 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
 mod common;
 
 fn submit(runtime: &std::path::Path, d: &common::Daemon, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["agent", "submit"])
+        .args(["send", "--line"])
         .args(args)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("TTX_SOCKET", &d.socket)
         .env("TTX_TOKEN", &d.token)
+        .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_KEY")
         .output()
-        .expect("run ttx agent submit")
+        .expect("run ttx send --line")
 }
 
 #[test]
@@ -28,7 +31,8 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let runtime = tmp.path().join("run");
-    let daemon = common::daemon(tmp.path(), "agent-7");
+    // `w` too: `send --raw` types keys with it.
+    let daemon = common::daemon_for(tmp.path(), "agent-7", 3600, "rwx");
     let mut shell = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["shell", "bash", "--norc", "--noprofile", "-i"])
         .env("TTX_SPOOL", &spool)
@@ -81,6 +85,21 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         "{}",
         String::from_utf8_lossy(&typed.stderr)
     );
+    // Raw keys, escapes and all, with the token's `w` bit.
+    let raw = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["send", "--raw", &id, r"echo raw-$((2*3))\r"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_TOKEN", &daemon.token)
+        .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_KEY")
+        .output()
+        .expect("run ttx send --raw");
+    assert!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
     let typed = submit(&runtime, &daemon, &[&id, "sleep 2"]);
     assert!(
         typed.status.success(),
@@ -97,6 +116,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     shell.wait().expect("wait");
     let shown = String::from_utf8_lossy(&reader.join().expect("reader")).into_owned();
     assert!(shown.contains("queued-42"), "{shown}");
+    assert!(shown.contains("raw-6"), "{shown}");
     assert!(!shown.contains("never"), "{shown}");
 
     let dir = spool.join(&id);
@@ -117,13 +137,14 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
             }
         }
     }
-    assert_eq!(queued.len(), 2);
+    assert_eq!(queued.len(), 3);
     assert_eq!(
         queued[0].0,
         common::principal("agent-7"),
         "the grant names the principal"
     );
     assert_eq!(queued[0].1, b"echo queued-$((6*7))\r");
+    assert_eq!(queued[1].1, b"echo raw-$((2*3))\r");
 
     // Indexed, the queued line is a command attributed to its principal.
     let db = tmp.path().join("i.sqlite");

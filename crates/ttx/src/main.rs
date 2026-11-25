@@ -39,9 +39,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use cli::{
-    Agent, Capture, Cli, Command, Dashboard, Debug, Index, Raw, Rule, Session, Store, Token,
-};
+use cli::{Capture, Cli, Command, Dashboard, Debug, Index, Raw, Rule, Session, Store, Token};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -58,7 +56,7 @@ fn main() -> anyhow::Result<()> {
     let starts_terminal = match (word(1), word(2)) {
         // `ttx shell list` and `stop` start nothing.
         (Some("shell"), Some("list" | "stop" | "group")) => false,
-        (Some("shell" | "private" | "__session"), _) | (Some("agent"), Some("shell")) => true,
+        (Some("shell" | "private" | "__session"), _) => true,
         _ => false,
     };
     if starts_terminal && std::env::var_os("TTX_PRIVATE").is_some() {
@@ -106,11 +104,22 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         } => key::join(&session, group),
         Command::Shell {
             session: None,
+            agent: true,
+            token,
+            group,
+            ..
+        } => {
+            start_in(&group);
+            std::process::exit(agent::run(token.as_deref())?)
+        }
+        Command::Shell {
+            session: None,
             name,
             fixed,
             detach,
             group,
             command,
+            ..
         } => {
             start_in(&group);
             // SAFETY: isatty only queries the descriptors.
@@ -130,9 +139,17 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         }
         Command::SessionProxy(Raw { args }) => detach::proxy_main(&args),
         Command::Exec {
+            session: Some(session),
+            wait,
+            env,
+            command,
+            ..
+        } => std::process::exit(submit::run(&session, wait, env, command)?),
+        Command::Exec {
             pty,
             no_pty,
             command,
+            ..
         } => {
             // `ttx exec --pty` runs a proxy too, in no group.
             start_in(&[]);
@@ -159,20 +176,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Search(args) => ingest::search(args),
         Command::Browse => browse::run(),
         Command::Replay(args) => replay::replay(args),
-        Command::Agent { command } => match command {
-            Agent::Shell { token, group } => {
-                start_in(&group);
-                std::process::exit(agent::run(token.as_deref())?)
-            }
-            Agent::Run(args) => std::process::exit(submit::run(args)?),
-            Agent::Submit(args) => submit::submit(args),
-            Agent::Watch { session } => {
-                let (id, token) = key::exchange(&session, "r")?.context(
-                    "`ttx agent watch` exchanges a service key: set TTX_KEY_FILE (or TTX_KEY)",
-                )?;
-                attach::attach_granted(id, token)
-            }
-        },
         Command::Key { command } => key::run(command),
         Command::Token { command } => match command {
             Token::Issue(issue) => grant::grant(issue),

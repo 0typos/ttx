@@ -9,7 +9,7 @@
 //! covers sessions that join later, but only those an agent owns or that
 //! joined by their owner's hand (or root's): a script that starts a
 //! `ttx shell --group` cannot widen a key. A program running as the owner
-//! can start a `ttx agent shell --group`, which is covered for `r` only
+//! can start a `ttx shell --agent --group`, which is covered for `r` only
 //! (never the group's `x`): the key reads what such a program runs, and
 //! that does not rest on the proxy refusing lines.
 //! A join is kept under the uid whose session it is: a proxy of another
@@ -79,7 +79,7 @@ pub struct NewKey {
 #[derive(Clone)]
 pub struct Session {
     pub id: Id,
-    /// A `ttx agent shell`.
+    /// A `ttx shell --agent`.
     pub agent: bool,
     /// The groups the proxy says it was started in.
     pub groups: Vec<String>,

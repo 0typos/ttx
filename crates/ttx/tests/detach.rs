@@ -627,7 +627,7 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
     let runtime = f.dir.path().join("runtime");
     let agent_spool = f.dir.path().join("agent-spool");
     let mut agent = Command::new(env!("CARGO_BIN_EXE_ttx"))
-        .args(["agent", "shell"])
+        .args(["shell", "--agent"])
         .env("TTX_SPOOL", &agent_spool)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &d.socket)
@@ -635,7 +635,7 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("agent shell");
+        .expect("shell --agent");
     let deadline = Instant::now() + Duration::from_secs(5);
     let id = loop {
         let found = std::fs::read_dir(&agent_spool)
@@ -651,8 +651,8 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
     };
     let run = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args([
-            "agent",
-            "run",
+            "exec",
+            "--session",
             &id,
             "--",
             env!("CARGO_BIN_EXE_ttx"),
@@ -664,7 +664,7 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
         .env("XDG_RUNTIME_DIR", &runtime)
         .stdout(Stdio::piped())
         .spawn()
-        .expect("agent run");
+        .expect("exec --session");
     let deadline = Instant::now() + Duration::from_secs(5);
     while f.row("human").is_none_or(|r| r["viewers"] != 1) {
         assert!(

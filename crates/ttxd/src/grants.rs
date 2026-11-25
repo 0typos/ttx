@@ -286,12 +286,14 @@ impl Grants {
     }
 
     /// A grant any proxy of `owner_uid` may check: for a test server with
-    /// no proxies to name.
+    /// no proxies to name. `bits`: the grant's bits (the apitest server's `--bits`,
+    /// default rx).
     #[allow(dead_code, reason = "used by ttxd-apitest, not ttxd")]
     pub fn issue_for_tests(
         &mut self,
         owner_uid: u32,
         name: &str,
+        bits: &str,
         ttl_secs: u32,
         now_unix_ns: u64,
     ) -> Result<(Grant, String), String> {
@@ -299,7 +301,7 @@ impl Grants {
         self.issue_inner(
             owner_uid,
             name,
-            "rx",
+            bits,
             ttl_secs,
             any,
             true,

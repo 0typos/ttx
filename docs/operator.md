@@ -552,7 +552,7 @@ one label from the first time a signed-in dashboard lists the running
 session; a shell that ran with no dashboard open keeps them apart.
 
 `ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
-`ttx agent shell`s: name, recording id, kind, the terminal typing into it (for
+`ttx shell --agent`s: name, recording id, kind, the terminal typing into it (for
 one that stays with its terminal, the one it was started on), the shell's pid,
 when it started, its last output (to the second), its state (`attached` or
 `detached` for a detachable session, `attached (fixed)` for one that stays with
@@ -575,8 +575,9 @@ with CAP_KILL may stop any of them: the owner is the file's, and a session
 counts only while its proxy runs as that owner.
 
 Every command that takes a running session (`ttx attach`, `ttx shell stop`,
-`ttx shell group add`, `ttx token issue --session`, `ttx agent submit` and
-`watch --session`, `ttx key create`, `add` and `request --session`) names it
+`ttx shell group add`, `ttx token issue --session`, `ttx send --line` and
+`--raw`, `ttx attach --view`, `ttx exec --session`, `ttx key create`, `add`
+and `request --session`) names it
 the same way: by its name, its recording id, or the start of its id, six
 characters at least and in either case, that no other session's id shares.
 A name or a whole id is matched first, so a session's name keeps working
@@ -608,7 +609,7 @@ the shell's pty and records it whether or not a terminal is attached, so:
   terminal: it ends when the terminal closes, and `ttx attach NAME` on it is
   refused (`--view` watches its recording). So do a `ttx shell` on pipes (a
   script), one nested in a terminal another `ttx shell` owns (which relays it,
-  as before), `ttx exec`, and `ttx agent shell`.
+  as before), `ttx exec`, and `ttx shell --agent`.
 - `ttx attach NAME` (or its id) attaches; `ttx attach --view NAME` only
   watches. One terminal types at a time: a new attach takes the keys, and the
   terminal that had them is told and only watches from then on. The pty takes
@@ -625,7 +626,7 @@ the shell's pty and records it whether or not a terminal is attached, so:
   `$XDG_RUNTIME_DIR/ttx/sessions/<id>.sock`, mode 0600, and the proxy checks
   the peer's uid; the socket must be the owner's, not a link). Your attach
   types only when it handed the proxy its own controlling terminal, and not
-  from an agent's terminal (`ttx agent shell`, or a terminal one started, or
+  from an agent's terminal (`ttx shell --agent`, or a terminal one started, or
   under a proxy the registry does not know): an agent types into your session
   through the queue with a token, and its `ttx attach` only watches. What the
   typing terminal sends counts as your keyboard, for `ttx token issue`,
@@ -671,7 +672,7 @@ the shell's pty and records it whether or not a terminal is attached, so:
 
 Root can type into a running `ttx shell` through the daemon:
 `sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,
-and `\e`, `\t`, `\xNN` work as in `ttx agent submit --raw`), one line at a
+and `\e`, `\t`, `\xNN` work as in `ttx send --raw`), one line at a
 time. The shell's own proxy does the typing, by its own rules: it waits
 for the keyboard to be quiet, refuses while the terminal reads a line
 without echo (a `sudo` password; programs that read keys raw, such as a
@@ -707,7 +708,9 @@ shell, and a token issued for it (`ttx token issue`, typed there; or
 `ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
 through the shell's own rules with `ttx send --line SESSION TEXT` (as the
-session's owner: a holder with another uid uses a service key).
+session's owner: a holder with another uid uses a service key), or, with the
+token's `w` bit, send keys with `ttx send --raw SESSION KEYS` (for both, the proxy caps
+`--wait` at ten minutes).
 This reports whether the proxy accepted the line and returns without waiting
 for the command to complete.
 For both `send --line` and `attach --view`, a configured service key takes
@@ -1092,7 +1095,7 @@ ttx key create ci-runner --session build:rx --group ci:x --expires 30d \
 
 `--session S[:bits]` names a running session by id or name and
 `--group G[:bits]` takes the group's running members now, except sessions
-an agent owns (`ttx agent shell --group G`); name one with `--session` to
+an agent owns (`ttx shell --agent --group G`); name one with `--session` to
 have it. Any program running as you could put a session in the group just
 before you make the key, so `ttx key create` and `ttx key add` with
 `--group` first ask the daemon what the groups would take in, change
@@ -1114,10 +1117,10 @@ covered. Bits are `r` (history and live output) and `x` (submit lines).
 Without bits, `--bits` applies (default `x`), and the key keeps it as its
 own. There is no `w`. With
 `--follow`, a group also covers sessions that join it later. That covers
-only `ttx agent shell --group G` sessions and sessions added with
+only `ttx shell --agent --group G` sessions and sessions added with
 `ttx shell group add` by you or root. A plain `ttx shell --group G` started
 later is not covered, because any program running as you could start one.
-A program running as you can also start a `ttx agent shell --group G`, and
+A program running as you can also start a `ttx shell --agent --group G`, and
 that session is covered, but for reading only: the daemon gives a followed
 group's `r` there and never its `x`, whatever bits the group has, and so for
 an agent's session you join to the group by hand. (The
@@ -1209,7 +1212,7 @@ What this protects against, in plain words:
 - **An agent or script running as you** cannot make, widen or approve a
   key, because each of those needs a `ttx` typed at your keyboard. It also
   cannot add a session to a followed group by starting a `ttx shell
-  --group`. It can start a `ttx agent shell --group` that a followed key
+  --group`. It can start a `ttx shell --agent --group` that a followed key
   then covers, but only to read what that program itself runs there.
 - **Another user** cannot join your session to a group: a join counts only
   for the user whose session it is.
@@ -1243,7 +1246,7 @@ no input. Terminal echo can appear in the output. Pausing capture or detecting
 kernel drops ends the stream with an error. After resuming, use `ttx list --tree`
 again before attaching. An observed recording can be followed live by root.
 
-By default `ttx shell`, with or without a command, and `ttx agent shell` keep local spool
+By default `ttx shell`, with or without a command, and `ttx shell --agent` keep local spool
 files anonymous until the daemon saves them. If the daemon is down when a
 command ends, the proxy restores the terminal and waits to finish saving.
 During that wait, Ctrl-C discards the uncommitted data. To save ordinary

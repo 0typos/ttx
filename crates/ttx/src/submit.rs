@@ -1,5 +1,5 @@
-//! `ttx agent submit` and `ttx agent run`: the clients of an owned terminal's
-//! submission queue (`ttx_proxy::queue`).
+//! `ttx send --line`, `ttx send --raw` and `ttx exec --session`: the clients of an
+//! owned terminal's submission queue (`ttx_proxy::queue`).
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -8,71 +8,6 @@ use anyhow::Context;
 use ttx_frame::Message;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_proxy::queue::socket_path;
-
-/// `ttx agent submit`'s arguments.
-#[derive(clap::Args, Debug)]
-pub struct SubmitArgs {
-    /// How long to wait for the prompt to be clear, in seconds.
-    #[arg(long, value_name = "SECS")]
-    pub wait: Option<f64>,
-    /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the token's w bit).
-    #[arg(long)]
-    pub raw: bool,
-    /// With a service key (TTX_KEY_FILE or TTX_KEY): the session to type into, by id (its
-    /// name or the start of its id where it is yours to see); the daemon hands the line
-    /// to it, and no terminal id is given.
-    #[arg(long, value_name = "ID|NAME", conflicts_with = "raw")]
-    pub session: Option<String>,
-    /// The owned terminal's id, then the line to type; with --session, the line alone.
-    /// After `--`, a line may start with '-'.
-    #[arg(
-        required = true,
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        value_name = "TERMINAL LINE"
-    )]
-    pub words: Vec<String>,
-}
-
-impl SubmitArgs {
-    /// The terminal (none with --session) and the line's words.
-    pub fn split(&self) -> anyhow::Result<(Option<&str>, &[String])> {
-        if self.session.is_some() {
-            return Ok((None, &self.words));
-        }
-        match self.words.split_first() {
-            Some((terminal, text)) if !text.is_empty() => Ok((Some(terminal), text)),
-            _ => anyhow::bail!("give the terminal's id, then the line"),
-        }
-    }
-}
-
-/// `ttx agent run`'s arguments.
-#[derive(clap::Args, Debug)]
-pub struct RunArgs {
-    /// How long to wait for the terminal to be free, in seconds.
-    #[arg(long, value_name = "SECS")]
-    pub wait: Option<f64>,
-    /// Set a variable for the command; the last value of a name wins.
-    #[arg(long, value_name = "NAME=value")]
-    pub env: Vec<String>,
-    /// The agent-owned terminal's id.
-    pub terminal: String,
-    /// The exact argv to execute, after `--`.
-    #[arg(last = true, required = true)]
-    pub argv: Vec<String>,
-}
-
-/// `ttx agent submit [--wait SECS] [--raw] <terminal id> <text...>`.
-pub fn submit(args: SubmitArgs) -> anyhow::Result<()> {
-    let (terminal, words) = args.split()?;
-    let Some(terminal) = terminal else {
-        let wait = args.wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
-        let session = args.session.as_deref().unwrap_or_default();
-        return crate::key::submit(session, words.join(" "), wait);
-    };
-    submit_to(terminal, words, args.wait, args.raw)
-}
 
 /// Submit prompt-aware input to a shell by name or id.
 pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
@@ -86,6 +21,16 @@ pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> an
     }
     let terminal = crate::session::id_of(target)?;
     submit_to(&terminal.to_string(), words, wait, false)
+}
+
+/// Send raw keys to a shell by name or id, with TTX_TOKEN's `w` bit.
+pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::client::optional_grant()?.is_some(),
+        "send --raw needs TTX_TOKEN with the w bit; a service key sends lines (--line)"
+    );
+    let terminal = crate::session::id_of(target)?;
+    submit_to(&terminal.to_string(), words, wait, true)
 }
 
 /// Send a line or raw keys through the terminal's queue.
@@ -107,13 +52,18 @@ fn submit_to(terminal: &str, words: &[String], wait: Option<f64>, raw: bool) -> 
     }
 }
 
-/// `ttx agent run [--wait SECS] [--env NAME=value]... <terminal id> -- <argv...>`:
+/// `ttx exec --session S [--wait SECS] [--env NAME=value]... -- <argv...>`:
 /// execute an exact argv on an agent-owned terminal, wait for it, and
 /// leave with its exit code.
-pub fn run(args: RunArgs) -> anyhow::Result<i32> {
-    let mut req = request(args.wait, args.env)?;
-    let terminal = &args.terminal;
-    req.argv = args.argv;
+pub fn run(
+    session: &str,
+    wait: Option<f64>,
+    env: Vec<String>,
+    argv: Vec<String>,
+) -> anyhow::Result<i32> {
+    let mut req = request(wait, env)?;
+    let terminal = &crate::session::id_of(session)?.to_string();
+    req.argv = argv;
     req.cwd = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -134,6 +84,11 @@ pub fn run(args: RunArgs) -> anyhow::Result<i32> {
 /// A queue request with the bearer grant, `wait` seconds (default 10), and
 /// `env` for a run.
 fn request(wait: Option<f64>, env: Vec<String>) -> anyhow::Result<Submit> {
+    // `send` holds its own to 30 s; exec's wait the proxy caps at 600.
+    anyhow::ensure!(
+        wait.is_none_or(|secs| secs >= 0.0),
+        "--wait takes 0 or more seconds"
+    );
     anyhow::ensure!(
         env.iter().all(|v| v.contains('=')),
         "--env takes NAME=value"
@@ -216,29 +171,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_negative_or_nan_wait_is_refused_and_a_long_one_kept() {
+        for secs in [-1.0, f64::NAN] {
+            assert!(request(Some(secs), Vec::new()).is_err(), "{secs}");
+        }
+        for (secs, ms) in [(0.0, 0), (120.0, 120_000)] {
+            assert_eq!(
+                request(Some(secs), Vec::new()).expect("request").wait_ms,
+                ms
+            );
+        }
+    }
+
+    #[test]
     fn raw_and_wait_options_work_in_either_order() {
-        use crate::cli::{Agent, Cli, Command};
+        use crate::cli::{Cli, Command};
         use clap::Parser;
         for order in [["--raw", "--wait", "1.5"], ["--wait", "1.5", "--raw"]] {
-            let line = ["ttx", "agent", "submit"]
+            let line = ["ttx", "send"]
                 .into_iter()
                 .chain(order)
-                .chain(["terminal", "keys"]);
-            let Command::Agent {
-                command: Agent::Submit(args),
-            } = Cli::try_parse_from(line).expect("valid flags").command
+                .chain(["build", "keys"]);
+            let Command::Send(args) = Cli::try_parse_from(line).expect("valid flags").command
             else {
-                panic!("not `ttx agent submit`");
+                panic!("not `ttx send`");
             };
-            assert!(args.raw);
+            assert!(args.raw && !args.line);
             assert_eq!(
                 request(args.wait, Vec::new()).expect("request").wait_ms,
                 1500
             );
-            assert_eq!(
-                args.split().expect("split"),
-                (Some("terminal"), &["keys".to_owned()][..])
-            );
+            assert_eq!(args.words, ["build", "keys"]);
         }
     }
 

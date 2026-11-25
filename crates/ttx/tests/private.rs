@@ -48,7 +48,7 @@ fn no_terminal_is_started_inside_a_private_one() {
         &["shell", "true"][..],
         &["exec", "--pty", "true"],
         &["private", "true"],
-        &["agent", "shell"],
+        &["shell", "--agent"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
             .args(line)

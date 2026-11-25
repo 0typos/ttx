@@ -67,6 +67,12 @@ fn main() -> anyhow::Result<()> {
         .position(|a| a == "--ttl")
         .and_then(|i| args.get(i + 1))
         .map_or(Ok(3600), |t| t.parse())?;
+    // `--bits BITS`: the test grant's bits (default rx).
+    let bits = args
+        .iter()
+        .position(|a| a == "--bits")
+        .and_then(|i| args.get(i + 1))
+        .map_or("rx", String::as_str);
     if let Some(name) = args
         .iter()
         .position(|a| a == "--grant")
@@ -82,6 +88,7 @@ fn main() -> anyhow::Result<()> {
                 // SAFETY: getuid cannot fail.
                 unsafe { libc::getuid() },
                 name,
+                bits,
                 ttl,
                 u64::try_from(now)?,
             )

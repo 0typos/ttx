@@ -2,7 +2,7 @@
 //! outlives the terminal it was started from, and the clients that attach to it.
 //!
 //! The default at a terminal; `ttx shell --fixed`, a `ttx shell` nested in another, one
-//! on pipes, `ttx exec --pty`, `ttx agent shell` and `ttx private` keep their proxy
+//! on pipes, `ttx exec --pty`, `ttx shell --agent` and `ttx private` keep their proxy
 //! in-process.
 //!
 //! While the session is dark (paused, untracked, private) each attached client is told,
