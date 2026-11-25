@@ -26,6 +26,7 @@ mod proxyctl;
 mod receipts;
 mod retention;
 mod retention_policy;
+mod rules;
 mod runs;
 mod server;
 mod settings;
@@ -66,11 +67,15 @@ const STORAGE_RETELL: Duration = Duration::from_secs(600);
 const RETRY_RESUME: Duration = Duration::from_secs(1);
 /// How long a stop keeps draining rings that stay busy.
 const STOP_DRAIN: Duration = Duration::from_secs(5);
+/// How often root's rules' paths are resolved again: an upgrade puts another file at one.
+const RULES_EVERY: Duration = Duration::from_secs(60);
+/// And at most this often when their directories change.
+const RULES_SOONEST: Duration = Duration::from_millis(250);
 
 fn main() -> anyhow::Result<()> {
     let opts = config::Options::from_env()?;
-    if opts.print_only {
-        print!("{}", opts.print());
+    if let Some(annotated) = opts.print_only {
+        print!("{}", opts.print(annotated));
         return Ok(());
     }
     let mut daemon = start(opts)?;
@@ -151,6 +156,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     store.record_commands = level == Level::Pipes;
     store.runs.piped = Some(piped::Piped::new(opts.output_max));
     let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
+    let rules = Arc::new(Mutex::new(rules::Rules::new(opts.rules.clone())));
     store.runs.mutes = Some(Arc::clone(&mutes));
     // Consumed here and rewritten at a clean stop: a run that died may have
     // taken a release off the ring without its frame reaching the disk.
@@ -175,6 +181,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     }
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
+    // Root's rules are in the kernel's table before freshly loaded programs attach.
+    let rule_table = {
+        let mut rules = rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        rules.resolve();
+        rules.kernel()
+    };
     let (mut cap, took_over) = capture(
         opts.pin_dir.as_deref(),
         &data_dir,
@@ -182,7 +196,17 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &live,
         &receipt_file,
         keep_pinned_evidence,
+        &rule_table,
     )?;
+    // A program replaced in the meantime is seen at once, the minute's pass the backstop.
+    let rules_watch = watch_rules(
+        &rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    // And in a taken-over set's, before anything is drained.
+    let mut rules_applied = Err("not yet given to the kernel".to_owned());
+    let rules_warnings = apply_rules(&mut cap, &rules, &mut rules_applied)?;
     let privacy_stopped = cap.privacy_stopped().context("read kernel privacy stop")?;
     if privacy_stopped {
         stop_recording_for_privacy(&mut settings, &mut store, &health);
@@ -265,6 +289,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             health: Arc::clone(&health),
             search: opts.indexer.clone().map(|b| (b, data_dir.clone())),
             mutes: Arc::clone(&mutes),
+            rules: Arc::clone(&rules),
             run_members: store.runs.members(),
             settings: Arc::clone(&settings),
             levels: level_tx,
@@ -358,8 +383,13 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         &mut output_drops,
     )?;
     eprintln!("ttxd: {} terminals to resume", store.bindings());
+    // Terminal rules' processes from before this start: their spans open again.
+    stored(&mut store, |s| {
+        s.reopen_spans(&cap.rule_tasks(), &mut totals)
+    })
+    .context("reopen the spans of held processes")?;
 
-    Ok(Daemon {
+    let mut daemon = Daemon {
         run: Loop {
             cap,
             store,
@@ -399,7 +429,101 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         told_bytes,
         told_meta,
         storage_told: None,
-    })
+        rules,
+        rules_told: Vec::new(),
+        rules_resolved: Instant::now(),
+        rules_applied,
+        rules_watch,
+    };
+    daemon.tell_rules(rules_warnings);
+    Ok(daemon)
+}
+
+/// Resolve root's rules' paths again and give the kernel their files when they changed or are
+/// not applied yet (`applied`: the kernel has the current table, or why not; not yet at start,
+/// so what an earlier start left pinned is replaced). Returns what is wrong, a line each.
+fn apply_rules(
+    cap: &mut Capture,
+    rules: &Mutex<rules::Rules>,
+    applied: &mut Result<(), String>,
+) -> anyhow::Result<rules::Warnings> {
+    let mut rules = rules
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (changed, mut warnings) = rules.resolve();
+    if changed || applied.is_err() {
+        *applied = cap
+            .set_rules(&rules.kernel())
+            .map_err(|e| format!("{:#}", anyhow::Error::from(e)));
+    }
+    // Unapplied, what root's rules keep out would be recorded: recording stops, as it does when
+    // a privacy mark fails.
+    if let Err(why) = applied
+        && !rules.rules.is_empty()
+    {
+        warnings.push(format!(
+            "root's rules cannot be given to the kernel, so host capture stops: {why}. The stop \
+             holds across restarts: correct the rules, stop ttxd, remove the pinned programs \
+             (the pin directory, /sys/fs/bpf/ttx by default; a reboot does too) and start it"
+        ));
+        cap.stop_for_privacy()
+            .context("stop host capture: root's rules cannot be applied")?;
+    }
+    Ok(warnings)
+}
+
+/// An inotify descriptor watching the directories root's rules' files are in, as named and as
+/// their links lead: what is put there, moved there or removed. None where there are no rules
+/// or the kernel will not watch (the minute's pass still resolves them).
+fn watch_rules(rules: &rules::Rules) -> Option<File> {
+    use std::os::fd::FromRawFd;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in rules.paths() {
+        let target = std::fs::canonicalize(path).ok();
+        for dir in [path.parent(), target.as_deref().and_then(Path::parent)]
+            .into_iter()
+            .flatten()
+        {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_owned());
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    // SAFETY: inotify_init1 takes flags and returns a new descriptor or -1.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the descriptor was just made and is owned here alone.
+    let watch = unsafe { File::from_raw_fd(fd) };
+    let mask = libc::IN_CREATE
+        | libc::IN_MOVED_TO
+        | libc::IN_MOVED_FROM
+        | libc::IN_DELETE
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_ATTRIB;
+    for dir in dirs {
+        let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+            continue;
+        };
+        // SAFETY: the descriptor is open and the path a NUL-terminated string.
+        unsafe { libc::inotify_add_watch(watch.as_raw_fd(), name.as_ptr(), mask) };
+    }
+    Some(watch)
+}
+
+/// Whether the watch has seen a change since last asked: what it holds is read away.
+fn changed(watch: &mut File) -> bool {
+    use std::io::Read as _;
+    let mut buf = [0u8; 4096];
+    let mut seen = false;
+    while matches!(watch.read(&mut buf), Ok(n) if n > 0) {
+        seen = true;
+    }
+    seen
 }
 
 /// Raise the soft descriptor limit to the hard one.
@@ -534,6 +658,13 @@ struct Daemon {
     told_meta: u64,
     /// When a storage outage was last told of.
     storage_told: Option<Instant>,
+    /// Root's rules, and what was last told of their paths, and when they were resolved.
+    rules: Arc<Mutex<rules::Rules>>,
+    rules_told: rules::Warnings,
+    rules_resolved: Instant,
+    rules_applied: Result<(), String>,
+    /// The directories of the rules' files, watched: a change there resolves them again.
+    rules_watch: Option<File>,
 }
 
 impl Daemon {
@@ -985,7 +1116,36 @@ impl Daemon {
             }
             self.last_sync = Instant::now();
         }
+        // A directory changing as a package manager writes it is looked at no more than four
+        // times a second.
+        let due = self.rules_resolved.elapsed();
+        if due >= RULES_EVERY
+            || (due >= RULES_SOONEST && self.rules_watch.as_mut().is_some_and(changed))
+        {
+            self.resolve_rules()?;
+        }
         Ok(())
+    }
+
+    /// Resolve root's rules' paths again and give the kernel what changed. What is wrong is
+    /// told when it changes, not each minute it lasts.
+    fn resolve_rules(&mut self) -> anyhow::Result<()> {
+        self.rules_resolved = Instant::now();
+        let warnings = apply_rules(&mut self.run.cap, &self.rules, &mut self.rules_applied)?;
+        self.tell_rules(warnings);
+        Ok(())
+    }
+
+    fn tell_rules(&mut self, warnings: rules::Warnings) {
+        if warnings != self.rules_told {
+            for warning in &warnings {
+                eprintln!("ttxd: {warning}");
+            }
+            if !warnings.is_empty() {
+                self.health.emit("rules", 1, &warnings.join("; "));
+            }
+            self.rules_told = warnings;
+        }
     }
 
     /// Tell of a storage outage when it starts, and again every ten minutes it lasts.
@@ -1135,6 +1295,12 @@ fn drain(
         .out_positions
         .as_ref()
         .map(|positions| positions.producer.read());
+    // Read after the snapshot: a held program's notice dropped before it is counted by now,
+    // so no file is read back for output up to it.
+    store.out_lost(
+        cap.stat(ttx_bpf_event::STAT_OUT_DROP)
+            .context("read output drop counter")?,
+    );
     let args_caught_up = read_args(cap, store, &live, totals, bad_version)?;
     darken_muted(cap, store)?;
     let bytes_pending = write_bytes(cap, store, &mut live, totals, bad_version, frontier)?;
@@ -1179,6 +1345,8 @@ fn account_meta_loss(
         let through = monotonic_ns();
         live.lose_metadata(through);
         stored(store, |s| s.meta_gap(meta - *meta_drops, through, totals))?;
+        // A held program's exec may have been among what was lost.
+        stored(store, |s| s.reopen_spans(&cap.rule_tasks(), totals))?;
         if let Some(set) = untracked {
             store.reconcile_dark(set.all());
         }
@@ -2652,11 +2820,12 @@ fn capture(
     live: &SharedLive,
     receipt_file: &Path,
     keep_pinned_evidence: bool,
+    rules: &[ttx_bpf::loader::RuleFile],
 ) -> anyhow::Result<(Capture, bool)> {
     let object = ttx_bpf_object::object();
     let Some(dir) = pin_dir else {
         store.forget_all().context("forget bindings")?;
-        let cap = Capture::attach(object, None).context("load eBPF object")?;
+        let cap = Capture::attach_with_rules(object, None, rules).context("load eBPF object")?;
         return Ok((cap, false));
     };
     // What the programs are, and what they were told at load: whose commands to read. A
@@ -2671,6 +2840,7 @@ fn capture(
         (true, Some(recorded))
             if recorded == id
                 && Capture::current_pins(dir)
+                && dir.join(ttx_bpf::loader::RULE_FILES_MAP).exists()
                 && ttx_bpf::loader::starts_at() != Level::Shells =>
         {
             eprintln!("ttxd: taking over pinned programs under {}", dir.display());
@@ -2759,7 +2929,7 @@ fn capture(
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;
-    let cap = Capture::replace(object, dir).context("replace and pin eBPF object")?;
+    let cap = Capture::replace(object, dir, rules).context("replace and pin eBPF object")?;
     std::fs::write(&id_file, id.to_string())
         .with_context(|| format!("write {}", id_file.display()))?;
     Ok((cap, false))

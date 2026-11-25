@@ -9,6 +9,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_index::{COMMAND_SCREEN, Derived, Seen};
 use ttx_log::Reader;
+use ttx_log::unsearchable::{self, Unsearchable};
 use ttx_model::{Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
 
@@ -44,6 +45,9 @@ pub(crate) struct Session {
     run: bool,
     /// A run's commands whose output may be kept, waiting for its files to be finished.
     piped: Vec<Waiting>,
+    /// What root's rules keep out of search here: a run's commands, as their argument frames
+    /// and the daemon's note beside them say; a terminal's spans, as its marker frames say.
+    unsearchable: Unsearchable,
 }
 
 /// A run's command whose output is kept in its run's directory (decision 33).
@@ -189,6 +193,7 @@ impl Session {
             at: None,
             run: key.starts_with("runs/"),
             piped: Vec::new(),
+            unsearchable: Unsearchable::default(),
         })
     }
 
@@ -282,9 +287,31 @@ impl Session {
         self.piped_at(dir, now);
     }
 
+    /// Before the first frame from `first` (an id of a segment of `dir`, the recording): spans
+    /// the daemon's note says began before it, their markers gone with what retention took,
+    /// and were still open there, hide what follows until their close.
+    pub(crate) fn seed(&mut self, dir: &Path, first: Id) {
+        self.unsearchable
+            .seed_spans(&Unsearchable::read(dir), (first, 0));
+        self.chunks.hidden = self.unsearchable.is_open();
+    }
+
+    /// What root's rules keep out of search here, so far.
+    pub(crate) fn unsearchable(&self) -> &Unsearchable {
+        &self.unsearchable
+    }
+
     /// Index finished destinations and discard waits whose deadline has elapsed.
     fn piped_at(&mut self, dir: &Path, now: u64) {
         use ttx_log::piped::{self, Found};
+        // The daemon's note: a command marked after its first frame was read, or one whose
+        // marking frame has expired.
+        self.unsearchable.merge_commands(Unsearchable::read(dir));
+        let hidden = &self.unsearchable;
+        // Its own kernel id, or the start of the command it is part of (an exec in place).
+        self.piped.retain(|w| {
+            !hidden.hides_command(w.cid) && !hidden.hides((Id::from_bytes(w.from.0), w.from.1))
+        });
         let chunks = &mut self.chunks;
         self.piped.retain_mut(|command| {
             let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;
@@ -480,7 +507,18 @@ impl Session {
                         _ => None,
                     })
                     .collect();
-                if a.cid != 0 && !slots.is_empty() && !self.piped.iter().any(|w| w.cid == a.cid) {
+                // Kept out of search by root's rules: the command from its first frame (an exec
+                // in place is the command it was), and its output.
+                if a.not_searchable {
+                    let start = deriver.launch_start(a.tgid).unwrap_or(coord(0));
+                    self.unsearchable
+                        .commands
+                        .push((a.cid, (start.segment, start.offset)));
+                    self.piped.retain(|w| w.cid != a.cid);
+                } else if a.cid != 0
+                    && !slots.is_empty()
+                    && !self.piped.iter().any(|w| w.cid == a.cid)
+                {
                     self.piped.push(Waiting {
                         cid: a.cid,
                         from: (segment.to_bytes(), offset),
@@ -522,6 +560,37 @@ impl Session {
                 *screen_start = None;
                 scanner.reset();
                 deriver.gap(at);
+            }
+            // Root's rules: what the terminal shows while a held program runs is kept out of
+            // search. Rendering goes on; the text is not cut into chunks, and where the last
+            // span closes the screen starts afresh, so none of it is cut later either.
+            Some(Body::Marker(m))
+                if m.kind == unsearchable::MARK_OPEN || m.kind == unsearchable::MARK_CLOSE =>
+            {
+                let tgid = m
+                    .reason
+                    .split(' ')
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                if m.kind == unsearchable::MARK_OPEN {
+                    if !self.unsearchable.is_open() {
+                        chunks.rendered(texts, screen_start, at);
+                        chunks.flush(chunks.lines.len());
+                    }
+                    self.unsearchable.open(tgid, (segment, offset), at);
+                } else if self.unsearchable.is_open() {
+                    self.unsearchable.close(tgid, (segment, offset), at);
+                    if !self.unsearchable.is_open() {
+                        chunks.hidden = true;
+                        chunks.flush(chunks.lines.len());
+                        texts.clear();
+                        *r = Ghostty::new(self.size.0, self.size.1)?;
+                        scanner.reset();
+                    }
+                }
+                *screen_start = None;
+                chunks.hidden = self.unsearchable.is_open();
             }
             Some(Body::Marker(m)) if stops_capture(&m) => {
                 *screen_start = None;
@@ -637,6 +706,8 @@ struct Chunks {
     from: Option<([u8; 16], u64)>,
     current: Option<([u8; 16], u64)>,
     out: Vec<(Seen, String)>,
+    /// Inside a span root's rules keep out of search: lines cut are dropped.
+    hidden: bool,
 }
 
 impl Chunks {
@@ -650,6 +721,7 @@ impl Chunks {
             from: None,
             current: None,
             out: Vec::new(),
+            hidden: false,
         }
     }
 
@@ -664,6 +736,7 @@ impl Chunks {
             from: self.from,
             current: self.current,
             out: self.out[first..].to_vec(),
+            hidden: self.hidden,
         }
     }
 
@@ -698,7 +771,7 @@ impl Chunks {
             return;
         }
         let text = lines.collect::<Vec<_>>().join("\n");
-        if !text.is_empty() {
+        if !text.is_empty() && !self.hidden {
             self.out.push((
                 Seen {
                     terminal: self.terminal.clone(),
@@ -737,6 +810,10 @@ impl Chunks {
     fn flush(&mut self, n: usize) {
         let text = self.lines[..n].join("\n");
         self.lines.drain(..n);
+        if self.hidden {
+            self.from = self.current;
+            return;
+        }
         if text.trim().is_empty() {
             return;
         }

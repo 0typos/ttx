@@ -63,6 +63,36 @@ explains itself without a reproduction loop.
   and group reporting go through the proxy's root-only control socket and
   have not run against a root daemon: add a key exchange and a relayed
   `ttx agent submit` to the root run.
+- Root's rules (2026-11-25, `[[rules]]` in ttxd.toml; see the operator
+  guide): the kernel side (programs held by the file they run, known by its
+  superblock's device as the kernel numbers it, its inode number and its
+  generation where the filesystem has one; the mark given to what they
+  start; a held program's writes taken off the command that started it) is
+  verified in a guest on this kernel (`just kvm-acceptance rules`, which
+  also shows a same-numbered file on another tmpfs is not held); the
+  daemon's markers, the indexer's and search's filters by unit tests. Not
+  yet run as root against a real store with an indexer. On a filesystem
+  without generations (tmpfs, FUSE), two files on one superblock can share
+  a number only after the first is gone, which the minute's pass and the
+  directory watch notice. Rules that cannot reach the kernel stop host
+  capture (fail closed): the stop is the shared, pinned privacy stop, which
+  is not cleared automatically since a fresh load cannot tell what set it;
+  recovery is to fix the rules, stop ttxd, remove the pin directory (or
+  reboot) and start it. After a program is replaced at its path, a run of
+  the new file within the quarter second the directory watch is throttled
+  to (plus a loop pass) is not held. Rules are root's, from the file, read at start (no
+  reload of the file itself). A terminal span whose held process exits while
+  the daemon is down is never closed (the kernel no longer holds it, so the
+  next start cannot reopen or close it): the rest of that recording stays
+  out of search, fail closed. The task maps (private, dark, held) are sized
+  to the most processes there can be when the programs are loaded; a host
+  upgraded from an earlier build keeps its pinned private and dark maps at
+  their old 65,536 until the pin directory is cleared (a reboot clears it),
+  and a full one still stops recording. Deferred: a user's own rules (`ttx rule add`,
+  which would need typed-by-hand attestation as a mute does), matching
+  scripts by their path (the kernel runs the interpreter; only interpreters
+  can be named, with `allow_interpreter`), and keeping `WatchCommands`
+  notices of hidden commands from a watcher (the index has none to show).
 - Detachable `ttx shell` sessions (the default, see the decision below) take
   attached terminals dark through each client's own untrack; that, and the
   daemon admitting `ttx private` under such a proxy, have not been run as

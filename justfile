@@ -126,3 +126,7 @@ root-smoke:
     check "no daemon errors" "! grep -qi 'error\|panicked' '$run/ttxd.log'"
     grep -i 'notice' "$run/ttxd.log" | head -5 || true
     exit "$failed"
+
+# Rewrite the shipped ttxd.toml.example from the daemon's table of settings.
+config-example:
+    TTX_WRITE_EXAMPLE=1 cargo test -p ttxd --bin ttxd -- config::tests::the_example_file_is_written_from_the_settings

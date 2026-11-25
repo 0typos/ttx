@@ -163,6 +163,42 @@ impl Piped {
         }
     }
 
+    /// Command `cid`, whose run is at `dir`, is held to a rule that keeps its output out (it
+    /// exec'd a held program in place): it is followed no further, and what was kept of it,
+    /// before the exec too, is dropped. Its chunks still to come are strays.
+    pub(crate) fn forget(&mut self, cid: u64, dir: &std::path::Path) {
+        // Where it was followed into, which a sealed run makes another than `dir`.
+        let mut dir = dir.to_owned();
+        if let Some(cmd) = self.cmds.remove(&cid) {
+            self.tgids.remove(&cmd.tgid);
+            for dest in cmd.slots.into_iter().flatten() {
+                self.tail_held -= dest.tail_len;
+            }
+            dir = cmd.dir;
+        }
+        for slot in 0..2 {
+            let _ = fs::remove_file(piped::path(&dir, cid, slot));
+        }
+    }
+
+    /// What command `cid` (every one, for none) writes to a file is not read back at its end:
+    /// a program root's rules hold writes there too, or may, and only what the kernel sent of
+    /// the command's own is kept.
+    pub(crate) fn not_read_back(&mut self, cid: Option<u64>) {
+        for (_, cmd) in self
+            .cmds
+            .iter_mut()
+            .filter(|(c, _)| cid.is_none_or(|cid| **c == cid))
+        {
+            for dest in cmd.slots.iter_mut().flatten() {
+                if dest.held.take().is_some() {
+                    // What the kernel missed is not filled in: said as a gap.
+                    dest.gaps = true;
+                }
+            }
+        }
+    }
+
     /// A chunk the kernel sent: kept in the head as it comes, or held for the tail.
     pub(crate) fn data(&mut self, ts_unix_ns: u64, cid: u64, slot: u8, offset: u64, bytes: &[u8]) {
         let half = self.max / 2;

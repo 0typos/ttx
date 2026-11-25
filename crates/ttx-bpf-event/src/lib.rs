@@ -181,6 +181,17 @@ pub struct StdioFact {
     pub flags: u16,
 }
 
+/// A rule (root's `[[rules]]`) on a command run without a terminal: its output is not kept.
+pub const RULE_NO_OUTPUT: u32 = 1;
+/// A rule on a command run without a terminal: it is recorded, and never searchable.
+pub const RULE_NOT_SEARCHABLE: u32 = 2;
+/// The run rules a process is held to cover what it starts, too.
+pub const RULE_DESCENDANTS: u32 = 4;
+/// A rule on observed terminals: what is shown while the program runs is never searchable.
+pub const RULE_TERMINAL: u32 = 8;
+/// Every rule on a command run without a terminal.
+pub const RULE_RUN: u32 = RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE;
+
 /// [`StdioFact::flags`]: the file was opened to append.
 pub const STDIO_APPEND: u16 = 1;
 
@@ -208,8 +219,8 @@ pub struct ArgsHeader {
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
-    /// Zero: the struct has no hole for the ring to carry unwritten.
-    pub reserved: u32,
+    /// The rules the process is held to ([`RULE_RUN`] and the rest), as at its exec.
+    pub rules: u32,
     /// When the launcher itself was started, in nanoseconds since boot: with `ppid` and the
     /// boot, which process it is (a pid is reused).
     pub parent_start_ns: u64,
@@ -259,6 +270,7 @@ pub struct MetaEvent {
     pub exit_code: i32,
     /// Handoff: the ioctl's return value. Ctty: 1 for a private terminal.
     /// Exit: 1 for a redacted private exit, for live PID invalidation only.
+    /// Exec: the rules the process is held to ([`RULE_RUN`] and the rest).
     pub ret: i64,
     /// Kernel address of the tty object behind `tty_index` (0 when none);
     /// with the boot id this is the terminal identity, since a pts index is
@@ -328,6 +340,10 @@ pub const OUT_VERSION: u32 = 1;
 /// [`OutHeader::flags`]: the command's thread group exited; `offset` is every byte the kernel saw
 /// written to this destination, and no data follows.
 pub const OUT_END: u8 = 1;
+/// [`OutHeader::flags`]: a program root's rules hold wrote, or may write, to this destination
+/// as this command (an exec in place of it, or one it started): what the file holds there is
+/// not all the command's, so it is never read back, only what the kernel sent is kept.
+pub const OUT_HELD: u8 = 2;
 
 /// What a command wrote to the standard output or error it was started with, in a chunk of
 /// payload class `N` ([`SMALL`], [`MID`], [`LARGE`]), or the end of it ([`OUT_END`]).

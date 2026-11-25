@@ -16,6 +16,7 @@ mod index;
 pub mod piped;
 mod rotating;
 pub mod tombstone;
+pub mod unsearchable;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};

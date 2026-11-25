@@ -95,6 +95,9 @@ message Args {
   // Where its standard output and standard error pointed as it started; none where the
   // kernel could not say.
   repeated Stdio stdio = 13;
+  // Root's rules keep it out of search (`not_searchable`): it, and the output it is followed
+  // by, are recorded and never indexed. On a process's later exec, its command from the start.
+  bool not_searchable = 14;
 }
 
 // Where one of a command's output descriptors pointed.

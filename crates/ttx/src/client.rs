@@ -588,6 +588,23 @@ pub fn level(level: Option<String>, input: Option<bool>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ttx rule list`: root's rules, as the daemon holds them.
+pub fn rules() -> anyhow::Result<()> {
+    let reply = with_daemon(async move |mut c| {
+        Ok(c.list_rules(ttx_api::v1::ListRulesRequest {})
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .into_inner())
+    })?;
+    if reply.rules.is_empty() {
+        println!("no rules: everything is recorded as the level says");
+    }
+    for line in &reply.rules {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 /// What a recording level records, in a person's words.
 pub(crate) fn level_meaning(level: &str) -> &'static str {
     match level {

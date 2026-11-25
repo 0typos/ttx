@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags, open, statx};
-use ttx_bpf_event::{ArgsHeader, STDIO_APPEND, StdioFact};
+use ttx_bpf_event::{ArgsHeader, RULE_NO_OUTPUT, RULE_NOT_SEARCHABLE, STDIO_APPEND, StdioFact};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::tombstone::RUN_LAUNCHER as LAUNCHER;
@@ -80,7 +80,12 @@ pub(crate) struct Runs {
     pub(crate) piped: Option<crate::piped::Piped>,
     /// Launchers not to record.
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
+    /// Runs whose note of unsearchable commands has lines not yet synced.
+    noted: std::collections::HashSet<PathBuf>,
 }
+
+/// A command's first argument frame: its kernel id, where it is, and in which run.
+type Start = (u64, ttx_log::unsearchable::At, PathBuf);
 
 /// Commands still running, by tgid, with the run each is in shared for listings: changed
 /// only together.
@@ -88,6 +93,9 @@ pub(crate) struct Runs {
 struct Commands {
     of: HashMap<u32, Key>,
     shared: crate::server::RunMembers,
+    /// Where each one's first argument frame is, with its kernel id and its run's directory: a
+    /// rule found at a later exec in place keeps the command out of search from its start.
+    starts: HashMap<u32, Start>,
 }
 
 impl Commands {
@@ -95,18 +103,25 @@ impl Commands {
         self.of.get(&tgid)
     }
 
-    fn insert(&mut self, tgid: u32, key: Key, run: Id) {
-        self.of.insert(tgid, key);
+    /// Command `tgid` has an argument frame, `start`, in the run `key` names. Returns the
+    /// command's first: an exec in place is the command it was.
+    fn insert(&mut self, tgid: u32, key: Key, run: Id, start: Start) -> Start {
+        if self.of.insert(tgid, key) != Some(key) {
+            self.starts.remove(&tgid);
+        }
         self.shared().insert(tgid, (key.0, run));
+        self.starts.entry(tgid).or_insert(start).clone()
     }
 
     fn remove(&mut self, tgid: u32) -> Option<Key> {
         self.shared().remove(&tgid);
+        self.starts.remove(&tgid);
         self.of.remove(&tgid)
     }
 
     fn clear(&mut self) {
         self.of.clear();
+        self.starts.clear();
         self.shared().clear();
     }
 
@@ -114,6 +129,7 @@ impl Commands {
     fn forget_run(&mut self, key: Key) {
         self.of.retain(|_, of| *of != key);
         let of = &self.of;
+        self.starts.retain(|tgid, _| of.contains_key(tgid));
         self.shared().retain(|tgid, _| of.contains_key(tgid));
     }
 
@@ -159,6 +175,7 @@ impl Runs {
             slices: HashMap::new(),
             piped: None,
             mutes: None,
+            noted: std::collections::HashSet::new(),
         })
     }
 
@@ -243,7 +260,10 @@ impl Runs {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let stdio = stdio(h, fresh);
-        let follow_output = self.piped.is_some();
+        // Root's rules, as the kernel held the process at its exec: by the file it runs.
+        let no_output = h.rules & RULE_NO_OUTPUT != 0;
+        let not_searchable = h.rules & RULE_NOT_SEARCHABLE != 0;
+        let follow_output = self.piped.is_some() && !no_output;
         // The files it writes to, to read back at its end, held while it is there to ask.
         let held = [0, 1].map(|i| {
             stdio
@@ -269,14 +289,36 @@ impl Runs {
                 pgid: h.pgid,
                 sid: h.sid,
                 parent_start_ns: h.parent_start_ns,
+                not_searchable,
             })),
         };
-        append(run, &frame)?;
+        let at = append(run, &frame)?;
         run.commands += 1;
-        self.commands.insert(h.tgid, key, run_id);
         let dir = self.dir(key.0, run_id);
+        let (cid, start, start_dir) =
+            self.commands
+                .insert(h.tgid, key, run_id, (h.cid, at, dir.clone()));
+        // Output first: a note that cannot be written leaves nothing kept that a rule drops.
         if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
-            piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
+            if no_output {
+                // Held at an exec in place: the kernel ended the command it was, with a kernel
+                // id of its own, whose kept output goes too, as the rule says of the command.
+                piped.forget(h.cid, &dir);
+                if cid != h.cid {
+                    piped.forget(cid, &start_dir);
+                }
+            } else {
+                piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
+            }
+        }
+        // Beside the frame it starts at. An exec in place is one command with a kernel id for
+        // each program it ran: both are named.
+        if not_searchable {
+            ttx_log::unsearchable::command(&start_dir, h.cid, start)?;
+            if cid != h.cid {
+                ttx_log::unsearchable::command(&start_dir, cid, start)?;
+            }
+            self.noted.insert(start_dir);
         }
         Ok(frames + 1)
     }
@@ -508,6 +550,20 @@ impl Runs {
         for key in old {
             self.seal(key)?;
         }
+        // Notes before the segments. Writeback may still make a frame durable before its note:
+        // the frame says it is unsearchable itself, except an exec in place's first, whose
+        // command only the note hides until the frame that marks it is read. One that fails is
+        // tried again at the next sync.
+        let mut failed = None;
+        for dir in std::mem::take(&mut self.noted) {
+            if let Err(e) = ttx_log::unsearchable::sync(&dir) {
+                self.noted.insert(dir);
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
         for run in self.open.values_mut() {
             run.segment.sync()?;
         }
@@ -586,12 +642,20 @@ fn stdio(h: &ArgsHeader, fresh: bool) -> Vec<v1::Stdio> {
         .collect()
 }
 
-fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<()> {
+/// Append `frame` to the run's segment. Returns where it went.
+fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<ttx_log::unsearchable::At> {
     let payload = ttx_frame::encode(frame);
-    run.segment
-        .append(frame.time.map(|t| t.unix_ns / 1_000_000), &payload)?;
+    let mut at = None;
+    run.segment.append_with(
+        frame.time.map(|t| t.unix_ns / 1_000_000),
+        &payload,
+        |segment, offset| {
+            at = Some((segment, offset));
+            Ok(())
+        },
+    )?;
     run.bytes += payload.len() as u64;
-    Ok(())
+    Ok(at.expect("an appended frame has a place"))
 }
 
 /// Mark a run sealed, with the marker's name on disk before anything takes it as such.
@@ -628,7 +692,7 @@ mod tests {
             ppid,
             pgid: tgid,
             sid: tgid,
-            reserved: 0,
+            rules: 0,
             parent_start_ns,
             parent_tty: 0,
             session_slice: 0,
@@ -929,6 +993,139 @@ mod tests {
         assert_eq!(kept.text(|_| panic!("unexpected gap")), b"stdout");
     }
 
+    /// A command started on a pipe, as the kernel tells it, held to `rules`, named `argv`.
+    fn piped_command(tgid: u32, cid: u64, rules: u32) -> ArgsHeader {
+        let mut command = header(tgid, 5, 77);
+        command.cid = cid;
+        command.rules = rules;
+        command.stdio[0] = StdioFact {
+            file: 1,
+            mode: libc::S_IFIFO as u16,
+            ..StdioFact::default()
+        };
+        command
+    }
+
+    #[test]
+    fn a_command_a_rule_holds_by_its_file_has_its_arguments_recorded_and_no_output_kept() {
+        use ttx_bpf_event::{RULE_DESCENDANTS, RULE_NO_OUTPUT};
+        use ttx_log::piped::{Found, find};
+
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.piped = Some(crate::piped::Piped::new(256));
+        // Named nothing like the program: the kernel matched the file it runs.
+        let held = piped_command(10, 89, RULE_NO_OUTPUT | RULE_DESCENDANTS);
+        runs.args(time(1), &held, b"innocent\0--secret\0", false, None)
+            .expect("record held command");
+        // Named as the program, but another file: not held, and followed.
+        let other = piped_command(11, 90, 0);
+        runs.args(time(2), &other, b"aws\0s3\0", false, None)
+            .expect("record other command");
+        let piped = runs.piped.as_mut().expect("pipe capture");
+        for cid in [89, 90] {
+            piped.data(3, cid, 0, 0, b"secret");
+            piped.end(4, cid, 0, 6);
+        }
+        assert_eq!(
+            piped.strays, 2,
+            "the held command's chunk and end belong to nothing"
+        );
+        runs.sync().expect("sync");
+        let [dir] = run_dirs(root.path(), 1000).try_into().expect("one run");
+        assert!(matches!(find(&dir, 89, 0), Found::None));
+        assert!(matches!(find(&dir, 90, 0), Found::Piped(_)));
+        let argv: Vec<Vec<String>> = frames(&dir)
+            .into_iter()
+            .filter_map(|body| match body {
+                Body::Args(a) => Some(a.argv),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(argv, [vec!["innocent", "--secret"], vec!["aws", "s3"]]);
+    }
+
+    #[test]
+    fn a_rule_found_at_an_exec_in_place_drops_what_was_kept_and_marks_the_command_from_its_start() {
+        use ttx_bpf_event::{RULE_NO_OUTPUT, RULE_NOT_SEARCHABLE};
+        use ttx_log::piped::{Found, find};
+        use ttx_log::unsearchable::Unsearchable;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.piped = Some(crate::piped::Piped::new(256));
+        // `sh -c 'echo hi; exec vault read x'`: one command to the kernel, one cid.
+        runs.args(time(1), &piped_command(10, 89, 0), b"sh\0", false, None)
+            .expect("shell");
+        runs.piped
+            .as_mut()
+            .expect("pipe capture")
+            .data(2, 89, 0, 0, b"hi\n");
+        let [dir] = run_dirs(root.path(), 1000).try_into().expect("one run");
+        assert!(
+            dir.join("89-0.out").exists(),
+            "the head is written as it comes"
+        );
+        // The kernel ends the shell's command there, and the held program is another to it.
+        runs.piped.as_mut().expect("pipe capture").end(3, 89, 0, 3);
+        let held = piped_command(10, 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
+        runs.args(time(3), &held, b"vault\0read\0x\0", false, None)
+            .expect("exec in place");
+        assert!(
+            matches!(find(&dir, 89, 0), Found::None),
+            "what was kept goes"
+        );
+        let piped = runs.piped.as_mut().expect("pipe capture");
+        piped.data(4, 90, 0, 0, b"token");
+        assert_eq!(piped.strays, 1);
+        runs.sync().expect("sync");
+        let marks: Vec<bool> = frames(&dir)
+            .into_iter()
+            .filter_map(|body| match body {
+                Body::Args(a) => Some(a.not_searchable),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks, [false, true]);
+        // The daemon's note names the command by its first frame, where it starts.
+        let note = Unsearchable::read(&dir);
+        assert!(note.hides_command(89) && note.hides_command(90));
+        let first = frames_at(&dir)
+            .into_iter()
+            .find(|(_, body)| matches!(body, Body::Args(_)))
+            .map(|(at, _)| at)
+            .expect("first argument frame");
+        assert!(note.hides(first));
+    }
+
+    /// The frames of a run directory's one segment, with where each is.
+    fn frames_at(dir: &Path) -> Vec<(ttx_log::unsearchable::At, Body)> {
+        let segment = fs::read_dir(dir)
+            .expect("run directory")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|e| e == "seg"))
+            .expect("a segment");
+        let id: Id = segment
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse().ok())
+            .expect("segment id");
+        let mut reader = ttx_log::Reader::open(&segment).expect("segment");
+        let mut out = Vec::new();
+        loop {
+            let offset = reader.offset();
+            let Some(payload) = reader.next() else { break };
+            if let Some(body) = ttx_frame::decode(&payload.expect("frame"))
+                .ok()
+                .and_then(|f| f.body)
+            {
+                out.push(((id, offset), body));
+            }
+        }
+        out
+    }
+
     #[test]
     fn only_a_fresh_command_keeps_a_file_descriptor_for_output_recovery() {
         use std::os::unix::fs::MetadataExt;
@@ -969,6 +1166,49 @@ mod tests {
             };
             assert_eq!(kept.seen(), Some(6));
             assert_eq!(kept.kept(), if fresh { 6 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_file_a_held_program_wrote_to_is_not_read_back_and_after_a_loss_none_is() {
+        use std::os::unix::fs::MetadataExt;
+        use ttx_log::piped::{Found, find};
+
+        // Told of the held program for this command, or of a lost notice for any.
+        for whose in [Some(89), None] {
+            let root = tempfile::tempdir().expect("store");
+            let out = tempfile::NamedTempFile::new().expect("output");
+            fs::write(out.path(), b"secret").expect("what the held program wrote");
+            let metadata = out.as_file().metadata().expect("output metadata");
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("5")
+                .stdout(out.as_file().try_clone().expect("output descriptor"))
+                .spawn()
+                .expect("command holding the file");
+            let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+            runs.piped = Some(crate::piped::Piped::new(256));
+            let mut command = header(child.id(), 5, 77);
+            command.uid = metadata.uid();
+            command.cid = 89;
+            command.stdio[0] = StdioFact {
+                file: 1,
+                ino: metadata.ino(),
+                magic: 0xef53,
+                mode: libc::S_IFREG as u16,
+                ..StdioFact::default()
+            };
+            let archived = runs.args(time(1), &command, b"", true, None);
+            child.kill().expect("stop fixture");
+            child.wait().expect("reap fixture");
+            archived.expect("record command");
+            let output = runs.piped.as_mut().expect("pipe capture");
+            output.not_read_back(whose);
+            output.end(3, command.cid, 0, 6);
+            let recordings = run_dirs(root.path(), command.uid);
+            let Found::Piped(kept) = find(&recordings[0], command.cid, 0) else {
+                panic!("missing command output");
+            };
+            assert_eq!((kept.seen(), kept.kept()), (Some(6), 0), "{whose:?}");
         }
     }
 

@@ -52,11 +52,13 @@ pub enum LoadError {
     Link(&'static str, #[source] aya::programs::links::LinkError),
     #[error("pin directory {0}")]
     PinDir(PathBuf, #[source] io::Error),
+    #[error("root's rules name {0} files; the kernel's table holds at most {RULE_FILES_MAX}")]
+    RulesFull(usize),
 }
 
 /// Read-only globals in the eBPF object and the kernel struct member whose
 /// byte offset each one carries: `(global, struct, member)`.
-pub const OFFSETS: [(&str, &str, &str); 28] = [
+pub const OFFSETS: [(&str, &str, &str); 29] = [
     ("OFF_TTY_INDEX", "tty_struct", "index"),
     ("OFF_TTY_DRIVER", "tty_struct", "driver"),
     ("OFF_DRV_SUBTYPE", "tty_driver", "subtype"),
@@ -73,6 +75,7 @@ pub const OFFSETS: [(&str, &str, &str); 28] = [
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_ARG_START", "mm_struct", "arg_start"),
     ("OFF_MM_ARG_END", "mm_struct", "arg_end"),
+    ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
     ("OFF_TASK_SIGNAL", "task_struct", "signal"),
     ("OFF_TASK_EXIT_CODE", "task_struct", "exit_code"),
     ("OFF_TASK_COMM", "task_struct", "comm"),
@@ -115,6 +118,40 @@ const SPLICE_OFFSETS: [(&str, &str, &str); 8] = [
     ("OFF_PBUF_OFFSET", "pipe_buffer", "offset"),
     ("OFF_PBUF_LEN", "pipe_buffer", "len"),
 ];
+
+/// What a rule's file is to the kernel beside its inode number: needed, with the stdio set,
+/// for any rule to hold a process.
+const RULE_OFFSETS: [(&str, &str, &str); 2] = [
+    ("OFF_SB_DEV", "super_block", "s_dev"),
+    ("OFF_INODE_GEN", "inode", "i_generation"),
+];
+
+/// One file root's rules name, as the kernel matches it: `[device, inode]` (the superblock's
+/// device as the kernel numbers it, major << 20 | minor) and `[bits, generation, whether the
+/// generation is known]`.
+pub type RuleFile = ([u64; 2], [u32; 3]);
+/// The most files the kernel's table of rules holds.
+pub const RULE_FILES_MAX: usize = 1024;
+
+/// The most processes there can be at once: the fewer of the pid space and the threads the
+/// kernel allows. The task-keyed maps are sized to it, so they are never full, and no larger:
+/// a hash map's buckets are allocated whole when it is made, entries or not.
+fn tasks_max() -> u32 {
+    let read = |name: &str| -> Option<u32> {
+        fs::read_to_string(format!("/proc/sys/kernel/{name}"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    // The kernel rounds the buckets up to a power of two: so is the bound, or the room is lost.
+    match (read("pid_max"), read("threads-max")) {
+        (Some(pids), Some(threads)) => pids.min(threads.next_power_of_two()),
+        (Some(n), None) | (None, Some(n)) => n,
+        (None, None) => 1 << 16,
+    }
+    .max(1 << 16)
+}
 
 const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
@@ -223,6 +260,9 @@ const RECORDING: [&str; 7] = [
 const PRIVATE_TASKS_MAP: &str = "PRIVATE_TASKS";
 /// The processes begun under dark terminals: kept with it too.
 const DARK_TASKS_MAP: &str = "DARK_TASKS";
+/// Root's rules by program file, and the processes they hold: kept with the dark set.
+pub const RULE_FILES_MAP: &str = "RULE_FILES";
+const RULE_TASKS_MAP: &str = "RULE_TASKS";
 /// A privacy mark failed. Preserve the stop across pinned replacements.
 const PRIVACY_STOP_MAP: &str = "PRIVACY_STOP";
 /// What recorded commands write. Added after the core set.
@@ -271,6 +311,33 @@ fn link_pin(dir: &Path, prog: &str) -> PathBuf {
     dir.join(format!("link-{prog}"))
 }
 
+/// Write the kernel's table of rules to hold `files` alone. Stale entries go first, so the table
+/// never holds more than the cap; a failure empties it.
+fn fill_rules(
+    map: &mut HashMap<MapData, [u64; 2], [u32; 3]>,
+    files: &[RuleFile],
+) -> Result<(), LoadError> {
+    let stale: Vec<[u64; 2]> = map
+        .keys()
+        .filter_map(Result::ok)
+        .filter(|key| !files.iter().any(|(f, _)| f == key))
+        .collect();
+    for key in stale {
+        let _ = map.remove(&key);
+    }
+    let written = files
+        .iter()
+        .try_for_each(|(key, rule)| map.insert(key, rule, 0));
+    if let Err(e) = written {
+        let all: Vec<[u64; 2]> = map.keys().filter_map(Result::ok).collect();
+        for key in all {
+            let _ = map.remove(&key);
+        }
+        return Err(LoadError::Map(RULE_FILES_MAP, e));
+    }
+    Ok(())
+}
+
 /// FNV-1a fingerprint of an object, for a restart to tell whether the
 /// pinned programs came from this build.
 pub fn object_id(object: &[u8]) -> u64 {
@@ -290,6 +357,10 @@ pub struct Capture {
     args: Option<RingBuf<MapData>>,
     out: Option<RingBuf<MapData>>,
     dark: Option<HashMap<MapData, u32, u8>>,
+    /// Root's rules, by each program file's device and inode number.
+    rules: Option<HashMap<MapData, [u64; 2], [u32; 3]>>,
+    /// The processes root's rules hold, by tgid.
+    rule_tasks: Option<HashMap<MapData, u32, u32>>,
     stats: PerCpuArray<MapData, u64>,
     untracked: Option<Untracked>,
     owners: Option<PtyOwners>,
@@ -380,6 +451,16 @@ impl Capture {
     /// maps already pinned there are reused rather than recreated. `object` is the compiled eBPF
     /// ELF (`ttx-bpf-object` embeds it).
     pub fn attach(object: &[u8], pins: Option<&Path>) -> Result<Capture, LoadError> {
+        Capture::attach_with_rules(object, pins, &[])
+    }
+
+    /// [`attach`](Self::attach), with root's rules in the kernel's table before any program
+    /// is attached: no exec goes unheld in between.
+    pub fn attach_with_rules(
+        object: &[u8],
+        pins: Option<&Path>,
+        rules: &[RuleFile],
+    ) -> Result<Capture, LoadError> {
         let resolver = Btf::from_sys_fs()?;
         let mut offsets = [0u32; OFFSETS.len()];
         for (slot, (_, st, member)) in offsets.iter_mut().zip(OFFSETS) {
@@ -409,6 +490,21 @@ impl Capture {
             }
         }
         let stdio_offsets = STDIO_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
+        // The programs read a process's file through these: without them no rule can hold one.
+        let rule_offsets = RULE_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
+        let reads_files =
+            stdio_offsets.iter().all(Result::is_ok) && rule_offsets.iter().all(Result::is_ok);
+        if reads_files {
+            for ((global, _, _), off) in RULE_OFFSETS.iter().zip(&rule_offsets) {
+                if let Ok(off) = off {
+                    loader.override_global(global, off, true);
+                }
+            }
+        }
+        let tasks = tasks_max();
+        for map in [PRIVATE_TASKS_MAP, DARK_TASKS_MAP, RULE_TASKS_MAP] {
+            loader.map_max_entries(map, tasks);
+        }
         if stdio_offsets.iter().all(Result::is_ok) {
             for ((global, _, _), off) in STDIO_OFFSETS.iter().zip(&stdio_offsets) {
                 if let Ok(off) = off {
@@ -439,6 +535,8 @@ impl Capture {
                 OWNERS_MAP,
                 PRIVATE_TASKS_MAP,
                 DARK_TASKS_MAP,
+                RULE_FILES_MAP,
+                RULE_TASKS_MAP,
                 ARGS_MAP,
                 OUT_MAP,
                 SETTINGS_MAP,
@@ -450,8 +548,26 @@ impl Capture {
         let mut ebpf = loader.load(object)?;
         let mut settings: Array<MapData, u64> = Array::try_from(take_map(&mut ebpf, SETTINGS_MAP)?)
             .map_err(|e| LoadError::Map(SETTINGS_MAP, e))?;
-        let privacy_stop = Array::try_from(take_map(&mut ebpf, PRIVACY_STOP_MAP)?)
-            .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
+        let mut privacy_stop: Array<MapData, u32> =
+            Array::try_from(take_map(&mut ebpf, PRIVACY_STOP_MAP)?)
+                .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
+        // Root's rules are in place before anything is attached. A table that cannot be
+        // written (fill_rules empties it) or read (no file offsets) holds no one: recording is
+        // stopped before the programs attach, as for a failed privacy mark, and the daemon,
+        // setting the table again, says why (rather than exiting and starting again and again).
+        let mut rule_map: HashMap<MapData, [u64; 2], [u32; 3]> =
+            HashMap::try_from(take_map(&mut ebpf, RULE_FILES_MAP)?)
+                .map_err(|e| LoadError::Map(RULE_FILES_MAP, e))?;
+        let filled = if reads_files && rules.len() <= RULE_FILES_MAX {
+            fill_rules(&mut rule_map, rules).is_ok()
+        } else {
+            rules.is_empty()
+        };
+        if !filled {
+            privacy_stop
+                .set(0, 1, 0)
+                .map_err(|e| LoadError::Map(PRIVACY_STOP_MAP, e))?;
+        }
         let level = starts_at();
         settings
             .set(0, level as u64, 0)
@@ -501,6 +617,8 @@ impl Capture {
         let out = ring(&mut ebpf, OUT_MAP)?;
         let dark = HashMap::try_from(take_map(&mut ebpf, DARK_TASKS_MAP)?)
             .map_err(|e| LoadError::Map(DARK_TASKS_MAP, e))?;
+        let rule_tasks = HashMap::try_from(take_map(&mut ebpf, RULE_TASKS_MAP)?)
+            .map_err(|e| LoadError::Map(RULE_TASKS_MAP, e))?;
         let stats = PerCpuArray::try_from(take_map(&mut ebpf, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
         let untracked = HashMap::try_from(take_map(&mut ebpf, "UNTRACKED")?)
@@ -519,6 +637,8 @@ impl Capture {
             args: Some(args),
             out: Some(out),
             dark: Some(dark),
+            rules: reads_files.then_some(rule_map),
+            rule_tasks: Some(rule_tasks),
             stats,
             untracked: Some(Untracked(untracked)),
             owners: owner_available.then_some(PtyOwners(owners)),
@@ -657,6 +777,12 @@ impl Capture {
             dark: pinned_map(pins, DARK_TASKS_MAP)
                 .ok()
                 .and_then(|map| HashMap::try_from(map).ok()),
+            rules: pinned_map(pins, RULE_FILES_MAP)
+                .ok()
+                .and_then(|map| HashMap::try_from(map).ok()),
+            rule_tasks: pinned_map(pins, RULE_TASKS_MAP)
+                .ok()
+                .and_then(|map| HashMap::try_from(map).ok()),
             stats,
             untracked: Capture::pinned_untracked(pins),
             owners: link_pin(pins, OWNER_HOOK.0)
@@ -704,7 +830,7 @@ impl Capture {
 
     /// Replace the capture hooks while keeping untracked and private PTYs
     /// dark from the first event collected by the new hooks.
-    pub fn replace(object: &[u8], pins: &Path) -> Result<Capture, LoadError> {
+    pub fn replace(object: &[u8], pins: &Path, rules: &[RuleFile]) -> Result<Capture, LoadError> {
         // Keep inheriting privacy and retiring released keys while the
         // old programs are unpinned and their replacements attach.
         let mut lifecycle = Vec::new();
@@ -715,21 +841,29 @@ impl Capture {
             }
         }
         Self::remove_pins(pins, true)?;
-        let capture = Self::attach(object, Some(pins));
+        let capture = Self::attach_with_rules(object, Some(pins), rules);
         drop(lifecycle);
         capture
     }
 
     fn remove_pins(pins: &Path, keep_untracked: bool) -> Result<(), LoadError> {
+        // The table of rules is written again by each start, and its layout is a build's.
         let mut paths: Vec<PathBuf> = MAPS
             .iter()
-            .chain([&OWNERS_MAP, &ARGS_MAP, &OUT_MAP, &SETTINGS_MAP])
+            .chain([
+                &OWNERS_MAP,
+                &ARGS_MAP,
+                &OUT_MAP,
+                &SETTINGS_MAP,
+                &RULE_FILES_MAP,
+            ])
             .map(|m| pins.join(m))
             .collect();
         if !keep_untracked {
             paths.push(pins.join(UNTRACKED_MAP));
             paths.push(pins.join(PRIVATE_TASKS_MAP));
             paths.push(pins.join(DARK_TASKS_MAP));
+            paths.push(pins.join(RULE_TASKS_MAP));
             paths.push(pins.join(PRIVACY_STOP_MAP));
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
@@ -821,6 +955,27 @@ impl Capture {
             Some(dark) => dark.insert(tgid, 1, 0),
             None => Err(aya::maps::MapError::KeyNotFound),
         }
+    }
+
+    /// Hold the processes that exec one of `files` (inode number, rule bits) to its rules from
+    /// here: the set is replaced. Processes already held stay so until they exit.
+    /// Whole or not at all: a table that could not be written is emptied (and the caller,
+    /// told, stops recording).
+    pub fn set_rules(&mut self, files: &[RuleFile]) -> Result<(), LoadError> {
+        let Some(map) = self.rules.as_mut() else {
+            return Err(LoadError::MissingMap(RULE_FILES_MAP));
+        };
+        if files.len() > RULE_FILES_MAX {
+            return Err(LoadError::RulesFull(files.len()));
+        }
+        fill_rules(map, files)
+    }
+
+    /// The processes root's rules hold now, with their bits.
+    pub fn rule_tasks(&self) -> Vec<(u32, u32)> {
+        self.rule_tasks
+            .as_ref()
+            .map_or_else(Vec::new, |map| map.iter().filter_map(Result::ok).collect())
     }
 
     /// The ring of what programs were started with; none on a set pinned before there was one.

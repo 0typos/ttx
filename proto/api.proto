@@ -54,6 +54,9 @@ service Ttxd {
   // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
   // program by root alone. With `delete`, what its runs hold goes too.
   rpc Mute(MuteRequest) returns (MuteReply);
+  // Root's rules (`[[rules]]` in ttxd.toml): what is recorded of a program, restricted.
+  // Anyone may list them, as they hold every user's processes alike.
+  rpc ListRules(ListRulesRequest) returns (ListRulesReply);
   // What is recorded (`pipes`: every terminal, and commands without one with what they
   // write; `ptys`: every terminal; `shells`: only `ttx shell` sessions, the kernel's
   // recording hooks detached), and whether terminals that are not a ttx shell may be typed
@@ -849,6 +852,14 @@ message MuteRequest {
   bool delete = 4;
   // Only list the mutes in force.
   bool list = 5;
+}
+
+message ListRulesRequest {}
+
+message ListRulesReply {
+  // Each rule, a line, followed by an indented line for each of its paths that matches no
+  // program file now, and why.
+  repeated string rules = 1;
 }
 
 message SetLevelRequest {

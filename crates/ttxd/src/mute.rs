@@ -478,7 +478,7 @@ mod tests {
             ppid,
             pgid: tgid,
             sid: tgid,
-            reserved: 0,
+            rules: 0,
             parent_start_ns,
             parent_tty: 0,
             session_slice: 0,

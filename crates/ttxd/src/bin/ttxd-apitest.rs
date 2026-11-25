@@ -40,6 +40,9 @@ mod proxyctl;
 #[path = "../retention_policy.rs"]
 mod retention_policy;
 #[allow(dead_code)]
+#[path = "../rules.rs"]
+mod rules;
+#[allow(dead_code)]
 #[path = "../server.rs"]
 mod server;
 #[allow(dead_code)]

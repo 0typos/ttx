@@ -62,8 +62,10 @@ sudo mkdir -m 0700 /var/lib/ttx
 ```
 
 The daemon's settings live in `/etc/ttx/ttxd.toml`, which is optional:
-without it the built-in defaults apply. Start from the example, which
-documents every key with its default; `ttxd --config PATH` reads another
+without it the built-in defaults apply. `ttxd --print-config --annotated`
+documents every key: what it is for, what it takes, its flag, its default
+and the value in force. Start from the example, which is written from the
+same table (`just config-example`); `ttxd --config PATH` reads another
 file, which must then exist. An unknown key or a bad value stops the daemon
 with the file's line. The file names a binary the daemon runs as root, so a
 root daemon refuses one, or one in a directory, that is not root's or that
@@ -149,6 +151,91 @@ typed into. What root sets outlasts a restart; `level` and `allow_input` in
 where it was not; commands being followed when the level leaves `pipes`
 are kept to their end, and cut where it goes to `shells`.
 
+### Hold programs to rules
+
+Root's rules restrict what is recorded of named programs, for every user
+alike. They live in `/etc/ttx/ttxd.toml` as `[[rules]]` tables (`ttxd
+--print-config --annotated` documents each key, and the shipped example
+has one of each kind); the daemon reads them when it starts, so a change
+needs `sudo systemctl restart ttxd`. `ttx rule list` shows them to anyone:
+every user can see which programs are held, and so which are not.
+
+```toml
+[[rules]]
+on = "run"                       # commands started without a terminal
+program = ["/usr/bin/aws", "/usr/bin/vault"]
+no_output = true                 # arguments recorded, output never kept
+not_searchable = true            # recorded, never in search or command listings
+
+[[rules]]
+on = "terminal"                  # observed terminals
+program = ["/usr/bin/psql"]
+not_searchable = true
+```
+
+A rule holds a process by the file the kernel runs (what `/proc/<pid>/exe`
+shows), never by its name, which a process sets itself: a held program
+renamed (`exec -a`) is still held, and another program named like it is
+not. The file is known by its filesystem's device as the kernel numbers it,
+its inode number and, where the filesystem has one (ext4, btrfs, xfs), its
+generation: a file of the same number on another filesystem, a user's
+tmpfs or FUSE mount, or a number reused after the file is gone, is another
+file and not held. Each path is resolved when the daemon starts, again as
+soon as its directory changes, and each minute; a program an upgrade
+replaced is held again at once. A path that names nothing is warned of (in
+the journal, as a health notice, and in `ttx rule list`) and holds nothing
+until it does. A script is run by its interpreter, so a rule naming one
+would never hold anything: it is warned of and skipped.
+
+A rule naming an interpreter (a shell, `env`, `python`, `perl`, `node` and
+the like) is refused unless it says `allow_interpreter = true`: it holds
+everything that interpreter runs, for every user, so anyone could keep
+their own work out of capture by running it through that interpreter. The
+check goes by name, the given one and the one a link leads to; a copy of
+an interpreter under another name is not caught, and is root's to avoid.
+
+The rules are given to the kernel before its programs attach. If they
+cannot be (the kernel programs have no table for them, or more than 1,024
+files are named), host capture stops, as it does when a privacy mark
+fails: what the rules would keep out is never recorded unheld. The stop is
+kept in the pinned programs and outlasts a restart, so it is not cleared
+by itself (it cannot tell a rules failure from a failed privacy mark). To
+recover, correct the rules, `sudo systemctl stop ttxd`, remove the pin
+directory (`sudo rm -r /sys/fs/bpf/ttx`, or reboot) and start ttxd again.
+
+A program replaced at its path (a package upgrade) is held again when the
+daemon next looks: at most a quarter of a second after its directory
+changes, and the daemon's loop takes as long as one pass more. A run of the
+new file in that moment is not held.
+
+A run rule holds the program from its exec and, unless `descendants =
+false`, everything it starts from then on. With `no_output` its output is
+not kept; with `not_searchable` its commands and their kept output are
+recorded but never indexed, searched or listed. A held program started
+inside another recorded command without leading its process group (`sh -c
+'vault read x; echo done'`) writes as that command, and cannot be told
+apart there, so its output is not kept at all, whichever restriction the
+rule names. What a rule cannot see: the command line of the shell that
+started a held program (`sh -c 'aws s3 cp ...'` is that shell's arguments,
+recorded and searchable), and what another program makes of a held one's
+output (`aws ... | jq`: jq's output is jq's, and kept).
+
+A terminal rule keeps out of search what an observed terminal shows from
+the held program's exec to its exit: the daemon writes a marker into the
+recording at each, and the indexer leaves out the text and commands
+between them (and what was still on the screen when the program ended).
+It does not apply to a `ttx shell`'s own recording, which its proxy
+writes, nor to the terminal a relay shows it on: run inside `tmux` or
+`screen`, the held program's output is in the outer terminal's recording
+too, with no span there.
+
+Not searchable is not unrecorded. The raw bytes stay in the recording, and
+replay, `ttx attach` and `ttx store export` still show them. Beside the
+indexer, the daemon checks each search hit and listed command against a
+note it keeps in the recording's directory (`unsearchable`). Rules are
+root's alone for now: a rule a user sets for their own commands would need
+the same keyboard attestation a mute does.
+
 Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
 startup failures, and `sudo ttx store status` for retention status. If required
 eBPF setup fails, the daemon exits. Existing managed proxies can spool
@@ -208,7 +295,8 @@ saved while the daemon ran (`ttx capture level`, the dashboard's Storage tab).
 `ttxd --print-config` prints the configuration the daemon would start with as
 TOML, each value followed by its source (`default`, `file`, `flag`, `saved in
 store`); it reads the store's saved settings when it can, so run it with
-`sudo` to see them.
+`sudo` to see them. With `--annotated` it documents each key beside its
+value.
 
 | Daemon option | File key | Default | What it controls |
 |---|---|---|---|

@@ -8,7 +8,7 @@ repo=$(cd "$here/../.." && pwd)
 bin=${TTX_KVM_BIN:-$repo/target/release}
 kernel=${TTX_KVM_KERNEL:-/boot/vmlinuz-$(uname -r)}
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control loss mix)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(control loss mix rules)
 for needed in "$bin/ttxd" "$bin/ttx" "$kernel"; do
     [[ -r "$needed" ]] || { echo "missing $needed" >&2; exit 2; }
 done
@@ -28,7 +28,7 @@ install_program() {
         fi
     done
 }
-for tool in bash cat grep mkdir mount script setsid sleep ls head wc tr sed mkfifo setpriv rm rmdir chmod; do
+for tool in bash cat grep mkdir mount script setsid sleep ls head wc tr sed mkfifo setpriv rm rmdir chmod mv; do
     install_program "$(command -v "$tool")"
 done
 ln -s bash "$root/bin/sh"

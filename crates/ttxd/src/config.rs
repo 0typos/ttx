@@ -17,6 +17,7 @@ use ttx_bpf::Level;
 use crate::retention_policy::{
     self, KIND_AGE_KEYS, KIND_CAP_KEYS, Kind, Policy, RAW_CAP_KEY, TEXT_CAP_KEY,
 };
+use crate::rules::{Rule, RuleFile};
 use crate::{indexer, live, settings};
 
 /// The configuration file read when `--config` names none; it need not exist.
@@ -41,6 +42,9 @@ struct Cli {
     /// Print the effective configuration, with each value's source, and exit
     #[arg(long)]
     print_config: bool,
+    /// With --print-config: document every key, its default, what it takes and its flag
+    #[arg(long, requires = "print_config")]
+    annotated: bool,
 
     /// What is recorded at first: pipes, ptys or shells [default: ptys]
     #[arg(long, value_name = "LEVEL", value_parser = level, overrides_with = "record_commands",
@@ -159,6 +163,8 @@ struct File {
     indexer: IndexerFile,
     #[serde(default)]
     retention: RetentionFile,
+    #[serde(default)]
+    rules: Vec<RuleFile>,
 }
 
 /// The file's `[indexer]` table.
@@ -272,8 +278,10 @@ pub struct Options {
     pub output_max: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
-    /// Print the configuration instead of starting.
-    pub print_only: bool,
+    /// Root's rules, from the file alone.
+    pub rules: Vec<Rule>,
+    /// Print the configuration instead of starting: `Some(annotated)`.
+    pub print_only: Option<bool>,
     /// The configuration file read, if one was.
     file: Option<PathBuf>,
     /// Each file key's source, before what the store saved.
@@ -308,6 +316,16 @@ impl Options {
         };
         let shown = path.as_deref().unwrap_or(default_file).display();
         let file: File = toml::from_str(&text).with_context(|| format!("configuration {shown}"))?;
+        let rules = file
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                rule.clone()
+                    .check()
+                    .map_err(|why| anyhow::anyhow!("rules[{i}] in {shown}: {why}"))
+            })
+            .collect::<anyhow::Result<Vec<Rule>>>()?;
         if file.retention.output_max.is_some_and(|max| max < 2) {
             anyhow::bail!("retention.output_max in {shown}: expected a size of at least 2 bytes");
         }
@@ -426,7 +444,8 @@ impl Options {
                 cli.output_max,
             ),
             retention,
-            print_only: cli.print_config,
+            rules,
+            print_only: cli.print_config.then_some(cli.annotated),
             file: path,
             sources: std::mem::take(s),
         })
@@ -497,13 +516,290 @@ fn pick<T>(
     value
 }
 
+/// One key of the configuration file. `--print-config`, `--print-config --annotated` and the
+/// shipped example are all written from [`SETTINGS`], so none of them drifts from the others.
+pub(crate) struct Setting {
+    /// Its dotted path, as `--print-config` and error messages name it: `retention.ptys.cap`.
+    pub(crate) key: &'static str,
+    /// What it takes.
+    takes: &'static str,
+    /// The flag that overrides it, if there is one.
+    flag: &'static str,
+    /// What it is for.
+    doc: &'static str,
+    /// For a key the defaults leave unset, or whose default depends on the host: a value to
+    /// show it with, commented out, in the example.
+    example: Option<&'static str>,
+}
+
+/// The file's tables in the order they are written, each with what it is for.
+const TABLES: [(&str, &str); 6] = [
+    ("", ""),
+    (
+        "indexer",
+        "The indexer derives text and commands from the store and answers searches.",
+    ),
+    (
+        "retention",
+        "How much is kept. Each kind's table below gives its share of raw_cap (cap, no more \
+         than raw_cap) and how long after its last write a segment of it is kept (max_age).",
+    ),
+    (
+        "retention.pipes",
+        "Runs: commands started without a terminal, with their kept output.",
+    ),
+    ("retention.ptys", "Observed terminals but a `ttx shell`'s."),
+    ("retention.shells", "`ttx shell` recordings."),
+];
+
+const SIZE: &str = "a size: a string with a binary unit (\"20G\", \"512M\", \"4K\") or whole bytes";
+const AGE: &str = "an age: a string with a unit (\"30d\", \"12h\", \"90m\", \"45s\") or whole \
+                   seconds; zero is no limit";
+
+/// Every key of the file. A test holds this to the file's parser, and to the flags.
+pub(crate) const SETTINGS: &[Setting] = &[
+    Setting {
+        key: "data_dir",
+        takes: "a directory",
+        flag: "--data-dir",
+        doc: "The root-only recording store.",
+        example: None,
+    },
+    Setting {
+        key: "pin_dir",
+        takes: "a directory on bpffs",
+        flag: "--pin-dir",
+        doc: "Where the eBPF programs are pinned, so a restart loses nothing the kernel held.",
+        example: None,
+    },
+    Setting {
+        key: "pin",
+        takes: "false",
+        flag: "--no-pin",
+        doc: "Pin nothing: a restart starts capture afresh. It cannot be set with pin_dir.",
+        example: Some("false"),
+    },
+    Setting {
+        key: "level",
+        takes: "\"pipes\", \"ptys\" or \"shells\"",
+        flag: "--level",
+        doc: "What is recorded at first: every terminal and the commands run without one \
+              (pipes), every terminal (ptys), or only `ttx shell` (shells). `ttx capture level` \
+              changes it while the daemon runs, and what it sets is saved ahead of this.",
+        example: None,
+    },
+    Setting {
+        key: "allow_input",
+        takes: "true or false",
+        flag: "--allow-input",
+        doc: "Whether administrators may type into observed terminals, at first.",
+        example: None,
+    },
+    Setting {
+        key: "relay_commands",
+        takes: "a list of command names",
+        flag: "--relay-commands",
+        doc: "Commands taken as relays to another terminal.",
+        example: None,
+    },
+    Setting {
+        key: "indexer.path",
+        takes: "a path to a `ttx` binary",
+        flag: "--indexer",
+        doc: "The `ttx` binary whose indexer gives derived text and search. The default is the \
+              `ttx` beside `ttxd`, when there is one.",
+        example: Some("\"/usr/local/bin/ttx\""),
+    },
+    Setting {
+        key: "indexer.enabled",
+        takes: "true or false",
+        flag: "--no-indexer",
+        doc: "false runs no indexer: no derived text, no search. It cannot be set with path.",
+        example: Some("false"),
+    },
+    Setting {
+        key: "retention.raw_cap",
+        takes: SIZE,
+        flag: "--raw-cap",
+        doc: "Recorded terminal bytes and their segment indexes.",
+        example: None,
+    },
+    Setting {
+        key: "retention.text_cap",
+        takes: SIZE,
+        flag: "--text-cap",
+        doc: "Derived text and its segment indexes. Unset, four times raw_cap.",
+        example: Some("\"80G\""),
+    },
+    Setting {
+        key: "retention.output_cap",
+        takes: SIZE,
+        flag: "--output-cap",
+        doc: "Kept output one user's runs may hold.",
+        example: None,
+    },
+    Setting {
+        key: "retention.output_max",
+        takes: "a size of at least 2 bytes",
+        flag: "--output-max",
+        doc: "Output kept per destination of a run, half its start and half its end.",
+        example: None,
+    },
+    Setting {
+        key: "retention.pipes.cap",
+        takes: SIZE,
+        flag: "--pipes-cap",
+        doc: "Runs' share of raw_cap, kept output included; zero is none.",
+        example: None,
+    },
+    Setting {
+        key: "retention.pipes.max_age",
+        takes: AGE,
+        flag: "--pipes-max-age",
+        doc: "How long after its last write a run's segment is kept.",
+        example: None,
+    },
+    Setting {
+        key: "retention.ptys.cap",
+        takes: SIZE,
+        flag: "--ptys-cap",
+        doc: "Observed terminals' share of raw_cap; zero is none.",
+        example: None,
+    },
+    Setting {
+        key: "retention.ptys.max_age",
+        takes: AGE,
+        flag: "--ptys-max-age",
+        doc: "How long after its last write an observed terminal's segment is kept.",
+        example: None,
+    },
+    Setting {
+        key: "retention.shells.cap",
+        takes: SIZE,
+        flag: "--shells-cap",
+        doc: "`ttx shell` recordings' share of raw_cap; zero is none.",
+        example: None,
+    },
+    Setting {
+        key: "retention.shells.max_age",
+        takes: AGE,
+        flag: "--shells-max-age",
+        doc: "How long after its last write a shell segment is kept.",
+        example: None,
+    },
+    Setting {
+        key: "rules.on",
+        takes: "\"run\" or \"terminal\"",
+        flag: "",
+        doc: "Where the rule applies: commands run without a terminal (run), or observed \
+              terminals (terminal; not a `ttx shell`'s own recording, which its proxy writes).",
+        example: Some("\"run\""),
+    },
+    Setting {
+        key: "rules.program",
+        takes: "a list of absolute paths to program files",
+        flag: "",
+        doc: "The programs it holds, matched by the file the kernel runs (as /proc/<pid>/exe \
+              shows it: its filesystem's device, inode number and generation), never by a \
+              process's name, which a process sets itself. Each path is resolved when the \
+              daemon starts, when its directory changes, and each minute, so a program an \
+              upgrade replaced is matched too; a path that names no file is warned of and \
+              matches nothing until it does. A script is run by its interpreter, and a rule \
+              naming an interpreter is refused unless allow_interpreter says otherwise.",
+        example: Some("[\"/usr/bin/aws\", \"/usr/bin/vault\"]"),
+    },
+    Setting {
+        key: "rules.descendants",
+        takes: "true or false; on = \"run\" only",
+        flag: "",
+        doc: "Hold what the program starts too, and what that starts: each process it \
+              makes is given the rule as it is made, from the program's exec on. Default \
+              true.",
+        example: Some("true"),
+    },
+    Setting {
+        key: "rules.no_output",
+        takes: "true or false; on = \"run\" only",
+        flag: "",
+        doc: "Its arguments are recorded; its output is never kept. A held program started \
+              inside another command without leading its process group (as in `sh -c \
+              'vault read x; echo done'`) writes as that command, which cannot be told apart: \
+              its output is not kept at all, whichever restriction the rule names. What \
+              another program makes of a held one's output (`aws ... | jq`) is that program's \
+              output, and kept.",
+        example: Some("true"),
+    },
+    Setting {
+        key: "rules.allow_interpreter",
+        takes: "true or false",
+        flag: "",
+        doc: "Let the rule name an interpreter (a shell, python, perl, node, env and the like), \
+              which a rule otherwise refuses: it holds every script and command that \
+              interpreter runs, for every user, so anyone could keep their own work out of \
+              capture by running it through it. Default false.",
+        example: Some("false"),
+    },
+    Setting {
+        key: "rules.not_searchable",
+        takes: "true or false",
+        flag: "",
+        doc: "Recorded, and never in search or command listings: a run's commands and their \
+              kept output, or what a terminal shows while the program runs there. Not \
+              searchable is not unrecorded: replay and export still show the bytes.",
+        example: Some("true"),
+    },
+];
+
+/// What the `[[rules]]` tables are for, in the example and the annotated configuration.
+const RULES_DOC: &str = "Root's rules: what is recorded of a program, restricted, never \
+    widened. Read from this file only, when the daemon starts: a change needs a restart. \
+    `ttx rule list` shows them, and which paths match nothing now.";
+
+/// The table a dotted key is in, and its name there.
+fn split(key: &str) -> (&str, &str) {
+    key.rsplit_once('.').unwrap_or(("", key))
+}
+
+/// `text` as comment lines of at most 92 columns.
+fn comment(out: &mut String, text: &str) {
+    let mut line = String::from("#");
+    for word in text.split_whitespace() {
+        if line.len() + 1 + word.len() > 92 && line.len() > 1 {
+            out.push_str(&line);
+            out.push('\n');
+            line = String::from("#");
+        }
+        line.push(' ');
+        line.push_str(word);
+    }
+    out.push_str(&line);
+    out.push('\n');
+}
+
+/// One key's value as the configuration would have it, and where that came from.
+struct Row {
+    key: &'static str,
+    value: toml::Value,
+    note: String,
+}
+
+/// How the configuration is written out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Each value set, with its source.
+    Plain,
+    /// Every key, each with what it is for, what it takes, its flag and its default.
+    Annotated,
+    /// The shipped example: every key at its default, documented, with no sources.
+    Example,
+}
+
 impl Options {
     /// The configuration the daemon would start with, as TOML with each value's source, after
-    /// what the store saved (when it can be read).
-    pub fn print(&self) -> String {
-        let opts = self;
+    /// what the store saved (when it can be read). `annotated` documents every key as well.
+    pub fn print(&self, annotated: bool) -> String {
         let mut out = String::from("# ttxd configuration: each value is followed by its source\n");
-        match &opts.file {
+        match &self.file {
             Some(path) => writeln!(out, "# configuration file: {}", path.display()),
             None => writeln!(
                 out,
@@ -511,9 +807,9 @@ impl Options {
             ),
         }
         .expect("write to a string");
-        let data = opts.data_dir.display();
+        let data = self.data_dir.display();
         let mut capture = None;
-        match settings::Settings::saved(&opts.data_dir) {
+        match settings::Settings::saved(&self.data_dir) {
             Ok(saved) => capture = saved,
             Err(e) => {
                 out += &format!(
@@ -522,9 +818,9 @@ impl Options {
                 )
             }
         }
-        let mut policy = opts.retention;
+        let mut policy = self.retention;
         let mut saved = retention_policy::Saved::Nothing;
-        match retention_policy::load(&opts.data_dir, &mut policy) {
+        match retention_policy::load(&self.data_dir, &mut policy) {
             Ok(held) => saved = held,
             Err(e) => {
                 out += &format!(
@@ -535,72 +831,245 @@ impl Options {
         if let Err(e) = policy.check() {
             out += &format!("# the daemon would refuse these retention limits: {e}\n");
         }
-        let source = |key: &str| {
-            let saved = match key {
+        let rows = self.rows(&policy, capture, &saved);
+        if annotated {
+            let defaults = Options::defaults();
+            let defaults =
+                defaults.rows(&defaults.retention, None, &retention_policy::Saved::Nothing);
+            write(&mut out, &rows, &defaults, Shape::Annotated);
+            write_rules(&mut out, &self.rules, Shape::Annotated);
+        } else {
+            write(&mut out, &rows, &[], Shape::Plain);
+            write_rules(&mut out, &self.rules, Shape::Plain);
+        }
+        out
+    }
+
+    /// The built-in defaults: no file, no flags.
+    fn defaults() -> Options {
+        Options::new(
+            Cli::parse_from(["ttxd"]),
+            Path::new("/nonexistent/ttxd.toml"),
+            false,
+        )
+        .expect("the built-in defaults")
+    }
+
+    /// Each key set, with its value and source after `policy` and the `capture` settings the
+    /// store saved; a key left unset (`pin` where pin_dir is) has no row.
+    fn rows(
+        &self,
+        policy: &Policy,
+        capture: Option<(Level, bool)>,
+        saved: &retention_policy::Saved,
+    ) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let mut row = |key: &'static str, source: &str, value: toml::Value| {
+            let held = match source {
                 "level" | "allow_input" => capture.is_some(),
-                _ => saved.holds(key),
+                _ => saved.holds(source),
             };
-            if saved {
+            let mut note = if held {
                 Source::Saved
             } else {
-                opts.source(key)
+                self.source(source)
             }
-        };
-        let line = |out: &mut String, key: &str, short: &str, value: toml::Value| {
-            let mut note = source(key).name().to_owned();
+            .name()
+            .to_owned();
             if key == TEXT_CAP_KEY && note == "default" {
                 note += ": four times raw_cap";
             }
-            writeln!(out, "{short} = {value}  # {note}").expect("write to a string");
+            rows.push(Row { key, value, note });
         };
         let path = |p: &Path| toml::Value::String(p.display().to_string());
-        let (level, input) = capture.unwrap_or((opts.level, opts.allow_input));
-        let o = &mut out;
-        line(o, "data_dir", "data_dir", path(&opts.data_dir));
-        match &opts.pin_dir {
-            Some(dir) => line(o, "pin_dir", "pin_dir", path(dir)),
-            None => line(o, "pin_dir", "pin", false.into()),
+        let (level, input) = capture.unwrap_or((self.level, self.allow_input));
+        row("data_dir", "data_dir", path(&self.data_dir));
+        match &self.pin_dir {
+            Some(dir) => row("pin_dir", "pin_dir", path(dir)),
+            None => row("pin", "pin_dir", false.into()),
         }
-        line(o, "level", "level", level.name().into());
-        line(o, "allow_input", "allow_input", input.into());
-        line(
-            o,
+        row("level", "level", level.name().into());
+        row("allow_input", "allow_input", input.into());
+        row(
             "relay_commands",
             "relay_commands",
-            opts.relay_commands.clone().into(),
+            self.relay_commands.clone().into(),
         );
-        o.push_str("\n[indexer]\n");
-        match &opts.indexer {
-            Some(binary) => line(o, "indexer", "path", path(binary)),
-            None => line(o, "indexer", "enabled", false.into()),
+        match &self.indexer {
+            Some(binary) => row("indexer.path", "indexer", path(binary)),
+            None => row("indexer.enabled", "indexer", false.into()),
         }
-        o.push_str("\n[retention]\n");
-        line(o, RAW_CAP_KEY, "raw_cap", show_size(policy.raw_cap));
-        line(o, TEXT_CAP_KEY, "text_cap", show_size(policy.text_cap));
-        line(
-            o,
-            "retention.output_cap",
-            "output_cap",
-            show_size(opts.output_cap),
-        );
-        line(
-            o,
-            "retention.output_max",
-            "output_max",
-            show_size(opts.output_max),
-        );
+        row(RAW_CAP_KEY, RAW_CAP_KEY, show_size(policy.raw_cap));
+        row(TEXT_CAP_KEY, TEXT_CAP_KEY, show_size(policy.text_cap));
+        for (key, n) in [
+            ("retention.output_cap", self.output_cap),
+            ("retention.output_max", self.output_max),
+        ] {
+            row(key, key, show_size(n));
+        }
         for kind in Kind::ALL {
             let k = kind as usize;
-            writeln!(o, "\n[retention.{}]", kind.name()).expect("write to a string");
-            line(o, KIND_CAP_KEYS[k], "cap", show_size(policy.kind_caps[k]));
-            line(
-                o,
+            row(
+                KIND_CAP_KEYS[k],
+                KIND_CAP_KEYS[k],
+                show_size(policy.kind_caps[k]),
+            );
+            row(
                 KIND_AGE_KEYS[k],
-                "max_age",
+                KIND_AGE_KEYS[k],
                 show_age(policy.kind_max_ages[k]),
             );
         }
-        out
+        rows
+    }
+}
+
+/// The shipped example configuration (`crates/ttxd/systemd/ttxd.toml.example`): every key,
+/// documented, at its built-in default. `just config-example` writes it; a test fails when the
+/// file differs.
+#[cfg(test)]
+fn example() -> String {
+    let mut out = String::new();
+    comment(
+        &mut out,
+        "ttxd's configuration: copy to /etc/ttx/ttxd.toml (or start ttxd with --config PATH). \
+         Written by `just config-example` from the daemon's own table of settings: do not edit \
+         it by hand.",
+    );
+    out.push_str("#\n");
+    comment(
+        &mut out,
+        "Every key is optional; the values shown are the built-in defaults, and a key shown \
+         commented out is unset by default. An unknown key is refused. A flag (`ttxd --help`) \
+         overrides the file, and a capture level, input permission or retention limit saved \
+         with `ttx` or the dashboard overrides both. `ttxd --print-config` shows what the \
+         daemon would start with and where each value came from; `ttxd --print-config \
+         --annotated` shows this documentation beside it.",
+    );
+    let defaults = Options::defaults();
+    let rows = defaults.rows(&defaults.retention, None, &retention_policy::Saved::Nothing);
+    write(&mut out, &rows, &[], Shape::Example);
+    write_rules(&mut out, &[], Shape::Example);
+    out
+}
+
+/// Root's rules in `shape`: those in force, or, where there are none, documented examples
+/// commented out (the example file's are always those).
+fn write_rules(out: &mut String, rules: &[Rule], shape: Shape) {
+    let keys = || SETTINGS.iter().filter(|s| split(s.key).0 == "rules");
+    if shape != Shape::Plain {
+        out.push('\n');
+        comment(out, RULES_DOC);
+        for setting in keys() {
+            out.push_str("#\n");
+            comment(out, &format!("{}: {}", split(setting.key).1, setting.doc));
+            comment(out, &format!("Takes {}.", setting.takes));
+        }
+    }
+    if rules.is_empty() {
+        if shape == Shape::Plain {
+            return;
+        }
+        // An example of each kind, for root to take up.
+        let examples: [&[(&str, &str)]; 2] = [
+            &[
+                ("on", "\"run\""),
+                ("program", "[\"/usr/bin/aws\", \"/usr/bin/vault\"]"),
+                ("descendants", "true"),
+                ("no_output", "true"),
+                ("not_searchable", "true"),
+                ("allow_interpreter", "false"),
+            ],
+            &[
+                ("on", "\"terminal\""),
+                ("program", "[\"/usr/bin/psql\"]"),
+                ("not_searchable", "true"),
+            ],
+        ];
+        for example in examples {
+            out.push_str("\n# [[rules]]\n");
+            for (key, value) in example {
+                writeln!(out, "# {key} = {value}").expect("write to a string");
+            }
+        }
+        return;
+    }
+    let note = match shape {
+        Shape::Example => "",
+        _ => "  # file",
+    };
+    for rule in rules {
+        let program: Vec<String> = rule
+            .program
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        out.push_str("\n[[rules]]\n");
+        writeln!(out, "on = {}{note}", toml::Value::from(rule.on.name()))
+            .and_then(|()| writeln!(out, "program = {}{note}", toml::Value::from(program)))
+            .expect("write to a string");
+        if rule.on == crate::rules::On::Run {
+            writeln!(out, "descendants = {}{note}", rule.descendants)
+                .and_then(|()| writeln!(out, "no_output = {}{note}", rule.no_output))
+                .expect("write to a string");
+        }
+        writeln!(out, "not_searchable = {}{note}", rule.not_searchable).expect("write to a string");
+    }
+}
+
+/// The tables and keys of the file, in `shape`; `defaults` are the built-in values, which an
+/// annotated print names beside the ones in force.
+fn write(out: &mut String, rows: &[Row], defaults: &[Row], shape: Shape) {
+    let documented = shape != Shape::Plain;
+    for (table, doc) in TABLES {
+        if !table.is_empty() {
+            out.push('\n');
+            if documented && !doc.is_empty() {
+                comment(out, doc);
+            }
+            writeln!(out, "[{table}]").expect("write to a string");
+        }
+        for setting in SETTINGS.iter().filter(|s| split(s.key).0 == table) {
+            let name = split(setting.key).1;
+            // The host's own `ttx`, found beside ttxd, is no default to ship.
+            let row = rows
+                .iter()
+                .find(|r| r.key == setting.key)
+                .filter(|_| shape != Shape::Example || setting.example.is_none());
+            if documented {
+                out.push('\n');
+                comment(out, setting.doc);
+                comment(out, &format!("Takes {}.", setting.takes));
+                let mut said = Vec::new();
+                if !setting.flag.is_empty() {
+                    said.push(format!("Flag: {}.", setting.flag));
+                }
+                if shape == Shape::Annotated {
+                    said.push(match defaults.iter().find(|r| r.key == setting.key) {
+                        Some(d) => format!("Default: {}.", d.value),
+                        None => "Default: unset.".into(),
+                    });
+                }
+                if !said.is_empty() {
+                    writeln!(out, "# {}", said.join(" ")).expect("write to a string");
+                }
+            }
+            match (row, shape) {
+                (Some(row), Shape::Example) => {
+                    writeln!(out, "{name} = {}", row.value).expect("write to a string");
+                }
+                (Some(row), _) => {
+                    writeln!(out, "{name} = {}  # {}", row.value, row.note)
+                        .expect("write to a string");
+                }
+                (None, Shape::Plain) => {}
+                (None, _) => match setting.example {
+                    Some(example) => writeln!(out, "# {name} = {example}"),
+                    None => writeln!(out, "# {name} is unset"),
+                }
+                .expect("write to a string"),
+            }
+        }
     }
 }
 
@@ -702,9 +1171,27 @@ mod tests {
         assert_eq!((off.pin_dir, off.indexer), (None, None));
     }
 
+    /// The shipped example, as the crate has it.
+    const EXAMPLE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/systemd/ttxd.toml.example");
+
     #[test]
-    fn the_example_file_parses_to_the_defaults() {
-        let example = parse(&[], include_str!("../systemd/ttxd.toml.example")).expect("example");
+    fn the_example_file_is_written_from_the_settings() {
+        let written = example();
+        // `just config-example` rewrites it.
+        if std::env::var_os("TTX_WRITE_EXAMPLE").is_some() {
+            fs::write(EXAMPLE_PATH, &written).expect("write the example");
+        }
+        let shipped = fs::read_to_string(EXAMPLE_PATH).expect("read the example");
+        assert!(
+            shipped == written,
+            "{EXAMPLE_PATH} is stale: run `just config-example`"
+        );
+    }
+
+    #[test]
+    fn the_example_file_parses_to_the_defaults_and_names_every_key() {
+        let text = fs::read_to_string(EXAMPLE_PATH).expect("read the example");
+        let example = parse(&[], &text).expect("example");
         let defaults = parse(&[], "").expect("defaults");
         assert_eq!(example.retention, defaults.retention);
         assert_eq!(
@@ -726,6 +1213,153 @@ mod tests {
             (example.output_cap, example.output_max),
             (defaults.output_cap, defaults.output_max)
         );
+        for setting in SETTINGS {
+            let (table, name) = split(setting.key);
+            let header = match table {
+                "" => 0,
+                "rules" => text.find("\n# [[rules]]\n").expect(setting.key),
+                table => text.find(&format!("\n[{table}]\n")).expect(setting.key),
+            };
+            let after = &text[header..];
+            let section = &after[..after[1..].find("\n[").map_or(after.len(), |n| n + 1)];
+            assert!(
+                section.contains(&format!("\n{name} = "))
+                    || section.contains(&format!("\n# {name} = ")),
+                "{} is not in the example",
+                setting.key
+            );
+        }
+    }
+
+    #[test]
+    fn every_key_the_file_takes_is_a_documented_setting_and_each_is_taken() {
+        // What the parser takes, from its own refusal of an unknown key in each table.
+        for table in TABLES.iter().map(|(t, _)| *t).chain(["rules"]) {
+            let file = match table {
+                "" => "unknown_key = 1\n".to_owned(),
+                "rules" => "[[rules]]\nunknown_key = 1\n".to_owned(),
+                table => format!("[{table}]\nunknown_key = 1\n"),
+            };
+            let error = format!("{:#}", parse(&[], &file).err().expect("refused"));
+            // serde says `a`, `a` or `b`, or one of `a`, `b`, `c`.
+            let expected = error
+                .split("expected ")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{error}"));
+            let expected = expected.trim_start_matches("one of ").replace(" or ", ", ");
+            for field in expected.split(", ").map(|f| f.trim().trim_matches('`')) {
+                let key = match table {
+                    "" => field.to_owned(),
+                    table => format!("{table}.{field}"),
+                };
+                let is_table = key == "rules" || TABLES.iter().any(|(t, _)| *t == key);
+                assert!(
+                    is_table || SETTINGS.iter().any(|s| s.key == key),
+                    "{key} is taken but not documented"
+                );
+            }
+        }
+        // And each documented one, alone in its table, is taken (a rule's are taken together,
+        // as the example's rules, below).
+        for setting in SETTINGS.iter().filter(|s| split(s.key).0 != "rules") {
+            let (table, name) = split(setting.key);
+            let value = setting.example.unwrap_or(match setting.takes {
+                SIZE => "\"1G\"",
+                AGE => "\"1d\"",
+                _ => "",
+            });
+            let value = match (setting.key, value) {
+                (_, v) if !v.is_empty() => v,
+                ("level", _) => "\"pipes\"",
+                ("allow_input", _) => "true",
+                ("relay_commands", _) => "[\"tmux\"]",
+                ("retention.output_max", _) => "\"4K\"",
+                _ => "\"/srv/x\"",
+            };
+            let file = match table {
+                "" => format!("{name} = {value}\n"),
+                table => format!("[{table}]\n{name} = {value}\n"),
+            };
+            if let Err(e) = parse(&[], &file) {
+                // Only the host's lack of a `ttx` beside ttxd may refuse one.
+                assert!(
+                    format!("{e:#}").contains("no ttx beside ttxd"),
+                    "{}: {e:#}",
+                    setting.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_examples_rules_taken_up_are_rules_and_print_back() {
+        let text = fs::read_to_string(EXAMPLE_PATH).expect("read the example");
+        let rules = &text[text.find("\n# [[rules]]\n").expect("rules")..];
+        let taken: String = rules
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .filter(|line| line.starts_with("[[rules]]") || line.contains(" = "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let opts = parse(&[], &taken).expect("the example's rules");
+        assert_eq!(opts.rules.len(), 2);
+        assert_eq!(
+            opts.rules[0].program,
+            [Path::new("/usr/bin/aws"), Path::new("/usr/bin/vault")]
+        );
+        assert!(opts.rules[0].no_output && opts.rules[0].descendants);
+        assert_eq!(opts.rules[1].on, crate::rules::On::Terminal);
+        // Printed, they read back the same.
+        let data = tempfile::tempdir().expect("store");
+        let store = data.path().to_str().expect("utf-8 path");
+        let printed = parse(&["--data-dir", store], &taken)
+            .expect("options")
+            .print(false);
+        assert!(
+            printed.contains("[[rules]]\non = \"run\"  # file\n"),
+            "{printed}"
+        );
+        assert_eq!(parse(&[], &printed).expect("printed").rules, opts.rules);
+        let error = format!(
+            "{:#}",
+            parse(&[], "[[rules]]\non = \"run\"\nprogram = [\"/a\"]\n")
+                .err()
+                .expect("refused")
+        );
+        assert!(error.contains("rules[0] in "), "{error}");
+    }
+
+    #[test]
+    fn each_settings_flag_is_one_ttxd_takes() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        for setting in SETTINGS.iter().filter(|s| !s.flag.is_empty()) {
+            let long = setting.flag.trim_start_matches("--");
+            assert!(
+                cli.get_arguments().any(|a| a.get_long() == Some(long)),
+                "{}: no flag {}",
+                setting.key,
+                setting.flag
+            );
+        }
+    }
+
+    #[test]
+    fn the_annotated_configuration_documents_every_key_beside_its_value() {
+        let data = tempfile::tempdir().expect("store");
+        let store = data.path().to_str().expect("utf-8 path");
+        let printed = parse(&["--data-dir", store, "--no-pin"], "level = \"pipes\"\n")
+            .expect("options")
+            .print(true);
+        for line in [
+            "# What is recorded at first",
+            "# Flag: --level. Default: \"ptys\".\nlevel = \"pipes\"  # file\n",
+            "# Flag: --pin-dir. Default: \"/sys/fs/bpf/ttx\".\n# pin_dir is unset\n",
+            "pin = false  # flag\n",
+            "# Flag: --text-cap. Default: \"80G\".\ntext_cap = \"80G\"  # default: four times",
+        ] {
+            assert!(printed.contains(line), "{line:?} in\n{printed}");
+        }
     }
 
     #[test]
@@ -977,7 +1611,7 @@ mod tests {
         let print_with = |args: &[&str]| {
             let mut all = vec!["--data-dir", store];
             all.extend(args);
-            parse(&all, file).expect("options").print()
+            parse(&all, file).expect("options").print(false)
         };
         let printed = print_with(&["--raw-cap", "5G", "--shells-cap", "1G"]);
         for line in [
