@@ -5,7 +5,7 @@
 //! proxy, whose own checks decide them.
 
 use super::*;
-use crate::keys::{Keys, NewKey, Session};
+use crate::keys::{Keys, NewKey, Session, id_of};
 use ttx_api::v1::{
     AddSessionGroupReply, AddSessionGroupRequest, AddToKeyRequest, CreateKeyReply,
     CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, KeyAccessRequest, KeyInfo,
@@ -191,9 +191,13 @@ impl Service {
     ) -> Result<(u32, String, Scope), Status> {
         let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
-        let joined = self.keys()?.joined();
+        let keys = Arc::clone(&self.keys);
         tokio::task::spawn_blocking(move || {
             let (owner, by) = owner_of(&live, uid, pid, &peer, named, what)?;
+            let joined = keys
+                .lock()
+                .map_err(|_| Status::internal("keys poisoned"))?
+                .joined(owner);
             Ok((
                 owner,
                 by,
@@ -257,7 +261,8 @@ impl Service {
                 peer,
                 req.uid,
                 req.scope,
-                "x".into(),
+                // No bits: what the key gives there already (`x` if new).
+                String::new(),
                 "keys are widened",
             )
             .await?;
@@ -374,7 +379,7 @@ impl Service {
             bits: ex.bits.clone(),
         };
         if let Err(why) = keys.exchanged(&ex, used, now) {
-            let _ = self.grants()?.revoke(g.id, 0);
+            self.grants()?.forget(g.id);
             return Err(Status::unavailable(why));
         }
         drop(keys);
@@ -570,7 +575,7 @@ impl Service {
         let id = id_arg(&req.session, "a session id is 16 bytes")?;
         let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
-        tokio::task::spawn_blocking(move || {
+        let (_, owner, _) = tokio::task::spawn_blocking(move || {
             by_hand_or_root(&live, uid, pid, &peer, "sessions join groups")?;
             // Root's join reaches any user's session; a user's, their own.
             live_session((uid != 0).then_some(uid), id, &binary)
@@ -578,7 +583,7 @@ impl Service {
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
         self.keys()?
-            .join(id, &req.group)
+            .join(owner, id, &req.group)
             .map_err(Status::invalid_argument)?;
         self.audit(
             "key",
@@ -599,23 +604,44 @@ impl Service {
 
     /// A grant a key was exchanged for was preempted or revoked: bar the key
     /// on that session until its owner adds it back.
-    pub(super) fn bar_key_of(&self, grant: Id, uid: u32) {
-        let link = self.grants.lock().ok().and_then(|g| g.key_of(grant));
-        if let Some(link) = link
-            && let Ok(mut keys) = self.keys()
-        {
-            keys.bar(link.key, link.session);
-            self.audit(
-                "key",
-                uid,
-                &format!("key {} barred from session {}", link.key, link.session),
-            );
+    /// Every other grant the key holds there is revoked too (`revoke`), or
+    /// barred from locking: a holder can hold several. Keys, then grants,
+    /// as an exchange takes them, so none lands in between.
+    pub(super) fn bar_key_of(&self, grant: Id, uid: u32, revoke: bool) -> Result<(), Status> {
+        let mut keys = self.keys()?;
+        let Some(link) = self
+            .grants
+            .lock()
+            .map_err(|_| Status::internal("grants poisoned"))?
+            .key_of(grant)
+        else {
+            return Ok(());
+        };
+        let unsaved = keys.bar(link.key, link.session);
+        let ended = self.grants()?.end_key_session(link, revoke);
+        drop(keys);
+        self.audit(
+            "key",
+            uid,
+            &format!(
+                "key {} barred from session {}; {ended} more of its grants there {}",
+                link.key,
+                link.session,
+                if revoke {
+                    "revoked"
+                } else {
+                    "barred from locking"
+                }
+            ),
+        );
+        match unsaved {
+            Some(why) => Err(Status::internal(format!(
+                "the key is barred from that session, but {why}: a daemon restart would lift \
+                 the bar"
+            ))),
+            None => Ok(()),
         }
     }
-}
-
-fn id_of(bytes: &[u8]) -> Id {
-    Id::from_bytes(bytes.try_into().unwrap_or_default())
 }
 
 /// A key for the record: its name, id, owner and holder.

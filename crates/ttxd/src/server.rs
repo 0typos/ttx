@@ -1670,7 +1670,8 @@ impl Ttxd for Service {
         &self,
         request: Request<RevokeGrantRequest>,
     ) -> Result<Response<RevokeGrantReply>, Status> {
-        let (uid, _) = caller(&request)?;
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
         let id = id_arg(&request.into_inner().id, "a grant id is 16 bytes")?;
         let g = self
             .grants()?
@@ -1681,7 +1682,20 @@ impl Ttxd for Service {
             uid,
             &format!("grant {} revoked ({})", g.id, g.principal),
         );
-        self.bar_key_of(g.id, uid);
+        // The owner's word, by hand, or root's, bars the key there: a key
+        // holder of the owner's uid ending its own grant is not.
+        if g.key.is_some() {
+            let live = Arc::clone(&self.live);
+            let by_hand = uid == 0
+                || tokio::task::spawn_blocking(move || {
+                    typed_by_hand(&live, pid, &peer, "grants are revoked").is_ok()
+                })
+                .await
+                .unwrap_or(false);
+            if by_hand {
+                self.bar_key_of(g.id, uid, true)?;
+            }
+        }
         Ok(Response::new(RevokeGrantReply {}))
     }
 
@@ -2217,7 +2231,7 @@ impl Ttxd for Service {
                     uid,
                     &format!("{}'s lock on proxy {} preempted", l.principal, proxy.pid),
                 );
-                self.bar_key_of(l.holder, uid);
+                self.bar_key_of(l.holder, uid, false)?;
                 lock_reply(proxy, l)
             }
             None => LockReply {

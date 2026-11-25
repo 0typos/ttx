@@ -118,7 +118,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             pty,
             no_pty,
             command,
-        } => std::process::exit(exec::run(&command, pty, no_pty)?),
+        } => {
+            // `ttx exec --pty` runs a proxy too, in no group.
+            start_in(&[]);
+            std::process::exit(exec::run(&command, pty, no_pty)?)
+        }
         Command::Private { command } => std::process::exit(shell::private(&command)?),
         Command::PrivateChild(Raw { args }) => private_child(&args),
         Command::Indexd(Raw { args }) => indexd::run(&args),
@@ -462,9 +466,15 @@ fn describe(frame: &v1::Frame) -> String {
 /// `ttx __session`), which says them to the daemon; the shell it starts
 /// never inherits them (`shell::env`).
 fn start_in(groups: &[String]) {
-    if !groups.is_empty() {
-        // SAFETY: called from dispatch before any thread is started.
-        unsafe { std::env::set_var(ttx_api::proxy::GROUPS_ENV, groups.join(",")) };
+    // Never groups this command was not given: one inherited from a login
+    // environment would join a session to a followed key unasked.
+    // SAFETY: called from dispatch before any thread is started.
+    unsafe {
+        if groups.is_empty() {
+            std::env::remove_var(ttx_api::proxy::GROUPS_ENV);
+        } else {
+            std::env::set_var(ttx_api::proxy::GROUPS_ENV, groups.join(","));
+        }
     }
 }
 

@@ -694,6 +694,46 @@ impl Grants {
         out
     }
 
+    /// Every live grant service key `link.key` has on `link.session` (and
+    /// what they narrowed): revoked, or barred from locking. A key holder
+    /// can hold several, and the owner's word reaches them all.
+    pub fn end_key_session(&mut self, link: KeyLink, revoke: bool) -> usize {
+        let mut n = 0;
+        for g in self
+            .by_hash
+            .values_mut()
+            .filter(|g| g.key == Some(link) && !g.revoked)
+        {
+            if revoke {
+                g.revoked = true;
+            } else {
+                g.no_lock = true;
+            }
+            n += 1;
+        }
+        // A lock one of them still holds goes too.
+        let held: Vec<Proxy> = self
+            .locks
+            .iter()
+            .filter(|(_, l)| {
+                self.by_hash
+                    .values()
+                    .any(|g| g.id == l.holder && g.key == Some(link))
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        for p in held {
+            self.locks.remove(&p);
+        }
+        n
+    }
+
+    /// Forget grant `id` as if it had never been issued: an exchange that
+    /// could not be completed holds no place in its key's cap.
+    pub fn forget(&mut self, id: Id) {
+        self.by_hash.retain(|_, g| g.id != id);
+    }
+
     /// The service key and session grant `id` was exchanged under.
     pub fn key_of(&self, id: Id) -> Option<KeyLink> {
         self.by_hash.values().find(|g| g.id == id)?.key
@@ -752,7 +792,7 @@ fn hash(token: &str) -> [u8; 32] {
 }
 
 /// 128 random bits, hex: the bearer secret.
-fn random_token() -> std::io::Result<String> {
+pub(crate) fn random_token() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
@@ -1274,6 +1314,43 @@ mod tests {
             g.issue_for_key(1000, "ci", "x", 60, P, 2000, link, NOW + 61_000_000_000)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_owners_word_on_one_key_grant_reaches_the_keys_other_grants_on_that_session() {
+        let mut g = Grants::default();
+        let link = KeyLink {
+            key: Id::try_now().expect("id"),
+            session: Id::try_now().expect("id"),
+        };
+        let elsewhere = KeyLink {
+            session: Id::try_now().expect("id"),
+            ..link
+        };
+        let (_, first) = key_grant(&mut g, link, 2000).expect("issue");
+        let (_, second) = key_grant(&mut g, link, 2000).expect("issue");
+        let (_, other) = key_grant(&mut g, elsewhere, 2000).expect("issue");
+        g.lock(&first, 2000, 60, NOW).expect("lock");
+        let (_, l) = g.preempt(P, NOW).expect("preempt");
+        assert_eq!(g.key_of(l.holder), Some(link));
+        // Preempted: no other grant of the key there relocks.
+        g.lock(&second, 2000, 60, NOW)
+            .expect("before the bar reaches it");
+        assert_eq!(g.end_key_session(link, false), 2);
+        assert!(
+            g.locked_against(&g.usable(&other, 2000, NOW).expect("live").clone(), NOW)
+                .is_none(),
+            "its lock went"
+        );
+        assert!(g.lock(&second, 2000, 60, NOW).is_err());
+        assert!(
+            g.check(&second, 'x', P, 1000, NOW).is_ok(),
+            "it still submits"
+        );
+        // Revoked: they all end; the key's grant on another session stays.
+        assert_eq!(g.end_key_session(link, true), 2);
+        assert!(g.check(&second, 'x', P, 1000, NOW).is_err());
+        assert!(g.check(&other, 'x', P, 1000, NOW).is_ok());
     }
 
     #[test]

@@ -8,7 +8,11 @@
 //! (or a group) is never covered by accident. With `follow`, a group also
 //! covers sessions that join later, but only those an agent owns or that
 //! joined by their owner's hand (or root's): a script that starts a
-//! `ttx shell --group` cannot widen a key.
+//! `ttx shell --group` cannot widen a key. A program running as the owner
+//! can start a `ttx agent shell --group`, which is covered; that terminal
+//! takes no relayed line, so the key reads only what such a program runs.
+//! A join is kept under the uid whose session it is: a proxy of another
+//! user's that claims the same id joins nothing of the owner's.
 //!
 //! Kept in one root-only file in the store (hashes only), across reboots,
 //! with revoked keys as records. A change that cannot be written is
@@ -16,7 +20,7 @@
 //! a file that cannot be read loads no keys and is never overwritten.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -97,8 +101,9 @@ pub struct Keys {
     /// Groups sessions joined after they started (`ttx shell group add`),
     /// by session id: until the daemon restarts. shortcut: not saved, so a
     /// restart leaves a followed session to its start groups; save it with
-    /// the keys if that bites.
-    joined: HashMap<Id, Vec<String>>,
+    /// the keys if that bites. Keyed by the session's owner too: any user's
+    /// proxy can claim any id.
+    joined: HashMap<(u32, Id), Vec<String>>,
     path: Option<PathBuf>,
     /// The file is there and could not be read: no keys, and no writes over it.
     unread: bool,
@@ -225,7 +230,7 @@ impl Keys {
         let id = Id::from_bytes(key.id.as_slice().try_into().unwrap_or_default());
         let secret = format!(
             "ttxk_{id}_{}",
-            random_hex().map_err(|e| format!("no randomness: {e}"))?
+            crate::grants::random_token().map_err(|e| format!("no randomness: {e}"))?
         );
         let hash = blake3::hash(secret.as_bytes()).as_bytes().to_vec();
         let owner = key.owner_uid;
@@ -339,7 +344,10 @@ impl Keys {
         if !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!("bits are some of {BITS:?}"));
         }
-        let joined = self.joined.get(&session.id).map_or(&[][..], Vec::as_slice);
+        let joined = self
+            .joined
+            .get(&(key.owner_uid, session.id))
+            .map_or(&[][..], Vec::as_slice);
         let scope = scope_bits(key, session, joined);
         let wanted = if bits.is_empty() {
             scope.clone()
@@ -411,18 +419,14 @@ impl Keys {
 
     /// A grant from `key` on `session` was preempted or revoked: the key may
     /// not be exchanged there again until its owner adds the session back.
-    /// Holds in memory whether or not it can be written.
-    pub fn bar(&mut self, key: Id, session: Id) {
-        let Some((_, k)) = self.keys.iter_mut().find(|(_, k)| k.id == key.to_bytes()) else {
-            return;
-        };
+    /// Holds in memory whether or not it can be written; why it was not, if not.
+    pub fn bar(&mut self, key: Id, session: Id) -> Option<String> {
+        let (_, k) = self.keys.iter_mut().find(|(_, k)| k.id == key.to_bytes())?;
         if k.barred.iter().any(|b| b.as_slice() == session.to_bytes()) {
-            return;
+            return None;
         }
         k.barred.push(session.to_bytes().to_vec());
-        if let Err(e) = self.save() {
-            eprintln!("ttxd: {e}");
-        }
+        self.save().err()
     }
 
     /// The holder of `secret` asks for `bits` on `session`, for `reason`.
@@ -518,20 +522,25 @@ impl Keys {
         })
     }
 
-    /// Groups sessions joined by hand since the daemon started, by session.
-    pub fn joined(&self) -> HashMap<Id, Vec<String>> {
-        self.joined.clone()
+    /// Groups `owner`'s sessions joined by hand since the daemon started, by session.
+    pub fn joined(&self, owner: u32) -> HashMap<Id, Vec<String>> {
+        self.joined
+            .iter()
+            .filter(|((uid, _), _)| *uid == owner)
+            .map(|((_, id), groups)| (*id, groups.clone()))
+            .collect()
     }
 
-    /// A running session joined `group` by its owner's hand, or root's.
-    pub fn join(&mut self, session: Id, group: &str) -> Result<(), String> {
+    /// `owner`'s running session joined `group` by its owner's hand, or root's.
+    pub fn join(&mut self, owner: u32, session: Id, group: &str) -> Result<(), String> {
         if !ttx_api::group_name(group) {
             return Err("a group is 1 to 32 of a-z 0-9 . _ -".into());
         }
-        if self.joined.len() >= MAX_JOINED && !self.joined.contains_key(&session) {
+        let at = (owner, session);
+        if self.joined.len() >= MAX_JOINED && !self.joined.contains_key(&at) {
             return Err("too many sessions have joined groups since the daemon started".into());
         }
-        let groups = self.joined.entry(session).or_default();
+        let groups = self.joined.entry(at).or_default();
         if groups.len() >= ttx_api::MAX_GROUPS && !groups.iter().any(|g| g == group) {
             return Err(format!(
                 "a session is in at most {} groups",
@@ -613,16 +622,24 @@ fn widen(
         .map(|(_, b)| b)
         .chain(groups.iter().map(|(_, b)| b));
     for bits in all_bits {
-        if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
+        if !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!("a key gives some of {BITS:?} (never w)"));
         }
     }
+    // No bits: what the key gives there already, else `x`.
+    let new_bits = |bits: &str| {
+        if bits.is_empty() {
+            "x".to_owned()
+        } else {
+            canonical(bits)
+        }
+    };
     for (id, bits) in sessions {
         match key.sessions.iter_mut().find(|s| s.id == id.to_bytes()) {
             Some(s) => s.bits = canonical(&(s.bits.clone() + &bits)),
             None => key.sessions.push(KeySession {
                 id: id.to_bytes().to_vec(),
-                bits: canonical(&bits),
+                bits: new_bits(&bits),
                 name: String::new(),
             }),
         }
@@ -635,7 +652,7 @@ fn widen(
             Some(g) => g.bits = canonical(&(g.bits.clone() + &bits)),
             None => key.groups.push(KeyScope {
                 group,
-                bits: canonical(&bits),
+                bits: new_bits(&bits),
                 ..KeyScope::default()
             }),
         }
@@ -698,15 +715,8 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-fn id_of(bytes: &[u8]) -> Id {
+pub(crate) fn id_of(bytes: &[u8]) -> Id {
     Id::from_bytes(bytes.try_into().unwrap_or_default())
-}
-
-/// 128 random bits, hex.
-fn random_hex() -> std::io::Result<String> {
-    let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 /// Replace `path` with `bytes` so that a crash at any point leaves either
@@ -795,17 +805,27 @@ mod tests {
         let agent = session(true, &["prod"]);
         let other_group = session(true, &["staging"]);
         let joined = session(false, &[]);
-        k.join(joined.id, "prod").expect("join");
+        k.join(OWNER, joined.id, "prod").expect("join");
+        // Another user's proxy can claim the same id: its join is its own.
+        let claimed = session(false, &[]);
+        k.join(OWNER + 1, claimed.id, "prod").expect("their join");
         assert!(bits(&k, &followed, &started).is_err());
         assert_eq!(bits(&k, &followed, &agent), Ok("x".into()));
         assert!(bits(&k, &followed, &other_group).is_err());
         assert_eq!(bits(&k, &followed, &joined), Ok("x".into()));
+        assert!(
+            bits(&k, &followed, &claimed).is_err(),
+            "not the owner's join"
+        );
         // Without --follow a group is what it held at creation (the server
         // passes those as sessions): later members are never covered.
         for s in [&started, &agent, &joined] {
             assert!(bits(&k, &captured, s).is_err());
         }
-        assert!(k.join(joined.id, "Prod").is_err(), "not a group name");
+        assert!(
+            k.join(OWNER, joined.id, "Prod").is_err(),
+            "not a group name"
+        );
     }
 
     #[test]
@@ -813,7 +833,10 @@ mod tests {
         let mut k = Keys::default();
         let s = session(false, &[]);
         assert!(k.create(new_key("a", &[(s.id, "w")], &[]), NOW).is_err());
-        assert!(k.create(new_key("a", &[(s.id, "")], &[]), NOW).is_err());
+        let (none_given, _) = k
+            .create(new_key("plain", &[(s.id, "")], &[]), NOW)
+            .expect("no bits");
+        assert_eq!(none_given.sessions[0].bits, "x", "x when none are given");
         assert!(k.create(new_key("a", &[], &[]), NOW).is_err());
         assert!(k.create(new_key("a b", &[(s.id, "x")], &[]), NOW).is_err());
         let mut follow = new_key("a", &[(s.id, "x")], &[]);
@@ -870,20 +893,25 @@ mod tests {
     }
 
     #[test]
-    fn a_barred_session_waits_for_its_owner_to_add_it_back() {
+    fn a_barred_session_waits_for_its_owner_to_add_it_back_with_no_more_bits() {
         let mut k = Keys::default();
         let s = session(false, &[]);
         let (key, secret) = k
-            .create(new_key("ci", &[(s.id, "x")], &[]), NOW)
+            .create(new_key("ci", &[(s.id, "r")], &[]), NOW)
             .expect("create");
-        k.bar(id_of(&key.id), s.id);
+        assert_eq!(k.bar(id_of(&key.id), s.id), None, "saved");
         let err = k
             .authorize(&secret, OWNER, &s, "", NOW)
             .expect_err("barred");
         assert!(err.contains("ttx key add"), "{err}");
-        k.add(OWNER, "ci", vec![(s.id, "x".into())], Vec::new(), NOW)
+        // Added back with no bits: what it gave before, not `x` besides.
+        k.add(OWNER, "ci", vec![(s.id, String::new())], Vec::new(), NOW)
             .expect("add back");
-        assert!(k.authorize(&secret, OWNER, &s, "", NOW).is_ok());
+        assert_eq!(bits(&k, &secret, &s), Ok("r".into()));
+        let new = session(false, &[]);
+        k.add(OWNER, "ci", vec![(new.id, String::new())], Vec::new(), NOW)
+            .expect("add a session");
+        assert_eq!(bits(&k, &secret, &new), Ok("x".into()), "a new one: x");
     }
 
     #[test]

@@ -983,8 +983,12 @@ Without bits, `--bits` applies (default `x`). There is no `w`. With
 only `ttx agent shell --group G` sessions and sessions added with
 `ttx shell group add` by you or root. A plain `ttx shell --group G` started
 later is not covered, because any program running as you could start one.
-`ttx key add NAME --session S` widens a key. Root makes keys for a user
-with `sudo ttx key create --uid 1000 ...`.
+A program running as you can also start a `ttx agent shell --group G`, and
+that session is covered. Such a terminal takes no relayed line, so the key
+can only read what that program runs there.
+`ttx key add NAME --session S` widens a key. Without bits, a session the key
+already names keeps its bits, and a new one gets `x`. Root makes keys for a
+user with `sudo ttx key create --uid 1000 ...`.
 
 The secret (`ttxk_<id>_<random>`) is written once to a `0600` file,
 `./NAME.key` by default. The daemon keeps only its hash. `--out -` prints
@@ -1014,9 +1018,12 @@ mark is the audit record. The list of recent uses is a convenience, saved
 at most once a minute.
 
 `ttx key revoke NAME` ends the key and every grant it was exchanged for at
-once. Preempting a key grant's lock (`ttx grant unlock --proxy`) or revoking
-the grant bars that key from that session until you add the session back
-with `ttx key add`.
+once. Preempting a key grant's lock (`ttx grant unlock --proxy`), or revoking
+the grant by hand or as root, bars that key from that session until you add
+the session back with `ttx key add NAME --session S`. The bar also reaches
+the key's other grants on that session: a preemption stops all of them from
+locking, and a revocation ends all of them. A holder that revokes its own
+grant does not bar itself.
 
 A key made with `--may-request` lets its holder ask for one exchange
 outside its scope: `ttx key request --session S --bits x "deploy v2"`. The
@@ -1037,7 +1044,10 @@ What this protects against, in plain words:
 - **An agent or script running as you** cannot make, widen or approve a
   key, because each of those needs a `ttx` typed at your keyboard. It also
   cannot add a session to a followed group by starting a `ttx shell
-  --group`.
+  --group`. It can start a `ttx agent shell --group` that a followed key
+  then covers, but only to read what that program itself runs there.
+- **Another user** cannot join your session to a group: a join counts only
+  for the user whose session it is.
 - **A holder asking for more** cannot word a request to look like
   something else, and it cannot leave a request lying around: an approval
   is used once and lapses after a day.
@@ -1048,7 +1058,8 @@ What this protects against, in plain words:
 Keys, their revocation records and requests are kept in `keys.pb` in the
 store and survive reboots. A change that cannot be written is refused. A
 revocation or bar that cannot be written still applies at once, and the
-command reports that the store must be writable again. A `keys.pb` that
+command fails with a message that the store must be writable again: a
+daemon restart before then would undo it. A `keys.pb` that
 cannot be read loads no keys and is never written over. Groups joined with
 `ttx shell group add` last until the daemon restarts. Groups given at start
 are kept by the session's proxy.
