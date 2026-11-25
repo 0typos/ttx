@@ -1006,8 +1006,15 @@ expiry to 30 days from now, earlier or later, at most 366 days, and leaves
 its scope alone. It is typed by hand, like `create`, and marked in the host
 log. Brought earlier, it ends the tokens the key was exchanged for, so none
 outlives it; a revoked or expired key cannot be extended: make a new one.
-The tokens a key gives last an hour at most whatever its expiry. Root makes
-keys for a user with `sudo ttx key create --uid 1000 ...`.
+The tokens a key gives last an hour at most whatever its expiry.
+
+Root acts on a user's keys as that user would, with `sudo`. It names the
+owner with `--uid 1000` only when the request could mean more than one
+user: `create` belongs to whoever runs the sessions it names (else its
+groups' running members), and `add`, `extend` and `revoke` to whoever has a
+live key of that name. When more than one user could be meant, the refusal
+lists their uids; when none is, it says so. Root's `ttx token issue
+--session S` is the session's owner's token, as with `--proxy`.
 
 The secret (`ttxk_<id>_<random>`) is written once to a `0600` file,
 `./NAME.key` by default. The daemon keeps only its hash. `--out -` prints

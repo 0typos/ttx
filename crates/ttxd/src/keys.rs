@@ -385,6 +385,16 @@ impl Keys {
             .collect()
     }
 
+    /// Every uid with a live key called `name`: whom root, naming no owner, means.
+    pub fn owners(&self, name: &str, now: u64) -> Vec<u32> {
+        self.keys
+            .iter()
+            .map(|(_, k)| k)
+            .filter(|k| k.name == name && !k.revoked && now < k.expires_unix_ns)
+            .map(|k| k.owner_uid)
+            .collect()
+    }
+
     /// The live key `secret` names, if a process of `uid` may use it now.
     pub fn held(&self, secret: &str, uid: u32, now: u64) -> Result<&KeyInfo, String> {
         let hash = blake3::hash(secret.as_bytes());

@@ -119,9 +119,10 @@ fn exchange_or_reuse(
 /// The longest a relayed line waits for a clear prompt.
 const RELAY_WAIT_MS: u32 = 60_000;
 
-/// Who acts on keys, and as which owner: root names the owner; anyone else
-/// is the owner, from a `ttx` typed at their own `ttx shell` (a key, like a
-/// grant, is never made by an agent the human started).
+/// Who acts on keys, and as which owner: root names the owner, or means
+/// the one uid `meant` gives (see [`one_owner`]); anyone else is the owner,
+/// from a `ttx` typed at their own `ttx shell` (a key, like a token, is never
+/// made by an agent the human started).
 fn owner_of(
     live: &SharedLive,
     uid: u32,
@@ -129,10 +130,13 @@ fn owner_of(
     peer: &PeerPin,
     named: Option<u32>,
     what: &str,
+    meant: impl FnOnce() -> Result<u32, Status>,
 ) -> Result<(u32, String), Status> {
     if uid == 0 {
-        let owner =
-            named.ok_or_else(|| Status::invalid_argument("root names the owner (--uid)"))?;
+        let owner = match named {
+            Some(owner) => owner,
+            None => meant()?,
+        };
         return Ok((owner, "root".into()));
     }
     if named.is_some_and(|n| n != uid) {
@@ -141,6 +145,62 @@ fn owner_of(
         ));
     }
     Ok((uid, by_hand_or_root(live, uid, pid, peer, what)?))
+}
+
+/// The one owner of `uids` (what root's request names: a key's name, its
+/// sessions), so root need not say `--uid` when only one user could be
+/// meant; refused, naming them, when several could, and when none does.
+fn one_owner(mut uids: Vec<u32>, subject: &str) -> Result<u32, Status> {
+    uids.sort_unstable();
+    uids.dedup();
+    match uids.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(Status::invalid_argument(format!(
+            "no user has {subject}: name the owner with --uid"
+        ))),
+        many => Err(Status::failed_precondition(format!(
+            "{subject} is more than one user's (uid {}): name the owner with --uid",
+            many.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", uid ")
+        ))),
+    }
+}
+
+/// The owners a root request naming none could mean: when `widening` a key,
+/// whoever has a live key called `name`; for a new key, whoever runs the
+/// sessions it names, else its groups' running members (as a group would
+/// take them in).
+fn owners_meant(
+    keys: &Keys,
+    (name, widening): (&str, bool),
+    entries: &[KeyScope],
+    live: &[(Proxy, u32, Session)],
+    now: u64,
+) -> Vec<u32> {
+    if widening {
+        return keys.owners(name, now);
+    }
+    let named: Vec<u32> = live
+        .iter()
+        .filter(|(_, _, s)| entries.iter().any(|e| e.session == s.id.to_bytes()))
+        .map(|(_, uid, _)| *uid)
+        .collect();
+    if !named.is_empty() || entries.iter().any(|e| !e.session.is_empty()) {
+        return named;
+    }
+    live.iter()
+        .filter(|(_, uid, s)| {
+            let joined = keys.joined(*uid);
+            !s.agent
+                && entries.iter().any(|e| {
+                    s.groups.contains(&e.group)
+                        || joined.get(&s.id).is_some_and(|j| j.contains(&e.group))
+                })
+        })
+        .map(|(_, uid, _)| *uid)
+        .collect()
 }
 
 /// Root, or a `ttx` typed at the caller's own `ttx shell`: who, for the record.
@@ -320,7 +380,7 @@ impl Service {
         named: Option<u32>,
         (name, mut entries): (String, Vec<KeyScope>),
         bits: String,
-        what: &'static str,
+        (what, widening): (&'static str, bool),
     ) -> Result<(u32, String, Scope), Status> {
         let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
@@ -328,8 +388,28 @@ impl Service {
         let slot = scan_slot(uid)?;
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let (owner, by) = owner_of(&live, uid, pid, &peer, named, what)?;
-            let running = live_sessions(Some(owner), &binary);
+            // Root's view is everyone's, from which the owner may be inferred.
+            let all = (uid == 0).then(|| live_sessions(None, &binary));
+            let (owner, by) = owner_of(&live, uid, pid, &peer, named, what, || {
+                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                let meant = owners_meant(
+                    &keys,
+                    (&name, widening),
+                    &entries,
+                    all.as_deref().unwrap_or_default(),
+                    now_unix_ns(),
+                );
+                let subject = if widening {
+                    format!("a live key named {name}")
+                } else {
+                    "the sessions named".to_owned()
+                };
+                one_owner(meant, &subject)
+            })?;
+            let running = match all {
+                Some(all) => all.into_iter().filter(|(_, u, _)| *u == owner).collect(),
+                None => live_sessions(Some(owner), &binary),
+            };
             let joined = {
                 let mut keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
                 // What the key names already, named again without bits, keeps
@@ -367,7 +447,7 @@ impl Service {
                 req.uid,
                 (req.name.clone(), req.scope),
                 bits.clone(),
-                "keys are made",
+                ("keys are made", false),
             )
             .await?;
         let uid = uid.0;
@@ -412,7 +492,7 @@ impl Service {
                 (req.name.clone(), req.scope),
                 // Empty: what the key gives there already, else its own bits.
                 req.bits,
-                "keys are widened",
+                ("keys are widened", true),
             )
             .await?;
         let uid = uid.0;
@@ -443,8 +523,16 @@ impl Service {
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
+        let keys = Arc::clone(&self.keys);
+        let name = req.name.clone();
         let (owner, by) = tokio::task::spawn_blocking(move || {
-            owner_of(&live, uid, pid, &peer, req.uid, "keys are extended")
+            owner_of(&live, uid, pid, &peer, req.uid, "keys are extended", || {
+                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                one_owner(
+                    keys.owners(&name, now_unix_ns()),
+                    &format!("a live key named {name}"),
+                )
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -484,8 +572,16 @@ impl Service {
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
+        let keys = Arc::clone(&self.keys);
+        let name = req.name.clone();
         let (owner, by) = tokio::task::spawn_blocking(move || {
-            owner_of(&live, uid, pid, &peer, req.uid, "keys are revoked")
+            owner_of(&live, uid, pid, &peer, req.uid, "keys are revoked", || {
+                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                one_owner(
+                    keys.owners(&name, now_unix_ns()),
+                    &format!("a live key named {name}"),
+                )
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -914,6 +1010,77 @@ mod tests {
             may_request,
             created_by: "test".into(),
         }
+    }
+
+    #[test]
+    fn root_means_the_one_owner_a_request_names_and_lists_them_when_several() {
+        let (proxy, _) = me();
+        let in_group = |agent, group: &str| Session {
+            id: Id::try_now().expect("id"),
+            agent,
+            groups: vec![group.into()],
+        };
+        let (a, b, planted) = (
+            in_group(false, "ci"),
+            in_group(false, "cd"),
+            in_group(true, "cd"),
+        );
+        let live = vec![
+            (proxy, 1000, a.clone()),
+            (proxy, 1001, b.clone()),
+            (proxy, 1002, planted.clone()),
+        ];
+        let keys = Keys::default();
+        let session = |s: &Session| KeyScope {
+            session: s.id.to_bytes().to_vec(),
+            ..KeyScope::default()
+        };
+        let group = |g: &str| KeyScope {
+            group: g.into(),
+            ..KeyScope::default()
+        };
+        let meant = |entries: &[KeyScope]| {
+            one_owner(
+                owners_meant(&keys, ("k", false), entries, &live, NOW),
+                "that",
+            )
+        };
+        assert_eq!(
+            meant(&[session(&a), group("cd")]).ok(),
+            Some(1000),
+            "a session decides"
+        );
+        assert_eq!(
+            meant(&[group("cd")]).ok(),
+            Some(1001),
+            "an agent's member is no one's word"
+        );
+        let both = meant(&[session(&a), session(&b)]).expect_err("two owners");
+        assert!(
+            both.message().contains("uid 1000, uid 1001") && both.message().contains("--uid"),
+            "{}",
+            both.message()
+        );
+        let none = meant(&[session(&in_group(false, "ci"))]).expect_err("no such session");
+        assert!(none.message().contains("--uid"), "{}", none.message());
+        // A change to a key means whoever has a live key of that name.
+        let mut keys = Keys::default();
+        for owner in [1000, 1001] {
+            keys.create(
+                NewKey {
+                    owner,
+                    ..new_key(owner, "ci", a.id, "x", false)
+                },
+                NOW,
+            )
+            .expect("create");
+        }
+        keys.create(new_key(1002, "cd", a.id, "x", false), NOW)
+            .expect("create");
+        assert_eq!(one_owner(keys.owners("cd", NOW), "cd").ok(), Some(1002));
+        assert!(one_owner(keys.owners("ci", NOW), "ci").is_err());
+        keys.revoke(1000, "ci", NOW).expect("revoke");
+        assert_eq!(one_owner(keys.owners("ci", NOW), "ci").ok(), Some(1001));
     }
 
     #[test]

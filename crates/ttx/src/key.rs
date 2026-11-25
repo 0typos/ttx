@@ -37,7 +37,7 @@ pub struct ScopeArgs {
     /// never an agent's session, which --session names.
     #[arg(long, value_name = "G[:BITS]")]
     pub group: Vec<String>,
-    /// Root: the owner whose sessions these are.
+    /// Root: the owner whose sessions these are, when they (or the key's name) are not one user's.
     #[arg(long, value_name = "UID")]
     pub uid: Option<u32>,
 }
@@ -92,7 +92,7 @@ pub enum Key {
         /// How long from now it lives: 90d, 12h, or seconds; at most 366d.
         #[arg(long, value_parser = lifetime)]
         expires: u64,
-        /// Root: the key's owner.
+        /// Root: the key's owner, when more than one user has a key of that name.
         #[arg(long, value_name = "UID")]
         uid: Option<u32>,
     },
@@ -100,7 +100,7 @@ pub enum Key {
     Revoke {
         /// The key's name.
         name: String,
-        /// Root: the key's owner.
+        /// Root: the key's owner, when more than one user has a key of that name.
         #[arg(long, value_name = "UID")]
         uid: Option<u32>,
     },
