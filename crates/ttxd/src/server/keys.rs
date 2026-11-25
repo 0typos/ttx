@@ -9,7 +9,7 @@ use crate::keys::{Keys, NewKey, Session, id_of};
 use ttx_api::v1::{
     AddSessionGroupReply, AddSessionGroupRequest, AddToKeyRequest, CreateKeyReply,
     CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, ExtendKeyRequest,
-    KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope, KeySession, KeyUse, ListKeyRequestsReply,
+    KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope, KeyUse, ListKeyRequestsReply,
     ListKeysReply, ListKeysRequest, ListSessionGroupsReply, ListSessionGroupsRequest,
     RelaySubmitReply, RelaySubmitRequest, RevokeKeyRequest, SessionGroups,
 };
@@ -169,39 +169,47 @@ fn one_owner(mut uids: Vec<u32>, subject: &str) -> Result<u32, Status> {
     }
 }
 
-/// The owners a root request naming none could mean: when `widening` a key,
+/// The owner a root request naming none means: when `widening` a key,
 /// whoever has a live key called `name`; for a new key, whoever runs the
-/// sessions it names, else its groups' running members (as a group would
-/// take them in).
-fn owners_meant(
+/// sessions it names by id. Never a group's members: any user can start a
+/// session in any group, so root's key would be whoever's did; a key that
+/// names only groups needs `--uid`.
+fn owner_meant(
     keys: &Keys,
     (name, widening): (&str, bool),
     entries: &[KeyScope],
     live: &[(Proxy, u32, Session)],
     now: u64,
-) -> Vec<u32> {
+) -> Result<u32, Status> {
     if widening {
-        return keys.owners(name, now);
+        return one_owner(keys.owners(name, now), &format!("a live key named {name}"));
     }
-    let named: Vec<u32> = live
+    if entries.iter().all(|e| e.session.is_empty()) {
+        let mut members: Vec<String> = live
+            .iter()
+            .filter(|(_, _, s)| entries.iter().any(|e| s.groups.contains(&e.group)))
+            .map(|(_, uid, _)| format!("uid {uid}"))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        return Err(Status::invalid_argument(format!(
+            "a key that names only groups is made for the owner --uid names{}",
+            if members.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (the groups' running members are {}'s)",
+                    members.join(", ")
+                )
+            }
+        )));
+    }
+    let named = live
         .iter()
         .filter(|(_, _, s)| entries.iter().any(|e| e.session == s.id.to_bytes()))
         .map(|(_, uid, _)| *uid)
         .collect();
-    if !named.is_empty() || entries.iter().any(|e| !e.session.is_empty()) {
-        return named;
-    }
-    live.iter()
-        .filter(|(_, uid, s)| {
-            let joined = keys.joined(*uid);
-            !s.agent
-                && entries.iter().any(|e| {
-                    s.groups.contains(&e.group)
-                        || joined.get(&s.id).is_some_and(|j| j.contains(&e.group))
-                })
-        })
-        .map(|(_, uid, _)| *uid)
-        .collect()
+    one_owner(named, "the sessions named")
 }
 
 /// Root, or a `ttx` typed at the caller's own `ttx shell`: who, for the record.
@@ -282,7 +290,9 @@ fn one_claim(all: &[(Proxy, u32, Session)], id: Id) -> Result<&(Proxy, u32, Sess
 /// owner's), each group with its live members now, by id; bits from the
 /// entry, else `default`. A group never takes in a session an agent owns:
 /// any program of the owner's can start one in the group just before the key
-/// is made. The owner names one with `--session` to have it.
+/// is made. The owner names one with `--session` to have it. That narrows
+/// planting, it does not stop it (such a program can start a plain `ttx shell
+/// --group` too): the reply lists what was taken in, for the owner to check.
 fn scope_of(
     owner: u32,
     entries: &[KeyScope],
@@ -357,18 +367,11 @@ impl Service {
     /// groups took in just now.
     fn shown_with(&self, key: KeyInfo, captured: &[Id]) -> KeyInfo {
         let mut key = self.shown(key);
+        // Each is one of the key's sessions now: `widen` put it there.
         key.captured = captured
             .iter()
-            .map(|id| {
-                key.sessions
-                    .iter()
-                    .find(|s| s.id == id.to_bytes())
-                    .cloned()
-                    .unwrap_or_else(|| KeySession {
-                        id: id.to_bytes().to_vec(),
-                        ..KeySession::default()
-                    })
-            })
+            .filter_map(|id| key.sessions.iter().find(|s| s.id == id.to_bytes()))
+            .cloned()
             .collect();
         key
     }
@@ -390,22 +393,16 @@ impl Service {
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             // Root's view is everyone's, from which the owner may be inferred.
-            let all = (uid == 0).then(|| live_sessions(None, &binary));
+            let all = (uid == 0 && named.is_none()).then(|| live_sessions(None, &binary));
             let (owner, by) = owner_of(&live, uid, pid, &peer, named, what, || {
                 let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                let meant = owners_meant(
+                owner_meant(
                     &keys,
                     (&name, widening),
                     &entries,
                     all.as_deref().unwrap_or_default(),
                     now_unix_ns(),
-                );
-                let subject = if widening {
-                    format!("a live key named {name}")
-                } else {
-                    "the sessions named".to_owned()
-                };
-                one_owner(meant, &subject)
+                )
             })?;
             let running = match all {
                 Some(all) => all.into_iter().filter(|(_, u, _)| *u == owner).collect(),
@@ -537,17 +534,13 @@ impl Service {
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
-        // Held while the tokens go, so no exchange lands between the two.
-        let mut keys = self.keys()?;
-        let (key, earlier) = keys
-            .extend(owner, &req.name, req.ttl_secs, now_unix_ns())
-            .map_err(Status::failed_precondition)?;
-        let ended = if earlier {
-            self.grants()?.revoke_key(id_of(&key.id)).len()
-        } else {
-            0
-        };
-        drop(keys);
+        let (key, ended, unsaved) = extend(
+            &mut *self.keys()?,
+            &mut *self.grants()?,
+            owner,
+            (&req.name, req.ttl_secs),
+            now_unix_ns(),
+        )?;
         self.audit(
             "key",
             uid,
@@ -555,13 +548,15 @@ impl Service {
                 "{} extended by {by} until {}{}",
                 describe(&key),
                 key.expires_unix_ns,
-                if earlier {
-                    format!(", earlier: {ended} tokens ended")
-                } else {
-                    String::new()
-                }
+                ended.map_or_else(String::new, |n| format!(", earlier: {n} tokens ended"))
             ),
         );
+        if let Some(why) = unsaved {
+            return Err(Status::internal(format!(
+                "the key ends earlier now and its tokens ended, but {why}: a daemon restart \
+                 would bring the later expiry back; extend it again once the store is writable"
+            )));
+        }
         Ok(Response::new(self.shown(key)))
     }
 
@@ -968,6 +963,24 @@ impl Service {
     }
 }
 
+/// Move `owner`'s key `name` to end `ttl_secs` from `now`: brought earlier,
+/// every token it was exchanged for ends (how many: `Some`), so none outlives
+/// it, and that holds in memory even when it cannot be written (why, if not).
+/// Keys, then grants, as an exchange takes them, so none lands in between.
+fn extend(
+    keys: &mut Keys,
+    grants: &mut crate::grants::Grants,
+    owner: u32,
+    (name, ttl_secs): (&str, u64),
+    now: u64,
+) -> Result<(KeyInfo, Option<usize>, Option<String>), Status> {
+    let (key, earlier, unsaved) = keys
+        .extend(owner, name, ttl_secs, now)
+        .map_err(Status::failed_precondition)?;
+    let ended = earlier.then(|| grants.revoke_key(id_of(&key.id)).len());
+    Ok((key, ended, unsaved))
+}
+
 /// A key for the record: its name, id, owner and holder.
 fn describe(key: &KeyInfo) -> String {
     format!(
@@ -1058,21 +1071,22 @@ mod tests {
             group: g.into(),
             ..KeyScope::default()
         };
-        let meant = |entries: &[KeyScope]| {
-            one_owner(
-                owners_meant(&keys, ("k", false), entries, &live, NOW),
-                "that",
-            )
-        };
+        let meant = |entries: &[KeyScope]| owner_meant(&keys, ("k", false), entries, &live, NOW);
         assert_eq!(
             meant(&[session(&a), group("cd")]).ok(),
             Some(1000),
             "a session decides"
         );
-        assert_eq!(
-            meant(&[group("cd")]).ok(),
-            Some(1001),
-            "an agent's member is no one's word"
+        // Any user can start a session in a group: its members are never the owner's word.
+        let groups = meant(&[group("cd")]).expect_err("only groups");
+        assert!(
+            groups.message().contains("--uid") && groups.message().contains("uid 1001"),
+            "{}",
+            groups.message()
+        );
+        assert!(
+            meant(&[group("ci")]).is_err(),
+            "one user's members are not enough either"
         );
         let both = meant(&[session(&a), session(&b)]).expect_err("two owners");
         assert!(
@@ -1096,10 +1110,60 @@ mod tests {
         }
         keys.create(new_key(1002, "cd", a.id, "x", false), NOW)
             .expect("create");
-        assert_eq!(one_owner(keys.owners("cd", NOW), "cd").ok(), Some(1002));
-        assert!(one_owner(keys.owners("ci", NOW), "ci").is_err());
+        let widened = |keys: &Keys, name: &str| owner_meant(keys, (name, true), &[], &live, NOW);
+        assert_eq!(widened(&keys, "cd").ok(), Some(1002));
+        let two = widened(&keys, "ci").expect_err("two users' ci");
+        assert!(
+            two.message().contains("uid 1000, uid 1001"),
+            "{}",
+            two.message()
+        );
         keys.revoke(1000, "ci", NOW).expect("revoke");
-        assert_eq!(one_owner(keys.owners("ci", NOW), "ci").ok(), Some(1001));
+        assert_eq!(widened(&keys, "ci").ok(), Some(1001));
+    }
+
+    #[test]
+    fn a_key_brought_earlier_ends_its_tokens_and_one_extended_later_keeps_them() {
+        let (proxy, owner) = me();
+        let holder = owner + 1;
+        let (mut keys, mut grants) = (Keys::default(), Grants::default());
+        let session = Session {
+            id: Id::try_now().expect("id"),
+            agent: false,
+            groups: Vec::new(),
+        };
+        let (_, secret) = keys
+            .create(new_key(owner, "ci", session.id, "x", false), NOW)
+            .expect("create");
+        let token = |keys: &mut Keys, grants: &mut Grants| {
+            exchange_or_reuse(
+                keys,
+                grants,
+                &secret,
+                holder,
+                &session,
+                proxy,
+                "x",
+                KeyUse::default(),
+                NOW,
+            )
+            .expect("exchange")
+            .token
+        };
+        let first = token(&mut keys, &mut grants);
+        let (_, ended, _) =
+            extend(&mut keys, &mut grants, owner, ("ci", 30 * 86_400), NOW).expect("later");
+        assert_eq!(ended, None);
+        assert!(grants.usable(&first, holder, NOW).is_ok(), "kept");
+        let (key, ended, unsaved) =
+            extend(&mut keys, &mut grants, owner, ("ci", 600), NOW).expect("earlier");
+        assert_eq!((ended, unsaved), (Some(1), None));
+        assert_eq!(key.expires_unix_ns, NOW + 600 * 1_000_000_000);
+        assert!(grants.usable(&first, holder, NOW).is_err(), "ended with it");
+        // The next is fresh, and lasts no longer than the key.
+        let next = token(&mut keys, &mut grants);
+        let g = grants.usable(&next, holder, NOW).expect("fresh").clone();
+        assert!(next != first && g.expires_unix_ns <= key.expires_unix_ns);
     }
 
     #[test]

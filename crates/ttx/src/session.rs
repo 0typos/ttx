@@ -579,14 +579,23 @@ pub(crate) fn select(target: &str) -> anyhow::Result<Vec<Live>> {
     Ok(found)
 }
 
+/// [`resolve`] over `live`, apart from where the sessions are read.
 fn pick(live: Vec<Live>, target: &str) -> anyhow::Result<Option<Live>> {
     let exact =
         |l: &Live| l.entry.id == target || (!l.entry.name.is_empty() && l.entry.name == target);
     let mut found: Vec<Live> = if live.iter().any(exact) {
         live.into_iter().filter(exact).collect()
     } else if target.len() >= MIN_PREFIX {
-        // Ids are written in capitals; a start typed in lower case is the same id.
-        let start = target.to_ascii_uppercase();
+        // Ids are written in capitals, and read as Crockford's base32 reads them:
+        // in either case, with I and L as 1 and O as 0.
+        let start: String = target
+            .chars()
+            .map(|c| match c.to_ascii_uppercase() {
+                'I' | 'L' => '1',
+                'O' => '0',
+                c => c,
+            })
+            .collect();
         live.into_iter()
             .filter(|l| l.entry.id.starts_with(&start))
             .collect()
@@ -1045,6 +1054,7 @@ fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s    
         );
         live[0].entry.id = "1ABCDEFGH2JKMNPQRSTVWXYZ01".into();
         assert_eq!(pid(&live, "1abcde").ok(), Some(Some(900)), "a start");
+        assert_eq!(pid(&live, "labcde").ok(), Some(Some(900)), "l is 1");
         live[0].entry.id = "0KX3QGZ8F5M2A7R9C1D4E6H8J0".into();
         let two = pid(&live, "0kx3qh1b2c3d4e5f6g7h8j9k0")
             .expect_err("a start two share")

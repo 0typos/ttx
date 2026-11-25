@@ -999,10 +999,13 @@ ttx key create ci-runner --session build:rx --group ci:x --expires 30d \
 
 `--session S[:bits]` names a running session by id or name and
 `--group G[:bits]` takes the group's running members now, except sessions
-an agent owns: any program running as you could start one in the group
-just before you make the key, so name one with `--session` to have it.
-`ttx key create` and `ttx key add` print the sessions the groups took in,
-by id and name, so you see exactly what the key reaches. Each is stored
+an agent owns (`ttx agent shell --group G`), which a program running as you
+could start just before you make the key; name one with `--session` to have
+it. That is not a wall: such a program can as well start a plain
+`ttx shell --group G` in the background, and that one is taken in. So
+`ttx key create` and `ttx key add` print every session the groups took in,
+by id and name: check the list, and `ttx key revoke` a key that reaches more
+than you meant. Each is stored
 by its session id, so a session started later under the same name is not
 covered. Bits are `r` (history and live output) and `x` (submit lines).
 Without bits, `--bits` applies (default `x`), and the key keeps it as its
@@ -1028,10 +1031,11 @@ The tokens a key gives last an hour at most whatever its expiry.
 
 Root acts on a user's keys as that user would, with `sudo`. It names the
 owner with `--uid 1000` only when the request could mean more than one
-user: `create` belongs to whoever runs the sessions it names (else its
-groups' running members), and `add`, `extend` and `revoke` to whoever has a
+user: `create` belongs to whoever runs the sessions it names by id or name, and `add`, `extend` and `revoke` to whoever has a
 live key of that name. When more than one user could be meant, the refusal
-lists their uids; when none is, it says so. Root's `ttx token issue
+lists their uids; when none is, it says so. A key that names only groups
+always needs `--uid`: any user can start a session in any group, so the
+groups' members are no one's word for whose key it is. Root's `ttx token issue
 --session S` is the session's owner's token, as with `--proxy`.
 
 The secret (`ttxk_<id>_<random>`) is written once to a `0600` file,

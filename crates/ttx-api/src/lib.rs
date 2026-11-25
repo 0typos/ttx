@@ -669,6 +669,7 @@ mod label_tests {
             "GH_PAT",
             "SSH_KEY",
             "TTX_TOKEN",
+            "TTX_GRANT",
             "SENTRY_DSN",
             "SLACK_WEBHOOK_URL",
             "DOCKER_AUTH_CONFIG",

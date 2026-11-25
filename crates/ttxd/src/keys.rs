@@ -318,34 +318,39 @@ impl Keys {
     }
 
     /// Move `owner`'s live key `name` to expire `ttl_secs` from now, earlier
-    /// or later; says whether that is earlier. Brought earlier, the tokens
-    /// it was given are forgotten here and are the caller's to end, so none
-    /// outlives it.
+    /// or later; says whether that is earlier. Brought earlier, it holds in
+    /// memory whether or not it can be written (why, in the third value), as a
+    /// revocation does, and the tokens it was given are forgotten here and are
+    /// the caller's to end, so none outlives it. Later, a write that fails
+    /// refuses it.
     pub fn extend(
         &mut self,
         owner: u32,
         name: &str,
         ttl_secs: u64,
         now: u64,
-    ) -> Result<(KeyInfo, bool), String> {
+    ) -> Result<(KeyInfo, bool, Option<String>), String> {
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
             return Err(format!(
                 "a key lives 1 s to {} days from now",
                 MAX_TTL_SECS / 86_400
             ));
         }
-        let (key, earlier) = self.saved(|k| {
-            let key = k.live_mut(owner, name, now)?;
-            let until = now.saturating_add(ttl_secs.saturating_mul(NS));
-            let earlier = until < key.expires_unix_ns;
-            key.expires_unix_ns = until;
-            Ok((key.clone(), earlier))
-        })?;
-        if earlier {
-            self.tokens
-                .retain(|(k, _, _), _| k.to_bytes() != key.id.as_slice());
+        let until = now.saturating_add(ttl_secs.saturating_mul(NS));
+        let key = self.live_mut(owner, name, now)?;
+        if until >= key.expires_unix_ns {
+            let key = self.saved(|k| {
+                let key = k.live_mut(owner, name, now)?;
+                key.expires_unix_ns = until;
+                Ok(key.clone())
+            })?;
+            return Ok((key, false, None));
         }
-        Ok((key, earlier))
+        key.expires_unix_ns = until;
+        let key = key.clone();
+        self.tokens
+            .retain(|(k, _, _), _| k.to_bytes() != key.id.as_slice());
+        Ok((key, true, self.save().err()))
     }
 
     /// Revoke `owner`'s key `name`: at once, in memory, whether or not that
@@ -1210,12 +1215,12 @@ mod tests {
         let (_, secret) = k
             .create(new_key("ci", &[(s.id, "x")], &[]), NOW)
             .expect("create");
-        let (key, earlier) = k.extend(OWNER, "ci", 90 * 86_400, NOW).expect("longer");
+        let (key, earlier, _) = k.extend(OWNER, "ci", 90 * 86_400, NOW).expect("longer");
         assert!(!earlier);
         assert_eq!(key.expires_unix_ns, NOW + 90 * 86_400 * NS);
         assert_eq!(key.sessions.len(), 1, "the scope unchanged");
         k.cache(id_of(&key.id), s.id, "x", "tok".into());
-        let (key, earlier) = k.extend(OWNER, "ci", 60, NOW).expect("shorter");
+        let (key, earlier, _) = k.extend(OWNER, "ci", 60, NOW).expect("shorter");
         assert!(earlier && key.expires_unix_ns == NOW + 60 * NS);
         assert!(
             k.cached(id_of(&key.id), s.id, "x").is_none(),
@@ -1480,6 +1485,15 @@ mod tests {
                 .is_err()
         );
         assert_eq!(bits(&k, &secret, &s), Ok("x".into()), "put back");
+        let end = k.list(OWNER, "ci")[0].expires_unix_ns;
+        assert!(
+            k.extend(OWNER, "ci", 60 * 86_400, NOW).is_err(),
+            "later: refused"
+        );
+        assert_eq!(k.list(OWNER, "ci")[0].expires_unix_ns, end, "put back");
+        let (_, earlier, unsaved) = k.extend(OWNER, "ci", 3600, NOW).expect("earlier: held");
+        assert!(earlier && unsaved.is_some(), "said");
+        assert_eq!(k.list(OWNER, "ci")[0].expires_unix_ns, NOW + 3600 * NS);
         let (_, unsaved) = k.revoke(OWNER, "ci", NOW).expect("revoked");
         assert!(
             unsaved.is_some_and(|why| why.contains("written again")),
