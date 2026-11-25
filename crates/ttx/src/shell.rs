@@ -15,7 +15,8 @@
 //! The proxy is non-dumpable, never blocks on the spool, and does not need
 //! the daemon: the daemon sees the proxy write the inner master and derives
 //! the relay (rule 1) on its own. SIGTERM, SIGHUP, SIGINT, and SIGQUIT to
-//! the proxy hang the command up and end the recording cleanly.
+//! the proxy hang the command up and end the recording cleanly, as does
+//! `ttx shell stop` from anywhere (see `session`).
 //!
 //! The daemon saves recordings from anonymous files. An explicit `TTX_SPOOL`
 //! writes local files in that directory instead.
@@ -47,14 +48,10 @@ const ECHO: u32 = libc::ECHO;
 const VEOF: u8 = 0x04;
 
 /// Run the proxy until the command's side of the terminal closes; returns
-/// the exit status to leave with.
-pub fn run(command: &[String]) -> anyhow::Result<i32> {
-    run_as(command, false, None)
-}
-
-/// `ttx shell --label NAME [command...]`: the same, with its recording named from the start.
-pub fn run_labelled(label: &str, command: &[String]) -> anyhow::Result<i32> {
-    run_as(command, false, Some(crate::client::launch_label(label)?))
+/// the exit status to leave with. A name (`ttx shell --name`) is the
+/// session's, unique among the user's running ones, and its recording's label.
+pub fn run(command: &[String], name: Option<&str>) -> anyhow::Result<i32> {
+    run_as(command, false, name)
 }
 
 /// `ttx private [command...]` (DELIVERABLES section 8, acceptance criterion
@@ -68,7 +65,7 @@ pub fn private(command: &[String]) -> anyhow::Result<i32> {
     run_as(command, true, None)
 }
 
-fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::Result<i32> {
+fn run_as(command: &[String], private: bool, name: Option<&str>) -> anyhow::Result<i32> {
     protect_proxy()?;
 
     let (interactive, outer, size) = outer_terminal()?;
@@ -103,6 +100,13 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
     // Opened before the fork so a spool that cannot be written stops us
     // before the command starts, and the signals are caught before it can
     // exit.
+    // A private terminal is no session to list or stop: nothing records it.
+    // A name already running is refused before anything is recorded.
+    let mut session = if private {
+        None
+    } else {
+        crate::session::Registration::claim(name, id, false)?
+    };
     let recording = if private { None } else { Some(open_spool(id)?) };
     let control = match Control::open_with_recording((!private).then(|| id.to_bytes())) {
         Ok(control) => Some(control),
@@ -117,6 +121,9 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
     let wake = Wake::install()?;
 
     let pid = fork_shell(master.as_raw_fd(), slave.as_raw_fd(), &argv, &env)?;
+    if let Some(session) = session.as_mut() {
+        session.started(pid);
+    }
     let (spool, delivery) = match recording {
         Some((segment, mut delivery)) => {
             let spool = start_writer(segment)
@@ -126,10 +133,10 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
                 .start()
                 .context("start spool delivery")
                 .inspect_err(|_| stop_failed_shell(pid))?;
-            if let Some(label) = label {
+            if let Some(name) = name {
                 // SAFETY: geteuid has no preconditions.
                 let uid = unsafe { libc::geteuid() };
-                crate::client::label_at_launch(format!("owned/{uid}/{id}"), label);
+                crate::client::label_at_launch(format!("owned/{uid}/{id}"), name.to_owned());
             }
             (spool, Some(delivery))
         }
@@ -199,6 +206,9 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
         attested_job: None,
         paused: false,
         resume_output: ResumeOutput::default(),
+        session,
+        stopping: None,
+        reaped: false,
     };
     let status = match raw {
         Ok(_raw) => relay.run(pid, &wake),
@@ -235,7 +245,50 @@ fn run_as(command: &[String], private: bool, label: Option<String>) -> anyhow::R
     if let Err(error) = finish_spool(relay.spool, delivery, relay.control.as_ref(), &wake) {
         let _ = writeln!(io::stderr().lock(), "ttx: {error:#}");
     }
+    // Gone from the list before anyone stopping it hears the end.
+    drop(relay.session);
+    let mut stoppers = relay.stopping.map(|s| s.clients).unwrap_or_default();
+    if let Some(control) = &relay.control {
+        stoppers.extend(control.take_hang_ups().into_iter().map(|(s, _)| s));
+    }
+    answer_stoppers(stoppers, exit_code(status));
     Ok(exit_code(status))
+}
+
+/// Tell each `ttx shell stop` waiting that the recording is closed, and how the command ended.
+pub(crate) fn answer_stoppers(stoppers: Vec<UnixStream>, code: i32) {
+    for mut s in stoppers {
+        queue::send_reply(
+            &mut s,
+            &ttx_frame::queue::Reply {
+                typed: true,
+                exit_code: code,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// The record of a `ttx shell stop`, with the stopper's uid.
+pub(crate) fn stopped_marker(stopper: &UnixStream) -> v1::Frame {
+    frame(Body::Marker(v1::Marker {
+        kind: "stopped".into(),
+        uid: control::peer(stopper).map_or(u32::MAX, |c| c.uid),
+        reason: "ttx shell stop".into(),
+        ..v1::Marker::default()
+    }))
+}
+
+/// How long `ttx shell stop` gives a hung-up command to exit.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A `ttx shell stop` under way: who waits, and what happens at the deadline.
+struct Stopping {
+    clients: Vec<UnixStream>,
+    deadline: std::time::Instant,
+    /// Kill the command's group at the deadline rather than give up.
+    force: bool,
+    killed: bool,
 }
 
 /// Exit with the command's code, or 128 plus its signal as shells do.
@@ -292,6 +345,11 @@ struct Relay {
     spool_failing: bool,
     /// Raw input went onto the line: the count of executed commands then.
     raw_taint: Option<u64>,
+    /// This terminal's entry in `ttx shell list`.
+    session: Option<crate::session::Registration>,
+    stopping: Option<Stopping>,
+    /// The shell has been reaped.
+    reaped: bool,
 }
 
 impl Relay {
@@ -362,6 +420,17 @@ impl Relay {
             } else {
                 -1
             };
+            // A stop's deadline wakes the loop too.
+            let timeout = match self.stopping.as_ref().filter(|s| !s.killed) {
+                Some(s) => {
+                    let left = s
+                        .deadline
+                        .saturating_duration_since(std::time::Instant::now());
+                    let left = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+                    if timeout < 0 { left } else { timeout.min(left) }
+                }
+                None => timeout,
+            };
             let nfds = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
             // SAFETY: fds is a valid array of the stated length.
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout) };
@@ -375,6 +444,7 @@ impl Relay {
             if ready == 0 && status.is_some() {
                 break;
             }
+            self.stop_deadline();
 
             if fds[1].revents != 0 {
                 let woke = wake.take();
@@ -394,6 +464,8 @@ impl Relay {
                     status = reap(pid);
                     if status.is_some() {
                         self.slave_guard = None;
+                        // Its group id may be anyone's now: nothing more is signalled.
+                        self.reaped = true;
                     }
                 }
             }
@@ -405,6 +477,9 @@ impl Relay {
                         self.note_state();
                         self.line.output(&buf[..n]);
                         self.last_output = std::time::Instant::now();
+                        if let Some(session) = self.session.as_mut() {
+                            session.output();
+                        }
                         let master = self.master();
                         if self.resume_output.accepts(self.paused, master) {
                             if let Some(control) = &self.control {
@@ -556,7 +631,93 @@ impl Relay {
                 queue.admit(stream);
             }
         }
+        for (client, flags) in c.take_hang_ups() {
+            self.hang_up(client, flags);
+        }
         self.control = Some(c);
+    }
+
+    /// `ttx shell stop`: hang the command up as closing the terminal would
+    /// (SIGHUP and SIGCONT to the shell and its foreground job), and keep
+    /// relaying while it ends. The stopper is answered once the recording
+    /// is closed, or at the deadline if the command is still running.
+    fn hang_up(&mut self, mut client: UnixStream, flags: u32) {
+        let force = flags & ttx_api::proxy::HANG_UP_FORCE != 0;
+        let now = force && flags & ttx_api::proxy::HANG_UP_NOW != 0;
+        if self.stopping.is_none() {
+            self.spool.record(stopped_marker(&client));
+            self.signal(libc::SIGHUP);
+            self.signal(libc::SIGCONT);
+        }
+        let s = self.stopping.get_or_insert_with(|| Stopping {
+            clients: Vec::new(),
+            deadline: std::time::Instant::now() + STOP_WAIT,
+            force: false,
+            killed: false,
+        });
+        // The owner could open stops without end; a few wait, the rest are told.
+        if s.clients.len() >= 16 {
+            queue::send_reply(
+                &mut client,
+                &ttx_frame::queue::Reply {
+                    refused: "too many stops waiting".into(),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        s.clients.push(client);
+        s.force |= force;
+        if now {
+            s.deadline = std::time::Instant::now();
+        }
+        self.stop_deadline();
+    }
+
+    /// A stop's deadline passed: kill the command's group if forced, else
+    /// tell the stoppers it is still running and carry on.
+    fn stop_deadline(&mut self) {
+        let Some(s) = self
+            .stopping
+            .as_mut()
+            .filter(|s| !s.killed && std::time::Instant::now() >= s.deadline)
+        else {
+            return;
+        };
+        if s.force {
+            s.killed = true;
+            self.signal(libc::SIGKILL);
+            return;
+        }
+        for mut client in self.stopping.take().map(|s| s.clients).unwrap_or_default() {
+            queue::send_reply(
+                &mut client,
+                &ttx_frame::queue::Reply {
+                    refused: format!(
+                        "still running {} s after the hangup: --force kills it",
+                        STOP_WAIT.as_secs()
+                    ),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// Signal the shell's group and, when it is another, the foreground job's.
+    fn signal(&self, signal: libc::c_int) {
+        if self.reaped {
+            return;
+        }
+        // SAFETY: tcgetpgrp on the master reports the slave's foreground.
+        let fg = unsafe { libc::tcgetpgrp(self.master()) };
+        let shell = i32::try_from(self.shell_pgrp).unwrap_or(0);
+        for group in [shell, if fg == shell { 0 } else { fg }] {
+            // Never 0: that would be the proxy's own group.
+            if group > 0 {
+                // SAFETY: a signal to a process group of this terminal.
+                unsafe { libc::killpg(group, signal) };
+            }
+        }
     }
 
     /// Shown only past this long without output: a prompt drawn in pieces
@@ -1338,14 +1499,17 @@ fn comm_of(program: &[u8]) -> Vec<u8> {
 /// This process's start in clock ticks since boot (`/proc/self/stat`), 0
 /// when unreadable.
 pub(crate) fn own_start_ticks() -> u64 {
-    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
-        return 0;
-    };
-    stat.rfind(')')
-        .and_then(|i| stat.get(i + 2..))
-        .and_then(|rest| rest.split_whitespace().nth(19))
-        .and_then(|t| t.parse().ok())
-        .unwrap_or(0)
+    start_ticks("self").unwrap_or(0)
+}
+
+/// A process's start in clock ticks since boot: with its pid, which process it is.
+pub(crate) fn start_ticks(pid: &str) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.get(stat.rfind(')')? + 2..)?
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 pub(crate) fn openpty(

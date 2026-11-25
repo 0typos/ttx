@@ -189,18 +189,6 @@ fn set_label(
     .unwrap_or_else(|error| Err(tonic::Status::unavailable(format!("{error:#}"))))
 }
 
-/// A label for `ttx shell --label`, refused before the shell starts when
-/// the daemon would refuse it.
-pub(crate) fn launch_label(label: &str) -> anyhow::Result<String> {
-    let label = ttx_api::clean_label(label).map_err(|why| anyhow::anyhow!("{why}"))?;
-    // A name that reads as an option is a slip: `ttx shell --label=-v`.
-    anyhow::ensure!(
-        !label.is_empty() && !label.starts_with('-'),
-        "usage: ttx shell --label NAME [command...]"
-    );
-    Ok(label)
-}
-
 /// Name a starting shell's recording. The daemon asks this proxy which
 /// recording it makes, so this runs beside the proxy's loop, and tries
 /// again for a while: the daemon may be starting too. It says nothing, as
@@ -1297,11 +1285,15 @@ fn ago(unix_ns: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_nanos();
-    let elapsed = now.saturating_sub(u128::from(unix_ns)) / 1_000_000_000;
-    match elapsed {
-        0..=59 => format!("{elapsed}s"),
-        60..=3599 => format!("{}m", elapsed / 60),
-        _ => format!("{}h", elapsed / 3600),
+    age(u64::try_from(now.saturating_sub(u128::from(unix_ns)) / 1_000_000_000).unwrap_or(u64::MAX))
+}
+
+/// A span of seconds in its largest whole unit: `5s`, `12m`, `3h`.
+pub(crate) fn age(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
     }
 }
 

@@ -440,6 +440,16 @@ pub mod proxy {
     /// whose `principal` the daemon wrote), answered by one length and
     /// `Reply` once the proxy has typed or refused it by its own rules.
     pub const INJECT: u8 = b'k';
+    /// `ttx shell stop`: hang the command up as closing its terminal would,
+    /// from the proxy's owner or a root that could kill it anyway. The
+    /// argument holds [`HANG_UP_FORCE`] and [`HANG_UP_NOW`]. Answered by one
+    /// length and queue `Reply` once the recording is closed (`typed`, with
+    /// the exit code) or the command outlived the wait (`refused`).
+    pub const HANG_UP: u8 = b'q';
+    /// Kill the command's group if it is still running after the wait.
+    pub const HANG_UP_FORCE: u32 = 1;
+    /// With [`HANG_UP_FORCE`]: kill it at once, without the wait.
+    pub const HANG_UP_NOW: u32 = 2;
     /// Maximum payload of one live output frame.
     pub const LIVE_BLOCK: usize = 64 * 1024;
 

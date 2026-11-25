@@ -116,7 +116,7 @@ installed relay. The daemon sees the relay, root started from your login,
 as its caller, as it saw `sudo ttx` before. A refused or cancelled sudo is
 reported as such (`sudo exited 1: no root connection`).
 
-A command whose answer differs for root (`ttx list`, `status`, `search
+A command whose answer differs for root (`ttx list`, `shell list` and `stop`, `status`, `search
 --store`, `store prune`, `delete` and `label`, `index ... --store`,
 tracking and pausing your own terminal) runs as you unless you type `sudo`.
 `ttx dashboard serve`, `sessions`, `revoke` and `passkeys` are root's work
@@ -451,8 +451,10 @@ observed typing stop and the daemon reports a health notice. The stop stays
 with pinned capture across daemon restarts. Use `--no-pin` for isolated
 capture runs, where a daemon restart drops its kernel maps.
 
-Sessions can be named. `ttx shell --label NAME` names a recording as it
-starts, `ttx store label <recording> [text]` names or (with no text) unnames one
+Sessions can be named. `ttx shell --name NAME` names the session and its
+recording as it starts: letters, digits, `.`, `_` and `-`, at most 64, and
+not a name one of your running sessions has (that is refused before the
+command starts). `ttx store label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
 dashboard any signed-in viewer can name a session, from the **Label** box
 on an open session or the pencil beside it in the list; everyone sees the names, and the cabinet's search
@@ -460,6 +462,25 @@ finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share
 one label from the first time a signed-in dashboard lists the running
 session; a shell that ran with no dashboard open keeps them apart.
+
+`ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
+`ttx agent shell`s: name, recording id, kind, the terminal each was started
+on, the shell's pid, when it started, its last output (to the second), and
+its state. `ttx shell stop ID|NAME` ends one from any terminal as closing
+its own terminal would: the proxy sends SIGHUP and SIGCONT to the shell and
+its foreground job, keeps recording while they exit, closes the recording,
+and the stop prints the exit code (129 for a shell the hangup killed).
+A command still running 5 s later is left running and the stop fails;
+`--force` kills its process group then, and `--force --now` at once. The
+terminal it was attached to sees the shell exit as usual. An agent's
+terminal is stopped as when its proxy is hung up: its running command gets
+SIGHUP and, 2 s later, SIGKILL, and the stop reports exit 0. `list` and `stop` are ttx's own words after `ttx shell`: run a
+program of that name with `ttx shell -- list`. Each proxy keeps a file under
+`$XDG_RUNTIME_DIR/ttx/sessions` while it runs; nothing there needs the
+daemon. Root's `ttx shell list` shows every user's (with an OWNER column),
+read from `/run/user/*/ttx/sessions` and `/tmp/ttx-*/sessions`, and root
+with CAP_KILL may stop any of them: the owner is the file's, and a session
+counts only while its proxy runs as that owner.
 
 Root can type into a running `ttx shell` through the daemon:
 `sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,

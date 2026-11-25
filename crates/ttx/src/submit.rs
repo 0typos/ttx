@@ -117,9 +117,17 @@ fn ask(terminal: &str, req: &Submit) -> anyhow::Result<Reply> {
             .to_le_bytes(),
     )?;
     s.write_all(&msg)?;
+    read_reply(&mut s)
+}
+
+/// A proxy's answer: a little-endian length and a queue `Reply`.
+pub(crate) fn read_reply(s: &mut UnixStream) -> anyhow::Result<Reply> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len).context("no reply")?;
-    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+    let len = u32::from_le_bytes(len) as usize;
+    // A reply is a flag, a reason and a code: more is not a proxy's.
+    anyhow::ensure!(len <= 64 * 1024, "a reply of {len} bytes");
+    let mut body = vec![0u8; len];
     s.read_exact(&mut body)?;
     Reply::decode(body.as_slice()).context("bad reply")
 }

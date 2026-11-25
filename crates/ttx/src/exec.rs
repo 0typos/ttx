@@ -40,7 +40,7 @@ pub fn run(command: &[String], pty: bool, no_pty: bool) -> anyhow::Result<i32> {
         anyhow::bail!(crate::IN_PRIVATE);
     }
     if pty {
-        return crate::shell::run(command);
+        return crate::shell::run(command, None);
     }
     let unrecorded = if private {
         Some("this is a private terminal".to_owned())

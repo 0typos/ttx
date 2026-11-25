@@ -12,6 +12,10 @@
 //!   proxy stops or resumes its own spool and marks the change in it.
 //! - `o 0`: subscribe to framed live output after a positive reply.
 //! - `k 0`: input the daemon vouches for, handed to the submission queue.
+//! - `q <flags>`: `ttx shell stop`, the one request served to others: the
+//!   proxy's owner, or a root that holds CAP_KILL. Either could kill the
+//!   command itself, so asking the proxy to hang it up grants nothing new;
+//!   it buys a clean end of the recording and the exit status.
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -30,6 +34,8 @@ pub struct Control {
     history: Mutex<Vec<UnixStream>>,
     /// Connections carrying input the daemon vouches for, until the queue takes them.
     vouched: Mutex<Vec<UnixStream>>,
+    /// `ttx shell stop` requests and their flags, until the proxy takes them.
+    hang_ups: Mutex<Vec<(UnixStream, u32)>>,
     /// Why typed input is not taken now, or empty when it is.
     no_input: Mutex<&'static str>,
     finished: AtomicBool,
@@ -54,6 +60,7 @@ impl Control {
             watchers: Mutex::default(),
             history: Mutex::default(),
             vouched: Mutex::default(),
+            hang_ups: Mutex::default(),
             no_input: Mutex::new("this terminal takes no typed input"),
             finished: AtomicBool::default(),
         })
@@ -66,7 +73,8 @@ impl Control {
     /// Answer every waiting request with `answer(op, arg)`.
     pub fn serve(&self, mut answer: impl FnMut(u8, u32) -> bool) {
         while let Ok((mut s, _)) = self.listener.accept() {
-            if !from_daemon(&s)
+            let daemon = from_daemon(&s);
+            if !(daemon || may_hang_up(&s))
                 || s.set_nonblocking(false).is_err()
                 || s.set_read_timeout(Some(Duration::from_millis(200)))
                     .is_err()
@@ -77,6 +85,24 @@ impl Control {
             }
             let mut req = [0u8; 5];
             if s.read_exact(&mut req).is_err() {
+                continue;
+            }
+            if req[0] == ttx_api::proxy::HANG_UP {
+                let mut hang_ups = lock(&self.hang_ups);
+                if hang_ups.len() < MAX_WATCHERS {
+                    hang_ups.push((s, u32::from_le_bytes([req[1], req[2], req[3], req[4]])));
+                } else {
+                    crate::queue::send_reply(
+                        &mut s,
+                        &ttx_frame::queue::Reply {
+                            refused: "too many stops waiting".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                continue;
+            }
+            if !daemon {
                 continue;
             }
             if matches!(
@@ -195,6 +221,12 @@ impl Control {
         )
     }
 
+    /// `ttx shell stop` requests (see [`HANG_UP`](ttx_api::proxy::HANG_UP)), each
+    /// to be answered once the command has ended or outlived its wait.
+    pub fn take_hang_ups(&self) -> Vec<(UnixStream, u32)> {
+        std::mem::take(&mut *lock(&self.hang_ups))
+    }
+
     /// Forward output without delaying the terminal for a slow peer.
     pub fn publish_output(&self, bytes: &[u8]) {
         let mut watchers = self.watchers();
@@ -231,6 +263,37 @@ impl Control {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the peer could kill this proxy's command itself: its owner, or
+/// a root holding CAP_KILL (a contained or capability-less root cannot).
+fn may_hang_up(s: &UnixStream) -> bool {
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    peer(s).is_some_and(|cred| cred.uid == me || (cred.uid == 0 && can_kill(cred.pid)))
+}
+
+/// linux/capability.h: the right to signal any process.
+const CAP_KILL: u32 = 5;
+
+/// Whether `pid` holds CAP_KILL in its effective set. shortcut: read by pid
+/// while its socket is open, so a reused pid would need the peer to have
+/// exited and handed its socket on; SO_PEERPIDFD closes that if it matters.
+fn can_kill(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| holds_cap_kill(&s))
+}
+
+/// Whether a `/proc/<pid>/status` text shows CAP_KILL in the effective set.
+fn holds_cap_kill(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .and_then(|caps| u64::from_str_radix(caps.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << CAP_KILL) != 0)
+}
+
 /// Whether the peer is the daemon itself. Uid 0 alone is not: a contained
 /// or capability-less root reaches this socket too, and must not stop the
 /// recording, watch it, or have keys typed here. The daemon is the process
@@ -247,7 +310,7 @@ fn daemon_pid() -> Option<i32> {
 }
 
 /// The credentials a socket's other end had when it connected or listened.
-fn peer(s: &UnixStream) -> Option<libc::ucred> {
+pub fn peer(s: &UnixStream) -> Option<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: u32::MAX,
@@ -347,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_refuses_anyone_but_root() {
+    fn the_owner_may_only_ask_for_a_hang_up() {
         if unsafe { libc::getuid() } == 0 {
             return;
         }
@@ -355,10 +418,26 @@ mod tests {
         let addr = SocketAddr::from_abstract_name(name(std::process::id())).expect("addr");
         let mut s = UnixStream::connect_addr(&addr).expect("connect");
         s.write_all(&[ATTEST, 1, 0, 0, 0]).expect("write");
+        let mut stop = UnixStream::connect_addr(&addr).expect("connect");
+        stop.write_all(&[ttx_api::proxy::HANG_UP, 3, 0, 0, 0])
+            .expect("write");
         c.serve(|_, _| true);
         let mut b = [0u8; 1];
         // Dropped unanswered: the read sees a close or a reset, no byte.
         assert!(!matches!(s.read(&mut b), Ok(1)));
+        let hang_ups = c.take_hang_ups();
+        assert_eq!(hang_ups.iter().map(|(_, f)| *f).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn only_an_effective_cap_kill_counts() {
+        let status =
+            |eff: &str| format!("Uid:\t0\t0\t0\t0\nCapPrm:\t000001ffffffffff\nCapEff:\t{eff}\n");
+        assert!(holds_cap_kill(&status("000001ffffffffff")));
+        assert!(holds_cap_kill(&status("0000000000000020")));
+        assert!(!holds_cap_kill(&status("0000000000000000")));
+        assert!(!holds_cap_kill(&status("00000000000000df")));
+        assert!(!holds_cap_kill("Uid:\t0\n"));
     }
 
     fn watch_control(test: &str) -> Control {
@@ -371,6 +450,7 @@ mod tests {
             watchers: Mutex::default(),
             history: Mutex::default(),
             vouched: Mutex::default(),
+            hang_ups: Mutex::default(),
             no_input: Mutex::new(""),
             finished: AtomicBool::default(),
         }

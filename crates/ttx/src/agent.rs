@@ -9,7 +9,8 @@
 //!
 //! Whatever the human types goes to the running command, recorded as
 //! keyboard input counts as on any owned terminal. SIGTERM, SIGHUP,
-//! SIGINT, and SIGQUIT hang up the running command and close the record.
+//! SIGINT, and SIGQUIT hang up the running command and close the record,
+//! as does `ttx shell stop`, which finds it in `ttx shell list`.
 
 use std::env::{split_paths, var_os};
 use std::ffi::CString;
@@ -68,6 +69,9 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
         std::sync::Arc::new(crate::grant::Daemon),
     )?;
     eprintln!("ttx: agent terminal {id} on pts{index}");
+    let mut session = crate::session::Registration::claim(None, id, true)?;
+    // `ttx shell stop` requests, answered once the record is closed.
+    let mut stoppers = Vec::new();
     let grant_file = match grant {
         Some(name) => Some(grant_for_agent(name, &id)?),
         None => None,
@@ -199,6 +203,13 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
                 }
                 _ => false,
             });
+            let hang_ups = control.take_hang_ups();
+            if let Some((first, _)) = hang_ups.first() {
+                // Ended as a hangup ends it: --force and --now change nothing here.
+                spool.record(crate::shell::stopped_marker(first));
+                stoppers.extend(hang_ups.into_iter().map(|(s, _)| s));
+                break None;
+            }
         }
 
         // One read per wake, so a fast writer cannot keep the loop from
@@ -207,6 +218,9 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
             && let Ok(n) = read(master.as_raw_fd(), &mut buf)
             && n > 0
         {
+            if let Some(session) = session.as_mut() {
+                session.output();
+            }
             out(&buf[..n]);
             if resume_output.accepts(paused, master.as_raw_fd()) {
                 record_output(&spool, &control, &buf[..n]);
@@ -368,6 +382,9 @@ pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
     control.finish_output();
     drop(grant);
     let finished = finish_spool(spool, Some(delivery), Some(&control), &wake);
+    drop(session);
+    stoppers.extend(control.take_hang_ups().into_iter().map(|(s, _)| s));
+    crate::shell::answer_stoppers(stoppers, 0);
     if let Some(error) = poll_error {
         if let Err(delivery_error) = finished {
             let _ = writeln!(io::stderr().lock(), "ttx: {delivery_error:#}");

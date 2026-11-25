@@ -79,10 +79,19 @@ impl Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run a shell, or one command, in an owned, recorded terminal; leave with its exit code.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        disable_help_subcommand = true,
+        after_help = "`list` and `stop` are ttx's own: `ttx shell -- list` runs a program named list."
+    )]
     Shell {
-        /// Name the recording from the start.
-        #[arg(long, value_name = "NAME")]
-        label: Option<String>,
+        /// List or stop running shells.
+        #[command(subcommand)]
+        session: Option<Session>,
+        /// Name the session, and its recording: letters, digits, '.', '_', '-'; unique
+        /// among your running sessions.
+        #[arg(long, value_name = "NAME", value_parser = crate::session::name)]
+        name: Option<String>,
         /// The command to run instead of your shell.
         // Not `allow_hyphen_values`: an unknown option, such as the old `--agent`, is
         // refused rather than run as a program; `--` still passes one through.
@@ -250,6 +259,29 @@ pub struct Raw {
     /// The arguments, unparsed.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
+}
+
+/// The commands on running shells, yours (root: everyone's).
+#[derive(Subcommand, Debug)]
+pub enum Session {
+    /// The running managed shells and agent terminals.
+    List {
+        /// Every field as JSON, for scripts.
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// End a running shell as closing its terminal would, and say how it exited.
+    Stop {
+        /// The session's name or recording id.
+        #[arg(value_name = "ID|NAME")]
+        target: String,
+        /// Kill it if it is still running 5 s after the hangup.
+        #[arg(long)]
+        force: bool,
+        /// With --force: kill it at once.
+        #[arg(long, requires = "force")]
+        now: bool,
+    },
 }
 
 /// The agent commands.
@@ -643,6 +675,49 @@ mod tests {
     }
 
     #[test]
+    fn shell_list_and_stop_are_ttxs_unless_after_a_separator_or_an_option() {
+        let cli = parse(&["shell", "list", "--json"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::List { json: true }), command, .. } if command.is_empty()),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "stop", "--force", "--now", "build"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target, force: true, now: true }), .. } if target == "build"),
+            "{cli:?}"
+        );
+        for line in [
+            &["shell", "--", "list"][..],
+            &["shell", "--name", "x", "list"],
+        ] {
+            let cli = parse(line);
+            assert!(
+                matches!(&cli.command, Command::Shell { session: None, command, .. } if command == &["list"]),
+                "{line:?}: {cli:?}"
+            );
+        }
+        let cli = parse(&["shell", "help"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: None, command, .. } if command == &["help"]),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "--name", "release-night"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: None, name: Some(n), command } if n == "release-night" && command.is_empty()),
+            "{cli:?}"
+        );
+        for line in [
+            &["shell", "stop", "--now", "build"][..],
+            &["shell", "stop"],
+            &["shell", "--name", "two words"],
+            &["shell", "--label", "x"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
     fn exec_takes_a_mode_and_passes_its_command_through() {
         let cli = parse(&["exec", "--no-pty", "sh", "-c", "exit 3", "--pty"]);
         assert!(
@@ -770,6 +845,9 @@ mod tests {
             &["store", "prune", "--older-than", "1h"],
             &["store", "delete", "abc"],
             &["store", "label", ".", "name"],
+            // Root sees and stops everyone's as typed; a user, their own.
+            &["shell", "list"],
+            &["shell", "stop", "--force", "build"],
             &["store", "export", "abc"],
             &["index", "commands", "--store"],
             &["capture", "level"],

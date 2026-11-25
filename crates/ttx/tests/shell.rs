@@ -215,34 +215,267 @@ fn a_slow_raw_terminal_receives_large_piped_input_in_order() {
     assert_eq!(output, expected);
 }
 
-#[test]
-fn a_label_is_validated_before_the_command_starts() {
-    let spool = tempfile::tempdir().expect("spool");
-    let run = |label| {
-        Command::new(env!("CARGO_BIN_EXE_ttx"))
-            .args([
-                "shell",
-                "--label",
-                label,
-                "/bin/sh",
-                "-c",
-                "printf 'labelled output\\n'; exit 7",
-            ])
-            .env("TTX_SPOOL", spool.path())
-            .env("TTX_SOCKET", spool.path().join("absent.sock"))
-            .stdin(Stdio::null())
-            .output()
-            .expect("run labelled shell")
-    };
-    let refused = run("-");
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--label NAME"));
-    assert!(refused.stdout.is_empty());
-    assert!(std::fs::read_dir(spool.path()).unwrap().next().is_none());
+/// A `ttx` with its own runtime directory (the session registry) and spool, and no daemon.
+fn ttx(fixture: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .env("TTX_SPOOL", fixture.join("spool"))
+        .env("TTX_SOCKET", fixture.join("absent.sock"))
+        .env("XDG_RUNTIME_DIR", fixture.join("runtime"));
+    command
+}
 
-    let ran = run("test recording");
-    assert_eq!(ran.status.code(), Some(7));
-    assert_eq!(ran.stdout, b"labelled output\r\n");
+/// Start a session whose command prints `ready` once it is running.
+fn session(fixture: &std::path::Path, args: &[&str]) -> std::process::Child {
+    let mut child = ttx(fixture)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start session");
+    let mut ready = String::new();
+    BufReader::new(child.stdout.as_mut().expect("stdout"))
+        .read_line(&mut ready)
+        .expect("read readiness");
+    assert_eq!(ready.trim_end(), "ready");
+    child
+}
+
+/// `ttx shell list --json`, parsed.
+fn listed(fixture: &std::path::Path) -> Vec<serde_json::Value> {
+    let out = ttx(fixture)
+        .args(["shell", "list", "--json"])
+        .output()
+        .expect("list");
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).expect("json list")
+}
+
+fn stop(fixture: &std::path::Path, args: &[&str]) -> std::process::Output {
+    ttx(fixture)
+        .args(["shell", "stop"])
+        .args(args)
+        .output()
+        .expect("stop")
+}
+
+/// The proxy's exit code, which it must reach soon after a stop is answered.
+fn ended(mut child: std::process::Child) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return status.code();
+        }
+        assert!(Instant::now() < deadline, "the proxy outlived its stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn registry_is_empty(fixture: &std::path::Path) -> bool {
+    std::fs::read_dir(fixture.join("runtime/ttx/sessions"))
+        .expect("registry")
+        .next()
+        .is_none()
+}
+
+#[test]
+fn a_name_is_checked_and_unique_before_the_command_starts() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let refused = ttx(fixture.path())
+        .args(["shell", "--name", "-", "/bin/sh", "-c", "exit 7"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--name <NAME>"));
+    assert!(!fixture.path().join("spool").exists());
+
+    let first = session(
+        fixture.path(),
+        &[
+            "shell",
+            "--name",
+            "build",
+            "--",
+            "sh",
+            "-c",
+            "echo ready; sleep 30",
+        ],
+    );
+    let marker = fixture.path().join("second ran");
+    let second = ttx(fixture.path())
+        .args([
+            "shell",
+            "--name",
+            "build",
+            "/bin/sh",
+            "-c",
+            ": > \"$1\"",
+            "sh",
+        ])
+        .arg(&marker)
+        .stdin(Stdio::null())
+        .output()
+        .expect("second");
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("named build already"),
+        "{second:?}"
+    );
+    assert!(!marker.exists(), "the duplicate's command never ran");
+    assert!(stop(fixture.path(), &["build"]).status.success());
+    assert_eq!(ended(first), Some(129));
+}
+
+#[test]
+fn a_shell_stopped_from_another_process_ends_as_if_its_terminal_closed() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let child = session(
+        fixture.path(),
+        &[
+            "shell",
+            "--name",
+            "stopme",
+            "--",
+            "sh",
+            "-c",
+            "echo ready; sleep 30",
+        ],
+    );
+    let proxy = child.id();
+    let rows = listed(fixture.path());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["name"], "stopme");
+    assert_eq!(rows[0]["kind"], "shell");
+    assert_eq!(rows[0]["proxy_pid"], proxy);
+    assert!(
+        rows[0]["pid"]
+            .as_u64()
+            .is_some_and(|p| p != u64::from(proxy))
+    );
+    let table = ttx(fixture.path())
+        .args(["shell", "list"])
+        .output()
+        .expect("table");
+    let table = String::from_utf8_lossy(&table.stdout);
+    assert!(
+        table
+            .lines()
+            .nth(1)
+            .is_some_and(|row| row.starts_with("stopme ")),
+        "{table}"
+    );
+
+    let stopped = stop(fixture.path(), &["stopme"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&stopped.stdout),
+        "stopme: ended, exit 129\n"
+    );
+    // Like a closed terminal: the shell died of the hangup, and the proxy leaves as it did.
+    assert_eq!(ended(child), Some(129));
+    assert!(
+        registry_is_empty(fixture.path()),
+        "the entry went with the session"
+    );
+    assert!(listed(fixture.path()).is_empty());
+
+    let frames = spooled(&fixture.path().join("spool"));
+    assert!(frames.iter().any(|f| matches!(&f.body,
+        Some(Body::Marker(m)) if m.kind == "stopped" && m.uid == unsafe { libc::getuid() })));
+    let Some(Body::Exit(e)) = &frames.last().expect("frames").body else {
+        panic!("exit frame last");
+    };
+    assert_eq!(e.exit_code, libc::SIGHUP, "killed by the hangup");
+    assert_eq!(stop(fixture.path(), &["stopme"]).status.code(), Some(1));
+}
+
+#[test]
+fn a_forced_stop_kills_a_command_that_ignores_the_hangup() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let child = session(
+        fixture.path(),
+        &[
+            "shell",
+            "--",
+            "sh",
+            "-c",
+            "trap '' HUP; echo ready; sleep 30",
+        ],
+    );
+    let id = listed(fixture.path())[0]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let stopped = stop(fixture.path(), &["--force", "--now", &id]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&stopped.stdout),
+        format!("{id}: ended, exit 137\n")
+    );
+    assert_eq!(ended(child), Some(137));
+}
+
+#[test]
+fn a_stop_without_force_leaves_a_command_that_ignores_the_hangup_running() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let child = session(
+        fixture.path(),
+        &[
+            "shell",
+            "--name",
+            "stubborn",
+            "--",
+            "sh",
+            "-c",
+            "trap '' HUP; echo ready; sleep 30",
+        ],
+    );
+    let started = Instant::now();
+    let refused = stop(fixture.path(), &["stubborn"]);
+    assert!(started.elapsed() >= Duration::from_secs(4), "it waited");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--force kills it"),
+        "{refused:?}"
+    );
+    assert_eq!(listed(fixture.path()).len(), 1, "still running");
+    assert!(
+        stop(fixture.path(), &["--force", "--now", "stubborn"])
+            .status
+            .success()
+    );
+    assert_eq!(ended(child), Some(137));
+}
+
+#[test]
+fn an_agent_terminal_is_listed_as_one_and_stopped_by_its_owner() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let child = ttx(fixture.path())
+        .args(["agent", "shell"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("agent");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let row = loop {
+        if let Some(row) = listed(fixture.path()).pop() {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent terminal was never listed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(row["kind"], "agent");
+    assert_eq!(row["pid"], serde_json::Value::Null);
+    let id = row["id"].as_str().expect("id");
+    let stopped = stop(fixture.path(), &[id]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(ended(child), Some(0));
+    assert!(registry_is_empty(fixture.path()));
 }
 
 #[test]

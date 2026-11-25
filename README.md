@@ -84,8 +84,11 @@ Ordinary terminals are recorded from the moment the daemon starts. For a
 session recorded byte for byte, start a managed shell:
 
 ```sh
-ttx shell --label release-night
+ttx shell --name release-night
 ```
+
+`ttx shell list` shows your running shells, and `ttx shell stop release-night`
+ends one from any terminal as closing its own would.
 
 For one command, `ttx exec make test` prints its output and leaves with its exit
 code: at a terminal on a recorded pty, and from a script or an agent on plain pipes,

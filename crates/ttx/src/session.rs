@@ -1,0 +1,742 @@
+//! Running managed shells: `ttx shell list` and `ttx shell stop`.
+//!
+//! Each proxy keeps one file in its user's registry,
+//! `$XDG_RUNTIME_DIR/ttx/sessions/<id>.json` (beside the queue sockets, in a
+//! directory only the user can enter), written before its command starts
+//! and removed once its recording is closed. Its modification time is the
+//! terminal's last output, to the second. A proxy killed outright leaves its
+//! file behind: an entry counts only while its proxy, by pid and start time,
+//! still runs as the file's owner, and its owner's next look removes it.
+//!
+//! The registry needs no daemon, and it is where a later `ttx attach NAME`
+//! finds a session to join. Root reads every user's registry: the owner is
+//! the file's, never what the file says, and a session is shown or stopped
+//! only while its proxy runs as that owner, so a user can list nothing as
+//! someone else's. A stop goes to the proxy's control socket, after checking
+//! the socket is held by that proxy.
+
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{SocketAddr, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use ttx_api::proxy::{HANG_UP, HANG_UP_FORCE, HANG_UP_NOW};
+use ttx_id::Id;
+
+/// The longest session name, as for a label.
+const MAX_NAME: usize = 64;
+/// Larger files are not a proxy's.
+const MAX_ENTRY: u64 = 4096;
+
+/// A session name: short, plain, and never mistaken for an option or a recording id.
+pub(crate) fn name(text: &str) -> Result<String, String> {
+    if text.is_empty() || text.len() > MAX_NAME {
+        return Err(format!("a name is 1 to {MAX_NAME} characters"));
+    }
+    if let Some(c) = text
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(format!(
+            "{c:?}: a name is letters, digits, '.', '_' and '-'"
+        ));
+    }
+    if text.starts_with('-') {
+        return Err("a name does not start with '-'".into());
+    }
+    if text.parse::<Id>().is_ok() {
+        return Err("that is a recording id, not a name".into());
+    }
+    Ok(text.to_owned())
+}
+
+/// What a proxy says of itself. Nothing in it says whose it is: that is the file's owner.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub(crate) struct Entry {
+    #[serde(default)]
+    pub name: String,
+    /// The recording id.
+    pub id: String,
+    pub proxy_pid: u32,
+    /// The proxy's start in clock ticks since boot: which process the pid was.
+    pub proxy_start: u64,
+    /// The command's pid, the leader of its session; 0 for an agent's terminal.
+    #[serde(default)]
+    pub shell_pid: u32,
+    /// The terminal the proxy runs on, empty without one.
+    #[serde(default)]
+    pub terminal: String,
+    pub started_unix: u64,
+    /// A `ttx agent shell`.
+    #[serde(default)]
+    pub agent: bool,
+}
+
+/// A running proxy's entry, removed when dropped.
+pub(crate) struct Registration {
+    path: PathBuf,
+    c_path: CString,
+    entry: Entry,
+    touched: Instant,
+}
+
+impl Registration {
+    /// Register a proxy before its command starts. A named one is refused
+    /// if the name is running already or cannot be checked; an unnamed one
+    /// runs unlisted when the registry cannot be written.
+    pub(crate) fn claim(
+        name: Option<&str>,
+        id: Id,
+        agent: bool,
+    ) -> anyhow::Result<Option<Registration>> {
+        match claim_in(&dir(), name, id, agent) {
+            Ok(r) => Ok(Some(r)),
+            Err(e) if name.is_some() => Err(e),
+            Err(e) => {
+                eprintln!("ttx: not in `ttx shell list`: {e:#}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The command started: its pid.
+    pub(crate) fn started(&mut self, shell_pid: u32) {
+        self.entry.shell_pid = shell_pid;
+        if let Err(e) = write_entry(&self.path, &self.entry) {
+            eprintln!("ttx: update {}: {e}", self.path.display());
+        }
+    }
+
+    /// The terminal wrote output; noted at most once a second.
+    pub(crate) fn output(&mut self) {
+        if self.touched.elapsed() >= Duration::from_secs(1) {
+            self.touched = Instant::now();
+            // SAFETY: a valid path; a null times pointer means now.
+            unsafe { libc::utimensat(libc::AT_FDCWD, self.c_path.as_ptr(), std::ptr::null(), 0) };
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// This user's registry: beside the queue sockets.
+fn dir() -> PathBuf {
+    ttx_proxy::queue::socket_path("x").with_file_name("sessions")
+}
+
+fn claim_in(dir: &Path, name: Option<&str>, id: Id, agent: bool) -> anyhow::Result<Registration> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    // On the /tmp fallback another user could have made either first.
+    anyhow::ensure!(
+        registry_owner(dir) == Some(me),
+        "{} is not a directory of ours",
+        dir.display()
+    );
+    for d in [dir.parent().unwrap_or(dir), dir] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+    }
+    // Held while the name is checked and taken, so two starts cannot both take it.
+    let lock = File::open(dir)?;
+    // SAFETY: flock on a descriptor we own.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock the registry");
+    }
+    if let Some(name) = name
+        && scan(dir, true).iter().any(|l| l.entry.name == name)
+    {
+        anyhow::bail!("a running session is named {name} already: see `ttx shell list`");
+    }
+    let terminal = fs::read_link("/proc/self/fd/0")
+        .ok()
+        // SAFETY: isatty only queries the descriptor.
+        .filter(|_| unsafe { libc::isatty(0) } == 1)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let entry = Entry {
+        name: name.unwrap_or_default().to_owned(),
+        id: id.to_string(),
+        proxy_pid: std::process::id(),
+        proxy_start: crate::shell::own_start_ticks(),
+        shell_pid: 0,
+        terminal,
+        started_unix: unix_now(),
+        agent,
+    };
+    let path = dir.join(format!("{}.json", entry.id));
+    write_entry(&path, &entry).with_context(|| format!("write {}", path.display()))?;
+    Ok(Registration {
+        c_path: CString::new(path.as_os_str().as_bytes())?,
+        path,
+        entry,
+        touched: Instant::now(),
+    })
+}
+
+/// Replace an entry whole, so a reader never sees half of one.
+fn write_entry(path: &Path, entry: &Entry) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&serde_json::to_vec(entry)?)?;
+    fs::rename(tmp, path)
+}
+
+/// A running session as a reader sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Live {
+    pub entry: Entry,
+    /// The entry file's owner, whom the proxy was checked to run as.
+    pub owner: u32,
+    pub last_output_unix: u64,
+}
+
+/// Whose registry `dir` is: a real directory (not a link, nor reached
+/// through one at its parent) that the same user owns as its parent.
+/// Entries of anyone else in it are not read, and only its owner prunes it.
+fn registry_owner(dir: &Path) -> Option<u32> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    let parent = fs::symlink_metadata(dir.parent()?).ok()?;
+    (meta.is_dir() && parent.is_dir() && meta.uid() == parent.uid()).then_some(meta.uid())
+}
+
+/// The running sessions in one registry; `prune` removes the entries of
+/// proxies that are gone, when the caller owns it.
+fn scan(dir: &Path, prune: bool) -> Vec<Live> {
+    let Some(owner) = registry_owner(dir) else {
+        return Vec::new();
+    };
+    // SAFETY: geteuid cannot fail.
+    let prune = prune && owner == unsafe { libc::geteuid() };
+    let Ok(files) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut live = Vec::new();
+    for path in files.flatten().map(|f| f.path()) {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => {}
+            // Left by a proxy killed mid-write; a live one renames it within the minute.
+            Some("tmp") if prune => {
+                if fs::symlink_metadata(&path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(60))
+                {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        match read_entry(&path) {
+            Some(l) if l.owner == owner && alive(&l.entry, l.owner) => live.push(l),
+            _ if prune => {
+                let _ = fs::remove_file(&path);
+            }
+            _ => {}
+        }
+    }
+    live.sort_by_key(|l| (l.owner, l.entry.started_unix));
+    live
+}
+
+/// An entry, read as root would read a file its user controls: no links,
+/// no special files, nothing large.
+fn read_entry(path: &Path) -> Option<Live> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_ENTRY {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_ENTRY).read_to_end(&mut buf).ok()?;
+    let entry: Entry = serde_json::from_slice(&buf).ok()?;
+    // As a proxy writes it: under its own id, and any name a valid one.
+    let file_id = path.file_stem()?.to_str()?;
+    if entry.id.parse::<Id>().is_err()
+        || entry.id != file_id
+        || !(entry.name.is_empty() || name(&entry.name).is_ok())
+    {
+        return None;
+    }
+    Some(Live {
+        entry,
+        owner: meta.uid(),
+        last_output_unix: u64::try_from(meta.mtime()).unwrap_or(0),
+    })
+}
+
+/// Whether the entry's proxy still runs, as `owner`.
+fn alive(entry: &Entry, owner: u32) -> bool {
+    let pid = entry.proxy_pid.to_string();
+    crate::shell::start_ticks(&pid) == Some(entry.proxy_start)
+        && fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|s| {
+                let uid = s.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+                uid.split_whitespace().next()?.parse::<u32>().ok()
+            })
+            == Some(owner)
+}
+
+/// The sessions the caller may see: their own, or everyone's for root.
+fn visible() -> Vec<Live> {
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let mut live: Vec<Live> = scan(&dir(), true)
+        .into_iter()
+        .filter(|l| l.owner == me)
+        .collect();
+    if me == 0 {
+        // shortcut: a proxy started with an unusual XDG_RUNTIME_DIR is not
+        // found here; ask the daemon for managed proxies if that happens.
+        let mut dirs = Vec::new();
+        for (parent, prefix, sub) in [
+            ("/run/user", "", "ttx/sessions"),
+            ("/tmp", "ttx-", "sessions"),
+        ] {
+            for e in fs::read_dir(parent).into_iter().flatten().flatten() {
+                if e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(prefix))
+                {
+                    dirs.push(e.path().join(sub));
+                }
+            }
+        }
+        for d in dirs {
+            for l in scan(&d, false) {
+                // Root's own registry can be found twice.
+                if !live
+                    .iter()
+                    .any(|k| (k.owner, &k.entry.id) == (l.owner, &l.entry.id))
+                {
+                    live.push(l);
+                }
+            }
+        }
+    }
+    live
+}
+
+/// `ttx shell list`.
+pub(crate) fn list(json: bool) -> anyhow::Result<()> {
+    let live = visible();
+    // SAFETY: geteuid cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json_rows(&live))?);
+    } else {
+        print!("{}", table(&live, unix_now(), root));
+    }
+    Ok(())
+}
+
+fn json_rows(live: &[Live]) -> serde_json::Value {
+    live.iter()
+        .map(|l| {
+            let e = &l.entry;
+            serde_json::json!({
+                "name": (!e.name.is_empty()).then_some(&e.name),
+                "id": e.id,
+                "kind": kind(e),
+                "terminal": (!e.terminal.is_empty()).then_some(&e.terminal),
+                "pid": (e.shell_pid != 0).then_some(e.shell_pid),
+                "proxy_pid": e.proxy_pid,
+                "started_unix": e.started_unix,
+                "last_output_unix": l.last_output_unix,
+                "state": "running",
+                "owner": l.owner,
+            })
+        })
+        .collect()
+}
+
+fn kind(e: &Entry) -> &'static str {
+    if e.agent { "agent" } else { "shell" }
+}
+
+/// The table, ages counted back from `now`; root's has an OWNER column.
+fn table(live: &[Live], now: u64, owners: bool) -> String {
+    let shown = |s: &str| {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            crate::client::clean(s)
+        }
+    };
+    let width = live
+        .iter()
+        .map(|l| l.entry.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    let mut out = format!(
+        "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} STATE{}\n",
+        "NAME",
+        "ID",
+        "KIND",
+        "TERMINAL",
+        "PID",
+        "STARTED",
+        "LAST OUT",
+        if owners { "   OWNER" } else { "" }
+    );
+    for l in live {
+        let e = &l.entry;
+        let pid = if e.shell_pid == 0 {
+            "-".to_owned()
+        } else {
+            e.shell_pid.to_string()
+        };
+        out += &format!(
+            "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} running{}\n",
+            shown(&e.name),
+            shown(&e.id),
+            kind(e),
+            shown(e.terminal.strip_prefix("/dev/").unwrap_or(&e.terminal)),
+            pid,
+            crate::client::age(now.saturating_sub(e.started_unix)),
+            crate::client::age(now.saturating_sub(l.last_output_unix)),
+            if owners {
+                format!(" uid{}", l.owner)
+            } else {
+                String::new()
+            }
+        );
+    }
+    out
+}
+
+/// `ttx shell stop`: hang a session up from anywhere and say how it ended.
+pub(crate) fn stop(target: &str, force: bool, now: bool) -> anyhow::Result<()> {
+    let live = visible();
+    let found: Vec<&Live> = live
+        .iter()
+        .filter(|l| l.entry.id == target || (!l.entry.name.is_empty() && l.entry.name == target))
+        .collect();
+    let l = match found[..] {
+        [] => anyhow::bail!("no running session {target}: see `ttx shell list`"),
+        [one] => one,
+        // Root's view spans users, and a user can copy another's id or name.
+        _ => anyhow::bail!(
+            "{target} names more than one session, of uids {}: give the id, or stop it by its pid",
+            found
+                .iter()
+                .map(|l| l.owner.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let pid = l.entry.proxy_pid;
+    let addr = SocketAddr::from_abstract_name(ttx_api::proxy::name(pid))?;
+    let mut s = UnixStream::connect_addr(&addr)
+        .with_context(|| format!("reach the proxy of {target} (pid {pid})"))?;
+    // Anyone can bind an abstract name: it must be the entry's proxy, run by its owner.
+    // Checked again now that it is connected: the pid could have been reused since.
+    anyhow::ensure!(
+        ttx_proxy::control::peer(&s)
+            .is_some_and(|c| u32::try_from(c.pid).ok() == Some(pid) && c.uid == l.owner)
+            && crate::shell::start_ticks(&pid.to_string()) == Some(l.entry.proxy_start),
+        "the socket of {target}'s proxy is held by another process"
+    );
+    // The wait, then time to close the recording; the daemon may be slow to take it.
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let flags = if force { HANG_UP_FORCE } else { 0 } | if now { HANG_UP_NOW } else { 0 };
+    let mut request = vec![HANG_UP];
+    request.extend_from_slice(&flags.to_le_bytes());
+    s.write_all(&request)?;
+    let reply = crate::submit::read_reply(&mut s)
+        .with_context(|| format!("the proxy of {target} did not answer"))?;
+    // The proxy is the target user's: what it says reaches root's terminal only cleaned.
+    anyhow::ensure!(
+        reply.typed,
+        "{target}: {}",
+        crate::client::clean(&reply.refused)
+    );
+    println!("{target}: ended, exit {}", reply.exit_code);
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_short_plain_and_not_an_option_or_an_id() {
+        for ok in ["build", "release-night", "a.b_c-1", &"x".repeat(64)] {
+            assert_eq!(name(ok).as_deref(), Ok(ok), "{ok}");
+        }
+        let id = Id::try_now().expect("id").to_string();
+        for bad in [
+            "",
+            &"x".repeat(65),
+            "two words",
+            "tab\there",
+            "slash/y",
+            "é",
+            "-v",
+            "--force",
+            &id,
+        ] {
+            assert!(name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn registry() -> (tempfile::TempDir, PathBuf) {
+        let base = tempfile::tempdir().expect("tempdir");
+        let base_dir = base.path().join("ttx");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base_dir)
+            .expect("base");
+        (base, base_dir.join("sessions"))
+    }
+
+    #[test]
+    fn an_entry_lasts_as_long_as_its_registration() {
+        let (_base, dir) = registry();
+        let id = Id::try_now().expect("id");
+        let mut r = claim_in(&dir, Some("build"), id, false).expect("claim");
+        r.started(4242);
+        let live = scan(&dir, true);
+        assert_eq!(live.len(), 1);
+        let l = &live[0];
+        assert_eq!(
+            (l.entry.name.as_str(), l.entry.shell_pid, l.entry.proxy_pid),
+            ("build", 4242, std::process::id())
+        );
+        // SAFETY: getuid cannot fail.
+        assert_eq!(l.owner, unsafe { libc::getuid() });
+        let mode = fs::metadata(dir.join(format!("{id}.json")))
+            .expect("entry")
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(r);
+        assert!(scan(&dir, true).is_empty());
+        assert_eq!(fs::read_dir(&dir).expect("dir").count(), 0);
+    }
+
+    #[test]
+    fn a_running_name_is_refused_and_a_dead_ones_is_reclaimed() {
+        let (_base, dir) = registry();
+        let first = claim_in(&dir, Some("build"), Id::try_now().expect("id"), false).expect("one");
+        let again = claim_in(&dir, Some("build"), Id::try_now().expect("id"), false);
+        assert!(again.is_err(), "a duplicate name");
+        let other = claim_in(&dir, Some("other"), Id::try_now().expect("id"), true);
+        assert!(other.is_ok());
+        // The proxy dies without removing its entry.
+        std::mem::forget(first);
+        let stale = scan(&dir, false)
+            .into_iter()
+            .find(|l| l.entry.name == "build")
+            .expect("still live: this process runs");
+        let mut dead = stale.entry.clone();
+        dead.proxy_start += 1;
+        write_entry(&dir.join(format!("{}.json", dead.id)), &dead).expect("rewrite");
+        assert!(claim_in(&dir, Some("build"), Id::try_now().expect("id"), false).is_ok());
+        assert!(
+            !dir.join(format!("{}.json", dead.id)).exists(),
+            "the stale entry was removed"
+        );
+    }
+
+    #[test]
+    fn an_entry_is_live_only_for_its_running_proxy_and_owner() {
+        let me = Entry {
+            proxy_pid: std::process::id(),
+            proxy_start: crate::shell::own_start_ticks(),
+            ..Entry::default()
+        };
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        assert!(alive(&me, uid));
+        assert!(!alive(&me, uid + 1), "another owner");
+        assert!(
+            !alive(
+                &Entry {
+                    proxy_start: me.proxy_start + 1,
+                    ..me.clone()
+                },
+                uid
+            ),
+            "a reused pid"
+        );
+        assert!(
+            !alive(
+                &Entry {
+                    proxy_pid: u32::MAX,
+                    ..me.clone()
+                },
+                uid
+            ),
+            "no such process"
+        );
+    }
+
+    #[test]
+    fn a_link_or_an_oversized_file_is_not_an_entry() {
+        let (_base, dir) = registry();
+        let r = claim_in(&dir, None, Id::try_now().expect("id"), false).expect("claim");
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&r.path, &link).expect("symlink");
+        assert!(read_entry(&link).is_none());
+        let big = dir.join("big.json");
+        fs::write(&big, vec![b' '; 5000]).expect("big");
+        assert!(read_entry(&big).is_none());
+        assert_eq!(scan(&dir, false).len(), 1);
+    }
+
+    /// An entry for this very process, so it reads as live.
+    fn this_process(id: &str, name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            id: id.into(),
+            proxy_pid: std::process::id(),
+            proxy_start: crate::shell::own_start_ticks(),
+            ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn a_registry_reached_through_a_link_is_neither_read_nor_pruned() {
+        let (_base, dir) = registry();
+        let _r = claim_in(&dir, None, Id::try_now().expect("id"), false).expect("claim");
+        let dead = Entry {
+            proxy_pid: u32::MAX,
+            ..this_process(&Id::try_now().expect("id").to_string(), "")
+        };
+        let dead_path = dir.join(format!("{}.json", dead.id));
+        write_entry(&dead_path, &dead).expect("stale entry");
+        let link = dir.with_file_name("linked");
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        assert!(scan(&link, true).is_empty());
+        assert!(dead_path.exists(), "nothing pruned through the link");
+        assert!(claim_in(&link, None, Id::try_now().expect("id"), false).is_err());
+        assert_eq!(scan(&dir, true).len(), 1);
+        assert!(!dead_path.exists(), "pruned by its owner's look");
+    }
+
+    #[test]
+    fn an_entry_not_filed_under_its_own_id_or_with_a_bad_name_is_ignored() {
+        let (_base, dir) = registry();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("registry");
+        let (a, b) = (Id::try_now().expect("id"), Id::try_now().expect("id"));
+        let copied = this_process(&a.to_string(), "build");
+        write_entry(&dir.join(format!("{b}.json")), &copied).expect("misfiled");
+        assert!(scan(&dir, false).is_empty());
+        write_entry(
+            &dir.join(format!("{a}.json")),
+            &this_process(&a.to_string(), "two words"),
+        )
+        .expect("bad name");
+        assert!(scan(&dir, false).is_empty());
+        write_entry(&dir.join(format!("{a}.json")), &copied).expect("good");
+        assert_eq!(scan(&dir, false).len(), 1);
+    }
+
+    fn sample() -> Vec<Live> {
+        vec![
+            Live {
+                entry: Entry {
+                    name: "release-night".into(),
+                    id: "0kx3qgz8f5m2a7r9c1d4e6h8j0".into(),
+                    proxy_pid: 900,
+                    proxy_start: 1,
+                    shell_pid: 901,
+                    terminal: "/dev/pts/3".into(),
+                    started_unix: 10_000 - 7200,
+                    agent: false,
+                },
+                owner: 1000,
+                last_output_unix: 10_000 - 5,
+            },
+            Live {
+                entry: Entry {
+                    name: String::new(),
+                    id: "0kx3qh1b2c3d4e5f6g7h8j9k0m".into(),
+                    proxy_pid: 950,
+                    proxy_start: 1,
+                    shell_pid: 0,
+                    terminal: String::new(),
+                    started_unix: 10_000 - 90,
+                    agent: true,
+                },
+                owner: 1001,
+                last_output_unix: 10_000 - 90,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_list_is_one_aligned_row_a_session() {
+        assert_eq!(
+            table(&sample(), 10_000, false),
+            "\
+NAME          ID                         KIND  TERMINAL  PID     STARTED LAST OUT STATE
+release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s       running
+-             0kx3qh1b2c3d4e5f6g7h8j9k0m agent -         -       1m      1m       running
+"
+        );
+        let root = table(&sample(), 10_000, true);
+        assert!(
+            root.lines()
+                .next()
+                .expect("header")
+                .ends_with("STATE   OWNER")
+        );
+        assert!(
+            root.lines()
+                .nth(2)
+                .expect("row")
+                .ends_with("running uid1001")
+        );
+    }
+
+    #[test]
+    fn the_json_list_leaves_unknowns_null() {
+        let rows = json_rows(&sample());
+        assert_eq!(rows[0]["name"], "release-night");
+        assert_eq!(rows[0]["terminal"], "/dev/pts/3");
+        assert_eq!(rows[0]["pid"], 901);
+        assert_eq!(rows[0]["kind"], "shell");
+        assert_eq!(rows[1]["name"], serde_json::Value::Null);
+        assert_eq!(rows[1]["pid"], serde_json::Value::Null);
+        assert_eq!(rows[1]["kind"], "agent");
+        assert_eq!(rows[1]["owner"], 1001);
+        assert_eq!(rows[1]["state"], "running");
+    }
+}

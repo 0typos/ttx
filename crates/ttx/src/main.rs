@@ -23,6 +23,7 @@ mod notices;
 mod notify;
 mod relay;
 mod replay;
+mod session;
 mod shell;
 mod spool;
 mod status;
@@ -36,7 +37,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Store};
+use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Session, Store};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -50,11 +51,13 @@ fn main() -> anyhow::Result<()> {
     // A terminal opened inside a private one would be tracked, and a
     // nested proxy would keep a spool.
     let word = |i: usize| args.get(i).and_then(|a| a.to_str());
-    if matches!(
-        (word(1), word(2)),
-        (Some("shell" | "private"), _) | (Some("agent"), Some("shell"))
-    ) && std::env::var_os("TTX_PRIVATE").is_some()
-    {
+    let starts_terminal = match (word(1), word(2)) {
+        // `ttx shell list` and `stop` start nothing.
+        (Some("shell"), Some("list" | "stop")) => false,
+        (Some("shell" | "private"), _) | (Some("agent"), Some("shell")) => true,
+        _ => false,
+    };
+    if starts_terminal && std::env::var_os("TTX_PRIVATE").is_some() {
         anyhow::bail!(IN_PRIVATE);
     }
     let command = Cli::parse_grouped(args).command;
@@ -73,13 +76,18 @@ fn main() -> anyhow::Result<()> {
 fn dispatch(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Shell {
-            label: Some(label),
-            command,
-        } => std::process::exit(shell::run_labelled(&label, &command)?),
+            session: Some(Session::List { json }),
+            ..
+        } => session::list(json),
         Command::Shell {
-            label: None,
+            session: Some(Session::Stop { target, force, now }),
+            ..
+        } => session::stop(&target, force, now),
+        Command::Shell {
+            session: None,
+            name,
             command,
-        } => std::process::exit(shell::run(&command)?),
+        } => std::process::exit(shell::run(&command, name.as_deref())?),
         Command::Exec {
             pty,
             no_pty,
