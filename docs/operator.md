@@ -541,16 +541,18 @@ the shell's pty and records it whether or not a terminal is attached, so:
   session. The daemon darkens the session's own pty (and the proxy stops its
   recording), but an attached terminal is not a relay it can see; so the
   proxy tells every attached client the session is dark and shows it nothing
-  more until the client has untracked its own terminal through the daemon,
-  as `ttx capture untrack` would (yours, or root's for root's client). When
-  the session is recorded again, each client tracks its terminal again, but
-  only if it was the one that darkened it: a terminal you paused yourself
-  stays paused. A client that cannot darken its terminal (no daemon, a
-  refusal, output not on its own controlling terminal) is shown nothing until
-  the session is recorded again, and says why. The daemon allows `ttx
-  private` in an attached session when the session's proxy leads its own
-  session and runs its configured `ttx`; a terminal drawn by tmux, screen or
-  a container is refused as before.
+  more until the client holds its own terminal dark through the daemon, as
+  `ttx capture untrack` would. While it is held, nothing else tracks that
+  terminal (`ttx capture track` on it is refused); when the session is
+  recorded again the client lets go, and the terminal is tracked again only
+  if the hold darkened it: a terminal you paused before or during the dark
+  stays paused. A client that cannot (no daemon, a refusal, output not on its
+  own controlling terminal, an agent's terminal, root's watcher) is shown
+  nothing until the session is recorded again, and says why. A client killed
+  while it holds leaves its terminal untracked until you track it. The daemon
+  allows `ttx private` in an attached session when every process on a
+  terminal the session's proxy talks to is a `ttx` (its attach clients); a
+  terminal drawn by tmux, screen or a container is refused as before.
 - `ttx private` never detaches: it ends with the terminal it was typed in.
 - A session outlives your logout only if systemd keeps your processes and
   `$XDG_RUNTIME_DIR` (where it is found again): `loginctl enable-linger`, and

@@ -591,10 +591,8 @@ impl Relay {
                             })));
                         }
                         if let Some(clients) = self.clients.as_mut() {
-                            // What is not recorded is not shown to clients either (see `set_dark`).
-                            if recorded {
-                                clients.publish(&buf[..n]);
-                            }
+                            // What is not recorded reaches only clients dark too (`set_dark`).
+                            clients.publish(&buf[..n], recorded);
                         } else if !write_all(1, &buf[..n]) {
                             // The outer terminal is gone; closing the master
                             // hangs up the command.

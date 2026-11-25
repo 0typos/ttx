@@ -91,11 +91,13 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             detach,
             command,
         } => {
-            // SAFETY: isatty only queries the descriptor.
-            let tty = unsafe { libc::isatty(0) } == 1;
+            // SAFETY: isatty only queries the descriptors.
+            let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
             // The proxy stays in this process where there is no terminal to leave and come
-            // back to (pipes, as for a script), and nested in a terminal a ttx shell owns,
-            // which relays it so the daemon can ask the outer proxy to vouch for it.
+            // back to (either stream on a pipe or file, as for a script), and nested in a
+            // terminal a ttx shell owns, which relays it so the daemon can ask the outer
+            // proxy to vouch for it. Nesting is told by TTX_TERMINAL, a heuristic: a window
+            // opened from a ttx shell inherits it (fixed), `sudo` drops it (detachable).
             let nested = std::env::var_os("TTX_TERMINAL").is_some();
             let code = if detach || (tty && !fixed && !nested) {
                 detach::start(&command, name.as_deref(), detach)?

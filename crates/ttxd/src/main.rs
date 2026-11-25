@@ -365,6 +365,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             bad_version,
             meta_drops,
             untracked,
+            holds: HashMap::new(),
         },
         timed: Vec::new(),
         groups: HashMap::new(),
@@ -690,6 +691,7 @@ impl Daemon {
                 pause: true,
                 for_secs: 0,
                 binary: None,
+                hold: false,
                 done,
             };
             // Its timer is gone either way: a pause that stays is said, not left silent.
@@ -831,10 +833,18 @@ impl Daemon {
             // Its address may come back as another's terminal: no timer and
             // no group may still name it.
             self.timed.retain(|t| t.tty != ptr);
+            self.run.holds.remove(&ptr);
             for partners in self.groups.values_mut() {
                 partners.retain(|(p, _)| *p != ptr);
             }
             for (p, index) in self.groups.remove(&ptr).unwrap_or_default() {
+                // Held dark by a client on it: it stays so, and is lit when they let go.
+                if let Some(hold) = self.run.holds.get_mut(&p)
+                    && hold.live()
+                {
+                    hold.restore = true;
+                    continue;
+                }
                 self.run.store.set_private(p, false);
                 if lock_mirror(&self.mirror)?.remove(&p) {
                     let m = ttx_frame::v1::Marker {
@@ -1721,20 +1731,31 @@ impl Loop {
                             targets.push((t, i));
                         }
                     }
-                    // A detachable `ttx shell`'s proxy (no terminal of its own, the
-                    // configured ttx, by its executable as a grant's proxy is checked)
-                    // darkens its clients itself before showing them a dark session.
-                    let darkens = |w: u32| {
-                        live.is_proxy(w)
-                            && live.leads_session(w)
-                            && req.binary.as_deref().is_some_and(|b| {
-                                server::same_file(Path::new(&format!("/proc/{w}/exe")), b)
-                            })
+                    // A detachable `ttx shell`'s proxy darkens its clients itself before
+                    // showing them a dark session: the proxy this request pauses (the
+                    // terminal's owner), leading a session of its own, and every process
+                    // on a terminal it talks to by socket, all running the configured ttx
+                    // (by executable, as a grant's proxy is checked). Anything else
+                    // drawing the terminal through a socket is refused as before.
+                    let configured = |pid: u32| {
+                        req.binary.as_deref().is_some_and(|b| {
+                            server::same_file(Path::new(&format!("/proc/{pid}/exe")), b)
+                        })
                     };
                     if let Some(&(_, i)) = targets.iter().find(|&&(t, _)| {
-                        sockets
-                            .as_ref()
-                            .is_some_and(|s| live.socket_relayed(t, s, &darkens))
+                        sockets.as_ref().is_some_and(|s| {
+                            let darkens = |w: u32| {
+                                live.owner_proxy(t) == Some(w)
+                                    && live.is_proxy(w)
+                                    && live.leads_session(w)
+                                    && configured(w)
+                                    && live
+                                        .socket_peers_on_terminals(w, s)
+                                        .into_iter()
+                                        .all(configured)
+                            };
+                            live.socket_relayed(t, s, &darkens)
+                        })
                     }) {
                         return Ok(Err(format!(
                             "pts{i} is drawn through a socket (tmux, screen, zellij, a container): \
@@ -1824,6 +1845,21 @@ impl Loop {
                 return Ok(Err(gone.message().to_owned()));
             }
         }
+        // Holds: what attached clients hold dark stays dark until each lets go.
+        let caller = (req.pid, live::start_ticks(req.pid).unwrap_or(0));
+        let first = targets[0].0;
+        let was_dark = self
+            .untracked
+            .as_ref()
+            .is_some_and(|set| set.contains(first));
+        if req.hold && req.index >= 0 {
+            return Ok(Err("a hold is on the caller's own terminal".into()));
+        }
+        match hold_step(&mut self.holds, req.hold, req.tracked, caller, &targets) {
+            HoldStep::Proceed => {}
+            HoldStep::Answered => return Ok(Ok(Vec::new())),
+            HoldStep::Refused(why) => return Ok(Err(why)),
+        }
         // Untrack: owned spools stop first, all of them or none.
         let mut paused = Vec::new();
         if !req.tracked {
@@ -1873,6 +1909,9 @@ impl Loop {
         if let Err(why) = result? {
             return Ok(Err(why));
         }
+        if req.hold && !req.tracked {
+            hold_taken(&mut self.holds, first, caller, was_dark);
+        }
         // Track: the kernel resumed; the owned spools follow. One that does not
         // answer stays paused, which fails closed.
         if req.tracked {
@@ -1897,6 +1936,98 @@ struct Loop {
     meta_drops: u64,
     /// The kernel's untracked set, which this loop alone changes.
     untracked: Option<ttx_bpf::Untracked>,
+    /// Terminals `ttx attach` clients hold dark while their session is, by kernel object.
+    holds: HashMap<u64, Hold>,
+}
+
+/// A terminal held dark by the `ttx attach` clients on it, each until its session is
+/// recorded again or it exits: no other request tracks it meanwhile (a timed pause's end,
+/// root's `ttx capture track`, a relay group's end), or what the session hides would be
+/// recorded here.
+struct Hold {
+    /// Each holder by pid and start: one that has exited holds nothing.
+    holders: Vec<(u32, u64)>,
+    /// Track it again when the last lets go: the first hold darkened it, and nothing has
+    /// asked for it dark since.
+    restore: bool,
+}
+
+/// What holds make of a tracking request before it changes anything.
+#[derive(Debug, PartialEq, Eq)]
+enum HoldStep {
+    /// Change the terminals as asked.
+    Proceed,
+    /// Nothing to change: answered as done.
+    Answered,
+    Refused(String),
+}
+
+/// Holds and a tracking request on `targets` (the caller's terminal first): a holder
+/// letting go tracks it only as the last and only if its hold darkened it; anyone else's
+/// track waits for every live holder; anyone else's untrack means it stays dark.
+fn hold_step(
+    holds: &mut HashMap<u64, Hold>,
+    hold: bool,
+    tracked: bool,
+    caller: (u32, u64),
+    targets: &[(u64, i32)],
+) -> HoldStep {
+    let first = targets[0].0;
+    if hold && tracked {
+        let Some(h) = holds.get_mut(&first) else {
+            return HoldStep::Answered;
+        };
+        h.holders.retain(|c| *c != caller);
+        let others = h.live();
+        let restore = h.restore;
+        if !others {
+            holds.remove(&first);
+        }
+        return if others || !restore {
+            HoldStep::Answered
+        } else {
+            HoldStep::Proceed
+        };
+    }
+    if tracked {
+        for &(p, i) in targets {
+            if holds.get_mut(&p).is_some_and(Hold::live) {
+                return HoldStep::Refused(format!(
+                    "pts{i} is held dark by a `ttx attach` on it while its session is not \
+                     recorded: it is tracked again when that session is, or when it leaves"
+                ));
+            }
+            holds.remove(&p);
+        }
+    } else if !hold {
+        for (p, _) in targets {
+            if let Some(h) = holds.get_mut(p) {
+                h.restore = false;
+            }
+        }
+    }
+    HoldStep::Proceed
+}
+
+/// A hold taken, once its untrack is done: the first holder's restores what it darkened.
+fn hold_taken(holds: &mut HashMap<u64, Hold>, ptr: u64, caller: (u32, u64), was_dark: bool) {
+    holds
+        .entry(ptr)
+        .or_insert(Hold {
+            holders: Vec::new(),
+            restore: !was_dark,
+        })
+        .holders
+        .push(caller);
+}
+
+impl Hold {
+    /// Whether a holder still runs.
+    fn live(&mut self) -> bool {
+        self.holders
+            .retain(|&(pid, start)| live::lifetime_ended(pid, start).is_ok_and(|ended| !ended));
+        !self.holders.is_empty()
+    }
 }
 
 /// A timed pause: the terminal paused (by kernel object), when it resumes, and who paused it.
@@ -1912,11 +2043,14 @@ struct TimedPause {
 impl Loop {
     /// Forget every relay group and copy the kernel's untracked set into the mirror afresh.
     fn reset_mirror(
-        &self,
+        &mut self,
         mirror: &Mutex<HashSet<u64>>,
         groups: &mut HashMap<u64, Vec<(u64, i32)>>,
     ) -> anyhow::Result<()> {
         groups.clear();
+        // Terminal identities are lost: no hold can say which terminal it names. What they
+        // held stays dark until tracked.
+        self.holds.clear();
         if let Some(set) = &self.untracked {
             *lock_mirror(mirror)? = set.all().into_iter().collect();
         }
@@ -2684,6 +2818,80 @@ fn install_signals() {
 
 #[cfg(test)]
 mod tests {
+    use super::{HoldStep, hold_step, hold_taken};
+    use std::collections::HashMap;
+
+    fn me() -> (u32, u64) {
+        let pid = std::process::id();
+        (pid, crate::live::start_ticks(pid).expect("start"))
+    }
+
+    #[test]
+    fn a_held_terminal_is_tracked_again_only_by_its_last_holder_and_only_if_it_darkened_it() {
+        let t = [(0xa, 3)];
+        let mut holds = HashMap::new();
+        let a = me();
+        // A second live holder: a child of this test.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("a second holder");
+        let b = (
+            child.id(),
+            crate::live::start_ticks(child.id()).expect("start"),
+        );
+        assert_eq!(hold_step(&mut holds, true, false, a, &t), HoldStep::Proceed);
+        hold_taken(&mut holds, 0xa, a, false);
+        hold_taken(&mut holds, 0xa, b, true);
+        // Root's track, a timed pause's end: refused while anyone holds it.
+        assert!(matches!(
+            hold_step(&mut holds, false, true, (0, 0), &t),
+            HoldStep::Refused(_)
+        ));
+        // One letting go while another holds: nothing changes.
+        assert_eq!(hold_step(&mut holds, true, true, b, &t), HoldStep::Answered);
+        // The last lets go: the first hold darkened it, so it is tracked again.
+        assert_eq!(hold_step(&mut holds, true, true, a, &t), HoldStep::Proceed);
+        assert!(holds.is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_terminal_dark_before_its_hold_or_asked_dark_meanwhile_stays_dark() {
+        let t = [(0xa, 3)];
+        let a = me();
+        let mut holds = HashMap::new();
+        hold_taken(&mut holds, 0xa, a, true);
+        assert_eq!(hold_step(&mut holds, true, true, a, &t), HoldStep::Answered);
+        hold_taken(&mut holds, 0xa, a, false);
+        // The person pauses it while it is held: the hold's end leaves it paused.
+        assert_eq!(
+            hold_step(&mut holds, false, false, (1000, 1), &t),
+            HoldStep::Proceed
+        );
+        assert_eq!(hold_step(&mut holds, true, true, a, &t), HoldStep::Answered);
+    }
+
+    #[test]
+    fn a_holder_that_has_exited_holds_nothing() {
+        let t = [(0xa, 3)];
+        let mut holds = HashMap::new();
+        hold_taken(&mut holds, 0xa, (u32::MAX, 1), false);
+        assert_eq!(
+            hold_step(&mut holds, false, true, (0, 0), &t),
+            HoldStep::Proceed
+        );
+        assert!(
+            holds.is_empty(),
+            "the dead hold is gone; the terminal is left as it is"
+        );
+        let _ = Hold {
+            holders: Vec::new(),
+            restore: false,
+        };
+    }
+
     use super::*;
 
     #[test]

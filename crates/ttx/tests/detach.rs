@@ -192,6 +192,12 @@ impl Term {
         // SAFETY: fresh descriptors from openpty.
         let (master, slave) =
             unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        // Close-on-exec: a client another test forks meanwhile must not hold this
+        // terminal open past its own end (the dup2s below clear it for this one's child).
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: fcntl on descriptors this test owns.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
         let tty = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd()))
             .expect("slave name")
             .to_string_lossy()
@@ -762,20 +768,20 @@ fn ttx_shell_at_a_terminal_is_detachable_and_closing_the_terminal_detaches_it() 
 #[test]
 fn ttx_shell_on_pipes_keeps_its_proxy_in_process() {
     let f = Fixture::new();
-    let out = f
+    let child = f
         .ttx()
         .args(["shell", "/bin/sh", "-c", "echo $PPID; exit 4"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .expect("run");
+    let me = child.id();
+    let out = child.wait_with_output().expect("wait");
     assert_eq!(out.status.code(), Some(4));
-    // The shell's parent, its proxy, is no `__session`: it is the `ttx shell` itself,
-    // which has gone with it. No session socket is left either.
-    assert!(
-        !std::fs::read_dir(f.dir.path().join("runtime/ttx/sessions"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| e.path().extension().is_some_and(|x| x == "sock"))
-    );
+    // The shell's parent, its proxy, is no `__session`: it is the `ttx shell` itself.
+    let parent: u32 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("the shell's parent");
+    assert_eq!(parent, me);
 }

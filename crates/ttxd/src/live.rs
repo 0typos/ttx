@@ -321,6 +321,26 @@ impl Live {
         self.processes.get(&pid).is_some_and(|p| p.comm == "ttx")
     }
 
+    /// The processes on a terminal that `w` is connected to over a unix socket, either side
+    /// of the pair as the dump may list it.
+    pub fn socket_peers_on_terminals(&self, w: u32, sockets: &Sockets) -> Vec<u32> {
+        let on_a_terminal = |pid: u32| {
+            self.processes
+                .get(&pid)
+                .is_some_and(|p| p.tty_ptr != 0 || p.tty_index >= 0)
+        };
+        let mut out: Vec<u32> = sockets.peers_of(w).filter(|&q| on_a_terminal(q)).collect();
+        out.extend(
+            self.processes
+                .keys()
+                .copied()
+                .filter(|&q| on_a_terminal(q) && sockets.peers_of(q).any(|x| x == w)),
+        );
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Whether `pid` leads a session of its own, as a detachable `ttx shell`'s proxy does.
     pub fn leads_session(&self, pid: u32) -> bool {
         self.processes.get(&pid).is_some_and(|p| p.sid == pid)

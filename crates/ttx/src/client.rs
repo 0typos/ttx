@@ -539,6 +539,7 @@ pub fn set_tracking(change: Change, for_secs: u32, args: &[String]) -> anyhow::R
                 private,
                 pause,
                 for_secs,
+                hold: false,
             })
             .await
             .map_err(|s| anyhow::anyhow!("{}", s.message()))?;

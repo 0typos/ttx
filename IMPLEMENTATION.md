@@ -115,27 +115,36 @@ which terminal feeds a proxy, not only the proxy.
 Privacy in detachable sessions: an attached client's terminal is not a rule-1
 relay of the session's pty (the proxy has no terminal), so the daemon's pause,
 untrack and private do not reach it. The proxy closes that itself. When the
-daemon pauses it, it numbers the dark, tells every client, and shows each
-nothing more until that client says (naming the dark) that it has untracked
-its own controlling terminal through the daemon's `SetTracking`, authorised as
-any `ttx capture untrack` is (the client's owner from that terminal's
-foreground, its proxy vouching if it is owned, or root); the client then
-redraws. On resume each client tracks its terminal again only if it untracked
-it (one already dark it leaves alone). A client that cannot (no daemon, a
-refusal, its output not on its controlling terminal) is shown nothing until
-the session is recorded again. The daemon no longer refuses `ttx private` as
-"drawn through a socket" when the socket's master writer is a proxy leading
-its own session and running the daemon's configured `ttx` (by its executable,
-as a grant's proxy is checked): that proxy runs the code above. Nothing new is
-trusted: the daemon already trusts that proxy's word on the keyboard, and the
-attested clients darken through the same checks as `ttx capture untrack`.
-tmux, screen and containers are refused as before. Residuals: a client of the
-owner's that says it darkened without doing so defeats the owner's own pause
-on that terminal (the same uid can stop the recording anyway); a terminal the
-person pauses independently while the session is dark is tracked again with
-it; a rule-2 partner of a client's terminal (a tmux client showing it) keeps
-recording, as for `ttx capture pause` in a tmux pane; output during the dark
-is shown from the moment each client darkens, not replayed.
+daemon pauses it, it numbers the dark, tells every client, and passes it
+nothing the session does not record until that client says (naming the dark)
+that its own controlling terminal is held dark; then it passes it the dark
+output and the program redraws. Only a client the proxy pinned, running its
+`ttx` on its own controlling terminal, not an agent's, untraced, may say so;
+others (root's watchers among them) see nothing until the session is recorded
+again. The client holds its terminal dark through the daemon
+(`SetTrackingRequest.hold`, authorised as any `ttx capture untrack` is: the
+client's owner from that terminal's foreground, its proxy vouching if it is
+owned, or root), from a thread of its own, asking again while capture is too
+busy. While a hold lasts nothing else tracks that terminal (root's `ttx
+capture track`, a timed pause's end, a relay group's end are refused or left
+dark); the last holder to let go tracks it again only if the first hold
+darkened it and nothing else asked for it dark meanwhile, so a terminal the
+person paused before or during the dark stays paused. A holder that exits
+holds nothing; a client killed mid-dark leaves its terminal dark until it is
+tracked. The daemon no longer refuses `ttx private` as "drawn through a
+socket" when the socket's master writer is the proxy the request pauses (the
+pty's owner), leads its own session, runs the configured `ttx`, and every
+process on a terminal it talks to by socket runs the configured `ttx` too (all
+by executable, as a grant's proxy is checked): nothing there shows the session
+but `ttx attach` clients, which darken as above. No new party is trusted: the
+daemon already trusts that proxy's word on the keyboard. tmux, screen,
+containers, and a `ttx` proxy talking to any other program are refused as
+before. Residuals: the owner's own client could claim a dark it does not hold
+(the same uid can stop the recording anyway); a rule-2 partner of a client's
+terminal (a tmux client showing it) keeps recording, as for `ttx capture
+pause` in a tmux pane; holds do not survive a daemon restart or a loss of
+terminal identity (the terminals stay dark); none of this has been run as
+root.
 
 Prior acceptance runs covered fidelity, correction and rebuild, and selected
 recovery paths. The [experiment record](DISCOVERY.md#experiments-queued)

@@ -694,6 +694,12 @@ message SetTrackingRequest {
   bool pause = 5;
   // `ttx capture pause --for`: the daemon resumes it after this many seconds.
   uint32 for_secs = 6;
+  // A `ttx attach` client holding its own terminal dark while its session is: with
+  // tracked false, untrack it and hold it so, no other request tracking it until every
+  // holder lets go; with tracked true, let go, tracking it again only if the first hold
+  // darkened it and nothing else asked for it dark since. A holder that exits lets go,
+  // leaving the terminal dark.
+  bool hold = 7;
 }
 
 message SetTrackingReply {

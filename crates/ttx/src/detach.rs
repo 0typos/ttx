@@ -2,11 +2,12 @@
 //! outlives the terminal it was started from, and the clients that attach to it.
 //!
 //! The default at a terminal; `ttx shell --fixed`, a `ttx shell` nested in another, one
-//! on pipes, `ttx exec --pty` and `ttx private` keep their proxy in-process.
+//! on pipes, `ttx exec --pty`, `ttx agent shell` and `ttx private` keep their proxy
+//! in-process.
 //!
 //! While the session is dark (paused, untracked, private) each attached client is told,
-//! and shown nothing until it has untracked its own terminal through the daemon, which
-//! it tracks again when the session is recorded again (see `Clients::set_dark`, `Shade`).
+//! and shown nothing until it holds its own terminal dark through the daemon, letting go
+//! when the session is recorded again (see `Clients::set_dark`, `Shade`).
 //!
 //! `ttx shell` at a terminal starts the proxy as its own session (`ttx __session`: no
 //! controlling terminal, stdio on /dev/null) and attaches to it over a socketpair; `ttx
@@ -593,6 +594,9 @@ struct Conn {
     gone: bool,
     /// Its terminal is dark for the session's present dark: it is shown output.
     darkened: bool,
+    /// Its word that its terminal is dark counts: the proxy pinned it, it runs this `ttx`
+    /// on its own controlling terminal, not an agent's, untraced. Others stay dark.
+    may_darken: bool,
 }
 
 impl Conn {
@@ -707,6 +711,7 @@ impl Clients {
             out: Vec::new(),
             gone: false,
             darkened: false,
+            may_darken: false,
         })
     }
 
@@ -823,7 +828,7 @@ impl Clients {
                         .and_then(|b| b.try_into().ok())
                         .map(u32::from_le_bytes);
                     let c = &mut self.conns[i];
-                    if self.dark && said == Some(self.epoch) && !c.darkened {
+                    if c.may_darken && self.dark && said == Some(self.epoch) && !c.darkened {
                         c.darkened = true;
                         self.events.push(Event::Darkened);
                     }
@@ -905,6 +910,8 @@ impl Clients {
         let welcome = self.welcome(standing);
         let dark = self.dark.then(|| self.dark_frame());
         let c = &mut self.conns[i];
+        c.may_darken =
+            checked.same_exe && checked.terminal && checked.on != Terminal::Agent && !traced;
         c.hello = Some(standing);
         c.tty = hello.tty.clone();
         c.send(&welcome);
@@ -957,14 +964,15 @@ impl Clients {
         }
     }
 
-    /// Show the terminal's output to every attached client; while the session is dark,
-    /// only to those whose own terminal is dark too.
-    pub(crate) fn publish(&mut self, bytes: &[u8]) {
+    /// Show the terminal's output: what is `recorded` to every attached client; what is
+    /// not, while the session is dark, only to those whose own terminal is dark too; and
+    /// the backlog left from a dark once it is over (neither) to nobody.
+    pub(crate) fn publish(&mut self, bytes: &[u8], recorded: bool) {
         let dark = self.dark;
         for c in self
             .conns
             .iter_mut()
-            .filter(|c| c.hello.is_some() && (!dark || c.darkened))
+            .filter(|c| c.hello.is_some() && (recorded || (dark && c.darkened)))
         {
             for chunk in bytes.chunks(MAX_FRAME) {
                 c.out.extend_from_slice(&frame(OUTPUT, chunk));
@@ -1047,6 +1055,7 @@ impl Clients {
         }
     }
 
+    /// The session's dark as it stands, for a client: in force or not, and its number.
     fn dark_frame(&self) -> Vec<u8> {
         let mut payload = vec![u8::from(self.dark)];
         payload.extend_from_slice(&self.epoch.to_le_bytes());
@@ -1199,10 +1208,9 @@ fn client(
     } else if !writer && !view {
         say("this terminal only watches (Ctrl-] d detaches)");
     }
-    let mut own = Daemon {
+    let mut shader = Shader::start(Box::new(DaemonTerminal {
         reason: format!("ttx attach: {name} is not being recorded"),
-    };
-    let mut shade = Shade::default();
+    }))?;
     let end = relay(
         &mut stream,
         decoder,
@@ -1210,10 +1218,10 @@ fn client(
         writer,
         &mut filter,
         &mut say,
-        &mut |dark| shade.follow(dark, &mut own),
+        &mut shader,
     );
-    // What this client darkened, it lights again however it leaves.
-    if let Err(why) = shade.follow(false, &mut own) {
+    // What this client holds dark, it lets go of however it leaves.
+    if let Err(why) = shader.finish() {
         eprintln!("\r\nttx: {why}");
     }
     drop(raw);
@@ -1261,98 +1269,143 @@ fn welcome(stream: &mut UnixStream, decoder: &mut Decoder) -> anyhow::Result<(bo
 
 /// This client's own terminal, as the daemon tracks it.
 pub(crate) trait OwnTerminal {
-    /// Whether the daemon records it now: false when it is dark already.
-    fn recorded(&mut self) -> anyhow::Result<bool>;
-    /// Untrack it, or track it again, as `ttx capture untrack` and `track` would.
-    fn set_tracked(&mut self, tracked: bool) -> anyhow::Result<()>;
+    /// Hold it dark while the session is (true), or let go (false): the daemon tracks it
+    /// again only if this hold darkened it and nothing else has asked for it dark since,
+    /// and lets nothing else track it while the hold lasts.
+    fn hold(&mut self, dark: bool) -> anyhow::Result<()>;
 }
 
-/// What a client did to its own terminal for the session's dark.
+/// What a client holds of its own terminal for the session's dark.
 #[derive(Default)]
 pub(crate) struct Shade {
-    /// It untracked its terminal itself, and has not tracked it again.
-    ours: bool,
+    /// It holds its terminal dark, and has not let go.
+    held: bool,
 }
 
 impl Shade {
-    /// Follow the session dark (true) or recorded again (false). Dark: this terminal
-    /// goes dark too (Ok once it is), unless it is already, which is not ours to undo.
-    /// Recorded again: what this client darkened is tracked again, and nothing else.
+    /// Follow the session dark (true: Ok once this terminal is held dark too) or
+    /// recorded again (false: let go of what this client holds, and nothing else).
     pub(crate) fn follow(&mut self, dark: bool, own: &mut dyn OwnTerminal) -> Result<(), String> {
-        let failed = |e: anyhow::Error| format!("{e:#}");
-        if !dark {
-            if !std::mem::take(&mut self.ours) {
-                return Ok(());
-            }
-            return own.set_tracked(true).map_err(|e| {
-                format!(
-                    "this terminal was not tracked again ({}): `ttx capture track` does",
-                    failed(e)
-                )
-            });
-        }
-        if self.ours || !own.recorded().map_err(failed)? {
+        if dark == self.held {
             return Ok(());
         }
-        own.set_tracked(false).map_err(failed)?;
-        self.ours = true;
-        Ok(())
+        let done = own.hold(dark).map_err(|e| format!("{e:#}"));
+        // Let go even if the daemon did not answer: what it holds dies with this process.
+        if done.is_ok() || !dark {
+            self.held = dark;
+        }
+        done.map_err(|why| {
+            if dark {
+                why
+            } else {
+                format!(
+                    "this terminal was not let go of ({why}): it stays dark until this client exits"
+                )
+            }
+        })
     }
 }
 
-/// The client's terminal through the daemon, as the caller's own terminal: the one it
-/// is the controlling process group on, which must be where its output goes.
-struct Daemon {
+/// The client's terminal through the daemon: its controlling terminal, by kernel object,
+/// which must be where its output goes.
+struct DaemonTerminal {
+    /// The reason its untrack is marked with.
     reason: String,
 }
 
-/// How long a client waits on the daemon for its own terminal.
-const DAEMON_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a client waits on the daemon for its own terminal, each time it asks.
+const DAEMON_PATIENCE: Duration = Duration::from_secs(5);
 
-impl Daemon {
-    /// Output goes to this process's controlling terminal, the one the daemon would change.
-    fn shown_on_own_terminal() -> anyhow::Result<()> {
+impl OwnTerminal for DaemonTerminal {
+    fn hold(&mut self, dark: bool) -> anyhow::Result<()> {
         let ctty = proc_stat(i64::from(std::process::id())).and_then(|s| s.ctty);
         anyhow::ensure!(
             ctty.is_some() && tty_device(1) == ctty,
             "this client's output does not go to its own controlling terminal"
         );
-        Ok(())
+        // The daemon refuses while capture is too busy to order the change: it asks again.
+        let mut attempt = 0u64;
+        loop {
+            attempt += 1;
+            let reason = self.reason.clone();
+            let asked = crate::client::daemon_call(Some(DAEMON_PATIENCE), async move |mut c| {
+                c.set_tracking(ttx_api::v1::SetTrackingRequest {
+                    index: -1,
+                    tracked: !dark,
+                    reason,
+                    private: false,
+                    pause: false,
+                    for_secs: 0,
+                    hold: true,
+                })
+                .await
+                .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                Ok(())
+            });
+            match asked {
+                Err(e) if attempt < 5 && format!("{e:#}").contains("too busy") => {
+                    std::thread::sleep(Duration::from_millis(200 * attempt));
+                }
+                other => return other,
+            }
+        }
     }
 }
 
-impl OwnTerminal for Daemon {
-    fn recorded(&mut self) -> anyhow::Result<bool> {
-        Self::shown_on_own_terminal()?;
-        let tty = crate::status::controlling_pts(std::path::Path::new("/proc"));
-        let terminals = crate::client::daemon_call(Some(DAEMON_PATIENCE), async |mut c| {
-            Ok(
-                c.list_terminals(ttx_api::v1::ListTerminalsRequest::default())
-                    .await
-                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?
-                    .into_inner()
-                    .terminals,
-            )
-        })?;
-        // One the daemon does not list is untracked all the same, should it be recorded.
-        Ok(crate::status::here(terminals, tty).is_none_or(|t| !t.untracked))
+/// A [`Shade`] on a thread of its own, so the relay never waits on the daemon: asked
+/// with the session's dark and its number, it answers through a socket the relay polls.
+struct Shader {
+    asks: Option<std::sync::mpsc::Sender<(bool, u32)>>,
+    answers: std::sync::mpsc::Receiver<(bool, u32, Result<(), String>)>,
+    ready: UnixStream,
+    worker: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl Shader {
+    fn start(mut own: Box<dyn OwnTerminal + Send>) -> io::Result<Shader> {
+        let (ready, mut ring) = UnixStream::pair()?;
+        ready.set_nonblocking(true)?;
+        let (asks, asked) = std::sync::mpsc::channel::<(bool, u32)>();
+        let (answer, answers) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("ttx-shade".into())
+            .spawn(move || {
+                let mut shade = Shade::default();
+                while let Ok((dark, epoch)) = asked.recv() {
+                    let done = shade.follow(dark, own.as_mut());
+                    if answer.send((dark, epoch, done)).is_err() {
+                        break;
+                    }
+                    let _ = ring.write_all(&[1]);
+                }
+                // However the client leaves, it lets go of what it holds.
+                shade.follow(false, own.as_mut())
+            })?;
+        Ok(Shader {
+            asks: Some(asks),
+            answers,
+            ready,
+            worker: Some(worker),
+        })
     }
 
-    fn set_tracked(&mut self, tracked: bool) -> anyhow::Result<()> {
-        Self::shown_on_own_terminal()?;
-        let reason = self.reason.clone();
-        crate::client::daemon_call(Some(DAEMON_PATIENCE), async move |mut c| {
-            c.set_tracking(ttx_api::v1::SetTrackingRequest {
-                index: -1,
-                tracked,
-                reason,
-                private: false,
-                pause: false,
-                for_secs: 0,
-            })
-            .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
-            Ok(())
+    fn ask(&self, dark: bool, epoch: u32) {
+        if let Some(asks) = &self.asks {
+            let _ = asks.send((dark, epoch));
+        }
+    }
+
+    /// The answers ready now.
+    fn take(&mut self) -> Vec<(bool, u32, Result<(), String>)> {
+        let _ = self.ready.read(&mut [0; 64]);
+        self.answers.try_iter().collect()
+    }
+
+    /// Let go of what it holds, waiting for the daemon's answer.
+    fn finish(mut self) -> Result<(), String> {
+        self.asks = None;
+        self.worker.take().map_or(Ok(()), |w| {
+            w.join().unwrap_or(Err("the dark's thread failed".into()))
         })
     }
 }
@@ -1366,8 +1419,10 @@ fn relay(
     mut writer: bool,
     filter: &mut Option<crate::termfilter::Filter>,
     say: &mut dyn FnMut(&str),
-    shade: &mut dyn FnMut(bool) -> Result<(), String>,
+    shader: &mut Shader,
 ) -> anyhow::Result<End> {
+    // The session's latest word on its dark: an answer about an earlier one is stale.
+    let mut latest: Option<(bool, u32)> = None;
     stream.set_nonblocking(true)?;
     let mut key = DetachKey::default();
     let mut to_proxy: Vec<u8> = Vec::new();
@@ -1395,24 +1450,17 @@ fn relay(
                     say(&String::from_utf8_lossy(&payload));
                 }
                 DARK => {
-                    let (Some(&dark), Some(epoch)) = (payload.first(), payload.get(1..5)) else {
+                    let (Some(&dark), Some(epoch)) = (
+                        payload.first(),
+                        payload
+                            .get(1..5)
+                            .and_then(|b| b.try_into().ok())
+                            .map(u32::from_le_bytes),
+                    ) else {
                         continue;
                     };
-                    match shade(dark != 0) {
-                        // Dark with the session: say so, and be shown it again.
-                        Ok(()) if dark != 0 => {
-                            let mut word = vec![1];
-                            word.extend_from_slice(epoch);
-                            to_proxy.extend_from_slice(&frame(DARKENED, &word));
-                        }
-                        Ok(()) => {}
-                        Err(why) if dark != 0 => say(&format!(
-                            "the session is not being recorded, and this terminal could not \
-                             stop being recorded with it ({why}): nothing is shown here until \
-                             it is recorded again (Ctrl-] d detaches)"
-                        )),
-                        Err(why) => say(&why),
-                    }
+                    latest = Some((dark != 0, epoch));
+                    shader.ask(dark != 0, epoch);
                 }
                 ENDED => {
                     let code = payload
@@ -1445,14 +1493,34 @@ fn relay(
                 },
                 libc::POLLIN,
             ),
+            pollfd(shader.ready.as_raw_fd(), libc::POLLIN),
         ];
-        // SAFETY: a valid array of three pollfds.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) } < 0 {
+        // SAFETY: a valid array of four pollfds.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 4, -1) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(e).context("poll");
+        }
+        if fds[3].revents != 0 {
+            for (dark, epoch, done) in shader.take() {
+                match done {
+                    // Held dark for the dark still in force: say so, and be shown it again.
+                    Ok(()) if dark && latest == Some((true, epoch)) => {
+                        let mut word = vec![1];
+                        word.extend_from_slice(&epoch.to_le_bytes());
+                        to_proxy.extend_from_slice(&frame(DARKENED, &word));
+                    }
+                    Ok(()) => {}
+                    Err(why) if dark => say(&format!(
+                        "the session is not being recorded, and this terminal could not stop \
+                         being recorded with it ({why}): nothing is shown here until it is \
+                         recorded again (Ctrl-] d detaches)"
+                    )),
+                    Err(why) => say(&why),
+                }
+            }
         }
         if fds[1].revents != 0 {
             let woke = wake.take();
@@ -1853,10 +1921,13 @@ mod tests {
     fn a_dark_session_shows_a_client_only_what_follows_its_own_terminal_going_dark() {
         let dir = tempfile::tempdir().expect("dir");
         let (mut c, mut ends) = clients_for_test(dir.path(), 2);
-        c.publish(b"before ");
+        // Both may darken (the proxy checked them); only the first does, the second
+        // cannot (no daemon, refused).
+        c.conns[0].may_darken = true;
+        c.conns[1].may_darken = true;
+        c.publish(b"before ", true);
         c.set_dark(true);
-        c.publish(b"hidden ");
-        // The first client darkens its terminal; the second cannot (no daemon, refused).
+        c.publish(b"hidden ", false);
         let mut word = vec![1];
         word.extend_from_slice(&c.epoch.to_le_bytes());
         ends[0].write_all(&frame(DARKENED, &word)).expect("say");
@@ -1865,9 +1936,11 @@ mod tests {
             events.iter().any(|e| matches!(e, Event::Darkened)),
             "it is redrawn"
         );
-        c.publish(b"dark-but-shown ");
+        c.publish(b"dark-but-shown ", false);
         c.set_dark(false);
-        c.publish(b"after");
+        // The backlog read after a resume is recorded by no one, and shown to no one.
+        c.publish(b"backlog ", false);
+        c.publish(b"after", true);
         c.end(0);
         let second = ends.pop().expect("second");
         let first = ends.pop().expect("first");
@@ -1888,6 +1961,7 @@ mod tests {
     fn a_word_on_an_earlier_dark_counts_for_nothing() {
         let dir = tempfile::tempdir().expect("dir");
         let (mut c, mut ends) = clients_for_test(dir.path(), 1);
+        c.conns[0].may_darken = true;
         c.set_dark(true);
         let stale = c.epoch;
         c.set_dark(false);
@@ -1900,7 +1974,26 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::Darkened))
         );
-        c.publish(b"hidden");
+        c.publish(b"hidden", false);
+        c.end(0);
+        assert!(shown(&received(ends.pop().expect("client"))).is_empty());
+    }
+
+    #[test]
+    fn the_word_of_a_client_the_proxy_could_not_check_counts_for_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        // Its hello handed over no terminal of its own: it may not say it is dark.
+        let (mut c, mut ends) = clients_for_test(dir.path(), 1);
+        c.set_dark(true);
+        let mut word = vec![1];
+        word.extend_from_slice(&c.epoch.to_le_bytes());
+        ends[0].write_all(&frame(DARKENED, &word)).expect("say");
+        assert!(
+            !serve_all(&mut c)
+                .iter()
+                .any(|e| matches!(e, Event::Darkened))
+        );
+        c.publish(b"hidden", false);
         c.end(0);
         assert!(shown(&received(ends.pop().expect("client"))).is_empty());
     }
@@ -1915,7 +2008,7 @@ mod tests {
             proxy_end,
             Hello::parse(&[VIEW, 24, 0, 80, 0], None, None).expect("hello"),
         );
-        c.publish(b"hidden");
+        c.publish(b"hidden", false);
         c.end(0);
         let got = received(client);
         assert_eq!(
@@ -1924,75 +2017,45 @@ mod tests {
         );
     }
 
-    /// A terminal as the daemon would keep it: recorded or not, and every change asked.
+    /// A terminal as the daemon would hold it: every hold and let-go asked, refused at will.
+    #[derive(Default)]
     struct Fake {
-        recorded: bool,
         refuse: bool,
         asked: Vec<bool>,
     }
 
     impl OwnTerminal for Fake {
-        fn recorded(&mut self) -> anyhow::Result<bool> {
-            Ok(self.recorded)
-        }
-        fn set_tracked(&mut self, tracked: bool) -> anyhow::Result<()> {
-            self.asked.push(tracked);
+        fn hold(&mut self, dark: bool) -> anyhow::Result<()> {
+            self.asked.push(dark);
             anyhow::ensure!(!self.refuse, "refused");
-            self.recorded = tracked;
             Ok(())
         }
     }
 
     #[test]
-    fn a_client_darkens_its_terminal_with_the_session_and_lights_only_what_it_darkened() {
-        let mut t = Fake {
-            recorded: true,
-            refuse: false,
-            asked: Vec::new(),
-        };
+    fn a_client_holds_its_terminal_dark_with_the_session_and_lets_go_once() {
+        let mut t = Fake::default();
         let mut shade = Shade::default();
         assert_eq!(shade.follow(true, &mut t), Ok(()));
         assert_eq!(
             shade.follow(true, &mut t),
             Ok(()),
-            "dark again: nothing more to do"
+            "dark again: held already"
         );
         assert_eq!(shade.follow(false, &mut t), Ok(()));
-        assert_eq!(t.asked, [false, true]);
-        assert!(t.recorded);
         assert_eq!(
             shade.follow(false, &mut t),
             Ok(()),
-            "leaving later touches nothing"
+            "leaving later lets go of nothing"
         );
-        assert_eq!(t.asked, [false, true]);
+        assert_eq!(t.asked, [true, false]);
     }
 
     #[test]
-    fn a_terminal_already_dark_is_left_dark_when_the_session_is_recorded_again() {
-        // The person paused it themselves before the session went dark.
+    fn a_terminal_the_daemon_will_not_hold_dark_is_never_let_go_of() {
         let mut t = Fake {
-            recorded: false,
-            refuse: false,
-            asked: Vec::new(),
-        };
-        let mut shade = Shade::default();
-        assert_eq!(
-            shade.follow(true, &mut t),
-            Ok(()),
-            "dark already: shown the session"
-        );
-        assert_eq!(shade.follow(false, &mut t), Ok(()));
-        assert!(t.asked.is_empty(), "never tracked by the client");
-        assert!(!t.recorded);
-    }
-
-    #[test]
-    fn a_terminal_the_daemon_will_not_darken_is_shown_nothing_and_never_lit() {
-        let mut t = Fake {
-            recorded: true,
             refuse: true,
-            asked: Vec::new(),
+            ..Fake::default()
         };
         let mut shade = Shade::default();
         assert!(
@@ -2000,7 +2063,35 @@ mod tests {
             "no word that it is dark"
         );
         assert_eq!(shade.follow(false, &mut t), Ok(()));
-        assert_eq!(t.asked, [false], "nothing to light again");
+        assert_eq!(t.asked, [true], "nothing held, nothing to let go of");
+    }
+
+    #[test]
+    fn the_shade_thread_answers_each_dark_and_lets_go_when_the_client_leaves() {
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+        impl OwnTerminal for Shared {
+            fn hold(&mut self, dark: bool) -> anyhow::Result<()> {
+                self.0.lock().expect("log").push(dark);
+                Ok(())
+            }
+        }
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut shader = Shader::start(Box::new(Shared(log.clone()))).expect("start");
+        shader.ask(true, 7);
+        let mut fd = pollfd(shader.ready.as_raw_fd(), libc::POLLIN);
+        // SAFETY: one valid pollfd.
+        assert_eq!(
+            unsafe { libc::poll(&raw mut fd, 1, 2000) },
+            1,
+            "the relay is woken"
+        );
+        assert_eq!(shader.take(), [(true, 7, Ok(()))]);
+        assert_eq!(shader.finish(), Ok(()));
+        assert_eq!(
+            *log.lock().expect("log"),
+            [true, false],
+            "let go on leaving"
+        );
     }
 
     #[test]
