@@ -575,10 +575,14 @@ fn index_one(
     open: &mut HashMap<PathBuf, Open>,
 ) -> anyhow::Result<()> {
     if open.get(dir).is_none_or(|o| o.text_expired != text_expired) {
+        let mut session = Session::keyed(key, id)?;
+        if let Some(first) = segments.first().and_then(|p| ttx_log::segment_id(p)) {
+            session.seed(dir, first);
+        }
         open.insert(
             dir.to_owned(),
             Open {
-                session: Session::keyed(key, id)?,
+                session,
                 log: TextLog::open(text, key),
                 seen: Instant::now(),
                 text_expired,
@@ -1375,6 +1379,43 @@ mod tests {
             submitted.iter().any(|s| s.contains("shownquery")),
             "a line entered outside the span is a submission: {submitted:?}"
         );
+    }
+
+    #[test]
+    fn a_span_whose_opening_has_expired_hides_from_the_first_frame_left() {
+        use ttx_log::unsearchable;
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("terminals").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        // Opened in a segment retention has taken: only the daemon's note says so.
+        unsearchable::span(&dir, true, 7, (Id::from_u128(8), 40), 1).expect("note");
+        let id = Id::from_u128(9);
+        let mut w = ttx_log::Writer::create(&dir.join(format!("{id}.seg")), id).expect("seg");
+        let close = ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 5,
+                unix_ns: 5,
+            }),
+            body: Some(Body::Marker(v1::Marker {
+                kind: unsearchable::MARK_CLOSE.into(),
+                reason: "7".into(),
+                ..Default::default()
+            })),
+        });
+        let lines = |word: &str| -> String { (0..40).map(|i| format!("{word}-{i}\r\n")).collect() };
+        for frame in [
+            output(3, lines("secretword").as_bytes()),
+            close,
+            output(6, lines("afterword").as_bytes()),
+        ] {
+            w.append(&frame).expect("append");
+        }
+        w.sync().expect("sync");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert!(hits(&idx, "afterword") > 0);
+        assert_eq!(hits(&idx, "secretword"), 0);
     }
 
     #[test]

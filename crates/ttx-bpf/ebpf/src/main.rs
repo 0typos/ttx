@@ -104,6 +104,10 @@ static OFF_MM_ARG_START: u32 = 0;
 static OFF_MM_ARG_END: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_MM_EXE_FILE: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_SB_DEV: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_INODE_GEN: u32 = 0;
 /// The cgroup id of `user.slice`, the parent of every login user's processes; 0 where the
 /// daemon found none, and then no argument is read.
 #[unsafe(no_mangle)]
@@ -347,33 +351,33 @@ static PTY_OWNERS: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(32768, 0);
 
 /// Processes begun in a private terminal's tree, by tgid: a child is put here as it is made,
 /// so one that leaves the terminal (`setsid`, as an agent's commands do) is private still.
-/// Pinned with [`UNTRACKED`]. Full, a new child is not marked: 65536 private processes at once.
+/// Pinned with [`UNTRACKED`]. Sized to `pid_max` at load, and allocated as used: never full.
 #[map]
-static PRIVATE_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
+static PRIVATE_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
 /// Processes begun under a terminal that was dark (untracked, paused or private) when they
 /// were made, by tgid, and their descendants: what they are started with is not read, however
 /// far they have moved from the terminal by then. Unlike [`PRIVATE_TASKS`] their process
 /// events are kept. The mark lasts the process's life, past the terminal's being tracked
-/// again. Pinned with [`UNTRACKED`].
+/// again. Pinned with [`UNTRACKED`]. Sized to `pid_max` at load, and allocated as used.
 #[map]
-static DARK_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
+static DARK_TASKS: HashMap<u32, u8> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
 const PRIVATE: u8 = 2;
 
-/// Root's rules (`[[rules]]` in ttxd.toml), by the inode number of the program file each
-/// names: what a process running that file is held to ([`ttx_bpf_event::RULE_RUN`] and the
-/// rest). Written by the daemon, which resolves each path. Matched on the number alone:
-/// btrfs gives `stat` a device number the kernel's superblock does not carry, so another
-/// filesystem's file of the same number is matched too, which only restricts more.
+/// Root's rules (`[[rules]]` in ttxd.toml), by the program file each names: its
+/// superblock's device as the kernel numbers it and its inode number. The value: the rule's
+/// bits ([`ttx_bpf_event::RULE_RUN`] and the rest), the file's generation, and whether that is
+/// known (1) and must match: a file another filesystem, or another file at a reused number,
+/// is never held. Written by the daemon, which resolves each path, before the programs attach.
 #[map]
-static RULE_FILES: HashMap<u64, u32> = HashMap::with_max_entries(1024, 0);
+static RULE_FILES: HashMap<[u64; 2], [u32; 3]> = HashMap::with_max_entries(1024, 0);
 
 /// Processes a rule holds, by tgid, with its bits: set at the exec of a matched file, and given
 /// to each process one makes when the rule covers [`RULE_DESCENDANTS`]. Pinned with
-/// [`UNTRACKED`], so a restart keeps them.
+/// [`UNTRACKED`], so a restart keeps them. Sized to `pid_max` at load: never full.
 #[map]
-static RULE_TASKS: HashMap<u32, u32> = HashMap::with_max_entries(65536, 0);
+static RULE_TASKS: HashMap<u32, u32> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
 /// What a recorded command writes, as it writes it, apart from the terminals' ring.
 #[map]
@@ -1407,18 +1411,21 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
 fn rules_at_exec() -> u32 {
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
     let inherited = unsafe { RULE_TASKS.get(&tgid) }.copied().unwrap_or(0);
-    // Without the file offsets (`OFF_TASK_FILES` unresolved) an inode cannot be read.
-    let own = if off(&OFF_TASK_FILES) == 0 {
+    // Without the file offsets (`OFF_TASK_FILES` unresolved) an inode cannot be read; the
+    // loader then gives the daemon no table of rules, and it stops recording.
+    let own = if off(&OFF_TASK_FILES) == 0 || off(&OFF_SB_DEV) == 0 {
         0
     } else {
         let mm: *const u8 = kptr(current_task(), &OFF_TASK_MM);
         let exe: *const u8 = kptr(mm, &OFF_MM_EXE_FILE);
         let inode: *const u8 = kptr(exe, &OFF_FILE_INODE);
         let ino: u64 = kread(inode, off(&OFF_INODE_INO), 0u64);
-        if ino == 0 {
-            0
-        } else {
-            unsafe { RULE_FILES.get(&ino) }.copied().unwrap_or(0)
+        let sb: *const u8 = kptr(inode, &OFF_INODE_SB);
+        let dev = u64::from(kread(sb, off(&OFF_SB_DEV), 0u32));
+        let generation: u32 = kread(inode, off(&OFF_INODE_GEN), 0u32);
+        match unsafe { RULE_FILES.get(&[dev, ino]) } {
+            Some(rule) if ino != 0 && (rule[2] == 0 || rule[1] == generation) => rule[0],
+            _ => 0,
         }
     };
     let rules = own | inherited;

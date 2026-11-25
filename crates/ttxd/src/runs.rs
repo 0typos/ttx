@@ -80,6 +80,8 @@ pub(crate) struct Runs {
     pub(crate) piped: Option<crate::piped::Piped>,
     /// Launchers not to record.
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
+    /// Runs whose note of unsearchable commands has lines not yet synced.
+    noted: std::collections::HashSet<PathBuf>,
 }
 
 /// A command's first argument frame: its kernel id, where it is, and in which run.
@@ -173,6 +175,7 @@ impl Runs {
             slices: HashMap::new(),
             piped: None,
             mutes: None,
+            noted: std::collections::HashSet::new(),
         })
     }
 
@@ -298,7 +301,12 @@ impl Runs {
         // Output first: a note that cannot be written leaves nothing kept that a rule drops.
         if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
             if no_output {
+                // Held at an exec in place: the kernel ended the command it was, with a kernel
+                // id of its own, whose kept output goes too, as the rule says of the command.
                 piped.forget(h.cid, &dir);
+                if cid != h.cid {
+                    piped.forget(cid, &start_dir);
+                }
             } else {
                 piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
             }
@@ -310,6 +318,7 @@ impl Runs {
             if cid != h.cid {
                 ttx_log::unsearchable::command(&start_dir, cid, start)?;
             }
+            self.noted.insert(start_dir);
         }
         Ok(frames + 1)
     }
@@ -543,6 +552,9 @@ impl Runs {
         }
         for run in self.open.values_mut() {
             run.segment.sync()?;
+        }
+        for dir in std::mem::take(&mut self.noted) {
+            ttx_log::unsearchable::sync(&dir)?;
         }
         Ok(())
     }
@@ -1043,7 +1055,9 @@ mod tests {
             dir.join("89-0.out").exists(),
             "the head is written as it comes"
         );
-        let held = piped_command(10, 89, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
+        // The kernel ends the shell's command there, and the held program is another to it.
+        runs.piped.as_mut().expect("pipe capture").end(3, 89, 0, 3);
+        let held = piped_command(10, 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
         runs.args(time(3), &held, b"vault\0read\0x\0", false, None)
             .expect("exec in place");
         assert!(
@@ -1051,7 +1065,7 @@ mod tests {
             "what was kept goes"
         );
         let piped = runs.piped.as_mut().expect("pipe capture");
-        piped.data(4, 89, 0, 3, b"token");
+        piped.data(4, 90, 0, 0, b"token");
         assert_eq!(piped.strays, 1);
         runs.sync().expect("sync");
         let marks: Vec<bool> = frames(&dir)
@@ -1064,7 +1078,7 @@ mod tests {
         assert_eq!(marks, [false, true]);
         // The daemon's note names the command by its first frame, where it starts.
         let note = Unsearchable::read(&dir);
-        assert!(note.hides_command(89));
+        assert!(note.hides_command(89) && note.hides_command(90));
         let first = frames_at(&dir)
             .into_iter()
             .find(|(_, body)| matches!(body, Body::Args(_)))

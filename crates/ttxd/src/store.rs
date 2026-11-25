@@ -174,6 +174,11 @@ pub struct Store {
     /// Processes root's terminal rules hold, by tgid: the terminal each runs on, and the
     /// recording its span was last opened in (none yet: the terminal has no recording open).
     spans: HashMap<u32, (u64, Option<Id>)>,
+    /// Recordings whose note of spans has lines not yet synced.
+    noted: HashSet<PathBuf>,
+    /// Processes the kernel holds to a terminal rule whose exec this daemon did not see, by the
+    /// pts index /proc gives: a span opens on the first terminal of that index to speak.
+    spans_by_index: HashMap<u32, i32>,
     /// What each live tty's events say of who it belongs to, written as an
     /// `Owner` frame when it is released.
     owners: HashMap<u64, Owners>,
@@ -301,6 +306,8 @@ impl Store {
             pending_gap: None,
             private: HashSet::new(),
             spans: HashMap::new(),
+            noted: HashSet::new(),
+            spans_by_index: HashMap::new(),
             owners: HashMap::new(),
             // Resumed recordings saw execs this run did not.
             ownerless: known.keys().copied().collect(),
@@ -644,6 +651,18 @@ impl Store {
         }
         let time = self.clock.time(h.ts_ns);
         self.ensure_terminal(h, &time, environment, w)?;
+        if !self.spans_by_index.is_empty() {
+            let found: Vec<u32> = self
+                .spans_by_index
+                .iter()
+                .filter(|(_, index)| **index == h.tty_index)
+                .map(|(tgid, _)| *tgid)
+                .collect();
+            for tgid in found {
+                self.spans_by_index.remove(&tgid);
+                self.spans.entry(tgid).or_insert((h.tty_ptr, None));
+            }
+        }
         if !self.spans.is_empty() {
             self.open_spans(h.tty_ptr, time, w)?;
         }
@@ -1110,6 +1129,44 @@ impl Store {
         piped.run_of(h.cid).map(|(dir, command)| (at, dir, command))
     }
 
+    /// Processes the kernel holds to a terminal rule (`rule_tasks`: tgid and bits, from its
+    /// pinned map), whose exec this daemon did not see (it started since, or the event was
+    /// lost): a span opens for each on its terminal, by the pts /proc says it is on.
+    pub fn reopen_spans(&mut self, rule_tasks: &[(u32, u32)], w: &mut Written) -> io::Result<()> {
+        for &(tgid, bits) in rule_tasks {
+            if bits & ttx_bpf_event::RULE_TERMINAL == 0
+                || self.spans.contains_key(&tgid)
+                || self.spans_by_index.contains_key(&tgid)
+            {
+                continue;
+            }
+            let Some(index) = pts_of(tgid) else {
+                continue;
+            };
+            let bound = self
+                .terminals
+                .iter()
+                .find(|(_, t)| t.index == index)
+                .map(|(ptr, _)| *ptr)
+                .or_else(|| {
+                    self.known
+                        .iter()
+                        .find(|(_, k)| k.index == index)
+                        .map(|(ptr, _)| *ptr)
+                });
+            match bound {
+                Some(tty) => {
+                    self.spans.insert(tgid, (tty, None));
+                    self.open_spans(tty, self.clock.current(), w)?;
+                }
+                None => {
+                    self.spans_by_index.insert(tgid, index);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Open the span of each process a terminal rule holds on `tty` whose recording, open
     /// now, has not had it opened: the rule's exec came before the terminal's first bytes, or
     /// a new recording took over the terminal since.
@@ -1182,7 +1239,9 @@ impl Store {
             tgid,
             at.expect("an appended frame has a place"),
             time.unix_ns,
-        )
+        )?;
+        self.noted.insert(dir);
+        Ok(())
     }
 
     /// Record a tracking change on the host segment and, when it is open,
@@ -1389,6 +1448,9 @@ impl Store {
 
     pub fn sync(&mut self) -> io::Result<()> {
         self.host.sync()?;
+        for dir in std::mem::take(&mut self.noted) {
+            ttx_log::unsearchable::sync(&dir)?;
+        }
         self.observed.retain(|_, fanout| fanout.has_viewers());
         // A recording deleted while open is not written to again: its tty's
         // next bytes start another.
@@ -1740,6 +1802,26 @@ fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &st
 fn comm(raw: &[u8; 16]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(16);
     String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+/// The pts process `tgid` has as its terminal, from `/proc/<tgid>/stat` (pty slaves are
+/// majors 136 to 143).
+fn pts_of(tgid: u32) -> Option<i32> {
+    let stat = fs::read_to_string(format!("/proc/{tgid}/stat")).ok()?;
+    // After the name, which may hold anything: state, ppid, pgrp, session, tty_nr.
+    let tty: u32 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(4)?
+        .parse()
+        .ok()?;
+    let major = (tty >> 8) & 0xfff;
+    let minor = (tty & 0xff) | ((tty >> 12) & 0xfff00);
+    (136..=143)
+        .contains(&major)
+        .then(|| i32::try_from((major - 136) * 256 + minor).ok())
+        .flatten()
 }
 
 #[cfg(test)]

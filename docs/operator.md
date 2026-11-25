@@ -157,7 +157,8 @@ Root's rules restrict what is recorded of named programs, for every user
 alike. They live in `/etc/ttx/ttxd.toml` as `[[rules]]` tables (`ttxd
 --print-config --annotated` documents each key, and the shipped example
 has one of each kind); the daemon reads them when it starts, so a change
-needs `sudo systemctl restart ttxd`. `ttx rule list` shows them to anyone.
+needs `sudo systemctl restart ttxd`. `ttx rule list` shows them to anyone:
+every user can see which programs are held, and so which are not.
 
 ```toml
 [[rules]]
@@ -175,13 +176,28 @@ not_searchable = true
 A rule holds a process by the file the kernel runs (what `/proc/<pid>/exe`
 shows), never by its name, which a process sets itself: a held program
 renamed (`exec -a`) is still held, and another program named like it is
-not. Each path is resolved to its file when the daemon starts and each
-minute after, so a program an upgrade replaced is held again within the
-minute; a path that names nothing is warned of (in the journal, as a
-health notice, and in `ttx rule list`) and holds nothing until it does. A
-script is run by its interpreter, so a rule naming one would never hold
-anything: it is warned of and skipped. Name the interpreter instead, which
-holds everything that interpreter runs.
+not. The file is known by its filesystem's device as the kernel numbers it,
+its inode number and, where the filesystem has one (ext4, btrfs, xfs), its
+generation: a file of the same number on another filesystem, a user's
+tmpfs or FUSE mount, or a number reused after the file is gone, is another
+file and not held. Each path is resolved when the daemon starts, again as
+soon as its directory changes, and each minute; a program an upgrade
+replaced is held again at once. A path that names nothing is warned of (in
+the journal, as a health notice, and in `ttx rule list`) and holds nothing
+until it does. A script is run by its interpreter, so a rule naming one
+would never hold anything: it is warned of and skipped.
+
+A rule naming an interpreter (a shell, `env`, `python`, `perl`, `node` and
+the like) is refused unless it says `allow_interpreter = true`: it holds
+everything that interpreter runs, for every user, so anyone could keep
+their own work out of capture by running it through that interpreter. The
+check goes by name, the given one and the one a link leads to; a copy of
+an interpreter under another name is not caught, and is root's to avoid.
+
+The rules are given to the kernel before its programs attach. If they
+cannot be (the kernel programs have no table for them, or more than 1,024
+files are named), host capture stops, as it does when a privacy mark
+fails: what the rules would keep out is never recorded unheld.
 
 A run rule holds the program from its exec and, unless `descendants =
 false`, everything it starts from then on. With `no_output` its output is

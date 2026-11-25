@@ -35,6 +35,8 @@ pub struct Unsearchable {
     pub commands: Vec<(u64, At)>,
     /// An observed terminal's spans, from and to (`None`: still open), with their times.
     pub spans: Vec<Span>,
+    /// The process each span is for, beside it.
+    span_tgids: Vec<u32>,
     /// The spans open, by the process each is for.
     open: Vec<(u32, usize)>,
     /// The note could not be read: everything is kept out.
@@ -98,10 +100,32 @@ impl Unsearchable {
         }
     }
 
-    /// A span opens for process `tgid` at `at`, `unix_ns`.
+    /// A span opens for process `tgid` at `at`, `unix_ns`, unless one is open for it already
+    /// (a daemon started since opens it again).
     pub fn open(&mut self, tgid: u32, at: At, unix_ns: u64) {
+        if self.open.iter().any(|(t, _)| *t == tgid) {
+            return;
+        }
         self.open.push((tgid, self.spans.len()));
         self.spans.push((at, unix_ns, None));
+        self.span_tgids.push(tgid);
+    }
+
+    /// Take in the note's spans that began before `first`, where reading starts (the frames
+    /// before it gone, their markers with them): one not ended by then is open from the start.
+    pub fn seed_spans(&mut self, note: &Unsearchable, first: At) {
+        for (span, tgid) in note.spans.iter().zip(&note.span_tgids) {
+            if span.0 >= first || self.spans.iter().any(|s| s.0 == span.0) {
+                continue;
+            }
+            if span.2.is_none_or(|(to, _)| to >= first) {
+                self.open(*tgid, span.0, span.1);
+            } else {
+                self.spans.push(*span);
+                self.span_tgids.push(*tgid);
+            }
+        }
+        self.unread |= note.unread;
     }
 
     /// The span open for process `tgid`, if one is, closes at `at`, `unix_ns`.
@@ -147,14 +171,23 @@ impl Unsearchable {
     }
 }
 
-/// Add a line to the file in `dir`, synced: a mark the daemon has made must outlive it.
+/// Add a line to the file in `dir`. Not synced here: the writer syncs it with the segment
+/// whose frames it names ([`sync`]), not once a held exec.
 fn note(dir: &Path, line: &str) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join(FILE))?;
-    file.write_all(format!("{line}\n").as_bytes())?;
-    file.sync_data()
+    file.write_all(format!("{line}\n").as_bytes())
+}
+
+/// Make the file in `dir` durable.
+pub fn sync(dir: &Path) -> io::Result<()> {
+    match fs::File::open(dir.join(FILE)) {
+        Ok(file) => file.sync_data(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// A run's command `cid`, whose argument frame is at `at`, is not searchable.
@@ -199,6 +232,17 @@ mod tests {
         assert!(!u.hides((b, 1)) && u.hides((b, 5)) && u.hides((b, u64::MAX)));
         assert!(u.hides_time(1_500) && !u.hides_time(2_500) && u.hides_time(u64::MAX));
         assert!(Unsearchable::read(&dir.path().join("none")).is_empty());
+        // Read from (b, 6), what was before gone: the first span had ended, the second was
+        // still open, and is from the start; one beginning later is left to its marker.
+        let mut seeded = Unsearchable::default();
+        seeded.seed_spans(&u, (b, 6));
+        assert!(seeded.is_open() && seeded.spans.len() == 2);
+        assert!(seeded.hides((a, 200)) && seeded.hides((b, 7)) && !seeded.hides((b, 1)));
+        seeded.close(11, (b, 50), 4_000);
+        assert!(!seeded.is_open());
+        let mut late = Unsearchable::default();
+        late.seed_spans(&u, (a, 0));
+        assert!(!late.is_open() && late.spans.is_empty());
         // A note there that cannot be read keeps everything out.
         let unreadable = dir.path().join("unreadable");
         fs::create_dir_all(unreadable.join(FILE)).expect("a directory where the note is");

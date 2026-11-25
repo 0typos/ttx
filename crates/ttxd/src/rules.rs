@@ -14,9 +14,9 @@
 //! Rules only ever restrict. Root's alone, from the configuration file, for v1: a rule a user
 //! sets for their own commands would need keyboard attestation, as a mute does.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read as _;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -49,6 +49,24 @@ pub(crate) struct RuleFile {
     descendants: Option<bool>,
     no_output: Option<bool>,
     not_searchable: Option<bool>,
+    allow_interpreter: Option<bool>,
+}
+
+/// Programs that run what they are given: a rule naming one holds every script, command line
+/// and program it runs, for every user, so any user could opt their own work out of capture by
+/// running it through it. Named only with `allow_interpreter = true`.
+const INTERPRETERS: [&str; 24] = [
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "mksh", "tcsh", "csh", "busybox", "env", "python",
+    "python2", "python3", "perl", "node", "nodejs", "ruby", "lua", "php", "deno", "bun", "Rscript",
+    "tclsh",
+];
+
+/// Whether the file name is an interpreter's, versioned or not (`python3.13`, `perl5.38`).
+fn interpreter(name: &str) -> bool {
+    INTERPRETERS.iter().any(|i| {
+        name.strip_prefix(i)
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    })
 }
 
 /// A rule, checked.
@@ -71,6 +89,26 @@ impl RuleFile {
         };
         if self.program.is_empty() {
             return Err("program: name at least one program file".into());
+        }
+        if !self.allow_interpreter.unwrap_or(false) {
+            // By the name given and the file it leads to (`python3` is a link to `python3.13`).
+            for path in &self.program {
+                let target = fs::canonicalize(path).ok();
+                let names = [Some(path.as_path()), target.as_deref()];
+                if names
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| p.file_name()?.to_str())
+                    .any(interpreter)
+                {
+                    return Err(format!(
+                        "program {}: an interpreter, which would hold everything it runs for \
+                         every user (anyone could keep their own work out of capture by running \
+                         it through it); set allow_interpreter = true to mean that",
+                        path.display()
+                    ));
+                }
+            }
         }
         if let Some(path) = self.program.iter().find(|p| !p.is_absolute()) {
             return Err(format!(
@@ -152,12 +190,38 @@ impl Rule {
     }
 }
 
+/// A program file as the kernel matches it: its superblock's device as the kernel numbers it
+/// (major << 20 | minor, from the file's mount in /proc/self/mountinfo, not `st_dev`, which
+/// btrfs gives per subvolume), its inode number, and its generation where the filesystem says
+/// (ext4, btrfs, xfs do). A file elsewhere with the same number, or another file at a number
+/// reused, is not this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileKey {
+    pub dev: u64,
+    pub ino: u64,
+    pub generation: Option<u32>,
+}
+
+impl FileKey {
+    /// The kernel table's entry for it, held to `bits`.
+    fn entry(self, bits: u32) -> ttx_bpf::loader::RuleFile {
+        (
+            [self.dev, self.ino],
+            [
+                bits,
+                self.generation.unwrap_or(0),
+                u32::from(self.generation.is_some()),
+            ],
+        )
+    }
+}
+
 /// The rules, and the files their paths have been.
 pub struct Rules {
     pub rules: Vec<Rule>,
-    /// Inode numbers each path has resolved to: an old one is kept while a process runs it
-    /// (one started before an upgrade). And why it resolves to none now, if it does not.
-    files: Vec<(PathBuf, Vec<u64>, Option<String>)>,
+    /// The files each path has resolved to: an old one is kept while a process runs it (one
+    /// started before an upgrade). And why it resolves to none now, if it does not.
+    files: Vec<(PathBuf, Vec<FileKey>, Option<String>)>,
 }
 
 /// What resolving the rules' paths found wrong: one line each.
@@ -165,7 +229,7 @@ pub type Warnings = Vec<String>;
 
 impl Rules {
     pub fn new(rules: Vec<Rule>) -> Rules {
-        let mut files: Vec<(PathBuf, Vec<u64>, Option<String>)> = Vec::new();
+        let mut files: Vec<(PathBuf, Vec<FileKey>, Option<String>)> = Vec::new();
         for path in rules.iter().flat_map(|r| &r.program) {
             if !files.iter().any(|(p, _, _)| p == path) {
                 files.push((path.clone(), Vec::new(), Some("not resolved yet".into())));
@@ -174,15 +238,21 @@ impl Rules {
         Rules { rules, files }
     }
 
+    /// The paths of every rule's files, for watching their directories.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|(p, _, _)| p.as_path())
+    }
+
     /// Resolve each path again. Returns whether a path names another file than before, and a
     /// line for each path that names none or names a script.
     pub fn resolve(&mut self) -> (bool, Warnings) {
         let (mut changed, mut warnings) = (false, Vec::new());
-        for (path, inodes, not) in &mut self.files {
+        let mounts = mount_devices();
+        for (path, keys, not) in &mut self.files {
             *not = None;
-            match file(path) {
-                Ok(ino) if !inodes.contains(&ino) => {
-                    inodes.push(ino);
+            match file(path, &mounts) {
+                Ok(key) if !keys.contains(&key) => {
+                    keys.push(key);
                     changed = true;
                 }
                 Ok(_) => {}
@@ -194,38 +264,38 @@ impl Rules {
         }
         // A file an upgrade replaced is held while a process still runs it; after, its number
         // may be another file's.
-        if self.files.iter().any(|(_, inodes, _)| inodes.len() > 1) {
-            let running = running_inodes();
-            for (path, inodes, _) in &mut self.files {
-                let now = file(path).ok();
-                let before = inodes.len();
-                inodes.retain(|ino| Some(*ino) == now || running.contains(ino));
-                changed |= inodes.len() != before;
+        if self.files.iter().any(|(_, keys, _)| keys.len() > 1) {
+            let running = running_files(&mounts);
+            for (path, keys, _) in &mut self.files {
+                let now = file(path, &mounts).ok();
+                let before = keys.len();
+                keys.retain(|k| Some(*k) == now || running.contains(&(k.dev, k.ino)));
+                changed |= keys.len() != before;
             }
         }
         (changed, warnings)
     }
 
-    /// The kernel's table: each inode number with the bits of every rule that names it.
-    pub fn kernel(&self) -> Vec<(u64, u32)> {
-        let mut out: Vec<(u64, u32)> = Vec::new();
+    /// The kernel's table: each file with the bits of every rule that names it.
+    pub fn kernel(&self) -> Vec<ttx_bpf::loader::RuleFile> {
+        let mut out: Vec<(FileKey, u32)> = Vec::new();
         for rule in &self.rules {
             for path in &rule.program {
-                let inodes = self
+                let keys = self
                     .files
                     .iter()
                     .find(|(p, _, _)| p == path)
-                    .map(|(_, i, _)| i.as_slice())
+                    .map(|(_, k, _)| k.as_slice())
                     .unwrap_or_default();
-                for ino in inodes {
-                    match out.iter_mut().find(|(i, _)| i == ino) {
+                for key in keys {
+                    match out.iter_mut().find(|(k, _)| k == key) {
                         Some((_, bits)) => *bits |= rule.bits(),
-                        None => out.push((*ino, rule.bits())),
+                        None => out.push((*key, rule.bits())),
                     }
                 }
             }
         }
-        out
+        out.into_iter().map(|(key, bits)| key.entry(bits)).collect()
     }
 
     /// Each rule, and for each of its paths whether it is matched.
@@ -243,8 +313,44 @@ impl Rules {
     }
 }
 
-/// The inode numbers of the files every process runs now.
-fn running_inodes() -> std::collections::HashSet<u64> {
+/// Each mount's superblock device as the kernel numbers it, by mount id
+/// (`/proc/self/mountinfo`: the id first, `major:minor` third).
+fn mount_devices() -> HashMap<u64, u64> {
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            let id = words.next()?.parse().ok()?;
+            let (major, minor) = words.nth(1)?.split_once(':')?;
+            let (major, minor): (u64, u64) = (major.parse().ok()?, minor.parse().ok()?);
+            Some((id, (major << 20) | minor))
+        })
+        .collect()
+}
+
+/// The kernel's device and the inode number of the file at `path`, following links.
+fn device_and_inode(path: &Path, mounts: &HashMap<u64, u64>) -> Result<(u64, u64), String> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let st = statx(
+        CWD,
+        path,
+        AtFlags::empty(),
+        StatxFlags::INO | StatxFlags::MNT_ID | StatxFlags::TYPE,
+    )
+    .map_err(|e| e.to_string())?;
+    if st.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err("the kernel did not say which mount it is on".into());
+    }
+    let dev = mounts
+        .get(&st.stx_mnt_id)
+        .copied()
+        .ok_or("its mount is not in /proc/self/mountinfo")?;
+    Ok((dev, st.stx_ino))
+}
+
+/// The files every process runs now, by device and inode number.
+fn running_files(mounts: &HashMap<u64, u64>) -> HashSet<(u64, u64)> {
     fs::read_dir("/proc")
         .into_iter()
         .flatten()
@@ -254,35 +360,53 @@ fn running_inodes() -> std::collections::HashSet<u64> {
                 .to_str()
                 .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
         })
-        .filter_map(|e| fs::metadata(e.path().join("exe")).ok())
-        .map(|meta| meta.ino())
+        .filter_map(|e| device_and_inode(&e.path().join("exe"), mounts).ok())
         .collect()
 }
 
-/// The inode number of the program file at `path`: a regular file the kernel can run itself,
-/// not a script it would hand to an interpreter.
-fn file(path: &Path) -> Result<u64, String> {
+/// The program file at `path` as the kernel matches it: a regular file the kernel can run
+/// itself, not a script it would hand to an interpreter.
+fn file(path: &Path, mounts: &HashMap<u64, u64>) -> Result<FileKey, String> {
+    use std::os::fd::AsRawFd;
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
+    let mut opened = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut head = [0u8; 2];
-    let script = fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok_and(|()| head == *b"#!");
-    if script {
+    if opened.read_exact(&mut head).is_ok() && head == *b"#!" {
         return Err(
             "a script: the kernel runs its interpreter, which a rule must name instead (and \
              which holds everything that interpreter runs)"
                 .into(),
         );
     }
-    Ok(meta.ino())
+    let (dev, ino) = device_and_inode(path, mounts)?;
+    // The filesystem writes an int, or on some a long: room for either, read as the int.
+    let mut generation: libc::c_long = 0;
+    // SAFETY: the descriptor is open and the buffer outlives the call.
+    let told =
+        unsafe { libc::ioctl(opened.as_raw_fd(), libc::FS_IOC_GETVERSION, &mut generation) } == 0;
+    Ok(FileKey {
+        dev,
+        ino,
+        generation: told.then_some(generation as u32),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// The kernel's table as (inode number, bits).
+    fn inodes(rules: &Rules) -> Vec<(u64, u32)> {
+        rules
+            .kernel()
+            .iter()
+            .map(|(key, rule)| (key[1], rule[0]))
+            .collect()
+    }
 
     fn rule(toml: &str) -> Result<Rule, String> {
         toml::from_str::<RuleFile>(toml)
@@ -346,6 +470,40 @@ mod tests {
     }
 
     #[test]
+    fn an_interpreter_is_refused_unless_the_rule_means_it() {
+        for name in [
+            "/bin/bash",
+            "/usr/bin/python3.13",
+            "/usr/bin/env",
+            "/usr/bin/perl5.38",
+        ] {
+            let toml = format!("on = \"run\"\nprogram = [{name:?}]\nno_output = true\n");
+            let error = rule(&toml).expect_err(name);
+            assert!(error.contains("allow_interpreter"), "{name}: {error}");
+            rule(&format!("{toml}allow_interpreter = true\n")).expect(name);
+        }
+        // A link is judged by the file it leads to as well.
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python3.12");
+        fs::write(&python, b"\x7fELF").unwrap();
+        let link = dir.path().join("tool");
+        std::os::unix::fs::symlink(&python, &link).unwrap();
+        let toml = format!("on = \"run\"\nprogram = [{link:?}]\nno_output = true\n");
+        assert!(rule(&toml).is_err());
+        for name in [
+            "/usr/bin/aws",
+            "/usr/bin/bashful",
+            "/usr/bin/vault",
+            "/usr/bin/shellcheck",
+        ] {
+            rule(&format!(
+                "on = \"run\"\nprogram = [{name:?}]\nno_output = true\n"
+            ))
+            .expect(name);
+        }
+    }
+
+    #[test]
     fn a_path_is_matched_by_its_file_and_a_replaced_file_is_matched_too() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("tool");
@@ -365,8 +523,8 @@ mod tests {
         assert_eq!(rules.resolve(), (true, vec![]));
         let first = fs::metadata(&program).unwrap().ino();
         assert_eq!(
-            rules.kernel(),
-            vec![(first, RULE_NO_OUTPUT | RULE_DESCENDANTS | RULE_TERMINAL)]
+            inodes(&rules),
+            [(first, RULE_NO_OUTPUT | RULE_DESCENDANTS | RULE_TERMINAL)]
         );
         assert_eq!(rules.resolve(), (false, vec![]));
         // An upgrade puts another file at the path; a process may still run the old one.
@@ -377,8 +535,45 @@ mod tests {
         assert_ne!(first, second);
         assert!(rules.resolve().0);
         // The old file runs nowhere: its number may be another file's from here.
-        let inodes: Vec<u64> = rules.kernel().iter().map(|(i, _)| *i).collect();
-        assert_eq!(inodes, [second]);
+        let held: Vec<u64> = inodes(&rules).iter().map(|(i, _)| *i).collect();
+        assert_eq!(held, [second]);
+    }
+
+    #[test]
+    fn a_file_is_its_mounts_kernel_device_and_its_inode_and_generation_not_the_number_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tool");
+        fs::write(&program, b"\x7fELF").unwrap();
+        let mounts = mount_devices();
+        let key = file(&program, &mounts).expect("a program file");
+        let meta = fs::metadata(&program).unwrap();
+        assert_eq!(key.ino, meta.ino());
+        // The kernel numbers a device major << 20 | minor; the mount it is on says which.
+        assert!(mounts.values().any(|dev| *dev == key.dev), "{key:?}");
+        let (dev, ino) = device_and_inode(Path::new("/proc/self/exe"), &mounts).expect("self");
+        assert_ne!((dev, ino), (key.dev, key.ino));
+        // Same number elsewhere, or another generation: another file, never held.
+        let rule = Rule {
+            on: On::Run,
+            program: vec![program.clone()],
+            descendants: true,
+            no_output: true,
+            not_searchable: false,
+        };
+        let mut rules = Rules::new(vec![rule]);
+        rules.resolve();
+        let [(entry, value)] = rules.kernel()[..] else {
+            panic!("one file");
+        };
+        assert_eq!(entry, [key.dev, key.ino]);
+        assert_eq!(
+            value,
+            [
+                RULE_NO_OUTPUT | RULE_DESCENDANTS,
+                key.generation.unwrap_or(0),
+                u32::from(key.generation.is_some())
+            ]
+        );
     }
 
     #[test]

@@ -130,10 +130,12 @@ max_age = "0"
 # Takes "run" or "terminal".
 #
 # program: The programs it holds, matched by the file the kernel runs (as /proc/<pid>/exe
-# shows it), never by a process's name, which a process sets itself. Each path is resolved
-# when the daemon starts and again each minute, so a program an upgrade replaced is matched
-# too; a path that names no file is warned of and matches nothing until it does. A script is
-# run by its interpreter: name the interpreter, which holds everything it runs.
+# shows it: its filesystem's device, inode number and generation), never by a process's
+# name, which a process sets itself. Each path is resolved when the daemon starts, when its
+# directory changes, and each minute, so a program an upgrade replaced is matched too; a
+# path that names no file is warned of and matches nothing until it does. A script is run by
+# its interpreter, and a rule naming an interpreter is refused unless allow_interpreter says
+# otherwise.
 # Takes a list of absolute paths to program files.
 #
 # descendants: Hold what the program starts too, and what that starts: each process it makes
@@ -147,6 +149,12 @@ max_age = "0"
 # (`aws ... | jq`) is that program's output, and kept.
 # Takes true or false; on = "run" only.
 #
+# allow_interpreter: Let the rule name an interpreter (a shell, python, perl, node, env and
+# the like), which a rule otherwise refuses: it holds every script and command that
+# interpreter runs, for every user, so anyone could keep their own work out of capture by
+# running it through it. Default false.
+# Takes true or false.
+#
 # not_searchable: Recorded, and never in search or command listings: a run's commands and
 # their kept output, or what a terminal shows while the program runs there. Not searchable
 # is not unrecorded: replay and export still show the bytes.
@@ -158,6 +166,7 @@ max_age = "0"
 # descendants = true
 # no_output = true
 # not_searchable = true
+# allow_interpreter = false
 
 # [[rules]]
 # on = "terminal"

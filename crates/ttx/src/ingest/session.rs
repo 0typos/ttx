@@ -287,6 +287,15 @@ impl Session {
         self.piped_at(dir, now);
     }
 
+    /// Before the first frame from `first` (an id of a segment of `dir`, the recording): spans
+    /// the daemon's note says began before it, their markers gone with what retention took,
+    /// and were still open there, hide what follows until their close.
+    pub(crate) fn seed(&mut self, dir: &Path, first: Id) {
+        self.unsearchable
+            .seed_spans(&Unsearchable::read(dir), (first, 0));
+        self.chunks.hidden = self.unsearchable.is_open();
+    }
+
     /// What root's rules keep out of search here, so far.
     pub(crate) fn unsearchable(&self) -> &Unsearchable {
         &self.unsearchable

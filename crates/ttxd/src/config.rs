@@ -700,11 +700,12 @@ pub(crate) const SETTINGS: &[Setting] = &[
         takes: "a list of absolute paths to program files",
         flag: "",
         doc: "The programs it holds, matched by the file the kernel runs (as /proc/<pid>/exe \
-              shows it), never by a process's name, which a process sets itself. Each path is \
-              resolved when the daemon starts and again each minute, so a program an upgrade \
-              replaced is matched too; a path that names no file is warned of and matches \
-              nothing until it does. A script is run by its interpreter: name the \
-              interpreter, which holds everything it runs.",
+              shows it: its filesystem's device, inode number and generation), never by a \
+              process's name, which a process sets itself. Each path is resolved when the \
+              daemon starts, when its directory changes, and each minute, so a program an \
+              upgrade replaced is matched too; a path that names no file is warned of and \
+              matches nothing until it does. A script is run by its interpreter, and a rule \
+              naming an interpreter is refused unless allow_interpreter says otherwise.",
         example: Some("[\"/usr/bin/aws\", \"/usr/bin/vault\"]"),
     },
     Setting {
@@ -727,6 +728,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
               another program makes of a held one's output (`aws ... | jq`) is that program's \
               output, and kept.",
         example: Some("true"),
+    },
+    Setting {
+        key: "rules.allow_interpreter",
+        takes: "true or false",
+        flag: "",
+        doc: "Let the rule name an interpreter (a shell, python, perl, node, env and the like), \
+              which a rule otherwise refuses: it holds every script and command that \
+              interpreter runs, for every user, so anyone could keep their own work out of \
+              capture by running it through it. Default false.",
+        example: Some("false"),
     },
     Setting {
         key: "rules.not_searchable",
@@ -967,6 +978,7 @@ fn write_rules(out: &mut String, rules: &[Rule], shape: Shape) {
                 ("descendants", "true"),
                 ("no_output", "true"),
                 ("not_searchable", "true"),
+                ("allow_interpreter", "false"),
             ],
             &[
                 ("on", "\"terminal\""),

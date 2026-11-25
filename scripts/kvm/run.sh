@@ -28,7 +28,7 @@ install_program() {
         fi
     done
 }
-for tool in bash cat grep mkdir mount script setsid sleep ls head wc tr sed mkfifo setpriv rm rmdir chmod; do
+for tool in bash cat grep mkdir mount script setsid sleep ls head wc tr sed mkfifo setpriv rm rmdir chmod mv; do
     install_program "$(command -v "$tool")"
 done
 ln -s bash "$root/bin/sh"

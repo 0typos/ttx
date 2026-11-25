@@ -70,13 +70,38 @@ to_file() {
 }
 to_file bash -c '/bin/held /tmp/secret-NINE; echo TTX-SHOWN-NINE'
 to_file bash -c 'echo TTX-SHOWN-TEN; exec /bin/held /tmp/secret-TEN' 
+# Another file with the held program's inode number, on another filesystem: not held.
+held_ino=$(ls -i /bin/held | { read -r n _; echo "$n"; })
+mkdir -p /tmp/ino
+mount -t tmpfs tmpfs /tmp/ino
+: >/tmp/ino/first
+first_ino=$(ls -i /tmp/ino/first | { read -r n _; echo "$n"; })
+(( held_ino > first_ino )) || fail "cannot make a file numbered $held_ino on a fresh tmpfs (from $first_ino)"
+for ((n = first_ino + 1; n <= held_ino; n++)); do : >/tmp/ino/f$n; done
+twin=/tmp/ino/f$held_ino
+[[ $(ls -i $twin | { read -r n _; echo "$n"; }) == "$held_ino" ]] || fail "no twin of inode $held_ino: $(ls -i $twin)"
+cat /bin/cat >$twin
+chmod 755 $twin
+echo TTX-TWIN-SHOWN >/tmp/plain-TWIN
+run $twin /tmp/plain-TWIN
+# Replaced (another file at the path), and run at once: held again without the minute's wait.
+cat /bin/cat >/bin/held.new
+chmod 755 /bin/held.new
+mv /bin/held.new /bin/held
+settle 0.3
+echo TTX-HELD-ELEVEN >/tmp/secret-ELEVEN
+run /bin/held /tmp/secret-ELEVEN
 settle 1
+grep -raqF 'TTX-TWIN-SHOWN' $data/runs --include='*.out' || fail "a file elsewhere with a held program's inode number was held"
+! grep -raqF 'TTX-HELD-ELEVEN' $data/runs || fail "a program replaced at its path was not held at once"
 grep -raqF '/tmp/secret-ONE' $data/runs || fail "a held command's arguments are not recorded"
 grep -raqF 'innocent' $data/runs || fail "a renamed command's arguments are not recorded"
 for n in ONE TWO THREE NINE TEN; do
     ! grep -raqF "TTX-HELD-$n" $data/runs || fail "a held program's output was kept: $n"
 done
 grep -raqF 'TTX-SHOWN-NINE' $data/runs --include='*.out' || fail "the shell's own output to a file was not kept"
+# Held at an exec in place: the command it was is held too, its earlier output with it.
+! grep -raqF 'TTX-SHOWN-TEN' $data/runs --include='*.out' || fail "the output of a command a held program replaced was kept"
 grep -raqF 'TTX-SHOWN-TWO' $data/runs --include='*.out' || fail "the shell's own output was not kept"
 grep -raqF 'TTX-SHOWN-FOUR' $data/runs --include='*.out' || fail "a program named like a held one was held"
 for n in SIX SEVEN; do
@@ -101,6 +126,23 @@ spans=$(cat $data/terminals/*/unsearchable 2>/dev/null)
 [[ "$spans" == *"open "* && "$spans" == *"close "* ]] || fail "no span noted: $spans"
 for seg in $data/terminals/*/*.seg; do ttx debug dump "$seg"; done >/tmp/terminal.txt 2>&1
 grep -qF 'unsearchable' /tmp/terminal.txt || { head -40 /tmp/terminal.txt; fail "no span marker"; }
+# Held across a restart: the new daemon opens its span again, from the kernel's word, and
+# closes it at the exit it sees.
+echo TTX-WATCHED-SIX >/tmp/secret-SIX
+mkfifo /tmp/w.in
+a '/bin/watched /tmp/w.in'
+settle 0.5
+stop
+start --config /etc/ttx/ttxd.toml --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
+said 'taking over pinned programs'
+cat /tmp/secret-SIX >/tmp/w.in
+a 'echo TTX-AFTER-SIX'
+settle 0.5
+kept 'TTX-WATCHED-SIX'
+[[ $(grep -h '^open ' $data/terminals/*/unsearchable | wc -l) -ge 3 ]] \
+    || fail "no span opened again after a restart: $(cat $data/terminals/*/unsearchable)"
+[[ $(grep -h '^close ' $data/terminals/*/unsearchable | wc -l) -ge 2 ]] \
+    || fail "the span held across a restart did not close: $(cat $data/terminals/*/unsearchable)"
 stop
 echo TTX-CONTROL-OK
 exit 0
