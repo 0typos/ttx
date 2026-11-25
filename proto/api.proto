@@ -200,8 +200,9 @@ message AddToKeyRequest {
 }
 
 // A running session a group takes into a key, as the owner is shown it
-// before confirming: from the daemon's and the kernel's records, never from
-// what the session says of itself.
+// before confirming. Its start and origin are the daemon's and the kernel's
+// records; its name is the label it was given, which any program of the
+// owner's could choose.
 message GroupMember {
   bytes id = 1;
   // The session's label.
@@ -209,10 +210,11 @@ message GroupMember {
   string bits = 3;
   // The session's own terminal (`pts/9`); empty for none, as an agent's.
   string terminal = 4;
-  // When its proxy started.
+  // When its proxy started; 0 when unknown.
   uint64 started_unix_ns = 5;
-  // The proxy's controlling terminal (`pts/3`), where it was started from;
-  // empty for a detached one.
+  // Where its proxy was started from, as the daemon saw it start: the
+  // terminal it, or what started it, was on (`pts/3`); `detached` for none;
+  // empty when unknown (it was running before the daemon).
   string started_from = 6;
 }
 

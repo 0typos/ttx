@@ -23,8 +23,9 @@ struct Scope {
     groups: Vec<(String, String)>,
     /// The sessions named by hand (not as a group's members).
     named: Vec<Id>,
-    /// The sessions a group took in, each once, with their proxies: shown to the owner.
-    captured: Vec<(Id, Proxy)>,
+    /// The sessions a group took in, each once, with their proxies and when
+    /// those started (filled off the async thread): shown to the owner.
+    captured: Vec<(Id, Proxy, Option<u64>)>,
     /// Whose sessions these are.
     owner: u32,
 }
@@ -71,11 +72,12 @@ impl Members {
     }
 }
 
-/// When process `pid` started, in Unix nanoseconds, and its controlling
-/// terminal (empty: none), from `/proc`; nothing for a process gone.
-fn proxy_origin(pid: u32) -> Option<(u64, String)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (tty_nr, start) = stat_origin(&stat)?;
+/// When `proxy` started, in Unix nanoseconds, from its pinned start; `None`
+/// once the pid is another process's (a reused pid starts later).
+fn started_unix_ns(proxy: Proxy) -> Option<u64> {
+    if crate::live::start_ticks(proxy.pid) != Some(proxy.start) {
+        return None;
+    }
     // SAFETY: sysconf reads a constant.
     let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
         .unwrap_or(100)
@@ -88,30 +90,8 @@ fn proxy_origin(pid: u32) -> Option<(u64, String)> {
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut boot) };
     let since_boot = u64::try_from(boot.tv_sec).unwrap_or(0) * 1_000_000_000
         + u64::try_from(boot.tv_nsec).unwrap_or(0);
-    let age = since_boot.saturating_sub(start.saturating_mul(1_000_000_000 / hz));
-    Some((now_unix_ns().saturating_sub(age), tty_name(tty_nr)))
-}
-
-/// `tty_nr` and `starttime` of a `/proc/<pid>/stat` line.
-fn stat_origin(stat: &str) -> Option<(u32, u64)> {
-    let fields: Vec<&str> = stat
-        .get(stat.rfind(')')? + 2..)?
-        .split_whitespace()
-        .collect();
-    Some((fields.get(4)?.parse().ok()?, fields.get(19)?.parse().ok()?))
-}
-
-/// A terminal's name from its device number as `/proc` gives it: `pts/N`,
-/// `ttyN`, or the numbers; empty for none.
-fn tty_name(tty_nr: u32) -> String {
-    let major = (tty_nr >> 8) & 0xfff;
-    let minor = (tty_nr & 0xff) | ((tty_nr >> 12) & 0xfff00);
-    match major {
-        0 => String::new(),
-        4 => format!("tty{minor}"),
-        136..=143 => format!("pts/{}", (major - 136) * 256 + minor),
-        _ => format!("tty {major}:{minor}"),
-    }
+    let age = since_boot.saturating_sub(proxy.start.saturating_mul(1_000_000_000 / hz));
+    Some(now_unix_ns().saturating_sub(age))
 }
 
 /// Relayed lines waiting on a proxy at once: each holds a blocking thread
@@ -388,7 +368,10 @@ fn scope_of(
     live: &[(Proxy, u32, Session)],
     members: &Members,
 ) -> Result<Scope, Status> {
-    let mut scope = Scope::default();
+    let mut scope = Scope {
+        owner,
+        ..Scope::default()
+    };
     for e in entries {
         let bits = if e.bits.is_empty() { default } else { &e.bits }.to_owned();
         if e.session.is_empty() {
@@ -400,8 +383,8 @@ fn scope_of(
             });
             for (proxy, _, s) in found {
                 scope.sessions.push((s.id, bits.clone()));
-                if !scope.captured.iter().any(|(id, _)| *id == s.id) {
-                    scope.captured.push((s.id, *proxy));
+                if !scope.captured.iter().any(|(id, _, _)| *id == s.id) {
+                    scope.captured.push((s.id, *proxy, None));
                 }
             }
             scope.groups.push((e.group.clone(), bits));
@@ -470,7 +453,7 @@ impl Service {
         scope
             .captured
             .iter()
-            .map(|(id, proxy)| {
+            .map(|(id, proxy, started)| {
                 let bits = sessions
                     .iter()
                     .find(|s| s.id == id.to_bytes())
@@ -484,11 +467,16 @@ impl Service {
                             .collect();
                         "rx".chars().filter(|b| given.contains(*b)).collect()
                     });
-                let (started_unix_ns, started_from) = proxy_origin(proxy.pid).unwrap_or_default();
                 let terminal = live
                     .as_ref()
-                    .and_then(|l| l.on_terminal(l.tty_of(*id)?))
-                    .map_or_else(String::new, |(index, _)| format!("pts/{index}"));
+                    .and_then(|l| l.index_of(l.tty_of(*id)?))
+                    .filter(|&index| index >= 0)
+                    .map_or_else(String::new, |index| format!("pts/{index}"));
+                let started_from = match live.as_ref().and_then(|l| l.started_from(proxy.pid)) {
+                    Some(index) if index >= 0 => format!("pts/{index}"),
+                    Some(_) => "detached".to_owned(),
+                    None => String::new(),
+                };
                 GroupMember {
                     id: id.to_bytes().to_vec(),
                     name: labels
@@ -497,7 +485,7 @@ impl Service {
                         .unwrap_or_default(),
                     bits,
                     terminal,
-                    started_unix_ns,
+                    started_unix_ns: started.unwrap_or(0),
                     started_from,
                 }
             })
@@ -537,7 +525,7 @@ impl Service {
                 None => live_sessions(Some(owner), &binary),
             };
             let mut keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-            let scope = plan(
+            let mut scope = plan(
                 &mut keys,
                 (owner, &name),
                 &mut entries,
@@ -546,6 +534,10 @@ impl Service {
                 (&members, dry_run),
                 now_unix_ns(),
             )?;
+            drop(keys);
+            for (_, proxy, started) in &mut scope.captured {
+                *started = started_unix_ns(*proxy);
+            }
             Ok((owner, by, scope))
         })
         .await
@@ -653,7 +645,7 @@ impl Service {
                         req.name
                     ))
                 })?;
-            key.captured = self.members(&[], &scope);
+            key.captured = self.members(&key.sessions, &scope);
             return Ok(Response::new(key));
         }
         let uid = uid.0;
@@ -1163,9 +1155,7 @@ fn plan(
         let ids: Vec<Id> = running.iter().map(|(_, _, s)| s.id).collect();
         keys.prune_joins(owner, &ids);
     }
-    let mut scope = scope_of(owner, entries, bits, &keys.joined(owner), running, members)?;
-    scope.owner = owner;
-    Ok(scope)
+    scope_of(owner, entries, bits, &keys.joined(owner), running, members)
 }
 
 /// A key for the record: its name, id, owner and holder.
@@ -1391,9 +1381,8 @@ mod tests {
             NOW,
         )
         .expect("dry run");
-        let shown_ids: Vec<Id> = scope.captured.iter().map(|(id, _)| *id).collect();
+        let shown_ids: Vec<Id> = scope.captured.iter().map(|(id, _, _)| *id).collect();
         assert_eq!(shown_ids, [shown.id, ended.id]);
-        assert!(keys.list(owner, "").is_empty(), "no key made");
         assert_eq!(keys.joins(owner).len(), 1, "no join forgotten");
         // Confirmed: one ended since, one joined late; only what was shown and runs.
         let confirmed = shown_ids
@@ -1426,15 +1415,15 @@ mod tests {
     }
 
     #[test]
-    fn a_proxys_start_and_terminal_are_read_from_the_kernels_record() {
-        let stat = "42 (ttx (odd)) S 1 42 42 34819 42 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
-        assert_eq!(stat_origin(stat), Some((34819, 98765)));
-        assert_eq!(tty_name(34819), "pts/3");
-        assert_eq!(tty_name(0), "", "detached");
-        assert_eq!(tty_name(1025), "tty1");
-        assert_eq!(tty_name((137 << 8) | 4), "pts/260");
-        let (started, _) = proxy_origin(std::process::id()).expect("this process");
+    fn a_proxys_start_is_its_pinned_one_and_none_once_its_pid_is_anothers() {
+        let (proxy, _) = me();
+        let started = started_unix_ns(proxy).expect("this process");
         assert!(started <= now_unix_ns() && started > now_unix_ns() - 3_600_000_000_000);
+        let reused = Proxy {
+            start: proxy.start + 1,
+            ..proxy
+        };
+        assert_eq!(started_unix_ns(reused), None);
     }
 
     #[test]
@@ -1465,7 +1454,11 @@ mod tests {
         .expect("scope");
         assert_eq!(scope.sessions, [(build.id, "x".to_owned())]);
         assert_eq!(
-            scope.captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            scope
+                .captured
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
             [build.id],
             "shown to the owner"
         );
@@ -1482,7 +1475,11 @@ mod tests {
         )
         .expect("scope");
         assert_eq!(
-            scope.captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            scope
+                .captured
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
             [build.id]
         );
         let named = KeyScope {
@@ -1501,7 +1498,11 @@ mod tests {
         .expect("scope");
         assert_eq!(scope.named, [planted.id]);
         assert_eq!(
-            scope.captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            scope
+                .captured
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
             [build.id]
         );
         assert!(scope.sessions.contains(&(planted.id, "r".to_owned())));

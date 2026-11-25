@@ -587,6 +587,16 @@ fn confirm(
             ""
         }
     );
+    // SAFETY: getpgrp, getpid and tcgetpgrp only query.
+    let own_job = unsafe {
+        libc::getpgrp() == libc::getpid() as libc::pid_t && libc::tcgetpgrp(0) == libc::getpgrp()
+    };
+    // SAFETY: geteuid cannot fail.
+    anyhow::ensure!(
+        yes || own_job || unsafe { libc::geteuid() } == 0,
+        "run `ttx key` as a command of its own at your shell's prompt, not inside $(...): \
+         its confirmation is attested as typed by you"
+    );
     let shown = dry()?;
     eprint!("{}", members(&shown.captured, crate::now_unix_ns(), true));
     if !yes {
@@ -624,19 +634,27 @@ fn members(captured: &[GroupMember], now: u64, before: bool) -> String {
         }
     };
     for m in captured {
+        let unknown = m.started_unix_ns == 0 || m.started_from.is_empty();
         out += &format!(
             "  {} {} {:<2} on {} started {} from {}{}\n",
             shown(&m.name),
             id(&m.id),
             m.bits,
             shown(&m.terminal),
-            crate::time(m.started_unix_ns),
+            if m.started_unix_ns == 0 {
+                "at an unknown time".to_owned()
+            } else {
+                crate::time(m.started_unix_ns)
+            },
             if m.started_from.is_empty() {
-                "detached".to_owned()
+                "somewhere unknown".to_owned()
             } else {
                 clean(&m.started_from)
             },
-            if now.saturating_sub(m.started_unix_ns) < RECENT_NS {
+            // Missing evidence is shown as a warning, never as an old, safe start.
+            if unknown {
+                "  <- where or when it started is unknown"
+            } else if now.saturating_sub(m.started_unix_ns) < RECENT_NS {
                 "  <- started in the last 5 minutes"
             } else {
                 ""
@@ -701,7 +719,9 @@ mod tests {
         };
         k.captured = vec![
             member("build\x1b", now - 3600 * 1_000_000_000, "pts/3"),
-            member("", now - 60 * 1_000_000_000, ""),
+            member("", now - 60 * 1_000_000_000, "detached"),
+            member("old", 0, "pts/3"),
+            member("old", now - 3600 * 1_000_000_000, ""),
         ];
         let said = members(&k.captured, now, true);
         let lines: Vec<&str> = said.lines().collect();
@@ -715,6 +735,12 @@ mod tests {
         assert!(
             lines[2].starts_with(&format!("  - {id}"))
                 && lines[2].ends_with("from detached  <- started in the last 5 minutes"),
+            "{said}"
+        );
+        assert!(
+            lines[3].contains("started at an unknown time from pts/3  <- where or when")
+                && lines[4]
+                    .ends_with("from somewhere unknown  <- where or when it started is unknown"),
             "{said}"
         );
     }

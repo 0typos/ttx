@@ -1003,10 +1003,14 @@ an agent owns (`ttx agent shell --group G`); name one with `--session` to
 have it. Any program running as you could put a session in the group just
 before you make the key, so `ttx key create` and `ttx key add` with
 `--group` first ask the daemon what the groups would take in, change
-nothing, and show each session: its name, id, terminal, when it started and
-where from (the terminal its proxy runs on, or `detached`), from the
-daemon's and the kernel's records rather than what the session says of
-itself. One started in the last 5 minutes is flagged. They then ask
+nothing, and show each session: its name (the label it was given, which any
+program of yours could choose), id, terminal, when it started and where
+from: the terminal it, or what started it, was on as the daemon saw it
+start, or `detached` for none. The start and origin are the daemon's and
+the kernel's records, not what the session says of itself. One started in
+the last 5 minutes is flagged, as is one whose start the daemon did not see
+(it ran before the daemon did). Run `ttx key` as a command of its own at your
+prompt, not inside `$(...)`: its confirmation is attested as typed. They then ask
 `Create it? [y/N]` (`Add them? [y/N]`) at your terminal; the daemon checks
 the confirming request is typed by hand like the first, and takes in exactly
 the sessions shown: one that joined the group since is not taken in, and
