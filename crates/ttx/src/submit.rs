@@ -15,12 +15,13 @@ pub struct SubmitArgs {
     /// How long to wait for the prompt to be clear, in seconds.
     #[arg(long, value_name = "SECS")]
     pub wait: Option<f64>,
-    /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the grant's w bit).
+    /// Send keys rather than a line: \r, \n, \t, \e, \\ and \xNN escapes (the token's w bit).
     #[arg(long)]
     pub raw: bool,
-    /// With a service key (TTX_KEY_FILE or TTX_KEY): the session to type into, by id;
-    /// the daemon hands the line to it, and no terminal id is given.
-    #[arg(long, value_name = "ID", conflicts_with = "raw")]
+    /// With a service key (TTX_KEY_FILE or TTX_KEY): the session to type into, by id (its
+    /// name or the start of its id where it is yours to see); the daemon hands the line
+    /// to it, and no terminal id is given.
+    #[arg(long, value_name = "ID|NAME", conflicts_with = "raw")]
     pub session: Option<String>,
     /// The owned terminal's id, then the line to type; with --session, the line alone.
     /// After `--`, a line may start with '-'.

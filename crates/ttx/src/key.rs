@@ -2,11 +2,12 @@
 //! session groups"): the owner makes, widens and revokes them and decides
 //! requests, typed at their own `ttx shell` (or root, naming the owner);
 //! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx agent submit --session`
-//! and `ttx agent watch` exchange it for a grant on the session they name.
+//! and `ttx agent watch` exchange it for a token on the session they name.
 //!
 //!   ttx key create NAME [--session S[:bits]]... [--group G[:bits]]... [--follow]
 //!       [--bits x] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
-//!   ttx key add NAME [--session S[:bits]]... [--group G[:bits]]...
+//!   ttx key add NAME [--session S[:bits]]... [--group G[:bits]]... [--bits r]
+//!   ttx key extend NAME --expires 90d
 //!   ttx key revoke NAME
 //!   ttx key list | ttx key show NAME
 //!   ttx key request --session S --bits x REASON   (the holder)
@@ -19,8 +20,8 @@ use std::path::PathBuf;
 use anyhow::Context;
 use ttx_api::v1::{
     AddSessionGroupRequest, AddToKeyRequest, CreateKeyRequest, DecideKeyRequestRequest,
-    ExchangeKeyRequest, KeyAccessRequest, KeyInfo, KeyRequestInfo, KeyScope,
-    ListKeyRequestsRequest, ListKeysRequest, RelaySubmitRequest, RevokeKeyRequest,
+    ExchangeKeyRequest, ExtendKeyRequest, GroupMember, KeyAccessRequest, KeyInfo, KeyRequestInfo,
+    KeyScope, ListKeyRequestsRequest, ListKeysRequest, RelaySubmitRequest, RevokeKeyRequest,
 };
 use ttx_id::Id;
 
@@ -29,13 +30,15 @@ use crate::client::{clean, with_daemon};
 /// What a key covers, as given to `create` and `add`.
 #[derive(clap::Args, Debug)]
 pub struct ScopeArgs {
-    /// A running session by id or name, with the bits it gives there (r, x).
+    /// A running session by name, id or the start of its id, with the bits it gives there
+    /// (r, x).
     #[arg(long, value_name = "S[:BITS]")]
     pub session: Vec<String>,
-    /// A group's running members now, by id, with the bits (and with --follow, later ones).
+    /// A group's running members now, by id, with the bits (and with --follow, later ones);
+    /// never an agent's session, which --session names.
     #[arg(long, value_name = "G[:BITS]")]
     pub group: Vec<String>,
-    /// Root: the owner whose sessions these are.
+    /// Root: the owner whose sessions these are, when they (or the key's name) are not one user's.
     #[arg(long, value_name = "UID")]
     pub uid: Option<u32>,
 }
@@ -50,7 +53,8 @@ pub struct CreateArgs {
     /// Groups also cover sessions that join later: agent-owned ones, and ones joined by hand.
     #[arg(long)]
     pub follow: bool,
-    /// The bits for sessions and groups that name none: r (history and live output), x.
+    /// The bits for sessions and groups that name none: r (history and live output), x;
+    /// kept as the key's own, for what `ttx key add` names without bits.
     #[arg(long, default_value = "x")]
     pub bits: String,
     /// How long the key lives: 90d, 12h, or seconds.
@@ -65,6 +69,9 @@ pub struct CreateArgs {
     /// Where to write the secret (mode 0600; default ./NAME.key); `-` for stdout, never a terminal.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
+    /// Root: take the groups' members in without asking (an owner confirms them at a terminal).
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 /// The key commands.
@@ -78,12 +85,30 @@ pub enum Key {
         name: String,
         #[command(flatten)]
         scope: ScopeArgs,
+        /// The bits for new sessions and groups that name none (default: the key's own).
+        #[arg(long, default_value = "")]
+        bits: String,
+        /// Root: take the groups' members in without asking (an owner confirms them at a
+        /// terminal).
+        #[arg(short, long)]
+        yes: bool,
     },
-    /// Revoke a key, ending every grant it was exchanged for.
+    /// Move a key's expiry to a time from now, earlier or later; its scope is unchanged.
+    Extend {
+        /// The key's name.
+        name: String,
+        /// How long from now it lives: 90d, 12h, or seconds; at most 366d.
+        #[arg(long, value_parser = lifetime)]
+        expires: u64,
+        /// Root: the key's owner, when more than one user has a key of that name.
+        #[arg(long, value_name = "UID")]
+        uid: Option<u32>,
+    },
+    /// Revoke a key, ending every token it was exchanged for.
     Revoke {
         /// The key's name.
         name: String,
-        /// Root: the key's owner.
+        /// Root: the key's owner, when more than one user has a key of that name.
         #[arg(long, value_name = "UID")]
         uid: Option<u32>,
     },
@@ -123,22 +148,57 @@ pub enum Key {
 pub fn run(command: Key) -> anyhow::Result<()> {
     match command {
         Key::Create(args) => create(args),
-        Key::Add { name, scope } => {
+        Key::Add {
+            name,
+            scope,
+            bits,
+            yes,
+        } => {
+            let groups = !scope.group.is_empty();
             let (entries, uid) = entries(scope)?;
+            let mut req = AddToKeyRequest {
+                name,
+                scope: entries,
+                uid,
+                bits,
+                ..AddToKeyRequest::default()
+            };
+            if groups {
+                let dry = AddToKeyRequest {
+                    dry_run: true,
+                    ..req.clone()
+                };
+                req.members = confirm(yes, "Add them?", || {
+                    call(async move |mut c| c.add_to_key(dry).await)
+                })?;
+                req.confirmed = true;
+            } else {
+                refuse_yes(yes)?;
+            }
+            let key = call(async move |mut c| c.add_to_key(req).await)?;
+            print!("{}", show(&key, false));
+            eprint!("{}", captured(&key, groups));
+            Ok(())
+        }
+        Key::Extend { name, expires, uid } => {
             let key = call(async move |mut c| {
-                c.add_to_key(AddToKeyRequest {
+                c.extend_key(ExtendKeyRequest {
                     name,
-                    scope: entries,
+                    ttl_secs: expires,
                     uid,
                 })
                 .await
             })?;
-            print!("{}", show(&key, false));
+            eprintln!(
+                "ttx: key {} lives until {}",
+                key.name,
+                crate::time(key.expires_unix_ns)
+            );
             Ok(())
         }
         Key::Revoke { name, uid } => {
             let key = call(async move |mut c| c.revoke_key(RevokeKeyRequest { name, uid }).await)?;
-            eprintln!("ttx: key {} revoked; its grants ended", key.name);
+            eprintln!("ttx: key {} revoked; its tokens ended", key.name);
             Ok(())
         }
         Key::List => {
@@ -162,7 +222,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             reason,
         } => {
             let key = secret()?.context("set TTX_KEY_FILE (or TTX_KEY) to the key")?;
-            let session = session_id(&session)?;
+            let session = crate::session::id_of(&session)?;
             let r = call(async move |mut c| {
                 c.request_key_access(KeyAccessRequest {
                     key,
@@ -204,11 +264,38 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
         holder_uid,
         may_request,
         out,
+        yes,
     } = args;
     let out = out.unwrap_or_else(|| PathBuf::from(format!("{name}.key")));
     let to_stdout = out.as_os_str() == "-";
     if to_stdout {
         crate::grant::refuse_terminal("ttx key create --out - > FILE")?;
+    }
+    let groups = !scope.group.is_empty();
+    let (entries, uid) = entries(scope)?;
+    let mut req = CreateKeyRequest {
+        name,
+        scope: entries,
+        follow,
+        bits,
+        ttl_secs: expires,
+        holder_uid,
+        may_request,
+        uid,
+        ..CreateKeyRequest::default()
+    };
+    // Confirmed before the file is made, so a no leaves nothing behind.
+    if groups {
+        let dry = CreateKeyRequest {
+            dry_run: true,
+            ..req.clone()
+        };
+        req.members = confirm(yes, "Create it?", || {
+            call(async move |mut c| c.create_key(dry).await).map(|r| r.key.unwrap_or_default())
+        })?;
+        req.confirmed = true;
+    } else {
+        refuse_yes(yes)?;
     }
     // Made before the key, so a path that cannot be written costs nothing.
     let mut file = if to_stdout {
@@ -223,20 +310,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
                 .with_context(|| format!("create {} for the key's secret", out.display()))?,
         )
     };
-    let (entries, uid) = entries(scope)?;
-    let made = call(async move |mut c| {
-        c.create_key(CreateKeyRequest {
-            name,
-            scope: entries,
-            follow,
-            bits,
-            ttl_secs: expires,
-            holder_uid,
-            may_request,
-            uid,
-        })
-        .await
-    });
+    let made = call(async move |mut c| c.create_key(req).await);
     let reply = match made {
         Ok(reply) => reply,
         Err(e) => {
@@ -256,6 +330,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
         None => println!("{}", reply.secret),
     }
     eprint!("{}", show(&key, false));
+    eprint!("{}", captured(&key, groups));
     if holder_uid.is_none() {
         eprintln!(
             "ttx: only uid {} (you) may exchange it: --holder-uid names another",
@@ -288,7 +363,7 @@ fn decide(request: &str, approve: bool) -> anyhow::Result<()> {
 
 /// `ttx shell group add SESSION GROUP`.
 pub fn join(session: &str, group: String) -> anyhow::Result<()> {
-    let id = session_id(session)?;
+    let id = crate::session::id_of(session)?;
     call(async move |mut c| {
         c.add_session_group(AddSessionGroupRequest {
             session: id.to_bytes().to_vec(),
@@ -300,13 +375,14 @@ pub fn join(session: &str, group: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A grant on `session` for the key in TTX_KEY_FILE or TTX_KEY, with
-/// `bits` (empty: all the key gives there); `None` without a key set.
-pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
+/// The session `session` names, and a token on it for the key in TTX_KEY_FILE
+/// or TTX_KEY, with `bits` (empty: all the key gives there); `None` without a
+/// key set.
+pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)>> {
     let Some(key) = secret()? else {
         return Ok(None);
     };
-    let session = session_id(session)?;
+    let session = crate::session::id_of(session)?;
     let bits = bits.to_owned();
     let g = call(async move |mut c| {
         c.exchange_key(ExchangeKeyRequest {
@@ -316,7 +392,7 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
         })
         .await
     })?;
-    Ok(Some(g.token))
+    Ok(Some((session, g.token)))
 }
 
 /// `ttx agent submit --session S`: the daemon exchanges the key (or uses
@@ -326,7 +402,7 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<String>> {
 pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<()> {
     let key =
         secret()?.context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
-    let session = session_id(session)?;
+    let session = crate::session::id_of(session)?;
     let r = call(async move |mut c| {
         c.relay_submit(RelaySubmitRequest {
             key,
@@ -360,27 +436,13 @@ fn secret() -> anyhow::Result<Option<String>> {
         .transpose()
 }
 
-/// A session by id, or by name among the sessions this user may see.
-fn session_id(session: &str) -> anyhow::Result<Id> {
-    if let Ok(id) = session.parse::<Id>() {
-        return Ok(id);
-    }
-    let found = crate::session::find(session)?
-        .with_context(|| format!("no running session {session}: give its id"))?;
-    found
-        .entry
-        .id
-        .parse()
-        .map_err(|e| anyhow::anyhow!("{}: {e:?}", found.entry.id))
-}
-
 /// `--session S[:bits]` and `--group G[:bits]` as scope entries.
 fn entries(scope: ScopeArgs) -> anyhow::Result<(Vec<KeyScope>, Option<u32>)> {
     let mut out = Vec::new();
     for s in &scope.session {
         let (name, bits) = s.split_once(':').unwrap_or((s, ""));
         out.push(KeyScope {
-            session: session_id(name)?.to_bytes().to_vec(),
+            session: crate::session::id_of(name)?.to_bytes().to_vec(),
             bits: bits.into(),
             ..KeyScope::default()
         });
@@ -440,14 +502,16 @@ fn line(k: &KeyInfo) -> String {
 /// A key in full; with `uses`, its recent uses.
 fn show(k: &KeyInfo, uses: bool) -> String {
     let mut out = format!(
-        "key {} ({})\n  owner uid {}, holder uid {}\n  created {} by {}\n  {}\n",
+        "key {} ({})\n  owner uid {}, holder uid {}\n  created {} by {}\n  {}, giving {} where \
+         nothing else is named\n",
         k.name,
         id(&k.id),
         k.owner_uid,
         k.holder_uid,
         crate::time(k.created_unix_ns),
         clean(&k.created_by),
-        state(k)
+        state(k),
+        if k.bits.is_empty() { "x" } else { &k.bits }
     );
     for s in &k.sessions {
         let barred = k.barred.contains(&s.id);
@@ -491,6 +555,124 @@ fn show(k: &KeyInfo, uses: bool) -> String {
     out
 }
 
+/// `--yes` is root's: an owner confirms a group's members by hand.
+fn refuse_yes(yes: bool) -> anyhow::Result<()> {
+    // SAFETY: geteuid cannot fail.
+    anyhow::ensure!(
+        !yes || unsafe { libc::geteuid() } == 0,
+        "--yes is root's: confirm a group's members at your terminal"
+    );
+    Ok(())
+}
+
+/// Have the owner confirm what a create or add's groups would take in: the
+/// daemon's dry run (`dry`) shown, then `question` answered by hand at a
+/// terminal, or root's `yes`. The session ids shown, for the daemon to take
+/// in exactly those (one that joined since is not; one that ended, skipped).
+fn confirm(
+    yes: bool,
+    question: &str,
+    dry: impl FnOnce() -> anyhow::Result<KeyInfo>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    refuse_yes(yes)?;
+    // SAFETY: isatty only queries the descriptor.
+    let tty = unsafe { libc::isatty(0) } == 1;
+    anyhow::ensure!(
+        yes || tty,
+        "a group's members are confirmed at a terminal: run it at yours{}",
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            ", or add --yes"
+        } else {
+            ""
+        }
+    );
+    // SAFETY: getpgrp, getpid and tcgetpgrp only query.
+    let own_job = unsafe {
+        libc::getpgrp() == libc::getpid() as libc::pid_t && libc::tcgetpgrp(0) == libc::getpgrp()
+    };
+    // SAFETY: geteuid cannot fail.
+    anyhow::ensure!(
+        yes || own_job || unsafe { libc::geteuid() } == 0,
+        "run `ttx key` as a command of its own at your shell's prompt, not inside $(...): \
+         its confirmation is attested as typed by you"
+    );
+    let shown = dry()?;
+    eprint!("{}", members(&shown.captured, crate::now_unix_ns(), true));
+    if !yes {
+        eprint!("{question} [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        anyhow::ensure!(
+            matches!(answer.trim(), "y" | "Y" | "yes"),
+            "nothing changed"
+        );
+    }
+    Ok(shown.captured.into_iter().map(|m| m.id).collect())
+}
+
+/// A session started this recently is flagged: it may have been put in the
+/// group to be taken in.
+const RECENT_NS: u64 = 5 * 60 * 1_000_000_000;
+
+/// The sessions a create or add's groups take in (`before`: would take in),
+/// one a line: name, id, its terminal, when and where from it was started.
+fn members(captured: &[GroupMember], now: u64, before: bool) -> String {
+    let takes = if before { "would take in" } else { "took in" };
+    if captured.is_empty() {
+        return format!(
+            "ttx: the groups {takes} no running session (never an agent's: name one with \
+             --session)\n"
+        );
+    }
+    let mut out = format!("ttx: the groups {takes}:\n");
+    let shown = |s: &str| {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            clean(s)
+        }
+    };
+    for m in captured {
+        let unknown = m.started_unix_ns == 0 || m.started_from.is_empty();
+        out += &format!(
+            "  {} {} {:<2} on {} started {} from {}{}\n",
+            shown(&m.name),
+            id(&m.id),
+            m.bits,
+            shown(&m.terminal),
+            if m.started_unix_ns == 0 {
+                "at an unknown time".to_owned()
+            } else {
+                crate::time(m.started_unix_ns)
+            },
+            if m.started_from.is_empty() {
+                "somewhere unknown".to_owned()
+            } else {
+                clean(&m.started_from)
+            },
+            // Missing evidence is shown as a warning, never as an old, safe start.
+            if unknown {
+                "  <- where or when it started is unknown"
+            } else if now.saturating_sub(m.started_unix_ns) < RECENT_NS {
+                "  <- started in the last 5 minutes"
+            } else {
+                ""
+            }
+        );
+    }
+    out
+}
+
+/// What a create or add's groups took in, for the owner to check.
+fn captured(k: &KeyInfo, groups: bool) -> String {
+    if groups {
+        members(&k.captured, crate::now_unix_ns(), false)
+    } else {
+        String::new()
+    }
+}
+
 fn request_line(r: &KeyRequestInfo) -> String {
     format!(
         "{}  {:<8} key {} (uid {}) by uid {}: {} on session {} {}  \"{}\"",
@@ -515,4 +697,63 @@ fn lifetime(s: &str) -> Result<u64, String> {
     ttx_log::parse_age(s)
         .filter(|&s| s > 0)
         .ok_or_else(|| "takes 90d, 12h, 10m, or seconds".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_owner_is_shown_each_member_and_a_recent_one_is_flagged() {
+        let mut k = KeyInfo::default();
+        assert_eq!(captured(&k, false), "", "no group named");
+        assert!(captured(&k, true).contains("never an agent's"));
+        let now = 10_000 * 1_000_000_000;
+        let member = |name: &str, started_unix_ns, from: &str| GroupMember {
+            id: Id::from_bytes([1; 16]).to_bytes().to_vec(),
+            name: name.into(),
+            bits: "x".into(),
+            terminal: "pts/9".into(),
+            started_unix_ns,
+            started_from: from.into(),
+        };
+        k.captured = vec![
+            member("build\x1b", now - 3600 * 1_000_000_000, "pts/3"),
+            member("", now - 60 * 1_000_000_000, "detached"),
+            member("old", 0, "pts/3"),
+            member("old", now - 3600 * 1_000_000_000, ""),
+        ];
+        let said = members(&k.captured, now, true);
+        let lines: Vec<&str> = said.lines().collect();
+        assert!(lines[0].contains("would take in"), "{said}");
+        let id = Id::from_bytes([1; 16]).to_string();
+        assert!(
+            lines[1].starts_with(&format!("  build? {id} x  on pts/9 started "))
+                && lines[1].ends_with("from pts/3"),
+            "{said}"
+        );
+        assert!(
+            lines[2].starts_with(&format!("  - {id}"))
+                && lines[2].ends_with("from detached  <- started in the last 5 minutes"),
+            "{said}"
+        );
+        assert!(
+            lines[3].contains("started at an unknown time from pts/3  <- where or when")
+                && lines[4]
+                    .ends_with("from somewhere unknown  <- where or when it started is unknown"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn yes_is_roots_alone() {
+        // SAFETY: geteuid cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        assert!(refuse_yes(false).is_ok());
+        assert_eq!(refuse_yes(true).is_ok(), root);
+        if !root {
+            let refused = confirm(true, "Create it?", || panic!("no dry run once refused"));
+            assert!(refused.unwrap_err().to_string().contains("--yes is root's"));
+        }
+    }
 }

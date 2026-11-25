@@ -48,9 +48,9 @@ struct Running {
     cancelled: Option<std::time::Instant>,
 }
 
-/// `ttx agent shell [--grant NAME]`. With a name, the agent terminal is
+/// `ttx agent shell [--token NAME]`. With a name, the agent terminal is
 /// granted `x` for its agent at creation: this command, typed at a human's
-/// `ttx shell`, is attested as a grant's issue is, and the token goes to a
+/// `ttx shell`, is attested as a token's issue is, and the token goes to a
 /// file only this user reads (never the terminal, where it would be
 /// recorded), removed when the terminal ends.
 pub fn run(grant: Option<&str>) -> anyhow::Result<i32> {
@@ -662,13 +662,13 @@ fn resolve(name: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Issue a grant for this agent terminal (its own proxy) and leave the
-/// token in `$XDG_RUNTIME_DIR/ttx/<terminal id>.grant`, mode 0600: the
+/// token in `$XDG_RUNTIME_DIR/ttx/<terminal id>.token`, mode 0600: the
 /// file first, so a grant is never issued with nowhere to go. A same-uid
 /// process could read it, as it could the agent's environment.
 fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = queue::socket_path(&id.to_string()).with_extension("grant");
+    let path = queue::socket_path(&id.to_string()).with_extension("token");
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -679,7 +679,7 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
         Ok(g) => g,
         Err(e) => {
             let _ = std::fs::remove_file(&path);
-            return Err(e.context("grant the agent terminal"));
+            return Err(e.context("issue the agent terminal a token"));
         }
     };
     if let Err(error) = writeln!(f, "{}", g.token) {
@@ -688,7 +688,7 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     }
     let _ = writeln!(
         io::stderr().lock(),
-        "ttx: {} may run commands here: export TTX_GRANT=$(cat {})",
+        "ttx: {} may run commands here: export TTX_TOKEN=$(cat {})",
         g.principal,
         path.display()
     );

@@ -1044,7 +1044,7 @@ mod tests {
             .env(CHILD, "1")
             .env("NO_COLOR", "1")
             .env("TTX_SOCKET", dir.path().join("absent.sock"))
-            .env_remove("TTX_GRANT")
+            .env_remove("TTX_TOKEN")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave));
         // SAFETY: setsid is async-signal-safe and isolates crossterm's terminal lookup.

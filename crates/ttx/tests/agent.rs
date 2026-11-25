@@ -98,7 +98,7 @@ fn run_in(
     Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["agent", "run", id, "--"])
         .env("TTX_SOCKET", &d.socket)
-        .env("TTX_GRANT", &d.token)
+        .env("TTX_TOKEN", &d.token)
         .args(argv)
         .current_dir(dir)
         .env("XDG_RUNTIME_DIR", runtime)
@@ -145,7 +145,7 @@ fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
     let daemon = common::daemon(tmp.path(), "preissued");
     let mut proxy = Command::new(env!("CARGO_BIN_EXE_ttx"));
     proxy
-        .args(["agent", "shell", "--grant", "write-failure"])
+        .args(["agent", "shell", "--token", "write-failure"])
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_SPOOL", tmp.path().join("spool"))
         .env("XDG_RUNTIME_DIR", &runtime)
@@ -188,7 +188,7 @@ fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
     assert!(
         std::fs::read_dir(runtime.join("ttx"))
             .expect("queue directory")
-            .all(|entry| entry.expect("queue entry").path().extension() != Some("grant".as_ref()))
+            .all(|entry| entry.expect("queue entry").path().extension() != Some("token".as_ref()))
     );
 }
 
@@ -199,7 +199,7 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     let runtime = tmp.path().join("runtime");
     let daemon = common::daemon(tmp.path(), "preissued");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
-    command.args(["agent", "shell", "--grant", "proxy-lifetime"]);
+    command.args(["agent", "shell", "--token", "proxy-lifetime"]);
     let now_ns = || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -215,7 +215,7 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
         Stdio::null(),
     );
     let mut child = Reap(child);
-    let file = runtime.join("ttx").join(format!("{id}.grant"));
+    let file = runtime.join("ttx").join(format!("{id}.token"));
     let started = Instant::now();
     let token = loop {
         if let Ok(token) = std::fs::read_to_string(&file)
@@ -241,7 +241,7 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .args(["agent", "run", &id, "--", "/bin/true"])
         .env("TTX_SOCKET", &daemon.socket)
-        .env("TTX_GRANT", token.trim())
+        .env("TTX_TOKEN", token.trim())
         .env("XDG_RUNTIME_DIR", &runtime)
         .output()
         .expect("submit under new grant");
@@ -543,7 +543,7 @@ fn a_command_that_ignores_the_hangup_does_not_keep_the_terminal_open() {
         .arg(&ready)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
-        .env("TTX_GRANT", &daemon.token)
+        .env("TTX_TOKEN", &daemon.token)
         .stdout(Stdio::null())
         .spawn()
         .expect("ttx agent run");
@@ -592,7 +592,7 @@ fn env_overrides_apply_and_the_last_value_wins() {
         ])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
-        .env("TTX_GRANT", &daemon.token)
+        .env("TTX_TOKEN", &daemon.token)
         .output()
         .expect("ttx agent run");
     assert_eq!(out.status.code(), Some(0));
@@ -649,7 +649,7 @@ fn a_run_that_goes_away_cancels_its_command() {
         .args(["agent", "run", &id, "--", "sleep", "600"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
-        .env("TTX_GRANT", &daemon.token)
+        .env("TTX_TOKEN", &daemon.token)
         .spawn()
         .expect("ttx agent run");
     // Wait until the command is recorded as started, then drop the client.
@@ -671,7 +671,7 @@ fn a_run_that_goes_away_cancels_its_command() {
         .args(["agent", "run", "--wait", "5", &id, "--", "/bin/true"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
-        .env("TTX_GRANT", &daemon.token)
+        .env("TTX_TOKEN", &daemon.token)
         .output()
         .expect("ttx agent run");
     assert_eq!(next.status.code(), Some(0));
@@ -698,7 +698,7 @@ fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
         command
             .args(["agent", "run", "--wait", "5", &id, "--"])
             .env("TTX_SOCKET", &daemon.socket)
-            .env("TTX_GRANT", &daemon.token)
+            .env("TTX_TOKEN", &daemon.token)
             .env("XDG_RUNTIME_DIR", &runtime);
         command
     };
@@ -746,7 +746,7 @@ fn headless_recording_keeps_output_when_nobody_reads_its_stdout() {
             "/dev/zero",
         ])
         .env("TTX_SOCKET", &daemon.socket)
-        .env("TTX_GRANT", &daemon.token)
+        .env("TTX_TOKEN", &daemon.token)
         .env("XDG_RUNTIME_DIR", &runtime)
         .spawn()
         .expect("run output producer");
@@ -781,7 +781,7 @@ fn piped_stdin_reaches_the_command_and_eof_leaves_the_agent_available() {
         command
             .args(["agent", "run", &id, "--"])
             .env("TTX_SOCKET", &daemon.socket)
-            .env("TTX_GRANT", &daemon.token)
+            .env("TTX_TOKEN", &daemon.token)
             .env("XDG_RUNTIME_DIR", &runtime);
         command
     };
@@ -887,15 +887,15 @@ fn without_a_valid_grant_nothing_runs_and_the_refusal_is_recorded() {
             .args(["agent", "run", &id, "--", "/bin/true"])
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("TTX_SOCKET", &daemon.socket)
-            .env("TTX_GRANT", grant)
+            .env("TTX_TOKEN", grant)
             .output()
             .expect("ttx agent run")
     };
     let none = run("");
     assert_eq!(none.status.code(), Some(125));
-    assert!(String::from_utf8_lossy(&none.stderr).contains("a grant is required"));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("a token is required"));
     let bogus = run("0123456789abcdef");
-    assert!(String::from_utf8_lossy(&bogus.stderr).contains("no such grant"));
+    assert!(String::from_utf8_lossy(&bogus.stderr).contains("no such token"));
     assert_eq!(run(&daemon.token).status.code(), Some(0), "the grant holds");
     // Expiry is the queue's own unit test (a stub verifier, no clock).
 

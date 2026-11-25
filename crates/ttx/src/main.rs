@@ -39,7 +39,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Context;
-use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Grant, Index, Raw, Session, Store};
+use cli::{Agent, Capture, Cli, Command, Dashboard, Debug, Index, Raw, Session, Store, Token};
 use client::Change;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
@@ -78,13 +78,26 @@ fn main() -> anyhow::Result<()> {
 fn dispatch(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Shell {
-            session: Some(Session::List { json }),
+            session: Some(Session::List { json, group }),
             ..
-        } => session::list(json),
+        } => session::list(json, group.as_deref()),
         Command::Shell {
-            session: Some(Session::Stop { target, force, now }),
+            session:
+                Some(Session::Stop {
+                    target,
+                    group,
+                    yes,
+                    force,
+                    now,
+                }),
             ..
-        } => session::stop(&target, force, now),
+        } => {
+            // clap requires one of the two.
+            let target = target
+                .or(group.map(|g| format!("@{g}")))
+                .unwrap_or_default();
+            session::stop(&target, force, now, yes)
+        }
         Command::Shell {
             session: Some(Session::Group(cli::Group::Add { session, group })),
             ..
@@ -145,29 +158,26 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Browse => browse::run(),
         Command::Replay(args) => replay::replay(args),
         Command::Agent { command } => match command {
-            Agent::Shell { grant, group } => {
+            Agent::Shell { token, group } => {
                 start_in(&group);
-                std::process::exit(agent::run(grant.as_deref())?)
+                std::process::exit(agent::run(token.as_deref())?)
             }
             Agent::Run(args) => std::process::exit(submit::run(args)?),
             Agent::Submit(args) => submit::submit(args),
             Agent::Watch { session } => {
-                let token = key::exchange(&session, "r")?.context(
+                let (id, token) = key::exchange(&session, "r")?.context(
                     "`ttx agent watch` exchanges a service key: set TTX_KEY_FILE (or TTX_KEY)",
                 )?;
-                let id = session
-                    .parse::<ttx_id::Id>()
-                    .map_err(|e| anyhow::anyhow!("{session}: {e:?}"))?;
                 attach::attach_granted(id, token)
             }
         },
         Command::Key { command } => key::run(command),
-        Command::Grant { command } => match command {
-            Grant::Issue(issue) => grant::grant(issue),
-            Grant::List => grant::grants(),
-            Grant::Revoke { id } => grant::revoke(&id),
-            Grant::Lock { ttl } => grant::lock(ttl),
-            Grant::Unlock { proxy, below } => grant::unlock(proxy, below),
+        Command::Token { command } => match command {
+            Token::Issue(issue) => grant::grant(issue),
+            Token::List => grant::grants(),
+            Token::Revoke { id } => grant::revoke(&id),
+            Token::Lock { ttl } => grant::lock(ttl),
+            Token::Unlock { proxy, below } => grant::unlock(proxy, below),
         },
         Command::Capture { command } => match command {
             Capture::Track(args) => client::set_tracking(Change::Track, 0, &args.words),

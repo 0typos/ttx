@@ -1819,7 +1819,7 @@ mod tests {
         assert_eq!(
             with(&|c| c.on = Terminal::Agent),
             viewer,
-            "from an agent's terminal: a grant and the queue, not an attach"
+            "from an agent's terminal: a token and the queue, not an attach"
         );
         assert_eq!(standing(owner, all, false), viewer, "--view never types");
         assert_eq!(with(&|c| c.uid = 1001), None, "another user is refused");

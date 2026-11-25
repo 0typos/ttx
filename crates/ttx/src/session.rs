@@ -1,4 +1,5 @@
-//! Running managed shells: `ttx shell list` and `ttx shell stop`.
+//! Running managed shells: `ttx shell list` and `ttx shell stop`, and how
+//! every command names one ([`resolve`]).
 //!
 //! Each proxy keeps one file in its user's registry,
 //! `$XDG_RUNTIME_DIR/ttx/sessions/<id>.json` (beside the queue sockets, in a
@@ -85,6 +86,9 @@ pub(crate) struct Entry {
     /// Clients attached that only watch.
     #[serde(default)]
     pub viewers: u32,
+    /// The groups it was started in (`ttx shell --group`), as its proxy tells the daemon.
+    #[serde(default)]
+    pub groups: Vec<String>,
 }
 
 /// A running proxy's entry, removed when dropped.
@@ -207,6 +211,11 @@ fn claim_in(dir: &Path, name: Option<&str>, id: Id, agent: bool) -> anyhow::Resu
         agent,
         detachable: false,
         viewers: 0,
+        groups: ttx_proxy::control::start_groups()
+            .split(',')
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect(),
     };
     let path = dir.join(format!("{}.json", entry.id));
     write_entry(&path, &entry).with_context(|| format!("write {}", path.display()))?;
@@ -333,11 +342,13 @@ fn read_entry(path: &Path) -> Option<Live> {
     let mut buf = Vec::new();
     f.take(MAX_ENTRY).read_to_end(&mut buf).ok()?;
     let entry: Entry = serde_json::from_slice(&buf).ok()?;
-    // As a proxy writes it: under its own id, and any name a valid one.
+    // As a proxy writes it: under its own id, and any name and group a valid one.
     let file_id = path.file_stem()?.to_str()?;
     if entry.id.parse::<Id>().is_err()
         || entry.id != file_id
         || !(entry.name.is_empty() || name(&entry.name).is_ok())
+        || entry.groups.len() > ttx_api::MAX_GROUPS
+        || !entry.groups.iter().all(|g| ttx_api::group_name(g))
     {
         return None;
     }
@@ -413,9 +424,12 @@ fn visible() -> Vec<Live> {
     live
 }
 
-/// `ttx shell list`.
-pub(crate) fn list(json: bool) -> anyhow::Result<()> {
-    let live = visible();
+/// `ttx shell list`, with `group` only that group's members.
+pub(crate) fn list(json: bool, group: Option<&str>) -> anyhow::Result<()> {
+    let live = match group {
+        Some(g) => members(visible(), g, &joins()),
+        None => visible(),
+    };
     // SAFETY: geteuid cannot fail.
     let root = unsafe { libc::geteuid() } == 0;
     if json {
@@ -444,6 +458,7 @@ fn json_rows(live: &[Live]) -> serde_json::Value {
                 "attachment": l.attachment(),
                 "detachable": e.detachable,
                 "viewers": e.viewers,
+                "groups": e.groups,
                 "owner": l.owner,
             })
         })
@@ -515,31 +530,188 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
     out
 }
 
-/// The running session `target` names, by id or name, among those the caller may see.
-pub(crate) fn find(target: &str) -> anyhow::Result<Option<Live>> {
-    let mut found: Vec<Live> = visible()
-        .into_iter()
-        .filter(|l| l.entry.id == target || (!l.entry.name.is_empty() && l.entry.name == target))
-        .collect();
-    // Root's view spans users, and a user can copy another's id or name.
+/// The shortest start of an id that names a session: long enough not to be typed by accident.
+const MIN_PREFIX: usize = 6;
+
+/// The running session `target` names among those the caller may see, as every command
+/// that takes one reads it: its name, its recording id, or the start of its id (six
+/// characters at least) that no other session's shares. A name or a whole id is matched
+/// before an id's start, so a session's name never stops working because another's id
+/// begins that way. `None` when nothing matches; refused, listing them, when several do
+/// (root sees every user's sessions, and a user can copy another's name).
+pub(crate) fn resolve(target: &str) -> anyhow::Result<Option<Live>> {
+    pick(visible(), target)
+}
+
+/// [`resolve`], with nothing matching an error.
+pub(crate) fn require(target: &str) -> anyhow::Result<Live> {
+    resolve(target)?.with_context(|| format!("no running session {target}: see `ttx shell list`"))
+}
+
+/// The session id `target` names: a whole id as it is, though no session the caller may see
+/// has it (a key's holder of another uid names its owner's sessions so), else [`require`]'s.
+pub(crate) fn id_of(target: &str) -> anyhow::Result<Id> {
+    if let Ok(id) = target.parse::<Id>() {
+        return Ok(id);
+    }
+    let l = require(target)?;
+    l.entry
+        .id
+        .parse()
+        .map_err(|e| anyhow::anyhow!("{}: {e:?}", l.entry.id))
+}
+
+/// The sessions a command that takes several means: `@GROUP`'s members (none is an error,
+/// as stopping nothing is not what was asked), else the one [`require`] finds.
+pub(crate) fn select(target: &str) -> anyhow::Result<Vec<Live>> {
+    let Some(group) = target.strip_prefix('@') else {
+        return Ok(vec![require(target)?]);
+    };
+    anyhow::ensure!(
+        ttx_api::group_name(group),
+        "@{group}: a group is 1 to 32 of a-z 0-9 . _ -"
+    );
+    let found = members(visible(), group, &joins());
+    anyhow::ensure!(
+        !found.is_empty(),
+        "no running session is in group {group}: see `ttx shell list --group {group}`"
+    );
+    Ok(found)
+}
+
+/// [`resolve`] over `live`, apart from where the sessions are read.
+fn pick(live: Vec<Live>, target: &str) -> anyhow::Result<Option<Live>> {
+    let exact =
+        |l: &Live| l.entry.id == target || (!l.entry.name.is_empty() && l.entry.name == target);
+    let mut found: Vec<Live> = if live.iter().any(exact) {
+        live.into_iter().filter(exact).collect()
+    } else if target.len() >= MIN_PREFIX {
+        // Ids are written in capitals, and read as Crockford's base32 reads them:
+        // in either case, with I and L as 1 and O as 0.
+        let start: String = target
+            .chars()
+            .map(|c| match c.to_ascii_uppercase() {
+                'I' | 'L' => '1',
+                'O' => '0',
+                c => c,
+            })
+            .collect();
+        live.into_iter()
+            .filter(|l| l.entry.id.starts_with(&start))
+            .collect()
+    } else {
+        Vec::new()
+    };
     anyhow::ensure!(
         found.len() < 2,
-        "{target} names more than one session, of uids {}: give the id",
-        found
-            .iter()
-            .map(|l| l.owner.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        "{target} names more than one session; give the whole id:\n{}",
+        found.iter().map(described).collect::<Vec<_>>().join("\n")
     );
     Ok(found.pop())
 }
 
-/// `ttx shell stop`: hang a session up from anywhere and say how it ended.
-pub(crate) fn stop(target: &str, force: bool, now: bool) -> anyhow::Result<()> {
-    let Some(l) = find(target)? else {
-        anyhow::bail!("no running session {target}: see `ttx shell list`");
+/// A session for a list of matches: its id, name, and owner.
+fn described(l: &Live) -> String {
+    format!(
+        "  {} {} (uid {})",
+        l.entry.id,
+        if l.entry.name.is_empty() {
+            "-".to_owned()
+        } else {
+            crate::client::clean(&l.entry.name)
+        },
+        l.owner
+    )
+}
+
+/// The sessions of `live` in `group`: started in it, or joined to it by hand (`joined`,
+/// by owner and id).
+fn members(live: Vec<Live>, group: &str, joined: &[(u32, String, Vec<String>)]) -> Vec<Live> {
+    live.into_iter()
+        .filter(|l| {
+            l.entry.groups.iter().any(|g| g == group)
+                || joined.iter().any(|(owner, id, groups)| {
+                    (*owner, id) == (l.owner, &l.entry.id) && groups.iter().any(|g| g == group)
+                })
+        })
+        .collect()
+}
+
+/// The groups sessions joined by hand (`ttx shell group add`), which only the daemon
+/// knows: without it, said once, a session is matched by the groups it started in.
+fn joins() -> Vec<(u32, String, Vec<String>)> {
+    let asked = crate::client::with_daemon(async |mut c| {
+        let r = c
+            .list_session_groups(ttx_api::v1::ListSessionGroupsRequest {})
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(r.into_inner().sessions)
+    });
+    match asked {
+        Ok(sessions) => sessions
+            .into_iter()
+            .filter_map(|s| {
+                let id = Id::from_bytes(<[u8; 16]>::try_from(s.session.as_slice()).ok()?);
+                Some((s.owner_uid, id.to_string(), s.groups))
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "ttx: groups joined by hand are not known ({e:#}): matching the groups sessions \
+                 started in"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// `ttx shell stop`: hang sessions up from anywhere and say how each ended. A group's
+/// members are listed and confirmed first, unless `yes`.
+pub(crate) fn stop(target: &str, force: bool, now: bool, yes: bool) -> anyhow::Result<()> {
+    let sessions = select(target)?;
+    if target.starts_with('@') && !yes {
+        let listed: Vec<String> = sessions.iter().map(described).collect();
+        // SAFETY: isatty only queries the descriptor.
+        anyhow::ensure!(
+            unsafe { libc::isatty(0) } == 1,
+            "{target} is {} sessions:\n{}\nstopping a group asks first: add --yes",
+            sessions.len(),
+            listed.join("\n")
+        );
+        eprint!(
+            "ttx: stop these {} sessions?\n{}\n[y/N] ",
+            sessions.len(),
+            listed.join("\n")
+        );
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        anyhow::ensure!(
+            matches!(answer.trim(), "y" | "Y" | "yes"),
+            "nothing stopped"
+        );
+    }
+    let mut failed = 0;
+    for l in &sessions {
+        if let Err(e) = stop_one(l, force, now) {
+            eprintln!("ttx: {e:#}");
+            failed += 1;
+        }
+    }
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} of {} sessions did not stop",
+        sessions.len()
+    );
+    Ok(())
+}
+
+/// Hang one session up and say how it ended.
+fn stop_one(l: &Live, force: bool, now: bool) -> anyhow::Result<()> {
+    let target = if l.entry.name.is_empty() {
+        l.entry.id.clone()
+    } else {
+        crate::client::clean(&l.entry.name)
     };
-    let l = &l;
     let pid = l.entry.proxy_pid;
     let addr = SocketAddr::from_abstract_name(ttx_api::proxy::name(pid))?;
     let mut s = UnixStream::connect_addr(&addr)
@@ -770,6 +942,7 @@ mod tests {
                     agent: false,
                     detachable: true,
                     viewers: 1,
+                    groups: vec!["ci".into()],
                 },
                 owner: 1000,
                 last_output_unix: 10_000 - 5,
@@ -787,6 +960,7 @@ mod tests {
                     agent: false,
                     detachable: true,
                     viewers: 0,
+                    groups: Vec::new(),
                 },
                 owner: 1000,
                 last_output_unix: 10_000 - 60,
@@ -804,6 +978,7 @@ mod tests {
                     agent: true,
                     detachable: false,
                     viewers: 0,
+                    groups: vec!["ci".into()],
                 },
                 owner: 1001,
                 last_output_unix: 10_000 - 90,
@@ -821,6 +996,7 @@ mod tests {
                     agent: false,
                     detachable: false,
                     viewers: 0,
+                    groups: Vec::new(),
                 },
                 owner: 1000,
                 last_output_unix: 10_000 - 30,
@@ -854,6 +1030,111 @@ fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s    
                 .expect("row")
                 .ends_with("-       uid1001")
         );
+    }
+
+    #[test]
+    fn a_session_is_named_by_its_name_its_id_or_a_start_of_its_id_no_other_shares() {
+        fn pid(live: &[Live], target: &str) -> anyhow::Result<Option<u32>> {
+            pick(live.to_vec(), target).map(|l| l.map(|l| l.entry.proxy_pid))
+        }
+        // As a proxy writes them: in capitals.
+        let mut live = sample();
+        for l in &mut live {
+            l.entry.id = l.entry.id.to_ascii_uppercase();
+        }
+        assert_eq!(pid(&live, "build").ok(), Some(Some(920)));
+        assert_eq!(
+            pid(&live, "0KX3QGZ8F5M2A7R9C1D4E6H8J0").ok(),
+            Some(Some(900))
+        );
+        assert_eq!(
+            pid(&live, "0kx3qh1b2c3d4e5f6g7h8j9k0m").ok(),
+            Some(Some(950)),
+            "typed in lower case"
+        );
+        live[0].entry.id = "1ABCDEFGH2JKMNPQRSTVWXYZ01".into();
+        assert_eq!(pid(&live, "1abcde").ok(), Some(Some(900)), "a start");
+        assert_eq!(pid(&live, "labcde").ok(), Some(Some(900)), "l is 1");
+        live[0].entry.id = "0KX3QGZ8F5M2A7R9C1D4E6H8J0".into();
+        let two = pid(&live, "0kx3qh1b2c3d4e5f6g7h8j9k0")
+            .expect_err("a start two share")
+            .to_string();
+        assert!(
+            two.contains("0KX3QH1B2C3D4E5F6G7H8J9K0M - (uid 1001)")
+                && two.contains("0KX3QH1B2C3D4E5F6G7H8J9K0N fixed (uid 1000)")
+                && two.contains("give the whole id"),
+            "{two}"
+        );
+        assert!(pid(&live, "0KX3QG").is_err(), "six characters two share");
+        assert_eq!(pid(&live, "0KX3Q").ok(), Some(None), "five are no start");
+        assert_eq!(pid(&live, "nothing").ok(), Some(None));
+        // A name is matched before a start of an id that spells it.
+        live[1].entry.name = "0KX3QH".into();
+        assert_eq!(pid(&live, "0KX3QH").ok(), Some(Some(920)));
+        // Two users' sessions of one name, as root sees them: listed with their owners.
+        live[1].entry.name = "build".into();
+        live[3].entry.name = "build".into();
+        live[3].owner = 1002;
+        let said = pid(&live, "build")
+            .expect_err("two named build")
+            .to_string();
+        assert!(
+            said.contains("(uid 1000)") && said.contains("(uid 1002)"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_groups_members_are_those_started_in_it_and_those_joined_to_it_by_hand() {
+        let ids = |live: Vec<Live>| {
+            live.into_iter()
+                .map(|l| l.entry.proxy_pid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(members(sample(), "ci", &[])), [900, 950]);
+        assert!(members(sample(), "cd", &[]).is_empty());
+        let joined = vec![
+            (
+                1000,
+                "0kx3qgz8f5m2a7r9c1d4e6h8j1".to_owned(),
+                vec!["cd".to_owned()],
+            ),
+            // Another owner's join of a copied id joins nothing of this one's.
+            (
+                1001,
+                "0kx3qh1b2c3d4e5f6g7h8j9k0n".to_owned(),
+                vec!["cd".to_owned()],
+            ),
+        ];
+        assert_eq!(ids(members(sample(), "cd", &joined)), [920]);
+    }
+
+    #[test]
+    fn an_entry_with_a_bad_group_is_ignored() {
+        let (_base, dir) = registry();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("registry");
+        let id = Id::try_now().expect("id").to_string();
+        let path = dir.join(format!("{id}.json"));
+        for (groups, kept) in [
+            (vec!["ci"], true),
+            (vec!["Bad"], false),
+            (vec!["a,b"], false),
+        ] {
+            let entry = Entry {
+                groups: groups.into_iter().map(str::to_owned).collect(),
+                ..this_process(&id, "")
+            };
+            write_entry(&path, &entry).expect("entry");
+            assert_eq!(
+                scan(&dir, false).len(),
+                usize::from(kept),
+                "{:?}",
+                entry.groups
+            );
+        }
     }
 
     #[test]

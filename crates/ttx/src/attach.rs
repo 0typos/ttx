@@ -17,7 +17,7 @@ use ttx_log::{Index, ReadError, Reader};
 /// root), else a recording, watched.
 pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     let mut id = target.to_owned();
-    if !observed && let Some(live) = crate::session::find(target)? {
+    if !observed && let Some(live) = crate::session::resolve(target)? {
         if live.entry.detachable {
             std::process::exit(crate::detach::attach(&live, view)?);
         }
@@ -39,7 +39,7 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     if observed {
         anyhow::ensure!(
             grant.is_none(),
-            "TTX_GRANT only applies to managed recordings"
+            "TTX_TOKEN only applies to managed recordings"
         );
         return attach_observed(id);
     }
@@ -51,7 +51,7 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     let mut segments_at_start = segments(&dir);
     let Some(segment) = segments_at_start.pop() else {
         anyhow::bail!(
-            "no local recording {id} in {}; managed live observation requires an l grant",
+            "no local recording {id} in {}; managed live observation requires an l token",
             dir.display()
         );
     };

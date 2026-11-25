@@ -43,7 +43,7 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
             "sh",
             "-c",
             r#"
-                test -z "${TTX_GRANT+x}" || exit 8
+                test -z "${TTX_TOKEN+x}${TTX_GRANT+x}" || exit 8
                 test -n "$TTX_TERMINAL" && test "$TTX_TERMINAL" != stale || exit 9
                 printf 'terminal=%s\n' "$TTX_TERMINAL"
                 tty
@@ -58,6 +58,7 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
         .env("TTX_SOCKET", spool.path().join("absent.sock"))
         .env("TTX_REVIEW_SETTING", "synthetic setting")
         .env("TTX_REVIEW_TOKEN", "synthetic secret")
+        .env("TTX_TOKEN", "synthetic-token")
         .env("TTX_GRANT", "synthetic-grant")
         .env("TTX_TERMINAL", "stale")
         .stdin(Stdio::piped())
@@ -120,7 +121,7 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
     assert!(
         !environment
             .lines()
-            .any(|line| line.starts_with("TTX_GRANT="))
+            .any(|line| line.starts_with("TTX_TOKEN=") || line.starts_with("TTX_GRANT="))
     );
     let id = ttx_id::Id::from_bytes(t.id.as_slice().try_into().unwrap());
     let terminal_line = format!("terminal={id}");
@@ -325,6 +326,71 @@ fn a_name_is_checked_and_unique_before_the_command_starts() {
     assert!(!marker.exists(), "the duplicate's command never ran");
     assert!(stop(fixture.path(), &["build"]).status.success());
     assert_eq!(ended(first), Some(129));
+}
+
+#[test]
+fn a_group_is_stopped_whole_only_once_confirmed_and_never_a_session_outside_it() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let start = |name: &str, group: &[&str]| {
+        let mut args = vec!["shell", "--name", name];
+        for g in group {
+            args.extend(["--group", g]);
+        }
+        args.extend(["--", "sh", "-c", "echo ready; sleep 30"]);
+        session(fixture.path(), &args)
+    };
+    let (a, b, other) = (
+        start("a", &["ci"]),
+        start("b", &["ci", "cd"]),
+        start("other", &[]),
+    );
+    let names = |args: &[&str]| -> Vec<String> {
+        let out = ttx(fixture.path())
+            .args(["shell", "list", "--json"])
+            .args(args)
+            .output()
+            .expect("list");
+        assert!(out.status.success(), "{out:?}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).expect("json");
+        let mut names: Vec<String> = rows
+            .iter()
+            .map(|r| r["name"].as_str().expect("name").to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&["--group", "ci"]), ["a", "b"]);
+    assert_eq!(names(&["--group", "cd"]), ["b"]);
+    assert_eq!(names(&[]), ["a", "b", "other"]);
+
+    // From no terminal, nothing is asked: a group stop wants --yes, and lists what it would stop.
+    let refused = stop(fixture.path(), &["@ci"]);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("add --yes") && said.contains(" a (uid") && said.contains(" b (uid"),
+        "{said}"
+    );
+    assert!(!stop(fixture.path(), &["@nobody", "--yes"]).status.success());
+    assert_eq!(names(&[]), ["a", "b", "other"], "nothing stopped");
+
+    let stopped = stop(fixture.path(), &["--group", "ci", "--yes"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    let out = String::from_utf8_lossy(&stopped.stdout);
+    assert!(
+        out.contains("a: ended, exit 129") && out.contains("b: ended, exit 129"),
+        "{out}"
+    );
+    assert_eq!((ended(a), ended(b)), (Some(129), Some(129)));
+    assert_eq!(names(&[]), ["other"]);
+    // A start of its id names it too.
+    let id = listed(fixture.path())[0]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let stopped = stop(fixture.path(), &[&id[..8].to_ascii_lowercase()]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert_eq!(ended(other), Some(129));
 }
 
 #[test]

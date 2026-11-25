@@ -734,7 +734,7 @@ pub fn assert(db: Option<PathBuf>, verb: &str, id: &str, reason: &[String]) -> a
             let r = c
                 .who_holds(ttx_api::v1::WhoHoldsRequest { token })
                 .await
-                .map_err(|s| anyhow::anyhow!("TTX_GRANT: {}", s.message()))?;
+                .map_err(|s| anyhow::anyhow!("TTX_TOKEN: {}", s.message()))?;
             Ok(r.into_inner().principal)
         })?,
         None => String::new(),

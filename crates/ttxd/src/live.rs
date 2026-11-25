@@ -50,6 +50,12 @@ pub struct Process {
     /// Foreground group of the controlling tty as /proc reported it at the
     /// census, else 0; stands in until a handoff is seen.
     pub tpgid: u32,
+    /// Where it was started from, seen at its exec: the pts index of its own
+    /// terminal, else of the process that started it (else where that one
+    /// was started from); -1 for none. `None` when the daemon saw neither it
+    /// nor what started it start: it ran before the daemon did. A detached `ttx shell` proxy has no terminal of its own, so this
+    /// is how a key's owner learns where a session came from.
+    pub started_from: Option<i32>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -156,6 +162,22 @@ impl Live {
                 } else {
                     ev.pid
                 };
+                let started_from = if ev.kind == ttx_bpf_event::KIND_CTTY {
+                    // Taking a terminal later does not change where it came from.
+                    self.processes.get(&pid).and_then(|p| p.started_from)
+                } else if ev.tty_ptr != 0 {
+                    Some(ev.tty_index)
+                } else {
+                    // A starter seen without a terminal, itself of unknown origin,
+                    // counts as none: a service's sessions read `detached`.
+                    self.processes.get(&ev.ppid).map(|parent| {
+                        if parent.tty_ptr != 0 || parent.tty_index >= 0 {
+                            parent.tty_index
+                        } else {
+                            parent.started_from.unwrap_or(-1)
+                        }
+                    })
+                };
                 self.processes.insert(
                     pid,
                     Process {
@@ -168,6 +190,7 @@ impl Live {
                         tty_ptr: ev.tty_ptr,
                         tty_index: ev.tty_index,
                         tpgid: 0,
+                        started_from,
                     },
                 );
                 if ev.tty_ptr != 0 {
@@ -571,6 +594,11 @@ impl Live {
         None
     }
 
+    /// Where `pid` was started from (see [`Process::started_from`]).
+    pub fn started_from(&self, pid: u32) -> Option<i32> {
+        self.processes.get(&pid)?.started_from
+    }
+
     /// The controlling terminal of `pid` as a kernel object and pts index,
     /// when an event told us.
     pub fn ctty_of(&self, pid: u32) -> Option<(u64, i32)> {
@@ -879,6 +907,8 @@ fn parse_stat(pid: u32, stat: &str) -> Option<Process> {
         tty_ptr: 0,
         tty_index,
         tpgid,
+        // Running before the daemon looked: where it came from is unknown.
+        started_from: None,
     })
 }
 
@@ -1095,6 +1125,28 @@ mod tests {
         assert_eq!(live.recording_owner(41), None);
         live.meta(&meta(KIND_EXEC, 100, 90, 100, 100, 41, 3));
         assert_eq!(live.recording_owner(41), Some(90));
+    }
+
+    #[test]
+    fn a_detached_proxy_is_known_to_have_started_from_its_starters_terminal() {
+        let mut live = Live::default();
+        // `ttx shell` typed at pts/3 starts its proxy in a session of its own, no terminal.
+        live.meta(&meta(KIND_EXEC, 50, 40, 50, 40, 0x3, 3));
+        live.meta(&meta(KIND_EXEC, 60, 50, 60, 60, 0, -1));
+        assert_eq!(live.started_from(60), Some(3));
+        // What that proxy starts in turn came from pts/3 too.
+        live.meta(&meta(KIND_EXEC, 61, 60, 61, 61, 0, -1));
+        assert_eq!(live.started_from(61), Some(3));
+        // Started by something the daemon knows has no terminal: none.
+        live.meta(&meta(KIND_EXEC, 70, 1, 70, 70, 0, -1));
+        live.meta(&meta(KIND_EXEC, 71, 70, 71, 71, 0, -1));
+        assert_eq!(live.started_from(71), Some(-1));
+        // Started by one the daemon never saw start: unknown, not none.
+        live.meta(&meta(KIND_EXEC, 80, 999, 80, 80, 0, -1));
+        assert_eq!(live.started_from(80), None);
+        // A terminal taken later does not change where it came from.
+        live.meta(&meta(ttx_bpf_event::KIND_CTTY, 60, 50, 60, 60, 0x9, 9));
+        assert_eq!(live.started_from(60), Some(3));
     }
 
     fn meta(kind: u32, pid: u32, ppid: u32, pgid: u32, sid: u32, tty: u64, idx: i32) -> MetaEvent {

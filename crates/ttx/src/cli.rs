@@ -23,7 +23,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
-    ("Access", &["agent", "grant", "key", "send"]),
+    ("Access", &["agent", "token", "key", "send"]),
     (
         "Manage",
         &["capture", "store", "index", "dashboard", "debug"],
@@ -148,7 +148,8 @@ pub enum Command {
         /// Only watch the session: nothing typed here reaches it.
         #[arg(long, conflicts_with = "observed")]
         view: bool,
-        /// The session's name or id, or a recording id.
+        /// The session's name, id or the start of its id (6 characters at least), or a
+        /// recording id.
         #[arg(value_name = "ID|NAME")]
         recording: String,
     },
@@ -176,14 +177,14 @@ pub enum Command {
         #[command(subcommand)]
         command: Agent,
     },
-    /// Issue, list and revoke grants, and lock a terminal under one.
+    /// Issue, list and revoke tokens, and lock a terminal under one.
     #[command(arg_required_else_help = true)]
-    Grant {
-        /// The grant command.
+    Token {
+        /// The token command.
         #[command(subcommand)]
-        command: Grant,
+        command: Token,
     },
-    /// Service keys: a long-lived secret a service exchanges for a grant on a session.
+    /// Service keys: a long-lived secret a service exchanges for a token on a session.
     #[command(arg_required_else_help = true)]
     Key {
         /// The key command.
@@ -258,7 +259,7 @@ impl Command {
     /// Whether this command's daemon connection must be root's: anyone else would
     /// just be refused, so `main` has it made through `sudo ttx __root-relay`
     /// while the rest of the command runs as the user. A command whose answer
-    /// differs for root (a user's own recordings, terminals, index or grants) is
+    /// differs for root (a user's own recordings, terminals, index or tokens) is
     /// run as typed; so are the dashboard's server and its files on disk, which
     /// are root's work as a whole, not one connection.
     pub fn needs_root(&self) -> bool {
@@ -300,12 +301,22 @@ pub enum Session {
         /// Every field as JSON, for scripts.
         #[arg(short, long)]
         json: bool,
+        /// Only the sessions in this group.
+        #[arg(long, value_name = "GROUP", value_parser = group)]
+        group: Option<String>,
     },
-    /// End a running shell as closing its terminal would, and say how it exited.
+    /// End running shells as closing their terminals would, and say how each exited.
     Stop {
-        /// The session's name or recording id.
-        #[arg(value_name = "ID|NAME")]
-        target: String,
+        /// The session's name, id or the start of its id; `@GROUP` for every session in a
+        /// group, listed and asked first.
+        #[arg(value_name = "ID|NAME|@GROUP", required_unless_present = "group")]
+        target: Option<String>,
+        /// Every session in this group, as `@GROUP`.
+        #[arg(long, value_name = "GROUP", value_parser = group, conflicts_with = "target")]
+        group: Option<String>,
+        /// Stop a group's sessions without asking.
+        #[arg(short, long)]
+        yes: bool,
         /// Kill it if it is still running 5 s after the hangup.
         #[arg(long)]
         force: bool,
@@ -346,9 +357,9 @@ fn group(text: &str) -> Result<String, String> {
 pub enum Agent {
     /// An agent-owned terminal: no shell; `ttx agent run` executes exact argv on it.
     Shell {
-        /// The grant the agent's terminal answers to.
+        /// Issue the agent's terminal a token under this name.
         #[arg(long, value_name = "NAME")]
-        grant: Option<String>,
+        token: Option<String>,
         /// Start it in a group, for service keys (repeatable).
         #[arg(long, value_name = "GROUP", value_parser = group)]
         group: Vec<String>,
@@ -359,36 +370,36 @@ pub enum Agent {
     Submit(submit::SubmitArgs),
     /// With a service key (TTX_KEY_FILE or TTX_KEY): follow a session's output as it runs.
     Watch {
-        /// The session's id.
-        #[arg(value_name = "ID")]
+        /// The session's id; its name or the start of its id where it is yours to see.
+        #[arg(value_name = "ID|NAME")]
         session: String,
     },
 }
 
-/// The grant commands.
+/// The token commands.
 #[derive(Subcommand, Debug)]
-pub enum Grant {
-    /// Issue a grant from your keyboard; prints the token an agent sets as TTX_GRANT.
+pub enum Token {
+    /// Issue a token from your keyboard; prints the secret an agent sets as TTX_TOKEN.
     Issue(grant::IssueArgs),
-    /// The grants issued, with their state.
+    /// The tokens issued, with their state.
     List,
-    /// Revoke a grant.
+    /// Revoke a token.
     Revoke {
-        /// The grant id.
+        /// The token id.
         id: String,
     },
-    /// With TTX_GRANT set: take or renew the lock on the grant's terminal.
+    /// With TTX_TOKEN set: take or renew the lock on the token's terminal.
     Lock {
         /// How long the lock lasts: 90s, 10m, 1h, or seconds.
         #[arg(long, default_value = "10m", value_parser = grant::ttl)]
         ttl: u32,
     },
-    /// Release TTX_GRANT's lock, or preempt one.
+    /// Release TTX_TOKEN's lock, or preempt one.
     Unlock {
         /// Preempt whatever lock this proxy's terminal has, as its owner or root.
         #[arg(long, value_name = "PID", conflicts_with = "below")]
         proxy: Option<u32>,
-        /// Preempt a lock held by a grant narrowed from TTX_GRANT.
+        /// Preempt a lock held by a token narrowed from TTX_TOKEN.
         #[arg(long)]
         below: bool,
     },
@@ -561,6 +572,8 @@ mod tests {
             &["storage"][..],
             &["untrack", "pts1"],
             &["grant", "--bits", "w", "agent-1"],
+            &["grant", "issue", "agent-1"],
+            &["agent", "shell", "--grant", "a"],
             &["index", "/a"],
             &["dashboard", "--port", "1"],
             &["run", "abc", "--", "true"],
@@ -579,7 +592,7 @@ mod tests {
     fn a_bare_group_shows_its_help() {
         for group in [
             "agent",
-            "grant",
+            "token",
             "capture",
             "store",
             "index",
@@ -703,6 +716,16 @@ mod tests {
             matches!(&cli.command, Command::Key { command: key::Key::Request { reason, .. } } if reason == &["deploy", "v2"]),
             "{cli:?}"
         );
+        let cli = parse(&["key", "extend", "ci", "--expires", "30d", "--uid", "1000"]);
+        assert!(
+            matches!(&cli.command, Command::Key { command: key::Key::Extend { name, expires, uid: Some(1000) } } if name == "ci" && *expires == 30 * 86_400),
+            "{cli:?}"
+        );
+        let cli = parse(&["key", "add", "ci", "--session", "build"]);
+        assert!(
+            matches!(&cli.command, Command::Key { command: key::Key::Add { bits, .. } } if bits.is_empty()),
+            "no bits: the key's own: {cli:?}"
+        );
         let cli = parse(&["shell", "--group", "prod", "--group", "ci.1", "--", "make"]);
         assert!(
             matches!(&cli.command, Command::Shell { group, command, .. } if group == &["prod", "ci.1"] && command == &["make"]),
@@ -719,6 +742,8 @@ mod tests {
             &["shell", "--group", "a,b"],
             &["agent", "submit", "--session", "abc", "--raw", "q"],
             &["key", "create", "ci", "--expires", "0"],
+            &["key", "extend", "ci"],
+            &["key", "extend", "ci", "--expires", "0"],
         ] {
             let args = std::iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
@@ -727,9 +752,9 @@ mod tests {
 
     #[test]
     fn agent_commands_and_notify_parse_under_their_groups() {
-        let cli = parse(&["agent", "shell", "--grant", "ci", "--group", "prod"]);
+        let cli = parse(&["agent", "shell", "--token", "ci", "--group", "prod"]);
         assert!(
-            matches!(&cli.command, Command::Agent { command: Agent::Shell { grant: Some(g), group } } if g == "ci" && group == &["prod"]),
+            matches!(&cli.command, Command::Agent { command: Agent::Shell { token: Some(g), group } } if g == "ci" && group == &["prod"]),
             "{cli:?}"
         );
         let cli = parse(&["agent", "submit", "--session", "abc", "make", "test"]);
@@ -806,10 +831,26 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_may_be_named_after_a_subcommand() {
-        let cli = parse(&["grant", "issue", "list"]);
+    fn a_token_is_issued_for_a_session_by_name_or_a_proxy_but_not_both() {
+        let cli = parse(&["token", "issue", "--session", "build", "ci"]);
         assert!(
-            matches!(&cli.command, Command::Grant { command: Grant::Issue(a) } if a.name == "list"),
+            matches!(&cli.command, Command::Token { command: Token::Issue(a) } if a.session.as_deref() == Some("build") && a.proxy == 0 && a.name == "ci"),
+            "{cli:?}"
+        );
+        for line in [
+            &["token", "issue", "--session", "build", "--proxy", "1", "ci"][..],
+            &["token", "issue", "--session", "build", "--from-env", "ci"],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_may_be_named_after_a_subcommand() {
+        let cli = parse(&["token", "issue", "list"]);
+        assert!(
+            matches!(&cli.command, Command::Token { command: Token::Issue(a) } if a.name == "list"),
             "{cli:?}"
         );
     }
@@ -837,12 +878,27 @@ mod tests {
     fn shell_list_and_stop_are_ttxs_unless_after_a_separator_or_an_option() {
         let cli = parse(&["shell", "list", "--json"]);
         assert!(
-            matches!(&cli.command, Command::Shell { session: Some(Session::List { json: true }), command, .. } if command.is_empty()),
+            matches!(&cli.command, Command::Shell { session: Some(Session::List { json: true, group: None }), command, .. } if command.is_empty()),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "list", "--group", "ci"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::List { group: Some(g), .. }), .. } if g == "ci"),
             "{cli:?}"
         );
         let cli = parse(&["shell", "stop", "--force", "--now", "build"]);
         assert!(
-            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target, force: true, now: true }), .. } if target == "build"),
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target: Some(target), force: true, now: true, yes: false, group: None }), .. } if target == "build"),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "stop", "--group", "ci", "--yes"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target: None, group: Some(g), yes: true, .. }), .. } if g == "ci"),
+            "{cli:?}"
+        );
+        let cli = parse(&["shell", "stop", "@ci"]);
+        assert!(
+            matches!(&cli.command, Command::Shell { session: Some(Session::Stop { target: Some(t), .. }), .. } if t == "@ci"),
             "{cli:?}"
         );
         for line in [
@@ -868,6 +924,9 @@ mod tests {
         for line in [
             &["shell", "stop", "--now", "build"][..],
             &["shell", "stop"],
+            &["shell", "stop", "build", "--group", "ci"],
+            &["shell", "stop", "--group", "Bad"],
+            &["shell", "list", "--group", "a,b"],
             &["shell", "--name", "two words"],
             &["shell", "--label", "x"],
         ] {
@@ -1017,10 +1076,10 @@ mod tests {
             &["capture", "pause"],
             &["capture", "resume"],
             &["capture", "notify"],
-            &["agent", "shell", "--grant", "a"],
+            &["agent", "shell", "--token", "a"],
             &["agent", "run", "abc", "--", "true"],
             &["agent", "submit", "abc", "ls"],
-            &["grant", "unlock", "--proxy", "1"],
+            &["token", "unlock", "--proxy", "1"],
             // Mints through sudo, then opens the user's own browser.
             &["dashboard", "code", "--delete", "--control", "pts1"],
             &["debug", "cat", "a.seg"],

@@ -1,5 +1,9 @@
 // ttxd's control API, version 1, served over a Unix socket: the live
 // picture of terminals and processes, tracking changes, and grants.
+//
+// A grant here is what `ttx` calls a token (`ttx token`, TTX_TOKEN): the
+// messages, fields and RPCs keep the name grant so that a client and a daemon
+// of either name still speak to each other; only the words users read changed.
 syntax = "proto3";
 
 package ttx.api.v1;
@@ -114,6 +118,10 @@ service Ttxd {
   rpc AddToKey(AddToKeyRequest) returns (KeyInfo);
   rpc RevokeKey(RevokeKeyRequest) returns (KeyInfo);
   rpc ListKeys(ListKeysRequest) returns (ListKeysReply);
+  // Move a live key's expiry to `ttl_secs` from now (at most 366 days),
+  // earlier or later, its scope unchanged: by its owner typed by hand, or
+  // root. Brought earlier, the tokens it was exchanged for end with it.
+  rpc ExtendKey(ExtendKeyRequest) returns (KeyInfo);
   // The holder (a process of the key's holder uid): a grant on one session,
   // `key:NAME` under the owner, ended with the key. The grant last exchanged
   // for that session and bits is given again while it has a minute left.
@@ -133,6 +141,11 @@ service Ttxd {
   // `ttx shell group add`: a running session joins a group, by its owner
   // typed by hand, or root; until the daemon restarts or the session ends.
   rpc AddSessionGroup(AddSessionGroupRequest) returns (AddSessionGroupReply);
+  // The groups running sessions joined by hand since the daemon started:
+  // the caller's own sessions', every user's for root. `ttx shell stop @G`
+  // and `ttx shell list --group G` add them to the groups a session's
+  // registry entry says it started in.
+  rpc ListSessionGroups(ListSessionGroupsRequest) returns (ListSessionGroupsReply);
 }
 
 // One entry of a key's scope: a session by id, or a group by name, and the
@@ -157,6 +170,14 @@ message CreateKeyRequest {
   bool may_request = 7;
   // Root names the owner; anyone else is the owner.
   optional uint32 uid = 8;
+  // Change nothing: only say which running sessions the groups would take
+  // in (`KeyInfo.captured`), for the owner to confirm.
+  bool dry_run = 9;
+  // The owner confirmed `members`, the sessions a dry run showed: the groups
+  // take in only those of them still in them. Required when a group is named
+  // and this is no dry run, so nothing is taken in unseen.
+  bool confirmed = 10;
+  repeated bytes members = 11;
 }
 
 message CreateKeyReply {
@@ -168,6 +189,38 @@ message CreateKeyReply {
 message AddToKeyRequest {
   string name = 1;
   repeated KeyScope scope = 2;
+  optional uint32 uid = 3;
+  // Bits for scope entries that name none and the key does not name already;
+  // empty for the key's own (`KeyInfo.bits`).
+  string bits = 4;
+  // As in CreateKeyRequest.
+  bool dry_run = 5;
+  bool confirmed = 6;
+  repeated bytes members = 7;
+}
+
+// A running session a group takes into a key, as the owner is shown it
+// before confirming. Its start and origin are the daemon's and the kernel's
+// records; its name is the label it was given, which any program of the
+// owner's could choose.
+message GroupMember {
+  bytes id = 1;
+  // The session's label.
+  string name = 2;
+  string bits = 3;
+  // The session's own terminal (`pts/9`); empty for none, as an agent's.
+  string terminal = 4;
+  // When its proxy started; 0 when unknown.
+  uint64 started_unix_ns = 5;
+  // Where its proxy was started from, as the daemon saw it start: the
+  // terminal it, or what started it, was on (`pts/3`); `detached` for none;
+  // empty when unknown (it was running before the daemon).
+  string started_from = 6;
+}
+
+message ExtendKeyRequest {
+  string name = 1;
+  uint64 ttl_secs = 2;
   optional uint32 uid = 3;
 }
 
@@ -223,6 +276,13 @@ message KeyInfo {
   // them back: a grant from it there was preempted or revoked.
   repeated bytes barred = 15;
   uint64 revoked_unix_ns = 16;
+  // The bits the key was made with, for entries that name none; empty for a
+  // key made before they were kept (`x`).
+  string bits = 17;
+  // In a create or add reply only, never stored: the running sessions its
+  // groups take in (a dry run) or took in just now, which agent-owned
+  // sessions never are.
+  repeated GroupMember captured = 18;
 }
 
 message ExchangeKeyRequest {
@@ -286,6 +346,18 @@ message AddSessionGroupRequest {
 }
 
 message AddSessionGroupReply {}
+
+message ListSessionGroupsRequest {}
+
+message SessionGroups {
+  bytes session = 1;
+  uint32 owner_uid = 2;
+  repeated string groups = 3;
+}
+
+message ListSessionGroupsReply {
+  repeated SessionGroups sessions = 1;
+}
 
 // ttxd's own: its service keys, kept across restarts and reboots (hashes
 // only), with revoked ones, and the requests made of them.

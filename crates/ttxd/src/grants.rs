@@ -245,7 +245,7 @@ impl Grants {
             // An old file could bring back what was revoked: none at all
             // fails closed (a restart loads no grants).
             eprintln!(
-                "ttxd: keep grants in {}: {e}; dropping the file",
+                "ttxd: keep tokens in {}: {e}; dropping the file",
                 path.display()
             );
             let _ = std::fs::remove_file(path);
@@ -270,7 +270,7 @@ impl Grants {
         now_unix_ns: u64,
     ) -> Result<(Grant, String), String> {
         if proxy.pid == 0 {
-            return Err("a grant is for one proxy".into());
+            return Err("a token is for one proxy".into());
         }
         self.issue_inner(
             owner_uid,
@@ -328,13 +328,13 @@ impl Grants {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
         if !valid_name {
-            return Err("a grant name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
+            return Err("a token name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
         }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!("bits are some of {BITS:?}"));
         }
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
-            return Err(format!("a grant lives 1 s to {MAX_TTL_SECS} s"));
+            return Err(format!("a token lives 1 s to {MAX_TTL_SECS} s"));
         }
         self.prune(now_unix_ns);
         // Revoked ones too, until pruned: a holder narrowing and revoking
@@ -354,7 +354,7 @@ impl Grants {
             if of_key.iter().filter(|g| !g.revoked).count() >= MAX_PER_KEY
                 || of_key.len() >= MAX_PER_KEY * 8
             {
-                return Err(format!("the key has {MAX_PER_KEY} live grants out already"));
+                return Err(format!("the key has {MAX_PER_KEY} live tokens out already"));
             }
         } else if live
             .filter(|g| g.owner_uid == owner_uid && g.key.is_none())
@@ -362,13 +362,13 @@ impl Grants {
             >= MAX_PER_UID
         {
             return Err(format!(
-                "uid {owner_uid} holds {MAX_PER_UID} live grants already"
+                "uid {owner_uid} holds {MAX_PER_UID} live tokens already"
             ));
         }
         let token = random_token().map_err(|e| format!("no randomness: {e}"))?;
         let bits = BITS.chars().filter(|&bit| bits.contains(bit)).collect();
         let grant = Grant {
-            id: Id::try_now().map_err(|e| format!("no randomness for the grant id: {e}"))?,
+            id: Id::try_now().map_err(|e| format!("no randomness for the token id: {e}"))?,
             principal: format!("uid{owner_uid}/{name}"),
             bits,
             proxy,
@@ -396,21 +396,21 @@ impl Grants {
         uid: u32,
         now_unix_ns: u64,
     ) -> Result<&Grant, &'static str> {
-        let g = self.by_hash.get(&hash(token)).ok_or("no such grant")?;
+        let g = self.by_hash.get(&hash(token)).ok_or("no such token")?;
         if g.revoked {
-            return Err("the grant was revoked");
+            return Err("the token was revoked");
         }
         if now_unix_ns >= g.expires_unix_ns {
-            return Err("the grant has expired");
+            return Err("the token has expired");
         }
         if uid != g.owner_uid {
-            return Err("the grant is another user's");
+            return Err("the token is another user's");
         }
         if !g.any_proxy && g.proxy != caller {
-            return Err("the grant is for another terminal");
+            return Err("the token is for another terminal");
         }
         if !g.bits.contains(bit) {
-            return Err("the grant does not hold that bit");
+            return Err("the token does not hold that bit");
         }
         Ok(g)
     }
@@ -430,15 +430,15 @@ impl Grants {
     ) -> Result<(Grant, String), String> {
         let parent = self.usable(token, uid, now_unix_ns)?.clone();
         if self.depth(&parent) >= MAX_DEPTH {
-            return Err(format!("grants narrow at most {MAX_DEPTH} deep"));
+            return Err(format!("tokens narrow at most {MAX_DEPTH} deep"));
         }
         if bits.is_empty() || !bits.chars().all(|b| parent.bits.contains(b)) {
-            return Err(format!("only bits the grant holds ({})", parent.bits));
+            return Err(format!("only bits the token holds ({})", parent.bits));
         }
         let left = (parent.expires_unix_ns - now_unix_ns) / 1_000_000_000;
         let ttl = ttl_secs.min(u32::try_from(left).unwrap_or(u32::MAX));
         if ttl == 0 {
-            return Err("the grant ends within the second".into());
+            return Err("the token ends within the second".into());
         }
         let (mut g, token) = self.issue_inner(
             parent.owner_uid,
@@ -513,13 +513,13 @@ impl Grants {
     ) -> Result<(Proxy, Lock), String> {
         let g = self.usable(token, uid, now_unix_ns)?;
         if !g.bits.contains('x') && !g.bits.contains('w') {
-            return Err("a lock needs a grant holding x or w".into());
+            return Err("a lock needs a token holding x or w".into());
         }
         if g.any_proxy {
-            return Err("a test grant names no terminal to lock".into());
+            return Err("a test token names no terminal to lock".into());
         }
         if g.no_lock {
-            return Err("a lock of this grant's was preempted: it may not lock again".into());
+            return Err("a lock of this token's was preempted: it may not lock again".into());
         }
         if let Some(l) = self.live_lock(g.proxy, now_unix_ns)
             && l.holder != g.id
@@ -608,10 +608,10 @@ impl Grants {
             return Ok(None);
         };
         if holder == id {
-            return Err("the lock is this grant's own: `ttx grant unlock` releases it".into());
+            return Err("the lock is this token's own: `ttx token unlock` releases it".into());
         }
         if !self.descendants(id).contains(&holder) {
-            return Err("only a lock held by a grant narrowed from this one".into());
+            return Err("only a lock held by a token narrowed from this one".into());
         }
         Ok(self.preempt(proxy, now_unix_ns))
     }
@@ -629,9 +629,9 @@ impl Grants {
             .by_hash
             .values_mut()
             .find(|g| g.id == id)
-            .ok_or("no such grant")?;
+            .ok_or("no such token")?;
         if uid != 0 && uid != g.owner_uid {
-            return Err("not your grant");
+            return Err("not your token");
         }
         g.revoked = true;
         let revoked = g.clone();
@@ -660,7 +660,7 @@ impl Grants {
         now_unix_ns: u64,
     ) -> Result<(Grant, String), String> {
         if proxy.pid == 0 {
-            return Err("a grant is for one proxy".into());
+            return Err("a token is for one proxy".into());
         }
         let (mut g, token) = self.issue_inner(
             owner_uid,
@@ -770,12 +770,12 @@ impl Grants {
 
     /// A grant its holder may still use, from a process of its uid.
     pub(crate) fn usable(&self, token: &str, uid: u32, now_unix_ns: u64) -> Result<&Grant, String> {
-        let g = self.by_hash.get(&hash(token)).ok_or("no such grant")?;
+        let g = self.by_hash.get(&hash(token)).ok_or("no such token")?;
         if g.revoked || now_unix_ns >= g.expires_unix_ns {
-            return Err("the grant is revoked or expired".into());
+            return Err("the token is revoked or expired".into());
         }
         if uid != g.holder_uid.unwrap_or(g.owner_uid) {
-            return Err("the grant is another user's".into());
+            return Err("the token is another user's".into());
         }
         Ok(g)
     }
@@ -824,29 +824,29 @@ mod tests {
         let other = Proxy { pid: 43, start: 7 };
         assert_eq!(
             ok(&g, other, 1000, 'x', NOW),
-            Err("the grant is for another terminal")
+            Err("the token is for another terminal")
         );
         // The same pid, reused by a later process.
         let reused = Proxy { pid: 42, start: 8 };
         assert_eq!(
             ok(&g, reused, 1000, 'x', NOW),
-            Err("the grant is for another terminal")
+            Err("the token is for another terminal")
         );
         assert_eq!(
             ok(&g, P, 1001, 'x', NOW),
-            Err("the grant is another user's")
+            Err("the token is another user's")
         );
         assert_eq!(
             ok(&g, P, 1000, 'w', NOW),
-            Err("the grant does not hold that bit")
+            Err("the token does not hold that bit")
         );
         assert_eq!(
             g.check("nope", 'x', P, 1000, NOW).err(),
-            Some("no such grant")
+            Some("no such token")
         );
         assert_eq!(
             ok(&g, P, 1000, 'x', grant.expires_unix_ns),
-            Err("the grant has expired")
+            Err("the token has expired")
         );
     }
 
@@ -854,11 +854,11 @@ mod tests {
     fn a_revoked_grant_stops_checking_and_only_its_owner_or_root_revokes() {
         let mut g = Grants::default();
         let (grant, token) = issue(&mut g, "a", "x").expect("issue");
-        assert_eq!(g.revoke(grant.id, 1001).err(), Some("not your grant"));
+        assert_eq!(g.revoke(grant.id, 1001).err(), Some("not your token"));
         assert!(g.revoke(grant.id, 1000).expect("revoke").revoked);
         assert_eq!(
             g.check(&token, 'x', P, 1000, NOW).err(),
-            Some("the grant was revoked")
+            Some("the token was revoked")
         );
         let (other, _) = issue(&mut g, "b", "x").expect("issue");
         assert!(g.revoke(other.id, 0).is_ok(), "root may");
@@ -882,7 +882,7 @@ mod tests {
         let error = grants
             .attenuate(&child_token, 1000, "below-cycle", "x", 10, NOW)
             .expect_err("cyclic ancestry cannot narrow again");
-        assert!(error.starts_with("grants narrow at most "));
+        assert!(error.starts_with("tokens narrow at most "));
         assert_eq!(grants.descendants(parent.id), [child.id]);
     }
 
