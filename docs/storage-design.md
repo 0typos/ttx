@@ -1,7 +1,10 @@
 # Storage design: cold format and delta history
 
-Status: direction agreed 2026-11-25. Nothing below is built yet. The roadmap
-steps are ordered so each is useful alone.
+Status: the owner approved the staged roadmap on 2026-11-25; the refinements
+below (hints, star baselines, the owner boundary) were proposed after the
+measurements and are not separately confirmed. Nothing is built yet. The
+roadmap steps are ordered so each is useful alone, and each names the end
+state it leads to (decision 44 in [Discovery](../DISCOVERY.md)).
 
 ## What ttx owns
 
@@ -22,8 +25,13 @@ hint never changes what is stored, only how it is encoded.
 - Retention stays per kind and per segment, and eviction frees bytes.
 - Encoding is rebuildable layout: changing hints, or a better baseline,
   re-encodes in the background. Reads never wait on it.
-- Deltas never cross an owner (uid). Provenance stays unambiguous, and one
-  user's delete never rewrites another's history.
+- Deltas never cross an owner (uid), so one user's delete never rewrites
+  another's history. Within an owner, a baseline may come from another hint
+  or entity (same command, similar output): the encoding never carries
+  provenance. Where an output came from is read from its own record and
+  hints, never from its baseline. The owner raised that baselines shared
+  across entities could blur provenance; this rule keeps the storage gain
+  without that.
 
 ## Measured 2026-11-25
 
@@ -98,8 +106,15 @@ delta = zstd 19 `--patch-from` the baseline:
      with its dependents.
   4. Tabular output (paths, sizes, times; `ls`, `ps`, `find -printf`) may
      be split into columns before the delta.
-- **Rehoming:** a background pass may move an output onto a better
-  baseline when hints change or a better candidate appears.
+- **Rehoming:** a continuous background pass may move outputs, and
+  baselines themselves, onto a better baseline when hints change, a better
+  candidate appears, or the history reads more clearly for the long term.
+  Rehoming a baseline re-encodes its dependents against the new one, so a
+  read stays one decode, unless a measured case justifies a depth of two.
+- **Divergence tracking:** the catalog records, for each output, its
+  baseline, delta size, stored-alone size and time. It can show when a
+  series drifts from its baseline, when a new baseline was split off, and
+  whether each split saved space.
 - **Raw export:** any output can be materialized as an independent file on
   request. Each output's alone-size is recorded, so the saving is always
   reportable.
@@ -124,6 +139,7 @@ delta = zstd 19 `--patch-from` the baseline:
 | 5 | Delta history for pipe output: candidates, trial encode, star baselines, synchronous re-encode on delete | step 1 |
 | 6 | Column split for tabular output; delta history for terminal command output | step 5 measured |
 | 7 | Background rehoming and similarity candidates (MinHash/LSH) | step 5 measured |
+| 8 | In-memory view cache keyed by object, view and deletion generation; measure hit rate and miss cost before any disk spill | step 5 |
 
 Dropped unless new measurements say otherwise: store-wide content-defined
 chunking, collapsing the two copies of a managed shell, a disk-spilling
@@ -136,3 +152,9 @@ cache, and per-pack parity.
 - Which compression level the compactor can afford under load.
 - Whether hints arrive through the daemon API (service keys with a new
   bit) or only from root.
+- The search index backend. The owner prefers a Rust-native store tuned to
+  this workload over SQLite. SQLite stays while it is only the rebuildable
+  index; revisit (Tantivy, or redb or fjall with an own inverted index) when
+  search latency, indexer lag or index size calls for it. The index is
+  already larger than the text it indexes. The fast in-memory layer with
+  opportunistic, ordered writes the owner described is the hot segment log.
