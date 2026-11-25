@@ -429,7 +429,9 @@ pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> 
     let endpoint = Endpoint::try_from("http://ttxd")?;
     if crate::relay::enabled() {
         match crate::relay::spawn(&crate::relay::Target::Daemon) {
-            Ok(crate::relay::Relay { io, sudo }) => {
+            Ok(mut relay) => {
+                relay.ready().await?;
+                let crate::relay::Relay { io, sudo } = relay;
                 crate::relay::hold(sudo);
                 // The relay is one connection: made once, never again.
                 let relay = std::sync::Mutex::new(Some(io));

@@ -80,6 +80,10 @@ pub fn enabled() -> bool {
     THROUGH_SUDO.load(Ordering::Relaxed)
 }
 
+/// What the relay writes once its connection is made: whatever sudo printed to
+/// stdout before it, such as a PAM module's "touch the authenticator", is not the connection.
+const READY: &[u8] = b"\0ttx-relay ready\0";
+
 /// A connection through sudo, and the sudo making it.
 pub struct Relay {
     /// The relay's stdout and stdin: the connection.
@@ -95,6 +99,8 @@ pub fn spawn(target: &Target) -> anyhow::Result<Relay> {
         .arg("--")
         .arg(trusted_ttx()?)
         .arg("__root-relay")
+        // An older relay refuses `--ready` rather than leave this waiting for READY.
+        .arg("--ready")
         .arg(target.word())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -107,6 +113,50 @@ pub fn spawn(target: &Target) -> anyhow::Result<Relay> {
             sudo,
         }),
         _ => anyhow::bail!("sudo's pipes were not made"),
+    }
+}
+
+impl Relay {
+    /// Wait for the relay's connection, passing what sudo prints before it, such as
+    /// a prompt to touch a key, to stderr as it comes.
+    pub async fn ready(&mut self) -> anyhow::Result<()> {
+        let why = match skip_to_ready(self.io.reader_mut(), io::stderr()).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => anyhow::anyhow!("the sudo relay made no connection"),
+            Err(error) => anyhow::anyhow!("the sudo relay made no connection: {error}"),
+        };
+        Err(failure(&mut self.sudo).await.unwrap_or(why))
+    }
+}
+
+/// Read `from` through [`READY`], copying what comes before it to `out` byte by
+/// byte; false where it never came. Only a `\0`, which no prompt has, is held back.
+async fn skip_to_ready(
+    from: &mut (impl tokio::io::AsyncRead + Unpin),
+    mut out: impl Write,
+) -> io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    // How much of READY the last bytes were; READY's first byte appears in it once.
+    let mut matched = 0;
+    loop {
+        let byte = match from.read_u8().await {
+            Ok(byte) => byte,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if byte == READY[matched] {
+            matched += 1;
+            if matched == READY.len() {
+                return Ok(true);
+            }
+            continue;
+        }
+        let _ = out.write_all(&READY[..matched]);
+        matched = usize::from(byte == READY[0]);
+        if matched == 0 {
+            let _ = out.write_all(&[byte]);
+        }
+        let _ = out.flush();
     }
 }
 
@@ -169,15 +219,16 @@ pub async fn failure(sudo: &mut Child) -> Option<anyhow::Error> {
     }
 }
 
-/// `ttx __root-relay <ttxd | dashboard-PORT>`, run by sudo: carry bytes between
-/// stdin and stdout and the target's socket, which root must hold, until either
-/// end closes.
+/// `ttx __root-relay [--ready] <ttxd | dashboard-PORT>`, run by sudo: carry bytes
+/// between stdin and stdout and the target's socket, which root must hold, until
+/// either end closes. `--ready` first writes [`READY`]; an older client asks without it.
 pub fn child(args: &[String]) -> anyhow::Result<()> {
-    let target = match args {
-        [word] => Target::parse(word),
-        _ => None,
-    }
-    .context("usage: ttx __root-relay ttxd | dashboard-PORT")?;
+    let (ready, target) = match args {
+        [word] => (false, Target::parse(word)),
+        [flag, word] if flag == "--ready" => (true, Target::parse(word)),
+        _ => (false, None),
+    };
+    let target = target.context("usage: ttx __root-relay [--ready] ttxd | dashboard-PORT")?;
     let path = target.path();
     let socket =
         UnixStream::connect(&path).with_context(|| format!("connect to {}", path.display()))?;
@@ -189,7 +240,12 @@ pub fn child(args: &[String]) -> anyhow::Result<()> {
         "{} is not root's ttx socket",
         path.display()
     );
-    relay(socket, io::stdin(), io::stdout())?;
+    let mut stdout = io::stdout();
+    if ready {
+        stdout.write_all(READY)?;
+        stdout.flush()?;
+    }
+    relay(socket, io::stdin(), stdout)?;
     Ok(())
 }
 
@@ -280,6 +336,24 @@ mod tests {
         assert_eq!(output, b"answer to question");
     }
 
+    #[tokio::test]
+    async fn a_prompt_sudo_prints_is_shown_and_not_taken_for_the_connection() {
+        let mut stream = &b"Please touch the FIDO authenticator.\n\0ttx-relay ready\0PRI *"[..];
+        let mut shown = Vec::new();
+        assert!(skip_to_ready(&mut stream, &mut shown).await.unwrap());
+        assert_eq!(shown, b"Please touch the FIDO authenticator.\n");
+        assert_eq!(stream, b"PRI *");
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_never_connects_is_not_waited_on_past_its_end() {
+        let mut refused = &b"Sorry, try again.\n\0ttx\0\0ttx-relay"[..];
+        let mut shown = Vec::new();
+        assert!(!skip_to_ready(&mut refused, &mut shown).await.unwrap());
+        // A marker's start that did not finish is shown, not swallowed.
+        assert_eq!(shown, b"Sorry, try again.\n\0ttx\0");
+    }
+
     #[test]
     fn only_the_daemon_and_a_dashboard_are_relayed_to() {
         assert_eq!(Target::parse("ttxd"), Some(Target::Daemon));
@@ -300,7 +374,12 @@ mod tests {
         ] {
             assert_eq!(Target::parse(word), None, "{word:?}");
         }
-        for args in [&[][..], &["ttxd".to_owned(), "extra".to_owned()]] {
+        for args in [
+            &[][..],
+            &["ttxd".to_owned(), "extra".to_owned()],
+            &["--ready".to_owned()],
+            &["--other".to_owned(), "ttxd".to_owned()],
+        ] {
             let refused = child(args).unwrap_err().to_string();
             assert!(refused.contains("usage"), "{refused}");
         }

@@ -427,6 +427,7 @@ pub async fn mint(port: Option<u16>, grant: &Grant) -> anyhow::Result<Minted> {
     if crate::relay::wanted() {
         // No time limit while the user answers sudo; the relay asks root's socket alone.
         let mut relay = crate::relay::spawn(&crate::relay::Target::Dashboard(port))?;
+        relay.ready().await?;
         return match ask(&mut relay.io, grant, port).await {
             Ok(minted) => Ok(minted),
             // Not an I/O error, which `main` would take for a closed stdout and hide.

@@ -78,7 +78,11 @@ impl Cli {
 }
 
 /// `-h` prints what `--help` and `ttx help` do: the whole help, not a summary of it.
+/// The daemon's children, which take no help flag, keep none: their arguments are data.
 fn long_help(cmd: clap::Command) -> clap::Command {
+    if cmd.is_disable_help_flag_set() {
+        return cmd;
+    }
     cmd.disable_help_flag(true)
         .arg(
             clap::Arg::new("help")
@@ -639,6 +643,9 @@ mod tests {
             help_word(&Cli::grouped(), &mut args);
             assert_eq!(args.last().unwrap(), "help", "{line:?}");
         }
+        // A child's arguments are data, `--help` among them.
+        let relay = Cli::grouped().try_get_matches_from(["ttx", "__root-relay", "--help"]);
+        assert!(relay.is_ok(), "{relay:?}");
     }
 
     #[test]
