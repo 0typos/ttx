@@ -1060,14 +1060,18 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
     // A row just hidden is inside a closed fold: the fold's heading takes the keyboard instead.
     (again?.checkVisibility() ? again : again?.closest("details")?.querySelector("summary"))?.focus({ preventScroll: true });
   };
-  more.onclick = () => rowMenu(more, [
+  // What can be done to this session: listed by its menu, and done at once by the same keys
+  // while the keyboard is on its row.
+  const actions = () => [
     ...(live ? [] : [
       [marked ? "Remove highlight" : "Highlight", "h", after(() => mark(id, HIGHLIGHT))],
       [hasTag(id, HIDE) ? "Show again" : "Hide", "x", after(() => mark(id, HIDE))],
     ]),
     [labelOf(id) ? "Change the label" : "Give it a label", "l", () => nameSession(row, id)],
     button.hasAttribute("data-followed") ? ["Stop following", "-", after(() => open(true))] : ["Follow", "+", after(() => open(true))],
-  ]);
+  ];
+  more.onclick = () => rowMenu(more, actions());
+  row.act = pressed => actions().find(([, key]) => key === pressed)?.[2];
   row.append(button, add, more);
   return row;
 }
@@ -3570,12 +3574,18 @@ byId("tags-file").onchange = async event => {
 // The keyboard stays on the row. Held or pressed fast, only the session come to rest on is
 // opened: each one opened asks the daemon for its commands.
 let stepping = null;
+// The cabinet's sessions in the order listed, those in view only; and where among them the
+// keyboard is: on a row or one of its buttons, else at the session selected.
+const stepRows = () => [...document.querySelectorAll("#sessions .session-row, #recordings .session-row, #quiet .session-row")].filter(row => row.checkVisibility());
+function stepAt(rows) {
+  const focused = rows.indexOf(document.activeElement.closest?.("#drawer li")?.querySelector(".session-row"));
+  return focused >= 0 ? focused : rows.findIndex(row => row.hasAttribute("aria-current"));
+}
 function stepSession(by) {
   if (!byId("drawer").hasAttribute("data-open")) return setDrawer(true);
-  const rows = [...document.querySelectorAll("#sessions .session-row, #recordings .session-row, #quiet .session-row")].filter(row => row.checkVisibility());
+  const rows = stepRows();
   if (!rows.length) return;
-  const focused = rows.indexOf(document.activeElement);
-  const at = focused >= 0 ? focused : rows.findIndex(row => row.hasAttribute("aria-current"));
+  const at = stepAt(rows);
   const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))];
   next.focus({ preventScroll: true });
   next.scrollIntoView({ block: "nearest" });
@@ -3600,6 +3610,23 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "?") {
     event.preventDefault();
     return byId("help").open ? byId("help").close() : byId("help").showModal();
+  }
+  // A row's actions by their keys, without opening its menu: highlight, hide, label, follow, stop.
+  // They act on the row the keyboard is on, else on the session selected. The keyboard then
+  // rests on the row now in that place, so a list can be gone down marking as it goes.
+  if (["h", "x", "l", "+", "-"].includes(event.key) && document.body.dataset.view === "session-list" && open) {
+    const rows = stepRows();
+    const at = stepAt(rows);
+    const act = rows[at]?.closest("li").act?.(event.key);
+    if (act) {
+      event.preventDefault();
+      act();
+      if (event.key !== "l") {
+        const left = stepRows();
+        left[Math.min(at, left.length - 1)]?.focus({ preventScroll: true });
+      }
+      return;
+    }
   }
   // Go between the session picked in the cabinet and those followed.
   if (event.key === "f" && document.body.dataset.view === "session-list") {
