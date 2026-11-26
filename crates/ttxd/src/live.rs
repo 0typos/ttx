@@ -848,7 +848,7 @@ pub(crate) fn lifetime_ended(pid: u32, start: u64) -> io::Result<bool> {
 }
 
 /// Extract the start time following the parenthesized process name.
-fn start_ticks_in(stat: &str) -> Option<u64> {
+pub(crate) fn start_ticks_in(stat: &str) -> Option<u64> {
     let rest = stat.get(stat.rfind(')')? + 2..)?;
     rest.split_whitespace().nth(19)?.parse().ok()
 }

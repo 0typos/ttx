@@ -51,7 +51,36 @@ const VEOF: u8 = 0x04;
 /// the exit status to leave with. A name (`ttx shell --name`) is the
 /// session's, unique among the user's running ones, and its recording's label.
 pub fn run(command: &[String], name: Option<&str>) -> anyhow::Result<i32> {
+    close_inherited_masters();
     run_as(command, false, name, None)
+}
+
+/// Close every pty master this process inherited: holding one, a fixed proxy (a `ttx` of
+/// the user's) would be followed out as that terminal's, and vouch for what any process
+/// writes into it (decision 57). The detached proxy keeps nothing it was not handed.
+fn close_inherited_masters() {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let fds: Vec<RawFd> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|&fd| fd > 2)
+        .collect();
+    for fd in fds.into_iter().filter(|&fd| is_master(fd)) {
+        // SAFETY: an inherited descriptor nothing in this process owns yet.
+        unsafe { libc::close(fd) };
+    }
+}
+
+/// Whether `fd` is a pty master: opened through a `ptmx` (character device 5:2).
+fn is_master(fd: RawFd) -> bool {
+    // SAFETY: stat is plain data, valid all zeroes.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat writes one stat; an fd that is not open fails.
+    (unsafe { libc::fstat(fd, &raw mut st) }) == 0
+        && st.st_mode & libc::S_IFMT == libc::S_IFCHR
+        && st.st_rdev == libc::makedev(5, 2)
 }
 
 /// A detachable session's proxy (see `detach`): run as its own process with no terminal,
@@ -258,8 +287,11 @@ fn run_as(
         eofs_owed: 0,
         control,
         last_keyboard: false,
-        typed_at: None,
-        attested_job: None,
+        typed: Typed {
+            me: crate::detach::start_ticks(i64::from(std::process::id()))
+                .map(|start| (std::process::id(), start)),
+            ..Typed::default()
+        },
         paused: false,
         resume_output: ResumeOutput::default(),
         session,
@@ -389,6 +421,91 @@ pub(crate) fn exit_code(status: i32) -> i32 {
     }
 }
 
+/// A process: its pid and start (clock ticks since boot).
+type Pin = (u32, u64);
+
+/// Who typed what the proxy vouches for: this process's own stdin or an attached
+/// writer, by [`Pin`], for the daemon to check who holds that terminal (decision 57).
+#[derive(Debug, Default)]
+struct Typed {
+    /// This process: the keyboard when it reads its own stdin.
+    me: Option<Pin>,
+    /// Behind the most recent keyboard input, whatever the foreground.
+    last: Option<Pin>,
+    /// When the last return was typed to the shell, in boot ns, and behind it.
+    at: Option<u64>,
+    from: Option<Pin>,
+    /// Prior strict proof for an interactive job after it receives a return: the job,
+    /// its start, and the `from` of the command that started it.
+    job: Option<(u32, u64, Option<Pin>)>,
+    /// Since the last return: who typed every keyboard byte (`Some(writer)`), or more
+    /// than one writer did (`Some(None)`); None while nothing was typed. Kept across a
+    /// change of writer: what one left on the line is not the next one's to submit.
+    line: Option<Option<Pin>>,
+}
+
+impl Typed {
+    /// Keyboard input `data` from `client` (None for this process's stdin); `ret` is
+    /// now, in boot ns, when it submits a line, and `shell` whether the shell holds the
+    /// foreground `fg`. Only a return to the shell dates a typed command: a return
+    /// typed to a running program must not vouch for what that program starts next,
+    /// nor one from another writer for a job typed by the first, nor one ending a line
+    /// another writer typed into. Whether this return vouches for its line.
+    fn keys(
+        &mut self,
+        client: Option<Pin>,
+        data: &[u8],
+        ret: Option<u64>,
+        fg: i32,
+        shell: bool,
+    ) -> bool {
+        let from = client.or(self.me);
+        self.last = from;
+        let one = self.line.is_none_or(|by| by == from);
+        self.line = match data.iter().rposition(|&b| b == b'\r' || b == b'\n') {
+            Some(end) if end + 1 == data.len() => None,
+            Some(_) => Some(from),
+            None => Some(if one { from } else { None }),
+        };
+        let Some(now) = ret else { return false };
+        if !one {
+            (self.at, self.from, self.job) = (None, None, None);
+            return false;
+        }
+        if shell {
+            self.at = Some(now);
+            self.from = from;
+            self.job = None;
+        } else {
+            self.at = None;
+            if self
+                .job
+                .is_some_and(|(pid, _, by)| i64::from(pid) != i64::from(fg) || by != from)
+            {
+                self.job = None;
+            }
+        }
+        true
+    }
+
+    /// Input that is not this keyboard's, or another writer took the keys: nothing
+    /// typed before vouches for anything after.
+    fn forget(&mut self) {
+        *self = Typed {
+            me: self.me,
+            line: self.line,
+            ..Typed::default()
+        };
+    }
+}
+
+/// A [`Pin`] answered over the control socket, or no answer.
+fn pin_answer(pin: Option<Pin>) -> Vec<u8> {
+    pin.map_or_else(Vec::new, |(pid, start)| {
+        [&pid.to_le_bytes()[..], &start.to_le_bytes()].concat()
+    })
+}
+
 struct Relay {
     /// A private terminal's first process, the one this proxy vouches for,
     /// once.
@@ -415,10 +532,8 @@ struct Relay {
     control: Option<Control>,
     /// The most recent input came from the keyboard (not the queue).
     last_keyboard: bool,
-    /// When the last return was typed, in boot ns.
-    typed_at: Option<u64>,
-    /// Prior strict proof for an interactive job after it receives a return.
-    attested_job: Option<(u32, u64)>,
+    /// What was typed when, and at whose terminal.
+    typed: Typed,
     /// Untracked by the daemon: bytes are relayed but not recorded.
     paused: bool,
     resume_output: ResumeOutput,
@@ -622,7 +737,7 @@ impl Relay {
                         self.eofs_owed = 4;
                     }
                     Ok(n) => {
-                        self.admit(&buf[..n]);
+                        self.admit(&buf[..n], None);
                     }
                 }
             }
@@ -691,20 +806,31 @@ impl Relay {
         let Some(c) = self.control.take() else { return };
         // Keys the daemon sends are typed by the queue, and kept in the recording.
         c.take_input(self.input_refusal());
-        c.serve(|op, arg| match op {
+        c.serve_with(|op, arg| match op {
             control::ATTEST if self.bootstrap == Some(arg) => {
                 self.bootstrap = None;
-                true
+                vec![1]
             }
             control::ATTEST => {
                 // SAFETY: tcgetpgrp on the master reports the slave's foreground.
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };
-                self.last_keyboard && control::in_group(arg, fg)
+                vec![u8::from(self.last_keyboard && control::in_group(arg, fg))]
             }
             control::ATTEST_STRICT => {
                 // SAFETY: as above.
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };
-                self.strict_attestation(arg, fg)
+                vec![u8::from(self.strict_attestation(arg, fg).is_some())]
+            }
+            control::KEYBOARD => {
+                // SAFETY: as above.
+                let fg = unsafe { libc::tcgetpgrp(self.master()) };
+                pin_answer(self.strict_attestation(arg, fg).flatten())
+            }
+            control::INPUT_FROM => {
+                // SAFETY: as above.
+                let fg = unsafe { libc::tcgetpgrp(self.master()) };
+                let leads = i64::from(arg) == i64::from(fg) && control::in_group(arg, fg);
+                pin_answer(self.typed.last.filter(|_| leads && self.last_keyboard))
             }
             control::PAUSE | control::RESUME => {
                 let pause = op == control::PAUSE;
@@ -725,9 +851,9 @@ impl Relay {
                         }
                     }
                 }
-                true
+                vec![1]
             }
-            _ => false,
+            _ => vec![0],
         });
         // Input the daemon vouches for joins the queue, under the queue's own rules.
         // A pause served in this pass refuses what was taken just ahead of it.
@@ -902,8 +1028,7 @@ impl Relay {
         let len = u32::try_from(inj.bytes.len()).unwrap_or(u32::MAX);
         self.pending.extend_from_slice(&inj.bytes);
         self.last_keyboard = false;
-        self.typed_at = None;
-        self.attested_job = None;
+        self.typed.forget();
         // Raw keys can sit on the line for the human's return to submit:
         // that return attests nothing until the line has run.
         if inj.raw {
@@ -924,8 +1049,9 @@ impl Relay {
     }
 
     /// Queue keyboard bytes for the slave and record their counts, or one
-    /// marker for a whole no-echo prompt.
-    fn admit(&mut self, data: &[u8]) {
+    /// marker for a whole no-echo prompt. `client` is the attached writer they came
+    /// from (pid, start ticks); None for this process's own stdin.
+    fn admit(&mut self, data: &[u8], client: Option<(u32, u64)>) {
         // Attestable once a line is submitted from the keyboard: replies
         // the outer terminal sends (focus reports, DA, colours) carry no
         // return, so a program cannot provoke one to pass as typing.
@@ -936,26 +1062,16 @@ impl Relay {
         {
             self.raw_taint = None;
         }
-        if self.raw_taint.is_none() && data.iter().any(|&b| b == b'\r' || b == b'\n') {
-            self.last_keyboard = true;
-            // Only a return submitted to the shell itself (it holds the
-            // foreground, decision 25b) dates a typed command: a return
-            // typed to a running program must not vouch for what that
-            // program starts next.
-            // SAFETY: tcgetpgrp on the master reports the foreground.
-            let fg = unsafe { libc::tcgetpgrp(self.master()) };
-            if u32::try_from(fg).ok() == Some(self.shell_pgrp) {
-                self.typed_at = Some(control::boot_ns());
-                self.attested_job = None;
-            } else {
-                self.typed_at = None;
-                if self
-                    .attested_job
-                    .is_some_and(|(pid, _)| i64::from(pid) != i64::from(fg))
-                {
-                    self.attested_job = None;
-                }
-            }
+        let submits = self.raw_taint.is_none() && data.iter().any(|&b| b == b'\r' || b == b'\n');
+        // SAFETY: tcgetpgrp on the master reports the foreground.
+        let fg = unsafe { libc::tcgetpgrp(self.master()) };
+        // The shell holding the foreground is decision 25b's.
+        let shell = u32::try_from(fg).ok() == Some(self.shell_pgrp);
+        let vouched = self
+            .typed
+            .keys(client, data, submits.then(control::boot_ns), fg, shell);
+        if submits {
+            self.last_keyboard = vouched;
         }
         self.line.keys();
         self.note_state();
@@ -1006,6 +1122,12 @@ impl Relay {
                     redraw,
                 } => {
                     let role = if standing.writer { "writer" } else { "viewer" };
+                    // Another writer has the keys: what the last one typed vouches for
+                    // nothing it types.
+                    if standing.writer {
+                        self.last_keyboard = false;
+                        self.typed.forget();
+                    }
                     let vouch = if standing.writer && !standing.keyboard {
                         ", not the owner's keyboard"
                     } else {
@@ -1043,12 +1165,15 @@ impl Relay {
                 }
                 crate::detach::Event::Input {
                     client,
+                    from,
                     uid,
                     keyboard,
                     bytes,
                 } => {
-                    if keyboard {
-                        self.admit(&bytes);
+                    // A writer the proxy could not pin names no keyboard: its keys are
+                    // typed as another writer's are, attesting nothing.
+                    if keyboard && from.is_some() {
+                        self.admit(&bytes, from);
                     } else if let Some(why) = foreign_keys_refused(self.input_refusal()) {
                         // Typed for someone else, as `ttx send` is, and refused as it is:
                         // while untracked, keys that are not the owner's go unrecorded.
@@ -1101,8 +1226,7 @@ impl Relay {
         // SAFETY: getuid cannot fail.
         let owner = uid == unsafe { libc::getuid() };
         self.last_keyboard = false;
-        self.typed_at = None;
-        self.attested_job = None;
+        self.typed.forget();
         self.raw_taint = Some(self.line.executed());
         // Typing all the same: the queue waits for it to go quiet.
         self.line.keys();
@@ -1136,23 +1260,23 @@ impl Relay {
     }
 
     /// An interactive job keeps its own prior proof without vouching for any next job.
-    fn strict_attestation(&mut self, pid: u32, fg: i32) -> bool {
+    /// The keyboard the proof rests on (where the command's return came from), or None
+    /// for no proof.
+    fn strict_attestation(&mut self, pid: u32, fg: i32) -> Option<Option<Pin>> {
         if !self.last_keyboard {
-            return false;
+            return None;
         }
         let foreground_leader = i64::from(pid) == i64::from(fg) && pid != self.shell_pgrp;
         if let Some(started) =
-            control::typed_command_started(pid, fg, self.shell_pgrp, self.typed_at)
+            control::typed_command_started(pid, fg, self.shell_pgrp, self.typed.at)
         {
             if foreground_leader {
-                self.attested_job = Some((pid, started));
+                self.typed.job = Some((pid, started, self.typed.from));
             }
-            return true;
+            return Some(self.typed.from);
         }
-        foreground_leader
-            && self.attested_job.is_some_and(|(job, start)| {
-                pid == job && control::stat_of(pid) == Some((self.shell_pgrp, fg, start))
-            })
+        let (job, start, from) = self.typed.job.filter(|_| foreground_leader)?;
+        (pid == job && control::stat_of(pid) == Some((self.shell_pgrp, fg, start))).then_some(from)
     }
 
     /// Record the slave's line flags and size when either changed.
@@ -1216,6 +1340,83 @@ fn master_empty(master: RawFd) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn a_pty_master_is_told_from_its_slave_and_other_files() {
+        let (master, slave) = openpty(None, &DEFAULT_SIZE).expect("openpty");
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(is_master(master.as_raw_fd()));
+        assert!(!is_master(slave.as_raw_fd()));
+        assert!(!is_master(null.as_raw_fd()));
+    }
+
+    #[test]
+    fn a_job_typed_by_one_writer_is_not_vouched_for_by_another() {
+        const SHELL: i32 = 100;
+        const JOB: i32 = 200;
+        let (a, b) = ((40, 4), (41, 5));
+        let mut t = Typed {
+            me: Some((1, 1)),
+            ..Typed::default()
+        };
+        // Writer a types a command at the shell: it is dated, and a's.
+        t.keys(Some(a), b"ls\r", Some(7), SHELL, true);
+        assert_eq!((t.at, t.from, t.last), (Some(7), Some(a), Some(a)));
+        t.job = Some((200, 9, t.from));
+        // a answers the job's prompt: the job keeps its proof.
+        t.keys(Some(a), b"y\r", Some(8), JOB, false);
+        assert!(t.job.is_some() && t.at.is_none());
+        // b's keys without a return are the most recent input, whatever the foreground.
+        t.keys(Some(b), b"n", None, JOB, false);
+        assert_eq!(t.last, Some(b));
+        assert!(t.job.is_some());
+        // b's return to the job ends a's proof for it.
+        t.keys(Some(b), b"\r", Some(9), JOB, false);
+        assert_eq!(t.job, None);
+        // The proxy's own stdin is itself.
+        t.keys(None, b"ls\r", Some(10), SHELL, true);
+        assert_eq!((t.from, t.last), (Some((1, 1)), Some((1, 1))));
+    }
+
+    #[test]
+    fn a_writer_taking_the_keys_leaves_nothing_vouched_for() {
+        let mut t = Typed {
+            me: Some((1, 1)),
+            ..Typed::default()
+        };
+        t.keys(Some((40, 4)), b"ls\r", Some(7), 100, true);
+        t.job = Some((200, 9, t.from));
+        t.forget();
+        assert_eq!((t.at, t.from, t.last, t.job), (None, None, None, None));
+        assert_eq!(t.me, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_line_another_writer_typed_is_not_vouched_for_by_the_next_writers_return() {
+        const SHELL: i32 = 100;
+        let (script, kitty) = (Some((40, 4)), Some((41, 5)));
+        let mut t = Typed::default();
+        // script's writer types a command and lets go of the keys; kitty's takes them.
+        assert!(!t.keys(script, b"ttx token issue x", None, SHELL, true));
+        t.forget();
+        assert!(!t.keys(kitty, b"\r", Some(7), SHELL, true));
+        assert_eq!((t.at, t.from), (None, None));
+        // The same, with the line left behind after a return in one write.
+        assert!(t.keys(script, b"\rttx token issue x", Some(8), SHELL, true));
+        assert!(!t.keys(kitty, b"\r", Some(9), SHELL, true));
+        // A line kitty's writer typed alone is its own again.
+        assert!(t.keys(kitty, b"ls\r", Some(10), SHELL, true));
+        assert_eq!((t.at, t.from), (Some(10), kitty));
+    }
+
+    #[test]
+    fn a_pin_is_answered_as_pid_then_start_or_not_at_all() {
+        assert_eq!(
+            pin_answer(Some((0x0102_0304, 5))),
+            [4, 3, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert!(pin_answer(None).is_empty());
+    }
 
     #[test]
     fn keys_not_the_owners_are_refused_whenever_queued_keys_would_be() {

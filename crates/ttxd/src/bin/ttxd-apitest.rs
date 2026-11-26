@@ -16,6 +16,9 @@ mod health;
 #[path = "../indexer.rs"]
 mod indexer;
 #[allow(dead_code)]
+#[path = "../keyboard.rs"]
+mod keyboard;
+#[allow(dead_code)]
 #[path = "../keys.rs"]
 mod keys;
 #[allow(dead_code)]

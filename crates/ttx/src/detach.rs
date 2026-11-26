@@ -19,10 +19,13 @@
 //! proxy itself verified that it is the session's owner (SO_PEERCRED), runs the proxy's
 //! own executable (as the daemon's `typed_by_hand` asks of a caller), and sent, over
 //! SCM_RIGHTS, a terminal that is its controlling terminal and not the session's own pty.
-//! Nothing the client says about itself is believed. Root may attach to anyone's session
-//! and, holding CAP_SYS_ADMIN (as `ttx send` asks), type; what root types is recorded as
-//! root's, with its bytes, as `ttx send`'s keys are, and never vouches for the owner.
-//! Viewers never type.
+//! Nothing the client says about itself is believed. The proxy names that writer to the
+//! daemon (`KEYBOARD`, `INPUT_FROM`), which checks, as root, what holds the writer's
+//! terminal (decision 57): a writer in `script`'s pty is no keyboard however it looks
+//! from here. Root may
+//! attach to anyone's session and, holding CAP_SYS_ADMIN (as `ttx send` asks), type; what
+//! root types is recorded as root's, with its bytes, as `ttx send`'s keys are, and never
+//! vouches for the owner. Viewers never type.
 //!
 //! The wire: frames of a kind byte, a little-endian u32 length, and the payload. The
 //! client's first frame is its hello, sent with its terminal descriptor when it may vouch.
@@ -307,6 +310,11 @@ struct Stat {
     start: u64,
 }
 
+/// When `pid` started, in clock ticks since boot.
+pub(crate) fn start_ticks(pid: i64) -> Option<u64> {
+    proc_stat(pid).map(|s| s.start)
+}
+
 fn proc_stat(pid: i64) -> Option<Stat> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let f: Vec<&str> = stat
@@ -564,6 +572,8 @@ pub(crate) enum Event {
     Input {
         /// The client, for [`Clients::notify_one`].
         client: u64,
+        /// Its process (pid, start ticks), as pinned when it connected.
+        from: Option<(u32, u64)>,
         uid: u32,
         keyboard: bool,
         bytes: Vec<u8>,
@@ -816,6 +826,9 @@ impl Clients {
                 (None, _) => self.conns[i].gone = true,
                 (Some(s), INPUT) if s.writer => self.events.push(Event::Input {
                     client: self.conns[i].id,
+                    from: u32::try_from(self.conns[i].pid)
+                        .ok()
+                        .zip(self.conns[i].pin.start),
                     uid: self.conns[i].uid,
                     keyboard: s.keyboard,
                     bytes: payload,

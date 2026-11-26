@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Ask the `ttx` proxy `pid` over its control socket; `None` when nobody
 /// answers in time or the answer is not from that process. The name is
@@ -18,6 +18,17 @@ pub fn ask(pid: u32, op: u8, arg: u32) -> Option<bool> {
     Some(answer[0] == 1)
 }
 
+/// A process the proxy `pid` names (`KEYBOARD`, `INPUT_FROM` about `arg`): its pid and
+/// start ticks, or None when the proxy gives no such answer.
+pub fn pin(pid: u32, op: u8, arg: u32) -> Option<(u32, u64)> {
+    let answer = request::<12>(pid, op, arg)?;
+    let (keys, start) = answer.split_at(4);
+    Some((
+        u32::from_le_bytes(keys.try_into().ok()?),
+        u64::from_le_bytes(start.try_into().ok()?),
+    ))
+}
+
 /// Read the recording id from the authenticated proxy.
 pub fn recording_id(pid: u32, op: u8) -> Option<ttx_id::Id> {
     request(pid, op, 0).map(ttx_id::Id::from_bytes)
@@ -30,28 +41,17 @@ pub fn session_info(pid: u32) -> Option<(ttx_id::Id, bool, Vec<String>)> {
     let mut s = open_verified(pid)?;
     s.write_all(&[ttx_api::proxy::SESSION_INFO, 0, 0, 0, 0])
         .ok()?;
-    // One deadline for the whole answer: a scan asks every proxy in turn,
-    // and one that trickles must not hold it up.
-    let deadline = std::time::Instant::now() + Duration::from_millis(300);
-    let fill = |buffer: &mut [u8]| {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let left = deadline.checked_duration_since(std::time::Instant::now())?;
-            s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
-                .ok()?;
-            filled += receive(&s, pid, &mut buffer[filled..])?;
-        }
-        Some(())
-    };
+    // A scan asks every proxy in turn: one that trickles must not hold it up.
+    let deadline = answer_deadline();
     let mut head = [0u8; 19];
-    fill(&mut head)?;
+    fill(&s, pid, &mut head, deadline)?;
     let len = usize::from(u16::from_le_bytes([head[17], head[18]]));
     // Eight groups of 32 and their commas.
     if len > 512 {
         return None;
     }
     let mut groups = vec![0u8; len];
-    fill(&mut groups)?;
+    fill(&s, pid, &mut groups, deadline)?;
     let groups = std::str::from_utf8(&groups)
         .ok()?
         .split(',')
@@ -70,7 +70,7 @@ pub fn history_lease(pid: u32) -> Option<(ttx_id::Id, UnixStream)> {
         .write_all(&[ttx_api::proxy::LEASE_HISTORY, 0, 0, 0, 0])
         .ok()?;
     let mut id = [0; 16];
-    fill(&socket, pid, &mut id)?;
+    fill(&socket, pid, &mut id, answer_deadline())?;
     socket.set_nonblocking(true).ok()?;
     Some((ttx_id::Id::from_bytes(id), socket))
 }
@@ -81,7 +81,7 @@ pub fn watch_output(pid: u32) -> Option<UnixStream> {
     let op = ttx_api::proxy::WATCH_OUTPUT;
     socket.write_all(&[op, 0, 0, 0, 0]).ok()?;
     let mut ready = [0u8; 1];
-    fill(&socket, pid, &mut ready)?;
+    fill(&socket, pid, &mut ready, answer_deadline())?;
     if ready != [1] {
         return None;
     }
@@ -101,28 +101,16 @@ pub fn inject(pid: u32, submit: &[u8], wait: Duration) -> Option<Vec<u8>> {
         .write_all(&u32::try_from(submit.len()).ok()?.to_le_bytes())
         .ok()?;
     socket.write_all(submit).ok()?;
-    // One deadline for the whole answer, however slowly it comes.
-    let deadline = std::time::Instant::now() + wait + Duration::from_secs(2);
-    let fill = |buffer: &mut [u8]| {
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let left = deadline.checked_duration_since(std::time::Instant::now())?;
-            socket
-                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
-                .ok()?;
-            filled += receive(&socket, pid, &mut buffer[filled..])?;
-        }
-        Some(())
-    };
+    let deadline = Instant::now() + wait + Duration::from_secs(2);
     let mut len = [0u8; 4];
-    fill(&mut len)?;
+    fill(&socket, pid, &mut len, deadline)?;
     let len = u32::from_le_bytes(len) as usize;
     // A reply is a flag and a sentence.
     if len > 4096 {
         return None;
     }
     let mut reply = vec![0u8; len];
-    fill(&mut reply)?;
+    fill(&socket, pid, &mut reply, deadline)?;
     Some(reply)
 }
 
@@ -133,14 +121,24 @@ fn request<const N: usize>(pid: u32, op: u8, arg: u32) -> Option<[u8; N]> {
     req[1..].copy_from_slice(&arg.to_le_bytes());
     s.write_all(&req).ok()?;
     let mut answer = [0u8; N];
-    fill(&s, pid, &mut answer)?;
+    // A check asks a proxy at every hop: one that trickles must not hold it up.
+    fill(&s, pid, &mut answer, answer_deadline())?;
     Some(answer)
 }
 
-/// Fill `buffer` with bytes `pid` itself sent.
-fn fill(socket: &UnixStream, pid: u32, buffer: &mut [u8]) -> Option<()> {
+/// When a short answer must be complete by, however slowly it comes.
+fn answer_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(300)
+}
+
+/// Fill `buffer` with bytes `pid` itself sent, by `deadline` for the whole of it.
+fn fill(socket: &UnixStream, pid: u32, buffer: &mut [u8], deadline: Instant) -> Option<()> {
     let mut filled = 0;
     while filled < buffer.len() {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        socket
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok()?;
         filled += receive(socket, pid, &mut buffer[filled..])?;
     }
     Some(())
@@ -289,7 +287,7 @@ mod tests {
         // What this process sent is taken as its own, and as nobody else's.
         theirs.write_all(b"yes").expect("write");
         let mut answer = [0u8; 3];
-        assert_eq!(fill(&ours, me, &mut answer), Some(()));
+        assert_eq!(fill(&ours, me, &mut answer, answer_deadline()), Some(()));
         assert_eq!(&answer, b"yes");
         theirs.write_all(b"y").expect("write");
         assert_eq!(receive(&ours, me + 1, &mut answer), None);
@@ -310,5 +308,9 @@ mod tests {
         // SAFETY: waits for the child just made.
         unsafe { libc::waitpid(child, &raw mut status, 0) };
         assert_eq!(receive(&ours, me, &mut answer), None);
+
+        // An answer that has not all come by its deadline is none.
+        theirs.write_all(b"ye").expect("write");
+        assert_eq!(fill(&ours, me, &mut answer, answer_deadline()), None);
     }
 }

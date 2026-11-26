@@ -162,6 +162,8 @@ struct File {
     #[serde(default)]
     indexer: IndexerFile,
     #[serde(default)]
+    attestation: AttestationFile,
+    #[serde(default)]
     retention: RetentionFile,
     #[serde(default)]
     rules: Vec<RuleFile>,
@@ -173,6 +175,13 @@ struct File {
 struct IndexerFile {
     path: Option<PathBuf>,
     enabled: Option<bool>,
+}
+
+/// The file's `[attestation]` table.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttestationFile {
+    terminals: Option<Vec<String>>,
 }
 
 /// The file's `[retention]` table.
@@ -266,6 +275,8 @@ pub struct Options {
     pub data_dir: PathBuf,
     pub pin_dir: Option<PathBuf>,
     pub relay_commands: Vec<String>,
+    /// What may hold the outer side of a keyboard typed by hand, by executable file name.
+    pub terminals: Vec<String>,
     /// The `ttx` binary whose `__indexd` indexes the store, if any.
     pub indexer: Option<PathBuf>,
     /// Retention's limits before a saved policy.
@@ -333,6 +344,19 @@ impl Options {
                     .map_err(|why| anyhow::anyhow!("rules[{i}] in {shown}: {why}"))
             })
             .collect::<anyhow::Result<Vec<Rule>>>()?;
+        if let Some(bad) = file
+            .attestation
+            .terminals
+            .iter()
+            .flatten()
+            .find(|t| t.is_empty() || t.contains('/') || *t == "ttx")
+        {
+            // A listed ttx would pass any ttx, another user's or another build, as a
+            // terminal, where the check follows the caller's own out to theirs.
+            anyhow::bail!(
+                "attestation.terminals in {shown}: {bad:?} is not a terminal's executable file name"
+            );
+        }
         if file.retention.output_max.is_some_and(|max| max < 2) {
             anyhow::bail!("retention.output_max in {shown}: expected a size of at least 2 bytes");
         }
@@ -428,6 +452,13 @@ impl Options {
                 live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
                 file.relay_commands,
                 relay_commands,
+            ),
+            terminals: pick(
+                s,
+                "attestation.terminals",
+                crate::keyboard::default_terminals(),
+                file.attestation.terminals,
+                None,
             ),
             indexer: pick(
                 s,
@@ -540,11 +571,16 @@ pub(crate) struct Setting {
 }
 
 /// The file's tables in the order they are written, each with what it is for.
-const TABLES: [(&str, &str); 6] = [
+const TABLES: [(&str, &str); 7] = [
     ("", ""),
     (
         "indexer",
         "The indexer derives text and commands from the store and answers searches.",
+    ),
+    (
+        "attestation",
+        "What counts as typed by hand: `ttx token issue`, keys, deletion and the other \
+         commands a user may run without a token only when typed at their own `ttx shell`.",
     ),
     (
         "retention",
@@ -623,6 +659,28 @@ pub(crate) const SETTINGS: &[Setting] = &[
         flag: "--no-indexer",
         doc: "false runs no indexer: no derived text, no search. It cannot be set with path.",
         example: Some("false"),
+    },
+    Setting {
+        key: "attestation.terminals",
+        takes: "a list of executable file names",
+        flag: "",
+        doc: "The programs that may hold the outer side (the pty master) of the terminal a \
+              `ttx shell` reads its keyboard from, by the file name of the executable the \
+              kernel runs (as /proc/<pid>/exe shows it, never a process's own name), of a \
+              file that, with its directory, is root's, written by no one else and on no \
+              FUSE mount, run in the host's user and mount namespaces. A `ttx` proxy of the \
+              same user whose own keyboard passes counts too, for a nested `ttx shell` or an \
+              attach client. A command typed at a terminal anything else holds (script, \
+              expect, an unlisted emulator) is refused as not typed by hand. This stops \
+              naive automation, not a deliberate program of the same uid: a listed program \
+              that runs code it is given (kitty +runpy, a terminal's own scripting, a library \
+              in LD_PRELOAD), a listed multiplexer's remote control, ssh to localhost, or a \
+              same-uid process that takes a copy of a terminal's master where Yama's \
+              ptrace_scope is 0 still looks typed. Another \
+              uid or a container is the boundary. List only programs that write only what a \
+              person types. The multiplexers (tmux, screen, zellij) are not listed unless \
+              named here: their remote control types as naively as script does.",
+        example: None,
     },
     Setting {
         key: "retention.raw_cap",
@@ -906,6 +964,11 @@ impl Options {
             Some(binary) => row("indexer.path", "indexer", path(binary)),
             None => row("indexer.enabled", "indexer", false.into()),
         }
+        row(
+            "attestation.terminals",
+            "attestation.terminals",
+            self.terminals.clone().into(),
+        );
         row(RAW_CAP_KEY, RAW_CAP_KEY, show_size(policy.raw_cap));
         row(TEXT_CAP_KEY, TEXT_CAP_KEY, show_size(policy.text_cap));
         for (key, n) in [
@@ -1138,6 +1201,8 @@ mod tests {
             relay_commands = ["tmux"]
             [indexer]
             path = "/opt/ttx"
+            [attestation]
+            terminals = ["foot", "sshd-session"]
             [retention]
             raw_cap = "10G"
             text_cap = 1000
@@ -1162,6 +1227,22 @@ mod tests {
         assert_eq!((opts.level, opts.allow_input), (Level::Pipes, true));
         assert_eq!(opts.relay_commands, ["tmux"]);
         assert_eq!(opts.indexer.as_deref(), Some(Path::new("/opt/ttx")));
+        assert_eq!(opts.terminals, ["foot", "sshd-session"]);
+        assert!(
+            parse(&[], "[attestation]\nterminals = [\"/usr/bin/kitty\"]\n").is_err(),
+            "a path is not a file name"
+        );
+        assert!(
+            parse(&[], "[attestation]\nterminals = [\"ttx\"]\n").is_err(),
+            "ttx is followed out, never listed"
+        );
+        assert!(
+            parse(&[], "")
+                .expect("defaults")
+                .terminals
+                .contains(&"ptyxis".to_owned()),
+            "the defaults name common terminals"
+        );
         assert_eq!((opts.output_cap, opts.output_max), (512 << 20, 4 << 10));
         assert_eq!(
             opts.retention,
@@ -1216,6 +1297,7 @@ mod tests {
             )
         );
         assert_eq!(example.relay_commands, defaults.relay_commands);
+        assert_eq!(example.terminals, defaults.terminals);
         assert_eq!(
             (example.output_cap, example.output_max),
             (defaults.output_cap, defaults.output_max)
@@ -1280,6 +1362,7 @@ mod tests {
                 ("level", _) => "\"pipes\"",
                 ("allow_input", _) => "true",
                 ("relay_commands", _) => "[\"tmux\"]",
+                ("attestation.terminals", _) => "[\"kitty\"]",
                 ("retention.output_max", _) => "\"4K\"",
                 _ => "\"/srv/x\"",
             };

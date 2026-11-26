@@ -12,6 +12,10 @@
 //!   proxy stops or resumes its own spool and marks the change in it.
 //! - `o 0`: subscribe to framed live output after a positive reply.
 //! - `k 0`: input the daemon vouches for, handed to the submission queue.
+//! - `w <pid>`: `s`, answered with the process whose terminal the command
+//!   was typed at; `f <pid>`: where this terminal's input comes from now,
+//!   while `pid` leads its foreground. Both are for the daemon to check who
+//!   holds that terminal (decision 57), and closed unanswered on a no.
 //! - `g 0`: the session's recording id, whether an agent owns it, and the
 //!   groups it was started in, for service keys.
 //! - `q <flags>`: `ttx shell stop`, the one request served to others: the
@@ -27,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, PAUSE, RESUME, name};
+pub use ttx_api::proxy::{ATTEST, ATTEST_STRICT, INPUT_FROM, KEYBOARD, PAUSE, RESUME, name};
 
 pub struct Control {
     listener: UnixListener,
@@ -88,6 +92,12 @@ impl Control {
 
     /// Answer every waiting request with `answer(op, arg)`.
     pub fn serve(&self, mut answer: impl FnMut(u8, u32) -> bool) {
+        self.serve_with(|op, arg| vec![u8::from(answer(op, arg))]);
+    }
+
+    /// [`Control::serve`], for answers longer than a yes or no: the bytes `answer`
+    /// gives, and none (the connection closed) for an empty answer.
+    pub fn serve_with(&self, mut answer: impl FnMut(u8, u32) -> Vec<u8>) {
         while let Ok((mut s, _)) = self.listener.accept() {
             let daemon = from_daemon(&s);
             if !(daemon || may_hang_up(&s))
@@ -177,8 +187,7 @@ impl Control {
                 continue;
             }
             let arg = u32::from_le_bytes([req[1], req[2], req[3], req[4]]);
-            let yes = answer(req[0], arg);
-            let _ = s.write_all(&[u8::from(yes)]);
+            let _ = s.write_all(&answer(req[0], arg));
         }
     }
 

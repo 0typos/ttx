@@ -15,6 +15,7 @@ mod delete;
 mod grants;
 mod health;
 mod indexer;
+mod keyboard;
 mod keys;
 mod labels;
 mod live;
@@ -77,6 +78,19 @@ fn main() -> anyhow::Result<()> {
     if let Some(annotated) = opts.print_only {
         print!("{}", opts.print(annotated));
         return Ok(());
+    }
+    let ttx = opts.indexer.clone().or_else(indexer::default_binary);
+    // A listed ttx passes any user's copy of it as a terminal (config refuses `ttx` itself).
+    if let Some(name) = ttx
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .filter(|&n| opts.terminals.iter().any(|t| t == n))
+    {
+        anyhow::bail!(
+            "attestation.terminals: {name:?} is the daemon's ttx binary, not a terminal's \
+             executable file name"
+        );
     }
     let mut daemon = start(opts)?;
     while !STOP.load(Ordering::SeqCst) {
@@ -210,6 +224,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             &health,
         )?;
     }
+    keyboard::set_terminals(opts.terminals);
+    keyboard::set_ttx(opts.indexer.clone().or_else(indexer::default_binary));
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
     // Root's rules are in the kernel's table before freshly loaded programs attach.

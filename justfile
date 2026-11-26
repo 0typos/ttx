@@ -65,8 +65,11 @@ root-smoke:
     chmod 0710 "$run"
     export TTX_SOCKET="$run/ttxd.sock"
     unset TTX_SPOOL TTX_TOKEN
+    # tmux is listed by choice (no multiplexer is by default), for the listed-terminal case.
+    sudo install -d -m 0755 -o root -g root "$run/etc"
+    printf '[attestation]\nterminals = ["tmux"]\n' | sudo tee "$run/etc/ttxd.toml" >/dev/null
     sudo sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$run/ttxd.pid" \
-        env TTX_SOCKET="$TTX_SOCKET" "$bin/ttxd" --data-dir "$run/store" \
+        env TTX_SOCKET="$TTX_SOCKET" "$bin/ttxd" --config "$run/etc/ttxd.toml" --data-dir "$run/store" \
         --no-pin --level pipes --raw-cap 64M >"$run/ttxd.log" 2>&1 &
     daemon=$!
     trap 'sudo kill -TERM "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; echo "log: $run/ttxd.log"' EXIT
@@ -119,6 +122,28 @@ root-smoke:
     check "indexer's / is read-only" "sudo awk '\$5==\"/\" {print \$6}' /proc/$pid/mountinfo | grep -E '(^|,)ro(,|$)'"
     check "indexer has a separate network namespace" "net=\$(sudo readlink /proc/$pid/ns/net) && [ -n \"\$net\" ] && [ \"\$net\" != \"\$(readlink /proc/self/ns/net)\" ]"
     check "ttx private refuses without a controlling tty" "! setsid --wait '$bin/ttx' private true </dev/null"
+    # A ttx shell in a pty that script holds: what is typed there is not typed by hand.
+    { sleep 2; echo "'$bin/ttx' token issue smoke-script"; sleep 3; echo exit; } |
+        SHELL=/bin/sh timeout --kill-after=2s 20s script -qfc "'$bin/ttx' shell --fixed" /dev/null \
+        >"$run/script-typed.txt" 2>&1 || true
+    check "a token typed into script's terminal is refused, naming script" \
+        "grep -qF 'held by script' '$run/script-typed.txt'"
+    # The same in a listed terminal (tmux, listed above; its send-keys is the documented residual),
+    # directly and through a nested ttx shell: issued.
+    if command -v tmux >/dev/null; then
+        tm() { tmux -L "ttx-smoke-$$" "$@"; }
+        tm new-session -d -x 120 -y 30 "env SHELL=/bin/sh '$bin/ttx' shell --fixed" || true
+        typed() { tm send-keys -l "$1" || true; tm send-keys Enter || true; sleep 3; }
+        sleep 2
+        typed "'$bin/ttx' token issue smoke-tmux >'$run/tmux-token.txt' 2>&1; echo \$? >'$run/tmux-token.rc'"
+        typed "'$bin/ttx' shell --fixed"
+        typed "'$bin/ttx' token issue smoke-nested >'$run/nested-token.txt' 2>&1; echo \$? >'$run/nested-token.rc'"
+        tm kill-server 2>/dev/null || true
+        check "a token typed in tmux is issued" "grep -qx 0 '$run/tmux-token.rc'"
+        check "a token typed in a nested ttx shell in tmux is issued" "grep -qx 0 '$run/nested-token.rc'"
+    else
+        echo "SKIP tmux is not installed: no listed-terminal case"
+    fi
     echo "waiting 70 s for an index pass"
     sleep 70
     check "root index finds the observed text" "sudo '$bin/ttx' search --db '$run/store/index/index.sqlite' SMOKE-OBSERVED-42 | grep SMOKE"

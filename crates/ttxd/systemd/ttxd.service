@@ -44,7 +44,8 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # Startup reads the host's boot ID, process table and legacy spool paths.
 # The indexer creates its own mount, network and IPC namespaces.
 RestrictNamespaces=mnt net ipc
-SystemCallFilter=@system-service @mount bpf perf_event_open unshare
+# pidfd_getfd: typed-by-hand checks which devpts a terminal's master is of (decision 57).
+SystemCallFilter=@system-service @mount bpf perf_event_open unshare pidfd_getfd
 # Capture loads BPF and reads other users' process and spool metadata.
 # The indexer needs SYS_ADMIN for its mounts and SETPCAP to drop capabilities.
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETPCAP

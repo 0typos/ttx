@@ -432,6 +432,22 @@ pub mod proxy {
     /// after the last return typed there? (An agent the human started, and
     /// its children, are not.)
     pub const ATTEST_STRICT: u8 = b's';
+    /// [`ATTEST_STRICT`], answered with the keyboard the attested command
+    /// was typed at instead of a yes: the process whose terminal its
+    /// return came from (the proxy itself when it reads its own stdin, or
+    /// a detachable session's attached writer), for the daemon to check
+    /// who holds that terminal's outer side (decision 57). A little-endian
+    /// u32 pid and u64 start (clock ticks since boot, as `/proc/<pid>/stat`
+    /// has it). A proxy that does not attest `arg` strictly, or that
+    /// predates this request, closes the connection without that answer.
+    pub const KEYBOARD: u8 = b'w';
+    /// Where the proxy's input comes from now, asked of a `ttx` proxy that
+    /// holds the terminal another proxy reads (decision 57): when the
+    /// process `arg` leads the owned terminal's foreground group and the
+    /// last submitted line came from the keyboard, the process the most
+    /// recent keyboard input came from, as [`KEYBOARD`] answers it.
+    /// Otherwise, or from a proxy that predates it, no answer.
+    pub const INPUT_FROM: u8 = b'f';
     /// Stop recording (answer 1 once stopped). The argument is 0 for
     /// untrack, 1 for pause, or [`PRIVATE_INTERVAL`] for a private subshell.
     pub const PAUSE: u8 = b'p';

@@ -133,6 +133,197 @@ A sudoers rule that lets someone run `ttx __root-relay ttxd` as root gives
 them root's connection to the daemon, which types into any terminal: it is
 as good as full root. Grant it only to those who could have root anyway.
 
+### Commands typed by hand
+
+Some commands a user runs without a token only when typed by hand at their
+own `ttx shell`: `ttx token issue` and `revoke`, `ttx key create`, `add`,
+`extend`, `revoke` and the decisions on key requests, `ttx shell group add`,
+`ttx store delete` and `prune`, `search --store`, store command listings,
+watches and export, `ttx capture mute`, labelling a recording after it
+started, and preempting a lock. The shell's proxy attests that the command
+was typed at its keyboard, as a command of the shell's own (not something an
+agent started), and in the same answer names that keyboard: itself, or the
+attach client whose return started the command in a detachable session.
+The daemon then checks where that keyboard is: whatever holds the outer
+side (the pty master) of the terminal it reads its keys from writes
+everything the proxy takes as typed. The daemon, as root, finds every
+process holding that master and accepts the command only when each is:
+
+- a program root lists in `ttxd.toml` (`[attestation] terminals`), matched
+  by the file name of the executable the kernel runs (`/proc/<pid>/exe`,
+  never the name a process gives itself), of a file that, with its
+  directory, is root's, written by no one else and on no mount marked
+  `nosuid` (as every mount a user can make is: FUSE, a user namespace's,
+  and udisks's, which mounts a user's own disk image of root-owned files)
+  nor a FUSE one; or
+- a `ttx` proxy of the same user, running the daemon's configured `ttx`
+  binary (as the command and its own proxy must: any user can run a
+  program named `ttx`), whose foreground
+  the keyboard leads and whose own input passes the same check (a nested
+  `ttx shell`, or the session a nested shell runs in). That proxy is asked
+  where its input comes from now: itself, or the attach client that typed
+  its most recent keys, whatever the foreground. An attach client that
+  takes the keys leaves nothing typed before it vouched for, and a line
+  another writer typed into is not vouched for by the next writer's
+  return. A proxy's answer is held to what the daemon can see: one that
+  reads a terminal of its own must name itself, and a detachable
+  session's proxy must name a client whose unix socket is connected to
+  it. The check follows at most eight terminals out.
+
+Every process on the way (the command, its shell, each proxy and client,
+each holder) must run in the host's user and mount namespaces, where a user
+cannot mount a copy of `script` over a listed terminal's file or make a
+devpts of their own, and the keyboard's terminal must be one of the host's
+`/dev/pts`: a terminal of another devpts numbers its terminals as the
+host's does. A master is found by its `tty-index` (opened through a
+`ptmx`: a terminal whose master was opened under another name is held by
+nothing the daemon sees, and refused), and told to be of the host's devpts
+by opening its peer (`pidfd_getfd`, which the unit's `SystemCallFilter`
+lists: install the current `ttxd.service` with the binaries; a daemon
+whose filter lacks it, or under Yama `ptrace_scope` 3, cannot tell
+instances apart and refuses a terminal whose number a container's terminal
+shares. Under such a filter the daemon tries the call once in a child,
+which the filter kills without a core dump). The search reads every
+process's descriptors for masters of the terminal's number, once for each
+terminal followed, for at most two seconds (longer, and it counts as
+incomplete), so it runs once at a time on the host, and a user
+whose search just ended waits as long as it took before the next: a
+command that finds it busy is refused with "busy searching terminals, try
+again". Asking whether an attach client's socket is connected to its
+session counts as such a search: it reads at most 1,024 descriptors of
+each, asks the kernel about at most 16 of the client's sockets, one by one,
+and takes at most half a second (longer, and the client counts as not
+connected). A holder of another user is named only as "another user's
+process".
+
+The default list is kitty, ghostty, foot, alacritty, wezterm-gui,
+gnome-terminal-server, kgx (GNOME Console), konsole, xterm, ptyxis and
+ptyxis-agent, tilix, urxvt and urxvtd, st, sshd and sshd-session (OpenSSH),
+and mosh-server. The multiplexers tmux, screen and zellij are not on it:
+wherever one is installed, `tmux new -d 'ttx shell --fixed'` and
+`tmux send-keys` type as naively as `script` does, so list one only by
+choice. Setting the key replaces the list:
+
+```toml
+[attestation]
+terminals = ["kitty", "sshd-session", "tmux"]
+```
+
+Terminator is a Python program: its executable is Python's, so it cannot be
+listed (listing python would admit every Python program), and commands typed
+in it are refused. So are those typed in a terminal installed in a home
+directory or run from a Flatpak or another sandbox. A listed terminal whose
+file is not root's is refused as such (root installs the terminals it lists):
+
+```text
+not typed at a listed terminal: the terminal is held by wezterm-gui (pid 812), whose program file is not root's (root installs the terminals it lists)
+```
+
+A virtual console (tty1 to tty63) counts as typed on Linux 6.7 or later:
+the kernel itself holds it. Before 6.7 any process with the console open
+may paste into its input (`TIOCLINUX`), so it does not. A serial line does
+not either: its input is whatever is on its other end. The keyboard's
+terminal must be its controlling terminal, and the keyboard must lead its
+foreground: a program reading a terminal it does not control stops nothing
+else reading it, so the keys it reads may be another program's.
+Anything else holding the terminal (`script`, `expect`, a terminal not on
+the list) is refused:
+
+```text
+not typed at a listed terminal: the terminal is held by script (pid 4242); root lists terminals in ttxd.toml [attestation] terminals (tokens are issued by `ttx` typed at the terminal)
+```
+
+A command is also refused, as "the keyboard could not be confirmed", when a
+debugger is attached (`TracerPid` in `/proc/<pid>/status`) to it, its
+shell, a proxy or client on the way, or a holder, when one of them has
+ended or runs in another namespace, when the daemon could not read every
+process's descriptors (a holder it cannot see would pass), and on a kernel that cannot pin the
+calling process (no `SO_PEERPIDFD`, before Linux 6.5), where a pid alone
+could name another process. The debugger check is of that moment: a tracer
+that attached and detached before is not seen. While
+`dev.tty.legacy_tiocsti` is 1, which lets any program push input into its
+own terminal, nothing counts as typed by hand. A `ttx shell` started before
+an upgrade of `ttx` cannot answer for a nested shell: the refusal says so,
+and a new `ttx shell` can. A command watch asks every proxy on the way
+again before each page and notice, and searches the terminals again
+whenever one names another keyboard.
+
+What this does not stop: it stops naive automation (`script`, `expect`, a
+pty opened by an unlisted program), not a deliberate program of the same
+uid. Each of these still looks typed:
+
+- a process that drives a real, listed terminal emulator: through its
+  remote-control socket, or through the display. Under X11 any client may
+  type into any window, so `xdotool type` or XTEST reaches every listed
+  terminal already open; a `/dev/uinput` the user may open (udev `uaccess`
+  rules, such as Steam's for controllers) types as a keyboard into
+  whatever has focus, under X11 or Wayland;
+- a listed program that runs code it is given or reads configuration the
+  user may write: `kitty +runpy` opens a pty in kitty's own executable, and
+  wezterm runs the user's Lua;
+- a pty master inherited across `exec` into a listed program that keeps
+  descriptors it was not given for (a fixed `ttx shell` closes the masters
+  it inherits);
+- `ssh -tt localhost` (the user may add their own key to
+  `authorized_keys`), or a `mosh-server` the user starts;
+- a listed multiplexer's remote control (`tmux send-keys`, `screen -X stuff`,
+  `zellij action write-chars`);
+- any dynamically linked listed terminal started with code of the user's
+  loaded into it: `LD_PRELOAD=x.so foot -e ttx shell --fixed`, or a GTK
+  module (`GTK_MODULES`) or GIO module the user points it at. The daemon
+  judges the executable file, not what the process has loaded. The same
+  holds of a `ttx` on the way: from inside a real `ttx shell`,
+  `LD_PRELOAD=x.so ttx shell` made its foreground leader fakes its own
+  keyboard input, and the outer shell, whose last line was typed, vouches
+  for it. Outside a real `ttx shell` such a proxy is refused: it may name
+  only itself, or a client connected to it;
+- under Yama `ptrace_scope` 0 (Fedora's default) or without Yama, a process
+  of the same uid may take a copy of the descriptor of a real terminal's
+  master (`pidfd_getfd`), write a command into it and close the copy before
+  the daemon looks, or keep it where the daemon's search, reading
+  `/proc/<pid>/fd`, does not see it (a thread with a descriptor table of its
+  own, a message in flight, an `io_uring` registered file). Any copy hidden
+  so works once a listed program also holds the master, and adds nothing
+  beyond the inheritance above. Nothing is traced, so no `TracerPid` shows it.
+  `kernel.yama.ptrace_scope = 1` or higher stops this for a program the
+  terminal started (it may then trace only its own descendants), but not
+  for one that started the terminal: `kitty -e ttx shell --fixed` or
+  `foot` run by an agent's program leaves that program the terminal's
+  ancestor, free to copy its master. The daemon does not refuse under 0,
+  since that would refuse every command on such a host;
+- a Nix or Guix multi-user store: the build daemon makes the user's builds
+  root-owned files in root-owned directories, so a user can build a program
+  named `kitty` that passes as root's. On such a host, a listed name proves
+  nothing about the program.
+
+Another user can make your commands refused, not pass: a process holding a
+master of the same number in a devpts of its own, whose descriptor changes
+or ends just as the daemon looks, is counted as a holder of your terminal
+(one the daemon cannot tell apart is never passed over). So can a user
+whose disk image, FUSE mount or socket keeps the daemon's copy of such a
+descriptor from closing: while such a close is outstanding the daemon
+copies none, and every terminal whose number a container's shares is
+refused until the daemon restarts or that user ends what holds the close. So can a user who holds
+more than four copies of a master of each number in devpts instances of
+their own (that process is counted as a holder, unchecked, of every
+user's terminal of those numbers: one process covers them all), holds one
+in more than 1,024 processes, or holds so many descriptors that the search
+outlasts its two seconds (the search counts as incomplete), or holds so
+many unix sockets that asking the kernel about an attach client's
+outlasts its half second (every attach client then counts as not
+connected). Each of these reaches every user on the host, not only the
+terminals of one.
+
+A program of the same uid can do anything you can; the boundary for an
+agent is another uid or a container, which reaches no `ttx shell` of yours.
+Listing a terminal tells the daemon that whatever it writes is your
+keyboard, and none on the default list is safe from the above: list only
+the terminals in use, and only programs that write only what a person
+types.
+
+`ttx private` and pausing a recording ask the proxy to attest strictly
+without this check: a `ttx shell` in `script` can stop its own recording.
+
 ### Choose what is recorded
 
 `ttx capture level` says what the daemon records, and `sudo ttx capture level <level>`
@@ -697,12 +888,13 @@ the shell's pty and records it whether or not a terminal is attached, so:
   process that connected (pinned by its pidfd, start time and executable, no
   exec since, no debugger attached), sent each read itself, runs the same `ttx`
   executable as the proxy (after an upgrade, start a new session), and is on a
-  terminal no other `ttx shell` owns. From a terminal a human's `ttx shell`
-  owns, `ttx attach` types but not as your keyboard (the daemon could not ask
-  that shell's proxy to vouch for it). What is typed without counting as your
-  keyboard is counted, never kept; while the session is paused or untracked
-  it is refused, as `ttx send`'s keys are. Root may
-  watch anyone's session, and with CAP_SYS_ADMIN type into it: root's keys
+  terminal no other `ttx shell` owns; the daemon then also requires that
+  terminal to be held by one root lists (see Commands typed by hand). From a
+  terminal a human's `ttx shell` owns, `ttx attach` types but not as your
+  keyboard (the daemon could not ask that shell's proxy to vouch for it). What
+  is typed without counting as your keyboard is counted, never kept; while the
+  session is paused or untracked it is refused, as `ttx send`'s keys are. Root
+  may watch anyone's session, and with CAP_SYS_ADMIN type into it: root's keys
   are recorded with their bytes as root's (as `ttx send` records), never as
   the owner's keyboard, and a line they touch vouches for nothing until it
   has run.

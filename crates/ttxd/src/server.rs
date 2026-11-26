@@ -382,6 +382,9 @@ struct CommandWatchAccess {
     binary: PathBuf,
     data: PathBuf,
     request: WatchCommandsRequest,
+    /// The hops of decision 57's last pass for this caller: each recheck asks them again,
+    /// and searches the terminals again only when one names another keyboard.
+    keyboard: crate::keyboard::Passed,
 }
 
 impl CommandWatchAccess {
@@ -401,6 +404,7 @@ impl CommandWatchAccess {
                 self.pid,
                 &self.peer,
                 "command changes are watched",
+                &self.keyboard,
             ),
         }
     }
@@ -1887,7 +1891,14 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         self.run_history(uid, move |binary, data| {
-            let scope = owner_history_scope(&live, uid, pid, &peer, "the store is searched")?;
+            let scope = owner_history_scope(
+                &live,
+                uid,
+                pid,
+                &peer,
+                "the store is searched",
+                &Default::default(),
+            )?;
             search_child(
                 binary,
                 data,
@@ -1942,7 +1953,14 @@ impl Ttxd for Service {
                     let (uid, id) = grant_recording(&grants, token, uid, binary)?;
                     HistoryScope::OwnedRecording { uid, id }
                 }
-                None => owner_history_scope(&live, uid, pid, &peer, "store commands are listed")?,
+                None => owner_history_scope(
+                    &live,
+                    uid,
+                    pid,
+                    &peer,
+                    "store commands are listed",
+                    &Default::default(),
+                )?,
             };
             let reply = commands_child(binary, data, scope, &req, &labels)?;
             if let Some(token) = &req.token {
@@ -1994,6 +2012,7 @@ impl Ttxd for Service {
                 binary,
                 data,
                 request,
+                keyboard: crate::keyboard::Passed::default(),
             }),
             _slot: slot,
             cursor,
@@ -2704,7 +2723,14 @@ impl Ttxd for Service {
                         .and_then(|proxy| proxy_recording(proxy, uid, &binary, RECORDING_ID).ok())
                         == Some(id));
             if uid != 0 && !at_launch {
-                let scope = owner_history_scope(&live, uid, pid, &peer, "recordings are labelled")?;
+                let scope = owner_history_scope(
+                    &live,
+                    uid,
+                    pid,
+                    &peer,
+                    "recordings are labelled",
+                    &Default::default(),
+                )?;
                 if !scope.keys(&data).is_some_and(|keys| keys.contains(&name)) {
                     return Err(Status::permission_denied("not a recording of yours"));
                 }
@@ -3601,9 +3627,7 @@ impl PeerPin {
 
 /// The file `pid` is running, by device and inode.
 fn program_of(pid: u32) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
-    Some((exe.dev(), exe.ino()))
+    crate::keyboard::exe_id(pid)
 }
 
 /// How firmly the request's caller is held.
@@ -3916,18 +3940,20 @@ fn private_spool_status(error: std::io::Error) -> Status {
     }
 }
 
-/// History with no grant is available to root and an attested keyboard owner.
+/// History with no grant is available to root and an attested keyboard owner. `passed`
+/// keeps a caller asked again and again ([`typed_by_hand_checked`]).
 fn owner_history_scope(
     live: &SharedLive,
     uid: u32,
     pid: u32,
     peer: &PeerPin,
     action: &str,
+    passed: &crate::keyboard::Passed,
 ) -> Result<HistoryScope, Status> {
     if uid == 0 {
         return Ok(HistoryScope::All);
     }
-    typed_by_hand(live, pid, peer, action)?;
+    typed_by_hand_checked(live, pid, peer, action, passed)?;
     Ok(HistoryScope::Owner(uid))
 }
 
@@ -4086,13 +4112,35 @@ fn issuer_of(
 /// A non-root caller's terminal proxy, and its pts, once that proxy
 /// attests strictly that the caller was typed at its keyboard as a command
 /// of the human's own (decision 19: not an agent the human started), by
-/// the same `ttx` binary the proxy runs.
+/// the same `ttx` binary the proxy runs, and that keyboard is a terminal
+/// root lists, or one reached through the user's own `ttx` proxies
+/// (decision 57, [`crate::keyboard`]).
 fn typed_by_hand(
     live: &SharedLive,
     pid: u32,
     peer: &PeerPin,
     what: &str,
 ) -> Result<(u32, i32), Status> {
+    typed_by_hand_checked(live, pid, peer, what, &Default::default())
+}
+
+/// [`typed_by_hand`], for a caller asked again and again (a command watch): `passed`
+/// keeps the hops of the last pass, and while each proxy on the way names the same
+/// keyboard the terminals are not searched again ([`crate::keyboard::unchanged`]).
+fn typed_by_hand_checked(
+    live: &SharedLive,
+    pid: u32,
+    peer: &PeerPin,
+    what: &str,
+    passed: &crate::keyboard::Passed,
+) -> Result<(u32, i32), Status> {
+    // Everything below names processes by pid: only a caller the kernel pinned is one.
+    if matches!(peer, PeerPin::Unsupported) {
+        return Err(Status::permission_denied(format!(
+            "{what} by hand only where the kernel pins the caller (SO_PEERPIDFD, Linux 6.5)"
+        )));
+    }
+    peer.require_live()?;
     let (own, index) = {
         let live = live
             .lock()
@@ -4118,11 +4166,29 @@ fn typed_by_hand(
             "this connection was opened by another program ({what} by `ttx` typed at the terminal)"
         )));
     }
-    if crate::proxyctl::ask(own, ttx_api::proxy::ATTEST_STRICT, pid) != Some(true) {
-        return Err(Status::permission_denied(
-            "your terminal's proxy does not attest that you typed this command yourself",
-        ));
+    // The proxy attests strictly, and names the keyboard, in the check's first question.
+    let p = crate::keyboard::Proc::default();
+    use std::os::unix::fs::MetadataExt;
+    // Every proxy on the way runs this file: any user can run a program named `ttx`.
+    let ttx = crate::keyboard::ttx()
+        .and_then(|binary| std::fs::metadata(binary).ok())
+        .map(|m| (m.dev(), m.ino()))
+        .ok_or_else(|| Status::unavailable("this daemon has no configured ttx proxy binary"))?;
+    let mut passed = passed
+        .lock()
+        .map_err(|_| Status::internal("keyboard cache poisoned"))?;
+    if !passed
+        .as_deref()
+        .is_some_and(|hops| crate::keyboard::unchanged(&p, ttx, hops, pid, own))
+    {
+        *passed = None;
+        let hops = crate::keyboard::check(&p, crate::keyboard::terminals(), ttx, pid, own)
+            .map_err(|why| {
+                Status::permission_denied(format!("{why} ({what} by `ttx` typed at the terminal)"))
+            })?;
+        *passed = Some(hops);
     }
+    drop(passed);
     // The proxy vouched for a pid: it is the caller's only while the caller still lives.
     peer.require_live()?;
     Ok((own, index))
@@ -4130,10 +4196,7 @@ fn typed_by_hand(
 
 /// Whether two processes run the same executable file (device and inode).
 fn same_exe(a: u32, b: u32) -> bool {
-    same_file(
-        Path::new(&format!("/proc/{a}/exe")),
-        Path::new(&format!("/proc/{b}/exe")),
-    )
+    program_of(a).is_some_and(|x| program_of(b) == Some(x))
 }
 
 /// Whether both paths refer to the same device and inode.
