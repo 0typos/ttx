@@ -618,23 +618,46 @@ async function refreshGroups() {
   renderMeta();
 }
 
-// What ttx and the viewer have added to the one open session: a quiet line under its name, and
-// the whole of it in a fold. `metaId` is the key its tags are kept under.
+// What ttx and the viewer have added to the one open session: its kind and state beside its name,
+// a line of facts and its marks and tags under it, and the whole of it in a fold. `metaId` is the
+// key its tags are kept under.
 let metaId = null;
 let metaSnapshot = "";
+let processView = "table";
+try { processView = localStorage.getItem("ttx-process-view") === "tree" ? "tree" : "table"; } catch {}
+// A running `ttx shell` is listed, once it ends, under its own key, not the daemon's copy of it.
+const keyOf = recording => activeRecording(recording)?.managed ?? recording;
 function renderMeta() {
   const one = watched.length === 1 ? watched[0].recording : null;
-  byId("session-meta").hidden = byId("about").hidden = !one;
-  // A running `ttx shell` is listed, once it ends, under its own key, not the daemon's copy of it.
-  metaId = one ? activeRecording(one)?.managed ?? one : null;
+  for (const id of ["session-meta", "about", "session-kind", "session-state", "session-facts"]) byId(id).hidden = !one;
+  metaId = one ? keyOf(one) : null;
   if (!one) return;
   const listed = recordingRows.find(item => item.recording === metaId) ?? { recording: metaId };
+  const live = activeRecording(one);
+  const run = openRuns.get(metaId);
+  const going = Boolean(live || run);
   const kind = metaId.startsWith("owned/") ? "shells" : isRun(listed) ? "pipes" : "ptys";
-  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), liveGroups, listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), Boolean(activeRecording(one))]);
+  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), liveGroups, listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), live ?? null, run ?? null, processView]);
   if (snapshot === metaSnapshot) return;
   metaSnapshot = snapshot;
+  // A run still going may not be listed with its launcher yet: the daemon's list of them has it.
+  const launched = { ...listed, launcher: listed.launcher ?? run?.launcher };
+  const launcher = isRun(listed) && (listed.launcher || run?.launcher) ? sessionKind(launched) : null;
+  label("session-kind", kind === "shells" ? "shell" : kind === "ptys" ? "pty" : originOf(launched) === "ttx exec" ? "exec" : "piped");
+  label("session-state", live ? (live.paused ? "paused" : "live") : run ? "running" : "ended");
+  byId("session-state").toggleAttribute("data-live", going);
+  // Retention is by kind: what is said of this session is its kind's rule, and where that puts it.
+  const maxAge = latest && limitOf(latest, `${kind}_max_age_secs`);
+  const due = latest && maxAge !== "0" && listed.ended_ms && !going ? dayOf(listed.ended_ms + Number(maxAge) * 1000) : null;
+  label("session-facts", [
+    isRun(listed) ? launcher && `started by ${launcher}` : live?.session ?? listed.shell,
+    live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
+    listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
+    listed.commands == null ? null : count(listed.commands, "command"),
+    listed.bytes ? size(listed.bytes) : null,
+    !latest ? null : due ? `kept until ${due}` : maxAge === "0" ? "kept while its kind has room" : `kept ${age(maxAge)} after its last write`,
+  ].filter(Boolean).join(" · "));
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
-  byId("meta-star").hidden = !hasTag(metaId, HIGHLIGHT);
   byId("meta-tags").replaceChildren(...mine.map(tag => {
     const chip = button(`${tag} ×`, () => setTags(metaId, tagsOf(metaId).filter(other => other !== tag)));
     chip.setAttribute("aria-label", `Remove the tag ${tag}`);
@@ -644,35 +667,61 @@ function renderMeta() {
   }));
   byId("tag-names").replaceChildren(...[...new Set([...tags.values()].flat())].filter(tag => tag !== HIDE && tag !== HIGHLIGHT && !mine.includes(tag)).sort()
     .map(tag => Object.assign(document.createElement("option"), { value: tag })));
+  byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
+  byId("mark-hide").setAttribute("aria-pressed", String(hasTag(metaId, HIDE)));
+  // Identity. The session's id and the key it is stored under are each copied by a click.
   label("about-label", labelOf(one) ?? "None.");
-  // The session's id and the key it is stored under, each copied by a click on it.
   for (const [id, value] of [["about-id", metaId.split("/").at(-1)], ["about-key", metaId]]) {
     delete byId(id).dataset.label;
     label(id, value);
   }
+  label("about-owner", listed.by ?? (live?.owner == null ? "Not listed." : `UID ${live.owner}`));
+  label("about-where-name", isRun(listed) ? "Launched from" : "Terminal");
+  label("about-where", isRun(listed)
+    ? (listed.terminal ? `${labelOf(listed.terminal) ?? `…${listed.terminal.split("/").at(-1).slice(-12)}`}, the terminal session its launcher was in` : "No terminal.")
+    : live ? `pts${live.tty}` : "Not kept once a session has ended.");
+  const facts = (id, rows) => byId(id).replaceChildren(...rows.filter(([, said]) => said).flatMap(([name, said]) => [
+    Object.assign(document.createElement("dt"), { textContent: name }), Object.assign(document.createElement("dd"), { textContent: said })]));
+  facts("about-lifetime", [
+    ["Started", listed.created_ms == null ? "Not listed." : clock(listed.created_ms)],
+    ["Stopped", !going && listed.ended_ms ? `${clock(listed.ended_ms)}, its last write` : null],
+    [going ? "Up" : "Ran", listed.created_ms == null ? null : going ? span(Date.now() - listed.created_ms) : listed.ended_ms > listed.created_ms ? span(listed.ended_ms - listed.created_ms) : null],
+    ["Last output", run?.last_output_ms ? clock(run.last_output_ms) : null],
+  ]);
+  // Process. The server reads pids and command lines while a session runs; ended, there is the name alone.
+  const procs = live?.procs?.length ? live.procs : run?.procs?.length ? run.procs
+    : isRun(listed) ? (launcher ? [{ role: "launcher", name: launcher, pid: Number(listed.launcher?.split(" ").find(word => /^\d+$/.test(word))) || null }] : [])
+    : listed.shell ? [{ role: "session", name: listed.shell }] : [];
+  const none = "No process is on record for this session.";
+  rowTable(byId("about-process"), "5.5rem 5rem 7rem minmax(0, 1fr)", ["Role", "Pid", "Name", "Command line"],
+    procs.map(item => ({ cells: [item.role, item.pid ?? "—", item.name ?? "—", item.command ?? (going ? "not readable" : "not recorded")] })), none);
+  // Each under the one that started it; what is in front or still going, started further down, under the first.
+  const above = item => procs.find(other => other !== item && other.pid === item.ppid) ?? (["foreground", "command"].includes(item.role) ? procs.find(other => ["session", "launcher"].includes(other.role)) : undefined);
+  const depth = (item, seen = 0) => above(item) && seen < 8 ? depth(above(item), seen + 1) + 1 : 0;
+  byId("about-tree").textContent = procs.map(item => `${depth(item) ? `${"   ".repeat(depth(item) - 1)}└─ ` : ""}${item.name ?? "?"} ${item.pid ?? ""}${item.command ? `  ${item.command}` : ""}`).join("\n") || none;
+  byId("about-process").hidden = processView !== "table";
+  byId("about-tree").hidden = processView !== "tree";
+  for (const choice of byId("process-view").children) choice.setAttribute("aria-pressed", String(choice.dataset.process === processView));
+  label("about-process-note", going ? "" : "Process ids and command lines are read while a session runs. They are not recorded once it has ended.");
   label("about-tags", mine.join(", ") || "None.");
-  byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
-  byId("mark-hide").setAttribute("aria-pressed", String(hasTag(metaId, HIDE)));
   // Groups last as long as their sessions run: a running `ttx shell` is asked for its own.
-  const running = Boolean(activeRecording(one)) && metaId.startsWith("owned/");
+  const running = Boolean(live) && metaId.startsWith("owned/");
   if (running) refreshGroups();
   // The daemon lists the groups a session has joined since it started, not those it started in.
   const joined = running ? liveGroups.find(entry => metaId === `owned/${entry.owner_uid}/${entry.session}`)?.groups ?? [] : [];
   label("about-groups", `${joined.length ? `Joined while running: ${joined.map(group => `@${group}`).join(", ")}. ` : ""}The groups a session started in, and those of a session that has ended, are not listed here.`);
-  label("about-origin", [originOf(listed), listed.by ? `by ${listed.by}` : null,
-    isRun(listed) ? listed.launcher && `launched by ${listed.launcher}` : listed.shell].filter(Boolean).join(" · "));
-  // Retention is by kind: what is said of this session is its kind's rule, and where that puts it.
-  if (!latest) return label("meta-kept", ""), label("about-retention", "Shown once the first storage report arrives.");
+  if (!latest) return label("about-retention", "Shown once the first storage report arrives."), label("about-due", "");
   const cap = limitOf(latest, `${kind}_cap_bytes`);
-  const maxAge = limitOf(latest, `${kind}_max_age_secs`);
   const used = latest[`${kind}_bytes`] ?? null;
-  const due = maxAge !== "0" && listed.ended_ms && !activeRecording(one) ? new Date(listed.ended_ms + Number(maxAge) * 1000) : null;
-  const day = due?.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  label("meta-kept", due ? `· kept until about ${day}` : "· kept while its kind has room");
   label("about-retention", `${kindNames[kind]} are kept ${maxAge === "0" ? "with no age limit" : `${age(maxAge)} after their last write`}, ${
-    cap === "0" ? "within their share of the raw target" : `or until they pass ${size(cap)}`}${used === null ? "" : ` (${size(used)} used)`}. Oldest go first.${
-    due ? ` This session is due to expire about ${day}.` : ""}`);
+    cap === "0" ? "within their share of the raw target" : `or until they pass ${size(cap)}`}${used === null ? "" : ` (${size(used)} used)`}. Oldest go first.`);
+  label("about-due", due ? `Due to expire about ${due}.` : going ? "Still running: its age counts from its last write." : "Kept while its kind has room.");
 }
+for (const choice of byId("process-view").children) choice.onclick = () => {
+  processView = choice.dataset.process;
+  try { localStorage.setItem("ttx-process-view", processView); } catch {}
+  renderMeta();
+};
 
 // One menu serves every row: its actions, under the button that opened it. Each has a key.
 function rowMenu(anchor, items) {
@@ -1045,7 +1094,8 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   button.dataset.name = title || short;
   button.title = id;
   const open = add => live ? openTerminal(id, opens, true, !add, null, add) : openSession(id, !add, null, add);
-  button.onclick = () => open(false);
+  // A click on the session already selected closes it. Not the keyboard resting on it: that has no click count.
+  button.onclick = event => event.detail && viewing === "peek" && inSet("peek", id) ? closeSessions() : open(false);
   heading.className = "session-row-title";
   heading.textContent = title || short;
   heading.title = title || id;
@@ -1763,14 +1813,18 @@ function heading() {
   // Whether there is anything to replay follows what is open.
   setReplay();
   // A session goes by its label where it has one, with its key always beside it.
-  const name = terminal => labelOf(terminal.recording) ?? labelOf(terminal.id) ?? terminal.title;
+  // A session goes by the name it was given, else by the end of its id: the part that tells ids apart.
+  const name = terminal => labelOf(terminal.recording) ?? labelOf(terminal.id) ?? `…${keyOf(terminal.recording ?? terminal.id).slice(-12)}`;
   label("terminal-detail-title", watched.length === 1 ? name(watched[0]) : count(watched.length, "session"));
   // Several are named where they are listed, in the cabinet and on the replay's tabs, not again here.
-  // A named session's id is not repeated beside its name: it is under About, to be copied, and
-  // by the button here. Named and live it still says which terminal it is; unnamed, its key.
+  // One is renamed by a click on its name; its whole id is under About, and copied by the button here.
   const [only] = watched.length === 1 ? watched : [];
   const named = only && (labelOf(only.recording) ?? labelOf(only.id));
-  label("terminal-recording", !only ? "" : !named ? only.recording : activeRecording(only.id) ?? activeRecording(only.recording) ? only.title : "");
+  const title = byId("terminal-detail-title");
+  title.toggleAttribute("data-rename", Boolean(only));
+  title.toggleAttribute("data-unnamed", Boolean(only) && !named);
+  title.title = only ? "Click to rename" : "";
+  byId("session-unnamed").hidden = !only || Boolean(named);
   byId("copy-session-id").hidden = !only;
   for (const terminal of watched) {
     const tab = replays.get(terminal.recording)?.tab;
@@ -1789,7 +1843,6 @@ function heading() {
     editLabel(false);
     label("label-status", "");
   }
-  label("close-terminal", viewing === "follow" ? (watched.length > 1 ? "Stop following all" : "Stop following") : "Close session");
   remember();
   markSession();
 }
@@ -1914,9 +1967,6 @@ function updateFollowing() {
   if (!watched.length) return;
   markSession();
   const live = watched.map(terminal => activeRecording(terminal.id)).filter(Boolean);
-  const [terminal] = watched.length === 1 ? live : [];
-  const process = terminal ? (terminal.foreground ? `Foreground process · ${terminal.foreground}` : "Waiting for foreground activity") : "";
-  if (byId("terminal-foreground").textContent !== process) label("terminal-foreground", process);
   byId("terminal-follow").toggleAttribute("data-live", live.length > 0);
   const going = watched.filter(terminal => openRuns.has(terminal.recording)).length;
   label("terminal-follow", going ? `Still running${watched.length > 1 ? `: ${going} of ${watched.length}` : ""}. Commands appear as the index updates.`
@@ -3570,7 +3620,6 @@ const editLimits = on => {
 byId("limits-edit").onclick = () => editLimits(true);
 byId("limits-cancel").onclick = () => editLimits(false);
 byId("refresh").addEventListener("click", refresh);
-byId("close-terminal").addEventListener("click", closeSessions);
 byId("notices-clear").onclick = () => clearNotices(Math.max(...notices.map(item => item.time_ms)));
 byId("notices-restore").onclick = () => clearNotices(0);
 for (const control of byId("viewing").querySelectorAll("button")) control.onclick = () => switchView(control.dataset.view);
@@ -3754,6 +3803,11 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     return setReplay({ open: event.key === "\\" && !replayDock.open });
   }
+  // Escape in the main view closes the session selected. Those followed are stopped with -.
+  if (event.key === "Escape" && sessions && viewing === "peek" && watched.length && !document.querySelector(":popover-open")) {
+    event.preventDefault();
+    return closeSessions();
+  }
   if (event.key === "/") {
     event.preventDefault();
     go("history");
@@ -3897,7 +3951,7 @@ byId("delete-form").addEventListener("submit", async event => {
 // Swap a session's label between the text it is shown as and the field it is changed in.
 function editLabel(on) {
   byId("label-form").hidden = !on;
-  byId("label-shown").hidden = on;
+  byId("terminal-detail-title").hidden = on;
   if (!on) return;
   const field = byId("session-label");
   field.value = (watched[0] && labelOf(watched[0].recording)) ?? "";
@@ -3906,10 +3960,13 @@ function editLabel(on) {
 }
 const leaveLabel = () => {
   editLabel(false);
-  byId("label-edit").focus();
+  byId("terminal-detail-title").focus();
 };
+// The name is changed where it is read, by a click on it, or by the pencil under About.
 byId("label-edit").onclick = () => editLabel(true);
-byId("label-cancel").onclick = leaveLabel;
+byId("terminal-detail-title").onclick = () => watched.length === 1 && editLabel(true);
+// Left for something else, the name goes back as it was.
+byId("session-label").onblur = () => byId("label-form").hidden || editLabel(false);
 byId("session-label").addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
   event.stopPropagation();

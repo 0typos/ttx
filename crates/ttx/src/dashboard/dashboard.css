@@ -67,7 +67,7 @@ h2 { font-size: 1.05rem; line-height: 1.25; }
 p { color: var(--muted); margin-block: .3rem; }
 p:empty { display: none; }
 .meta { color: var(--muted); font-size: .8rem; }
-code, pre, #store-path, #terminal-recording { font-family: var(--mono); }
+code, pre, #store-path { font-family: var(--mono); }
 code, .meta, dd { overflow-wrap: anywhere; }
 .page-heading { margin-block: .6rem 1.1rem; }
 
@@ -199,16 +199,29 @@ details.hidden-fold .session-row { opacity: .62; }
 .session-row > .meta { flex: 1; min-inline-size: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: end; font-size: .74rem; }
 .session-row-state { display: inline-flex; flex: none; align-items: center; gap: .4rem; }
 .session-row-state[data-live]::before, .session-row-state[data-paused]::before { content: ""; inline-size: .42rem; block-size: .42rem; border-radius: 50%; background: currentColor; }
-.session-row-state[data-live], #terminal-follow[data-live], #terminal-foreground { color: var(--cyan); }
+.session-row-state[data-live], #terminal-follow[data-live] { color: var(--cyan); }
 .session-row-state[data-paused] { color: var(--yellow); }
 
 .workspace { min-width: 0; }
 /* An open session fills the window: commands scroll in the upper two thirds above the replay. */
 #terminal-detail { display: flex; flex-direction: column; height: calc(100dvh - var(--header-offset) - 2rem); min-height: 30rem; }
-.session-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .3rem .75rem; padding-block: .35rem .6rem; }
-.session-heading h2 { font: 700 1.5rem/1.2 var(--mono); overflow-wrap: anywhere; display: inline; }
-.session-heading > div:first-child p { display: inline; margin-inline-start: .6rem; }
-#terminal-foreground { font-family: var(--mono); }
+.session-heading { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: .3rem .75rem; padding-block: .35rem .6rem; }
+.session-heading h2 { font: 700 1.5rem/1.2 var(--mono); overflow-wrap: anywhere; }
+/* A session's name, then what kind it is and whether it is alive. Unnamed, the end of its id stands in, greyed. */
+.session-top { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
+.session-top h2[data-rename] { cursor: text; }
+.session-top h2[data-unnamed] { color: var(--muted); }
+.session-top .label-form { margin: 0; }
+.session-top .label-form input { flex: none; inline-size: 18rem; font: 700 1.1rem var(--mono); }
+.chip { display: inline-flex; align-items: center; gap: .35rem; padding: 0 .5rem; border: 1px solid var(--stroke); border-radius: 1rem; font: .74rem var(--mono); color: var(--ink); white-space: nowrap; }
+.chip[hidden] { display: none; }
+.chip.dashed { border-style: dashed; color: var(--muted); }
+.chip.kind { color: var(--base); background: var(--muted); border-color: var(--muted); font-weight: 650; }
+.chip.state { color: var(--muted); }
+.chip.state::before { content: ""; inline-size: .42rem; block-size: .42rem; border-radius: 50%; border: 1px solid currentColor; }
+.chip.state[data-live] { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 50%, var(--stroke)); }
+.chip.state[data-live]::before { background: currentColor; }
+.session-facts { margin: .3rem 0 0; font: .8rem var(--mono); color: var(--muted); }
 #terminal-follow, #session-placeholder .session-heading p { grid-column: 1 / -1; margin: 0; }
 #older-terminal, #older-history { margin-top: .85rem; }
 
@@ -364,8 +377,7 @@ summary { cursor: pointer; }
   .account button { min-height: 1.9rem; padding: .2rem .45rem; font-size: .8rem; }
   .options { grid-template-columns: 1fr; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
-  #close-terminal { justify-self: start; }
-  .session-heading > div:first-child p { display: block; margin-inline-start: 0; }
+  .about-two { grid-template-columns: minmax(0, 1fr); }
   .command-head { flex-wrap: wrap; }
   .command-name { flex-basis: 100%; }
   .command-meta { margin-inline-start: auto; }
@@ -384,7 +396,6 @@ label:has(> .sort) { font-size: .76rem; color: var(--muted); }
 .follow[aria-pressed=true] { color: var(--base); background: var(--magenta); border-color: var(--magenta); }
 /* Started within a millisecond of a neighbour: their order is not certain. */
 .command-entry[data-moment] .command-when::after { content: " ≈"; color: var(--magenta); }
-#environment { margin-block-start: .4rem; }
 /* What ttx and the viewer add to a session: one quiet line under its name, the rest in a fold. */
 .session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; margin-block-start: .35rem; font: .78rem var(--mono); color: var(--muted); }
 #meta-tags, #meta-tags li { display: contents; list-style: none; }
@@ -392,18 +403,24 @@ label:has(> .sort) { font-size: .76rem; color: var(--muted); }
 #tag-input { inline-size: 6.5rem; border-style: dashed; }
 #about { margin-block-start: .4rem; padding: 0; border: 0; }
 #about summary { cursor: pointer; }
-#about .facts { max-block-size: none; grid-template-columns: 6rem 1fr; gap: .4rem .8rem; }
+#about .facts { max-block-size: none; grid-template-columns: 7.5rem 1fr; gap: .4rem .8rem; }
 #about .facts dd:not(.meta) { color: var(--ink); }
 /* These hold controls laid out in the page's source, not recorded text whose spacing matters. */
 #about .facts dd { white-space: normal; }
-#about .label-form { display: inline-flex; margin: 0; gap: .3rem; }
-#about .label-form input { flex: none; inline-size: 14rem; min-height: 1.5rem; padding: 0 .45rem; font: .78rem var(--mono); }
-#about button { min-height: 1.5rem; padding: .05rem .5rem; font-size: .74rem; }
+#about button, .session-marks button { min-height: 1.5rem; padding: .05rem .5rem; font-size: .74rem; }
+/* The fold's groups: the short ones side by side, the wide ones across. */
+.about-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1.4rem; }
+#about :is(section, #environment) { padding-block: .5rem; border-block-start: 1px solid var(--stroke); }
+#about > .about-two { margin-block-start: .5rem; }
+#about h3 { display: flex; align-items: center; gap: .6rem; margin: 0 0 .2rem; font: 700 .64rem var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+#about h3 button { min-height: 1.2rem; padding: 0 .5rem; font-size: .68rem; letter-spacing: 0; text-transform: none; }
+#about-process { font-size: .78rem; }
+#about-tree { margin: .3rem 0 0; padding: .5rem .7rem; background: var(--surface); border: 1px solid var(--stroke); border-radius: .3rem; font: .78rem/1.7 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.session-marks { display: inline-flex; gap: .25rem; padding-inline-end: .6rem; margin-inline-end: .1rem; border-inline-end: 1px solid var(--stroke); }
 /* A value that is copied by a click on it: it reads as the text it is until pointed at. */
 #about button.copy-value { min-height: 0; padding: 0; font: inherit; font-weight: 400; color: var(--ink); background: none; border: 0; border-radius: 0; text-align: start; overflow-wrap: anywhere; cursor: copy; }
 #about button.copy-value:is(:hover, :focus-visible) { text-decoration: underline; color: var(--cyan); filter: none; }
-#copy-session-id { display: inline-grid; vertical-align: middle; margin-inline-start: .4rem; }
-#about button[aria-pressed=true] { color: var(--yellow); border-color: var(--yellow); }
+.session-marks button[aria-pressed=true] { color: var(--yellow); border-color: var(--yellow); }
 #environment-list dt { color: var(--cyan); }
 
 /* Profiles and Filters: two folds wherever a list is filtered. Conditions sit in shared columns, in the order added. */

@@ -1210,7 +1210,7 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
                     "recording": id_string(&t.id), "managed": t.managed_recording,
                     "session": t.session_leader.as_ref().map(|p| &p.comm),
                     "owner": t.owner_uid, "processes": t.processes.len(), "paused": t.untracked,
-                    "label": t.label,
+                    "label": t.label, "procs": terminal_processes(&t),
                 })
             })
             .collect();
@@ -1226,6 +1226,10 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
                     "launcher": run.launcher.as_ref().map(|launcher| &launcher.comm),
                     "commands": run.commands.iter().map(|command| &command.comm).collect::<Vec<_>>(),
                     "last_output_ms": run.last_output_unix_ns / 1_000_000,
+                    // The launcher and the commands still going; enough of them to read, not all 256.
+                    "procs": run.launcher.iter().map(|p| process_json("launcher", p.pid, Some(p.ppid), Some(&p.comm)))
+                        .chain(run.commands.iter().take(32).map(|p| process_json("command", p.pid, Some(p.ppid), Some(&p.comm))))
+                        .collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -1305,6 +1309,47 @@ async fn terminal(Path(id): Path<String>) -> Reply {
         }))
     })
     .await
+}
+
+/// A process as a session's page lists it. Its command line is read from `/proc` while it
+/// lives: the daemon passes a pid and a name only, and of a terminal's parent only the pid.
+fn process_json(role: &str, pid: u32, ppid: Option<u32>, comm: Option<&str>) -> Value {
+    let read = |file: &str| std::fs::read(format!("/proc/{pid}/{file}")).ok();
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let command = read("cmdline")
+        .map(|line| {
+            text(line)
+                .split('\0')
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().take(400).collect::<String>());
+    let name = comm
+        .map(str::to_owned)
+        .or_else(|| read("comm").map(|name| text(name).trim_end().to_owned()));
+    json!({ "role": role, "pid": pid, "ppid": ppid, "name": name, "command": command })
+}
+
+/// A live terminal's processes for its page: what started its session, the session's leader,
+/// and what is in front where that is another process.
+fn terminal_processes(t: &ttx_api::v1::Terminal) -> Vec<Value> {
+    let Some(leader) = &t.session_leader else {
+        return Vec::new();
+    };
+    let front = crate::client::foreground(t).filter(|p| p.pid != leader.pid);
+    (leader.ppid > 0)
+        .then(|| process_json("parent", leader.ppid, None, None))
+        .into_iter()
+        .chain([process_json(
+            "session",
+            leader.pid,
+            Some(leader.ppid),
+            Some(&leader.comm),
+        )])
+        .chain(front.map(|p| process_json("foreground", p.pid, Some(p.ppid), Some(&p.comm))))
+        .collect()
 }
 
 /// Retrieve one invocation, with the daemon's indexed output preview.
@@ -1775,6 +1820,16 @@ mod tests {
         assert_eq!(finished["ended"], true);
         assert_eq!(finished["output_bytes"], 0, "wrote nothing");
         assert_eq!(finished["ended_ms"], 1_762_345_678_902u64);
+    }
+
+    #[test]
+    fn a_process_has_its_command_line_while_it_lives() {
+        let own = process_json("session", std::process::id(), None, None);
+        assert!(own["command"].as_str().is_some_and(|line| !line.is_empty()));
+        assert!(own["name"].is_string());
+        let gone = process_json("launcher", u32::MAX, Some(1), Some("claude"));
+        assert!(gone["command"].is_null());
+        assert_eq!(gone["name"], "claude");
     }
 
     use axum::body::Body;

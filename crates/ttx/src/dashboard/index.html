@@ -152,40 +152,68 @@
           <section id="terminal-detail" aria-labelledby="terminal-detail-title" hidden>
             <div class="session-heading">
               <div>
-                <h2 id="terminal-detail-title" tabindex="-1"></h2>
-                <p id="terminal-foreground" aria-live="polite"></p>
-                <p id="terminal-recording" class="meta"></p>
-                <button id="copy-session-id" class="icon" type="button" aria-label="Copy session id" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
+                <div class="session-top">
+                  <h2 id="terminal-detail-title" tabindex="-1"></h2>
+                  <form id="label-form" class="label-form" hidden>
+                    <input id="session-label" type="text" maxlength="64" aria-label="Session name" placeholder="Name, or empty for none" title="Enter keeps it, Escape leaves it" autocomplete="off" spellcheck="false">
+                  </form>
+                  <span id="session-unnamed" class="chip dashed" hidden>unnamed</span>
+                  <span id="session-kind" class="chip kind" hidden></span>
+                  <span id="session-state" class="chip state" hidden></span>
+                  <button id="copy-session-id" class="icon" type="button" aria-label="Copy session id" hidden><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 5V3H13v7.5h-2M3 5.5h7.5V13H3z"/></svg></button>
+                  <span id="label-status" class="meta" role="status"></span>
+                </div>
+                <p id="session-facts" class="session-facts" aria-live="polite"></p>
                 <div id="session-meta" class="session-meta" hidden>
-                  <span id="meta-star" class="star" hidden><span aria-hidden="true">★</span><span class="visually-hidden">Starred</span></span>
+                  <span class="session-marks"><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Star</button><button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></span>
                   <ul id="meta-tags" aria-label="Tags"></ul>
                   <form id="tag-form"><input id="tag-input" type="text" maxlength="64" placeholder="+ tag" aria-label="Add a tag" list="tag-names" autocomplete="off" spellcheck="false"><datalist id="tag-names"></datalist></form>
-                  <span id="meta-kept"></span>
                 </div>
                 <details id="about" hidden>
                   <summary class="meta">About this session</summary>
-                  <dl class="facts">
-                    <dt>Name</dt><dd>
-                      <span id="label-shown"><span id="about-label"></span> <button id="label-edit" class="secondary" type="button" aria-label="Change the name" title="Change the name">✎</button></span>
-                      <form id="label-form" class="label-form" hidden>
-                        <input id="session-label" type="text" maxlength="64" aria-label="Session name" placeholder="Name, or empty for none" autocomplete="off" spellcheck="false">
-                        <button class="secondary" type="submit">Save</button>
-                        <button id="label-cancel" class="secondary" type="button">Cancel</button>
-                      </form>
-                      <span id="label-status" class="meta" role="status"></span></dd>
-                    <dt>Session id</dt><dd><button id="about-id" class="copy-value" type="button" title="Click to copy"></button></dd>
-                    <dt>Stored as</dt><dd><button id="about-key" class="copy-value" type="button" title="Click to copy"></button> <span class="meta">under the store's directory</span></dd>
-                    <dt>Tags</dt><dd><span id="about-tags"></span> <span class="meta">Kept in this browser until ttx stores tags.</span></dd>
-                    <dt>Mark</dt><dd><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Star</button> <button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></dd>
-                    <dt>Origin</dt><dd id="about-origin"></dd>
-                    <dt>Groups</dt><dd id="about-groups" class="meta"></dd>
-                    <dt>Retention</dt><dd id="about-retention"></dd>
-                  </dl>
-                </details>
-                <details id="environment" hidden>
-                  <summary id="environment-summary" class="meta"></summary>
-                  <p class="meta">What the shell was started with. Values whose names look like secrets are hidden; what it exported later is not here.</p>
-                  <dl id="environment-list" class="facts"></dl>
+                  <div class="about-two">
+                    <section>
+                      <h3>Identity</h3>
+                      <dl class="facts">
+                        <dt>Name</dt><dd><span id="about-label"></span> <button id="label-edit" class="secondary" type="button" aria-label="Change the name" title="Change the name">✎</button></dd>
+                        <dt>Session id</dt><dd><button id="about-id" class="copy-value" type="button" title="Click to copy"></button></dd>
+                        <dt>Stored as</dt><dd><button id="about-key" class="copy-value" type="button" title="Click to copy"></button> <span class="meta">under the store's directory</span></dd>
+                        <dt>Owner</dt><dd id="about-owner"></dd>
+                        <dt id="about-where-name">Terminal</dt><dd id="about-where"></dd>
+                      </dl>
+                    </section>
+                    <div>
+                      <section>
+                        <h3>Lifetime</h3>
+                        <dl id="about-lifetime" class="facts"></dl>
+                      </section>
+                      <section>
+                        <h3>Groups and tags</h3>
+                        <dl class="facts">
+                          <dt>Tags</dt><dd><span id="about-tags"></span> <span class="meta">Kept in this browser until ttx stores tags.</span></dd>
+                          <dt>Groups</dt><dd id="about-groups" class="meta"></dd>
+                        </dl>
+                      </section>
+                    </div>
+                  </div>
+                  <section>
+                    <h3>Process <span id="process-view" class="filter-mode" role="group" aria-label="Show the processes as"><button type="button" data-process="table" aria-pressed="true">Table</button><button type="button" data-process="tree" aria-pressed="false">Tree</button></span></h3>
+                    <div id="about-process" class="rows"></div>
+                    <pre id="about-tree" hidden></pre>
+                    <p id="about-process-note" class="meta"></p>
+                  </section>
+                  <section>
+                    <h3>Retention</h3>
+                    <dl class="facts">
+                      <dt>Rule</dt><dd id="about-retention"></dd>
+                      <dt>This session</dt><dd id="about-due"></dd>
+                    </dl>
+                  </section>
+                  <details id="environment" hidden>
+                    <summary id="environment-summary" class="meta"></summary>
+                    <p class="meta">What the shell was started with. Values whose names look like secrets are hidden; what it exported later is not here.</p>
+                    <dl id="environment-list" class="facts"></dl>
+                  </details>
                 </details>
                 <form id="delete-form" class="label-form" hidden>
                   <label for="delete-confirm">Delete for good: type <code id="delete-end"></code></label>
@@ -202,7 +230,6 @@
                   <span id="send-status" class="meta" role="status"></span>
                 </form>
               </div>
-              <button id="close-terminal" class="secondary" type="button">Close session</button>
               <p id="terminal-follow" class="meta"></p>
             </div>
             <div class="session-body">
@@ -421,7 +448,7 @@
 </dialog>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>
-  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>h</kbd><kbd>l</kbd></dt><dd>Go left and right between the session list, the main view and the replay, those that are open</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down and up where the keyboard is: the sessions in the list, or the commands. A session come to rest on is selected</dd><dt><kbd>o</kbd><kbd>c</kbd></dt><dd>Open and close the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd><dt><kbd>f</kbd></dt><dd>Go between the selected session and those followed</dd><dt><kbd>s</kbd> <kbd>x</kbd> <kbd>n</kbd> <kbd>+</kbd> <kbd>-</kbd></dt><dd>On the session the keyboard is on, or the selected one: star, hide, name, follow, stop following. Again undoes a star or a hide</dd></dl>
+  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>h</kbd><kbd>l</kbd></dt><dd>Go left and right between the session list, the main view and the replay, those that are open</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down and up where the keyboard is: the sessions in the list, or the commands. A session come to rest on is selected</dd><dt><kbd>o</kbd><kbd>c</kbd></dt><dd>Open and close the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help; in the main view, close the selected session. Clicking the selected session again closes it too</dd><dt><kbd>f</kbd></dt><dd>Go between the selected session and those followed</dd><dt><kbd>s</kbd> <kbd>x</kbd> <kbd>n</kbd> <kbd>+</kbd> <kbd>-</kbd></dt><dd>On the session the keyboard is on, or the selected one: star, hide, name, follow, stop following. Again undoes a star or a hide</dd></dl>
   <p class="meta">Single keys act anywhere outside a text field.</p>
   <form method="dialog"><button class="secondary">Close</button></form>
 </dialog>

@@ -795,8 +795,8 @@ recording as it starts: letters, digits, `.`, `_` and `-`, at most 64, and
 not a name one of your running sessions has (that is refused before the
 command starts). `ttx store label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
-dashboard any signed-in viewer can name a session, with the pencil beside its name
-under **About this session** on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
+dashboard any signed-in viewer can name a session, by a click on its name
+on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share
 one label from the first time a signed-in dashboard lists the running
@@ -1206,12 +1206,27 @@ A running `ttx shell`'s page lists the groups it has joined since it
 started. The groups it started in are not in the daemon's list, and a
 session that has ended has none.
 
-An open session has one line under its name: its star if highlighted, its
-tags (click one to remove it, type in **+ tag** to add one) and how long it
-is likely to be kept. A named session's id is not repeated beside its name:
-the button after the name copies it, and **About this session** lists it and
-the key the session is stored under, each copied by a click. **About this session** unfolds the rest: the label,
-the marks, where the session came from, and the retention rule for its kind.
+An open session is headed by its name, or unnamed by the last twelve
+characters of its id (the random part, which tells ids apart) with
+**unnamed** beside it. Click the name to change it: Enter keeps it, Escape
+leaves it, and an empty name removes it. Beside the name are its kind
+(**shell**, **exec**, **pty** or **piped**) and whether it is **live**,
+**running** or **ended**, then a button that copies its whole id. Under
+that is one line of facts: the shell or what started it, what is in front,
+since when or for how long, its commands, its output and how long it is
+kept. Then **Star** and **Hide**, and its tags (click one to remove it,
+type in **+ tag** to add one). There is no close button: Escape in the main
+view closes the selected session, and so does a click on it in the list.
+
+**About this session** unfolds the rest in groups: Identity (name, id, the
+key it is stored under, each copied by a click, owner, and its terminal or
+the terminal session a run was launched from), Lifetime, Groups and tags,
+Process, Retention and the environment it started with. Process lists a
+live terminal's parent, session leader and foreground program, or a running
+run's launcher and the commands still going, each with its pid and command
+line, as a table or a tree. The dashboard reads the command lines from
+`/proc` while the session runs; once it has ended only the names the store
+kept are shown.
 Retention is by kind, so the date is an estimate from the kind's age limit;
 storage pressure can remove a recording sooner. Several
 sessions read as one stream in time order, each command tagged with its

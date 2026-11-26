@@ -19,6 +19,9 @@ listed here, with what the dashboard does in the meantime.
 | A `ttx exec` run named by what it ran | Lists it by its launcher (`ttx` and a pid) under **ttx exec**, with **Running** and the commands still going while it runs; what it ran is seen on opening it | The run's first command line among a recording's facts, so a listing can show it without a request per run |
 | Filtering commands by whether they wrote anything | A session that wrote nothing is found with `output:0`; a run's command says where its output pointed once opened | Whether a command has output, and how much, in a command listing (today it comes only with a single command asked for by id) |
 | Filtering sessions by their commands | Session filters see only what a listing says of a session: name, origin, times, counts, size | See "Session filters over commands" below |
+| A session's processes after it has ended: pids, parent, command lines | Shows them while it runs, read from `/proc` by the dashboard; ended, the shell's or the launcher's name alone | The session leader's and its parent's pid and command line recorded when a recording opens |
+| When a session stopped | Shows its last write as the stop | An end record on the recording |
+| The terminal (`ptsN`) an ended session was on | Shown only while it is live | The index kept with the recording's facts |
 | Search by environment variable | Filters within one opened session | Environment indexed |
 | Storage page: lifetimes per tier, compression saving, scrub damage, why something expired | Shows use, limit and age per kind | Layered retention and the cold format (`docs/storage-design.md`) |
 | Key history: past extensions, who made them, every use | Shows the key's facts and its recent uses | An audit record per key |
