@@ -15,7 +15,7 @@ listed here, with what the dashboard does in the meantime.
 | Sessions that never expire | Nothing: keeping a session is the store's decision, not the browser's. Once ttx has it, the session page shows it in the retention line and offers the switch | A hold on a recording that age and storage pressure both respect, set and cleared through `ttxd` |
 | `ttx exec` at a terminal told apart from `ttx shell` | Separates only `ttx exec` run without a terminal | Launch context recorded with the recording |
 | The cabinet listing sessions by when they started, however old | A `started` filter narrows the newest sessions listed, and narrows Find when there is text to find | The daemon refuses filters on a listing of recordings (`metadata filters require commands`); it would have to take a time window there |
-| An output match's exit code, duration and command start | Sends what the server can filter to the server, and says when a condition cannot be checked on output | Those facts in a search hit |
+| An output match under the command that printed it, exactly | Looks the command up by its text and the time of the match, and lists what it cannot place under "Output outside a command" | The command's id in a search hit |
 | Search by environment variable | Filters within one opened session | Environment indexed |
 | Storage page: lifetimes per tier, compression saving, scrub damage, why something expired | Shows use, limit and age per kind | Layered retention and the cold format (`docs/storage-design.md`) |
 | Key history: past extensions, who made them, every use | Shows the key's facts and its recent uses | An audit record per key |

@@ -1269,8 +1269,9 @@ function commandEntries(id, commands, keepExpanded = false) {
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
     if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
     // Among several sessions each command says which one it came from.
-    const session = id === "terminal-commands" && watched.length > 1 && watched.find(terminal => terminal.recording === item.recording);
-    if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session.title }));
+    const session = id === "history-commands" ? labelOf(item.recording) ?? item.recording.slice(-7).toLowerCase()
+      : id === "terminal-commands" && watched.length > 1 ? watched.find(terminal => terminal.recording === item.recording)?.title : null;
+    if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session }));
     row.querySelector(".command-name").title = item.command ?? "";
     row.querySelector(".command-meta").textContent = exitOf(item);
     previous.delete(key);
@@ -1715,74 +1716,128 @@ function searchNarrow() {
   return { asked, sent };
 }
 
+// What a search found, as one list in the style of a session's commands: the commands whose text
+// matched (`byText`, a page at a time), the commands an output match was placed under (`byOutput`),
+// the matched lines of each by invocation (`lines`), and the matches that could not be placed (`loose`).
+let found = { byText: [], byOutput: [], lines: new Map(), loose: [], terms: [] };
+
+// A matched line with its matches marked. The index brackets each match; brackets that hold no
+// query term were in the output itself.
+function matchLine(text, terms) {
+  const line = Object.assign(document.createElement("pre"), { className: "match-line" });
+  line.append(...text.split(/(\[[^\[\]]+\])/).map(part => {
+    const word = part.slice(1, -1).toLowerCase();
+    return part.startsWith("[") && part.endsWith("]") && terms.some(term => word.includes(term) || term.includes(word))
+      ? Object.assign(document.createElement("mark"), { textContent: part.slice(1, -1) }) : part;
+  }));
+  return line;
+}
+
+function renderFound() {
+  const seen = new Set();
+  const all = [...found.byText, ...found.byOutput].filter(item => !seen.has(invocation(item)) && seen.add(invocation(item)));
+  const shown = all.filter(item => searchFilters.pass(item)).sort(sorts.newest);
+  searchFilters.note(searchFilters.active() ? `${shown.length} of ${count(all.length, "loaded command")}` : "");
+  if (all.length && !shown.length && !historyPage?.note) label("history-status", "No loaded command passes the filters. Load older commands, or change the filters.");
+  commandEntries("history-commands", shown, true);
+  // The line that matched sits under its command, outside the fold: it is why the command is here.
+  for (const row of byId("history-commands").children) {
+    for (const old of row.querySelectorAll(":scope > .match-line")) old.remove();
+    row.append(...(found.lines.get(row.dataset.invocation) ?? []).map(text => matchLine(text, found.terms)));
+  }
+  byId("search-output").hidden = !found.loose.length;
+  label("loose-count", found.loose.length ? `· ${found.loose.length}` : "");
+  byId("output-matches").replaceChildren(...[...Map.groupBy(found.loose, item => item.recording)].flatMap(([recording, hits]) => {
+    const head = Object.assign(document.createElement("li"), { className: "match-session" });
+    head.append(labelOf(recording) ?? recording.slice(-7).toLowerCase(),
+      Object.assign(document.createElement("span"), { className: "meta", textContent: ` · ${[foundOrigin(recording)].flat().at(-1)} · ${count(hits.length, "match", "es")}` }));
+    return [head, ...hits.map(item => {
+      const row = document.createElement("li");
+      const meta = Object.assign(document.createElement("span"), { className: "meta" });
+      meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory].filter(Boolean).join(" · ");
+      const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
+      tools.append(button("Open session", () => openSession(item.recording)));
+      // What a command without a terminal wrote is in its own fold, not in a replay.
+      if (item.kind !== "piped") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
+      row.append(matchLine(item.match, found.terms), meta, tools);
+      return row;
+    })];
+  }));
+}
+
 function loadHistory(query = "") {
-  commandEntries("history-commands", []);
+  found = { byText: [], byOutput: [], lines: new Map(), loose: [], terms: query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean) };
+  renderFound();
   byId("older-history").hidden = true;
   const wanted = query || searchFilters?.active();
   label("history-status", wanted ? "Loading indexed commands…" : "");
   if (!wanted) {
     historyPage = null;
-    searchFilters?.note("");
     return;
   }
-  historyPage = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, (rows, changed) => {
-    const shown = rows.filter(item => searchFilters.pass(item));
-    searchFilters.note(searchFilters.active() ? `${shown.length} of ${count(rows.length, "loaded command")}` : "");
-    if (rows.length && !shown.length && !historyPage?.note) label("history-status", "No loaded command passes the filters. Load older commands, or change the filters.");
-    if (changed) commandEntries("history-commands", shown, true);
+  historyPage = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, rows => {
+    found.byText = rows;
+    renderFound();
   });
   return historyPage.load();
+}
+
+// Place each output match under the command that printed it. A match names its session, a time
+// and the command's text, not the command, so the command is looked for: the newest of that
+// text in that session to have started by then and not ended well before.
+// shortcut: by text and time, which can miss; exact once a match carries its command's id
+// (docs/dashboard-backend-deferred.md).
+async function placeHits(hits, request) {
+  const jobs = [...Map.groupBy(hits, hit => JSON.stringify([hit.recording, hit.command])).values()];
+  const worker = async () => {
+    for (let group; (group = jobs.pop());) {
+      const [{ recording, command }] = group;
+      let rows = [];
+      if (command && command.length <= 1000) {
+        const before_ms = Math.max(...group.map(hit => hit.time_ms)) + 1000;
+        try { rows = (await api(`/api/history?${new URLSearchParams({ recording, query: command, before_ms })}`)).commands; } catch (error) { if (error.status === 401) throw error; }
+      }
+      if (request !== searchRequest) return;
+      for (const hit of group) {
+        const row = rows.find(item => item.command === hit.command && item.started_ms <= hit.time_ms + 1000 && (item.ended_ms == null || item.ended_ms >= hit.time_ms - 5000));
+        if (!row) { found.loose.push(hit); continue; }
+        if (!found.lines.has(invocation(row))) found.byOutput.push(row);
+        found.lines.set(invocation(row), [...(found.lines.get(invocation(row)) ?? []), hit.match]);
+      }
+    }
+  };
+  // A few at a time: the daemon serves each of its users only so many searches at once.
+  await Promise.all([worker(), worker(), worker()]);
 }
 
 async function searchHistory(query) {
   const request = ++searchRequest;
   byId("search-results").hidden = !query && !searchFilters?.active();
-  byId("search-output").hidden = !query;
   byId("clear-search").hidden = !query;
+  label("search-status", "");
   loadHistory(query);
   if (!query) return;
-  byId("output-matches").replaceChildren();
   label("search-status", "Searching indexed output…");
   try {
     const { asked, sent } = searchNarrow();
     const data = await api(`/api/search?${new URLSearchParams({ query, ...asked })}`);
     if (request !== searchRequest) return;
-    const terms = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-    // An output match carries no exit code or duration. What the server was sent it has answered;
-    // a condition on those it was not sent cannot be told of a match, and that is said below.
+    await placeHits(data.hits, request);
+    if (request !== searchRequest) return;
+    // A match left outside a command carries no exit code or duration. What the server was sent
+    // it has answered; a condition on those it was not sent cannot be told of such a match.
     const untold = searchFilters.conditions().filter(cond => !sent.has(cond) && (cond.field === "exit" || cond.field === "took"));
-    const hits = data.hits.filter(item => searchFilters.pass(item, cond => !sent.has(cond) && !untold.includes(cond)));
-    // Matches are listed under the session they came from, the session with the newest first.
-    byId("output-matches").replaceChildren(...[...Map.groupBy(hits, item => item.recording)].flatMap(([recording, found]) => {
-      const head = Object.assign(document.createElement("li"), { className: "match-session" });
-      head.append(labelOf(recording) ?? recording.slice(-7).toLowerCase(),
-        Object.assign(document.createElement("span"), { className: "meta", textContent: ` · ${[foundOrigin(recording)].flat().at(-1)} · ${count(found.length, "match", "es")}` }));
-      return [head, ...found.map(item => {
-        const row = document.createElement("li");
-        const match = document.createElement("pre");
-        // The index brackets each match. Brackets that hold no query term were in the output itself.
-        match.append(...item.match.split(/(\[[^\[\]]+\])/).map(part => {
-          const word = part.slice(1, -1).toLowerCase();
-          return part.startsWith("[") && part.endsWith("]") && terms.some(term => word.includes(term) || term.includes(word))
-            ? Object.assign(document.createElement("mark"), { textContent: part.slice(1, -1) }) : part;
-        }));
-        const meta = Object.assign(document.createElement("span"), { className: "meta" });
-        meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory].filter(Boolean).join(" · ");
-        const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
-        tools.append(button("Open session", () => openSession(item.recording)));
-        // What a command without a terminal wrote is in its own fold, not in a replay.
-        if (item.kind !== "piped") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
-        row.append(match, meta, tools);
-        return row;
-      })];
-    }));
-    label("search-status", [!data.hits.length ? "No indexed output matches."
-      : hits.length === data.hits.length ? `${count(hits.length, "match", "es")} shown.` : `${hits.length} of ${count(data.hits.length, "match", "es")} pass the filters.`,
+    const placed = data.hits.length - found.loose.length;
+    found.loose = found.loose.filter(item => searchFilters.pass(item, cond => !sent.has(cond) && !untold.includes(cond))).sort((a, b) => b.time_ms - a.time_ms);
+    renderFound();
+    label("search-status", [!data.hits.length ? "No indexed output matches." : `${count(data.hits.length, "output match", "es")}: ${placed} under ${placed === 1 ? "its command" : "their commands"}${found.loose.length ? `, ${found.loose.length} outside one` : ""}.`,
       // The daemon ties these filters to commands, and leaves out output it cannot tie to one.
       Object.keys(asked).some(name => name !== "kind") ? "Filters on exit, directory, time or duration leave out output that is not tied to a command." : "",
-      untold.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output and ${untold.length === 1 ? "is" : "are"} not applied here.` : ""].filter(Boolean).join(" "));
+      untold.length && found.loose.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output outside a command.` : ""].filter(Boolean).join(" "));
   } catch (error) {
-    if (request === searchRequest) label("search-status", error.message);
+    if (request !== searchRequest) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("search-status", error.message);
   }
 }
 

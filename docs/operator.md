@@ -1126,11 +1126,20 @@ reach further back than what the page has loaded: `exit` with a whole number,
 `directory` with "is" (compared exactly, case included), `took` over a length
 of time, `started`, and an `origin` of `ttx shell`, `ttx exec` or
 `no terminal`. Everything in effect is then checked again on the commands
-that come back. Filters alone, with no text, list commands. Output matches
-are listed under the session they came from. A filter on exit, directory,
-time or duration leaves out output that is not tied to a command, and a
-condition on exit or duration the server was not sent cannot be checked on
-an output match: the page says so when either applies.
+that come back. Filters alone, with no text, list commands.
+
+What is found is one list in the style of a session's commands: a command
+found by its text or by what it printed, each unfolding to its output, with
+the session it ran in beside its time and the lines that matched under it.
+The index says which session and when a line was printed, not which command
+printed it, so the page looks the command up by its text and that time. A
+match it cannot place (output from before a command was recognised, from a
+full-screen program, or of a command it could not find again) is listed in
+the fold **Output outside a command**. A filter on exit, directory, time or
+duration leaves out output that is not tied to a command, and a condition on
+exit or duration the server was not sent cannot be checked on output outside
+a command: the page says so when either applies. The session cabinet is not
+shown on this page.
 
 An open session has one line under its name: its star if highlighted, its
 tags (click one to remove it, type in **+ tag** to add one) and how long it

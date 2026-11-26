@@ -317,10 +317,12 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 .command-entry[aria-current] .command-name { color: var(--ink); }
 .command-entry[aria-current] .command-name::before { content: "▶ "; color: var(--magenta); }
 
-.search-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; margin-top: 1.4rem; }
+#search-results { margin-top: 1rem; }
 #search { max-width: 52rem; }
-#output-matches pre { margin: 0 0 .3rem; padding-inline-start: .7rem; border-inline-start: 2px solid var(--cyan); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); font-size: .85rem; }
+/* The line of output a search matched: under its command, or in the list of those placed under none. */
+.match-line { margin: 0 0 .3rem; padding-inline-start: .7rem; border-inline-start: 2px solid var(--cyan); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); font-size: .85rem; }
 #output-matches .toolbar { margin-top: .4rem; }
+.command-entry > .match-line { margin-inline-start: 1.8rem; font-size: .78rem; color: var(--muted); }
 mark { color: var(--base); background: var(--yellow); }
 
 .storage-grid, .settings, .fields { display: grid; gap: 1rem; }
@@ -359,7 +361,7 @@ summary { cursor: pointer; }
   .masthead nav { order: 1; width: 100%; }
   nav a { padding: .4rem .7rem; }
   .account button { min-height: 1.9rem; padding: .2rem .45rem; font-size: .8rem; }
-  .search-results, .settings, .storage-grid, .fields, .fields.kinds, .options { grid-template-columns: 1fr; }
+  .settings, .storage-grid, .fields, .fields.kinds, .options { grid-template-columns: 1fr; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
   #close-terminal { justify-self: start; }
   .session-heading > div:first-child p { display: block; margin-inline-start: 0; }

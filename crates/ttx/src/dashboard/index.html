@@ -252,25 +252,23 @@
         </div>
     </section>
     <section class="view" aria-labelledby="history-title" id="history" hidden>
-      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands and output across retained sessions. Text is searched by the server; filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></div>
+      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands by their text or by what they printed, across retained sessions. Each is listed as on a session's page, with the line that matched under it. Filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></div>
       <form id="search" class="copy-field" role="search">
         <input id="search-query" type="text" aria-label="Search commands and output" placeholder="Search commands and output" maxlength="1000">
         <button type="submit">Search</button>
         <button id="clear-search" class="secondary" type="button" hidden>Clear</button>
       </form>
       <div id="search-filters"></div>
-      <div class="search-results" id="search-results" hidden>
-        <section aria-labelledby="command-matches-title">
-          <h2 id="command-matches-title">Command matches</h2>
-          <p id="history-status" role="status"></p>
-          <ul id="history-commands" class="tape"></ul>
-          <button id="older-history" class="secondary" type="button" hidden>Load older commands</button>
-        </section>
-        <section id="search-output" aria-labelledby="output-matches-title" hidden>
-          <h2 id="output-matches-title">Output matches</h2>
-          <p id="search-status" role="status"></p>
+      <div id="search-results" hidden>
+        <p id="history-status" role="status"></p>
+        <ul id="history-commands" class="tape"></ul>
+        <button id="older-history" class="secondary" type="button" hidden>Load older commands</button>
+        <p id="search-status" class="meta" role="status"></p>
+        <details id="search-output" class="fold" hidden>
+          <summary>Output outside a command <span id="loose-count"></span></summary>
+          <p class="meta">Matches the page could not place under a command: output from before a command was recognised, from a full-screen program, or of a command it could not find again.</p>
           <ul id="output-matches"></ul>
-        </section>
+        </details>
       </div>
     </section>
     <section class="view" id="storage" aria-labelledby="storage-title" hidden>
