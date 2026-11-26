@@ -1129,7 +1129,9 @@ reach further back than what the page has loaded: `exit` with a whole number,
 `directory` with "is" (compared exactly, case included), `took` over a length
 of time, `started`, and an `origin` of `ttx shell`, `ttx exec` or
 `no terminal`. Everything in effect is then checked again on the commands
-that come back. Filters alone, with no text, list commands.
+that come back. Filters alone, with no text, list commands. A search goes on reading older
+pages by itself until about 50 commands are shown or eight pages have been
+read; **Load older commands** carries on from there.
 
 What is found is one list in the style of a session's commands: a command
 found by its text or by what it printed, each unfolding to its output, with

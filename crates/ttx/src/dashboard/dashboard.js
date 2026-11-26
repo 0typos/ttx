@@ -1894,6 +1894,17 @@ function renderFound() {
     for (const old of row.querySelectorAll(":scope > .match-line")) old.remove();
     row.append(...(found.lines.get(row.dataset.invocation) ?? []).map(text => matchLine(text, found.terms)));
   }
+  renderLoose();
+  return shown.length;
+}
+
+// How many commands a search aims to show before it stops loading on its own, and how many pages
+// it will read to get there: whole words and filters can leave a page of what the daemon found thin.
+const SEARCH_SHOWN = 50;
+const SEARCH_PAGES = 8;
+
+// The matches a search could not place under a command, session by session.
+function renderLoose() {
   byId("search-output").hidden = !found.loose.length;
   label("loose-count", found.loose.length ? `· ${found.loose.length}` : "");
   byId("output-matches").replaceChildren(...[...Map.groupBy(found.loose, item => item.recording)].flatMap(([recording, hits]) => {
@@ -1926,14 +1937,25 @@ function loadHistory(query = "") {
     historyPage = null;
     return;
   }
-  historyPage = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, rows => {
+  let pages = 0;
+  // Told once the loading that follows on its own has come to rest: what is asked next waits for it.
+  let rested = () => {};
+  const page = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, rows => {
     // The daemon finds the text anywhere in a command: here it must be there as whole words,
     // so `ps` does not bring back `git push upstream`.
     found.byText = query ? rows.filter(item => Filters.hasWords(item.command ?? "", query)) : rows;
-    renderFound();
-    if (rows.length && !found.byText.length && !historyPage?.note) label("history-status", historyPage?.more() ? "No command on this page has that as a whole word. Load older commands." : "No command has that as a whole word.");
+    const shown = renderFound();
+    if (rows.length && !found.byText.length && !page.note) label("history-status", page.more() ? "No command on this page has that as a whole word. Load older commands." : "No command has that as a whole word.");
+    // Older pages are read, one after another, until there is a screenful or nothing older. The
+    // next is asked for once this one has been taken in.
+    if (page === historyPage && shown < SEARCH_SHOWN && page.more() && !page.note && ++pages < SEARCH_PAGES) setTimeout(() => page === historyPage ? page.older() : rested());
+    else rested();
   });
-  return historyPage.load();
+  historyPage = page;
+  return new Promise(done => {
+    rested = done;
+    page.load();
+  });
 }
 
 // Place each output match under the command that printed it. A match names its session, a time
