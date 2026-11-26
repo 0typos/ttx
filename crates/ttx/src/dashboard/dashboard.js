@@ -67,7 +67,7 @@ const raw = byId("raw-input");
 const text = byId("text-input");
 const save = byId("save");
 const kinds = ["shells", "ptys", "pipes"];
-const kindNames = { shells: "Shells", ptys: "Ptys", pipes: "Pipes" };
+const kindNames = { shells: "Shells", ptys: "Terminals", pipes: "Commands without a terminal" };
 // Each limit the retention form sets: its input, its field in the storage report, how it is
 // read and shown, and whether zero (left empty) means none.
 const limits = [
@@ -244,19 +244,11 @@ function label(id, value) {
   byId(id).textContent = value;
 }
 
-function meter(id, value, target, name) {
-  const el = byId(id);
-  el.hidden = value === null;
-  if (value !== null) {
-    el.value = target === "0" ? Number(BigInt(value) > 0n) : Math.min(1, Number(value) / Number(target));
-    el.setAttribute("aria-label", `${name} ${size(value)} of ${size(target)}`);
-  }
-}
-
-function target(id, used, cap) {
-  const over = used !== null && BigInt(used) > BigInt(cap);
+// A limit as the storage table shows it, marked where what is used has passed it.
+function limitCell(id, used, cap, none) {
+  const over = cap !== "0" && used !== null && BigInt(used) > BigInt(cap);
   byId(id).classList.toggle("over-target", over);
-  label(id, over ? `${size(BigInt(used) - BigInt(cap))} over ${size(cap)} target` : `Target ${size(cap)}`);
+  label(id, cap === "0" ? none : over ? `${size(cap)}, ${size(BigInt(used) - BigInt(cap))} over` : size(cap));
 }
 
 function fill() {
@@ -315,6 +307,7 @@ function render(report) {
     label("health-empty", report.health_error ?? (report.notices.length ? "" : "No capture notices in this daemon run."));
     byId("notice-count").firstElementChild.textContent = report.notices.length;
     byId("notice-count").hidden = !report.notices.length;
+    label("health-summary", report.notices.length ? `· ${count(report.notices.length, "notice")}` : "· no notices");
   }
 }
 
@@ -325,30 +318,42 @@ function renderStorage(storage) {
   label("sample-time", stamp ? `Sampled ${new Date(Number(BigInt(stamp) / 1000000n)).toLocaleTimeString()}` : "First retention sweep pending");
   label("raw-used", size(latest.raw_bytes));
   label("text-used", size(latest.text_bytes));
-  label("available", size(latest.filesystem_available_bytes));
-  target("raw-target", latest.raw_bytes, latest.raw_cap_bytes);
-  target("text-target", latest.text_bytes, latest.text_cap_bytes);
-  label("volume-total", latest.filesystem_total_bytes === null ? "Store filesystem" : `of ${size(latest.filesystem_total_bytes)} on the store filesystem`);
-  meter("raw-meter", latest.raw_bytes, latest.raw_cap_bytes, "Raw recordings");
-  meter("text-meter", latest.text_bytes, latest.text_cap_bytes, "Derived text");
-  meter("free-meter", latest.filesystem_available_bytes, latest.filesystem_total_bytes, "Available space");
+  limitCell("raw-target", latest.raw_bytes, latest.raw_cap_bytes, "none");
+  limitCell("text-target", latest.text_bytes, latest.text_cap_bytes, "none");
+  // The store's volume as one bar: each kind of recording, the searchable text, what else is on
+  // the volume, and what is free. What ttx holds is given width enough to be seen.
+  const parts = [["shells", kindNames.shells, latest.shells_bytes], ["ptys", kindNames.ptys, latest.ptys_bytes], ["pipes", "No terminal", latest.pipes_bytes], ["text", "Searchable text", latest.text_bytes]]
+    .map(([part, name, bytes]) => [part, name, Number(bytes ?? 0)]);
+  const [free, whole] = [Number(latest.filesystem_available_bytes ?? 0), Number(latest.filesystem_total_bytes ?? 0)];
+  if (whole) parts.push(["other", "Other files", Math.max(0, whole - free - parts.reduce((sum, [, , bytes]) => sum + bytes, 0))], ["free", "Free", free]);
+  byId("disk").hidden = !whole;
+  byId("disk").setAttribute("aria-label", parts.map(([, name, bytes]) => `${name} ${size(bytes)}`).join(", "));
+  byId("disk").replaceChildren(...parts.map(([part, , bytes]) => {
+    const piece = Object.assign(document.createElement("i"), { className: part });
+    piece.style.flexGrow = bytes;
+    piece.hidden = !bytes;
+    return piece;
+  }));
+  byId("disk-legend").replaceChildren(...parts.map(([part, name, bytes]) => {
+    const item = document.createElement("span");
+    item.append(Object.assign(document.createElement("i"), { className: part }), `${name} ${size(bytes)}`);
+    return item;
+  }));
   for (const k of kinds) {
     const cap = limitOf(latest, `${k}_cap_bytes`);
-    // Each kind's share of the raw bytes; the pipes cap counts kept output beside its share.
+    // Each kind's share of the recordings; the pipes limit counts kept output beside its share.
     const share = latest[`${k}_bytes`] ?? null;
     const output = k === "pipes" && cap !== "0" && share !== null ? latest.output_bytes ?? null : null;
     const used = output === null ? share : (BigInt(share) + BigInt(output)).toString();
     const maxAge = limitOf(latest, `${k}_max_age_secs`);
     label(`${k}-used`, size(used));
-    meter(`${k}-meter`, used, cap === "0" ? latest.raw_cap_bytes : cap, kindNames[k]);
-    if (cap === "0") {
-      byId(`${k}-target`).classList.remove("over-target");
-      label(`${k}-target`, "Its share of the raw target");
-    } else target(`${k}-target`, used, cap);
-    if (output !== null) byId(`${k}-target`).textContent += ` · ${size(output)} of it kept output`;
-    if (maxAge !== "0") byId(`${k}-target`).textContent += ` · ${age(maxAge)} after last write`;
+    byId(`${k}-used`).title = output === null ? "" : `${size(output)} of it is kept command output`;
+    limitCell(`${k}-target`, used, cap, "shared");
+    byId(`${k}-target`).title = cap === "0" ? "No limit of its own: it shares the limit for all recordings" : "";
+    label(`${k}-age`, maxAge === "0" ? "none" : age(maxAge));
   }
-  label("cap-summary", `Combined targets are ${size(BigInt(latest.raw_cap_bytes) + BigInt(latest.text_cap_bytes))}.`);
+  const levels = { pipes: "every terminal, and commands without one", ptys: "every terminal", shells: "only ttx shell sessions" };
+  label("level-summary", latest.level ? `· ${levels[latest.level] ?? latest.level}${latest.input ? " · typing into other terminals allowed" : ""}` : "");
   label("pin-dir", latest.pin_dir ?? "Disabled");
   label("indexer", latest.indexer ?? "Disabled");
   label("relay-commands", latest.relay_commands?.join(", ") || "None");
@@ -3155,6 +3160,14 @@ for (const { input } of limits) input.addEventListener("input", () => {
 });
 byId("confirm").addEventListener("change", controls);
 byId("reset").addEventListener("click", fill);
+// The limits are read as a table until they are being changed: then each is a field in its place.
+const editLimits = on => {
+  byId("retention").toggleAttribute("data-editing", on);
+  if (!on) fill();
+  (on ? raw : byId("limits-edit")).focus();
+};
+byId("limits-edit").onclick = () => editLimits(true);
+byId("limits-cancel").onclick = () => editLimits(false);
 byId("refresh").addEventListener("click", refresh);
 byId("close-terminal").addEventListener("click", closeSessions);
 byId("stream-play").addEventListener("click", playStream);
@@ -3533,8 +3546,8 @@ byId("retention").addEventListener("submit", async (event) => {
       ])),
     });
     renderStorage(latest);
-    fill();
-    result.textContent = "Targets saved. They apply on the next retention sweep.";
+    editLimits(false);
+    result.textContent = "Limits saved. They apply on the next retention sweep.";
   } catch (error) {
     result.classList.add("error");
     result.textContent = error.message;

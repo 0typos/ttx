@@ -1191,8 +1191,16 @@ reload reopens the session you were reading.
 
 Press `j` and `k` to move between commands, `Enter` to fold one, and `/`
 to search. **Search** matches commands and output across sessions and can
-open the session behind any match. **Storage** holds retention settings
-and capture notices. Its tab shows a count while notices exist.
+open the session behind any match. **Storage** shows the store's volume
+as one bar (each kind of recording, the searchable text, other files, free
+space) and one table that is both what each kind uses and its retention
+limits: shells, terminals (ptys), commands without a terminal (pipes), the
+searchable text, and all recordings together. **Change limits** turns the
+limits and ages into fields in place, for a sign-in that may change them, and
+asks for confirmation before lowering any. Below it are the order in which
+recordings go when the store fills, and two folds: what is recorded, and
+capture health, with the daemon's notices and startup options. The tab shows
+a count while notices exist.
 
 The replay takes the right third of an open session. Its **Size**
 slider and the − and + buttons give it more or less of the window, and the

@@ -325,30 +325,16 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 .command-entry > .match-line { margin-inline-start: 1.8rem; font-size: .78rem; color: var(--muted); }
 mark { color: var(--base); background: var(--yellow); }
 
-.storage-grid, .settings, .fields { display: grid; gap: 1rem; }
-.storage-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-block: 1rem 1.4rem; }
-.storage-grid article, .settings > * { padding: .9rem 1rem; background: var(--surface); border: 1px solid var(--stroke); border-block-start: 2px solid var(--cyan); min-width: 0; }
-.storage-grid h2, .settings h2 { font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
-.storage-grid strong { display: block; font: 700 1.7rem var(--mono); font-variant-numeric: tabular-nums; margin-block: .3rem; }
-meter { width: 100%; height: .5rem; display: block; accent-color: var(--cyan); }
-meter::-webkit-meter-bar { background: var(--raised); border: 0; border-radius: 0; height: .5rem; }
-meter::-webkit-meter-optimum-value { background: var(--cyan); }
-meter::-moz-meter-bar { background: var(--cyan); }
-.settings { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
-.fields { grid-template-columns: 1fr 1fr; margin-block: .8rem; }
-.fields.kinds { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.fields input { display: block; margin-top: .3rem; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .confirm { display: flex; align-items: start; gap: .45rem; }
 #retention .toolbar, #level-form .toolbar { margin-top: .8rem; }
-.levels { grid-template-columns: 1fr; margin-top: 1rem; }
 #level-fields { display: grid; gap: .45rem; }
 #level-form .confirm { color: inherit; }
 details { margin-top: 1rem; padding: .65rem 0; border-top: 1px solid var(--stroke); color: var(--muted); }
 summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .4rem .9rem; }
 .options dd { margin: 0; }
-.health-section { margin-top: 1.6rem; }
+.health-section { margin-top: .4rem; }
 
 @media (prefers-reduced-motion: reduce) {
   .brand::after, .connection::before, .session-row-state::before { animation: none !important; }
@@ -361,7 +347,7 @@ summary { cursor: pointer; }
   .masthead nav { order: 1; width: 100%; }
   nav a { padding: .4rem .7rem; }
   .account button { min-height: 1.9rem; padding: .2rem .45rem; font-size: .8rem; }
-  .settings, .storage-grid, .fields, .fields.kinds, .options { grid-template-columns: 1fr; }
+  .options { grid-template-columns: 1fr; }
   .session-heading { grid-template-columns: minmax(0, 1fr); }
   #close-terminal { justify-self: start; }
   .session-heading > div:first-child p { display: block; margin-inline-start: 0; }
@@ -431,3 +417,29 @@ details.fold details.fold { margin-inline-start: .9rem; }
 .profile-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .4rem; align-items: center; padding: .1rem 0; border: 0; }
 #cabinet-filters, #search-filters { margin-block-start: .5rem; }
 #output-matches .match-session { margin-block-start: .7rem; padding-block-start: .35rem; border: 0; border-block-start: 1px solid var(--stroke); font: 650 .82rem var(--mono); }
+
+/* Storage: the volume as one bar, then one table that is both what is used and the retention limits. */
+.disk { display: flex; block-size: 1.1rem; margin-block: .9rem .4rem; border: 1px solid var(--stroke); border-radius: .3rem; overflow: hidden; }
+.disk i { min-inline-size: 3px; }
+.disk .free, .disk .other { min-inline-size: 0; }
+:is(.disk, .disk-legend) .shells { background: var(--cyan); }
+:is(.disk, .disk-legend) .ptys { background: var(--magenta); }
+:is(.disk, .disk-legend) .pipes { background: var(--yellow); }
+:is(.disk, .disk-legend) .text { background: var(--ink); }
+:is(.disk, .disk-legend) .other { background: var(--stroke); }
+.disk-legend { display: flex; flex-wrap: wrap; gap: .2rem 1rem; font: .74rem var(--mono); color: var(--muted); }
+.disk-legend i { display: inline-block; inline-size: .6rem; block-size: .6rem; margin-inline-end: .35rem; border-radius: 2px; }
+.disk-legend .free { border: 1px solid var(--stroke); }
+#retention h2, .storage-h { margin-block: 1.3rem .1rem; font: 700 .95rem system-ui, sans-serif; }
+.keep { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem 8.5rem 5.5rem; gap: 0 .9rem; align-items: baseline; margin-block-start: .5rem; font: .8rem var(--mono); }
+.keep > div { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; padding: .35rem .2rem; border-block-end: 1px solid color-mix(in srgb, var(--stroke) 55%, transparent); }
+.keep > .head { padding-block: .15rem; font-weight: 700; font-size: .64rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.keep .num { text-align: end; font-variant-numeric: tabular-nums; }
+.keep .what { display: block; max-inline-size: 60ch; font: .8rem/1.4 system-ui, sans-serif; color: var(--muted); }
+.keep input { inline-size: 100%; min-height: 1.6rem; padding: 0 .4rem; font: .78rem var(--mono); text-align: end; }
+/* The limits are read as text until they are being changed. */
+#retention:not([data-editing]) :is(.keep input, .editing) { display: none; }
+#retention[data-editing] :is(.shown, #limits-edit) { display: none; }
+.fill-order { margin: .2rem 0 1rem; padding-inline-start: 1.4rem; font-size: .86rem; }
+.fill-order li { padding: .05rem 0; border: 0; }
+#storage details.fold > :not(summary) { margin-block: .4rem; }

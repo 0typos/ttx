@@ -276,53 +276,52 @@
         <div><h1 id="storage-title" tabindex="-1">Storage</h1><p id="store-path" class="meta"></p></div>
         <span id="sample-time" class="meta"></span>
       </div>
-      <div class="storage-grid">
-        <article><h2>Raw recordings</h2><strong id="raw-used"></strong><meter id="raw-meter" min="0" max="1"></meter><p id="raw-target"></p></article>
-        <article><h2>Derived text</h2><strong id="text-used"></strong><meter id="text-meter" min="0" max="1"></meter><p id="text-target"></p></article>
-        <article><h2>Volume available</h2><strong id="available"></strong><meter id="free-meter" min="0" max="1"></meter><p id="volume-total"></p></article>
-      </div>
-      <div class="storage-grid" aria-label="Raw recordings by kind">
-        <article><h2>Shells</h2><strong id="shells-used"></strong><meter id="shells-meter" min="0" max="1"></meter><p id="shells-target"></p></article>
-        <article><h2>Ptys</h2><strong id="ptys-used"></strong><meter id="ptys-meter" min="0" max="1"></meter><p id="ptys-target"></p></article>
-        <article><h2>Pipes</h2><strong id="pipes-used"></strong><meter id="pipes-meter" min="0" max="1"></meter><p id="pipes-target"></p></article>
-      </div>
-      <div class="settings">
-        <form id="retention">
-          <h2>Retention targets</h2>
-          <p id="retention-scope" hidden>This session can monitor storage. Retention changes require a code from <code>ttx dashboard code --manage-retention</code>.</p>
-          <fieldset id="limit-fields" disabled>
-            <div class="fields">
-              <label>Raw target<input id="raw-input" type="text" required maxlength="24" spellcheck="false"></label>
-              <label>Derived-text target<input id="text-input" type="text" required maxlength="24" spellcheck="false"></label>
-            </div>
-            <p class="meta">Use bytes or a binary suffix such as <code>10G</code> or <code>512M</code>.</p>
-            <div class="fields kinds">
-              <label>Shells cap<input id="shells-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
-              <label>Ptys cap<input id="ptys-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
-              <label>Pipes cap<input id="pipes-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
-              <label>Shells max age<input id="shells-age-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
-              <label>Ptys max age<input id="ptys-age-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
-              <label>Pipes max age<input id="pipes-age-input" type="text" maxlength="24" spellcheck="false" placeholder="None"></label>
-            </div>
-            <p class="meta">Each kind's cap is a share of the raw target; over the raw target, pipes give way first, then ptys, then shells. An age such as <code>30d</code>, <code>12h</code> or <code>90m</code> expires a segment that long after its last write. Leave empty for none.</p>
-            <label class="confirm" id="decrease" hidden><input id="confirm" type="checkbox"> I understand older history may expire permanently.</label>
-            <div class="toolbar">
-              <button id="save" type="submit">Apply targets</button>
-              <button id="reset" class="secondary" type="button" hidden>Use current targets</button>
-            </div>
-          </fieldset>
-          <p id="save-result" role="status"></p>
-        </form>
-        <aside aria-labelledby="budget-title">
-          <h2 id="budget-title">Plan your budget</h2>
-          <p id="cap-summary"></p>
-          <p>Leave room for the SQLite index, host logs, and active recordings. The targets apply at the next retention sweep and can be exceeded between sweeps.</p>
-          <p>Identical rendered text is deduplicated in the search index. Raw segments and the derived-text archive are uncompressed.</p>
-        </aside>
-      </div>
-      <div class="settings levels">
+      <div id="disk" class="disk" role="img" hidden></div>
+      <p id="disk-legend" class="disk-legend"></p>
+      <form id="retention">
+        <h2>What is kept, and for how long</h2>
+        <p class="meta">A recording is removed when it passes its age, or when its kind passes its limit, whichever comes first; the oldest go first. Limits apply at the next retention sweep and can be passed between sweeps.</p>
+        <fieldset id="limit-fields" disabled>
+          <div class="keep" role="table" aria-label="Storage used and retention limits by kind">
+            <div class="head" role="row"><span>Kind</span><span class="num">Used</span><span class="num">Limit</span><span class="num">Max age</span></div>
+            <div role="row"><span><b>Shells</b><span class="what">Sessions started with <code>ttx shell</code>. The last to go when the store fills.</span></span><span id="shells-used" class="num"></span>
+              <span class="num"><span id="shells-target" class="shown"></span><input id="shells-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="shared" aria-label="Shells limit"></span>
+              <span class="num"><span id="shells-age" class="shown"></span><input id="shells-age-input" type="text" maxlength="24" spellcheck="false" placeholder="none" aria-label="Shells max age"></span></div>
+            <div role="row"><span><b>Terminals</b><span class="what">Every other terminal ttx saw: an editor's, an SSH login, a multiplexer's pane.</span></span><span id="ptys-used" class="num"></span>
+              <span class="num"><span id="ptys-target" class="shown"></span><input id="ptys-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="shared" aria-label="Terminals limit"></span>
+              <span class="num"><span id="ptys-age" class="shown"></span><input id="ptys-age-input" type="text" maxlength="24" spellcheck="false" placeholder="none" aria-label="Terminals max age"></span></div>
+            <div role="row"><span><b>No terminal</b><span class="what">Commands a program started without a terminal, as an agent or <code>make</code> does, with what they wrote.</span></span><span id="pipes-used" class="num"></span>
+              <span class="num"><span id="pipes-target" class="shown"></span><input id="pipes-cap-input" type="text" maxlength="24" spellcheck="false" placeholder="shared" aria-label="No terminal limit"></span>
+              <span class="num"><span id="pipes-age" class="shown"></span><input id="pipes-age-input" type="text" maxlength="24" spellcheck="false" placeholder="none" aria-label="No terminal max age"></span></div>
+            <div role="row"><span><b>Searchable text</b><span class="what">The plain text read out of recordings so that search works. It outlives the replay it came from.</span></span><span id="text-used" class="num"></span>
+              <span class="num"><span id="text-target" class="shown"></span><input id="text-input" type="text" required maxlength="24" spellcheck="false" aria-label="Searchable text limit"></span>
+              <span class="num meta">none</span></div>
+            <div role="row"><span><b>All recordings</b><span class="what">The three kinds of recording together. Past this, the order below applies.</span></span><span id="raw-used" class="num"></span>
+              <span class="num"><span id="raw-target" class="shown"></span><input id="raw-input" type="text" required maxlength="24" spellcheck="false" aria-label="All recordings limit"></span>
+              <span class="num meta">none</span></div>
+          </div>
+          <p class="meta editing">A size is in bytes or with a binary suffix such as <code>10G</code> or <code>512M</code>; an age such as <code>30d</code>, <code>12h</code> or <code>90m</code> counts from a recording's last write. Left empty, a kind has no limit or age of its own and shares the limit for all recordings.</p>
+          <label class="confirm" id="decrease" hidden><input id="confirm" type="checkbox"> I understand older history may expire permanently.</label>
+          <div class="toolbar">
+            <button id="limits-edit" class="secondary" type="button">Change limits</button>
+            <button id="save" class="editing" type="submit">Apply limits</button>
+            <button id="limits-cancel" class="secondary editing" type="button">Cancel</button>
+            <button id="reset" class="secondary" type="button" hidden>Use current limits</button>
+          </div>
+        </fieldset>
+        <p id="retention-scope" class="meta" hidden>This sign-in can read storage. Changing limits needs a code from <code>ttx dashboard code --manage-retention</code>.</p>
+        <p id="save-result" role="status"></p>
+      </form>
+      <h2 class="storage-h">When the store fills</h2>
+      <ol class="fill-order">
+        <li>Commands without a terminal are removed first, oldest first.</li>
+        <li>Then other terminals.</li>
+        <li>Then <code>ttx shell</code> sessions.</li>
+        <li>At 125% of the limit for all recordings, removal no longer waits for the next sweep.</li>
+      </ol>
+      <details class="fold">
+        <summary>What is recorded <span id="level-summary"></span></summary>
         <form id="level-form">
-          <h2>What is recorded</h2>
           <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires a code from <code>ttx dashboard code --manage-retention</code>.</p>
           <fieldset id="level-fields" disabled>
             <label class="confirm"><input type="radio" name="level" value="pipes"> Every terminal, and commands started without one (as an agent starts them) with what they write</label>
@@ -333,17 +332,17 @@
           </fieldset>
           <p id="level-result" role="status"></p>
         </form>
-      </div>
-      <details>
-        <summary>Daemon startup options</summary>
+      </details>
+      <details class="fold">
+        <summary>Capture health <span id="health-summary"></span></summary>
+        <section class="health-section" aria-labelledby="health-title"><h2 id="health-title" class="visually-hidden">Capture notices</h2><p id="health-empty"></p><ul id="notices"></ul></section>
+        <p class="meta">Set when the daemon starts:</p>
         <dl class="options">
           <dt>Capture pins <code>--pin-dir</code></dt><dd id="pin-dir"></dd>
           <dt>History indexer <code>--indexer</code></dt><dd id="indexer"></dd>
           <dt>Relay commands <code>--relay-commands</code></dt><dd id="relay-commands"></dd>
         </dl>
-        <p>Change these startup options when you restart the daemon.</p>
       </details>
-    <section class="health-section" aria-labelledby="health-title"><h2 id="health-title">Capture notices</h2><p id="health-empty"></p><ul id="notices"></ul></section>
     </section>
     <template id="output-template">
       <div class="command-body">
