@@ -940,11 +940,18 @@ function renderTerminals(sessions) {
 }
 
 
+// What the list of recordings knows of a live session: how many commands so far, how much it has
+// written and when it began. A find lists matches, not these, so then nothing is said.
+const liveFacts = item => recordingFilter === null ? recordingRows.find(row => row.recording === item.recording || row.recording === item.managed) : undefined;
+
 function liveRow(item) {
   const title = `pts${item.tty}`;
   const named = labelOf(item.recording);
+  const listed = liveFacts(item);
   const meta = [named ? title : null, item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
-    item.owner == null ? null : `UID ${item.owner}`].filter(Boolean).join(" · ");
+    listed?.commands == null ? null : count(listed.commands, "command"), listed?.bytes ? size(listed.bytes) : null,
+    listed?.created_ms ? `since ${ran(listed.created_ms)}` : null,
+    listed?.by ?? (item.owner == null ? null : `UID ${item.owner}`)].filter(Boolean).join(" · ");
   return sessionRow(item.recording, named ?? title, meta, item.paused ? "Paused" : "Live", true, item.paused, title);
 }
 
@@ -954,7 +961,7 @@ function renderLive() {
   label("session-count", liveTerminals.size);
   label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
   const list = byId("sessions");
-  const snapshot = JSON.stringify([rows, rows.map(item => labelOf(item.recording))]);
+  const snapshot = JSON.stringify([rows, rows.map(item => labelOf(item.recording)), rows.map(item => liveFacts(item) ?? null)]);
   if (list.dataset.snapshot === snapshot || naming?.isConnected) return;
   list.dataset.snapshot = snapshot;
   const focused = document.activeElement;
@@ -1028,6 +1035,17 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
       return cell;
     }));
   }
+  // Follow it with +, stop with −: markRows keeps the sign and its name in step with what is followed.
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "secondary session-add";
+  add.dataset.recording = id;
+  add.textContent = "+";
+  add.onclick = () => {
+    open(true);
+    // The lists are dealt again: the keyboard stays on this session's button, wherever it still is.
+    [...document.querySelectorAll("#drawer .session-add")].find(el => el.dataset.recording === id)?.focus({ preventScroll: true });
+  };
   const more = document.createElement("button");
   more.type = "button";
   more.className = "secondary session-more";
@@ -1048,9 +1066,9 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
       [hasTag(id, HIDE) ? "Show again" : "Hide", "x", after(() => mark(id, HIDE))],
     ]),
     [labelOf(id) ? "Change the label" : "Give it a label", "l", () => nameSession(row, id)],
-    [button.hasAttribute("data-followed") ? "Stop following" : "Follow", "+", after(() => open(true))],
+    button.hasAttribute("data-followed") ? ["Stop following", "-", after(() => open(true))] : ["Follow", "+", after(() => open(true))],
   ]);
-  row.append(button, more);
+  row.append(button, add, more);
   return row;
 }
 
@@ -1123,7 +1141,12 @@ function markRows() {
     const within = set => inSet(set, id) || [...liveTerminals.values()].some(item => item.recording === id && inSet(set, item.managed));
     if (within("peek")) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
-    row.toggleAttribute("data-followed", within("follow"));
+    const followed = within("follow");
+    row.toggleAttribute("data-followed", followed);
+    const add = row.nextElementSibling;
+    add.textContent = followed ? "−" : "+";
+    add.setAttribute("aria-label", `${followed ? "Stop following" : "Follow"} ${row.dataset.name}`);
+    add.title = followed ? "Stop following" : "Follow";
   }
 }
 

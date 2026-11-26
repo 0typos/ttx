@@ -151,9 +151,9 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 /* In a window too narrow for the columns, the recorded table scrolls sideways within the cabinet. */
 #recorded-box { overflow-x: auto; }
 #recorded-box > .session-cols, #recorded-box .session-list { min-inline-size: 40rem; }
-/* The headings sit over the cells: the same columns, less the button that ends a row. */
+/* The headings sit over the cells: the same columns, less the two buttons that end a row. */
 .session-cols, .session-row.session-cells { display: grid; grid-template-columns: var(--session-cols); column-gap: .5rem; align-items: baseline; }
-.session-cols { margin-inline-end: 2.1rem; padding: .15rem .5rem .15rem calc(.5rem + 2px); font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.session-cols { margin-inline-end: 4.2rem; padding: .15rem .5rem .15rem calc(.5rem + 2px); font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 .session-cells .session-row-title { max-inline-size: none; }
 .session-row.session-cells > .meta { flex: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; font-size: .74rem; }
 /* A heading orders the table by its column; the one in use shows which way. */
@@ -167,7 +167,7 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 .session-naming { flex: 1; display: flex; }
 .session-naming input { flex: 1; min-height: 1.6rem; padding: .1rem .45rem; font-size: .8rem; }
 .session-browser li { display: flex; align-items: stretch; gap: .2rem; border: 0; padding: 0; }
-.session-more { flex: none; min-height: 0; inline-size: 1.9rem; padding: 0; font: 1rem var(--mono); border-color: transparent; color: var(--muted); }
+.session-add, .session-more { flex: none; min-height: 0; inline-size: 1.9rem; padding: 0; font: 1rem var(--mono); border-color: transparent; color: var(--muted); }
 /* A highlighted session carries a star and a yellow edge; a hidden one waits, dimmed, in its day's last fold. */
 .session-row[data-mark=highlight] { border-inline-start-color: var(--yellow); }
 .session-row .star, .session-meta .star { color: var(--yellow); }
@@ -185,6 +185,7 @@ details.hidden-fold .session-row { opacity: .62; }
 .session-row:hover:not(:disabled) { background: var(--raised); filter: none; }
 /* A followed session keeps its place in the list, marked in magenta; the one picked to look at is the raised, cyan one. */
 .session-row[data-followed] { border-inline-start-color: var(--magenta); }
+.session-row[data-followed] + .session-add { color: var(--magenta); }
 .session-row[data-followed] .session-row-title::before { content: "◆"; flex: none; font-size: .6rem; color: var(--magenta); }
 .session-row[aria-current=true] { border-inline-start-color: var(--cyan); background: var(--raised); }
 .viewing { align-items: center; margin-block-end: .2rem; }
