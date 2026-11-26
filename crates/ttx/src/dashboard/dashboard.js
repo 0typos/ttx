@@ -1367,8 +1367,13 @@ function renderRecordings() {
       const groups = origins.flatMap(origin => {
         const mine = kept.filter(item => originOf(item) === origin)
           .sort((a, b) => hasTag(b.recording, HIGHLIGHT) - hasTag(a.recording, HIGHLIGHT));
-        // Programs can start commands by the hundred: those wait folded.
-        return mine.length ? [cabinetFold("origin", `${day}|${origin}`, origin !== "no terminal", origin, mine.length, listing(mine))] : [];
+        if (!mine.length) return [];
+        if (origin !== "no terminal") return [cabinetFold("origin", `${day}|${origin}`, true, origin, mine.length, listing(mine))];
+        // Programs can start commands by the hundred: those wait folded, each program's runs
+        // together under its name (claude, codex, make, systemd), so one source can be read alone.
+        const programs = [...Map.groupBy(mine, sessionKind)].map(([program, runs]) => cabinetFold("program", `${day}|${origin}|${program}`, true, program,
+          `${count(runs.length, "launch", "es")} · ${count(runs.reduce((sum, run) => sum + (run.commands ?? 0), 0), "command")}`, listing(runs)));
+        return [cabinetFold("origin", `${day}|${origin}`, false, origin, mine.length, ...programs)];
       });
       return cabinetFold("day", day, index === 0,
         new Date(day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" }),

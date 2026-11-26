@@ -171,7 +171,10 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 /* A highlighted session carries a star and a yellow edge; a hidden one waits, dimmed, in its day's last fold. */
 .session-row[data-mark=highlight] { border-inline-start-color: var(--yellow); }
 .session-row .star, .session-meta .star { color: var(--yellow); }
-details.origin, details.hidden-fold { margin: 0; padding: 0; border: 0; color: inherit; }
+details.origin, details.hidden-fold, details.program { margin: 0; padding: 0; border: 0; color: inherit; }
+/* Under "no terminal", each launching program's runs are a fold of their own, a step in. */
+details.program { margin-inline-start: .7rem; }
+details.program > summary { padding: .2rem .5rem .05rem; font: 650 .72rem var(--mono); color: var(--ink); }
 details.origin > summary { padding: .25rem .5rem .05rem; font: 650 .7rem var(--mono); color: var(--cyan); }
 details.hidden-fold > summary { padding: .1rem .5rem .25rem; font: .72rem var(--mono); color: var(--muted); }
 details.hidden-fold .session-row { opacity: .62; }

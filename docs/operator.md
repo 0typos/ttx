@@ -1062,7 +1062,9 @@ has three folding sections: the sessions you are following, live terminals,
 and recorded sessions. Recorded sessions fold by day under shared column
 headings, and within a day by where they came from: **ttx shell**, **ttx exec**
 (run without a terminal; at a terminal it is kept as a `ttx shell` session is),
-**terminals**, and **no terminal**, which starts folded; a click on a heading orders the sessions within each day by that
+**terminals**, and **no terminal**, which starts folded and groups its runs
+under the program that launched them (`claude`, `codex`, `make`), each with
+how many times it launched and how many commands those ran; a click on a heading orders the sessions within each day by that
 column, and a second click turns the order round. The headings are: name or short id, kind, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
