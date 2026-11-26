@@ -185,6 +185,13 @@ pub(super) fn commands_child(
         }
         filters.validate().map_err(Status::invalid_argument)?;
     }
+    let window = (req.started_since_unix_ns, req.started_before_unix_ns);
+    let windowed = window != (None, None);
+    if windowed && !req.recordings_only {
+        return Err(Status::invalid_argument(
+            "a start window is for a listing of recordings",
+        ));
+    }
     let mut keys = scope.keys(data);
     restrict_recording(data, &mut keys, req.recording.clone())?;
     let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
@@ -196,9 +203,13 @@ pub(super) fn commands_child(
     }
     let limit = req.limit.clamp(1, 250);
     if req.recordings_only {
+        if windowed {
+            keys.retain(|key| started_within(key, window));
+        }
         let recordings = list_recordings(binary, data, req, keys, limit as usize, labels)?;
         return Ok(ListStoreCommandsReply {
             recordings: Some(recordings),
+            filters_applied: windowed,
             ..Default::default()
         });
     }
@@ -392,6 +403,17 @@ fn list_recordings(
 /// Report a count failure unless its status is Unavailable.
 fn count_failure_message(status: &Status) -> Option<&str> {
     (status.code() != tonic::Code::Unavailable).then(|| status.message())
+}
+
+/// Whether recording `key` started (the time in its id) at or after `since` and before
+/// `before`, to the millisecond its id keeps; one whose id says no time is not.
+fn started_within(key: &str, (since, before): (Option<u64>, Option<u64>)) -> bool {
+    let Some(id) = key.rsplit('/').next().and_then(Id::parse_canonical) else {
+        return false;
+    };
+    let started = id.unix_millis().saturating_mul(1_000_000);
+    // `since` within the millisecond it started still takes it.
+    since.is_none_or(|s| started >= s - s % 1_000_000) && before.is_none_or(|b| started < b)
 }
 
 /// Sort all recording key forms by their shared time-ordered ID suffix.
@@ -934,6 +956,80 @@ exec /bin/cat "$index/reply"
             )
             .keys
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_recording_list_takes_a_start_window_before_its_limit() {
+        let store = tempfile::tempdir().expect("store");
+        let data = store.path();
+        let at = |ms: u64| Id::from_parts(ms, 1).to_string();
+        let (old, middle, new) = (at(1_000), format!("owned/1000/{}", at(2_000)), at(3_000));
+        for key in [&old, &new] {
+            std::fs::create_dir_all(data.join("terminals").join(key)).expect("observed");
+        }
+        std::fs::create_dir_all(data.join(&middle)).expect("owned");
+        let labels = Mutex::new(Labels::load(data));
+        let list = |recordings_only, since: Option<u64>, before: Option<u64>| {
+            commands_child(
+                Path::new("/unused"),
+                data,
+                HistoryScope::All,
+                &ListStoreCommandsRequest {
+                    recordings_only,
+                    started_since_unix_ns: since.map(|ms| ms * 1_000_000),
+                    started_before_unix_ns: before.map(|ms| ms * 1_000_000),
+                    limit: 1,
+                    ..Default::default()
+                },
+                &labels,
+            )
+        };
+        let keys = |since, before| {
+            let reply = list(true, since, before).expect("recording list");
+            assert_eq!(reply.filters_applied, since.is_some() || before.is_some());
+            reply.recordings.expect("recordings").keys
+        };
+        assert_eq!(keys(None, None), [new.as_str()], "the newest, unwindowed");
+        assert_eq!(keys(Some(1_500), Some(2_500)), [middle.as_str()]);
+        assert_eq!(
+            keys(None, Some(2_000)),
+            [old.as_str()],
+            "before is exclusive"
+        );
+        assert_eq!(
+            keys(Some(2_000), Some(3_000)),
+            [middle.as_str()],
+            "since inclusive"
+        );
+        assert!(keys(Some(4_000), None).is_empty());
+        let mid_millisecond = commands_child(
+            Path::new("/unused"),
+            data,
+            HistoryScope::All,
+            &ListStoreCommandsRequest {
+                recordings_only: true,
+                started_since_unix_ns: Some(2_000_500_000),
+                started_before_unix_ns: Some(2_500_000_000),
+                limit: 1,
+                ..Default::default()
+            },
+            &labels,
+        );
+        assert_eq!(
+            mid_millisecond
+                .expect("listing")
+                .recordings
+                .expect("recordings")
+                .keys,
+            [middle.as_str()],
+            "since inside the millisecond the id keeps"
+        );
+        assert_eq!(
+            list(false, Some(1_000), None)
+                .expect_err("a window on commands")
+                .code(),
+            tonic::Code::InvalidArgument
         );
     }
 

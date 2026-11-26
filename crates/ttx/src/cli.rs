@@ -1033,7 +1033,20 @@ mod tests {
         );
         let cli = parse(&["key", "extend", "ci", "--expires", "30d", "--uid", "1000"]);
         assert!(
-            matches!(&cli.command, Command::Key { command: key::Key::Extend { name, expires, uid: Some(1000) } } if name == "ci" && *expires == 30 * 86_400),
+            matches!(&cli.command, Command::Key { command: key::Key::Extend { name, expires, uid: Some(1000), later_only: false } } if name == "ci" && *expires == 30 * 86_400),
+            "{cli:?}"
+        );
+        let cli = parse(&["key", "extend", "ci", "--expires", "1d", "--later-only"]);
+        assert!(
+            matches!(
+                &cli.command,
+                Command::Key {
+                    command: key::Key::Extend {
+                        later_only: true,
+                        ..
+                    }
+                }
+            ),
             "{cli:?}"
         );
         let cli = parse(&["key", "add", "ci", "--session", "build"]);

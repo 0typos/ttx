@@ -1,6 +1,6 @@
 //! Derive searchable text and command boundaries from one recording's frames.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use ttx_id::Id;
 use ttx_index::{COMMAND_SCREEN, Derived, Seen};
 use ttx_log::Reader;
 use ttx_log::unsearchable::{self, Unsearchable};
-use ttx_model::{Coord, Deriver, Fact, Mark, Scanner};
+use ttx_model::{Command, Coord, Deriver, Fact, Mark, Scanner};
 use ttx_render::{Ghostty, Kind, Render, Text};
 
 use crate::stops_capture;
@@ -45,6 +45,8 @@ pub(crate) struct Session {
     run: bool,
     /// A run's commands whose output may be kept, waiting for its files to be finished.
     piped: Vec<Waiting>,
+    /// How much each command wrote, as far as can be told.
+    sizes: Sizes,
     /// What root's rules keep out of search here: a run's commands, as their argument frames
     /// and the daemon's note beside them say; a terminal's spans, as its marker frames say.
     unsearchable: Unsearchable,
@@ -59,6 +61,53 @@ struct Waiting {
     start_ns: u64,
     /// Its destinations: 0 its standard output, 1 its error where that was another.
     slots: Vec<u8>,
+    /// Bytes its finished destinations were written; None once one cannot be told.
+    bytes: Option<u64>,
+}
+
+/// What tells how many bytes each command wrote: for a terminal's, the output read before
+/// the frames its bounds name; for a run's, what its destinations' files say.
+#[derive(Default)]
+struct Sizes {
+    /// Output bytes read so far.
+    seen: u64,
+    /// The latest output frames and the output before each: a marker's opening can lie in one
+    /// before the frame its end is in.
+    recent: VecDeque<((Id, u64), u64)>,
+    /// The output before each frame a command's bounds can name: one holding a marker, an
+    /// exec or an exit. Commands' worth, not frames'.
+    // shortcut: never pruned, so a terminal open for months keeps one entry per command in
+    // memory; prune entries older than the oldest open command if that ever shows in a profile.
+    before: HashMap<(Id, u64), u64>,
+    /// A run's commands' bytes written, by kernel id, once every destination is finished.
+    piped: HashMap<u64, u64>,
+}
+
+impl Sizes {
+    /// Output frames remembered for an opening marker's frame.
+    const RECENT: usize = 8;
+
+    /// Keep the output before `at`'s frame, when it is one of the latest.
+    fn mark(&mut self, at: Coord) {
+        let frame = (at.segment, at.offset);
+        if let Some(&(_, before)) = self.recent.iter().find(|(f, _)| *f == frame) {
+            self.before.insert(frame, before);
+        }
+    }
+
+    /// Output bytes read before `at`.
+    fn at(&self, at: Coord) -> Option<u64> {
+        let before = self.before.get(&(at.segment, at.offset))?;
+        Some(before + u64::from(at.byte))
+    }
+
+    /// How many bytes `c` wrote, where that is known.
+    fn of(&self, c: &Command) -> Option<u64> {
+        match c.output {
+            Some(b) => self.at(b.to)?.checked_sub(self.at(b.from)?),
+            None => self.piped.get(&c.cid?).copied(),
+        }
+    }
 }
 
 /// How long a command's output is waited for: its files are finished at its end.
@@ -193,6 +242,7 @@ impl Session {
             at: None,
             run: key.starts_with("runs/"),
             piped: Vec::new(),
+            sizes: Sizes::default(),
             unsearchable: Unsearchable::default(),
         })
     }
@@ -312,24 +362,38 @@ impl Session {
         self.piped.retain(|w| {
             !hidden.hides_command(w.cid) && !hidden.hides((Id::from_bytes(w.from.0), w.from.1))
         });
-        let chunks = &mut self.chunks;
+        let (chunks, sizes) = (&mut self.chunks, &mut self.sizes);
         self.piped.retain_mut(|command| {
             let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;
+            let bytes = &mut command.bytes;
             command.slots.retain(|&slot| {
                 let file = piped::path(dir, command.cid, slot);
                 // A concurrent end can arrive after the tail check. Before the
                 // deadline the full read still has a chance to see it.
                 if file.exists() && !piped::finished(&file) && !still_waiting {
+                    *bytes = None;
                     return false;
                 }
                 let output = match piped::find(dir, command.cid, slot) {
                     Found::Piped(output) => output,
-                    Found::Expired => return false,
-                    Found::None => return still_waiting,
+                    Found::Expired => {
+                        *bytes = None;
+                        return false;
+                    }
+                    Found::None => {
+                        *bytes = bytes.filter(|_| still_waiting);
+                        return still_waiting;
+                    }
                 };
                 let Some(end) = &output.end else {
+                    *bytes = bytes.filter(|_| still_waiting);
                     return still_waiting;
                 };
+                // A cut destination's offset is only what arrived before following stopped.
+                *bytes = bytes
+                    .filter(|_| end.kind != piped::Kind::Cut)
+                    .zip(output.seen())
+                    .map(|(b, seen)| b + seen);
                 if let Some(text) = piped_text(&output).filter(|t| !t.trim().is_empty()) {
                     chunks.out.push((
                         Seen {
@@ -346,6 +410,11 @@ impl Session {
                 }
                 false
             });
+            if command.slots.is_empty()
+                && let Some(bytes) = command.bytes
+            {
+                sizes.piped.insert(command.cid, bytes);
+            }
             !command.slots.is_empty()
         });
     }
@@ -413,6 +482,11 @@ impl Session {
             Some(Body::Output(o)) => {
                 self.last = at;
                 chunks.frame(segment, offset);
+                let sizes = &mut self.sizes;
+                if sizes.recent.len() == Sizes::RECENT {
+                    sizes.recent.pop_front();
+                }
+                sizes.recent.push_back(((segment, offset), sizes.seen));
                 // Keys and their return often arrive in one read, before
                 // the echo: the submitted line is read just before the
                 // first line feed that leaves it.
@@ -462,6 +536,10 @@ impl Session {
                             _ => {}
                         }
                         let input_start = mark == Mark::InputStart;
+                        sizes.mark(coord(from + byte));
+                        if let Some(opening) = opening {
+                            sizes.mark(opening);
+                        }
                         deriver.mark_at(coord(from + byte), opening, at, mark);
                         if input_start && let Some(prompt) = r.cursor_line()? {
                             deriver.prompt(&prompt);
@@ -479,13 +557,16 @@ impl Session {
                     }
                 }
                 chunks.rendered(texts, screen_start, at);
+                sizes.seen += o.data.len() as u64;
             }
             // An agent-owned terminal's spool: the recorder started a
             // submitted argv, and it ended.
             Some(Body::Exec(e)) if !e.argv.is_empty() => {
+                self.sizes.before.insert((segment, offset), self.sizes.seen);
                 deriver.executed(coord(0), at, &e.argv, &e.cwd);
             }
             Some(Body::Exit(e)) => {
+                self.sizes.before.insert((segment, offset), self.sizes.seen);
                 deriver.exited_at(Some(coord(0)), at, e.exit_code);
                 // In a run, the exit of the command that process was.
                 if let Some(process) = e.process.as_ref().filter(|_| self.run) {
@@ -507,6 +588,15 @@ impl Session {
                         _ => None,
                     })
                     .collect();
+                // Its byte count covers all it wrote only when its output and its error each
+                // go to a followed destination or nowhere: a device or an unknown one is not
+                // counted, and would make "wrote nothing" a lie.
+                let counted = [1, 2].iter().all(|&fd| {
+                    a.stdio.iter().any(|one| {
+                        one.fd == fd
+                            && matches!(one.kind(), K::File | K::Pipe | K::Socket | K::Closed)
+                    })
+                });
                 // Kept out of search by root's rules: the command from its first frame (an exec
                 // in place is the command it was), and its output.
                 if a.not_searchable {
@@ -515,6 +605,9 @@ impl Session {
                         .commands
                         .push((a.cid, (start.segment, start.offset)));
                     self.piped.retain(|w| w.cid != a.cid);
+                } else if a.cid != 0 && slots.is_empty() && counted {
+                    // Both destinations closed: it wrote nothing, and nothing is left to wait on.
+                    self.sizes.piped.insert(a.cid, 0);
                 } else if a.cid != 0
                     && !slots.is_empty()
                     && !self.piped.iter().any(|w| w.cid == a.cid)
@@ -524,6 +617,7 @@ impl Session {
                         from: (segment.to_bytes(), offset),
                         start_ns: at,
                         slots,
+                        bytes: counted.then_some(0),
                     });
                 }
                 deriver.launched(
@@ -620,6 +714,7 @@ impl Session {
             self.deriver.clone(),
             chunks,
             &facts[self.facts_fed.min(facts.len())..],
+            &self.sizes,
         ))
     }
 
@@ -649,16 +744,20 @@ impl Session {
             self.deriver,
             self.chunks,
             &facts[self.facts_fed.min(facts.len())..],
+            &self.sizes,
         ))
     }
 }
 
 /// The records, with the facts not yet fed.
-fn derive(mut deriver: Deriver, chunks: Chunks, facts: &[(u64, Fact)]) -> Derived {
+fn derive(mut deriver: Deriver, chunks: Chunks, facts: &[(u64, Fact)], sizes: &Sizes) -> Derived {
     for (t, f) in facts {
         deriver.fact(*t, f.clone());
     }
-    let (submissions, commands) = deriver.finish();
+    let (submissions, mut commands) = deriver.finish();
+    for c in &mut commands {
+        c.output_bytes = sizes.of(c);
+    }
     Derived {
         chunks: chunks.finish(),
         submissions,
@@ -1055,6 +1154,11 @@ mod tests {
         assert_eq!((stdout.as_str(), stderr.as_str()), ("stdout", "stderr"));
         assert_eq!(out.to, Some((segment.to_bytes(), 48)));
         assert_eq!(err.to, Some((segment.to_bytes(), 49)));
+        assert_eq!(
+            session.sizes.piped.get(&3),
+            Some(&12),
+            "both destinations' bytes"
+        );
 
         let stdout_path = piped::path(run.path(), 3, 0);
         fs::write(ttx_log::tombstone::expired_marker(&stdout_path), b"").expect("expiry marker");
@@ -1084,12 +1188,14 @@ mod tests {
                 from: (segment, 48),
                 start_ns,
                 slots: vec![0, 1],
+                bytes: Some(0),
             },
             Waiting {
                 cid: 4,
                 from: (segment, 96),
                 start_ns,
                 slots: vec![0],
+                bytes: Some(0),
             },
         ];
         let data = Record {
@@ -1127,7 +1233,92 @@ mod tests {
         };
         assert_eq!(output, "kept output");
         assert_eq!(seen.from, Some((segment, 96)));
+        assert_eq!(session.sizes.piped.get(&4), Some(&11));
+        assert_eq!(
+            session.sizes.piped.get(&3),
+            None,
+            "one that never finished is not known"
+        );
         assert_eq!(seen.last_unix_ns, start_ns + 2);
+    }
+
+    #[test]
+    fn a_cut_destination_or_an_uncounted_one_leaves_the_bytes_unknown() {
+        use ttx_log::piped::{self, Kind, Record};
+
+        let run = tempfile::tempdir().expect("run directory");
+        let id = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let mut session = Session::keyed(&format!("runs/{id}"), &id).expect("run session");
+        session.piped = vec![Waiting {
+            cid: 5,
+            from: (segment.to_bytes(), 48),
+            start_ns: 100,
+            slots: vec![0],
+            bytes: Some(0),
+        }];
+        let records = [
+            Record {
+                ts_unix_ns: 101,
+                offset: 0,
+                kind: Kind::Data,
+                data: b"partial".to_vec(),
+            },
+            Record {
+                ts_unix_ns: 102,
+                offset: 7,
+                kind: Kind::Cut,
+                data: Vec::new(),
+            },
+        ];
+        let cut: Vec<u8> = records.iter().flat_map(Record::encode).collect();
+        fs::write(piped::path(run.path(), 5, 0), cut).expect("cut destination");
+        session.piped_at(run.path(), 103);
+        assert!(session.piped.is_empty(), "a cut destination has ended");
+        assert_eq!(session.sizes.piped.get(&5), None, "cut: not all it wrote");
+
+        // Its output followed, its error to a terminal: what it wrote there is not counted.
+        let stdio = [(1, v1::stdio::Kind::Pipe), (2, v1::stdio::Kind::Char)]
+            .into_iter()
+            .map(|(fd, kind)| v1::Stdio {
+                fd,
+                kind: kind.into(),
+                ..v1::Stdio::default()
+            })
+            .collect();
+        let args = |cid, stdio| v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: 0,
+                unix_ns: 100,
+            }),
+            body: Some(Body::Args(v1::Args {
+                cid,
+                argv: vec!["example".into()],
+                stdio,
+                ..v1::Args::default()
+            })),
+        };
+        session
+            .frame(segment, 96, args(6, stdio), &[])
+            .expect("arguments");
+        assert_eq!(session.piped[0].slots, [0]);
+        assert_eq!(session.piped[0].bytes, None);
+        let closed = [(1, v1::stdio::Kind::Pipe), (2, v1::stdio::Kind::Closed)]
+            .into_iter()
+            .map(|(fd, kind)| v1::Stdio {
+                fd,
+                kind: kind.into(),
+                ..v1::Stdio::default()
+            })
+            .collect();
+        session
+            .frame(segment, 144, args(7, closed), &[])
+            .expect("arguments");
+        assert_eq!(
+            session.piped[1].bytes,
+            Some(0),
+            "a closed error writes nothing"
+        );
     }
 
     #[test]
@@ -1282,6 +1473,80 @@ mod tests {
                 .map(|(_, text)| text.as_str());
             assert_eq!(screen, boundary.is_empty().then_some("new terminal row"));
         }
+    }
+
+    #[test]
+    fn a_marked_command_says_how_many_bytes_it_wrote_between_its_markers() {
+        let recording = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let mut session = Session::new(&recording).expect("session");
+        // The D marker's opening is a frame before its end.
+        let timeline: [&[u8]; 5] = [
+            b"\x1b]133;C\x07",
+            b"hello\r\n",
+            b"world",
+            b"\x1b]13",
+            b"3;D;0\x07",
+        ];
+        for (at, data) in (1..).zip(timeline) {
+            let frame = v1::Frame {
+                time: Some(v1::Time {
+                    unix_ns: at,
+                    mono_ns: at,
+                }),
+                body: Some(Body::Output(v1::Output {
+                    data: data.to_vec(),
+                    ..Default::default()
+                })),
+            };
+            session.frame(segment, at * 100, frame, &[]).expect("frame");
+        }
+        let derived = session.finish(&[]).expect("derive");
+        let [command] = derived.commands.as_slice() else {
+            panic!("one command: {:?}", derived.commands);
+        };
+        assert!(command.output.is_some(), "bounded");
+        assert_eq!(command.output_bytes, Some(12));
+    }
+
+    #[test]
+    fn a_program_the_recorder_ran_says_how_many_bytes_it_wrote_between_exec_and_exit() {
+        let recording = Id::from_u128(1).to_string();
+        let segment = Id::from_u128(2);
+        let mut session = Session::new(&recording).expect("session");
+        let output = |data: &[u8]| {
+            Body::Output(v1::Output {
+                data: data.to_vec(),
+                ..Default::default()
+            })
+        };
+        let timeline = [
+            output(b"before\r\n"),
+            Body::Exec(v1::Exec {
+                argv: vec!["make".into()],
+                ..v1::Exec::default()
+            }),
+            output(b"hello\r\n"),
+            output(b"world"),
+            Body::Exit(v1::Exit::default()),
+            output(b"after"),
+        ];
+        for (at, body) in (1..).zip(timeline) {
+            let frame = v1::Frame {
+                time: Some(v1::Time {
+                    unix_ns: at,
+                    mono_ns: at,
+                }),
+                body: Some(body),
+            };
+            session.frame(segment, at * 100, frame, &[]).expect("frame");
+        }
+        let derived = session.finish(&[]).expect("derive");
+        let [command] = derived.commands.as_slice() else {
+            panic!("one command: {:?}", derived.commands);
+        };
+        assert!(command.output.is_some(), "bounded by exec and exit");
+        assert_eq!(command.output_bytes, Some(12));
     }
 
     #[test]

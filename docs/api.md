@@ -39,6 +39,39 @@ they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
 `WatchObservedLive` (output as it arrives), and `ExportStore` and
 `ExportCommand` (chunks of one asciicast v2 stream).
 
+### Listings, search and keys
+
+- A search hit (`StoreHit`) carries `command_id`, the id of the command
+  whose output the match lies in, as `ListStoreCommands` gives it, so a
+  client can place the match under that command. It is absent for a match
+  outside any command, and for every match while the installed `ttx` (the
+  index child the daemon runs) is from before it.
+- A listed command (`StoreCommand`) carries `output_bytes`: how many bytes
+  it wrote, `0` for none. A terminal's command has it where the shell's
+  markers (OSC 133 C and D) bound its output, or the recorder ran it; a
+  run's command, where its standard output and error each went to a file,
+  pipe or socket that the daemon followed to its end, or were closed. It
+  is absent where that is not known, so "wrote nothing" is
+  `output_bytes == 0`, never absence.
+- A listing of recordings (`recordings_only`) takes a start window,
+  `started_since_unix_ns` (inclusive) and `started_before_unix_ns`
+  (exclusive): a recording's start is the time in its id, kept to the
+  millisecond, so `since` is matched at that precision. The window is
+  applied before `limit`, so it reaches recordings however old, and the
+  reply's `filters_applied` says it was; a daemon from before it ignores the
+  fields and leaves it false. A window on a listing of commands is refused,
+  and command filters on a listing of recordings still are (`metadata
+  filters require commands`).
+- `ExtendKey` takes `later_only`: the daemon refuses, changing nothing, an
+  expiry that is not later than the key's current one, checked and moved
+  under one lock, so a later extension made meanwhile is never undone by a
+  shorter one. A daemon from before it ignores the field and moves the key
+  either way: `ttx key extend --later-only` reads the key's expiry first
+  and refuses itself, and a client should do the same. Root's `ExtendKey`,
+  as `DeleteRecording` and `SendInput`, takes `dashboard_login` and
+  `approver_login_uid`, which go on the daemon's record of the extension
+  beside the caller.
+
 ### Compatibility
 
 - Within `ttx.api.v1`, changes are additive only: new RPCs, new fields, and
@@ -267,7 +300,9 @@ as that terminal's `managed_store`.
 ```
 
 `ttx search WORDS` (or with `--json`): `last_output` is the time of the
-last output in the hit. `replay` is `null` when the hit cannot be replayed.
+last output in the hit. `command_id` is the id of the command `command`
+names, whose output the match lies in, and `null` for a match outside any
+command. `replay` is `null` when the hit cannot be replayed.
 Otherwise its `status` is `available`, with the command to run, or
 `expired`, with the other keys `null`.
 
@@ -282,6 +317,7 @@ Otherwise its `status` is `available`, with the command to run, or
         "store": "owned/1000/019ab3c4-d5e6-7a00-8000-00000000aa01",
         "last_output": "2026-11-25T22:33:11.123456789Z",
         "command": "make",
+        "command_id": "019ab3c4-d5e6-7a00-8000-00000000ab07",
         "directory": "/src",
         "attribution": null
       },

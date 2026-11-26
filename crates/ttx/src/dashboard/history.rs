@@ -25,6 +25,8 @@ const RECORDINGS: u32 = 200;
 
 /// Find retained recording keys, including sessions that have already ended.
 pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
+    let ns = |ms: Option<u64>| ms.map(|ms| ms.saturating_mul(1_000_000));
+    let (since, before) = (ns(filter.started_since_ms), ns(filter.started_before_ms));
     dashboard_call(async {
         let mut daemon = connect().await?;
         let reply = daemon
@@ -33,10 +35,16 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                 facts: true,
                 query: filter.query.unwrap_or_default(),
                 limit: RECORDINGS,
+                started_since_unix_ns: since,
+                started_before_unix_ns: before,
                 ..Default::default()
             })
             .await?
             .into_inner();
+        anyhow::ensure!(
+            (since, before) == (None, None) || reply.filters_applied,
+            "update ttxd to list sessions by when they started"
+        );
         let listed = reply
             .recordings
             .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?;
@@ -230,6 +238,9 @@ pub(super) struct History {
     recording: Option<String>,
     query: Option<String>,
     before: Option<String>,
+    /// A listing of recordings: those started in this window, in Unix milliseconds.
+    started_since_ms: Option<u64>,
+    started_before_ms: Option<u64>,
 }
 
 /// List commands using the daemon's exclusive position instead of a fixed cap.
@@ -314,6 +325,7 @@ pub(super) async fn search(Query(filter): Query<Search>) -> Reply {
         }).await?.into_inner().hits.into_iter().map(|hit| json!({
             "recording": hit.recording, "kind": hit.kind, "time_ms": hit.last_unix_ns / 1_000_000,
             "match": hit.snippet, "command": hit.command, "directory": hit.cwd,
+            "command_id": hit.command_id.as_deref().and_then(super::id_string),
         })).collect::<Vec<_>>();
         Ok(json!({ "hits": hits }))
     })

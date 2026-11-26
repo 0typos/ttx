@@ -122,8 +122,9 @@ service Ttxd {
   rpc RevokeKey(RevokeKeyRequest) returns (KeyInfo);
   rpc ListKeys(ListKeysRequest) returns (ListKeysReply);
   // Move a live key's expiry to `ttl_secs` from now (at most 366 days),
-  // earlier or later, its scope unchanged: by its owner typed by hand, or
-  // root. Brought earlier, the tokens it was exchanged for end with it.
+  // earlier or later (only later with `later_only`), its scope unchanged: by
+  // its owner typed by hand, or root. Brought earlier, the tokens it was
+  // exchanged for end with it.
   rpc ExtendKey(ExtendKeyRequest) returns (KeyInfo);
   // The holder (a process of the key's holder uid): a grant on one session,
   // `key:NAME` under the owner, ended with the key. The grant last exchanged
@@ -226,6 +227,16 @@ message ExtendKeyRequest {
   string name = 1;
   uint64 ttl_secs = 2;
   optional uint32 uid = 3;
+  // Refuse, changing nothing, unless the new expiry is later than the key's
+  // current one: checked and moved under one lock, so a later extension made
+  // meanwhile is never undone by a shorter one. A daemon from before it
+  // ignores it.
+  bool later_only = 4;
+  // From the dashboard only (root): the browser sign-in the key is extended
+  // for, and the login uid of whoever approved it. Both go on record beside
+  // the caller, as on DeleteRecordingRequest.
+  optional string dashboard_login = 5;
+  optional uint32 approver_login_uid = 6;
 }
 
 message RevokeKeyRequest {
@@ -512,6 +523,14 @@ message ListStoreCommandsRequest {
   bool facts = 9;
   // With no one recording named: leave runs (commands that had no terminal) out.
   bool terminals_only = 10;
+  // With recordings_only, and only there: list only recordings started at or after
+  // `started_since_unix_ns` and before `started_before_unix_ns` (either bound alone is
+  // open on the other side), a recording's start being the time in its id, to the
+  // millisecond (a bound inside that millisecond takes it as since). Applied before
+  // `limit`, so a listing reaches recordings however old; the reply's `filters_applied`
+  // says it was (a daemon before it ignores the fields). Command filters stay refused there.
+  optional uint64 started_since_unix_ns = 11;
+  optional uint64 started_before_unix_ns = 12;
 }
 
 // Exclusive position in the descending command listing.
@@ -562,7 +581,8 @@ message ListStoreCommandsReply {
   repeated StoreCommand commands = 1;
   // Present for a recordings_only query, even if it returned zero rows.
   optional StoreRecordings recordings = 2;
-  // Set only when metadata filters were applied before the row limit.
+  // Set only when metadata filters (for recordings_only, a start window) were applied
+  // before the row limit.
   bool filters_applied = 3;
   bool page_applied = 4;
   optional CommandPageBefore next_page_before = 5;
@@ -657,6 +677,12 @@ message StoreCommand {
   optional string stdio = 13;
   // A run's command: which it was to the kernel, by which what it wrote is found.
   optional uint64 cid = 14;
+  // Bytes it wrote: a terminal's command, between the shell's markers that bound its output
+  // (OSC 133 C and D) or the start and exit of a program the recorder ran; a run's, to the
+  // destinations followed, where its output and error were each followed or closed. 0: it
+  // wrote nothing. Absent where that is not known (no markers, output or error not followed
+  // or expired, an index from before it was kept).
+  optional uint64 output_bytes = 15;
 }
 
 message ExportStoreRequest {
@@ -705,6 +731,10 @@ message StoreHit {
   // A canonical FIRST..LAST selection. The single-segment fields are empty
   // when replay needs more than one segment.
   optional string segment_range = 14;
+  // The id of the command `command` names, whose output the match lies in (as
+  // `ListStoreCommands` gives it); absent for a match outside any command, and
+  // for every match while the installed `ttx` index child is from before it.
+  optional bytes command_id = 15;
 }
 
 message SearchStoreReply {

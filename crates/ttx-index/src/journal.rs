@@ -16,6 +16,7 @@ const KEEP: i64 = 4096;
 const STATE: &str = "
     SELECT c.id, c.start_segment, c.start_offset, c.start_byte,
            c.start_ns, c.end_ns, c.text, c.exit, c.cwd, c.method, c.submission, c.principal,
+           c.output_bytes,
            b.from_segment, b.from_offset, b.from_byte, b.to_segment, b.to_offset, b.to_byte,
            b.first_witness, b.last_witness
     FROM commands c LEFT JOIN command_output_bounds b ON c.id = b.id";
@@ -397,6 +398,7 @@ mod tests {
 
     fn command(id: u64, start_ns: u64, text: &str) -> Command {
         Command {
+            output_bytes: None,
             id: Id::from_u128(id.into()),
             start: Coord {
                 segment: Id::from_u128(1),

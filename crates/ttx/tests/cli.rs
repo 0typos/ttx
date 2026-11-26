@@ -188,6 +188,7 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
         if key == "mine" {
             chunks.push((seen(key, start.to_bytes()), "needle on one segment".into()));
             commands.push(ttx_model::Command {
+                output_bytes: None,
                 id: ttx_id::Id::from_u128(3),
                 start: ttx_model::Coord {
                     segment: start,

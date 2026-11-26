@@ -197,3 +197,24 @@ fn a_line_or_keys_are_refused_before_they_could_be_typed_wrong_or_without_a_cred
         "{why}"
     );
 }
+
+#[test]
+fn a_later_only_extension_is_refused_by_the_cli_before_a_daemon_could_ignore_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let d = daemon(dir.path(), &[]);
+    let expiry = || {
+        let out = ttx(&d, &["key", "show", "ci", "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let held = expiry();
+    // The test key lives an hour. The refusal is the CLI's own, from the expiry it read: this
+    // daemon would have refused a caller outside `ttx shell` first, as an older one ignoring
+    // `later_only` would not.
+    let why = refused(&ttx(
+        &d,
+        &["key", "extend", "ci", "--expires", "60", "--later-only"],
+    ));
+    assert!(why.contains("already lives that long"), "{why}");
+    assert_eq!(expiry(), held, "nothing moved");
+}

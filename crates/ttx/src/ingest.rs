@@ -268,6 +268,8 @@ pub(crate) struct SearchResult {
     pub(crate) recording: String,
     pub(crate) unix_ns: u64,
     pub(crate) command: Option<String>,
+    /// The command's id, as UUID text.
+    pub(crate) command_id: Option<String>,
     pub(crate) directory: Option<String>,
     pub(crate) attribution: Option<String>,
     replay: Option<SearchReplay>,
@@ -320,6 +322,7 @@ impl From<Hit> for SearchResult {
             recording: h.seen.terminal,
             unix_ns: h.seen.last_unix_ns,
             command: h.command,
+            command_id: h.command_id.map(|id| Id::from_bytes(id).to_string()),
             directory: h.cwd,
             attribution: h.attribution,
             replay,
@@ -373,6 +376,10 @@ impl From<StoreHit> for SearchResult {
             recording: h.recording,
             unix_ns: h.last_unix_ns,
             command: (!h.command.is_empty()).then_some(h.command),
+            command_id: h
+                .command_id
+                .and_then(|id| <[u8; 16]>::try_from(id).ok())
+                .map(|id| Id::from_bytes(id).to_string()),
             directory: (!h.cwd.is_empty()).then_some(h.cwd),
             attribution: (!h.attribution.is_empty()).then_some(h.attribution),
             replay,
@@ -415,6 +422,7 @@ impl SearchResult {
                 "store": self.recording,
                 "last_output": crate::json::time(self.unix_ns),
                 "command": self.command,
+                "command_id": self.command_id,
                 "directory": self.directory,
                 "attribution": self.attribution,
             },
@@ -584,6 +592,7 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
                         "directory": c.cwd,
                         "attribution": c.method,
                         "principal": c.principal,
+                        "output_bytes": c.output_bytes,
                     },
                 }))
             })
@@ -615,6 +624,7 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
                 ppid: c.ppid,
                 stdio: c.stdio,
                 cid: c.cid,
+                output_bytes: c.output_bytes,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1155,6 +1165,7 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
                     },
                     offset,
                     segment_range,
+                    command_id: h.command_id.map(|id| id.to_vec()),
                     ..Default::default()
                 }
             })
@@ -1281,6 +1292,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
                     ppid: c.ppid,
                     stdio: c.stdio.map(cut),
                     cid: c.cid,
+                    output_bytes: c.output_bytes,
                 })
             })
             .collect::<Result<_, ttx_index::Error>>()?,

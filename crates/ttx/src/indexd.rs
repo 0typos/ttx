@@ -670,6 +670,16 @@ fn index_one(
             && shown(command.start.segment, command.start.offset)
     });
     commands.retain(|command| shown(command.start.segment, command.start.offset));
+    // How much a run's command wrote outlives its files, as what it wrote does below.
+    if key.starts_with("runs/") {
+        for command in derived
+            .commands
+            .iter_mut()
+            .filter(|c| c.output_bytes.is_none())
+        {
+            command.output_bytes = log.output_bytes(command.start);
+        }
+    }
     log.records(&derived.submissions, &derived.commands)?;
     log.sync()?;
     // Rendered and logged: every segment of an ended terminal; of a live
@@ -1636,6 +1646,30 @@ mod tests {
             "test result: FAILED [pipedword]".to_owned(),
         )];
         assert_eq!(piped_hit(&idx), found);
+        let wrote = |idx: &Index| {
+            idx.commands_in(std::slice::from_ref(&key), 10)
+                .expect("commands")
+                .into_iter()
+                .find(|c| c.text.as_deref() == Some("cargo test"))
+                .and_then(|c| c.output_bytes)
+        };
+        assert_eq!(wrote(&idx), Some(kept.data.len() as u64));
+        let logged_commands = || {
+            let text = text_dir(data.path(), &dir).expect("text");
+            let mut segs: Vec<_> = fs::read_dir(&text)
+                .expect("text log")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "seg"))
+                .collect();
+            segs.sort();
+            segs.iter()
+                .flat_map(|seg| ttx_log::Reader::open(seg).expect("text segment"))
+                .filter_map(|payload| ttx_frame::decode(&payload.ok()?).ok())
+                .filter(|frame| matches!(frame.body, Some(Body::Command(_))))
+                .count()
+        };
+        let before_expiry = logged_commands();
         fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
         // Its file expires while the run's raw stays, and the index is rebuilt: the logged
         // text still answers.
@@ -1648,6 +1682,16 @@ mod tests {
         let mut idx = ingest::open(&db).expect("index");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         assert_eq!(piped_hit(&idx), found, "past its file");
+        assert_eq!(
+            wrote(&idx),
+            Some(kept.data.len() as u64),
+            "how much it wrote, past its file"
+        );
+        assert_eq!(
+            logged_commands(),
+            before_expiry,
+            "and logged again as no change"
+        );
         fs::remove_file(ttx_log::tombstone::expired_marker(&kept_file)).expect("unmark");
         fs::write(&kept_file, kept_bytes).expect("restore");
         assert!(

@@ -677,6 +677,11 @@ impl Service {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
+        let signed = super::signed_in(
+            req.dashboard_login.as_deref(),
+            req.approver_login_uid,
+            uid == 0,
+        )?;
         let live = Arc::clone(&self.live);
         let keys = Arc::clone(&self.keys);
         let name = req.name.clone();
@@ -695,14 +700,14 @@ impl Service {
             &mut *self.keys()?,
             &mut *self.grants()?,
             owner,
-            (&req.name, req.ttl_secs),
+            (&req.name, req.ttl_secs, req.later_only),
             now_unix_ns(),
         )?;
         self.audit(
             "key",
             uid,
             &format!(
-                "{} extended by {by} until {}{}",
+                "{} extended by {by}{signed} until {}{}",
                 describe(&key),
                 key.expires_unix_ns,
                 ended.map_or_else(String::new, |n| format!(", earlier: {n} tokens ended"))
@@ -1129,11 +1134,11 @@ fn extend(
     keys: &mut Keys,
     grants: &mut crate::grants::Grants,
     owner: u32,
-    (name, ttl_secs): (&str, u64),
+    (name, ttl_secs, later_only): (&str, u64, bool),
     now: u64,
 ) -> Result<(KeyInfo, Option<usize>, Option<String>), Status> {
     let (key, earlier, unsaved) = keys
-        .extend(owner, name, ttl_secs, now)
+        .extend(owner, name, ttl_secs, later_only, now)
         .map_err(Status::failed_precondition)?;
     let ended = earlier.then(|| grants.revoke_key(id_of(&key.id)).len());
     Ok((key, ended, unsaved))
@@ -1302,6 +1307,37 @@ mod tests {
         assert_eq!(widened(&keys, "ci").ok(), Some(1001));
     }
 
+    #[tokio::test]
+    async fn only_root_names_a_dashboard_sign_in_on_an_extension() {
+        let service = Service {
+            live: Arc::new(Mutex::new(crate::live::Live::default())),
+            sockets: tokio::sync::Mutex::new(None),
+            tracking: None,
+            grants: Arc::new(Mutex::new(Grants::default())),
+            labels: Arc::new(Mutex::new(crate::labels::Labels::default())),
+            keys: Arc::new(Mutex::new(Keys::default())),
+        };
+        let (server, _client) = UnixStream::pair().expect("peer socket");
+        let cred = server.peer_cred().expect("socket credentials");
+        if cred.uid() == 0 {
+            return;
+        }
+        let mut request = Request::new(ExtendKeyRequest {
+            name: "ci".into(),
+            ttl_secs: 60,
+            dashboard_login: Some("8080-0123456789ab".into()),
+            ..ExtendKeyRequest::default()
+        });
+        request.extensions_mut().insert(Peer {
+            cred: Some(cred),
+            pid: None,
+            no_pidfds: true,
+            exe: None,
+        });
+        let refused = service.extend_key_rpc(request).await.expect_err("not root");
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+
     #[test]
     fn a_key_brought_earlier_ends_its_tokens_and_one_extended_later_keeps_them() {
         let (proxy, owner) = me();
@@ -1331,12 +1367,24 @@ mod tests {
             .token
         };
         let first = token(&mut keys, &mut grants);
-        let (_, ended, _) =
-            extend(&mut keys, &mut grants, owner, ("ci", 30 * 86_400), NOW).expect("later");
+        let (_, ended, _) = extend(
+            &mut keys,
+            &mut grants,
+            owner,
+            ("ci", 30 * 86_400, false),
+            NOW,
+        )
+        .expect("later");
         assert_eq!(ended, None);
         assert!(grants.usable(&first, holder, NOW).is_ok(), "kept");
+        let refused = extend(&mut keys, &mut grants, owner, ("ci", 600, true), NOW);
+        assert!(refused.is_err(), "later only: not brought earlier");
+        assert!(
+            grants.usable(&first, holder, NOW).is_ok(),
+            "a refusal ends nothing"
+        );
         let (key, ended, unsaved) =
-            extend(&mut keys, &mut grants, owner, ("ci", 600), NOW).expect("earlier");
+            extend(&mut keys, &mut grants, owner, ("ci", 600, false), NOW).expect("earlier");
         assert_eq!((ended, unsaved), (Some(1), None));
         assert_eq!(key.expires_unix_ns, NOW + 600 * 1_000_000_000);
         assert!(grants.usable(&first, holder, NOW).is_err(), "ended with it");

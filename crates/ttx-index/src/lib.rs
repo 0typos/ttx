@@ -42,7 +42,8 @@ pub enum Error {
 }
 
 // 8: ids are UUID text (decision 52); keys and command ids are derived again.
-const SCHEMA_VERSION: i64 = 8;
+// 9: commands say how many bytes they wrote.
+const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (
@@ -84,7 +85,8 @@ CREATE TABLE IF NOT EXISTS commands (
     pid INTEGER,
     ppid INTEGER,
     stdio TEXT,
-    cid INTEGER
+    cid INTEGER,
+    output_bytes INTEGER
 );
 CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
 CREATE TABLE IF NOT EXISTS command_output_bounds (
@@ -171,6 +173,8 @@ pub struct Hit {
     pub replay_end: Option<[u8; 16]>,
     /// The command associated with the chunk's rendered interval.
     pub command: Option<String>,
+    /// That command's id.
+    pub command_id: Option<[u8; 16]>,
     /// Directory and derivation method of the same command, when known.
     pub cwd: Option<String>,
     pub attribution: Option<String>,
@@ -229,6 +233,8 @@ pub struct CommandRow {
     pub stdio: Option<String>,
     /// A run's command: which it was to the kernel.
     pub cid: Option<u64>,
+    /// Bytes it wrote, where that is known.
+    pub output_bytes: Option<u64>,
 }
 
 /// Metadata predicates applied together before limiting authorized commands.
@@ -526,8 +532,9 @@ impl Index {
             tx.execute(
                 "INSERT INTO commands(id, terminal, start_segment, start_offset,
                     start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
-                    rule_version, principal, pid, ppid, stdio, cid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    rule_version, principal, pid, ppid, stdio, cid, output_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+                    ?19)",
                 params![
                     c.id.to_bytes().as_slice(),
                     terminal,
@@ -548,6 +555,7 @@ impl Index {
                     c.stdio,
                     // A kernel time in nanoseconds: well inside a signed 64-bit integer.
                     c.cid.map(|cid| cid as i64),
+                    c.output_bytes.map(sql_u64),
                 ],
             )?;
             if let Some(bounds) = c.output {
@@ -879,7 +887,7 @@ impl Index {
         };
         let sql = format!(
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal, pid, ppid,
-                    stdio, cid
+                    stdio, cid, output_bytes
              FROM commands cmd
              WHERE (:text = '' OR instr(lower(text), lower(:text)) > 0)
                AND (:id IS NULL OR id = :id)
@@ -916,6 +924,9 @@ impl Index {
                 ppid: r.get(10)?,
                 stdio: r.get(11)?,
                 cid: r.get::<_, Option<i64>>(12)?.map(|cid| cid as u64),
+                output_bytes: r
+                    .get::<_, Option<i64>>(13)?
+                    .and_then(|n| u64::try_from(n).ok()),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1087,7 +1098,7 @@ impl Index {
             "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
                     coalesce(r.from_segment, r.range_start), r.from_offset,
-                    cmd.text, cmd.cwd, cmd.method, r.range_end
+                    cmd.text, cmd.cwd, cmd.method, r.range_end, cmd.id
              FROM text_fts
              JOIN text_chunks c ON c.id = text_fts.rowid
              JOIN chunk_refs r ON r.chunk = c.id
@@ -1135,6 +1146,9 @@ impl Index {
                 snippet: r.get(4)?,
                 hash: hash.try_into().unwrap_or([0; 32]),
                 command: r.get(8)?,
+                command_id: r
+                    .get::<_, Option<Vec<u8>>>(12)?
+                    .and_then(|id| id.try_into().ok()),
                 cwd: r.get(9)?,
                 attribution: r.get(10)?,
                 replay_end: r
@@ -1326,6 +1340,7 @@ mod tests {
         )
         .expect("ordered output bounds");
         let cmd = Command {
+            output_bytes: Some(4096),
             id: Id::from_u128(5),
             start: Coord {
                 segment: Id::from_u128(1),
@@ -1380,6 +1395,11 @@ mod tests {
             Some(88)
         );
         assert_eq!(
+            idx.commands_in(&["a".into()], 1).expect("listing")[0].output_bytes,
+            Some(4096),
+            "how much it wrote, listed"
+        );
+        assert_eq!(
             idx.command_cid("peer", command_id).expect("peer scope"),
             None
         );
@@ -1427,7 +1447,9 @@ mod tests {
         assert_eq!(hits[0].command.as_deref(), Some("cargo build"));
         assert_eq!(hits[0].cwd.as_deref(), Some("/src"));
         assert_eq!(hits[0].attribution.as_deref(), Some("osc133"));
+        assert_eq!(hits[0].command_id, Some(command_id.to_bytes()));
         assert_eq!(hits[1].command, None, "printed after it ended");
+        assert_eq!(hits[1].command_id, None, "outside any command");
         let filters = CommandFilters {
             exit: Some(101),
             directory: Some("/src"),
@@ -1487,6 +1509,7 @@ mod tests {
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         for (key, time) in [("mine", 1), ("peer", 2)] {
             let row = Command {
+                output_bytes: None,
                 id: Id::from_u128(u128::from(time)),
                 start: Coord {
                     segment: Id::now(),
@@ -1575,6 +1598,7 @@ mod tests {
             let commands = ids
                 .iter()
                 .map(|id| Command {
+                    output_bytes: None,
                     id: Id::from_u128(*id),
                     start: Coord {
                         segment: Id::now(),
@@ -1627,6 +1651,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let command = |start, exit, cwd: &str, principal: &str, end| Command {
+            output_bytes: None,
             id: Id::from_u128(u128::from(start)),
             start: Coord {
                 segment: Id::from_u128(1),
@@ -1705,6 +1730,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let invoke = |id, start_ns, text: &str| Command {
+            output_bytes: None,
             id: Id::from_u128(id),
             start: Coord {
                 segment: Id::from_u128(1),
@@ -2137,6 +2163,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let row = |n: u128, text: Option<&str>| Command {
+            output_bytes: None,
             id: Id::from_u128(n),
             start: Coord {
                 segment: Id::now(),
@@ -2208,6 +2235,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut idx = Index::open(&dir.path().join("index.sqlite")).expect("index");
         let full = Command {
+            output_bytes: None,
             id: Id::from_u128(1),
             start: Coord {
                 segment: Id::from_u128(1),

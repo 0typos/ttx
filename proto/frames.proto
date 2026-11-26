@@ -209,6 +209,8 @@ message DerivedCommand {
   optional string stdio = 18;
   // A run's command: which it was to the kernel, by which what it wrote is found.
   optional uint64 cid = 19;
+  // Bytes it wrote (between its output bounds; a run's, to its destinations), where known.
+  optional uint64 output_bytes = 20;
 }
 
 // The task that made a driver write.

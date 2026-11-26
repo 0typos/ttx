@@ -189,6 +189,9 @@ pub struct Command {
     pub stdio: Option<String>,
     /// For a run's command: which it was to the kernel, by which what it wrote is found.
     pub cid: Option<u64>,
+    /// Bytes it wrote: a terminal's command, between its output bounds; a run's, to the
+    /// destinations followed. None where that is not known.
+    pub output_bytes: Option<u64>,
 }
 
 /// Feed one terminal's evidence in order; take the records at the end.
@@ -404,6 +407,7 @@ impl Deriver {
                 let sub = claim.map(|i| &self.submissions[i]);
                 let text = cmdline.or_else(|| sub.and_then(|s| s.text.clone()));
                 self.open = Some(Command {
+                    output_bytes: None,
                     id: id(b'c', self.terminal, at, unix_ns),
                     start: at,
                     start_ns: unix_ns,
@@ -467,6 +471,7 @@ impl Deriver {
         self.open_witness = Some(at.segment);
         self.claims.push(None);
         self.open = Some(Command {
+            output_bytes: None,
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
@@ -502,6 +507,7 @@ impl Deriver {
         }
         self.running.insert(tgid, self.launches.len());
         self.launches.push(Command {
+            output_bytes: None,
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
@@ -601,6 +607,7 @@ impl Deriver {
         self.lead_exit = None;
         self.left_shell = false;
         self.open = Some(Command {
+            output_bytes: None,
             id: id(b'c', self.terminal, at, unix_ns),
             start: at,
             start_ns: unix_ns,
@@ -746,6 +753,7 @@ impl Deriver {
                     None => (next_start, None, None),
                 };
                 let new = Command {
+                    output_bytes: None,
                     id: id(b'c', self.terminal, at, sub.unix_ns),
                     start: at,
                     start_ns: sub.unix_ns,

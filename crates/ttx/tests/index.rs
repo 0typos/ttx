@@ -277,6 +277,11 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     assert_eq!(hit["metadata"]["recording"], terminal);
     assert_eq!(hit["metadata"]["directory"], "/srv/app");
     assert_eq!(hit["metadata"]["attribution"], "osc133");
+    let command_id = hit["metadata"]["command_id"]
+        .as_str()
+        .expect("the command's id");
+    assert!(command_id.parse::<Id>().is_ok(), "{command_id}");
+    assert!(line.starts_with(command_id), "the listed command's: {line}");
     assert!(
         hit["match"]["text"]
             .as_str()

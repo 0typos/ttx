@@ -22,7 +22,7 @@ const TIMES: [&str; 9] = [
 
 /// Keys holding an id (`command` is a search hit's text, so a command id is checked where
 /// it is known).
-const IDS: [&str; 3] = ["id", "session", "target"];
+const IDS: [&str; 4] = ["id", "session", "target", "command_id"];
 
 /// Keys holding a recording's id.
 const RECORDINGS: [&str; 3] = ["recording", "managed_recording", "shell_recording"];

@@ -245,6 +245,7 @@ impl TextLog {
                     ppid: c.ppid,
                     stdio: c.stdio.clone(),
                     cid: c.cid,
+                    output_bytes: c.output_bytes,
                 }))?;
                 self.commands
                     .insert(c.start, (c.clone(), ttx_model::RULE_VERSION));
@@ -271,6 +272,12 @@ impl TextLog {
     /// What commands wrote, as logged: kept here past their files (decision 33).
     pub fn piped(&self) -> impl Iterator<Item = &(Seen, String)> {
         self.chunks.iter().filter(|(seen, _)| seen.kind == PIPED)
+    }
+
+    /// How many bytes the command logged as starting at `start` wrote, as logged: kept past
+    /// its files.
+    pub fn output_bytes(&self, start: Coord) -> Option<u64> {
+        self.commands.get(&start)?.0.output_bytes
     }
 
     /// Preserve commands with expired starts or gaps in their output evidence.
@@ -382,6 +389,7 @@ fn derived(id: Id) -> Id {
 
 fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
     Some(Command {
+        output_bytes: c.output_bytes,
         id: derived(id_of(&c.id)?),
         start: coord_of(c.start.as_ref())?,
         start_ns: c.start_ns,
@@ -436,6 +444,7 @@ mod tests {
 
     fn command(seg: Id, n: u64, text: &str) -> Command {
         Command {
+            output_bytes: None,
             id: Id::from_parts(0, u128::from(n)),
             start: Coord {
                 segment: seg,

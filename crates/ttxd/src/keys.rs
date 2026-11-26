@@ -370,12 +370,14 @@ impl Keys {
     /// memory whether or not it can be written (why, in the third value), as a
     /// revocation does, and the tokens it was given are forgotten here and are
     /// the caller's to end, so none outlives it. Later, a write that fails
-    /// refuses it.
+    /// refuses it. With `later_only`, an expiry not later than the key's is
+    /// refused and nothing changes.
     pub fn extend(
         &mut self,
         owner: u32,
         name: &str,
         ttl_secs: u64,
+        later_only: bool,
         now: u64,
     ) -> Result<(KeyInfo, bool, Option<String>), String> {
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
@@ -386,6 +388,11 @@ impl Keys {
         }
         let until = now.saturating_add(ttl_secs.saturating_mul(NS));
         let key = self.live_mut(owner, name, now)?;
+        if later_only && until <= key.expires_unix_ns {
+            return Err(format!(
+                "key {name} already lives that long or longer: only a later expiry was asked for"
+            ));
+        }
         if until >= key.expires_unix_ns {
             let key = self.saved(|k| {
                 let key = k.live_mut(owner, name, now)?;
@@ -1319,29 +1326,59 @@ mod tests {
         let (_, secret) = k
             .create(new_key("ci", &[(s.id, "x")], &[]), NOW)
             .expect("create");
-        let (key, earlier, _) = k.extend(OWNER, "ci", 90 * 86_400, NOW).expect("longer");
+        let (key, earlier, _) = k
+            .extend(OWNER, "ci", 90 * 86_400, false, NOW)
+            .expect("longer");
         assert!(!earlier);
         assert_eq!(key.expires_unix_ns, NOW + 90 * 86_400 * NS);
         assert_eq!(key.sessions.len(), 1, "the scope unchanged");
         k.cache(id_of(&key.id), s.id, "x", "tok".into());
-        let (key, earlier, _) = k.extend(OWNER, "ci", 60, NOW).expect("shorter");
+        let (key, earlier, _) = k.extend(OWNER, "ci", 60, false, NOW).expect("shorter");
         assert!(earlier && key.expires_unix_ns == NOW + 60 * NS);
         assert!(
             k.cached(id_of(&key.id), s.id, "x").is_none(),
             "no token given again past the new end"
         );
-        assert!(k.extend(OWNER, "ci", 0, NOW).is_err(), "now is not a life");
-        assert!(k.extend(OWNER, "ci", MAX_TTL_SECS + 1, NOW).is_err());
-        assert!(k.extend(OWNER + 1, "ci", 60, NOW).is_err(), "another's");
+        assert!(
+            k.extend(OWNER, "ci", 0, false, NOW).is_err(),
+            "now is not a life"
+        );
+        assert!(k.extend(OWNER, "ci", MAX_TTL_SECS + 1, false, NOW).is_err());
+        assert!(
+            k.extend(OWNER + 1, "ci", 60, false, NOW).is_err(),
+            "another's"
+        );
         // Once it has expired, or is revoked, it stays so.
-        assert!(k.extend(OWNER, "ci", 60, NOW + 61 * NS).is_err());
+        assert!(k.extend(OWNER, "ci", 60, false, NOW + 61 * NS).is_err());
         assert!(k.authorize(&secret, OWNER, &s, "", NOW + 61 * NS).is_err());
         let (_, second) = k
             .create(new_key("cd", &[(s.id, "x")], &[]), NOW)
             .expect("create");
         k.revoke(OWNER, "cd", NOW).expect("revoke");
-        assert!(k.extend(OWNER, "cd", 60, NOW).is_err());
+        assert!(k.extend(OWNER, "cd", 60, false, NOW).is_err());
         assert!(k.authorize(&second, OWNER, &s, "", NOW).is_err());
+    }
+
+    #[test]
+    fn a_later_only_extension_refuses_an_expiry_no_later_and_changes_nothing() {
+        let mut k = Keys::default();
+        let s = session(false, &[]);
+        k.create(new_key("ci", &[(s.id, "x")], &[]), NOW)
+            .expect("create");
+        let (key, ..) = k
+            .extend(OWNER, "ci", 90 * 86_400, true, NOW)
+            .expect("later");
+        let until = key.expires_unix_ns;
+        assert!(k.extend(OWNER, "ci", 60, true, NOW).is_err(), "earlier");
+        assert!(
+            k.extend(OWNER, "ci", 90 * 86_400, true, NOW).is_err(),
+            "the same expiry is not later"
+        );
+        assert_eq!(
+            k.list(OWNER, "ci")[0].expires_unix_ns,
+            until,
+            "a refusal moved nothing"
+        );
     }
 
     #[test]
@@ -1740,11 +1777,13 @@ mod tests {
         assert_eq!(bits(&k, &secret, &s), Ok("x".into()), "put back");
         let end = k.list(OWNER, "ci")[0].expires_unix_ns;
         assert!(
-            k.extend(OWNER, "ci", 60 * 86_400, NOW).is_err(),
+            k.extend(OWNER, "ci", 60 * 86_400, false, NOW).is_err(),
             "later: refused"
         );
         assert_eq!(k.list(OWNER, "ci")[0].expires_unix_ns, end, "put back");
-        let (_, earlier, unsaved) = k.extend(OWNER, "ci", 3600, NOW).expect("earlier: held");
+        let (_, earlier, unsaved) = k
+            .extend(OWNER, "ci", 3600, false, NOW)
+            .expect("earlier: held");
         assert!(earlier && unsaved.is_some(), "said");
         assert_eq!(k.list(OWNER, "ci")[0].expires_unix_ns, NOW + 3600 * NS);
         let (_, unsaved) = k.revoke(OWNER, "ci", NOW).expect("revoked");

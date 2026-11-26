@@ -123,6 +123,9 @@ pub enum Key {
         /// Root: the key's owner, when more than one user has a key of that name.
         #[arg(long, value_name = "UID")]
         uid: Option<u32>,
+        /// Refuse, changing nothing, unless the new expiry is later than the key's.
+        #[arg(long)]
+        later_only: bool,
     },
     /// Revoke a key, ending every token it was exchanged for.
     Revoke {
@@ -222,12 +225,29 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             eprint!("{}", captured(&key, groups));
             Ok(())
         }
-        Key::Extend { name, expires, uid } => {
+        Key::Extend {
+            name,
+            expires,
+            uid,
+            later_only,
+        } => {
+            // A ttxd from before `later_only` ignores it: refuse here too, so it cannot bring
+            // the key earlier.
+            let now = crate::now_unix_ns();
+            let until = now.saturating_add(expires.saturating_mul(1_000_000_000));
+            if later_only && lives_until(&list(name.clone())?, uid, until, now) {
+                return Err(refused(
+                    "invalid",
+                    format!("key {name} already lives that long or longer"),
+                ));
+            }
             let key = call(async move |mut c| {
                 c.extend_key(ExtendKeyRequest {
                     name,
                     ttl_secs: expires,
                     uid,
+                    later_only,
+                    ..ExtendKeyRequest::default()
                 })
                 .await
             })?;
@@ -562,6 +582,16 @@ fn state(k: &KeyInfo) -> String {
     }
 }
 
+/// Whether a live key among `keys` (of owner `uid`, any owner's for `None`)
+/// already expires at or after `until`: a revoked or expired one of the same
+/// name, which a new key may reuse, is not the one an extension moves.
+fn lives_until(keys: &[KeyInfo], uid: Option<u32>, until: u64, now: u64) -> bool {
+    keys.iter()
+        .filter(|k| key_state(k, now) == "live")
+        .filter(|k| uid.is_none_or(|u| k.owner_uid == u))
+        .any(|k| k.expires_unix_ns >= until)
+}
+
 /// `live`, `expired` or `revoked`, as `--json` says it.
 fn key_state(k: &KeyInfo, now: u64) -> &'static str {
     if k.revoked {
@@ -858,6 +888,43 @@ fn lifetime(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_only_check_counts_only_the_live_key_of_that_name() {
+        let now = 1_000;
+        let key = |owner_uid, expires_unix_ns, revoked| KeyInfo {
+            name: "ci".into(),
+            owner_uid,
+            expires_unix_ns,
+            revoked,
+            ..KeyInfo::default()
+        };
+        // `ci` made for 30 days and revoked, made again for an hour, asked for 7 days.
+        let keys = [key(1000, 30_000, true), key(1000, 2_000, false)];
+        assert!(
+            !lives_until(&keys, Some(1000), 8_000, now),
+            "revoked one ignored"
+        );
+        assert!(!lives_until(&keys, None, 8_000, now));
+        assert!(
+            lives_until(&keys, Some(1000), 1_500, now),
+            "the live one counts"
+        );
+        let expired = [key(1000, 999, false)];
+        assert!(
+            !lives_until(&expired, Some(1000), 500, now),
+            "expired ignored"
+        );
+        let others = [key(1001, 30_000, false), key(1000, 2_000, false)];
+        assert!(
+            !lives_until(&others, Some(1000), 8_000, now),
+            "another owner's"
+        );
+        assert!(
+            lives_until(&others, None, 8_000, now),
+            "root, no --uid: any owner's"
+        );
+    }
 
     #[test]
     fn the_owner_is_shown_each_member_and_a_recent_one_is_flagged() {

@@ -1247,6 +1247,7 @@ fn command_json(command: &StoreCommand) -> Value {
         "ended_ms": command.end_ns.map(|ns| ns / 1_000_000),
         "ended": command.end_ns.is_some(), "method": command.method, "output": command.output,
         "pid": command.pid, "ppid": command.ppid, "stdio": command.stdio, "cid": command.cid.map(|cid| cid.to_string()),
+        "output_bytes": command.output_bytes,
     })
 }
 
@@ -1736,10 +1737,13 @@ mod tests {
         assert_eq!(running["started_ms"], 1_762_345_678_901u64);
         assert_eq!(running["ended"], false);
         assert!(running["ended_ms"].is_null());
+        assert!(running["output_bytes"].is_null(), "not known");
 
         command.end_ns = Some(start_ns + 1_000_000);
+        command.output_bytes = Some(0);
         let finished = command_json(&command);
         assert_eq!(finished["ended"], true);
+        assert_eq!(finished["output_bytes"], 0, "wrote nothing");
         assert_eq!(finished["ended_ms"], 1_762_345_678_902u64);
     }
 
