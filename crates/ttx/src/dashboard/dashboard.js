@@ -1918,7 +1918,9 @@ function loadHistory(query = "") {
   found = { byText: [], byOutput: [], lines: new Map(), loose: [], terms: query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean) };
   renderFound();
   byId("older-history").hidden = true;
-  const wanted = query || searchFilters?.active();
+  // Filters alone list commands, but only while the search page is the one in view: kept
+  // filters must not have every other page asking the daemon for a search it does not show.
+  const wanted = query || (searchFilters?.active() && document.body.dataset.view === "history");
   label("history-status", wanted ? "Loading indexed commands…" : "");
   if (!wanted) {
     historyPage = null;
@@ -1937,26 +1939,31 @@ function loadHistory(query = "") {
 // shortcut: by text and time, which can miss; exact once a match carries its command's id
 // (docs/dashboard-backend-deferred.md).
 async function placeHits(hits, request) {
-  const jobs = [...Map.groupBy(hits, hit => JSON.stringify([hit.recording, hit.command])).values()];
-  const worker = async () => {
-    for (let group; (group = jobs.pop());) {
-      const [{ recording, command }] = group;
-      let rows = [];
-      if (command && command.length <= 1000) {
-        const before_ms = Math.max(...group.map(hit => hit.time_ms)) + 1000;
-        try { rows = (await api(`/api/history?${new URLSearchParams({ recording, query: command, before_ms })}`)).commands; } catch (error) { if (error.status === 401) throw error; }
-      }
-      if (request !== searchRequest) return;
-      for (const hit of group) {
-        const row = rows.find(item => item.command === hit.command && item.started_ms <= hit.time_ms + 1000 && (item.ended_ms == null || item.ended_ms >= hit.time_ms - 5000));
-        if (!row) { found.loose.push(hit); continue; }
-        if (!found.lines.has(invocation(row))) found.byOutput.push(row);
-        found.lines.set(invocation(row), [...(found.lines.get(invocation(row)) ?? []), hit.match]);
+  // One at a time: the daemon serves each of its users two history requests at once, and the
+  // rest of the page, and any other dashboard open on this host, share them.
+  let failed = "";
+  for (const group of Map.groupBy(hits, hit => JSON.stringify([hit.recording, hit.command])).values()) {
+    const [{ recording, command }] = group;
+    let rows = [];
+    if (command && command.length <= 1000 && !failed) {
+      const before_ms = Math.max(...group.map(hit => hit.time_ms)) + 1000;
+      try {
+        rows = (await api(`/api/history?${new URLSearchParams({ recording, query: command, before_ms })}`)).commands;
+      } catch (error) {
+        if (error.status === 401) throw error;
+        // A daemon that is refusing is not asked again for the rest: they are listed unplaced, and why is said.
+        failed = error.message;
       }
     }
-  };
-  // A few at a time: the daemon serves each of its users only so many searches at once.
-  await Promise.all([worker(), worker(), worker()]);
+    if (request !== searchRequest) return failed;
+    for (const hit of group) {
+      const row = rows.find(item => item.command === hit.command && item.started_ms <= hit.time_ms + 1000 && (item.ended_ms == null || item.ended_ms >= hit.time_ms - 5000));
+      if (!row) { found.loose.push(hit); continue; }
+      if (!found.lines.has(invocation(row))) found.byOutput.push(row);
+      found.lines.set(invocation(row), [...(found.lines.get(invocation(row)) ?? []), hit.match]);
+    }
+  }
+  return failed;
 }
 
 async function searchHistory(query) {
@@ -1964,14 +1971,15 @@ async function searchHistory(query) {
   byId("search-results").hidden = !query && !searchFilters?.active();
   byId("clear-search").hidden = !query;
   label("search-status", "");
-  loadHistory(query);
-  if (!query) return;
+  // One request after another, commands first: see placeHits.
+  await loadHistory(query);
+  if (!query || request !== searchRequest) return;
   label("search-status", "Searching indexed output…");
   try {
     const { asked, sent } = searchNarrow();
     const data = await api(`/api/search?${new URLSearchParams({ query, ...asked })}`);
     if (request !== searchRequest) return;
-    await placeHits(data.hits, request);
+    const failed = await placeHits(data.hits, request);
     if (request !== searchRequest) return;
     // A match left outside a command carries no exit code or duration. What the server was sent
     // it has answered; a condition on those it was not sent cannot be told of such a match.
@@ -1982,7 +1990,8 @@ async function searchHistory(query) {
     label("search-status", [!data.hits.length ? "No indexed output matches." : `${count(data.hits.length, "output match", "es")}: ${placed} under ${placed === 1 ? "its command" : "their commands"}${found.loose.length ? `, ${found.loose.length} outside one` : ""}.`,
       // The daemon ties these filters to commands, and leaves out output it cannot tie to one.
       Object.keys(asked).some(name => name !== "kind") ? "Filters on exit, directory, time or duration leave out output that is not tied to a command." : "",
-      untold.length && found.loose.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output outside a command.` : ""].filter(Boolean).join(" "));
+      untold.length && found.loose.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output outside a command.` : "",
+      failed ? `Some commands could not be looked up (${failed}); their matches are listed outside a command. Search again in a moment.` : ""].filter(Boolean).join(" "));
   } catch (error) {
     if (request !== searchRequest) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
@@ -2486,6 +2495,8 @@ function showView(focus = false) {
   const view = ["history", "storage", "access"].includes(requested) ? requested : "session-list";
   for (const id of ["session-list", "history", "storage", "access"]) byId(id).hidden = id !== view;
   if (view === "access" && key) loadAccess();
+  // The search page's filters are asked of the daemon when the page is come to, not before.
+  if (view === "history" && key && !historyPage && searchFilters?.active()) searchHistory(byId("search-query").value.trim());
   // The session cabinet belongs to the sessions it opens: every other page has the window to itself.
   document.body.dataset.view = view;
   for (const link of byId("dashboard-nav").querySelectorAll("a")) {
@@ -2530,7 +2541,7 @@ async function refresh() {
 
 async function refreshDetails(force = false) {
   await refreshTerminal();
-  await Promise.allSettled([refreshOutputs(force), historyPage?.refresh()]);
+  await Promise.allSettled([refreshOutputs(force), document.body.dataset.view === "history" ? historyPage?.refresh() : null]);
   await refreshRecordings(force);
 }
 
