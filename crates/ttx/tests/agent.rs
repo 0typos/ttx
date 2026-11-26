@@ -627,6 +627,68 @@ fn a_command_that_ignores_the_hangup_does_not_keep_the_terminal_open() {
 }
 
 #[test]
+fn exec_session_json_says_the_exit_and_ids_or_the_refusal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spool = tmp.path().join("spool");
+    let runtime = tmp.path().join("run");
+    let daemon = common::daemon(tmp.path(), "agent-9");
+    let (agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
+    let _agent = Reap(agent);
+    let run = |argv: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
+            .args(["exec", "--session", &id, "--json", "--"])
+            .args(argv)
+            .env("TTX_SOCKET", &daemon.socket)
+            .env("TTX_TOKEN", &daemon.token)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .current_dir(tmp.path())
+            .output()
+            .expect("ttx exec --session --json")
+    };
+    let out = run(&["sh", "-c", "echo shown; exit 3"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let ran = common::contract::assert_printed(&out.stdout, "ttx.exec/1");
+    assert_eq!(ran["exit"], 3);
+    assert_eq!(ran["session"], id.as_str());
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    assert_eq!(ran["recording"], id.as_str());
+    assert_eq!(ran["store"], format!("owned/{uid}/{id}"));
+    assert_eq!(
+        ran["stdout"],
+        serde_json::Value::Null,
+        "the output is the session's"
+    );
+
+    let missing = run(&["no-such-program-xyz"]);
+    assert_eq!(missing.status.code(), Some(127));
+    let error = common::contract::assert_printed(&missing.stdout, "ttx.error/1");
+    assert_eq!(error["error"]["kind"], "not_found");
+
+    let nowhere = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
+        .args([
+            "exec",
+            "--session",
+            "no-such-session",
+            "--json",
+            "--",
+            "true",
+        ])
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_TOKEN", &daemon.token)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .output()
+        .expect("ttx exec --session --json");
+    assert!(!nowhere.status.success(), "{nowhere:?}");
+    let error = common::contract::assert_printed(&nowhere.stdout, "ttx.error/1");
+    assert_eq!(error["error"]["kind"], "not_found");
+}
+
+#[test]
 fn env_overrides_apply_and_the_last_value_wins() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");

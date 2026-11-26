@@ -1,6 +1,8 @@
 //! A daemon for tests: `ttxd-apitest` (no eBPF) serving one test grant, so
 //! proxies can check grants without root.
 
+pub mod contract;
+
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +27,11 @@ pub fn daemon(dir: &Path, name: &str) -> Daemon {
 }
 
 pub fn daemon_for(dir: &Path, name: &str, ttl_secs: u32, bits: &str) -> Daemon {
+    daemon_with(dir, name, &["--ttl", &ttl_secs.to_string(), "--bits", bits])
+}
+
+/// [`daemon`] with more of `ttxd-apitest`'s options (`--key NAME`: a service key too).
+pub fn daemon_with(dir: &Path, name: &str, more: &[&str]) -> Daemon {
     let bin = std::env::var_os("TTX_TEST_DAEMON").map_or_else(
         || Path::new(env!("CARGO_BIN_EXE_ttx")).with_file_name("ttxd-apitest"),
         PathBuf::from,
@@ -32,14 +39,8 @@ pub fn daemon_for(dir: &Path, name: &str, ttl_secs: u32, bits: &str) -> Daemon {
     let socket = dir.join("ttxd.sock");
     let child = Command::new(bin)
         .arg(&socket)
-        .args([
-            "--grant",
-            name,
-            "--ttl",
-            &ttl_secs.to_string(),
-            "--bits",
-            bits,
-        ])
+        .args(["--grant", name])
+        .args(more)
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn ttxd-apitest; build the workspace or set TTX_TEST_DAEMON");

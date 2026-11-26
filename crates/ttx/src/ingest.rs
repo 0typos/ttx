@@ -115,6 +115,9 @@ pub struct SearchArgs {
     /// Labelled text rather than JSON.
     #[arg(long)]
     pub pretty: bool,
+    /// JSON (the default), as other commands take it.
+    #[arg(short, long, conflicts_with = "pretty")]
+    pub json: bool,
     /// Words every hit holds; `word*` matches a prefix.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub query: Vec<String>,
@@ -206,6 +209,7 @@ pub fn search(args: SearchArgs) -> anyhow::Result<()> {
         filters,
         pretty,
         query,
+        ..
     } = args;
     let filters = filters.active()?;
     // clap drops `requires = "store"` once `--db` conflicts with `--store`.
@@ -250,9 +254,9 @@ pub fn search(args: SearchArgs) -> anyhow::Result<()> {
             hit.write_pretty(&mut out, color)?;
         }
     } else {
-        let json: Vec<_> = hits.iter().map(SearchResult::json).collect();
-        serde_json::to_writer(&mut out, &json).map_err(std::io::Error::from)?;
-        writeln!(out)?;
+        let items: Vec<_> = hits.iter().map(SearchResult::json).collect();
+        let json = crate::json::object("ttx.search/1", json!({ "items": items }));
+        writeln!(out, "{json}")?;
     }
     Ok(())
 }
@@ -399,14 +403,17 @@ impl SearchResult {
             }) => json!({
                 "status": "available", "command": command, "offset": offset, "segment": segment,
             }),
-            Some(SearchReplay::Expired) => json!({ "status": "expired" }),
+            Some(SearchReplay::Expired) => {
+                json!({ "status": "expired", "command": null, "offset": null, "segment": null })
+            }
             None => Value::Null,
         };
         json!({
             "match": { "text": self.snippet, "kind": self.kind },
             "metadata": {
-                "recording": self.recording,
-                "timestamp_unix_ns": self.unix_ns.to_string(),
+                "recording": crate::json::recording(&self.recording),
+                "store": self.recording,
+                "last_output": crate::json::time(self.unix_ns),
                 "command": self.command,
                 "directory": self.directory,
                 "attribution": self.attribution,
@@ -654,7 +661,7 @@ pub(crate) fn list_store(
         let mut reply = client
             .list_store_commands(req.clone())
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .map_err(crate::json::status)?
             .into_inner();
         anyhow::ensure!(
             req.filters.is_none() || reply.filters_applied,
@@ -1082,7 +1089,7 @@ pub(crate) fn search_store(
             })
             .await
         }
-        .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        .map_err(crate::json::status)?;
         let mut reply = r.into_inner();
         anyhow::ensure!(
             filters.is_none() || reply.filters_applied,
@@ -1987,9 +1994,15 @@ mod tests {
             offset: Some(42),
             replay_via_store: true,
             segment_range: Some(range.clone()),
+            last_unix_ns: 1_000_000_000_123_456_789,
             ..StoreHit::default()
         };
-        let replay = &SearchResult::from(hit.clone()).json()["replay"];
+        let available = SearchResult::from(hit.clone()).json();
+        assert_eq!(
+            available["metadata"]["last_output"],
+            "2001-09-09T01:46:40.123456789Z"
+        );
+        let replay = &available["replay"];
         assert_eq!(replay["segment"], range);
         assert_eq!(replay["offset"], 42);
         assert_eq!(
@@ -2008,7 +2021,12 @@ mod tests {
             ..hit
         })
         .json();
-        assert_eq!(expired["replay"], json!({ "status": "expired" }));
+        assert_eq!(expired["replay"]["status"], "expired");
+        assert!(expired["replay"]["offset"].is_null());
+        crate::contract::assert_documented(&crate::json::object(
+            "ttx.search/1",
+            json!({ "items": [available.clone(), expired.clone()] }),
+        ));
         assert!(expired["metadata"]["directory"].is_null());
         assert!(expired["metadata"]["attribution"].is_null());
     }

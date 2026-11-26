@@ -52,7 +52,7 @@ pub fn run(json: bool, storage: bool) -> anyhow::Result<()> {
     let report = gather(storage);
     let mut out = std::io::stdout().lock();
     if json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&report.json())?)?;
+        writeln!(out, "{}", report.json())?;
     } else {
         write!(out, "{}", report.text())?;
     }
@@ -98,9 +98,12 @@ fn gather(storage: bool) -> Report {
         tty,
         terminal: Err(String::new()),
         // A shell started before the UUID ids (decision 52) names itself the old way.
-        shell: std::env::var("TTX_TERMINAL")
-            .ok()
-            .map(|here| ttx_id::Id::legacy_token(&here).unwrap_or(here)),
+        shell: std::env::var("TTX_TERMINAL").ok().map(|here| {
+            here.parse::<ttx_id::Id>()
+                .ok()
+                .or_else(|| ttx_id::Id::from_legacy(&here))
+                .map_or(here, |id| id.to_string())
+        }),
         notices: Err(String::new()),
         storage: Err(String::new()),
         now_unix_ns: now,
@@ -408,59 +411,64 @@ impl Report {
         text
     }
 
+    /// `ttx.status/1`: a section per line, each with every key and its `error` (null when
+    /// the section was read); a daemon that is down is reported here, not as `ttx.error/1`.
     fn json(&self) -> Value {
-        let error = |e: &String| json!({ "error": e });
+        let error = |r: Result<(), &String>| r.err().cloned();
         let level = self.level.as_ref().ok();
-        let mut here = json!({
-            "tty": self.tty.map(|i| format!("pts{i}")),
-            "shell_recording": self.shell,
-        });
-        match &self.terminal {
-            Ok(Some(t)) => {
-                here["seen"] = true.into();
-                here["recording"] = recording(t).into();
-                here["untracked"] = t.untracked.into();
-                here["owner_uid"] = t.owner_uid.into();
-                here["label"] = t.label.clone().into();
-            }
-            Ok(None) if self.tty.is_some() => here["seen"] = false.into(),
-            Ok(None) => {}
-            Err(e) => here["error"] = e.clone().into(),
-        }
-        json!({
-            "daemon": {
-                "socket": self.socket,
-                "up": self.down.is_none(),
-                "error": self.down,
-                "version": level.map(|l| l.version.clone()).filter(|v| !v.is_empty()),
-                "started_unix_ns": level
-                    .map(|l| l.started_unix_ns)
-                    .filter(|&ns| ns != 0)
-                    .map(|ns| ns.to_string()),
-            },
-            "capture": match &self.level {
-                Ok(l) => json!({ "level": l.level, "input": l.input, "detached": l.detached }),
-                Err(e) => error(e),
-            },
-            "terminal": here,
-            "notices": match &self.notices {
-                Ok(notices) => json!({
-                    "past_hour": notices
-                        .iter()
-                        .map(|n| json!({
-                            "kind": n.kind,
-                            "text": n.text,
-                            "unix_ns": n.unix_ns.to_string(),
-                        }))
-                        .collect::<Vec<_>>(),
-                }),
-                Err(e) => error(e),
-            },
-            "storage": match &self.storage {
-                Ok(s) => crate::client::storage_json(s.clone()),
-                Err(e) => error(e),
-            },
-        })
+        let terminal = self.terminal.as_ref().ok().and_then(Option::as_ref);
+        let seen = match &self.terminal {
+            Ok(t) if self.tty.is_some() => Some(t.is_some()),
+            _ => None,
+        };
+        let mut storage = crate::client::storage_fields(self.storage.as_ref().ok());
+        storage["error"] = error(self.storage.as_ref().map(|_| ())).into();
+        crate::json::object(
+            "ttx.status/1",
+            json!({
+                "daemon": {
+                    "socket": self.socket,
+                    "up": self.down.is_none(),
+                    "version": level.map(|l| crate::json::text(&l.version)),
+                    "started": level.map_or(Value::Null, |l| crate::json::time(l.started_unix_ns)),
+                    "error": self.down,
+                },
+                "capture": {
+                    "level": level.map(|l| l.level.clone()),
+                    "input": level.map(|l| l.input),
+                    "detached": level.map(|l| l.detached),
+                    "error": error(self.level.as_ref().map(|_| ())),
+                },
+                "terminal": {
+                    "tty": self.tty.map(|i| format!("pts{i}")),
+                    // Not an id (set by hand, say): the text says it as it is.
+                    "shell_recording": self.shell.as_deref()
+                        .and_then(|s| s.parse::<ttx_id::Id>().ok())
+                        .map(|id| id.to_string()),
+                    "seen": seen,
+                    "recording": terminal.and_then(recording),
+                    "store": terminal.and_then(recording),
+                    "untracked": terminal.map(|t| t.untracked),
+                    "owner_uid": terminal.and_then(|t| t.owner_uid),
+                    "label": terminal.and_then(|t| t.label.clone()),
+                    "error": error(self.terminal.as_ref().map(|_| ())),
+                },
+                "notices": {
+                    "past_hour": self.notices.as_ref().ok().map(|notices| {
+                        notices
+                            .iter()
+                            .map(|n| json!({
+                                "time": crate::json::time(n.unix_ns),
+                                "kind": n.kind,
+                                "text": n.text,
+                            }))
+                            .collect::<Vec<_>>()
+                    }),
+                    "error": error(self.notices.as_ref().map(|_| ())),
+                },
+                "storage": storage,
+            }),
+        )
     }
 }
 
@@ -585,8 +593,11 @@ mod tests {
              here      pts7\n"
         );
         let json = report.json();
+        crate::contract::assert_documented(&json);
         assert_eq!(json["daemon"]["up"], false);
         assert_eq!(json["capture"]["error"], "ttxd is not reachable");
+        assert_eq!(json["capture"]["level"], Value::Null);
+        assert_eq!(json["storage"]["raw_bytes"], Value::Null);
     }
 
     #[test]
@@ -605,20 +616,21 @@ mod tests {
     #[test]
     fn the_json_has_a_section_per_line_with_errors_in_place() {
         let json = healthy().json();
+        crate::contract::assert_documented(&json);
         let id = ttx_id::Id::from_bytes([1; 16]).to_string();
         assert_eq!(
             json["daemon"],
             json!({
                 "socket": "/run/ttx/ttxd.sock",
                 "up": true,
-                "error": null,
                 "version": "0.1.0",
-                "started_unix_ns": (NOW - (3 * 3600 + 12 * 60) * SEC).to_string(),
+                "started": crate::json::rfc3339(NOW - (3 * 3600 + 12 * 60) * SEC),
+                "error": null,
             })
         );
         assert_eq!(
             json["capture"],
-            json!({ "level": "ptys", "input": false, "detached": false })
+            json!({ "level": "ptys", "input": false, "detached": false, "error": null })
         );
         assert_eq!(
             json["terminal"],
@@ -627,17 +639,20 @@ mod tests {
                 "shell_recording": null,
                 "seen": true,
                 "recording": id,
+                "store": id,
                 "untracked": false,
                 "owner_uid": 1000,
                 "label": "build",
+                "error": null,
             })
         );
         assert_eq!(json["notices"]["past_hour"][1]["kind"], "indexer");
         assert_eq!(
-            json["notices"]["past_hour"][1]["unix_ns"],
-            (NOW - 240 * SEC).to_string()
+            json["notices"]["past_hour"][1]["time"],
+            crate::json::rfc3339(NOW - 240 * SEC)
         );
-        assert_eq!(json["storage"], json!({ "error": STORAGE_HINT }));
+        assert_eq!(json["storage"]["error"], STORAGE_HINT);
+        assert_eq!(json["storage"]["raw_cap_bytes"], Value::Null);
     }
 
     #[test]

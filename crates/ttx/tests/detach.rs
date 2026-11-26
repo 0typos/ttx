@@ -72,8 +72,16 @@ impl Fixture {
             .output()
             .expect("list");
         assert!(out.status.success(), "{out:?}");
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).expect("json");
-        rows.into_iter().find(|r| r["name"] == name)
+        let rows = common::contract::assert_printed(&out.stdout, "ttx.shell.list/1");
+        let row = rows["items"]
+            .as_array()?
+            .iter()
+            .find(|r| r["name"] == name)?;
+        assert_eq!(
+            row["state"], row["attachment"],
+            "a detachable session's state"
+        );
+        Some(row.clone())
     }
 
     /// Wait until the session's row says `state`.
@@ -145,9 +153,9 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let out = self.ttx().args(["shell", "list", "--json"]).output();
         if let Ok(out) = out
-            && let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)
+            && let Ok(rows) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
         {
-            for r in rows {
+            for r in rows["items"].as_array().into_iter().flatten() {
                 if let Some(id) = r["id"].as_str() {
                     let _ = self.stop(id);
                 }

@@ -204,7 +204,7 @@ reads as `TTX_KEY_FILE`. Sessions join groups with `ttx shell --group`. See
 
 | Operate | Use | Design |
 |---|---|---|
-| [Install and run](docs/operator.md#install-and-run)<br>[Storage budget](docs/operator.md#choose-a-storage-budget)<br>[Upgrade](docs/operator.md#upgrade-an-existing-installation) | [Dashboard](docs/operator.md#open-the-local-dashboard)<br>[Search and export](docs/operator.md#find-a-recorded-build)<br>[CLI selectors](docs/operator.md#inspect-a-recording-from-the-cli)<br>[Live output](docs/operator.md#follow-live-output) | [Decisions and evidence](DISCOVERY.md)<br>[Implementation status](IMPLEMENTATION.md)<br>[Acceptance baseline](DELIVERABLES.md) |
+| [Install and run](docs/operator.md#install-and-run)<br>[Storage budget](docs/operator.md#choose-a-storage-budget)<br>[Upgrade](docs/operator.md#upgrade-an-existing-installation) | [Dashboard](docs/operator.md#open-the-local-dashboard)<br>[Search and export](docs/operator.md#find-a-recorded-build)<br>[CLI selectors](docs/operator.md#inspect-a-recording-from-the-cli)<br>[Live output](docs/operator.md#follow-live-output)<br>[API and `--json`](docs/api.md) | [Decisions and evidence](DISCOVERY.md)<br>[Implementation status](IMPLEMENTATION.md)<br>[Acceptance baseline](DELIVERABLES.md) |
 
 ## Development
 

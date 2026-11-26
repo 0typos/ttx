@@ -3,7 +3,8 @@
 The full operator manual: installing and upgrading the daemon, choosing what
 is recorded and how much is kept, the dashboard, typing into terminals, and
 the CLI for search, export and live viewing. The [README](../README.md) is the
-short tour.
+short tour. Programs use the gRPC API or the CLI's `--json`, whose contract is
+[the interface reference](api.md).
 
 ## Build
 
@@ -87,8 +88,9 @@ whether typing is allowed, indexer failures and other capture-health notices
 of the past hour, and whether the terminal you run it in is recorded, under
 which recording id. The store's usage is root's: root sees it, and `ttx
 status --storage` asks `sudo` for it. `--json` prints every section for
-scripts, a section that could not be read as `{"error": ...}`. It exits 1,
-after the report, when the daemon does not answer.
+scripts ([`ttx.status/1`](api.md#examples)), each with an `error` that is
+`null` when it was read. It exits 1, after the report, when the daemon does
+not answer.
 
 ### What runs on the host
 
@@ -342,7 +344,8 @@ alone, and its new id is made from its old one (the same time, with the v7 bits 
 Run `sudo ttx store status` to see the effective retention targets, the last
 retention sweep's raw and derived-text totals, and free space on the store
 filesystem. The sweep runs about once a minute. Unavailable measurements
-are shown as `-`; `--json` prints every field for scripts, with them as `null`.
+are shown as `-`; `--json` prints every field for scripts, with them as `null`
+([`ttx.store.status/1`](api.md#examples)).
 
 Each limit is set in `/etc/ttx/ttxd.toml` or by the daemon flag of the same
 name; a flag overrides the file. Settings are taken in this order, each
@@ -612,8 +615,8 @@ session; a shell that ran with no dashboard open keeps them apart.
 one that stays with its terminal, the one it was started on), the shell's pid,
 when it started, its last output (to the second), its state (`attached` or
 `detached` for a detachable session, `attached (fixed)` for one that stays with
-its terminal, `running` for an agent's; in the JSON `state` stays `running` and
-`attachment` says `fixed`, `attached` or `detached`, beside `detachable`) and how many
+its terminal, `running` for an agent's; in the JSON ([`ttx.shell.list/1`](api.md#examples))
+`state` is one word, `fixed` for `attached (fixed)`) and how many
 attached terminals only watch. `ttx shell stop ID|NAME` ends one from any terminal as closing
 its own terminal would: the proxy sends SIGHUP and SIGCONT to the shell and
 its foreground job, keeps recording while they exit, closes the recording,
@@ -992,10 +995,12 @@ of one core. Use `target/release/ttx index commands --store`
 for recent derived commands. With `TTX_TOKEN` set, both use the token's
 `r` bit and cover its owned recording.
 
-Search emits a JSON array by default for both `--store` and local indexes.
-Each result groups the annotated snippet under `match`, recording and command
-details under `metadata`, and replay information under `replay`. The hit timestamp
-is the last timestamp in the matched chunk, as a decimal string of Unix nanoseconds. Replay is `null` when unavailable and
+Search emits one JSON object by default for both `--store` and local indexes
+([`ttx.search/1`](api.md#examples)), its hits in `items`.
+Each hit groups the annotated snippet under `match`, recording and command
+details under `metadata`, and replay information under `replay`. The hit's
+`metadata.last_output` is the last time in the matched chunk, in RFC 3339 UTC
+to the nanosecond. Replay is `null` when unavailable and
 has status `expired` when raw bytes have expired. Use `--pretty` for labeled
 sections with color on terminals. Set `NO_COLOR` to disable color. A local
 replay command containing `<dir>` uses that placeholder for the spool directory.

@@ -22,7 +22,7 @@ fn a_live_daemon_reads_as_up_and_exits_zero() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let daemon = common::daemon(tmp.path(), "unused");
     let out = status(&daemon.socket);
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    let json = common::contract::assert_printed(&out.stdout, "ttx.status/1");
     assert_eq!(json["daemon"]["up"], true, "{json}");
     assert_eq!(out.status.code(), Some(0));
 }

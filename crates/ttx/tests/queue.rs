@@ -76,6 +76,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         .args([
             "send",
             "--line",
+            "--json",
             &id[..10].to_lowercase(),
             "echo queued-$((6*7))",
         ])
@@ -91,11 +92,17 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         "{}",
         String::from_utf8_lossy(&typed.stderr)
     );
+    // What was handed over, the prefix resolved to the whole id.
+    let sent = common::contract::assert_printed(&typed.stdout, "ttx.send/1");
+    assert_eq!(sent["mode"], "line");
+    assert_eq!(sent["target"], id.as_str());
+    assert_eq!(sent["bytes"], "echo queued-$((6*7))".len());
+    assert_eq!(sent["via"], "token");
     // Raw keys, escapes and all, with the token's `w` bit.
     let raw = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .env("XDG_STATE_HOME", common::state_home())
         .env_remove("TTX_SPOOL")
-        .args(["send", "--raw", &id, r"echo raw-$((2*3))\r"])
+        .args(["send", "--raw", "-j", &id, r"echo raw-$((2*3))\r"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", &daemon.token)
@@ -108,6 +115,10 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         "{}",
         String::from_utf8_lossy(&raw.stderr)
     );
+    let sent = common::contract::assert_printed(&raw.stdout, "ttx.send/1");
+    assert_eq!(sent["mode"], "raw");
+    // `\r` is one key.
+    assert_eq!(sent["bytes"], r"echo raw-$((2*3))\r".len() - 1);
     let typed = submit(&runtime, &daemon, &[&id, "sleep 2"]);
     assert!(
         typed.status.success(),

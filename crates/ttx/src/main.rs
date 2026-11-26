@@ -20,6 +20,7 @@ mod export;
 mod grant;
 mod indexd;
 mod ingest;
+mod json;
 mod key;
 mod notices;
 mod notify;
@@ -33,6 +34,12 @@ mod submit;
 mod termfilter;
 mod textlog;
 mod watch;
+
+/// The `--json` contract's checks, shared with the integration tests.
+#[cfg(test)]
+#[allow(dead_code, reason = "the unit tests use part of the shared checks")]
+#[path = "../tests/common/contract.rs"]
+mod contract;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -72,11 +79,18 @@ fn main() -> anyhow::Result<()> {
     if command.needs_root() {
         relay::enable();
     }
+    let json = command.json();
     let result = dispatch(command);
     // A reader that stops early (`| head`) is not an error.
     match result {
         Err(e) if is_broken_pipe(&e) => Ok(()),
-        other => other,
+        // Said on both streams, the human's on one line as the JSON's message is.
+        Err(e) if json => {
+            json::print_error(&e);
+            eprintln!("Error: {e:#}");
+            std::process::exit(1)
+        }
+        ok => ok,
     }
 }
 
@@ -225,8 +239,14 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             wait,
             env,
             command,
+            json,
             ..
-        } => std::process::exit(submit::run(&session, wait, env, command)?),
+        } => std::process::exit(submit::run(&session, wait, env, command, json)?),
+        Command::Exec {
+            command,
+            json: true,
+            ..
+        } => std::process::exit(exec::captured(&command)?),
         Command::Exec {
             pty,
             no_pty,
@@ -246,8 +266,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::ExportChild(Raw { args }) => export::export_child(&args),
         Command::ExportCommandChild(Raw { args }) => export::command_child(&args),
         Command::RootRelay(Raw { args }) => relay::child(&args),
-        Command::List { tree: false } => client::list(),
-        Command::List { tree: true } => client::tree(),
+        Command::List { json: true, .. } => client::list_json(),
+        Command::List { tree: false, .. } => client::list(),
+        Command::List { tree: true, .. } => client::tree(),
         Command::Attach {
             observed,
             view,
@@ -261,7 +282,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Key { command } => key::run(command),
         Command::Token { command } => match command {
             Token::Issue(issue) => grant::grant(issue),
-            Token::List => grant::grants(),
+            Token::List { json } => grant::grants(json),
+            Token::Show { target, json } => grant::show(&target, json),
             Token::Revoke { id } => grant::revoke(&id),
             Token::Lock { ttl } => grant::lock(ttl),
             Token::Unlock { proxy, below } => grant::unlock(proxy, below),
@@ -351,7 +373,8 @@ fn private_child(args: &[String]) -> ! {
     std::process::exit(127);
 }
 
-fn is_broken_pipe(e: &anyhow::Error) -> bool {
+/// Whether `e` is a write to a reader that went away (`| head`).
+pub(crate) fn is_broken_pipe(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
         .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
 }

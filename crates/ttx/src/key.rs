@@ -21,6 +21,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use serde_json::{Value, json};
 use ttx_api::caps;
 use ttx_api::v1::{
     AddSessionGroupRequest, AddToKeyRequest, CreateKeyRequest, DecideKeyRequestRequest,
@@ -30,6 +31,7 @@ use ttx_api::v1::{
 use ttx_id::Id;
 
 use crate::client::{clean, with_daemon};
+use crate::json::refused;
 
 /// What a key covers, as given to `create` and `add`.
 #[derive(clap::Args, Debug)]
@@ -131,11 +133,18 @@ pub enum Key {
         uid: Option<u32>,
     },
     /// Your keys, with their scope and state.
-    List,
+    List {
+        /// One JSON object, for scripts (docs/api.md).
+        #[arg(short, long)]
+        json: bool,
+    },
     /// One key in full: its scope, holder, and recent uses.
     Show {
         /// The key's name.
         name: String,
+        /// One JSON object, for scripts (docs/api.md).
+        #[arg(short, long)]
+        json: bool,
     },
     /// The holder (TTX_KEY_FILE or TTX_KEY): ask the owner for one exchange outside the scope.
     Request {
@@ -234,16 +243,36 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             eprintln!("ttx: key {} revoked; its tokens ended", key.name);
             Ok(())
         }
-        Key::List => {
+        Key::List { json } => {
             let keys = list(String::new())?;
+            if json {
+                let now = crate::now_unix_ns();
+                let items = keys.iter().map(|k| key_json(k, now)).collect();
+                return crate::json::print_items("ttx.key.list/1", items);
+            }
             for k in keys {
                 println!("{}", line(&k));
             }
             Ok(())
         }
-        Key::Show { name } => {
+        Key::Show { name, json } => {
             let keys = list(name.clone())?;
-            anyhow::ensure!(!keys.is_empty(), "no key named {name}");
+            if keys.is_empty() {
+                return Err(refused("not_found", format!("no key named {name}")));
+            }
+            if json {
+                // Root may see one of the name for each of several owners.
+                let [k] = keys.as_slice() else {
+                    let owners: Vec<String> =
+                        keys.iter().map(|k| k.owner_uid.to_string()).collect();
+                    let why = format!(
+                        "keys named {name} are uids {}'s: show one owner's as that user",
+                        owners.join(", ")
+                    );
+                    return Err(refused("invalid", why));
+                };
+                return crate::json::print("ttx.key.show/1", key_json(k, crate::now_unix_ns()));
+            }
             for k in keys {
                 print!("{}", show(&k, true));
             }
@@ -435,8 +464,8 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)
 /// `ttx send --line S`: the daemon exchanges the key (or uses
 /// again the grant it last did there) and hands the line to the session's
 /// proxy, which checks the grant and the line as from any client. No token
-/// reaches this process.
-pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<()> {
+/// reaches this process. The session it went to.
+pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<Id> {
     let key =
         secret()?.context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
     let session = crate::session::id_of(session)?;
@@ -449,11 +478,11 @@ pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<()> {
         })
         .await
     })?;
-    if r.typed {
-        Ok(())
-    } else {
-        anyhow::bail!("refused: {}", clean(&r.refused))
+    if !r.typed {
+        let why = format!("refused: {}", clean(&r.refused));
+        return Err(crate::json::refused("refused", why));
     }
+    Ok(session)
 }
 
 /// Whether the caller selected service-key authorization.
@@ -520,18 +549,85 @@ fn call<T>(
     with_daemon(async move |c| {
         f(c).await
             .map(tonic::Response::into_inner)
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))
+            .map_err(crate::json::status)
     })
 }
 
+/// A key's state as the listing says it: since when revoked, expired, or until when live.
 fn state(k: &KeyInfo) -> String {
-    if k.revoked {
-        format!("revoked {}", crate::time(k.revoked_unix_ns))
-    } else if crate::now_unix_ns() >= k.expires_unix_ns {
-        "expired".into()
-    } else {
-        format!("until {}", crate::time(k.expires_unix_ns))
+    match key_state(k, crate::now_unix_ns()) {
+        "revoked" => format!("revoked {}", crate::time(k.revoked_unix_ns)),
+        "expired" => "expired".into(),
+        _ => format!("until {}", crate::time(k.expires_unix_ns)),
     }
+}
+
+/// `live`, `expired` or `revoked`, as `--json` says it.
+fn key_state(k: &KeyInfo, now: u64) -> &'static str {
+    if k.revoked {
+        "revoked"
+    } else if now >= k.expires_unix_ns {
+        "expired"
+    } else {
+        "live"
+    }
+}
+
+/// A key for `--json`: `ttx key list`'s items and `ttx key show`'s object.
+fn key_json(k: &KeyInfo, now: u64) -> Value {
+    use crate::json::{bits as bits_json, id, text, time};
+    let state = key_state(k, now);
+    let sessions: Vec<Value> = k
+        .sessions
+        .iter()
+        .map(|s| {
+            json!({
+                "id": id(&s.id),
+                "name": text(&s.name),
+                "bits": bits_json(&s.bits),
+                "barred": k.barred.contains(&s.id),
+            })
+        })
+        .collect();
+    let groups: Vec<Value> = k
+        .groups
+        .iter()
+        .map(|g| json!({ "group": g.group, "bits": bits_json(&g.bits) }))
+        .collect();
+    let uses: Vec<Value> = k
+        .uses
+        .iter()
+        .map(|u| {
+            json!({
+                "time": time(u.unix_ns),
+                "holder_uid": u.holder_uid,
+                "pid": u.pid,
+                "exe": text(&u.exe),
+                "session": id(&u.session),
+                // Recorded before uses held the bits given: all the key gave.
+                "bits": (!u.bits.is_empty()).then(|| caps::show(&u.bits)),
+            })
+        })
+        .collect();
+    json!({
+        "id": id(&k.id),
+        "name": k.name,
+        "state": state,
+        "owner_uid": k.owner_uid,
+        "holder_uid": k.holder_uid,
+        // An older daemon's key made before its own bits were kept gives x.
+        "bits": caps::show(if k.bits.is_empty() { "x" } else { &k.bits }),
+        "follow": k.follow,
+        "may_request": k.may_request,
+        "created": time(k.created_unix_ns),
+        "created_by": text(&k.created_by),
+        "expires": time(k.expires_unix_ns),
+        "last_used": time(k.last_used_unix_ns),
+        "revoked_at": time(k.revoked_unix_ns),
+        "sessions": sessions,
+        "groups": groups,
+        "uses": uses,
+    })
 }
 
 /// A key on one line, for `ttx key list`.
@@ -826,6 +922,55 @@ mod tests {
             read("ci:read:since-issue")
                 .unwrap_err()
                 .contains("not yet supported")
+        );
+    }
+
+    #[test]
+    fn a_key_is_shown_as_documented() {
+        use ttx_api::v1::{KeySession, KeyUse};
+        let session = Id::from_u128(5).to_bytes().to_vec();
+        let key = KeyInfo {
+            id: Id::from_u128(6).to_bytes().to_vec(),
+            name: "ci".into(),
+            owner_uid: 1000,
+            holder_uid: 1001,
+            sessions: vec![KeySession {
+                id: session.clone(),
+                bits: "xr".into(),
+                name: "build".into(),
+            }],
+            groups: vec![KeyScope {
+                group: "deploy".into(),
+                bits: "x".into(),
+                ..KeyScope::default()
+            }],
+            expires_unix_ns: 2_000_000_000_000_000_000,
+            created_unix_ns: 1_000_000_000_000_000_000,
+            uses: vec![KeyUse {
+                unix_ns: 1_500_000_000_000_000_000,
+                holder_uid: 1001,
+                pid: 42,
+                exe: "/usr/bin/ttx".into(),
+                session: session.clone(),
+                bits: String::new(),
+            }],
+            barred: vec![session],
+            ..KeyInfo::default()
+        };
+        let shown = key_json(&key, 1_600_000_000_000_000_000);
+        let json = crate::json::object("ttx.key.show/1", shown.clone());
+        crate::contract::assert_documented(&json);
+        assert_eq!(json["state"], "live");
+        assert_eq!(json["bits"], "x", "a key from before its bits were kept");
+        assert_eq!(json["sessions"][0]["bits"], "rx");
+        assert_eq!(json["sessions"][0]["barred"], true);
+        assert_eq!(json["uses"][0]["bits"], Value::Null);
+        assert_eq!(json["last_used"], Value::Null);
+        let list = crate::json::object("ttx.key.list/1", json!({ "items": [shown] }));
+        crate::contract::assert_documented(&list);
+        assert_eq!(
+            key_json(&key, 2_000_000_000_000_000_000)["state"],
+            "expired"
         );
     }
 

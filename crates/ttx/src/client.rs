@@ -18,6 +18,8 @@ use ttx_api::v1::{
 };
 use ttx_api::v1::{GetStorageRequest, ListRunsRequest, Run};
 
+use crate::json;
+
 /// Run `f` against the daemon on a fresh connection.
 pub(crate) fn with_daemon<T>(
     f: impl AsyncFnOnce(TtxdClient<tonic::transport::Channel>) -> anyhow::Result<T>,
@@ -71,6 +73,9 @@ pub struct SendArgs {
     /// Send keys with a TTX_TOKEN holding w (raw keystrokes): \r, \n, \t, \e, \\ and \xNN escapes.
     #[arg(long, conflicts_with_all = ["line", "wrap"])]
     pub raw: bool,
+    /// One JSON object saying what was handed over, for scripts (docs/api.md).
+    #[arg(short, long)]
+    pub json: bool,
     /// With --line or --raw: the session name or id, then the line or keys. Otherwise:
     /// the terminal (ptsN or id), then the keys; \r is return, one at the end.
     #[arg(
@@ -104,20 +109,27 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
             [target, dashes, text @ ..] if dashes == "--" => (target, text),
             // An option after the session would be typed into it.
             [target, text @ ..]
-                if !text
-                    .first()
-                    .is_some_and(|word| word.starts_with("--") || word == "-h") =>
+                if !text.first().is_some_and(|word| {
+                    word.starts_with("--") || matches!(word.as_str(), "-h" | "-j")
+                }) =>
             {
                 (target, text)
             }
-            _ => anyhow::bail!(usage),
+            _ => return Err(json::refused("usage", usage)),
         };
-        anyhow::ensure!(!target.starts_with('-') && !text.is_empty(), usage);
-        return if args.raw {
-            crate::submit::send_raw(target, text, args.wait)
+        if target.starts_with('-') || text.is_empty() {
+            return Err(json::refused("usage", usage));
+        }
+        let sent = if args.raw {
+            crate::submit::send_raw(target, text, args.wait)?
         } else {
-            crate::submit::send_line(target, text, args.wait)
+            crate::submit::send_line(target, text, args.wait)?
         };
+        if args.json {
+            let mode = if args.raw { "raw" } else { "line" };
+            crate::json::print("ttx.send/1", sent.json(mode))?;
+        }
+        return Ok(());
     }
     let wait_ms = args.wait.map_or(5000, |secs| (secs * 1000.0) as u32);
     // `--wrap`: start a `ttx shell` there, so that grants can be issued for
@@ -135,18 +147,20 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
         }
         (true, [terminal]) => (terminal, wrap.as_slice()),
         (false, [terminal, keys @ ..]) => (terminal, keys),
-        _ => anyhow::bail!(USAGE),
+        _ => return Err(json::refused("usage", USAGE)),
     };
     // An option after the terminal would be typed into it.
-    anyhow::ensure!(
-        !keys.is_empty()
-            && !terminal.starts_with('-')
-            && !keys[0].starts_with("--")
-            && keys[0] != "-h",
-        USAGE
-    );
+    if keys.is_empty()
+        || terminal.starts_with('-')
+        || keys[0].starts_with("--")
+        || matches!(keys[0].as_str(), "-h" | "-j")
+    {
+        return Err(json::refused("usage", USAGE));
+    }
     let keys = crate::submit::unescape(&keys.join(" "))?;
-    anyhow::ensure!(!keys.is_empty(), "no keys to send");
+    if keys.is_empty() {
+        return Err(crate::json::refused("usage", "no keys to send"));
+    }
     anyhow::ensure!(
         keys.iter()
             .position(|b| *b == b'\r' || *b == b'\n')
@@ -155,9 +169,10 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
     );
     let sent = keys.len();
     // One connection for the lookup and the keys: through sudo, one prompt.
-    let queued = with_daemon(async move |mut client| {
+    let (target, queued) = with_daemon(async move |mut client| {
+        let terminal = terminal_id_on(&mut client, terminal).await?;
         let request = ttx_api::v1::SendInputRequest {
-            terminal: terminal_id_on(&mut client, terminal).await?,
+            terminal: terminal.clone(),
             data: keys,
             wait_ms,
             ..Default::default()
@@ -165,17 +180,29 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
         let reply = client
             .send_input(request)
             .await
-            .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+            .map_err(crate::json::status)?;
         // A daemon from before the count existed sends none: it typed all or refused.
-        Ok(reply
+        let queued = reply
             .into_inner()
             .queued
-            .map_or(sent, |queued| queued as usize))
+            .map_or(sent, |queued| queued as usize);
+        Ok((terminal, queued))
     })?;
     anyhow::ensure!(
         queued == sent,
         "only {queued} of {sent} bytes were handed to the terminal"
     );
+    if args.json {
+        let target = <[u8; 16]>::try_from(target.as_slice())
+            .map(ttx_id::Id::from_bytes)
+            .context("the daemon's terminal id")?;
+        let sent = crate::submit::Sent {
+            target,
+            bytes: sent,
+            via: "root",
+        };
+        return crate::json::print("ttx.send/1", sent.json("keys"));
+    }
     println!("handed {sent} bytes to the terminal");
     Ok(())
 }
@@ -201,7 +228,7 @@ async fn terminal_id_on(
             let mut found = terminals.into_iter().filter(|t| t.index == index);
             let one = found
                 .next()
-                .with_context(|| format!("no terminal pts{index}"))?;
+                .ok_or_else(|| json::refused("not_found", format!("no terminal pts{index}")))?;
             anyhow::ensure!(
                 found.next().is_none(),
                 "several terminals are pts{index}: name one by its id"
@@ -257,10 +284,14 @@ pub(crate) fn label_at_launch(recording: String, label: String) {
 /// Print effective retention targets and the daemon's last storage sample.
 pub fn storage(json: bool) -> anyhow::Result<()> {
     let storage = with_daemon(async |mut client| {
-        Ok(client.get_storage(GetStorageRequest {}).await?.into_inner())
+        Ok(client
+            .get_storage(GetStorageRequest {})
+            .await
+            .map_err(crate::json::status)?
+            .into_inner())
     })?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&storage_json(storage))?);
+        crate::json::print("ttx.store.status/1", storage_fields(Some(&storage)))?;
     } else {
         print!("{}", storage_text(&storage));
     }
@@ -368,7 +399,42 @@ pub(crate) fn human(bytes: u64) -> String {
     format!("{n:.1} {}", UNITS[unit])
 }
 
-/// Use decimal strings so a browser can round-trip any u64 cap exactly.
+/// `ttx store status --json`'s fields (and `ttx status`'s storage): sizes and ages as
+/// numbers, every one null when unknown or with no sample at all.
+pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_json::Value {
+    use crate::json::text;
+    let n = |f: fn(&ttx_api::v1::StorageStatus) -> u64| s.map(f);
+    let o = |f: fn(&ttx_api::v1::StorageStatus) -> Option<u64>| s.and_then(f);
+    serde_json::json!({
+        "data_dir": s.map(|s| text(&s.data_dir)),
+        "level": s.map(|s| text(&s.level)),
+        "input": s.map(|s| s.input),
+        "indexer": s.and_then(|s| s.indexer.clone()),
+        "pin_dir": s.and_then(|s| s.pin_dir.clone()),
+        "relay_commands": s.map(|s| s.relay_commands.clone()),
+        "raw_bytes": o(|s| s.raw_bytes),
+        "raw_cap_bytes": n(|s| s.raw_cap_bytes),
+        "text_bytes": o(|s| s.text_bytes),
+        "text_cap_bytes": n(|s| s.text_cap_bytes),
+        "output_bytes": o(|s| s.output_bytes),
+        "output_cap_bytes": n(|s| s.output_cap_bytes),
+        "output_max_bytes": n(|s| s.output_max_bytes),
+        "shells_bytes": o(|s| s.shells_bytes),
+        "shells_cap_bytes": n(|s| s.shells_cap_bytes),
+        "shells_max_age_secs": n(|s| s.shells_max_age_secs),
+        "ptys_bytes": o(|s| s.ptys_bytes),
+        "ptys_cap_bytes": n(|s| s.ptys_cap_bytes),
+        "ptys_max_age_secs": n(|s| s.ptys_max_age_secs),
+        "pipes_bytes": o(|s| s.pipes_bytes),
+        "pipes_cap_bytes": n(|s| s.pipes_cap_bytes),
+        "pipes_max_age_secs": n(|s| s.pipes_max_age_secs),
+        "filesystem_available_bytes": o(|s| s.filesystem_available_bytes),
+        "filesystem_total_bytes": o(|s| s.filesystem_total_bytes),
+        "sampled": s.map_or(serde_json::Value::Null, |s| crate::json::time(s.sampled_unix_ns)),
+    })
+}
+
+/// The dashboard's storage: decimal strings, so a browser round-trips any u64 cap exactly.
 pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
     serde_json::json!({
         "data_dir": storage.data_dir,
@@ -1201,6 +1267,57 @@ pub fn list() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `ttx list --json` (and with `--tree`): the terminals, their processes included, and the
+/// runs.
+pub fn list_json() -> anyhow::Result<()> {
+    let terminals = fetch()?;
+    let runs = fetch_runs()?;
+    crate::json::print("ttx.list/1", list_value(&terminals, &runs, now_unix_ns()))
+}
+
+fn list_value(terminals: &[Terminal], runs: &[Run], now: u64) -> serde_json::Value {
+    use crate::json::{id, process, text, time};
+    let terminals: Vec<_> = terminals
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "tty": format!("pts{}", t.index),
+                "recording": id(&t.id),
+                "store": id(&t.id),
+                "managed_recording": t.managed_recording.as_deref().map_or(serde_json::Value::Null, crate::json::recording),
+                "managed_store": t.managed_recording,
+                "label": t.label,
+                "owner_uid": t.owner_uid,
+                "untracked": t.untracked,
+                "last_output": time(t.last_output_unix_ns),
+                "session_leader": t.session_leader.as_ref().map(process),
+                "foreground": foreground(t).map(process),
+                "relayed_by": (t.relayed_by_index >= 0).then(|| format!("pts{}", t.relayed_by_index)),
+                "relay_rule": text(&t.relay_rule),
+                "relay_foreground": text(&t.relay_foreground),
+                "processes": t.processes.iter().map(process).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let runs: Vec<_> = runs
+        .iter()
+        .map(|r| {
+            let mut writing: Vec<u32> = writing(r, now).into_iter().collect();
+            writing.sort_unstable();
+            serde_json::json!({
+                "recording": crate::json::recording(&r.recording),
+                "store": r.recording,
+                "uid": r.uid,
+                "launcher": r.launcher.as_ref().map(|p| serde_json::json!({ "pid": p.pid, "comm": p.comm })),
+                "last_output": time(r.last_output_unix_ns),
+                "writing": writing,
+                "commands": r.commands.iter().map(process).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::json!({ "items": terminals, "runs": runs })
+}
+
 /// A run's launcher as `comm[pid]`.
 fn launcher(r: &Run) -> String {
     r.launcher.as_ref().map_or_else(
@@ -1502,6 +1619,91 @@ mod tests {
     }
 
     #[test]
+    fn the_json_list_and_store_status_are_as_documented() {
+        use serde_json::{Value, json};
+        let p = |pid, ppid, comm: &str| Process {
+            pid,
+            ppid,
+            pgid: pid,
+            sid: ppid,
+            comm: comm.into(),
+        };
+        let now = 1_000_000_000_123_456_789;
+        let terminal = Terminal {
+            id: ttx_id::Id::from_u128(1).to_bytes().to_vec(),
+            index: 3,
+            session_leader: Some(p(10, 1, "fish")),
+            foreground_pgrp: 11,
+            processes: vec![p(10, 1, "fish"), p(11, 10, "make")],
+            last_output_unix_ns: now,
+            relayed_by_index: 4,
+            relay_rule: "ctty".into(),
+            owner_uid: Some(1000),
+            label: Some("build".into()),
+            ..Default::default()
+        };
+        let census = Terminal {
+            index: 5,
+            relayed_by_index: -1,
+            ..Default::default()
+        };
+        let run = Run {
+            recording: format!("runs/1000/{}", ttx_id::Id::from_u128(3)),
+            uid: 1000,
+            launcher: Some(p(20, 1, "claude")),
+            commands: vec![p(21, 20, "cargo"), p(22, 20, "sleep")],
+            output_by_pid_unix_ns: [(21, now), (22, now - 60_000_000_000)].into(),
+            last_output_unix_ns: now,
+        };
+        let list = crate::json::object("ttx.list/1", list_value(&[terminal, census], &[run], now));
+        crate::contract::assert_documented(&list);
+        let shown = &list["items"][0];
+        assert_eq!(shown["recording"], ttx_id::Id::from_u128(1).to_string());
+        assert_eq!(shown["foreground"]["comm"], "make");
+        assert_eq!(shown["relayed_by"], "pts4");
+        assert_eq!(shown["last_output"], "2001-09-09T01:46:40.123456789Z");
+        let census = &list["items"][1];
+        for key in [
+            "recording",
+            "last_output",
+            "foreground",
+            "relayed_by",
+            "relay_rule",
+        ] {
+            assert_eq!(census[key], Value::Null, "{key}");
+        }
+        assert_eq!(list["runs"][0]["writing"], json!([21]));
+        assert_eq!(
+            list["runs"][0]["launcher"],
+            json!({ "pid": 20, "comm": "claude" })
+        );
+
+        let sampled = ttx_api::v1::StorageStatus {
+            data_dir: "/var/lib/ttx".into(),
+            raw_bytes: Some(3),
+            raw_cap_bytes: u64::MAX,
+            sampled_unix_ns: now,
+            ..Default::default()
+        };
+        let full = crate::json::object("ttx.store.status/1", storage_fields(Some(&sampled)));
+        crate::contract::assert_documented(&full);
+        assert_eq!(full["raw_cap_bytes"], u64::MAX);
+        assert_eq!(full["raw_bytes"], 3);
+        assert_eq!(full["shells_bytes"], Value::Null);
+        assert_eq!(full["shells_cap_bytes"], 0);
+        assert_eq!(full["sampled"], "2001-09-09T01:46:40.123456789Z");
+        let none = crate::json::object("ttx.store.status/1", storage_fields(None));
+        crate::contract::assert_documented(&none);
+        assert!(
+            none.as_object()
+                .expect("object")
+                .iter()
+                .all(|(k, v)| k == "schema" || v.is_null()),
+            "{none}"
+        );
+    }
+
+    #[test]
     fn an_option_after_the_terminal_is_never_typed() {
         for keys in [
             &["--wait", "3", "x"][..],
@@ -1509,8 +1711,9 @@ mod tests {
             &["--wrap"],
             &["--help"],
             &["-h"],
+            &["-j", "x"],
         ] {
-            let line = ["ttx", "send", "pts1"].iter().chain(keys);
+            let line = ["ttx", "send", "-j", "pts1"].iter().chain(keys);
             let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
                 panic!("not `ttx send`");
             };
@@ -1519,6 +1722,27 @@ mod tests {
                 error.to_string().starts_with("usage: sudo ttx send"),
                 "{keys:?}: {error}"
             );
+            assert_eq!(json::kind(&error), "usage", "{keys:?}");
+        }
+        let line = ["ttx", "send", "-j", "--", "-x", "y"];
+        let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
+            panic!("not `ttx send`");
+        };
+        assert_eq!(
+            json::kind(&send(args).expect_err("-x is no terminal")),
+            "usage"
+        );
+        for words in [&["-j", "make"][..], &["--json", "make"], &["-h"]] {
+            let line = ["ttx", "send", "--line", "build"].iter().chain(words);
+            let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
+                panic!("not `ttx send`");
+            };
+            let error = send(args).expect_err("an option is not the line");
+            assert!(
+                error.to_string().starts_with("usage: ttx send --line"),
+                "{words:?}: {error}"
+            );
+            assert_eq!(json::kind(&error), "usage", "{words:?}");
         }
     }
     #[test]

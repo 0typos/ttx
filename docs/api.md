@@ -1,0 +1,516 @@
+# ttx interfaces
+
+ttx has two interfaces for programs, and both are contracts: the gRPC API on
+the daemon's socket, and the `--json` output of a named set of `ttx`
+commands (DISCOVERY decision 45). Anything a program can do through the API,
+a person can do from the CLI, and the CLI uses only the public RPCs listed
+here. Other commands' output, JSON or not, is for people and may change.
+
+## gRPC API
+
+The service is `ttx.api.v1.Ttxd` in [`proto/api.proto`](../proto/api.proto),
+served by `ttxd` over HTTP/2 on a Unix socket: `/run/ttx/ttxd.sock`, or the
+path in `TTX_SOCKET`. There are no API keys or TLS. The daemon reads the
+caller's uid and pid from the socket (`SO_PEERCRED`, and a pidfd where it is
+available), and answers each call for that uid: a user sees their own
+terminals, runs, tokens and keys, and root sees everyone's.
+
+Each RPC needs one of the following. The comment on each RPC in the proto
+file has the details.
+
+| Needs | RPCs |
+|---|---|
+| Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
+| Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `Mute` (a program), and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
+| Typed by hand, or root | `IssueGrant`, `RevokeGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `AddSessionGroup` |
+| A token (`TTX_TOKEN`) with a bit | `SearchGrantedStore` (`r`), `ListStoreCommands`, `WatchCommands`, `ExportStore`, `ExportCommand` with a token (`r`), `WatchLive` (`l`), `AcquireLock`, `ReleaseLock` (`x` or `w`), `AttenuateGrant`, `WhoHolds`, `PreemptLock` (by token), `CheckGrant` (a proxy checking a holder's bit) |
+| A service key's holder (the key's holder uid) | `ExchangeKey`, `RelaySubmit`, `RequestKeyAccess` |
+| Internal (a `ttx` proxy or the daemon's own children) | `QueueOwnedSpool`, `CommitPrivateSegment`, `FinishPrivateRecording`, and `SetLabel` from a `ttx shell` at launch |
+
+"Typed by hand" means that a non-root caller is the `ttx` binary its
+terminal's `ttx shell` proxy runs, and that the proxy confirms the command
+was typed at its keyboard. An agent that a person started cannot pass this
+check, even under that person's uid. This is what keeps tokens and keys from
+being made by the agents they are for (decision 19).
+
+The streaming RPCs are `PruneRecordings` (one event for each recording, then
+a summary), `WatchHealth` and `WatchCommands` (a backlog first, then events as
+they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
+`WatchObservedLive` (output as it arrives), and `ExportStore` and
+`ExportCommand` (chunks of one asciicast v2 stream).
+
+### Compatibility
+
+- Within `ttx.api.v1`, changes are additive only: new RPCs, new fields, and
+  new values that a client which ignores them still reads correctly. A field
+  that a newer client does not set keeps its old meaning.
+- Field numbers are never reused. A field that is removed is `reserved` by
+  number and name, as `PruneRecordingsRequest` and `SearchChildRequest`
+  already show.
+- A breaking change gets a new package, `ttx.api.v2`, served next to v1 for
+  as long as v1 is supported. It is never made in place.
+- Messages that ttxd only writes to its own files (`KeysFile`, `GrantsFile`
+  and the stored records) are not part of the API.
+
+## CLI `--json`
+
+These commands are the contract. Each one takes `--json`, or `-j`:
+
+| Command | Schema |
+|---|---|
+| `ttx list` (with or without `--tree`) | `ttx.list/1` |
+| `ttx shell list` | `ttx.shell.list/1` |
+| `ttx status` | `ttx.status/1` |
+| `ttx search` (JSON unless `--pretty`) | `ttx.search/1` |
+| `ttx store status` | `ttx.store.status/1` |
+| `ttx token list`, `ttx token show ID\|NAME` | `ttx.token.list/1`, `ttx.token.show/1` |
+| `ttx key list`, `ttx key show NAME` | `ttx.key.list/1`, `ttx.key.show/1` |
+| `ttx send` (keys, `--line`, `--raw`) | `ttx.send/1` |
+| `ttx exec`, here or `--session` | `ttx.exec/1` |
+| any of them, failing | `ttx.error/1` |
+
+### Shape rules
+
+The same rules hold for every command in the table:
+
+- stdout gets exactly one JSON object, compact, on one line ending in a
+  newline. Notes go to stderr.
+- The first key is `"schema": "ttx.<command path with dots>/1"`.
+- A list is wrapped in an object: `{"schema": ..., "items": [...]}`. An
+  object can grow new keys, and an array cannot.
+- Ids are UUID text (`019ab3c4-d5e6-7a00-8000-00000000aa01`). A key that
+  names a recording (`recording`, `managed_recording`, `shell_recording`)
+  holds its id alone. Beside `recording` and `managed_recording`, `store`
+  and `managed_store` hold its store key, as `--store` options take it: the
+  id alone for an observed recording, `owned/<uid>/<id>` or
+  `runs/<uid>/<id>`, or `null` when there is none.
+- Times are RFC 3339 UTC strings with nanoseconds
+  (`2026-11-25T22:33:11.123456789Z`), and each key says what the time is:
+  `started`, `ended`, `last_output`, `created`, `expires`, `last_used`,
+  `revoked_at`, `sampled`, or `time`.
+- Sizes and counts are JSON numbers (sizes in bytes, ages in seconds). A cap
+  or an age of 0 means there is no limit, except `output_cap_bytes`, where 0
+  means no output is kept.
+- Bits are letter strings in `lrwx` order (`"rx"`). `""` means none.
+- A value that is absent or unknown is `null`. A key is never left out.
+- On failure, stdout gets one `ttx.error/1` object and the exit code is not
+  zero. The message is also printed to stderr. `kind` is one of `usage`,
+  `unavailable` (no daemon), `denied`, `not_found`, `invalid`, `refused`,
+  `unsupported`, or `error` (anything else). A consumer must accept kinds
+  that are not on this list. A usage error that clap finds (an unknown
+  option, a missing argument) exits 2; one the command finds itself (such
+  as `ttx send --line` with no line) exits 1. Both have kind `usage`.
+
+Two commands report in their own shape and not with `ttx.error/1`.
+`ttx status` reports a daemon that is down in `daemon.error` and then exits
+1, because reporting that is its job. `ttx exec` prints `ttx.exec/1` and then
+exits as the command did, because a command that failed is a result and not
+an error. `ttx exec` uses `ttx.error/1` when the command could not be run:
+127 when it is not found, 126 when it cannot start, and, with `--session`,
+125 when the session refuses it. Any other failure (no such session, no
+daemon) is `ttx.error/1` with exit 1.
+
+### Versioning
+
+A change that only adds keys, or new values of a field documented as open
+(such as `kind`), keeps `/1`. A consumer must ignore keys it does not know.
+Removing or renaming a key, or changing what a key holds or its type, bumps
+the schema to `/2`.
+
+### Examples
+
+These are shown indented for reading; the real output is one line. Values
+are illustrative. The tests check that each command's output has exactly
+the keys of its example.
+
+`ttx list --json`: the terminals (`items`) and the runs of commands that
+have no terminal (`runs`). Processes are always included. `--tree` changes
+only the text output. `writing` lists the pids that wrote output in the
+last 10 s.
+
+```json
+{
+  "schema": "ttx.list/1",
+  "items": [
+    {
+      "tty": "pts3",
+      "recording": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+      "store": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+      "managed_recording": "019ab3c4-d5e6-7a00-8000-00000000bb02",
+      "managed_store": "owned/1000/019ab3c4-d5e6-7a00-8000-00000000bb02",
+      "label": "build",
+      "owner_uid": 1000,
+      "untracked": false,
+      "last_output": "2026-11-25T22:33:11.123456789Z",
+      "session_leader": { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish" },
+      "foreground": { "pid": 4200, "ppid": 4100, "pgid": 4200, "sid": 4100, "comm": "make" },
+      "relayed_by": null,
+      "relay_rule": null,
+      "relay_foreground": null,
+      "processes": [
+        { "pid": 4100, "ppid": 4090, "pgid": 4100, "sid": 4100, "comm": "fish" }
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "recording": "019ab3c4-d5e6-7a00-8000-00000000cc03",
+      "store": "runs/1000/019ab3c4-d5e6-7a00-8000-00000000cc03",
+      "uid": 1000,
+      "launcher": { "pid": 4242, "comm": "claude" },
+      "last_output": "2026-11-25T22:33:10.000000000Z",
+      "writing": [4300],
+      "commands": [
+        { "pid": 4300, "ppid": 4242, "pgid": 4300, "sid": 4300, "comm": "cargo" }
+      ]
+    }
+  ]
+}
+```
+
+`ttx shell list --json`: `state` is `running` for an agent's terminal, and
+otherwise `attached`, `detached`, or `fixed` (a session that stays with its
+terminal). `terminal` is the device's path, and `tty` its name as `ttx list`
+and `ttx status` give it (`null` for a terminal that is not a pty).
+`started` and `last_output` are exact to the second.
+
+```json
+{
+  "schema": "ttx.shell.list/1",
+  "items": [
+    {
+      "id": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+      "name": "release-night",
+      "kind": "shell",
+      "state": "attached",
+      "attachment": "attached",
+      "detachable": true,
+      "terminal": "/dev/pts/3",
+      "tty": "pts3",
+      "pid": 901,
+      "proxy_pid": 900,
+      "owner_uid": 1000,
+      "started": "2026-11-25T20:33:11.000000000Z",
+      "last_output": "2026-11-25T22:33:06.000000000Z",
+      "viewers": 1,
+      "groups": ["ci"]
+    }
+  ]
+}
+```
+
+`ttx status --json`: one section for each line of the text report. Each
+section has an `error` key, which is `null` when the section was read.
+`storage` holds the `ttx store status` fields, which root reads, or a user
+reads with `--storage`. `terminal.seen` says whether the daemon sees this
+terminal. `shell_recording` is the id of the owned recording of the
+`ttx shell` this runs in (`TTX_TERMINAL`); `ttx list` gives its store key
+as that terminal's `managed_store`.
+
+```json
+{
+  "schema": "ttx.status/1",
+  "daemon": {
+    "socket": "/run/ttx/ttxd.sock",
+    "up": true,
+    "version": "0.1.0",
+    "started": "2026-11-25T19:21:11.000000000Z",
+    "error": null
+  },
+  "capture": { "level": "ptys", "input": false, "detached": false, "error": null },
+  "terminal": {
+    "tty": "pts4",
+    "shell_recording": null,
+    "seen": true,
+    "recording": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+    "store": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+    "untracked": false,
+    "owner_uid": 1000,
+    "label": "build",
+    "error": null
+  },
+  "notices": {
+    "past_hour": [
+      { "time": "2026-11-25T22:29:11.000000000Z", "kind": "indexer", "text": "the indexer exited (signal 9): search lags" }
+    ],
+    "error": null
+  },
+  "storage": {
+    "data_dir": null,
+    "level": null,
+    "input": null,
+    "indexer": null,
+    "pin_dir": null,
+    "relay_commands": null,
+    "raw_bytes": null,
+    "raw_cap_bytes": null,
+    "text_bytes": null,
+    "text_cap_bytes": null,
+    "output_bytes": null,
+    "output_cap_bytes": null,
+    "output_max_bytes": null,
+    "shells_bytes": null,
+    "shells_cap_bytes": null,
+    "shells_max_age_secs": null,
+    "ptys_bytes": null,
+    "ptys_cap_bytes": null,
+    "ptys_max_age_secs": null,
+    "pipes_bytes": null,
+    "pipes_cap_bytes": null,
+    "pipes_max_age_secs": null,
+    "filesystem_available_bytes": null,
+    "filesystem_total_bytes": null,
+    "sampled": null,
+    "error": "root's: `ttx status --storage` asks sudo for it"
+  }
+}
+```
+
+`ttx search WORDS` (or with `--json`): `last_output` is the time of the
+last output in the hit. `replay` is `null` when the hit cannot be replayed.
+Otherwise its `status` is `available`, with the command to run, or
+`expired`, with the other keys `null`.
+
+```json
+{
+  "schema": "ttx.search/1",
+  "items": [
+    {
+      "match": { "text": "error: widget-frobnicator failed", "kind": "output" },
+      "metadata": {
+        "recording": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+        "store": "owned/1000/019ab3c4-d5e6-7a00-8000-00000000aa01",
+        "last_output": "2026-11-25T22:33:11.123456789Z",
+        "command": "make",
+        "directory": "/src",
+        "attribution": null
+      },
+      "replay": {
+        "status": "available",
+        "command": "ttx store export --store 'owned/1000/019ab3c4-d5e6-7a00-8000-00000000aa01' --segment 019ab3c4-d5e6-7a00-8000-00000000dd04 --from 42 > recording.cast",
+        "offset": 42,
+        "segment": "019ab3c4-d5e6-7a00-8000-00000000dd04"
+      }
+    }
+  ]
+}
+```
+
+`sudo ttx store status --json`: the retention targets and the last sample.
+A `_bytes` key without a sample is `null`, and so is `sampled`.
+
+```json
+{
+  "schema": "ttx.store.status/1",
+  "data_dir": "/var/lib/ttx",
+  "level": "pipes",
+  "input": false,
+  "indexer": "/usr/bin/ttx",
+  "pin_dir": null,
+  "relay_commands": ["ssh", "mosh-client"],
+  "raw_bytes": 3758096384,
+  "raw_cap_bytes": 8589934592,
+  "text_bytes": 12345678,
+  "text_cap_bytes": 1073741824,
+  "output_bytes": 512,
+  "output_cap_bytes": 2147483648,
+  "output_max_bytes": 65536,
+  "shells_bytes": 1073741824,
+  "shells_cap_bytes": 4294967296,
+  "shells_max_age_secs": 2592000,
+  "ptys_bytes": 1536,
+  "ptys_cap_bytes": 0,
+  "ptys_max_age_secs": 43200,
+  "pipes_bytes": null,
+  "pipes_cap_bytes": 1073741824,
+  "pipes_max_age_secs": 90,
+  "filesystem_available_bytes": 128849018880,
+  "filesystem_total_bytes": 536870912000,
+  "sampled": "2026-11-25T22:33:00.000000000Z"
+}
+```
+
+`ttx token list --json`: `state` is `live`, `expired` or `revoked`. The
+secret is never shown; only `ttx token issue` prints it. `holder_uid` is set
+for a token that was exchanged for a service key held by another uid.
+
+```json
+{
+  "schema": "ttx.token.list/1",
+  "items": [
+    {
+      "id": "019ab3c4-d5e6-7a00-8000-00000000ee05",
+      "principal": "uid1000/claude",
+      "bits": "rx",
+      "state": "live",
+      "proxy_pid": 900,
+      "expires": "2026-11-25T23:33:11.000000000Z",
+      "issuer": "uid 1000 on pts3",
+      "holder_uid": null
+    }
+  ]
+}
+```
+
+`ttx token show ID|NAME --json`: one token, with the same keys as a list
+item. NAME is the principal, or the part of it after the `/`. If several
+tokens have that name, the live one is shown; if more than one is live, or
+none is, the command fails with `invalid` and lists their ids.
+
+```json
+{
+  "schema": "ttx.token.show/1",
+  "id": "019ab3c4-d5e6-7a00-8000-00000000ee05",
+  "principal": "uid1000/claude",
+  "bits": "rx",
+  "state": "live",
+  "proxy_pid": 900,
+  "expires": "2026-11-25T23:33:11.000000000Z",
+  "issuer": "uid 1000 on pts3",
+  "holder_uid": null
+}
+```
+
+`ttx key list --json`: `bits` is what the key gives where an entry names
+none. A use whose `bits` is `null` was recorded before uses kept their bits,
+and it got everything the key gave.
+
+```json
+{
+  "schema": "ttx.key.list/1",
+  "items": [
+    {
+      "id": "019ab3c4-d5e6-7a00-8000-00000000ff06",
+      "name": "ci",
+      "state": "live",
+      "owner_uid": 1000,
+      "holder_uid": 1000,
+      "bits": "rx",
+      "follow": false,
+      "may_request": false,
+      "created": "2026-11-01T09:00:00.000000000Z",
+      "created_by": "uid 1000 on pts3",
+      "expires": "2027-01-30T09:00:00.000000000Z",
+      "last_used": "2026-11-25T22:00:00.000000000Z",
+      "revoked_at": null,
+      "sessions": [
+        { "id": "019ab3c4-d5e6-7a00-8000-00000000aa01", "name": "build", "bits": "rx", "barred": false }
+      ],
+      "groups": [{ "group": "deploy", "bits": "x" }],
+      "uses": [
+        {
+          "time": "2026-11-25T22:00:00.000000000Z",
+          "holder_uid": 1000,
+          "pid": 5100,
+          "exe": "/usr/bin/ttx",
+          "session": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+          "bits": "x"
+        }
+      ]
+    }
+  ]
+}
+```
+
+`ttx key show NAME --json`: one key, with the same keys as a list item.
+Root can see keys with the same name from several owners. In that case the
+command fails with `invalid`, and root runs it as the owner instead.
+
+```json
+{
+  "schema": "ttx.key.show/1",
+  "id": "019ab3c4-d5e6-7a00-8000-00000000ff06",
+  "name": "ci",
+  "state": "live",
+  "owner_uid": 1000,
+  "holder_uid": 1000,
+  "bits": "rx",
+  "follow": false,
+  "may_request": false,
+  "created": "2026-11-01T09:00:00.000000000Z",
+  "created_by": "uid 1000 on pts3",
+  "expires": "2027-01-30T09:00:00.000000000Z",
+  "last_used": null,
+  "revoked_at": null,
+  "sessions": [],
+  "groups": [],
+  "uses": []
+}
+```
+
+`ttx send --json`: `mode` is `line`, `raw`, or `keys` (root typing into a
+terminal through the daemon). `target` is the session's id, or for `keys`
+the terminal's. `via` is `token`, `key` or `root`. `bytes` is the number of
+bytes handed over: the line without its return, or the keys after their
+escapes are read.
+
+```json
+{
+  "schema": "ttx.send/1",
+  "mode": "line",
+  "target": "019ab3c4-d5e6-7a00-8000-00000000aa01",
+  "bytes": 10,
+  "via": "token"
+}
+```
+
+`ttx exec --json CMD...`: the command runs on pipes, never on a pty, even at
+a terminal (so `--pty` is refused). Its stdout and stderr are read
+separately, up to 1 MiB of each. Past the cap the output is lost to the
+JSON, and `stdout_truncated` or `stderr_truncated` is `true`. The recording
+does not hold the rest either: it keeps what level `pipes` keeps, the first
+and last halves of `--output-max` bytes of each destination (default 256K;
+see [operator.md](operator.md)), so with the defaults the JSON holds more
+than the recording. A stream that could not be read to its end is also
+`truncated`; one whose reader failed outright is `null` in all three keys.
+Output that is not UTF-8 is given in `stdout_base64` or `stderr_base64`, and
+the text key is `null`. A cut through a character at the cap still counts as
+text. `exit` is `null` when the command was killed, and `signal` then names
+the signal (`SIGTERM`). `recording` is the run's id and `store` its store
+key when the daemon records the command (level `pipes`) and lists its run,
+and both are `null` otherwise. The object is printed when every writer to
+the pipes has closed them, so a background process that keeps them open
+delays it. A signal is passed on to the command's process group, while the
+command runs and after, and once the command has exited it also stops the
+wait, whether it came before or after the exit: what was already read is
+printed, `truncated`, so a writer that left the group (`setsid`, `ssh -f`)
+cannot hold `ttx exec` past a Ctrl-C or `timeout`.
+
+With `--session S`, the command runs on the agent's terminal, and the reply
+from that terminal's queue gives only the exit. In that case `exit` is the
+code a shell reports (128 + N for a signal), so a command killed by SIGKILL
+and one that exits 137 look the same; `signal` is `null`. `started` is when
+`ttx exec` handed the command to the queue, so it includes any wait there.
+`session` is the session's id, `recording` is that id and `store` is
+`owned/<uid>/<id>` when the session is yours to list, and the output keys
+are `null`: the output is in the session's recording. `command` is always
+`null` for now, because command ids are assigned later by the index.
+
+```json
+{
+  "schema": "ttx.exec/1",
+  "exit": 0,
+  "signal": null,
+  "started": "2026-11-25T22:33:11.123456789Z",
+  "ended": "2026-11-25T22:33:12.200000000Z",
+  "session": null,
+  "recording": "019ab3c4-d5e6-7a00-8000-00000000cc03",
+  "store": "runs/1000/019ab3c4-d5e6-7a00-8000-00000000cc03",
+  "command": null,
+  "stdout": "ok\n",
+  "stdout_base64": null,
+  "stdout_truncated": false,
+  "stderr": "",
+  "stderr_base64": null,
+  "stderr_truncated": false
+}
+```
+
+A failure, from any command in the table:
+
+```json
+{
+  "schema": "ttx.error/1",
+  "error": { "message": "storage status requires root", "kind": "denied" }
+}
+```

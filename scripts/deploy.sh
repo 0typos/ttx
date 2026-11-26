@@ -22,7 +22,8 @@ for arg in "${extra[@]}"; do
 done
 transient=false
 [[ $(systemctl show ttxd -p FragmentPath --value) == /run/systemd/transient/* ]] && transient=true
-shape='{data_dir,raw_cap_bytes,text_cap_bytes,pin_dir,relay_commands}'
+# Caps as numbers: the ttx being replaced may print them as decimal strings (before ttx.store.status/1).
+shape='{data_dir, raw_cap_bytes: (.raw_cap_bytes | tonumber), text_cap_bytes: (.text_cap_bytes | tonumber), pin_dir, relay_commands}'
 # The installed ttx may predate `store status --json`: before it, `store status` printed
 # JSON, and before that `storage`. The one being placed prints JSON only with `--json`.
 # Fall back only on a usage error (2): after a timeout or a daemon error, an older

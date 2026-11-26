@@ -278,6 +278,15 @@ impl Live {
         }
     }
 
+    /// [`Self::state`] as one word: `running` (an agent's), `fixed`, `attached` or `detached`.
+    fn state_word(&self) -> &'static str {
+        match (self.entry.agent, self.entry.detachable) {
+            (true, _) => "running",
+            (false, false) => "fixed",
+            (false, true) => self.attachment(),
+        }
+    }
+
     /// The STATE column: a detachable session's attachment, else that it runs.
     fn state(&self) -> &'static str {
         match (self.entry.agent, self.entry.detachable) {
@@ -468,33 +477,35 @@ pub(crate) fn list(json: bool, group: Option<&str>) -> anyhow::Result<()> {
     // SAFETY: geteuid cannot fail.
     let root = unsafe { libc::geteuid() } == 0;
     if json {
-        println!("{}", serde_json::to_string_pretty(&json_rows(&live))?);
+        crate::json::print_items("ttx.shell.list/1", json_rows(&live))?;
     } else {
         print!("{}", table(&live, unix_now(), root));
     }
     Ok(())
 }
 
-fn json_rows(live: &[Live]) -> serde_json::Value {
+fn json_rows(live: &[Live]) -> Vec<serde_json::Value> {
+    let time = |secs: u64| crate::json::time(secs.saturating_mul(1_000_000_000));
     live.iter()
         .map(|l| {
             let e = &l.entry;
             serde_json::json!({
-                "name": (!e.name.is_empty()).then_some(&e.name),
                 "id": e.id,
+                "name": crate::json::text(&e.name),
                 "kind": kind(e),
-                "terminal": (!e.terminal.is_empty()).then_some(&e.terminal),
-                "pid": (e.shell_pid != 0).then_some(e.shell_pid),
-                "proxy_pid": e.proxy_pid,
-                "started_unix": e.started_unix,
-                "last_output_unix": l.last_output_unix,
-                // Scripts read "running" for any live session, as before detaching existed.
-                "state": "running",
+                "state": l.state_word(),
                 "attachment": l.attachment(),
                 "detachable": e.detachable,
+                "terminal": crate::json::text(&e.terminal),
+                // As `ttx list` and `ttx status` name it.
+                "tty": e.terminal.strip_prefix("/dev/pts/").map(|n| format!("pts{n}")),
+                "pid": (e.shell_pid != 0).then_some(e.shell_pid),
+                "proxy_pid": e.proxy_pid,
+                "owner_uid": l.owner,
+                "started": time(e.started_unix),
+                "last_output": time(l.last_output_unix),
                 "viewers": e.viewers,
                 "groups": e.groups,
-                "owner": l.owner,
             })
         })
         .collect()
@@ -589,7 +600,10 @@ fn require_in(live: Vec<Live>, target: &str) -> anyhow::Result<Live> {
     if let Err(e @ ttx_id::ParseIdError::Legacy(..)) = target.parse::<Id>() {
         anyhow::bail!("{target}: {e}");
     }
-    anyhow::bail!("no running session {target}: see `ttx shell list`")
+    Err(crate::json::refused(
+        "not_found",
+        format!("no running session {target}: see `ttx shell list`"),
+    ))
 }
 
 /// The session id `target` names: a whole id as it is, though no session the caller may see
@@ -1220,22 +1234,29 @@ fixed         019ab3c7-1111-7000-8000-0000000dd004 shell pts/7     961     30s  
     #[test]
     fn the_json_list_leaves_unknowns_null() {
         let rows = json_rows(&sample());
+        crate::contract::assert_documented(&crate::json::object(
+            "ttx.shell.list/1",
+            serde_json::json!({ "items": rows }),
+        ));
         assert_eq!(rows[0]["name"], "release-night");
         assert_eq!(rows[0]["terminal"], "/dev/pts/3");
         assert_eq!(rows[0]["pid"], 901);
         assert_eq!(rows[0]["kind"], "shell");
-        assert_eq!(rows[0]["state"], "running");
+        assert_eq!(rows[0]["state"], "attached");
         assert_eq!(rows[0]["attachment"], "attached");
         assert_eq!(rows[0]["viewers"], 1);
+        assert_eq!(rows[0]["started"], "1970-01-01T00:46:40.000000000Z");
+        assert_eq!(rows[0]["last_output"], "1970-01-01T02:46:35.000000000Z");
         assert_eq!(rows[1]["attachment"], "detached");
+        assert_eq!(rows[1]["state"], "detached");
         assert_eq!(rows[1]["terminal"], serde_json::Value::Null);
         assert_eq!(rows[2]["name"], serde_json::Value::Null);
         assert_eq!(rows[2]["pid"], serde_json::Value::Null);
         assert_eq!(rows[2]["kind"], "agent");
-        assert_eq!(rows[2]["owner"], 1001);
+        assert_eq!(rows[2]["owner_uid"], 1001);
         assert_eq!(rows[2]["state"], "running");
         assert_eq!(rows[2]["detachable"], false);
-        assert_eq!(rows[3]["state"], "running");
+        assert_eq!(rows[3]["state"], "fixed");
         assert_eq!(rows[3]["attachment"], "fixed");
         assert_eq!(rows[3]["detachable"], false);
     }

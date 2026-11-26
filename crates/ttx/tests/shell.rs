@@ -261,7 +261,8 @@ fn listed(fixture: &std::path::Path) -> Vec<serde_json::Value> {
         .output()
         .expect("list");
     assert!(out.status.success(), "{out:?}");
-    serde_json::from_slice(&out.stdout).expect("json list")
+    let list = common::contract::assert_printed(&out.stdout, "ttx.shell.list/1");
+    list["items"].as_array().expect("items").clone()
 }
 
 fn stop(fixture: &std::path::Path, args: &[&str]) -> std::process::Output {
@@ -363,8 +364,10 @@ fn a_group_is_stopped_whole_only_once_confirmed_and_never_a_session_outside_it()
             .output()
             .expect("list");
         assert!(out.status.success(), "{out:?}");
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).expect("json");
-        let mut names: Vec<String> = rows
+        let rows = common::contract::assert_printed(&out.stdout, "ttx.shell.list/1");
+        let mut names: Vec<String> = rows["items"]
+            .as_array()
+            .expect("items")
             .iter()
             .map(|r| r["name"].as_str().expect("name").to_owned())
             .collect();

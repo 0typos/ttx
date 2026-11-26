@@ -9,32 +9,65 @@ use ttx_frame::Message;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_proxy::queue::socket_path;
 
+/// What `ttx send` handed over, for `--json`.
+pub(crate) struct Sent {
+    /// The session, or for root's keys the terminal.
+    pub target: ttx_id::Id,
+    pub bytes: usize,
+    /// `token`, `key` or `root`.
+    pub via: &'static str,
+}
+
+impl Sent {
+    /// `ttx.send/1`'s fields, `mode` being `line`, `raw` or `keys`.
+    pub(crate) fn json(&self, mode: &str) -> serde_json::Value {
+        serde_json::json!({
+            "mode": mode,
+            "target": self.target.to_string(),
+            "bytes": self.bytes,
+            "via": self.via,
+        })
+    }
+}
+
 /// Submit prompt-aware input to a shell by name or id.
-pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
+pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<Sent> {
     anyhow::ensure!(
         crate::key::configured() || crate::client::optional_grant()?.is_some(),
         "send --line needs TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY"
     );
     if crate::key::configured() {
         let wait_ms = wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
-        return crate::key::submit(target, words.join(" "), wait_ms);
+        let text = words.join(" ");
+        let bytes = text.len();
+        let target = crate::key::submit(target, text, wait_ms)?;
+        return Ok(Sent {
+            target,
+            bytes,
+            via: "key",
+        });
     }
     let terminal = crate::session::id_of(target)?;
-    submit_to(&terminal.to_string(), words, wait, false)
+    submit_to(terminal, words, wait, false)
 }
 
 /// Send raw keys to a shell by name or id, with a TTX_TOKEN holding `w`.
-pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
+pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<Sent> {
     anyhow::ensure!(
         crate::client::optional_grant()?.is_some(),
         "send --raw needs a TTX_TOKEN holding w (write raw keystrokes); a service key sends lines (--line)"
     );
     let terminal = crate::session::id_of(target)?;
-    submit_to(&terminal.to_string(), words, wait, true)
+    submit_to(terminal, words, wait, true)
 }
 
 /// Send a line or raw keys through the terminal's queue.
-fn submit_to(terminal: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyhow::Result<()> {
+fn submit_to(
+    terminal: ttx_id::Id,
+    words: &[String],
+    wait: Option<f64>,
+    raw: bool,
+) -> anyhow::Result<Sent> {
     let mut req = request(wait, Vec::new())?;
     if raw {
         // Raw input (the grant's `w`): escapes for what a key sends,
@@ -44,41 +77,83 @@ fn submit_to(terminal: &str, words: &[String], wait: Option<f64>, raw: bool) -> 
     } else {
         req.text = words.join(" ");
     }
-    let r = ask(terminal, &req)?;
-    if r.typed {
-        Ok(())
-    } else {
-        anyhow::bail!("refused: {}", r.refused)
+    let r = ask(&terminal.to_string(), &req)?;
+    if !r.typed {
+        return Err(crate::json::refused(
+            "refused",
+            format!("refused: {}", r.refused),
+        ));
     }
+    Ok(Sent {
+        target: terminal,
+        bytes: if raw { req.raw.len() } else { req.text.len() },
+        via: "token",
+    })
 }
 
 /// `ttx exec --session S [--wait SECS] [--env NAME=value]... -- <argv...>`:
 /// execute an exact argv on an agent-owned terminal, wait for it, and
-/// leave with its exit code.
+/// leave with its exit code; with `json`, say it as `ttx.exec/1` first.
 pub fn run(
     session: &str,
     wait: Option<f64>,
     env: Vec<String>,
     argv: Vec<String>,
+    json: bool,
 ) -> anyhow::Result<i32> {
     let mut req = request(wait, env)?;
-    let terminal = &crate::session::id_of(session)?.to_string();
+    // Only the JSON's `store` needs the owner, so only it lists the sessions for a whole id.
+    // That id needs no session the caller may list (a key's holder of another uid names its
+    // owner's so), as in `id_of`.
+    let (id, owner) = if json {
+        match crate::session::require(session) {
+            Ok(l) => {
+                let id = l
+                    .entry
+                    .id
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", l.entry.id))?;
+                (id, Some(l.owner))
+            }
+            Err(e) => (session.parse::<ttx_id::Id>().map_err(|_| e)?, None),
+        }
+    } else {
+        (crate::session::id_of(session)?, None)
+    };
     req.argv = argv;
     req.cwd = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let r = ask(terminal, &req)?;
+    let started = crate::now_unix_ns();
+    let r = ask(&id.to_string(), &req)?;
+    let ended = crate::now_unix_ns();
     if r.typed {
+        if json {
+            // The queue's reply holds the exit alone: the output is in the session's recording.
+            let store = owner.map(|owner| format!("owned/{owner}/{id}"));
+            let ran = crate::exec::Ran {
+                exit: Some(r.exit_code),
+                signal: None,
+                started,
+                ended,
+                session: Some(id),
+                store,
+                stdout: None,
+                stderr: None,
+            };
+            ran.print()?;
+        }
         return Ok(r.exit_code);
     }
     // Not run: 127 when there was nothing to run, 125 otherwise, so a
     // caller can tell these from the command's own failures (as env(1)).
     eprintln!("ttx: refused: {}", r.refused);
-    Ok(if r.refused.contains("not found") {
-        127
-    } else {
-        125
-    })
+    let not_found = r.refused.contains("not found");
+    if json {
+        let kind = if not_found { "not_found" } else { "refused" };
+        crate::json::print_error_kind(&format!("refused: {}", r.refused), kind);
+    }
+    Ok(if not_found { 127 } else { 125 })
 }
 
 /// A queue request with the bearer grant, `wait` seconds (default 10), and
@@ -210,6 +285,19 @@ mod tests {
             );
             assert_eq!(args.words, ["build", "keys"]);
         }
+    }
+
+    #[test]
+    fn what_was_sent_is_as_documented() {
+        let sent = Sent {
+            target: ttx_id::Id::from_u128(7),
+            bytes: 10,
+            via: "token",
+        };
+        let json = crate::json::object("ttx.send/1", sent.json("line"));
+        crate::contract::assert_documented(&json);
+        assert_eq!(json["target"], ttx_id::Id::from_u128(7).to_string());
+        assert_eq!(json["bytes"], 10);
     }
 
     #[test]

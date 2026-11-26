@@ -35,8 +35,24 @@ impl Cli {
     pub fn parse_grouped(mut args: Vec<std::ffi::OsString>) -> Cli {
         let cmd = Self::grouped();
         help_word(&cmd, &mut args);
-        let matches = cmd.get_matches_from(args);
-        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+        // A usage error under --json is said as `ttx.error/1` too; help and the version stay text.
+        let json = asks_json(&cmd, &args);
+        let refuse = |e: clap::Error| -> ! {
+            if json && e.use_stderr() {
+                let message = e.render().to_string();
+                // The error and its details, without the usage and the hint that follow.
+                let said: Vec<&str> = message
+                    .lines()
+                    .take_while(|l| !l.trim().is_empty() && !l.starts_with("Usage:"))
+                    .map(str::trim)
+                    .collect();
+                let said = said.join(" ");
+                crate::json::print_error_kind(said.trim_start_matches("error: "), "usage");
+            }
+            e.exit()
+        };
+        let matches = cmd.try_get_matches_from(args).unwrap_or_else(|e| refuse(e));
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| refuse(e))
     }
 
     /// The command tree with its top-level commands listed under [`HEADINGS`]: clap lists
@@ -75,6 +91,82 @@ impl Cli {
             "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{listing}Options:\n{{options}}{{after-help}}"
         ))
     }
+}
+
+/// The commands that promise the `--json` contract (docs/api.md), by their path.
+const PROMISED: [&str; 11] = [
+    "list",
+    "status",
+    "search",
+    "send",
+    "exec",
+    "shell list",
+    "store status",
+    "token list",
+    "token show",
+    "key list",
+    "key show",
+];
+
+/// Whether a command line asks for JSON: a promised command given `--json` or `-j` as its own
+/// option (`ttx search` without `--pretty`, too), not a word its command or keys take.
+fn asks_json(cmd: &clap::Command, args: &[std::ffi::OsString]) -> bool {
+    let mut words = args
+        .iter()
+        .skip(1)
+        .map(|a| a.to_str().unwrap_or_default())
+        .peekable();
+    let mut at = cmd;
+    let mut path = Vec::new();
+    while let Some(sub) = words.peek().and_then(|w| at.find_subcommand(w)) {
+        path.push(sub.get_name());
+        at = sub;
+        words.next();
+    }
+    let path = path.join(" ");
+    if !PROMISED.contains(&path.as_str()) {
+        return false;
+    }
+    // After the first word of `exec`'s command or `send`'s target, the words are theirs.
+    let trailing = at.get_arguments().any(clap::Arg::is_trailing_var_arg_set);
+    let (mut json, mut pretty) = (false, false);
+    while let Some(word) = words.next() {
+        // Each letter of a short group (`-jt`) is an option, until one takes a value: the
+        // rest of the group is that value, or the next word when nothing is left of it.
+        let (options, value_next): (Vec<&clap::Arg>, bool) =
+            match (word.strip_prefix("--"), word.strip_prefix('-')) {
+                (Some(""), _) => break,
+                (Some(long), _) if !long.contains('=') => {
+                    let option = at.get_arguments().find(|a| a.get_long() == Some(long));
+                    let value_next = option.is_some_and(|a| a.get_action().takes_values());
+                    (option.into_iter().collect(), value_next)
+                }
+                (None, Some(short)) => {
+                    let (mut options, mut value_next) = (Vec::new(), false);
+                    for (i, letter) in short.char_indices() {
+                        let Some(a) = at.get_arguments().find(|a| a.get_short() == Some(letter))
+                        else {
+                            break;
+                        };
+                        options.push(a);
+                        if a.get_action().takes_values() {
+                            value_next = i + letter.len_utf8() == short.len();
+                            break;
+                        }
+                    }
+                    (options, value_next)
+                }
+                (Some(_), _) => (Vec::new(), false),
+                (None, None) if trailing => break,
+                (None, None) => continue,
+            };
+        json |= options.iter().any(|a| a.get_id() == "json");
+        pretty |= options.iter().any(|a| a.get_id() == "pretty");
+        if value_next {
+            words.next();
+        }
+    }
+    json || (path == "search" && !pretty)
 }
 
 /// `-h` prints what `--help` and `ttx help` do: the whole help, not a summary of it.
@@ -189,6 +281,9 @@ pub enum Command {
         /// With --session: set a variable for the command; the last value of a name wins.
         #[arg(long, value_name = "NAME=value", requires = "session")]
         env: Vec<String>,
+        /// One JSON object with the exit and, run here, the output (on pipes, never a pty).
+        #[arg(short, long, conflicts_with = "pty")]
+        json: bool,
         /// The command and its arguments.
         // As `shell`'s: an unknown option is refused; `--` passes one through.
         #[arg(required = true, trailing_var_arg = true)]
@@ -205,6 +300,9 @@ pub enum Command {
         /// Each terminal's processes and recording id instead.
         #[arg(long)]
         tree: bool,
+        /// One JSON object, processes included, for scripts (docs/api.md).
+        #[arg(short, long)]
+        json: bool,
     },
     /// Attach to a running `ttx shell` session, or watch one of your recordings as it runs.
     ///
@@ -225,7 +323,7 @@ pub enum Command {
     },
     /// Whether ttxd is up and capturing, and whether this terminal is recorded.
     Status {
-        /// Every field as JSON, for scripts.
+        /// One JSON object, for scripts (docs/api.md).
         #[arg(short, long)]
         json: bool,
         /// Add the store's usage, which is root's: asks sudo for it.
@@ -326,6 +424,32 @@ pub enum Command {
 }
 
 impl Command {
+    /// Whether this command was asked for the `--json` contract (docs/api.md): a failure is
+    /// then also printed as `ttx.error/1`.
+    pub fn json(&self) -> bool {
+        match self {
+            Command::List { json, .. }
+            | Command::Status { json, .. }
+            | Command::Exec { json, .. }
+            | Command::Shell {
+                session: Some(Session::List { json, .. }),
+                ..
+            }
+            | Command::Store {
+                command: Store::Status { json },
+            }
+            | Command::Token {
+                command: Token::List { json } | Token::Show { json, .. },
+            }
+            | Command::Key {
+                command: key::Key::List { json } | key::Key::Show { json, .. },
+            } => *json,
+            Command::Send(args) => args.json,
+            Command::Search(args) => !args.pretty,
+            _ => false,
+        }
+    }
+
     /// Whether this command's daemon connection must be root's: anyone else would
     /// just be refused, so `main` has it made through `sudo ttx __root-relay`
     /// while the rest of the command runs as the user. A command whose answer
@@ -370,7 +494,7 @@ pub struct Raw {
 pub enum Session {
     /// The running managed shells and agent terminals.
     List {
-        /// Every field as JSON, for scripts.
+        /// One JSON object, for scripts (docs/api.md).
         #[arg(short, long)]
         json: bool,
         /// Only the sessions in this group.
@@ -430,7 +554,20 @@ pub enum Token {
     /// Issue a token from your keyboard; prints the secret an agent sets as TTX_TOKEN.
     Issue(grant::IssueArgs),
     /// The tokens issued, with their state.
-    List,
+    List {
+        /// One JSON object, for scripts (docs/api.md).
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// One token's details.
+    Show {
+        /// The token's id, or its holder's name (the principal, or its part after the `/`).
+        #[arg(value_name = "ID|NAME")]
+        target: String,
+        /// One JSON object, for scripts (docs/api.md).
+        #[arg(short, long)]
+        json: bool,
+    },
     /// Revoke a token.
     Revoke {
         /// The token id.
@@ -493,7 +630,7 @@ pub enum Rule {
 pub enum Store {
     /// Effective retention targets and the daemon's last storage sample.
     Status {
-        /// Every field as JSON, for scripts.
+        /// One JSON object, for scripts (docs/api.md).
         #[arg(short, long)]
         json: bool,
     },
@@ -618,6 +755,62 @@ mod tests {
         match cmd.try_get_matches_from(args) {
             Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.render().to_string(),
             other => panic!("{line:?} printed no help: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_a_promised_command_s_own_option_asks_for_json() {
+        let asks = |line: &[&str]| {
+            let args: Vec<std::ffi::OsString> = iter::once("ttx")
+                .chain(line.iter().copied())
+                .map(Into::into)
+                .collect();
+            asks_json(&Cli::grouped(), &args)
+        };
+        for line in [
+            &["list", "-j"][..],
+            &["list", "-jt"],
+            &["status", "-js"],
+            &["exec", "--session", "s", "-j", "make"],
+            &["exec", "--env", "A=1", "--json", "true"],
+            &["token", "show", "-j"],
+            &["token", "show", "x", "--json", "--bogus"],
+            &["send", "--line", "-j", "s", "x"],
+            &["search", "x"],
+        ] {
+            assert!(asks(line), "{line:?}");
+        }
+        for line in [
+            &["exec", "make", "-j", "4"][..],
+            &["send", "pts1", "-j", "x"],
+            &["send", "--line", "s", "--", "-j"],
+            &["replay", "-j"],
+            &["shell", "-j"],
+            &["search", "--pretty", "x"],
+        ] {
+            assert!(!asks(line), "{line:?}");
+        }
+        // Each promised path names a command that takes --json.
+        for path in PROMISED {
+            let mut at = Cli::grouped();
+            for word in path.split(' ') {
+                at = at.find_subcommand(word).expect(path).clone();
+            }
+            assert!(at.get_arguments().any(|a| a.get_id() == "json"), "{path}");
+            // And `Command::json` knows it for one.
+            let rest: &[&str] = match path {
+                "search" => &["x"],
+                "send" => &["pts1", "x"],
+                "exec" => &["true"],
+                "token show" | "key show" => &["x"],
+                _ => &[],
+            };
+            let line = iter::once("ttx")
+                .chain(path.split(' '))
+                .chain(["--json"])
+                .chain(rest.iter().copied());
+            let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(cli.command.json(), "{path}");
         }
     }
 
@@ -949,7 +1142,7 @@ mod tests {
             "-l",
         ]);
         assert!(
-            matches!(&cli.command, Command::Exec { session: Some(s), wait: Some(w), env, command, pty: false, no_pty: false }
+            matches!(&cli.command, Command::Exec { session: Some(s), wait: Some(w), env, command, pty: false, no_pty: false, json: false }
                 if s == "abc" && *w == 2.0 && env == &["A=1"] && command == &["ls", "-l"]),
             "{cli:?}"
         );
@@ -1014,7 +1207,7 @@ mod tests {
     fn list_takes_tree_and_status_takes_json_and_storage() {
         let cli = parse(&["list", "--tree"]);
         assert!(
-            matches!(cli.command, Command::List { tree: true }),
+            matches!(cli.command, Command::List { tree: true, .. }),
             "{cli:?}"
         );
         let cli = parse(&["status", "-j", "--storage"]);

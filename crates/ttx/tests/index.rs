@@ -262,9 +262,15 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
     );
     assert!(line.contains("     2  osc133"), "exit code: {line}");
 
-    let hits: Vec<Value> =
-        serde_json::from_str(&ttx(&["search", "--db", db, "widget-frobnicator"])).expect("JSON");
-    let hit = hits
+    let printed = ttx(&["search", "--db", db, "widget-frobnicator"]);
+    assert_eq!(
+        ttx(&["search", "--db", db, "-j", "widget-frobnicator"]),
+        printed
+    );
+    let hits = common::contract::assert_printed(printed.as_bytes(), "ttx.search/1");
+    let hit = hits["items"]
+        .as_array()
+        .expect("items")
         .iter()
         .find(|hit| hit["metadata"]["command"] == "make check")
         .expect("command-attributed hit");
@@ -283,7 +289,10 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
         .as_u64()
         .expect("offset")
         .to_string();
-    assert_eq!(ttx(&["search", "--db", db, "no-such-match"]), "[]\n");
+    assert_eq!(
+        ttx(&["search", "--db", db, "no-such-match"]),
+        "{\"schema\":\"ttx.search/1\",\"items\":[]}\n"
+    );
     let invalid = Command::new(env!("CARGO_BIN_EXE_ttx"))
         .env("XDG_STATE_HOME", common::state_home())
         .env_remove("TTX_SPOOL")
@@ -538,8 +547,11 @@ fn the_daemons_copy_of_an_owned_terminal_is_left_to_the_spool() {
         dirs[0].to_str().expect("utf-8"),
         dirs[1].to_str().expect("utf-8"),
     ]);
-    let hits: Vec<Value> =
-        serde_json::from_str(&ttx(&["search", "--db", db, "seen-twice"])).expect("JSON");
+    let hits = serde_json::from_str::<Value>(&ttx(&["search", "--db", db, "seen-twice"]))
+        .expect("JSON")["items"]
+        .as_array()
+        .expect("items")
+        .clone();
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0]["metadata"]["recording"], owned.to_string());
 }
