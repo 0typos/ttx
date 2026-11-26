@@ -1251,7 +1251,10 @@ limits and ages into fields in place, for a sign-in that may change them, and
 asks for confirmation before lowering any. Below it are the order in which
 recordings go when the store fills, and two folds: what is recorded, and
 capture health, with the daemon's notices and startup options. The tab shows
-a count while notices exist.
+a count while there are notices you have not cleared. **Clear notices** hides
+those listed and takes them out of the count, in this browser; later ones
+show again, and **Show the cleared** brings the old ones back while the
+dashboard still holds them.
 
 The replay takes the right third of an open session. Its **Size**
 slider and the − and + buttons give it more or less of the window, and the

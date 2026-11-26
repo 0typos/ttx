@@ -318,13 +318,32 @@ function render(report) {
     commandEntries("commands", feedRows);
     label("command-empty", report.history_error ?? (report.commands.length ? "" : "No indexed commands yet."));
   }
-  if (report.notices) {
-    entries("notices", report.notices, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
-    label("health-empty", report.health_error ?? (report.notices.length ? "" : "No capture notices in this daemon run."));
-    byId("notice-count").firstElementChild.textContent = report.notices.length;
-    byId("notice-count").hidden = !report.notices.length;
-    label("health-summary", report.notices.length ? `· ${count(report.notices.length, "notice")}` : "· no notices");
-  }
+  if (report.notices) renderNotices(report.notices, report.health_error);
+}
+
+// The daemon's capture notices. Clearing them is the viewer's own: this browser remembers the
+// moment of the newest one cleared, and shows and counts only what has come since. The
+// dashboard still holds them, so they can be brought back.
+let notices = [];
+let noticesCleared = 0;
+try { noticesCleared = Number(localStorage.getItem("ttx-notices-cleared")) || 0; } catch {}
+function renderNotices(listed = notices, error = null) {
+  notices = listed;
+  const fresh = notices.filter(item => item.time_ms > noticesCleared);
+  const cleared = notices.length - fresh.length;
+  entries("notices", fresh, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
+  label("health-empty", error ?? (fresh.length ? "" : cleared ? "No capture notices since you cleared them." : "No capture notices in this daemon run."));
+  byId("notice-count").firstElementChild.textContent = fresh.length;
+  byId("notice-count").hidden = !fresh.length;
+  label("health-summary", fresh.length ? `· ${count(fresh.length, "notice")}` : "· no notices");
+  byId("notices-clear").hidden = !fresh.length;
+  byId("notices-restore").hidden = !cleared;
+  label("notices-restore", `Show the ${cleared} cleared`);
+}
+function clearNotices(upTo) {
+  noticesCleared = upTo;
+  try { localStorage.setItem("ttx-notices-cleared", upTo); } catch {}
+  renderNotices();
 }
 
 function renderStorage(storage) {
@@ -3493,6 +3512,8 @@ byId("limits-edit").onclick = () => editLimits(true);
 byId("limits-cancel").onclick = () => editLimits(false);
 byId("refresh").addEventListener("click", refresh);
 byId("close-terminal").addEventListener("click", closeSessions);
+byId("notices-clear").onclick = () => clearNotices(Math.max(...notices.map(item => item.time_ms)));
+byId("notices-restore").onclick = () => clearNotices(0);
 for (const control of byId("viewing").querySelectorAll("button")) control.onclick = () => switchView(control.dataset.view);
 byId("stream-play").addEventListener("click", playStream);
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
