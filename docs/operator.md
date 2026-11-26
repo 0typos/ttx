@@ -1063,7 +1063,7 @@ and recorded sessions. Recorded sessions fold by day under shared column
 headings, and within a day by where they came from: **ttx shell**, **ttx exec**
 (run without a terminal; at a terminal it is kept as a `ttx shell` session is),
 **terminals**, and **no terminal**, which starts folded; a click on a heading orders the sessions within each day by that
-column, and a second click turns the order round. The headings are: label or short id, kind, user, start, duration, commands, and the
+column, and a second click turns the order round. The headings are: name or short id, kind, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
 whether commands were found; how a terminal was launched is not recorded.

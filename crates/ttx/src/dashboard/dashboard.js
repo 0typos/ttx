@@ -1318,7 +1318,7 @@ function renderRecordings() {
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       activeRecording(item.recording) ? "Live" : isRun(item) ? "" : "Ended", false, false, undefined, ran(item.last_ms))
     : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", "", false, false, undefined, null, [
-      [sessionKind(item)], [item.by ?? "—"], [dated ? hour(item.created_ms) : ran(item.created_ms)],
+      [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
       [item.bytes == null ? "—" : size(item.bytes), true],

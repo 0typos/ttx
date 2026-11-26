@@ -11,8 +11,8 @@
   --magenta: #ff83db;
   --header-offset: 3.6rem;
   /* The session cabinet's width, and the columns its recorded sessions share with their headings. */
-  --cabinet: 46rem;
-  --session-cols: minmax(6rem, 1fr) 4.6rem 4.6rem 6.4rem 4.4rem 3.6rem 5.2rem;
+  --cabinet: 36rem;
+  --session-cols: minmax(6rem, 1fr) 3.4rem 4.6rem 3.6rem 2.6rem 4rem;
   /* A prompt's icons and separators are Nerd Font glyphs: use one where the viewer has it installed. */
   --mono: "JetBrainsMono Nerd Font Mono", ui-monospace, "SFMono-Regular", "JetBrains Mono", Consolas, monospace, "Symbols Nerd Font Mono", "Symbols Nerd Font";
   font: 0.9375rem/1.5 system-ui, sans-serif;
@@ -150,7 +150,7 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 .session-list { margin: 0 0 .3rem; padding: 0; list-style: none; }
 /* In a window too narrow for the columns, the recorded table scrolls sideways within the cabinet. */
 #recorded-box { overflow-x: auto; }
-#recorded-box > .session-cols, #recorded-box .session-list { min-inline-size: 40rem; }
+#recorded-box > .session-cols, #recorded-box .session-list { min-inline-size: 31rem; }
 /* The headings sit over the cells: the same columns, less the two buttons that end a row. */
 .session-cols, .session-row.session-cells { display: grid; grid-template-columns: var(--session-cols); column-gap: .5rem; align-items: baseline; }
 .session-cols { margin-inline-end: 4.2rem; padding: .15rem .5rem .15rem calc(.5rem + 2px); font: 700 .66rem var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
