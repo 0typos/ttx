@@ -21,6 +21,9 @@
 }
 
 * { box-sizing: border-box; }
+/* Scrollbars are thin and the colour of a border until the pane is pointed at or holds the keyboard. */
+* { scrollbar-width: thin; scrollbar-color: var(--stroke) transparent; }
+:hover, :focus-within { scrollbar-color: var(--muted) transparent; }
 body { margin: 0; }
 [hidden] { display: none !important; }
 ::selection { color: var(--base); background: var(--cyan); }

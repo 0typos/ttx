@@ -1,0 +1,21 @@
+# Dashboard: backend work deferred
+
+The dashboard redesign (session cabinet, session metadata, filters, search,
+storage and access pages) is frontend work: the browser files and pass-through
+routes in the dashboard's own HTTP layer for calls `ttxd` already answers. What
+it could not do without changing `ttxd`, the wire protocol or the index is
+listed here, with what the dashboard does in the meantime.
+
+| Wanted | Dashboard does meanwhile | Needs |
+|---|---|---|
+| Tags on sessions, including the marks `ttx_tagged_hide` and `ttx_tagged_highlight` | Keeps them in the browser, with export and import | Stored tags (decision 47, storage step 4), then an upload of what browsers hold |
+| Saved filter profiles shared across browsers | Keeps them in the browser, with export and import | A place to store them per user |
+| Groups a session ever belonged to | Shows the current groups of live `ttx shell` sessions | Group membership recorded past the session's end |
+| Retention rule for one session | Shows the rule for its kind and when it would expire | Per-session retention, which arrives with tags |
+| `ttx exec` at a terminal told apart from `ttx shell` | Separates only `ttx exec` run without a terminal | Launch context recorded with the recording |
+| Search by environment variable | Filters within one opened session | Environment indexed |
+| Storage page: lifetimes per tier, compression saving, scrub damage, why something expired | Shows use, limit and age per kind | Layered retention and the cold format (`docs/storage-design.md`) |
+| Key history: past extensions, who made them, every use | Shows the key's facts and its recent uses | An audit record per key |
+| A sign-in permission for managing access alone | Extending a key needs the existing manage sign-in | A new scope in sign-in codes and passkeys |
+| Filters answered fast by the server | Each filter field says whether the server or the browser evaluates it | Index support per field; only that declaration changes |
+| An assistant that builds a search | A profile is plain JSON that can be imported | An interface for it to call (decision 45) |
