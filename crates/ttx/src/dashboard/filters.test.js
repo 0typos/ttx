@@ -3,7 +3,7 @@
 // filter folds promise the viewer: merge order, what is reported as not applied, and the typed line.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { resolve, parse, format, slug } = require("./filters.js");
+const { resolve, parse, format, slug, range } = require("./filters.js");
 
 const HOUR = 3600e3;
 const NOW = new Date(2026, 10, 25, 15).getTime();
@@ -95,6 +95,11 @@ test("within counts back from now, and a range runs to the end of its last day",
   assert.equal(range.pass(lastMinute), true);
   assert.equal(range.pass(nextDay), false);
   assert.equal(run(show("started", "between", "2026-11-26..")).pass(nextDay), true, "an open end has no bound");
+});
+
+test("a time condition's span is given as its first and last moment", () => {
+  assert.deepEqual(range("within", "24h", NOW), [NOW - 24 * HOUR, Infinity]);
+  assert.deepEqual(range("between", "2026-11-24..2026-11-25", NOW), [new Date(2026, 10, 24).getTime(), new Date(2026, 10, 26).getTime() - 1]);
 });
 
 test("sizes and lengths are read with their units", () => {

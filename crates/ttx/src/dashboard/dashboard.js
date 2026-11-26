@@ -724,6 +724,11 @@ function filterPanel({ key, host, fields, changed }) {
     draw,
     pass: item => current().pass(item),
     active: () => current().kept.length,
+    // The first and last moment the conditions in effect allow a time field, or nothing where none pins it.
+    span(name) {
+      const cond = current().kept.findLast(({ cond }) => cond.field === name && !cond.hide)?.cond;
+      return cond ? Filters.range(cond.op, cond.value, Date.now()) : null;
+    },
     // What the place says of its own count, shown beside how many conditions are in effect.
     note(text) {
       if (text === noted) return;
@@ -1016,7 +1021,8 @@ const cabinetFields = {
   origin: { type: "text", get: item => originOf(item) },
   kind: { type: "text", get: item => sessionKind(item) },
   by: { type: "text", get: item => item.by ?? "" },
-  started: { type: "time", get: item => item.created_ms },
+  // What a find lists has no start, only when its newest match was.
+  started: { type: "time", get: item => item.created_ms ?? item.last_ms },
   ended: { type: "time", get: item => item.ended_ms },
   took: { type: "span", get: item => item.ended_ms > item.created_ms ? item.ended_ms - item.created_ms : null },
   cmds: { type: "number", get: item => item.commands },
@@ -1149,18 +1155,19 @@ async function refreshRecordings(force = false) {
   const filter = recordingFilter;
   const params = new URLSearchParams();
   if (filter) {
-    const since = filter.span === "custom" ? filter.since : filter.span ? Date.now() - Number(filter.span) : null;
-    if (filter.query) params.set("query", filter.query);
-    if (since) params.set("since_ms", since);
-    if (filter.span === "custom" && filter.before) params.set("before_ms", filter.before);
+    params.set("query", filter.query);
+    // The cabinet's own filter on when a session started narrows what the server looks through.
+    const [since, before] = cabinetFilters?.span("started") ?? [];
+    if (Number.isFinite(since)) params.set("since_ms", Math.floor(since));
+    if (Number.isFinite(before)) params.set("before_ms", Math.ceil(before));
   }
   try {
     const data = await api(filter ? `/api/sessions?${params}` : "/api/recordings");
     if (request !== recordingRequest) return;
     recordingRows = filter ? data.sessions : data.recordings;
     label("recording-status", !recordingRows.length ? (filter ? "No sessions match." : "No recorded sessions yet.")
-      : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Narrow the window for the rest."}`
-      : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Narrow by time or text for older ones.` : "");
+      : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Add a started filter for the rest."}`
+      : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Find by text for older ones.` : "");
     renderRecordings();
   } catch (error) {
     if (request !== recordingRequest) return;
@@ -2263,7 +2270,6 @@ function lock(message = "") {
   recordingFilter = null;
   recordingRows = [];
   byId("recording-search").reset();
-  byId("recording-custom").hidden = true;
   setDrawer(false, false);
   liveTerminals.clear();
   labels.clear();
@@ -3105,12 +3111,7 @@ function findSessions(filter) {
 byId("recording-search").addEventListener("submit", event => {
   event.preventDefault();
   const query = byId("recording-query").value.trim();
-  const since = Date.parse(byId("recording-since").value) || null;
-  const before = Date.parse(byId("recording-before").value) || null;
-  // "Between" with neither end set is no window at all.
-  const span = byId("recording-window").value === "custom" && !since && !before ? "" : byId("recording-window").value;
-  if (span === "custom" && since && before && since >= before) return label("recording-status", "The window ends before it starts.");
-  findSessions(query || span ? { query, span, since, before } : null);
+  findSessions(query ? { query } : null);
 });
 for (const head of byId("session-cols").children) head.addEventListener("click", () => sortSessions(head.dataset.sort));
 // The rules an earlier build kept for the followed sessions' commands become their filters.
@@ -3119,7 +3120,14 @@ try {
   if (Array.isArray(old) && !filterSets.tape) filterSets.tape = old.map(({ hide, field, pattern }) => ({ hide: Boolean(hide), field: String(field), op: "matches", value: String(pattern), from: "builder" }));
   localStorage.removeItem("ttx-rules");
 } catch {}
-cabinetFilters = filterPanel({ key: "cabinet", host: byId("cabinet-filters"), fields: cabinetFields, changed: renderRecordings });
+cabinetFilters = filterPanel({
+  key: "cabinet", host: byId("cabinet-filters"), fields: cabinetFields,
+  changed() {
+    renderRecordings();
+    // A find in progress is asked again, in case when a session started is now filtered differently.
+    if (recordingFilter) refreshRecordings(true);
+  },
+});
 tapeFilters = filterPanel({
   key: "tape", host: byId("tape-filters"), fields: tapeFields,
   changed() {
@@ -3139,10 +3147,8 @@ byId("replay-toggle").addEventListener("click", () => {
   byId("replay-hide").focus({ preventScroll: true });
 });
 setReplay();
-byId("recording-window").addEventListener("change", event => { byId("recording-custom").hidden = event.target.value !== "custom"; });
 byId("recording-clear").addEventListener("click", () => {
   byId("recording-search").reset();
-  byId("recording-custom").hidden = true;
   findSessions(null);
 });
 byId("replay-share").addEventListener("input", event => replayView(event.target.value));

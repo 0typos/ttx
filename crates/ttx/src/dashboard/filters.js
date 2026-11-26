@@ -47,6 +47,13 @@ const Filters = (() => {
     return day ? new Date(day[1], day[2] - 1, Number(day[3]) + Number(last)).getTime() - Number(last) : Date.parse(text);
   }
 
+  // The moments a time condition spans, first to last; NaN where its value cannot be read.
+  function range(op, text, now) {
+    const ends = text.split("..");
+    return op === "within" ? [now - span(text), Infinity]
+      : ends.length === 2 ? [moment(ends[0].trim(), false), moment(ends[1].trim(), true)] : [NaN, NaN];
+  }
+
   // What a condition asks of an item, or the reason it cannot be read.
   function compile({ op, value }, field, now) {
     const text = String(value ?? "").trim();
@@ -63,9 +70,7 @@ const Filters = (() => {
       return any(op === "is" ? held => norm(held) === want : held => norm(held).includes(want));
     }
     if (field.type === "time") {
-      const ends = text.split("..");
-      const [from, to] = op === "within" ? [now - span(text), Infinity]
-        : ends.length === 2 ? [moment(ends[0].trim(), false), moment(ends[1].trim(), true)] : [NaN, NaN];
+      const [from, to] = range(op, text, now);
       if (Number.isNaN(from) || Number.isNaN(to)) {
         throw new Error(op === "within" ? "its value is not a length of time such as 7d or 12h" : "its value is not a range such as 2026-11-20..2026-11-25");
       }
@@ -141,7 +146,7 @@ const Filters = (() => {
     return `${hide ? "-" : ""}${field}:${body}`;
   }
 
-  return { OPS, norm, slug, resolve, parse, format };
+  return { OPS, norm, slug, range, resolve, parse, format };
 })();
 
 if (typeof module !== "undefined") module.exports = Filters;

@@ -1069,8 +1069,9 @@ raw output still held. Kind is the shell seen writing to the terminal
 whether commands were found; how a terminal was launched is not recorded.
 The menu button, the **ttx** name or the backtick key folds the cabinet away
 to the left and brings it back, and the browser remembers which. **?** lists
-the keys. Narrow the list to a
-time window, or search for command text, output, or a session label.
+the keys. **Find** at the top of the cabinet searches every retained session for command
+text, output, or a session label; the cabinet's **Filters** then narrow what is listed, and a filter on
+`started` also narrows the window Find searches.
 Search reads at most 600 matching commands, 200 output matches, and 200
 recordings for label matching. The dashboard flags some truncated searches.
 Label lookup applies the time window after selecting the newest matching

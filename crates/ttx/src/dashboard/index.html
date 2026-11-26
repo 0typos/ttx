@@ -31,18 +31,7 @@
   <aside id="drawer" class="session-browser" aria-label="Session browser" inert>
     <div class="shell">
       <form id="recording-search" role="search" aria-label="Find sessions">
-        <input id="recording-query" type="text" aria-label="Sessions containing a command or string" placeholder="Sessions containing a command or string" maxlength="1000">
-        <select id="recording-window" aria-label="Time window">
-          <option value="">Any time</option>
-          <option value="3600000">Last hour</option>
-          <option value="86400000">Last 24 hours</option>
-          <option value="604800000">Last 7 days</option>
-          <option value="custom">Between…</option>
-        </select>
-        <span id="recording-custom" hidden>
-          <label>From <input id="recording-since" type="datetime-local"></label>
-          <label>To <input id="recording-before" type="datetime-local"></label>
-        </span>
+        <input id="recording-query" type="text" aria-label="Find sessions containing a command, output or label" placeholder="Find: a command, output or label" maxlength="1000">
         <button type="submit">Find</button>
         <button id="recording-clear" class="secondary" type="button" hidden>Clear</button>
         <button id="drawer-close" class="secondary" type="button" aria-label="Collapse the session list">« Collapse</button>
