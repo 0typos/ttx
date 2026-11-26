@@ -20,6 +20,7 @@
       <a href="#session-list" aria-current="page">Sessions</a>
       <a href="#history" id="history-link">Search</a>
       <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></a>
+      <a href="#access">Access</a>
     </nav>
     <div class="account">
       <span id="connection" class="connection" role="status" data-state="locked">Locked</span>
@@ -169,7 +170,7 @@
                     <dt>Tags</dt><dd><span id="about-tags"></span> <span class="meta">Kept in this browser until ttx stores tags.</span></dd>
                     <dt>Mark</dt><dd><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Highlight</button> <button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></dd>
                     <dt>Origin</dt><dd id="about-origin"></dd>
-                    <dt>Groups</dt><dd class="meta">The groups a session belonged to are not recorded yet.</dd>
+                    <dt>Groups</dt><dd id="about-groups" class="meta"></dd>
                     <dt>Retention</dt><dd id="about-retention"></dd>
                   </dl>
                 </details>
@@ -344,6 +345,31 @@
         </dl>
       </details>
     </section>
+    <section class="view" id="access" aria-labelledby="access-title" hidden>
+      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: service keys, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What a key or token may do is in letters: <code>l</code> watch live, <code>r</code> read history, <code>w</code> write, <code>x</code> run.</p></div>
+      <p id="access-status" class="meta" role="status"></p>
+      <details class="fold" open>
+        <summary>Service keys <span id="keys-count"></span> <span id="keys-soon" class="warn"></span></summary>
+        <p class="meta">A key is long-lived and is exchanged for tokens to the sessions or groups it names.</p>
+        <div id="keys" class="rows"></div>
+      </details>
+      <details class="fold">
+        <summary>Tokens <span id="tokens-count"></span></summary>
+        <p class="meta">A token lets one holder reach one terminal for a limited time. <code>ttx token revoke ID</code> ends one.</p>
+        <div id="tokens" class="rows"></div>
+      </details>
+      <details class="fold">
+        <summary>Dashboard sign-ins and passkeys <span id="signins-count"></span></summary>
+        <p class="meta">Who can open this dashboard, and what each sign-in may change. Root ends one with <code>sudo ttx dashboard revoke ID</code>.</p>
+        <div id="signins" class="rows"></div>
+        <div id="passkeys" class="rows"></div>
+      </details>
+      <details class="fold">
+        <summary>Capture rules <span id="rules-count"></span></summary>
+        <p class="meta">Programs root has told ttx to record less of. Rules only take away, and never apply to a <code>ttx shell</code>.</p>
+        <ul id="capture-rules" class="capture-rules"></ul>
+      </details>
+    </section>
     <template id="output-template">
       <div class="command-body">
         <details class="command-facts">
@@ -370,6 +396,20 @@
   </div>
 </main>
 <div id="row-menu" popover role="menu" aria-label="Actions"></div>
+<dialog id="key-dialog" aria-labelledby="key-title">
+  <header><h2 id="key-title"></h2><form method="dialog"><button class="secondary">Close</button></form></header>
+  <dl id="key-facts" class="facts"></dl>
+  <form id="key-extend" class="filter-add">
+    <label for="key-expires">Keep for</label>
+    <input id="key-expires" type="text" maxlength="12" value="90d" spellcheck="false" autocomplete="off" aria-describedby="key-new-expiry">
+    <span id="key-new-expiry" class="meta"></span>
+    <button id="key-extend-save" class="secondary" type="submit">Extend key</button>
+  </form>
+  <p id="key-status" class="meta" role="status"></p>
+  <h3>Recent uses</h3>
+  <div id="key-uses" class="rows"></div>
+  <p class="meta">The daemon keeps a key's recent uses only: past extensions and a full log of its use are not recorded.</p>
+</dialog>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>
   <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down or up the commands</dd><dt><kbd>Enter</kbd></dt><dd>Fold or unfold the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd></dl>

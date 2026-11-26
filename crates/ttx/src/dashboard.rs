@@ -1,5 +1,6 @@
 //! Loopback operator dashboard. The daemon retains authority over Unix credentials.
 
+mod access;
 mod history;
 mod login;
 mod passkey;
@@ -193,9 +194,9 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
         "Type it into the dashboard within 5 minutes; it signs in once, as {}, for {}{}.",
         minted.record,
         if delete {
-            "monitoring, managing (retention, what is recorded, typing allowed) and deleting recordings"
+            "monitoring, managing (retention, what is recorded, typing allowed, extending service keys) and deleting recordings"
         } else if scope == login::Scope::Manage {
-            "monitoring and retention changes"
+            "monitoring and managing (retention, what is recorded, typing allowed, extending service keys)"
         } else {
             "read-only monitoring"
         },
@@ -553,6 +554,9 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/replay/{*recording}", get(history::replay))
         .route("/api/terminals/{id}", get(terminal))
         .route("/api/commands/{id}/{*recording}", get(command))
+        .route("/api/access", get(access::listing))
+        .route("/api/groups", get(access::groups))
+        .route("/api/keys/extend", post(access::extend))
         .route("/api/login", post(claim_login))
         .route("/api/passkey/begin", post(passkey_begin))
         .route("/api/passkey/finish", post(passkey_finish))
@@ -1871,6 +1875,22 @@ mod tests {
                 &monitor,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::FORBIDDEN,
+            ),
+            // So is how long a key lives.
+            (
+                "127.0.0.1:3000",
+                "/api/keys/extend",
+                &monitor,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            // A managing sign-in reaches it, as far as its empty body.
+            (
+                "127.0.0.1:3000",
+                "/api/keys/extend",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ),
             // What is recorded is a managing sign-in's to change, as retention is.
             (

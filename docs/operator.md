@@ -1007,7 +1007,7 @@ become root. Give it for terminals you would hand your keyboard to.
 
 The dashboard can also delete: sign in with a code from
 `ttx dashboard code --delete`, which also gives what
-`--manage-retention` does (retention, the recording level, typing allowed). A **Delete for
+`--manage-retention` does (retention, the recording level, typing allowed, extending service keys). A **Delete for
 good** box then shows on the open session or run; typing the last six
 characters of its id deletes it as `sudo ttx store delete <id>` would, and it
 does not come back. Each deletion is recorded with the sign-in's name and
@@ -1141,6 +1141,39 @@ exit or duration the server was not sent cannot be checked on output outside
 a command: the page says so when either applies.
 
 The session cabinet is part of the **Sessions** page only.
+
+#### Access
+
+The **Access** page is a review of who can reach what. It shows no secret:
+a token's string is never listed, nor a passkey's key.
+
+- **Service keys**: name, what it may do, the sessions and groups it
+  reaches, its holder and when it expires, marked when that is within a
+  week. **History** opens the key in full: its owner, who made it and when,
+  whether it follows its groups, sessions it is barred from, and the recent
+  uses the daemon keeps (when, holder, the program's executable, session,
+  what was given).
+- **Tokens**: holder, what it may do, the proxy whose terminal it is for,
+  who issued it, and when it lapses. `ttx token revoke ID` ends one.
+- **Dashboard sign-ins and passkeys**: how each sign-in was made, what it
+  may do, and when it was last used. They are listed where the dashboard
+  keeps them on disk; `sudo ttx dashboard revoke ID` ends one.
+- **Capture rules**: root's `[[rules]]`, as `ttx capture` lists them.
+
+What a key or token may do is in the letters the CLI uses: `l` watch live,
+`r` read history, `w` write, `x` run.
+
+A sign-in from `ttx dashboard code --manage-retention` may also **Extend**
+a key from its History: a length of time from now such as `90d`, shown as
+the date it gives and confirmed before it is sent. The dashboard only moves
+an expiry later. Moving one earlier ends the tokens the key was exchanged
+for, so that, like revoking, is done with `ttx key extend` and `ttx key
+revoke`. The dashboard runs as root, so a managing sign-in can extend any
+user's key; the daemon's record of it reads `extended by root`.
+
+A running `ttx shell`'s page lists the groups it has joined since it
+started. The groups it started in are not in the daemon's list, and a
+session that has ended has none.
 
 An open session has one line under its name: its star if highlighted, its
 tags (click one to remove it, type in **+ tag** to add one) and how long it

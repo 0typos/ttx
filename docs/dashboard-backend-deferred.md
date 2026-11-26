@@ -10,7 +10,7 @@ listed here, with what the dashboard does in the meantime.
 |---|---|---|
 | Tags on sessions, including the marks `ttx_tagged_hide` and `ttx_tagged_highlight` | Keeps them in the browser, with export and import | Stored tags (decision 47, storage step 4), then an upload of what browsers hold |
 | Saved filter profiles shared across browsers | Keeps them in the browser, with export and import | A place to store them per user |
-| Groups a session ever belonged to | Shows the current groups of live `ttx shell` sessions | Group membership recorded past the session's end |
+| Groups a session is or was in | Shows the groups a running `ttx shell` has joined since it started | The groups a session started in are in its user's registry, not the daemon's list; membership recorded past the session's end |
 | Retention rule for one session | Shows the rule for its kind and when it would expire | Per-session retention, which arrives with tags |
 | Sessions that never expire | Nothing: keeping a session is the store's decision, not the browser's. Once ttx has it, the session page shows it in the retention line and offers the switch | A hold on a recording that age and storage pressure both respect, set and cleared through `ttxd` |
 | `ttx exec` at a terminal told apart from `ttx shell` | Separates only `ttx exec` run without a terminal | Launch context recorded with the recording |
@@ -19,6 +19,8 @@ listed here, with what the dashboard does in the meantime.
 | Search by environment variable | Filters within one opened session | Environment indexed |
 | Storage page: lifetimes per tier, compression saving, scrub damage, why something expired | Shows use, limit and age per kind | Layered retention and the cold format (`docs/storage-design.md`) |
 | Key history: past extensions, who made them, every use | Shows the key's facts and its recent uses | An audit record per key |
+| An extension from the dashboard on record with the sign-in that made it | The daemon's audit line reads `extended by root`, as `sudo ttx key extend` does | `dashboard_login` and the approver on `ExtendKeyRequest`, as deleting and typing already carry |
+| Extending a key only, checked by the daemon | The dashboard looks the key up and refuses an expiry no later than the one it has, then extends: two calls, not one | A later-only flag on `ExtendKeyRequest` |
 | A sign-in permission for managing access alone | Extending a key needs the existing manage sign-in | A new scope in sign-in codes and passkeys |
 | Filters answered fast by the server | Each filter field says whether the server or the browser evaluates it | Index support per field; only that declaration changes |
 | An assistant that builds a search | A profile is plain JSON that can be imported | An interface for it to call (decision 45) |

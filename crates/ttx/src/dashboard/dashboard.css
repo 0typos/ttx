@@ -444,3 +444,26 @@ details.fold details.fold { margin-inline-start: .9rem; }
 .fill-order { margin: .2rem 0 1rem; padding-inline-start: 1.4rem; font-size: .86rem; }
 .fill-order li { padding: .05rem 0; border: 0; }
 #storage details.fold > :not(summary) { margin-block: .4rem; }
+
+/* Access: lists in shared columns, and one key in full in a dialog. */
+.rows { display: grid; gap: 0 .9rem; align-items: baseline; font: .8rem var(--mono); }
+.rows > div { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; padding: .3rem .2rem; border-block-end: 1px solid color-mix(in srgb, var(--stroke) 55%, transparent); }
+.rows > div > span { min-inline-size: 0; overflow-wrap: anywhere; }
+.rows > .head { padding-block: .15rem; font-weight: 700; font-size: .64rem; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.rows > .gone { color: var(--muted); }
+.rows > .gone > :first-child { text-decoration: line-through; }
+.rows > .soon > :nth-child(5) { color: var(--yellow); }
+:is(#keys, #tokens, #signins, #passkeys) > div:not(.head, .gone) > :nth-child(2) { color: var(--cyan); }
+.rows > p { grid-column: 1 / -1; }
+.rows .acts { display: flex; gap: .3rem; justify-content: end; }
+.rows button { min-height: 1.5rem; padding: .05rem .45rem; font-size: .74rem; }
+#access details.fold > :not(summary) { margin-block: .4rem; }
+.capture-rules { padding: 0; list-style: none; font: .8rem var(--mono); }
+.capture-rules li { padding: .2rem; }
+#key-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
+#key-dialog::backdrop { background: rgb(0 0 0 / .55); }
+#key-dialog header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
+#key-dialog h2 { font: 700 1.1rem var(--mono); overflow-wrap: anywhere; }
+#key-dialog h3 { margin-block: .9rem .2rem; font: 700 .66rem var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+#key-dialog .facts { max-block-size: none; margin-block: .6rem; }
+#key-expires { flex: 0 0 6rem; }

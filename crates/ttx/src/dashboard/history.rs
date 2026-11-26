@@ -77,7 +77,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
 }
 
 /// A user's name from the host's account list, or the number where it has none.
-fn user(passwd: &str, uid: u32) -> String {
+pub(super) fn user(passwd: &str, uid: u32) -> String {
     passwd
         .lines()
         .find_map(|line| {

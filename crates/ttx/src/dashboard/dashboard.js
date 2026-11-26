@@ -432,6 +432,144 @@ function mergeTags(read) {
   saveTags();
 }
 
+// The Access page: who can reach what, as the daemon and this dashboard's own state list it.
+// Read-only but for moving a key's expiry, which a managing sign-in may do.
+let accessData = null;
+const dayOf = ms => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: new Date(ms).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+// When something lapses, how long that leaves, and whether it is `soon` (inside a week) or `gone`.
+function expiry(ms, revoked = false, revokedMs = 0) {
+  if (revoked) return { text: revokedMs ? `revoked ${dayOf(revokedMs)}` : "revoked", gone: true };
+  const left = ms - Date.now();
+  if (left <= 0) return { text: `expired ${dayOf(ms)}`, gone: true };
+  return { text: `${dayOf(ms)} · ${left < 2 * 864e5 ? span(left) : `${Math.floor(left / 864e5)} days`}`, soon: left < 7 * 864e5 };
+}
+
+// Rows in shared columns under a heading row. A cell is text or a node; a row may carry a class.
+function rowTable(host, columns, heads, rows, none) {
+  host.style.gridTemplateColumns = columns;
+  const line = (cells, className = "") => {
+    const row = Object.assign(document.createElement("div"), { className });
+    row.setAttribute("role", "row");
+    row.append(...cells.map(cell => {
+      const span = document.createElement("span");
+      span.setAttribute("role", className === "head" ? "columnheader" : "cell");
+      span.append(cell ?? "");
+      return span;
+    }));
+    return row;
+  };
+  host.setAttribute("role", "table");
+  host.replaceChildren(...(rows.length ? [line(heads, "head"), ...rows.map(({ cells, className }) => line(cells, className))]
+    : [Object.assign(document.createElement("p"), { className: "meta", textContent: none })]));
+}
+
+async function loadAccess() {
+  if (!accessData) label("access-status", "Loading…");
+  try {
+    accessData = await api("/api/access");
+    label("access-status", "");
+    renderAccess();
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("access-status", error.message);
+  }
+}
+
+function renderAccess() {
+  // A part the daemon would not list says why in its place.
+  const part = (name, host, counted, draw) => {
+    const listed = accessData[name];
+    if (Array.isArray(listed)) return draw(listed);
+    label(counted, "");
+    if (name === "keys") label("keys-soon", "");
+    byId(host).replaceChildren(Object.assign(document.createElement(byId(host).tagName === "UL" ? "li" : "p"), { className: "error", textContent: listed?.error ?? "Not listed." }));
+  };
+  const state = when => when.gone ? "gone" : when.soon ? "soon" : "";
+  part("keys", "keys", "keys-count", keys => {
+    const soon = keys.filter(item => expiry(item.expires_ms, item.revoked).soon).length;
+    label("keys-count", `· ${keys.length}`);
+    label("keys-soon", soon ? `· ${soon} ${soon === 1 ? "expires" : "expire"} within a week` : "");
+    rowTable(byId("keys"), "minmax(0, 1fr) 3.5rem minmax(0, 1.2fr) minmax(0, .8fr) 10rem auto", ["Name", "May", "Reaches", "Holder", "Expires", ""], keys.map(item => {
+      const when = expiry(item.expires_ms, item.revoked, item.revoked_ms);
+      const reaches = [...item.sessions.map(session => session.name || session.id?.slice(-7).toLowerCase() || "a session"), ...item.groups.map(scope => `@${scope.group}`)];
+      const acts = Object.assign(document.createElement("span"), { className: "acts" });
+      const history = button("History", () => showKey(item));
+      history.setAttribute("aria-label", `History of ${item.name}`);
+      acts.append(history);
+      if (!when.gone) {
+        const extend = button("Extend", () => showKey(item, true));
+        extend.setAttribute("aria-label", `Extend ${item.name}`);
+        acts.append(extend);
+      }
+      return { className: state(when), cells: [item.name, item.may, reaches.length > 3 ? `${reaches.slice(0, 2).join(", ")}, +${reaches.length - 2}` : reaches.join(", ") || "nothing yet", item.holder, when.text, acts] };
+    }), "No service keys.");
+  });
+  part("tokens", "tokens", "tokens-count", tokens => {
+    const live = tokens.filter(item => !expiry(item.expires_ms, item.revoked).gone);
+    const next = Math.min(...live.map(item => item.expires_ms));
+    label("tokens-count", `· ${live.length} active${tokens.length > live.length ? ` · ${tokens.length - live.length} ended` : ""}${live.length ? ` · next expires in ${span(next - Date.now())}` : ""}`);
+    rowTable(byId("tokens"), "minmax(0, 1.2fr) 3.5rem 6rem minmax(0, 1fr) 10rem 6rem", ["Holder", "May", "Terminal", "Issued by", "Expires", "Id"], tokens.map(item => {
+      const when = expiry(item.expires_ms, item.revoked);
+      // A token is short-lived by design: that it lapses soon is not a warning.
+      return { className: when.gone ? "gone" : "", cells: [item.holder, item.may, item.proxy_pid ? `proxy ${item.proxy_pid}` : "its own", item.issuer, when.text, item.id?.slice(-7).toLowerCase()] };
+    }), "No tokens.");
+  });
+  part("rules", "capture-rules", "rules-count", rules => {
+    label("rules-count", rules.length ? `· ${rules.length}, set by root` : "· none");
+    byId("capture-rules").replaceChildren(...rules.map(rule => Object.assign(document.createElement("li"), { textContent: rule })));
+  });
+  const signins = accessData.signins;
+  label("signins-count", signins ? `· ${signins.sessions.length} signed in · ${count(signins.passkeys.length, "passkey")}` : "");
+  rowTable(byId("signins"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem 8rem 6rem", ["How", "May", "Since", "Last seen", "Id"],
+    (signins?.sessions ?? []).map(item => ({ cells: [item.how, item.may, clock(item.created_ms), clock(item.last_seen_ms), item.id] })),
+    signins ? "Nobody is signed in." : "This dashboard keeps its sign-ins in memory only, and does not list them.");
+  rowTable(byId("passkeys"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem", ["Passkey", "May", "Registered"],
+    (signins?.passkeys ?? []).map(item => ({ cells: [item.name, item.may, dayOf(item.created_ms)] })), signins ? "No passkeys registered." : "");
+}
+
+// One key in full: what the daemon keeps of it, its recent uses, and the field that extends it.
+let openedKey = null;
+function showKey(item, extending = false) {
+  openedKey = item;
+  label("key-title", item.name);
+  const when = expiry(item.expires_ms, item.revoked, item.revoked_ms);
+  const reach = [...item.sessions.map(session => `${session.name || session.id?.slice(-7).toLowerCase()} (${session.may})`), ...item.groups.map(scope => `@${scope.group} (${scope.may})`)];
+  byId("key-facts").replaceChildren(...[
+    ["May", item.may], ["Reaches", reach.join(", ") || "Nothing yet."], ["Holder", item.holder], ["Owner", item.owner],
+    ["Created", `${dayOf(item.created_ms)}${item.created_by ? ` by ${item.created_by}` : ""}`],
+    ["Last used", item.last_used_ms ? clock(item.last_used_ms) : "Never."], ["Expires", when.text],
+    ["Follows", item.follow ? "Sessions that join its groups." : null],
+    ["Barred", item.barred ? `${count(item.barred, "session")}, after a token from it there was revoked or preempted.` : null],
+    ["Requests", item.may_request ? "Its holder may ask for more access." : null],
+  ].filter(([, said]) => said).flatMap(([name, said]) => [Object.assign(document.createElement("dt"), { textContent: name }), Object.assign(document.createElement("dd"), { textContent: said })]));
+  rowTable(byId("key-uses"), "9rem 6rem minmax(0, 1.4fr) minmax(0, 1fr) 3rem", ["When", "Holder", "Program", "Session", "Gave"],
+    item.uses.toSorted((a, b) => b.at_ms - a.at_ms).map(used => ({ cells: [clock(used.at_ms), used.holder, used.exe || `pid ${used.pid}`,
+      item.sessions.find(session => session.id === used.session)?.name || used.session?.slice(-7).toLowerCase(), used.may] })), "No use of it is on record.");
+  byId("key-extend").hidden = Boolean(when.gone);
+  for (const control of byId("key-extend").elements) control.disabled = !manageRetention;
+  label("key-status", when.gone ? "" : manageRetention ? ""
+    : `This sign-in can read access. Extending needs a code from ttx dashboard code --manage-retention, or run: ttx key extend ${item.name} --expires 90d`);
+  previewExpiry();
+  if (!byId("key-dialog").open) byId("key-dialog").showModal();
+  if (extending && manageRetention) byId("key-expires").select();
+}
+function previewExpiry() {
+  const ms = Filters.span(byId("key-expires").value.trim());
+  label("key-new-expiry", Number.isNaN(ms) ? "a length of time such as 90d or 12h" : `new expiry ${dayOf(Date.now() + ms)}`);
+  return ms;
+}
+
+// The groups running `ttx shell` sessions are in, for a session's own page; asked for again at most every 15 s.
+let liveGroups = [];
+let groupsAt = 0;
+async function refreshGroups() {
+  if (Date.now() < groupsAt) return;
+  groupsAt = Date.now() + 15000;
+  try { liveGroups = (await api("/api/groups")).groups; } catch { return; }
+  metaSnapshot = "";
+  renderMeta();
+}
+
 // What ttx and the viewer have added to the one open session: a quiet line under its name, and
 // the whole of it in a fold. `metaId` is the key its tags are kept under.
 let metaId = null;
@@ -444,7 +582,7 @@ function renderMeta() {
   if (!one) return;
   const listed = recordingRows.find(item => item.recording === metaId) ?? { recording: metaId };
   const kind = metaId.startsWith("owned/") ? "shells" : isRun(listed) ? "pipes" : "ptys";
-  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), Boolean(activeRecording(one))]);
+  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), liveGroups, listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), Boolean(activeRecording(one))]);
   if (snapshot === metaSnapshot) return;
   metaSnapshot = snapshot;
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
@@ -462,6 +600,12 @@ function renderMeta() {
   label("about-tags", mine.join(", ") || "None.");
   byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
   byId("mark-hide").setAttribute("aria-pressed", String(hasTag(metaId, HIDE)));
+  // Groups last as long as their sessions run: a running `ttx shell` is asked for its own.
+  const running = Boolean(activeRecording(one)) && metaId.startsWith("owned/");
+  if (running) refreshGroups();
+  // The daemon lists the groups a session has joined since it started, not those it started in.
+  const joined = running ? liveGroups.find(entry => metaId === `owned/${entry.owner_uid}/${entry.session}`)?.groups ?? [] : [];
+  label("about-groups", `${joined.length ? `Joined while running: ${joined.map(group => `@${group}`).join(", ")}. ` : ""}The groups a session started in, and those of a session that has ended, are not listed here.`);
   label("about-origin", [originOf(listed), listed.by ? `by ${listed.by}` : null,
     isRun(listed) ? listed.launcher && `launched by ${listed.launcher}` : listed.shell].filter(Boolean).join(" · "));
   // Retention is by kind: what is said of this session is its kind's rule, and where that puts it.
@@ -2339,8 +2483,9 @@ async function refreshOutputs(force) {
 
 function showView(focus = false) {
   const requested = location.hash.slice(1);
-  const view = requested === "history" || requested === "storage" ? requested : "session-list";
-  for (const id of ["session-list", "history", "storage"]) byId(id).hidden = id !== view;
+  const view = ["history", "storage", "access"].includes(requested) ? requested : "session-list";
+  for (const id of ["session-list", "history", "storage", "access"]) byId(id).hidden = id !== view;
+  if (view === "access" && key) loadAccess();
   // The session cabinet belongs to the sessions it opens: every other page has the window to itself.
   document.body.dataset.view = view;
   for (const link of byId("dashboard-nav").querySelectorAll("a")) {
@@ -2372,6 +2517,7 @@ async function refresh() {
     const report = await api(`/api/status?commands=${feedLimit}&runs=${Number(feedRuns)}`);
     if (version !== mutation || !key) return;
     render(report);
+    if (document.body.dataset.view === "access") loadAccess();
     await refreshDetails(true);
   } catch (error) {
     if (version !== mutation) return;
@@ -2403,6 +2549,12 @@ function lock(message = "") {
   socket?.close();
   socket = null;
   closeSessions();
+  // Nothing of who can reach what stays on a locked page.
+  accessData = openedKey = null;
+  liveGroups = [];
+  groupsAt = 0;
+  byId("key-dialog").close();
+  for (const id of ["keys", "tokens", "signins", "passkeys", "capture-rules", "key-facts", "key-uses"]) byId(id).replaceChildren();
   restore = null;
   historyPage = null;
   searchRequest++;
@@ -3186,6 +3338,37 @@ byId("row-menu").addEventListener("keydown", event => {
   event.preventDefault();
 });
 
+byId("key-expires").addEventListener("input", previewExpiry);
+let extending = false;
+byId("key-extend").addEventListener("submit", async event => {
+  event.preventDefault();
+  const item = openedKey;
+  const ms = previewExpiry();
+  if (!item || !manageRetention || Number.isNaN(ms) || extending) return;
+  // Only later: an earlier expiry ends the key's tokens, which is the CLI's to do.
+  if (Date.now() + ms <= item.expires_ms) return label("key-status", "The key already lives at least that long. Shortening one is done with ttx key extend.");
+  if (!confirm(`Extend the key “${item.name}” to live until ${dayOf(Date.now() + ms)}?`)) return;
+  label("key-status", "Extending…");
+  extending = true;
+  try {
+    const reply = await api("/api/keys/extend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      // What was previewed and confirmed is what is sent, in the seconds the daemon counts in.
+      body: JSON.stringify({ name: item.name, uid: item.owner_uid, expires: String(Math.floor(ms / 1000)) }),
+    });
+    await loadAccess();
+    const again = accessData?.keys?.find?.(other => other.id === item.id);
+    // A dialog closed meanwhile stays closed.
+    if (again && byId("key-dialog").open) showKey(again);
+    label("key-status", `It now lives until ${dayOf(reply.expires_ms)}.`);
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("key-status", error.message);
+  } finally {
+    extending = false;
+  }
+});
 byId("tag-form").addEventListener("submit", event => {
   event.preventDefault();
   const tag = byId("tag-input").value.trim();

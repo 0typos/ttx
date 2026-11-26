@@ -155,7 +155,7 @@ only what it names:
 | code | the browser may |
 |---|---|
 | `ttx dashboard code` | read everything, and name sessions |
-| `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into |
+| `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into, and extend any user's service key |
 | `… --delete` | also delete whole sessions and runs, each deletion on record with the sign-in |
 | `… --control pts7` | type into that one terminal for 15 minutes |
 | `… --enroll yubikey` | name the passkey it may register for later sign-ins (every code allows one, under `--origin`) |
