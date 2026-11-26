@@ -94,6 +94,28 @@ it is created typed-only, and the daemon refuses to exchange it without the
 attestation, whoever presents it and however. That is a new property of a
 stored key, so it changes the key's data model and the create request.
 
+What it is and is not a guard against (2026-11-25, asked by the user). It
+is enforced where it should be, in the daemon, from facts a caller cannot
+forge: the caller's pid and uid from the socket, its parent and process
+group from the kernel, and the proxy's own record of when a return was typed.
+It stops an agent that uses what is lying around: reading the key file,
+calling `ttx send` from a tool or a script. It does not stop a process of the
+same user that sets out to look typed:
+
+- one that drives the terminal the user types in, as `tmux send-keys`, a
+  terminal's remote control or a synthetic-input tool does: to the proxy that
+  is the keyboard;
+- one that edits the user's shell startup files or aliases, so that the
+  user's own next return runs its `ttx send` as the shell's foreground child,
+  or so that `ttx` is not the program the user thinks it is.
+
+The kernel's own injection (TIOCSTI) and tracing the user's shell are closed
+on this host (`dev.tty.legacy_tiocsti = 0`, `kernel.yama.ptrace_scope = 1`).
+So the rule raises what it takes from reading a file to tampering with the
+user's interactive environment, which leaves traces. It is not a boundary:
+between processes of one user there is none, and the boundary against an
+agent that is trying is another uid or a sandbox (P5).
+
 It cannot be loosened to "anything I launched": a script and an agent the
 user starts are both a foreground job with children, and look the same from
 the terminal. Telling them apart is what a separate uid does (P5).
