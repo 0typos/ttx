@@ -134,6 +134,9 @@ fn extension(form: &Value) -> Result<ExtendKeyRequest, (StatusCode, String)> {
         name: name.ok_or_else(|| bad("name"))?.to_owned(),
         ttl_secs,
         uid,
+        // A daemon that knows it refuses an earlier expiry itself; the look-up here stays for one that does not.
+        later_only: true,
+        ..Default::default()
     })
 }
 
@@ -234,6 +237,8 @@ mod tests {
             name: "ci".into(),
             ttl_secs: 90 * 86400,
             uid: Some(1000),
+            later_only: true,
+            ..Default::default()
         };
         assert_eq!(asked.unwrap(), wanted);
         let unowned = extension(&json!({ "name": "ci", "expires": "3600" })).unwrap();
