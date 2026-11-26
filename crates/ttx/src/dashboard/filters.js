@@ -108,14 +108,15 @@ const Filters = (() => {
 
   // A typed line: `field:value` words, a leading `-` to hide. `/…/` matches, `"…"` holds spaces,
   // `>n` and `<n` are over and under, `a..b` is a range, `=` and `~` force "is" and "contains".
-  // `profile:name` asks for a saved profile by name. What is not such a word is handed back.
+  // `profile:name` asks for a saved profile by name, and is handed back as { profile } in its
+  // place among the conditions, since order decides what wins. What is not such a word is `stray`.
   // Only a single `/…/` is an expression, so a path such as /usr/bin is read as the text it is.
   const WORD = /(-?)([A-Za-z_]+):([=~<>]?)(?:"([^"]*)"|\/((?:\\.|[^/\\])+)\/(?=\s|$)|(\S+))|(\S+)/g;
   function parse(line, fields) {
-    const out = { conditions: [], profiles: [], stray: [] };
+    const out = { conditions: [], stray: [] };
     for (const [, minus, name, mark, quoted, pattern, bare, other] of line.matchAll(WORD)) {
       if (other !== undefined) out.stray.push(other);
-      else if (name === "profile" && !minus) out.profiles.push(quoted ?? bare ?? pattern);
+      else if (name === "profile" && !minus) out.conditions.push({ profile: quoted ?? bare ?? pattern });
       else out.conditions.push({ hide: minus === "-", field: name, ...typed(Object.hasOwn(fields, name) ? fields[name] : null, mark, quoted ?? bare, pattern) });
     }
     return out;

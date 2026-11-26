@@ -1086,6 +1086,37 @@ not by ttx: another browser, the CLI and retention do not see them, and
 **Export** and **Import** at the foot of the cabinet carry them between
 browsers (`docs/dashboard-backend-deferred.md`).
 
+#### Filters
+
+The cabinet and an open session's commands each have two folds, **Profiles**
+and **Filters**. A filter is a list of conditions, each showing only what
+matches or hiding what matches: a field, how it is compared, and a value. Add
+one with the **Builder** (pick each part) or **Type** it as `field:value`
+words: a leading `-` hides, `/…/` is a regular expression, `"…"` holds spaces,
+`>5` and `<10M` are over and under, `7d` is within the last seven days and
+`2026-11-20..2026-11-25` a range of days with either end optional. The
+cabinet filters by `label`, `tag`, `mark` (highlighted, hidden, none),
+`origin`, `kind`, `by`, `started`, `ended`, `took`, `cmds` and `output`; the
+commands by `command`, `directory`, `exit`, `session`, `any`, `started` and
+`took`. Filters act on what the page has loaded, not on the server.
+
+Conditions are numbered in the order added and read in that order. Every
+"show" must match and no "hide" may. A later condition wins over an earlier
+one that says the opposite, and a later "show" replaces an earlier one that
+pins the same single-valued field to another value or time window (a session
+has one origin, but may have many tags). What lost, and what could not be
+read, stays in its row struck through and is listed with the reason under
+**Not applied**.
+
+**Save as profile** at the foot of Filters keeps the conditions in effect
+under a name, and nothing else: a profile does not depend on the profiles it
+was built from. **Add** beside a profile, the builder's **Add profile**, or
+`profile:name` on the typed line (hyphens for spaces) copies its conditions
+into the list, so later changes to the profile do not change lists it was
+added to. Profiles are shared by every place that has filters, are kept in
+the browser like tags, and travel in the same export file. Rules kept by an
+earlier build for a session's commands become its filters.
+
 An open session has one line under its name: its star if highlighted, its
 tags (click one to remove it, type in **+ tag** to add one) and how long it
 is likely to be kept. **About this session** unfolds the rest: the label,
@@ -1105,8 +1136,8 @@ window, between the session cabinet on the left and its replay on the
 right (below it in a narrow window). Each line carries its exit state,
 duration, and start time, and expands to show captured output up to 4 MiB,
 including supported terminal colors. Use the prompt toggle to show the
-shell prompt when available. Show and hide rules filter the commands
-already loaded in the tape using regular expressions. A
+shell prompt when available. **Filters** narrow the commands
+already loaded in the tape (see Filters below). A
 short indexed preview stands in while that loads, and for full-screen
 programs and commands still running. Commands found without shell
 integration cannot be exported alone, so their output is cut from the

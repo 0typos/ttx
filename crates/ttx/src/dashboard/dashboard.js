@@ -493,6 +493,249 @@ function rowMenu(anchor, items) {
   menu.firstChild.focus();
 }
 
+// Saved filter profiles and each place's own list of conditions, kept in this browser until
+// ttx stores them (docs/dashboard-backend-deferred.md). The rules themselves are in filters.js.
+const profileKey = "ttx-profiles";
+const filterKey = "ttx-filters";
+const plain = ({ hide, field, op, value }) => ({ hide: Boolean(hide), field: String(field), op: String(op), value: String(value) });
+// What was read from storage or a file is taken for what it should be, or left out.
+const cleanConditions = read => (Array.isArray(read) ? read : []).filter(cond => cond && typeof cond === "object").map(plain);
+const cleanProfiles = read => (Array.isArray(read) ? read : [])
+  .filter(profile => profile && typeof profile.name === "string" && profile.name.trim() && profile.name.length <= 64)
+  .map(profile => ({ name: profile.name.trim(), conditions: cleanConditions(profile.conditions) }));
+let profiles = [];
+let filterSets = {};
+let filterMode = "builder";
+try { profiles = cleanProfiles(JSON.parse(localStorage.getItem(profileKey))); } catch {}
+try { filterSets = JSON.parse(localStorage.getItem(filterKey)) ?? {}; } catch {}
+try { if (localStorage.getItem("ttx-filter-mode") === "type") filterMode = "type"; } catch {}
+const filterPanels = [];
+function saveProfiles() {
+  try { localStorage.setItem(profileKey, JSON.stringify(profiles)); } catch {}
+  for (const panel of filterPanels) panel.draw();
+}
+// Profiles from a file are added: one whose name is taken by a different profile comes in beside it.
+function mergeProfiles(read) {
+  for (const profile of cleanProfiles(read)) {
+    const mine = profiles.find(other => other.name === profile.name);
+    if (!mine) profiles.push(profile);
+    else if (JSON.stringify(mine) !== JSON.stringify(profile)) profiles.push({ ...profile, name: `${profile.name} (imported)`.slice(0, 64) });
+  }
+  saveProfiles();
+}
+function download(name, data) {
+  const link = Object.assign(document.createElement("a"), {
+    href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" })),
+    download: name,
+  });
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+// The Profiles and Filters folds, the same wherever a list is filtered. `fields` is what this
+// place can filter by (filters.js), `changed` is called when what passes may have. Conditions are
+// listed in the order added; the builder and the typed line both add to that one list, and a
+// profile is added as a copy of its conditions, so a list never changes behind the viewer's back.
+function filterPanel({ key, host, fields, changed }) {
+  const el = (tag, props = {}, ...kids) => {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...kids);
+    return node;
+  };
+  let list = cleanConditions(filterSets[key]).map((cond, at) => ({ ...cond, from: String(filterSets[key][at]?.from ?? "builder") }));
+  let result = Filters.resolve(list, fields);
+  let resolvedAt = Date.now();
+  // "Within 7 days" moves with the clock: what is in effect is read again once a minute.
+  const current = () => {
+    if (Date.now() - resolvedAt > 60000) [result, resolvedAt] = [Filters.resolve(list, fields), Date.now()];
+    return result;
+  };
+  let noted = "";
+  const words = cond => `${cond.hide ? "Hide" : "Show"} ${cond.field} ${cond.op} ${cond.op === "matches" ? `/${cond.value}/` : cond.value}`;
+
+  const profileCount = el("span");
+  const profileList = el("ul", { className: "profile-list" });
+  const profileNone = el("p", { className: "meta", textContent: "None saved yet. Save a set of filters below to use it again here and wherever else there are filters." });
+  const counted = el("span");
+  const warned = el("span", { className: "warn" });
+  const status = el("p", { className: "meta" });
+  status.setAttribute("role", "status");
+  const rows = el("div", { className: "cond-rows" });
+  rows.setAttribute("role", "table");
+  rows.setAttribute("aria-label", "Conditions, in the order added");
+  const droppedCount = el("span", { className: "warn" });
+  const droppedList = el("ul", { className: "dropped-list" });
+  const droppedFold = el("details", { className: "fold", open: true }, el("summary", {}, "Not applied ", droppedCount), droppedList);
+
+  const mode = el("select", {}, el("option", { value: "show", textContent: "Show only" }), el("option", { value: "hide", textContent: "Hide" }), el("option", { value: "profile", textContent: "Add profile" }));
+  mode.setAttribute("aria-label", "Show only, hide, or add a saved profile");
+  const field = el("select");
+  const op = el("select");
+  op.setAttribute("aria-label", "How the value is compared");
+  const value = el("input", { type: "text", maxLength: 300, spellcheck: false, autocomplete: "off" });
+  value.setAttribute("aria-label", "Value");
+  const line = el("input", { type: "text", maxLength: 1000, spellcheck: false, autocomplete: "off", placeholder: `${Object.keys(fields).slice(0, 3).map(name => `${name}:…`).join(" ")}  -field: hides  profile:name` });
+  line.setAttribute("aria-label", "Conditions as field:value words; a leading minus hides, profile:name adds a profile");
+  const hints = { text: "text, or a regular expression with matches", time: "7d, 12h, or 2026-11-20..2026-11-25", number: "a number", bytes: "a size such as 10M", span: "a length of time such as 5m" };
+  const byBuilder = el("button", { type: "button", textContent: "Builder" });
+  const byLine = el("button", { type: "button", textContent: "Type" });
+  const options = (select, names, keep) => {
+    select.replaceChildren(...names.map(name => el("option", { value: name, textContent: name })));
+    if (names.includes(keep)) select.value = keep;
+  };
+  // The builder's selects follow each other: a profile needs no operator or value, and a field
+  // offers only the operators of its type.
+  function builder() {
+    const adding = mode.value === "profile";
+    options(field, adding ? profiles.map(profile => profile.name) : Object.keys(fields), field.value);
+    field.setAttribute("aria-label", adding ? "Profile to add" : "Field");
+    const type = fields[field.value]?.type;
+    options(op, adding || !type ? [] : Filters.OPS[type], op.value);
+    value.placeholder = hints[type] ?? "";
+    for (const part of [mode, field]) part.hidden = filterMode !== "builder";
+    for (const part of [op, value]) part.hidden = filterMode !== "builder" || adding;
+    line.hidden = filterMode === "builder";
+    byBuilder.setAttribute("aria-pressed", String(filterMode === "builder"));
+    byLine.setAttribute("aria-pressed", String(filterMode !== "builder"));
+  }
+  mode.onchange = field.onchange = builder;
+  for (const [control, name] of [[byBuilder, "builder"], [byLine, "type"]]) {
+    control.onclick = () => {
+      filterMode = name;
+      try { localStorage.setItem("ttx-filter-mode", name); } catch {}
+      for (const panel of filterPanels) panel.draw();
+      (name === "builder" ? value : line).focus();
+    };
+  }
+
+  function set(next, said = "") {
+    list = next;
+    filterSets[key] = list;
+    try { localStorage.setItem(filterKey, JSON.stringify(filterSets)); } catch {}
+    [result, resolvedAt] = [Filters.resolve(list, fields), Date.now()];
+    status.textContent = said;
+    draw();
+    changed();
+  }
+  const copies = profile => profile.conditions.map(cond => ({ ...cond, from: profile.name }));
+
+  const add = el("form", { className: "filter-add" }, el("span", { className: "filter-mode" }, byBuilder, byLine), mode, field, op, value, line, el("button", { className: "secondary", type: "submit", textContent: "Add" }));
+  add.setAttribute("role", "search");
+  add.onsubmit = event => {
+    event.preventDefault();
+    if (filterMode === "builder") {
+      const profile = mode.value === "profile" ? profiles.find(other => other.name === field.value) : null;
+      if (profile) return set([...list, ...copies(profile)]);
+      if (mode.value === "profile" || !value.value.trim()) return;
+      set([...list, { hide: mode.value === "hide", field: field.value, op: op.value, value: value.value.trim(), from: "builder" }]);
+      value.value = "";
+      return;
+    }
+    const read = Filters.parse(line.value, fields);
+    const unknown = [];
+    // In the order typed, since order decides what wins. A profile asked for by a name none has is left on the line.
+    const added = read.conditions.flatMap(cond => {
+      if (cond.profile === undefined) return [{ ...cond, from: "typed" }];
+      const profile = profiles.find(other => Filters.slug(other.name) === Filters.slug(cond.profile));
+      if (!profile) unknown.push(cond.profile);
+      return profile ? copies(profile) : [];
+    });
+    // What could not be read stays on the line to be put right.
+    line.value = [...unknown.map(word => `profile:${word}`), ...read.stray].join(" ");
+    set([...list, ...added],
+      [unknown.length ? `No profile is named ${unknown.join(", ")}.` : "", read.stray.length ? "Not read: write each condition as field:value." : ""].filter(Boolean).join(" "));
+  };
+
+  const name = el("input", { type: "text", maxLength: 64, autocomplete: "off", spellcheck: false, placeholder: "Name this filter set…" });
+  name.setAttribute("aria-label", "Name for a new profile");
+  const save = el("form", { className: "profile-save" }, name, el("button", { className: "secondary", type: "submit", textContent: "Save as profile" }),
+    Object.assign(button("Clear", () => set([])), { title: "Remove every condition here" }));
+  // A profile holds what is in effect and nothing else: it stands on its own, whatever it was built from.
+  save.onsubmit = event => {
+    event.preventDefault();
+    const called = name.value.trim();
+    const kept = current().kept.map(({ cond }) => plain(cond));
+    if (!called) return void (status.textContent = "Give the profile a name.");
+    if (!kept.length) return void (status.textContent = "Nothing is in effect to save.");
+    if (profiles.some(profile => profile.name === called) && !confirm(`Replace the profile “${called}”?`)) return;
+    profiles = [...profiles.filter(profile => profile.name !== called), { name: called, conditions: kept }];
+    name.value = "";
+    status.textContent = `Saved “${called}” with ${count(kept.length, "condition")}.`;
+    saveProfiles();
+  };
+
+  const profileFold = el("details", { className: "fold" }, el("summary", {}, "Profiles ", profileCount), profileNone, profileList);
+  const filterFold = el("details", { className: "fold" }, el("summary", {}, "Filters ", counted, " ", warned), add, status, rows, droppedFold, save);
+  host.append(profileFold, filterFold);
+
+  function draw() {
+    const { kept, dropped } = current();
+    builder();
+    profileCount.textContent = profiles.length ? `· ${profiles.length} saved` : "";
+    profileNone.hidden = profiles.length > 0;
+    profileList.replaceChildren(...profiles.map(profile => {
+      const more = button("⋯", () => rowMenu(more, [
+        // shortcut: the browser's own prompt, a field in place when renaming is common enough to want one.
+        ["Rename", "r", () => {
+          const next = prompt("Name for this profile", profile.name)?.trim().slice(0, 64);
+          if (!next || next === profile.name || profiles.some(other => other.name === next)) return;
+          profile.name = next;
+          saveProfiles();
+        }],
+        ["Export", "e", () => download(`ttx-profile-${Filters.slug(profile.name)}.json`, { profiles: [profile] })],
+        ["Delete", "d", () => {
+          if (!confirm(`Delete the profile “${profile.name}”? Lists it was added to keep their conditions.`)) return;
+          profiles = profiles.filter(other => other !== profile);
+          saveProfiles();
+        }],
+      ]));
+      more.setAttribute("aria-label", `More for ${profile.name}`);
+      more.setAttribute("aria-haspopup", "menu");
+      const adding = button("Add", () => set([...list, ...copies(profile)]));
+      adding.setAttribute("aria-label", `Add ${profile.name} to the filters`);
+      return el("li", {}, el("span", {}, profile.name, el("span", { className: "meta", textContent: ` · ${count(profile.conditions.length, "condition")}` })), adding, more);
+    }));
+    const lost = new Map(dropped.map(drop => [drop.at, drop]));
+    counted.textContent = list.length ? `· ${kept.length} in effect${noted ? ` · ${noted}` : ""}` : "";
+    warned.textContent = dropped.length ? `· ${dropped.length} not applied` : "";
+    rows.hidden = save.hidden = !list.length;
+    rows.replaceChildren(el("div", { className: "head" }, ...["#", "Does", "Field", "Is", "Value", "From", ""].map(text => el("span", { textContent: text }))),
+      ...list.map((cond, at) => {
+        const drop = lost.get(at + 1);
+        const remove = button("×", () => {
+          set(list.filter((_, other) => other !== at));
+          (rows.querySelectorAll("button")[Math.min(at, list.length - 1)] ?? (filterMode === "builder" ? value : line)).focus();
+        });
+        remove.setAttribute("aria-label", `Remove condition ${at + 1}: ${words(cond)}`);
+        const does = el("span", { textContent: cond.hide ? "Hide" : "Show" });
+        does.dataset.does = cond.hide ? "hide" : "show";
+        return el("div", { className: drop ? "off" : "" }, el("span", { textContent: at + 1 }), does, el("span", { textContent: cond.field }), el("span", { textContent: cond.op }),
+          el("span", { textContent: cond.op === "matches" ? `/${cond.value}/` : cond.value }),
+          el("span", { className: "from", textContent: drop ? `not applied${drop.by ? `: #${drop.by}` : ""}` : cond.from }), remove);
+      }));
+    for (const row of rows.children) row.setAttribute("role", "row");
+    droppedFold.hidden = !dropped.length;
+    droppedCount.textContent = `· ${dropped.length}`;
+    droppedList.replaceChildren(...dropped.map(({ at, cond, reason }) => el("li", {}, el("span", { textContent: at }),
+      el("span", {}, el("s", { textContent: words(cond) }), ["builder", "typed"].includes(list[at - 1]?.from) ? "" : ` (from profile ${list[at - 1]?.from})`, el("em", { textContent: reason })))));
+  }
+
+  const panel = {
+    draw,
+    pass: item => current().pass(item),
+    active: () => current().kept.length,
+    // What the place says of its own count, shown beside how many conditions are in effect.
+    note(text) {
+      if (text === noted) return;
+      noted = text;
+      draw();
+    },
+  };
+  filterPanels.push(panel);
+  draw();
+  return panel;
+}
+
 // Take in what a listing says of a session's label: a string names it, null says it has none.
 function learnLabel(key, value) {
   if (!key || value === undefined) return;
@@ -763,6 +1006,24 @@ function sessionKind(item) {
   return item.shell ?? (item.commands == null ? "—" : item.commands > 0 ? "shell" : "program");
 }
 
+// What the cabinet can filter its recorded sessions by: the columns of its table, by their
+// headings, and what the viewer has added to a session.
+let cabinetFilters = null;
+const cabinetFields = {
+  label: { type: "text", loose: true, get: item => labelOf(item.recording) ?? "" },
+  tag: { type: "text", many: true, get: item => tagsOf(item.recording).filter(tag => tag !== HIDE && tag !== HIGHLIGHT) },
+  mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "highlighted" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
+  origin: { type: "text", get: item => originOf(item) },
+  kind: { type: "text", get: item => sessionKind(item) },
+  by: { type: "text", get: item => item.by ?? "" },
+  started: { type: "time", get: item => item.created_ms },
+  ended: { type: "time", get: item => item.ended_ms },
+  took: { type: "span", get: item => item.ended_ms > item.created_ms ? item.ended_ms - item.created_ms : null },
+  cmds: { type: "number", get: item => item.commands },
+  output: { type: "bytes", get: item => item.bytes },
+  group: { type: "text", get: () => null, missing: "the groups a session belonged to are not recorded yet" },
+};
+
 // Where a session came from: the cabinet lists each day's sessions under these, in this order.
 // `ttx exec` at a terminal is kept as a `ttx shell` session is, and is listed with them.
 const origins = ["ttx shell", "ttx exec", "terminals", "no terminal"];
@@ -788,7 +1049,12 @@ function cabinetFold(className, key, open, title, note, ...body) {
 
 function renderRecordings() {
   const found = recordingFilter !== null;
-  const listed = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording) && !isWatched(item.recording));
+  const base = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording) && !isWatched(item.recording));
+  const listed = base.filter(item => cabinetFilters?.pass(item) ?? true);
+  cabinetFilters?.note(cabinetFilters.active() ? `${listed.length} of ${count(base.length, "session")}` : "");
+  const none = "No recorded session passes the filters.";
+  if (base.length && !listed.length) label("recording-status", none);
+  else if (byId("recording-status").textContent === none) label("recording-status", "");
   const { key: order, down } = sessionSort;
   const by = sessionKeys[order];
   const rows = listed.toSorted((a, b) => {
@@ -1239,9 +1505,8 @@ function loadTerminalPage(terminal) {
 }
 
 // The watched sessions' commands as one stream, newest first.
-// The viewer's rules for which loaded commands the followed sessions' list shows: a regular
-// expression, case ignored, against one thing known of a command. A command is shown when it
-// matches every "show" rule and no "hide" rule. They stay in this browser.
+// What the followed sessions' loaded commands can be filtered by. The filters apply to what is
+// loaded; they are never sent to the server.
 const ruleFields = {
   command: item => item.command ?? "",
   directory: item => item.directory ?? "",
@@ -1249,30 +1514,17 @@ const ruleFields = {
   session: item => [labelOf(item.recording), watched.find(terminal => terminal.recording === item.recording)?.title, item.recording].filter(Boolean).join("\n"),
 };
 ruleFields.any = item => ["command", "directory", "exit", "session"].map(field => ruleFields[field](item)).join("\n");
-let rules = [];
-function setRules(next) {
-  // A rule that does not compile (one kept from an older page, say) is dropped, not obeyed.
-  rules = next.flatMap(({ hide, field, pattern }) => {
-    try { return ruleFields[field] ? [{ hide: Boolean(hide), field, pattern: String(pattern), test: new RegExp(pattern, "i") }] : []; } catch { return []; }
-  });
-  try { localStorage.setItem("ttx-rules", JSON.stringify(rules.map(({ hide, field, pattern }) => ({ hide, field, pattern })))); } catch {}
-  byId("rules").replaceChildren(...rules.map((rule, at) => {
-    const chip = button(`${rule.hide ? "Hide" : "Show"} ${rule.field} /${rule.pattern}/ ×`, () => setRules(rules.filter((_, other) => other !== at)));
-    chip.dataset.hide = rule.hide;
-    chip.setAttribute("aria-label", `Remove the rule: ${rule.hide ? "hide" : "show only"} ${rule.field} matching ${rule.pattern}`);
-    const item = document.createElement("li");
-    item.append(chip);
-    return item;
-  }));
-  // What a rule now hides is folded away with it; what still shows stays as it was.
-  const kept = new Set(tapeRows().map(invocation));
-  for (const row of byId("terminal-commands").children) {
-    if (!kept.has(row.dataset.invocation)) row.querySelector(".command-fold")?.removeAttribute("open");
-  }
-  tapeSnapshot = "";
-  renderTape();
-}
-const passes = item => rules.every(rule => rule.test.test(ruleFields[rule.field](item)) !== rule.hide);
+let tapeFilters = null;
+const tapeFields = {
+  command: { type: "text", loose: true, get: ruleFields.command },
+  directory: { type: "text", loose: true, get: ruleFields.directory },
+  exit: { type: "text", get: ruleFields.exit },
+  session: { type: "text", loose: true, get: ruleFields.session },
+  any: { type: "text", loose: true, get: ruleFields.any },
+  started: { type: "time", get: item => item.started_ms },
+  took: { type: "span", get: item => item.ended_ms == null ? null : item.ended_ms - item.started_ms },
+};
+const passes = item => tapeFilters?.pass(item) ?? true;
 
 // The loaded commands of the followed sessions, newest first; `all` leaves the viewer's rules aside.
 function tapeRows(all = false) {
@@ -1295,11 +1547,11 @@ function renderTape() {
   if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
   tapeSnapshot = snapshot;
   byId("older-terminal").hidden = !watched.some(({ page }) => page?.more());
-  const loaded = rules.length ? tapeRows(true).length : rows.length;
-  label("rule-status", rules.length ? `${rows.length} of ${count(loaded, "loaded command")} shown` : "");
+  const loaded = tapeFilters?.active() ? tapeRows(true).length : rows.length;
+  tapeFilters?.note(tapeFilters.active() ? `${rows.length} of ${count(loaded, "loaded command")}` : "");
   label("terminal-history-status", watched.map(({ page }) => page?.note).find(Boolean)
     ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? ""
-      : loaded ? "No loaded command passes the rules. Load older commands, or change the rules." : "No indexed commands found."));
+      : loaded ? "No loaded command passes the filters. Load older commands, or change the filters." : "No indexed commands found."));
 }
 
 function updateFollowing() {
@@ -2791,24 +3043,20 @@ byId("tag-form").addEventListener("submit", event => {
 byId("mark-highlight").onclick = () => metaId && mark(metaId, HIGHLIGHT);
 byId("mark-hide").onclick = () => metaId && mark(metaId, HIDE);
 
-byId("tags-export").onclick = () => {
-  const link = Object.assign(document.createElement("a"), {
-    href: URL.createObjectURL(new Blob([JSON.stringify({ tags: Object.fromEntries(tags) }, null, 2)], { type: "application/json" })),
-    download: "ttx-tags.json",
-  });
-  link.click();
-  URL.revokeObjectURL(link.href);
-};
+byId("tags-export").onclick = () => download("ttx-browser-data.json", { tags: Object.fromEntries(tags), profiles });
 byId("tags-import").onclick = () => byId("tags-file").click();
 byId("tags-file").onchange = async event => {
   const [file] = event.target.files;
   event.target.value = "";
   if (!file) return;
   try {
-    mergeTags(JSON.parse(await file.text()).tags);
+    const read = JSON.parse(await file.text());
+    if (!read?.tags && !read?.profiles) throw new Error("neither");
+    if (read.tags) mergeTags(read.tags);
+    if (read.profiles) mergeProfiles(read.profiles);
     label("tag-status", "Imported.");
   } catch {
-    label("tag-status", "That file is not a ttx tags export.");
+    label("tag-status", "That file is not a ttx export.");
   }
 };
 
@@ -2865,15 +3113,25 @@ byId("recording-search").addEventListener("submit", event => {
   findSessions(query || span ? { query, span, since, before } : null);
 });
 for (const head of byId("session-cols").children) head.addEventListener("click", () => sortSessions(head.dataset.sort));
-byId("rule-form").addEventListener("submit", event => {
-  event.preventDefault();
-  const pattern = byId("rule-pattern").value;
-  if (!pattern) return;
-  try { new RegExp(pattern, "i"); } catch (error) { return label("rule-status", `Not a regular expression: ${error.message}`); }
-  byId("rule-pattern").value = "";
-  setRules([...rules, { hide: byId("rule-mode").value === "hide", field: byId("rule-field").value, pattern }]);
+// The rules an earlier build kept for the followed sessions' commands become their filters.
+try {
+  const old = JSON.parse(localStorage.getItem("ttx-rules"));
+  if (Array.isArray(old) && !filterSets.tape) filterSets.tape = old.map(({ hide, field, pattern }) => ({ hide: Boolean(hide), field: String(field), op: "matches", value: String(pattern), from: "builder" }));
+  localStorage.removeItem("ttx-rules");
+} catch {}
+cabinetFilters = filterPanel({ key: "cabinet", host: byId("cabinet-filters"), fields: cabinetFields, changed: renderRecordings });
+tapeFilters = filterPanel({
+  key: "tape", host: byId("tape-filters"), fields: tapeFields,
+  changed() {
+    // What a filter now hides is folded away with it; what still shows stays as it was.
+    const kept = new Set(tapeRows().map(invocation));
+    for (const row of byId("terminal-commands").children) {
+      if (!kept.has(row.dataset.invocation)) row.querySelector(".command-fold")?.removeAttribute("open");
+    }
+    tapeSnapshot = "";
+    renderTape();
+  },
 });
-try { setRules(JSON.parse(localStorage.getItem("ttx-rules")) ?? []); } catch {}
 byId("replay-pin").addEventListener("click", () => setReplay({ pinned: !replayDock.pinned, open: true }));
 byId("replay-hide").addEventListener("click", () => setReplay({ open: false }));
 byId("replay-toggle").addEventListener("click", () => {

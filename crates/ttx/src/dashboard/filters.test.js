@@ -113,14 +113,13 @@ test("text is compared without regard to case or to how words are divided", () =
   assert.equal(run(show("origin", "contains", "ttx")).pass(shell), true);
 });
 
-test("a typed line becomes conditions, profile names and what was not understood", () => {
-  const read = parse(String.raw`origin:ttx-shell -label:/^scratch \d/ tag:"two words" started:7d started:2026-11-20.. cmds:>5 size:<10M label:=exact origin:~exec profile:release-work loose words`, fields);
+test("a typed line becomes conditions and profile names in the order typed, and what was not understood", () => {
+  const read = parse(String.raw`origin:ttx-shell -label:/^scratch \d/ tag:"two words" started:7d started:2026-11-20.. cmds:>5 size:<10M label:=exact profile:release-work origin:~exec loose words`, fields);
   assert.deepEqual(read.conditions, [
     show("origin", "is", "ttx-shell"), hide("label", "matches", String.raw`^scratch \d`), show("tag", "is", "two words"),
     show("started", "within", "7d"), show("started", "between", "2026-11-20.."), show("cmds", "over", "5"), show("size", "under", "10M"),
-    show("label", "is", "exact"), show("origin", "contains", "exec"),
+    show("label", "is", "exact"), { profile: "release-work" }, show("origin", "contains", "exec"),
   ]);
-  assert.deepEqual(read.profiles, ["release-work"]);
   assert.deepEqual(read.stray, ["loose", "words"]);
 });
 
@@ -139,7 +138,7 @@ for (const cond of [
   show("started", "within", "7d"), show("started", "between", "2026-11-20..2026-11-25"), show("cmds", "is", "0"), show("cmds", "over", "5"), hide("size", "under", "10M"),
 ]) {
   test(`a condition typed as ${format(cond, fields)} reads back as itself`, () => {
-    assert.deepEqual(parse(format(cond, fields), fields), { conditions: [cond], profiles: [], stray: [] });
+    assert.deepEqual(parse(format(cond, fields), fields), { conditions: [cond], stray: [] });
   });
 }
 
