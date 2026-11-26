@@ -97,8 +97,8 @@ fn a_holders_request_is_plain_text_and_only_for_a_key_that_allows_requests() {
                 "request",
                 "--session",
                 SESSION,
-                "--bits",
-                "x",
+                "--allow",
+                "run",
                 reason,
             ],
         )
@@ -182,7 +182,10 @@ fn a_line_or_keys_are_refused_before_they_could_be_typed_wrong_or_without_a_cred
     assert!(why.contains("usage: ttx send --raw"), "{why}");
     let why = refused(&send_as("--line", &["build", "make"], false));
     assert!(why.contains("needs TTX_TOKEN, or a service key"), "{why}");
-    // Keys take a token's w bit: a service key types lines only.
+    // Keys take a token allowing input: a service key types lines only.
     let why = refused(&send_as("--raw", &["build", "q"], true));
-    assert!(why.contains("send --raw needs TTX_TOKEN"), "{why}");
+    assert!(
+        why.contains("send --raw needs a TTX_TOKEN allowing input"),
+        "{why}"
+    );
 }

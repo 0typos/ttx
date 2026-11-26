@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use ttx_api::caps;
 use ttx_api::v1::RevokeGrantRequest;
 use ttx_frame::queue::{Reply, Submit};
 use ttx_frame::v1::{self, frame::Body};
@@ -49,7 +50,7 @@ struct Running {
 }
 
 /// `ttx shell --agent [--token NAME]`. With a name, the agent terminal is
-/// granted `x` for its agent at creation: this command, typed at a human's
+/// granted read and run for its agent at creation: this command, typed at a human's
 /// `ttx shell`, is attested as a token's issue is, and the token goes to a
 /// file only this user reads (never the terminal, where it would be
 /// recorded), removed when the terminal ends.
@@ -675,7 +676,12 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("write {}", path.display()))?;
-    let g = match crate::grant::issue(name.to_owned(), "x".into(), 24 * 3600, std::process::id()) {
+    let g = match crate::grant::issue(
+        name.to_owned(),
+        caps::DEFAULT.into(),
+        24 * 3600,
+        std::process::id(),
+    ) {
         Ok(g) => g,
         Err(e) => {
             let _ = std::fs::remove_file(&path);
@@ -688,8 +694,9 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     }
     let _ = writeln!(
         io::stderr().lock(),
-        "ttx: {} may run commands here: export TTX_TOKEN=$(cat {})",
+        "ttx: {} may {} here: export TTX_TOKEN=$(cat {})",
         g.principal,
+        caps::words(&g.bits),
         path.display()
     );
     Ok((path, g.id))

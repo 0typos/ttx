@@ -137,6 +137,47 @@ fn listed_grant(daemon: &common::Daemon, name: &str) -> Grant {
         })
 }
 
+/// A narrowed token that names nothing gets as much of read+run as its parent allows.
+#[test]
+fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default() {
+    for (parent, want) in [("x", "x"), ("lrwx", "rx"), ("lr", "r")] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let daemon = common::daemon_for(tmp.path(), "parent", 3600, parent);
+        let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .args(["token", "issue", "--from-env", "child"])
+            .env("TTX_SOCKET", &daemon.socket)
+            .env("TTX_TOKEN", &daemon.token)
+            .env_remove("TTX_KEY_FILE")
+            .env_remove("TTX_KEY")
+            .output()
+            .expect("run ttx token issue");
+        assert!(
+            out.status.success(),
+            "parent {parent}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            listed_grant(&daemon, "parent/child").bits,
+            want,
+            "parent {parent}"
+        );
+    }
+    // A parent with none of the default refuses, naming what it allows.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let daemon = common::daemon_for(tmp.path(), "parent", 3600, "w");
+    let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .args(["token", "issue", "--from-env", "child"])
+        .env("TTX_SOCKET", &daemon.socket)
+        .env("TTX_TOKEN", &daemon.token)
+        .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_KEY")
+        .output()
+        .expect("run ttx token issue");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("only what the token allows (input)"), "{err}");
+}
+
 #[test]
 #[ignore = "uses mapped root in an isolated user and PID namespace to issue grants"]
 fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
@@ -233,7 +274,7 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     let issued = listed_grant(&daemon, "proxy-lifetime");
     assert!(!issued.revoked);
     assert_eq!(issued.proxy_pid, child.0.id());
-    assert_eq!(issued.bits, "x");
+    assert_eq!(issued.bits, "rx");
     let lifetime = Duration::from_secs(86_400).as_nanos();
     assert!(
         (before + lifetime..=now_ns() + lifetime).contains(&u128::from(issued.expires_unix_ns))

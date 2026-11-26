@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::Read;
 
 use tokio::sync::watch;
+use ttx_api::caps;
 use ttx_id::Id;
 
 /// Bits a grant may hold in canonical order. The proxy queue enforces
@@ -333,7 +334,7 @@ impl Grants {
             return Err("a token name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
         }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
-            return Err(format!("bits are some of {BITS:?}"));
+            return Err("a token allows some of read, read:live, run and input".into());
         }
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
             return Err(format!("a token lives 1 s to {MAX_TTL_SECS} s"));
@@ -397,22 +398,25 @@ impl Grants {
         caller: Proxy,
         uid: u32,
         now_unix_ns: u64,
-    ) -> Result<&Grant, &'static str> {
+    ) -> Result<&Grant, String> {
         let g = self.by_hash.get(&hash(token)).ok_or("no such token")?;
         if g.revoked {
-            return Err("the token was revoked");
+            return Err("the token was revoked".into());
         }
         if now_unix_ns >= g.expires_unix_ns {
-            return Err("the token has expired");
+            return Err("the token has expired".into());
         }
         if uid != g.owner_uid {
-            return Err("the token is another user's");
+            return Err("the token is another user's".into());
         }
         if !g.any_proxy && g.proxy != caller {
-            return Err("the token is for another terminal");
+            return Err("the token is for another terminal".into());
         }
         if !g.bits.contains(bit) {
-            return Err("the token does not hold that bit");
+            return Err(format!(
+                "the token does not allow {}",
+                caps::word(bit).unwrap_or("that")
+            ));
         }
         Ok(g)
     }
@@ -435,7 +439,11 @@ impl Grants {
             return Err(format!("tokens narrow at most {MAX_DEPTH} deep"));
         }
         if bits.is_empty() || !bits.chars().all(|b| parent.bits.contains(b)) {
-            return Err(format!("only bits the token holds ({})", parent.bits));
+            return Err(format!(
+                "{} ({})",
+                caps::OUTSIDE_PARENT,
+                caps::words(&parent.bits)
+            ));
         }
         let left = (parent.expires_unix_ns - now_unix_ns) / 1_000_000_000;
         let ttl = ttl_secs.min(u32::try_from(left).unwrap_or(u32::MAX));
@@ -515,7 +523,7 @@ impl Grants {
     ) -> Result<(Proxy, Lock), String> {
         let g = self.usable(token, uid, now_unix_ns)?;
         if !g.bits.contains('x') && !g.bits.contains('w') {
-            return Err("a lock needs a token holding x or w".into());
+            return Err("a lock needs a token allowing run or input".into());
         }
         if g.any_proxy {
             return Err("a test token names no terminal to lock".into());
@@ -826,29 +834,29 @@ mod tests {
         let other = Proxy { pid: 43, start: 7 };
         assert_eq!(
             ok(&g, other, 1000, 'x', NOW),
-            Err("the token is for another terminal")
+            Err("the token is for another terminal".into())
         );
         // The same pid, reused by a later process.
         let reused = Proxy { pid: 42, start: 8 };
         assert_eq!(
             ok(&g, reused, 1000, 'x', NOW),
-            Err("the token is for another terminal")
+            Err("the token is for another terminal".into())
         );
         assert_eq!(
             ok(&g, P, 1001, 'x', NOW),
-            Err("the token is another user's")
+            Err("the token is another user's".into())
         );
         assert_eq!(
             ok(&g, P, 1000, 'w', NOW),
-            Err("the token does not hold that bit")
+            Err("the token does not allow input".into())
         );
         assert_eq!(
-            g.check("nope", 'x', P, 1000, NOW).err(),
+            g.check("nope", 'x', P, 1000, NOW).err().as_deref(),
             Some("no such token")
         );
         assert_eq!(
             ok(&g, P, 1000, 'x', grant.expires_unix_ns),
-            Err("the token has expired")
+            Err("the token has expired".into())
         );
     }
 
@@ -859,7 +867,7 @@ mod tests {
         assert_eq!(g.revoke(grant.id, 1001).err(), Some("not your token"));
         assert!(g.revoke(grant.id, 1000).expect("revoke").revoked);
         assert_eq!(
-            g.check(&token, 'x', P, 1000, NOW).err(),
+            g.check(&token, 'x', P, 1000, NOW).err().as_deref(),
             Some("the token was revoked")
         );
         let (other, _) = issue(&mut g, "b", "x").expect("issue");
@@ -1045,6 +1053,15 @@ mod tests {
             g.attenuate(&token, 1000, "t", "w", 30, NOW).is_err(),
             "a bit it lacks"
         );
+        assert!(
+            g.attenuate(&token, 1000, "all", "", 30, NOW).is_err(),
+            "nothing named is refused, never the parent's all"
+        );
+        let (_, wide) = issue(&mut g, "wide", "lrwx").expect("issue");
+        let (child, _) = g
+            .attenuate(&wide, 1000, "c", caps::DEFAULT, 30, NOW)
+            .expect("the default");
+        assert_eq!(child.bits, "rx", "no read:live or input unless named");
         let (child, ct) = g
             .attenuate(&token, 1000, "tests", "x", 9_999, NOW)
             .expect("narrow");

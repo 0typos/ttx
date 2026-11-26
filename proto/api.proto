@@ -137,7 +137,8 @@ service Ttxd {
   rpc RelaySubmit(RelaySubmitRequest) returns (RelaySubmitReply);
   // A holder asks the owner for one exchange outside the key's scope
   // (keys created with --may-request); the owner approves or denies it by
-  // hand. An approval is for one exchange on one session with those bits.
+  // hand. An approval is for one exchange on one session with those bits or
+  // some of them (the narrowest approval that covers an exchange is used).
   rpc RequestKeyAccess(KeyAccessRequest) returns (KeyRequestInfo);
   rpc ListKeyRequests(ListKeyRequestsRequest) returns (ListKeyRequestsReply);
   rpc DecideKeyRequest(DecideKeyRequestRequest) returns (KeyRequestInfo);
@@ -152,7 +153,7 @@ service Ttxd {
 }
 
 // One entry of a key's scope: a session by id, or a group by name, and the
-// bits (some of `rx`) it gives there.
+// bits (some of `lrx`) it gives there.
 message KeyScope {
   bytes session = 1;
   string group = 2;
@@ -255,6 +256,8 @@ message KeyUse {
   // `/proc/<pid>/exe`, not the name a process gives itself.
   string exe = 4;
   bytes session = 5;
+  // The bits the exchange gave; empty in uses recorded before it held them
+  // (all the key gave there).
   string bits = 6;
 }
 
@@ -280,7 +283,7 @@ message KeyInfo {
   repeated bytes barred = 15;
   uint64 revoked_unix_ns = 16;
   // The bits the key was made with, for entries that name none; empty for a
-  // key made before they were kept (`x`).
+  // key made before they were kept (`x`), which the store's format 1 fills in.
   string bits = 17;
   // In a create or add reply only, never stored: the running sessions its
   // groups take in (a dry run) or took in just now, which agent-owned
@@ -291,7 +294,8 @@ message KeyInfo {
 message ExchangeKeyRequest {
   string key = 1;
   bytes session = 2;
-  // Some of `rx`; empty for all the key gives on that session.
+  // Some of `lrx`, the grant's bits as they are; empty for all the key gives
+  // on that session.
   string bits = 3;
 }
 
@@ -367,6 +371,10 @@ message ListSessionGroupsReply {
 message KeysFile {
   repeated StoredKey keys = 1;
   repeated KeyRequestInfo requests = 2;
+  // 0 (absent): written while a key's `r` gave history and live output, read
+  // as `lr` on load; 1: every key, scope, use and request holds its letters
+  // as given (`l` read:live, `r` read, `x` run).
+  uint32 format = 3;
 }
 
 message StoredKey {

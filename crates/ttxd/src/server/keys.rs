@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::keys::{Keys, NewKey, Session, id_of};
+use ttx_api::caps;
 use ttx_api::v1::{
     AddSessionGroupReply, AddSessionGroupRequest, AddToKeyRequest, CreateKeyReply,
     CreateKeyRequest, DecideKeyRequestRequest, ExchangeKeyRequest, ExtendKeyRequest, GroupMember,
@@ -164,14 +165,12 @@ fn exchange_or_reuse(
     if ttl == 0 {
         return Err(Status::permission_denied("the key ends within the second"));
     }
-    // `r` is history and live output alike for a key's holder.
-    let grant_bits = ex.bits.replace('r', "lr");
     let link = crate::grants::KeyLink {
         key: ex.key,
         session: session.id,
     };
     let (grant, token) = grants
-        .issue_for_key(owner, &ex.name, &grant_bits, ttl, proxy, uid, link, now)
+        .issue_for_key(owner, &ex.name, &ex.bits, ttl, proxy, uid, link, now)
         .map_err(Status::resource_exhausted)?;
     if let Err(why) = keys.exchanged(&ex, used, now) {
         grants.forget(grant.id);
@@ -465,7 +464,10 @@ impl Service {
                             .filter(|(s, _)| s == id)
                             .map(|(_, b)| b.as_str())
                             .collect();
-                        "rx".chars().filter(|b| given.contains(*b)).collect()
+                        caps::KEY_ALLOWS
+                            .chars()
+                            .filter(|b| given.contains(*b))
+                            .collect()
                     });
                 let terminal = live
                     .as_ref()
@@ -551,7 +553,7 @@ impl Service {
         let (uid, peer) = (caller(&request)?, peer_handle(&request));
         let req = request.into_inner();
         let bits = if req.bits.is_empty() {
-            "x".into()
+            caps::KEY_DEFAULT.into()
         } else {
             req.bits.clone()
         };
@@ -819,7 +821,8 @@ impl Service {
             pid,
             exe: exe.clone(),
             session: id.to_bytes().to_vec(),
-            bits: bits.to_owned(),
+            // `Keys::exchanged` records the bits the exchange gave.
+            bits: String::new(),
         };
         // Keys held from the decision to the grant, so a revocation is
         // wholly before this or wholly after.
@@ -845,7 +848,7 @@ impl Service {
                      {} on session {id}, proxy {}{}",
                     ex.name,
                     out.grant.id,
-                    ex.bits,
+                    caps::words(&ex.bits),
                     proxy.pid,
                     ex.approval
                         .map_or_else(String::new, |a| format!(", by approval {a}"))
@@ -956,7 +959,7 @@ impl Service {
                 "request {} on key {} (uid {owner}) by uid {uid}: {} on session {id}",
                 id_of(&r.id),
                 r.key_name,
-                r.bits
+                caps::words(&r.bits)
             ),
         );
         Ok(Response::new(self.shown_request(r)))
@@ -1002,7 +1005,7 @@ impl Service {
                 r.key_name,
                 r.owner_uid,
                 r.state,
-                r.bits,
+                caps::words(&r.bits),
                 id_of(&r.session)
             ),
         );
@@ -1174,12 +1177,12 @@ fn scope_text(key: &KeyInfo) -> String {
     let sessions: Vec<String> = key
         .sessions
         .iter()
-        .map(|s| format!("{}:{}", id_of(&s.id), s.bits))
+        .map(|s| format!("{}:{}", id_of(&s.id), caps::words(&s.bits)))
         .collect();
     let groups: Vec<String> = key
         .groups
         .iter()
-        .map(|g| format!("{}:{}", g.group, g.bits))
+        .map(|g| format!("{}:{}", g.group, caps::words(&g.bits)))
         .collect();
     format!(
         "sessions [{}], groups [{}]{}, until {}",
@@ -1519,7 +1522,7 @@ mod tests {
             groups: Vec::new(),
         };
         let (_, secret) = keys
-            .create(new_key(owner, "ci", session.id, "rx", false), NOW)
+            .create(new_key(owner, "ci", session.id, "lrx", false), NOW)
             .expect("create");
         let mut exchanged = 0;
         let mut first = None;
@@ -1542,7 +1545,7 @@ mod tests {
         }
         // Twenty lines over twenty minutes: one grant, the key's places untouched.
         assert_eq!(exchanged, 1);
-        // A watch is its own kind (r), and given again too.
+        // A watch (`attach --view`, l) is its own kind, and given again too.
         for _ in 0..3 {
             exchange_or_reuse(
                 &mut keys,
@@ -1551,7 +1554,7 @@ mod tests {
                 holder,
                 &session,
                 proxy,
-                "r",
+                "l",
                 KeyUse::default(),
                 NOW,
             )

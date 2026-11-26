@@ -23,6 +23,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
+use ttx_api::caps;
 use ttx_api::proxy::{COMMIT_RECORDING_ID, RECORDING_ID};
 use ttx_api::v1::ttxd_server::{Ttxd, TtxdServer};
 use ttx_api::v1::{
@@ -1628,7 +1629,12 @@ impl Ttxd for Service {
             uid,
             &format!(
                 "token {} issued: {} holds {} on proxy {} for {} s, by {}",
-                g.id, g.principal, g.bits, g.proxy.pid, req.ttl_secs, g.issuer
+                g.id,
+                g.principal,
+                caps::words(&g.bits),
+                g.proxy.pid,
+                req.ttl_secs,
+                g.issuer
             ),
         );
         let mut reply = to_api(&g);
@@ -1680,7 +1686,7 @@ impl Ttxd for Service {
                 g.id,
                 g.parent.map_or_else(String::new, |p| p.to_string()),
                 g.principal,
-                g.bits,
+                caps::words(&g.bits),
                 g.proxy.pid,
                 g.expires_unix_ns
             ),
@@ -2743,7 +2749,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         require_root(
             uid,
-            "typing through the daemon is root's; in a ttx shell use `ttx send --raw SESSION KEYS` with a w token",
+            "typing through the daemon is root's; in a ttx shell use `ttx send --raw SESSION KEYS` with a token allowing input",
         )?;
         let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {
@@ -3949,7 +3955,7 @@ fn granted_proxy(
         let message = if bit == 'l' {
             "the token does not allow live observation"
         } else {
-            "the token does not identify readable history"
+            "the token does not allow read"
         };
         return Err(Status::permission_denied(message));
     }
@@ -4670,7 +4676,7 @@ mod tests {
         );
         assert_eq!(
             read_grant(&grants, &observer, uid).unwrap_err().message(),
-            "the token does not identify readable history"
+            "the token does not allow read"
         );
         let (_, write_only) = issue("x", proxy);
         assert!(read_grant(&grants, &write_only, uid).is_err());

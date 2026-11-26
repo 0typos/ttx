@@ -67,7 +67,8 @@ fn main() -> anyhow::Result<()> {
         .position(|a| a == "--ttl")
         .and_then(|i| args.get(i + 1))
         .map_or(Ok(3600), |t| t.parse())?;
-    // `--bits BITS`: the test grant's bits (default rx).
+    // `--bits BITS`: the test grant's bits in the wire letters (default rx),
+    // deliberately: this harness drives the daemon below the CLI's words.
     let bits = args
         .iter()
         .position(|a| a == "--bits")

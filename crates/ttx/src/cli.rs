@@ -787,7 +787,7 @@ mod tests {
             "create",
             "ci",
             "--session",
-            "build:rx",
+            "build:read+run",
             "--group",
             "prod",
             "--follow",
@@ -809,20 +809,30 @@ mod tests {
                 a.scope.session.as_slice(),
                 a.scope.group.as_slice()
             ),
-            ("ci", &["build:rx".to_owned()][..], &["prod".to_owned()][..])
+            (
+                "ci",
+                &["build:read+run".to_owned()][..],
+                &["prod".to_owned()][..]
+            )
         );
         assert!(a.follow && a.may_request);
         assert_eq!(
-            (a.expires, a.holder_uid, a.bits.as_str()),
-            (30 * 86_400, Some(998), "x")
+            (
+                a.expires,
+                a.holder_uid,
+                a.allow.as_deref(),
+                a.bits.as_deref()
+            ),
+            (30 * 86_400, Some(998), None, None),
+            "nothing named: caps::named applies the key default, read and run, when sent"
         );
         let cli = parse(&[
             "key",
             "request",
             "--session",
             "abc",
-            "--bits",
-            "x",
+            "--allow",
+            "run",
             "deploy",
             "v2",
         ]);
@@ -837,9 +847,57 @@ mod tests {
         );
         let cli = parse(&["key", "add", "ci", "--session", "build"]);
         assert!(
-            matches!(&cli.command, Command::Key { command: key::Key::Add { bits, .. } } if bits.is_empty()),
-            "no bits: the key's own: {cli:?}"
+            matches!(
+                &cli.command,
+                Command::Key {
+                    command: key::Key::Add {
+                        allow: None,
+                        bits: None,
+                        ..
+                    }
+                }
+            ),
+            "nothing named: the key's own: {cli:?}"
         );
+        // A key gives read:live by name, as `ttx attach --view` needs.
+        let cli = parse(&[
+            "key",
+            "create",
+            "ci",
+            "--session",
+            "b",
+            "--allow",
+            "read:live,run",
+        ]);
+        assert!(
+            matches!(&cli.command, Command::Key { command: key::Key::Create(a) } if a.allow.as_deref() == Some("lx")),
+            "{cli:?}"
+        );
+        for line in [
+            &["key", "add", "ci", "--allow", "read:live"][..],
+            &[
+                "key",
+                "request",
+                "--session",
+                "s",
+                "--allow",
+                "read:live",
+                "watch",
+            ],
+        ] {
+            let cli = parse(line);
+            let allow = match &cli.command {
+                Command::Key {
+                    command: key::Key::Add { allow, .. } | key::Key::Request { allow, .. },
+                } => allow.as_deref(),
+                _ => None,
+            };
+            assert_eq!(allow, Some("l"), "{line:?}");
+        }
+        for sub in ["create", "add", "request"] {
+            let shown = help(&["key", sub, "--help"]);
+            assert!(shown.contains("read:live"), "{sub}: {shown}");
+        }
         let cli = parse(&["shell", "--group", "prod", "--group", "ci.1", "--", "make"]);
         assert!(
             matches!(&cli.command, Command::Shell { group, command, .. } if group == &["prod", "ci.1"] && command == &["make"]),
@@ -991,6 +1049,54 @@ mod tests {
             let args = std::iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
+    }
+
+    #[test]
+    fn capabilities_are_allowed_in_words_and_the_letters_still_parse() {
+        let issued = |line: &[&str]| match parse(line).command {
+            Command::Token {
+                command: Token::Issue(a),
+            } => (a.allow, a.bits),
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(
+            issued(&["token", "issue", "--allow", "read,run", "ci"]),
+            (Some("rx".into()), None)
+        );
+        assert_eq!(
+            issued(&["token", "issue", "--allow", "read:live,input", "ci"]),
+            (Some("lw".into()), None)
+        );
+        assert_eq!(
+            issued(&["token", "issue", "--bits", "x", "ci"]),
+            (None, Some("x".into()))
+        );
+        assert_eq!(issued(&["token", "issue", "ci"]), (None, None));
+        for line in [
+            &["token", "issue", "--allow", "run", "--bits", "x", "ci"][..],
+            &["token", "issue", "--allow", "x", "ci"],
+            &["token", "issue", "--allow", "read:since-issue", "ci"],
+            &["key", "request", "--session", "abc", "deploy"],
+            &[
+                "key",
+                "create",
+                "ci",
+                "--session",
+                "b",
+                "--allow",
+                "run",
+                "--bits",
+                "x",
+            ],
+        ] {
+            let args = std::iter::once("ttx").chain(line.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
+        }
+        let shown = help(&["token", "issue", "--help"]);
+        assert!(
+            shown.contains("--allow") && !shown.contains("--bits"),
+            "{shown}"
+        );
     }
 
     #[test]

@@ -47,9 +47,11 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         return attach_observed(id);
     }
     // A key, where configured, before a token: it is what the holder was given.
+    // The view follows live output from now on and replays no history: read:live
+    // alone, which the daemon's refusal names when the key lacks it.
     if view
         && !own
-        && let Some((id, token)) = crate::key::exchange(&id.to_string(), "r")?
+        && let Some((id, token)) = crate::key::exchange(&id.to_string(), "l")?
     {
         return attach_granted(id, token);
     }
@@ -61,7 +63,7 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     let mut segments_at_start = segments(&dir);
     let Some(segment) = segments_at_start.pop() else {
         anyhow::bail!(
-            "no local recording {id} in {}; managed live observation requires an l token",
+            "no local recording {id} in {}; managed live observation requires a token allowing read:live",
             dir.display()
         );
     };

@@ -9,16 +9,18 @@
 //! covers sessions that join later, but only those an agent owns or that
 //! joined by their owner's hand (or root's): a script that starts a
 //! `ttx shell --group` cannot widen a key. A program running as the owner
-//! can start a `ttx shell --agent --group`, which is covered for `r` only
-//! (never the group's `x`): the key reads what such a program runs, and
-//! that does not rest on the proxy refusing lines.
+//! can start a `ttx shell --agent --group`, which is covered for the group's
+//! `r` and `l` only (never its `x`): the key reads what such a program runs,
+//! history and live output as the group names them, and that does not rest
+//! on the proxy refusing lines.
 //! A join is kept under the uid whose session it is: a proxy of another
 //! user's that claims the same id joins nothing of the owner's.
 //!
 //! Kept in one root-only file in the store (hashes only), across reboots,
 //! with revoked keys as records. A change that cannot be written is
 //! refused, except a revocation or a bar, which hold in memory regardless;
-//! a file that cannot be read loads no keys and is never overwritten.
+//! a file that cannot be read loads no keys and is never overwritten. A file
+//! from before keys held `l` is read with each `r` as `lr`, and written back.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -29,9 +31,13 @@ use ttx_api::v1::{KeyInfo, KeyRequestInfo, KeyScope, KeySession, KeyUse, KeysFil
 use ttx_frame::Message;
 use ttx_id::Id;
 
-/// The bits a key may give: history and live output (`r`), and submission
-/// (`x`). Never raw input.
-const BITS: &str = "rx";
+/// The bits a key may give, in their stored order: live output (`l`,
+/// read:live), history (`r`, read) and submission (`x`, run). Never raw input.
+const BITS: &str = ttx_api::caps::KEY_ALLOWS;
+/// The refusal of anything else, in the words a person types.
+const ONLY: &str = "a key gives read, read:live and run, never input";
+/// [`KeysFile::format`] as written now; below it, a key's `r` meant `lr`.
+const FORMAT: u32 = 1;
 /// The longest a key lives.
 const MAX_TTL_SECS: u64 = 366 * 86_400;
 /// Live keys per owner, and records (live, revoked or expired) kept per
@@ -92,7 +98,7 @@ pub struct Exchange {
     pub name: String,
     pub owner: u32,
     pub holder: u32,
-    /// Some of `rx`, in that order.
+    /// Some of `lrx`, in that order: the grant's bits as they are.
     pub bits: String,
     /// The approval this exchange uses up, when the scope alone does not cover it.
     pub approval: Option<Id>,
@@ -130,8 +136,18 @@ impl Keys {
     /// writes, when it cannot be read.
     pub fn load(path: PathBuf) -> Keys {
         let mut k = Keys::default();
+        let mut legacy = false;
         match std::fs::read(&path) {
             Ok(bytes) => match KeysFile::decode(bytes.as_slice()) {
+                // A newer ttxd's bits may mean more than this one reads.
+                Ok(f) if f.format > FORMAT => {
+                    eprintln!(
+                        "ttxd: keys in {} are format {}, newer than {FORMAT}; none load",
+                        path.display(),
+                        f.format
+                    );
+                    k.unread = true;
+                }
                 Ok(f) => {
                     k.keys = f
                         .keys
@@ -139,6 +155,9 @@ impl Keys {
                         .filter_map(|s| Some((s.hash, s.key?)))
                         .collect();
                     k.requests = f.requests;
+                    // An older ttxd drops `format` when it writes: a downgrade
+                    // and upgrade migrate again (docs/operator.md says so).
+                    legacy = f.format < FORMAT;
                 }
                 Err(e) => {
                     eprintln!("ttxd: keys in {}: {e}; none load", path.display());
@@ -152,6 +171,13 @@ impl Keys {
             }
         }
         k.path = Some(path);
+        if legacy {
+            k.read_legacy();
+            // Unwritten, it is migrated again from the same file next load.
+            if let Err(e) = k.save() {
+                eprintln!("ttxd: {e}");
+            }
+        }
         k
     }
 
@@ -177,6 +203,7 @@ impl Keys {
                 })
                 .collect(),
             requests: self.requests.clone(),
+            format: FORMAT,
         };
         if let Err(e) = write_atomically(path, &file.encode_to_vec()) {
             self.dirty = true;
@@ -188,6 +215,27 @@ impl Keys {
         self.uses_dirty = false;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Keys and requests written before keys held `l`, whose `r` gave history
+    /// and live output: each `r` is `lr`, so no key loses what it gave, and a
+    /// key with no bits of its own gets the `x` it gave then.
+    fn read_legacy(&mut self) {
+        let lr = |bits: &mut String| {
+            if bits.contains('r') {
+                *bits = canonical(&format!("l{bits}"));
+            }
+        };
+        for (_, key) in &mut self.keys {
+            if key.bits.is_empty() {
+                key.bits = "x".into();
+            }
+            lr(&mut key.bits);
+            key.sessions.iter_mut().for_each(|s| lr(&mut s.bits));
+            key.groups.iter_mut().for_each(|g| lr(&mut g.bits));
+            key.uses.iter_mut().for_each(|u| lr(&mut u.bits));
+        }
+        self.requests.iter_mut().for_each(|r| lr(&mut r.bits));
     }
 
     /// Whether `key` may not be exchanged on `session` again.
@@ -251,7 +299,7 @@ impl Keys {
             return Err("--follow follows a group: name one".into());
         }
         if new.bits.is_empty() || !new.bits.chars().all(|b| BITS.contains(b)) {
-            return Err(format!("a key gives some of {BITS:?} (never w)"));
+            return Err(ONLY.into());
         }
         let live = |k: &KeyInfo| k.owner_uid == new.owner && !k.revoked && now < k.expires_unix_ns;
         if self.keys.iter().any(|(_, k)| live(k) && k.name == new.name) {
@@ -423,7 +471,8 @@ impl Keys {
 
     /// Whether `secret`'s holder may have a grant with `bits` (empty: all
     /// the key gives there) on `session`: in the key's scope, or by an
-    /// approval of exactly that; never on a session it is barred from.
+    /// approval of those bits or more (a `read` approved before keys held `l`
+    /// is `lr`, and `attach --view` asks `l`); never on a barred session.
     pub fn authorize(
         &self,
         secret: &str,
@@ -437,7 +486,7 @@ impl Keys {
             return Err(BARRED.into());
         }
         if !bits.chars().all(|b| BITS.contains(b)) {
-            return Err(format!("bits are some of {BITS:?}"));
+            return Err(ONLY.into());
         }
         let joined = self
             .joined
@@ -461,26 +510,41 @@ impl Keys {
         if !wanted.is_empty() && wanted.chars().all(|b| scope.contains(b)) {
             return Ok(exchange);
         }
-        let approval = self.requests.iter().find(|r| {
-            r.key_id == key.id
-                && r.session == session.id.to_bytes()
-                && r.bits == wanted
-                && r.state == "approved"
-                && now < r.expires_unix_ns
-        });
+        // The narrowest covering approval, so a wider one is not used up
+        // for fewer letters.
+        let approval = self
+            .requests
+            .iter()
+            .filter(|r| {
+                r.key_id == key.id
+                    && r.session == session.id.to_bytes()
+                    && !wanted.is_empty()
+                    && wanted.chars().all(|b| r.bits.contains(b))
+                    && r.state == "approved"
+                    && now < r.expires_unix_ns
+            })
+            .min_by_key(|r| r.bits.len());
         match approval {
-            Some(r) if !wanted.is_empty() => {
+            Some(r) => {
                 exchange.approval = Some(id_of(&r.id));
                 Ok(exchange)
             }
             _ if scope.is_empty() => Err("the key does not cover that session".into()),
-            _ => Err(format!("the key gives {scope} on that session")),
+            _ => {
+                let missing: String = wanted.chars().filter(|b| !scope.contains(*b)).collect();
+                Err(format!(
+                    "the key gives {} on that session, not {}",
+                    ttx_api::caps::words(&scope),
+                    ttx_api::caps::words(&missing)
+                ))
+            }
         }
     }
 
     /// An exchange happened: use up its approval (written first; a failed
-    /// write refuses the exchange) and remember the use.
-    pub fn exchanged(&mut self, ex: &Exchange, used: KeyUse, now: u64) -> Result<(), String> {
+    /// write refuses the exchange) and remember the use, with the bits given.
+    pub fn exchanged(&mut self, ex: &Exchange, mut used: KeyUse, now: u64) -> Result<(), String> {
+        used.bits.clone_from(&ex.bits);
         if let Some(approval) = ex.approval {
             self.saved(|k| {
                 let r = k
@@ -542,7 +606,7 @@ impl Keys {
             return Err(BARRED.into());
         }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
-            return Err(format!("bits are some of {BITS:?}"));
+            return Err(ONLY.into());
         }
         valid_reason(reason)?;
         self.lapse(now);
@@ -633,8 +697,8 @@ impl Keys {
     /// Fill the bits of `ttx key add`'s entries that name none: a group or
     /// session `owner`'s live key `name` names already keeps what it gives
     /// there (so `--group G` captures G's members at G's bits); anything new
-    /// gets `bits` when given, else the bits the key was made with (`x` for a
-    /// key older than those), never more.
+    /// gets `bits` when given, else the bits the key was made with (a key
+    /// older than those was given `x` on load), never more.
     pub fn fill_bits(
         &self,
         owner: u32,
@@ -648,10 +712,12 @@ impl Keys {
         }) else {
             return;
         };
-        let default = [bits, &key.bits, "x"]
+        let default = [bits, &key.bits]
             .into_iter()
             .find(|b| !b.is_empty())
-            .unwrap_or("x");
+            // A stored key never has empty bits (create refuses them, a
+            // legacy load fills them); this guards in-memory keys only.
+            .unwrap_or(ttx_api::caps::KEY_DEFAULT);
         for e in entries.iter_mut().filter(|e| e.bits.is_empty()) {
             let held = if e.session.is_empty() {
                 key.groups
@@ -787,13 +853,19 @@ fn widen(
         .chain(groups.iter().map(|(_, b)| b));
     for bits in all_bits {
         if !bits.chars().all(|b| BITS.contains(b)) {
-            return Err(format!("a key gives some of {BITS:?} (never w)"));
+            return Err(ONLY.into());
         }
     }
-    // No bits: what the key gives there already, else `x`.
+    // No bits: the key's own. The default guards only in-memory keys that
+    // never went through create, which refuses empty bits.
+    let own = if key.bits.is_empty() {
+        ttx_api::caps::KEY_DEFAULT.to_owned()
+    } else {
+        key.bits.clone()
+    };
     let new_bits = |bits: &str| {
         if bits.is_empty() {
-            "x".to_owned()
+            own.clone()
         } else {
             canonical(bits)
         }
@@ -832,8 +904,9 @@ fn widen(
 /// The bits `key` gives on `session` by its scope alone: as named by id;
 /// by a followed group only for a session an agent owns that started in
 /// it, or one that `joined` it by hand. An agent's session, however it came
-/// into the group, is read and never typed into through it, as a group
-/// never takes one in at create or add: only `--session` gives it `x`.
+/// into the group, is read (the group's `r` and `l`) and never typed into
+/// through it, as a group never takes one in at create or add: only
+/// `--session` gives it `x`.
 fn scope_bits(key: &KeyInfo, session: &Session, joined: &[String]) -> String {
     let mut bits: String = key
         .sessions
@@ -870,7 +943,7 @@ fn barred(key: &KeyInfo, session: Id) -> bool {
         .any(|b| b.as_slice() == session.to_bytes())
 }
 
-/// Some of `rx`, each once, in that order.
+/// Some of `lrx`, each once, in that order.
 fn canonical(bits: &str) -> String {
     BITS.chars().filter(|b| bits.contains(*b)).collect()
 }
@@ -973,6 +1046,9 @@ mod tests {
             k.authorize(&secret, OWNER, &build, "r", NOW).is_err(),
             "no more than the scope gives"
         );
+        // `ttx attach --view` asks for live output: the refusal names it.
+        let live = k.authorize(&secret, OWNER, &build, "l", NOW).unwrap_err();
+        assert_eq!(live, "the key gives run on that session, not read:live");
     }
 
     #[test]
@@ -1005,6 +1081,12 @@ mod tests {
         let agent_joined = session(true, &[]);
         k.join(OWNER, agent_joined.id, "prod").expect("join");
         assert_eq!(bits(&k, &followed, &agent_joined), Ok("r".into()));
+        // A group's read:live reaches an agent's session too; its run never does.
+        let mut live = new_key("watch", &[], &[("prod", "lrx")]);
+        live.follow = true;
+        let (_, watching) = k.create(live, NOW).expect("create");
+        assert_eq!(bits(&k, &watching, &agent), Ok("lr".into()));
+        assert_eq!(bits(&k, &watching, &joined), Ok("lrx".into()));
         assert!(
             bits(&k, &followed, &claimed).is_err(),
             "not the owner's join"
@@ -1021,14 +1103,17 @@ mod tests {
     }
 
     #[test]
-    fn a_key_gives_r_and_x_only_and_needs_a_scope_and_a_name() {
+    fn a_key_gives_l_r_and_x_only_and_needs_a_scope_and_a_name() {
         let mut k = Keys::default();
         let s = session(false, &[]);
         assert!(k.create(new_key("a", &[(s.id, "w")], &[]), NOW).is_err());
-        let (none_given, _) = k
-            .create(new_key("plain", &[(s.id, "")], &[]), NOW)
-            .expect("no bits");
-        assert_eq!(none_given.sessions[0].bits, "x", "x when none are given");
+        let mut plain = new_key("plain", &[(s.id, "")], &[]);
+        plain.bits = "lr".into();
+        let (none_given, _) = k.create(plain, NOW).expect("no bits");
+        assert_eq!(
+            none_given.sessions[0].bits, "lr",
+            "the key's own when none are given, never more"
+        );
         assert!(k.create(new_key("a", &[], &[]), NOW).is_err());
         assert!(k.create(new_key("a b", &[(s.id, "x")], &[]), NOW).is_err());
         let mut follow = new_key("a", &[(s.id, "x")], &[]);
@@ -1038,9 +1123,9 @@ mod tests {
         forever.ttl_secs = MAX_TTL_SECS + 1;
         assert!(k.create(forever, NOW).is_err());
         let (key, secret) = k
-            .create(new_key("a", &[(s.id, "xrx")], &[]), NOW)
+            .create(new_key("a", &[(s.id, "xrxl")], &[]), NOW)
             .expect("ok");
-        assert_eq!(key.sessions[0].bits, "rx");
+        assert_eq!(key.sessions[0].bits, "lrx");
         assert!(
             k.create(new_key("a", &[(s.id, "x")], &[]), NOW).is_err(),
             "taken"
@@ -1088,15 +1173,15 @@ mod tests {
     fn a_barred_session_waits_for_its_owner_to_add_it_back_with_no_more_bits() {
         let mut k = Keys::default();
         let s = session(false, &[]);
-        let (key, secret) = k
-            .create(new_key("ci", &[(s.id, "r")], &[]), NOW)
-            .expect("create");
+        let mut ci = new_key("ci", &[(s.id, "r")], &[]);
+        ci.bits = "lr".into();
+        let (key, secret) = k.create(ci, NOW).expect("create");
         assert_eq!(k.bar(id_of(&key.id), s.id), None, "saved");
         let err = k
             .authorize(&secret, OWNER, &s, "", NOW)
             .expect_err("barred");
         assert!(err.contains("ttx key add"), "{err}");
-        // Added back with no bits: what it gave before, not `x` besides.
+        // Added back with no bits: what it gave before, not the key's own `l` besides.
         k.add(
             OWNER,
             "ci",
@@ -1117,7 +1202,11 @@ mod tests {
             NOW,
         )
         .expect("add a session");
-        assert_eq!(bits(&k, &secret, &new), Ok("x".into()), "a new one: x");
+        assert_eq!(
+            bits(&k, &secret, &new),
+            Ok("lr".into()),
+            "a new one: the key's own"
+        );
     }
 
     #[test]
@@ -1191,11 +1280,12 @@ mod tests {
         k.fill_bits(OWNER, "ci", &mut entries, "rx", NOW);
         let filled: Vec<&str> = entries.iter().map(|e| e.bits.as_str()).collect();
         assert_eq!(filled, ["x", "rx"]);
-        // A key made before its bits were kept gives x, as it did.
+        // A key with no bits of its own gives the default (one older than
+        // them is given `x` on load).
         k.keys[0].1.bits.clear();
         let mut entries = vec![entry(&new)];
         k.fill_bits(OWNER, "ci", &mut entries, "", NOW);
-        assert_eq!(entries[0].bits, "x");
+        assert_eq!(entries[0].bits, ttx_api::caps::KEY_DEFAULT);
         assert!(
             k.create(
                 NewKey {
@@ -1408,6 +1498,29 @@ mod tests {
     }
 
     #[test]
+    fn an_exchange_uses_the_narrowest_approval_that_covers_it() {
+        let mut k = Keys::default();
+        let s = session(false, &[]);
+        let mut asking = new_key("ci", &[(s.id, "r")], &[]);
+        asking.may_request = true;
+        let (_, secret) = k.create(asking, NOW).expect("create");
+        // The wider one first, so stored order alone would pick it.
+        for bits in ["lrx", "l"] {
+            let r = k
+                .request(&secret, OWNER, s.id, bits, "deploy", NOW)
+                .expect("request");
+            k.decide(OWNER, id_of(&r.id), true, NOW).expect("approve");
+        }
+        let ex = k.authorize(&secret, OWNER, &s, "l", NOW).expect("approved");
+        k.exchanged(&ex, KeyUse::default(), NOW).expect("used");
+        assert_eq!(
+            k.authorize(&secret, OWNER, &s, "lrx", NOW).map(|e| e.bits),
+            Ok("lrx".into()),
+            "the wider one is left"
+        );
+    }
+
+    #[test]
     fn uses_are_kept_bounded_and_newest_last() {
         let mut k = Keys::default();
         let s = session(false, &[]);
@@ -1450,6 +1563,132 @@ mod tests {
         assert!(again.authorize(&kept, OWNER, &s, "", NOW).is_ok());
         assert!(again.authorize(&gone, OWNER, &s, "", NOW).is_err());
         assert!(again.list(OWNER, "gone")[0].revoked, "the record stays");
+    }
+
+    /// A store as a daemon before `l` wrote it: no format, a key `old` with
+    /// `r` (scope, group, a use and a pending request), and a key `bare` with
+    /// no bits of its own. Returns the file, the session and both secrets.
+    fn legacy_store(dir: &std::path::Path) -> (std::path::PathBuf, Session, String, String) {
+        let path = dir.join("keys.pb");
+        let s = session(false, &[]);
+        let mut k = Keys::load(path.clone());
+        let mut made = new_key("old", &[(s.id, "r")], &[("ci", "rx")]);
+        made.bits = "r".into();
+        made.may_request = true;
+        let (_, old) = k.create(made, NOW).expect("create");
+        let (_, bare) = k
+            .create(new_key("bare", &[(s.id, "x")], &[]), NOW)
+            .expect("create");
+        k.request(&old, OWNER, s.id, "rx", "deploy", NOW)
+            .expect("request");
+        let mut file =
+            KeysFile::decode(std::fs::read(&path).expect("read").as_slice()).expect("decode");
+        file.format = 0;
+        file.keys[0].key.as_mut().expect("key").uses.push(KeyUse {
+            bits: "r".into(),
+            ..KeyUse::default()
+        });
+        file.keys[1].key.as_mut().expect("key").bits.clear();
+        std::fs::write(&path, file.encode_to_vec()).expect("write");
+        (path, s, old, bare)
+    }
+
+    #[test]
+    fn a_legacy_keys_read_keeps_its_live_output_and_is_written_back_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, s, old, bare) = legacy_store(dir.path());
+        let mut k = Keys::load(path.clone());
+        let key = &k.list(OWNER, "old")[0];
+        assert_eq!(key.bits, "lr");
+        assert_eq!(key.sessions[0].bits, "lr");
+        assert_eq!(key.groups[0].bits, "lrx");
+        assert_eq!(key.uses[0].bits, "lr");
+        assert_eq!(k.list(OWNER, "bare")[0].bits, "x", "what it gave then");
+        assert_eq!(k.requests(OWNER, NOW)[0].bits, "lrx");
+        assert_eq!(bits(&k, &old, &s), Ok("lr".into()));
+        assert_eq!(bits(&k, &bare, &s), Ok("x".into()));
+        let written =
+            KeysFile::decode(std::fs::read(&path).expect("read").as_slice()).expect("decode");
+        assert_eq!(written.format, FORMAT, "written back");
+    }
+
+    #[test]
+    fn a_new_keys_read_alone_stays_history_alone_across_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, s, old, _) = legacy_store(dir.path());
+        let mut k = Keys::load(path.clone());
+        let (_, new) = k
+            .create(new_key("new", &[(s.id, "r")], &[]), NOW)
+            .expect("create");
+        for _ in 0..2 {
+            let again = Keys::load(path.clone());
+            assert_eq!(bits(&again, &new, &s), Ok("r".into()));
+            assert_eq!(bits(&again, &old, &s), Ok("lr".into()), "migrated once");
+            assert_eq!(again.list(OWNER, "old")[0].uses[0].bits, "lr");
+        }
+    }
+
+    #[test]
+    fn a_live_bit_already_in_a_legacy_store_is_left_as_it_is() {
+        // A store that was upgraded, then written by an older daemon, then
+        // upgraded again: its `l` must not be doubled or dropped.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path, _, _, _) = legacy_store(dir.path());
+        let mut file =
+            KeysFile::decode(std::fs::read(&path).expect("read").as_slice()).expect("decode");
+        let bare = file.keys[1].key.as_mut().expect("key");
+        bare.bits = "l".into();
+        bare.sessions[0].bits = "lx".into();
+        std::fs::write(&path, file.encode_to_vec()).expect("write");
+        let k = Keys::load(path);
+        assert_eq!(k.list(OWNER, "bare")[0].bits, "l");
+        assert_eq!(k.list(OWNER, "bare")[0].sessions[0].bits, "lx");
+    }
+
+    #[test]
+    fn a_read_approved_before_keys_held_l_still_lets_a_watch_through_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("keys.pb");
+        let s = session(false, &[]);
+        let mut k = Keys::load(path.clone());
+        let mut asking = new_key("ci", &[(s.id, "x")], &[]);
+        asking.may_request = true;
+        let (_, secret) = k.create(asking, NOW).expect("create");
+        let r = k
+            .request(&secret, OWNER, s.id, "r", "watch", NOW)
+            .expect("request");
+        k.decide(OWNER, id_of(&r.id), true, NOW).expect("approve");
+        let mut file =
+            KeysFile::decode(std::fs::read(&path).expect("read").as_slice()).expect("decode");
+        file.format = 0;
+        std::fs::write(&path, file.encode_to_vec()).expect("write");
+
+        let mut k = Keys::load(path.clone());
+        let ex = k
+            .authorize(&secret, OWNER, &s, "l", NOW)
+            .expect("the migrated lr approval covers l");
+        assert_eq!(ex.bits, "l", "never more than asked");
+        k.exchanged(&ex, KeyUse::default(), NOW).expect("used");
+        assert!(k.authorize(&secret, OWNER, &s, "l", NOW).is_err(), "once");
+    }
+
+    #[test]
+    fn a_newer_key_file_loads_nothing_and_is_never_written_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("keys.pb");
+        let s = session(false, &[]);
+        Keys::load(path.clone())
+            .create(new_key("ci", &[(s.id, "x")], &[]), NOW)
+            .expect("create");
+        let mut file =
+            KeysFile::decode(std::fs::read(&path).expect("read").as_slice()).expect("decode");
+        file.format = FORMAT + 1;
+        let newer = file.encode_to_vec();
+        std::fs::write(&path, &newer).expect("write");
+        let mut k = Keys::load(path.clone());
+        assert!(k.list(OWNER, "").is_empty());
+        assert!(k.create(new_key("b", &[(s.id, "x")], &[]), NOW).is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), newer);
     }
 
     #[test]
