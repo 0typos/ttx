@@ -735,7 +735,10 @@ function filterPanel({ key, host, fields, changed }) {
     node.append(...kids);
     return node;
   };
-  let list = cleanConditions(filterSets[key]).map((cond, at) => ({ ...cond, from: String(filterSets[key][at]?.from ?? "builder") }));
+  // What a field or a value was called before it was renamed is read as what it is called now.
+  const renamed = cond => ({ ...cond, field: cond.field === "label" && fields.name && !fields.label ? "name" : cond.field,
+    value: cond.field === "mark" && Filters.norm(cond.value) === "highlighted" ? "starred" : cond.value });
+  let list = cleanConditions(filterSets[key]).map((cond, at) => ({ ...renamed(cond), from: String(filterSets[key][at]?.from ?? "builder") }));
   let result = Filters.resolve(list, fields);
   let resolvedAt = Date.now();
   // "Within 7 days" moves with the clock: what is in effect is read again once a minute.
@@ -810,7 +813,7 @@ function filterPanel({ key, host, fields, changed }) {
     draw();
     changed();
   }
-  const copies = profile => profile.conditions.map(cond => ({ ...cond, from: profile.name }));
+  const copies = profile => profile.conditions.map(cond => ({ ...renamed(cond), from: profile.name }));
 
   const add = el("form", { className: "filter-add" }, el("span", { className: "filter-mode" }, byBuilder, byLine), mode, field, op, value, line, el("button", { className: "secondary", type: "submit", textContent: "Add" }));
   add.setAttribute("role", "search");
@@ -1043,7 +1046,7 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   if (marked) {
     button.dataset.mark = "highlight";
     heading.prepend(Object.assign(document.createElement("span"), { className: "star", textContent: "★", ariaHidden: "true" }),
-      Object.assign(document.createElement("span"), { className: "visually-hidden", textContent: "Highlighted: " }));
+      Object.assign(document.createElement("span"), { className: "visually-hidden", textContent: "Starred: " }));
   }
   status.className = "meta session-row-state";
   status.textContent = state;
@@ -1092,10 +1095,10 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   // while the keyboard is on its row.
   const actions = () => [
     ...(live ? [] : [
-      [marked ? "Remove highlight" : "Highlight", "h", after(() => mark(id, HIGHLIGHT))],
+      [marked ? "Unstar" : "Star", "s", after(() => mark(id, HIGHLIGHT))],
       [hasTag(id, HIDE) ? "Show again" : "Hide", "x", after(() => mark(id, HIDE))],
     ]),
-    [labelOf(id) ? "Change the label" : "Give it a label", "l", () => nameSession(row, id)],
+    [labelOf(id) ? "Change the name" : "Give it a name", "n", () => nameSession(row, id)],
     button.hasAttribute("data-followed") ? ["Stop following", "-", after(() => open(true))] : ["Follow", "+", after(() => open(true))],
   ];
   more.onclick = () => rowMenu(more, actions());
@@ -1109,8 +1112,8 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
 let naming = null;
 function nameSession(row, recording) {
   const form = document.createElement("form");
-  const field = Object.assign(document.createElement("input"), { type: "text", maxLength: 64, value: labelOf(recording) ?? "", placeholder: "Label, or empty for none", autocomplete: "off", spellcheck: false });
-  field.setAttribute("aria-label", "Session label");
+  const field = Object.assign(document.createElement("input"), { type: "text", maxLength: 64, value: labelOf(recording) ?? "", placeholder: "Name, or empty for none", autocomplete: "off", spellcheck: false });
+  field.setAttribute("aria-label", "Session name");
   form.className = "session-naming";
   form.append(field);
   // Put back whichever lists the row may be in, as they were or with the new name.
@@ -1237,9 +1240,9 @@ function sessionKind(item) {
 // headings, and what the viewer has added to a session.
 let cabinetFilters = null;
 const cabinetFields = {
-  label: { type: "text", loose: true, get: item => labelOf(item.recording) ?? "" },
+  name: { type: "text", loose: true, get: item => labelOf(item.recording) ?? "" },
   tag: { type: "text", many: true, get: item => tagsOf(item.recording).filter(tag => tag !== HIDE && tag !== HIGHLIGHT) },
-  mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "highlighted" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
+  mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "starred" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
   origin: { type: "text", get: item => originOf(item) },
   kind: { type: "text", get: item => sessionKind(item) },
   by: { type: "text", get: item => item.by ?? "" },
@@ -1409,7 +1412,10 @@ function setDrawer(open, remember = true) {
   byId("drawer-toggle").setAttribute("aria-expanded", String(open));
   if (open) {
     refreshRecordings(true);
-    (drawer.querySelector(".session-row") ?? byId("recording-query")).focus({ preventScroll: true });
+    // The keyboard goes to the sessions, not into the Find box: single keys move about, and typed
+    // into a field they would only be letters.
+    keyPane = "cabinet";
+    drawer.querySelector(".session-row")?.focus({ preventScroll: true });
   } else if (inside) {
     byId("drawer-toggle").focus();
   }
@@ -1971,7 +1977,7 @@ const searchFields = {
   origin: { type: "text", get: item => foundOrigin(item.recording) },
   session: { type: "text", loose: true, get: item => [labelOf(item.recording), item.recording].filter(Boolean).join("\n") },
   tag: { type: "text", many: true, get: item => tagsOf(item.recording).filter(tag => tag !== HIDE && tag !== HIGHLIGHT) },
-  mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "highlighted" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
+  mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "starred" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
   env: { type: "text", get: () => null, missing: "environment variables are not indexed yet" },
 };
 // Where something found came from. What was found names its recording but not what launched it:
@@ -3600,9 +3606,39 @@ byId("tags-file").onchange = async event => {
   }
 };
 
-// Ctrl-J and Ctrl-K step down and up the cabinet's sessions, selecting each as a click would.
-// The keyboard stays on the row. Held or pressed fast, only the session come to rest on is
-// opened: each one opened asks the daemon for its commands.
+// Moving by the keyboard. The page has up to three panes side by side: the cabinet, the main
+// view and the replay. `h` and `l` go left and right between those that are open, and never open
+// one; `j` and `k` go down and up the items of the pane the keyboard is in: the cabinet's
+// sessions, or the main view's commands. `keyPane` is where the keyboard is, kept as the viewer
+// moves, since a list dealt again can leave the keyboard nowhere.
+let keyPane = "main";
+let lastCommand = null;
+document.addEventListener("focusin", ({ target }) => {
+  const pane = target.closest?.("#drawer") ? "cabinet" : target.closest?.("#replay") ? "replay" : target.closest?.("main") ? "main" : null;
+  if (pane) keyPane = pane;
+  if (target.matches?.("summary.command-head")) lastCommand = target;
+});
+const openPanes = () => [
+  ...(document.body.dataset.view === "session-list" && byId("drawer").hasAttribute("data-open") ? ["cabinet"] : []),
+  "main",
+  // Closed, the replay is still laid out, off to the side and out of reach.
+  ...(!byId("replay").inert && byId("replay").checkVisibility() ? ["replay"] : []),
+];
+// The commands listed in the view that is showing, a metadata fold inside an open one not among them.
+const commandRows = () => [...document.querySelectorAll(".tape summary.command-head")].filter(row => row.checkVisibility());
+function focusPane(pane) {
+  keyPane = pane;
+  const rows = pane === "cabinet" ? stepRows() : pane === "main" ? commandRows() : [];
+  const target = pane === "cabinet" ? rows[stepAt(rows)] ?? rows[0] ?? byId("recording-query")
+    : pane === "main" ? (rows.includes(lastCommand) ? lastCommand : rows[0]) ?? [...document.querySelectorAll("main [tabindex='-1']")].find(el => el.checkVisibility())
+    : byId("replay").querySelector(".ap-wrapper[tabindex], .ap-player[tabindex]") ?? [...byId("replay").querySelectorAll("button")].find(el => el.checkVisibility());
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "nearest" });
+}
+
+// Stepping through the cabinet's sessions puts the keyboard on each at once, and selects the one
+// come to rest on as a click would: held or pressed fast, only that one is opened, since each one
+// opened asks the daemon for its commands. With the keyboard nowhere in the list, it starts at the top.
 let stepping = null;
 // The cabinet's sessions in the order listed, those in view only; and where among them the
 // keyboard is: on a row or one of its buttons, else at the session selected.
@@ -3612,11 +3648,10 @@ function stepAt(rows) {
   return focused >= 0 ? focused : rows.findIndex(row => row.hasAttribute("aria-current"));
 }
 function stepSession(by) {
-  if (!byId("drawer").hasAttribute("data-open")) return setDrawer(true);
   const rows = stepRows();
   if (!rows.length) return;
   const at = stepAt(rows);
-  restOn(rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))]);
+  restOn(rows[at < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, at + by))]);
 }
 // Put the keyboard on a row and, once it has rested there, select its session.
 function restOn(next) {
@@ -3630,11 +3665,6 @@ function restOn(next) {
 }
 
 document.addEventListener("keydown", (event) => {
-  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && (event.key === "j" || event.key === "k")
-    && !byId("dashboard").hidden && document.body.dataset.view === "session-list") {
-    event.preventDefault();
-    return stepSession(event.key === "j" ? 1 : -1);
-  }
   const open = byId("drawer").hasAttribute("data-open");
   if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden) return;
   if (event.key === "Escape" && event.target.closest?.("#drawer")) return setDrawer(false);
@@ -3644,17 +3674,20 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     return byId("help").open ? byId("help").close() : byId("help").showModal();
   }
-  // A row's actions by their keys, without opening its menu: highlight, hide, label, follow, stop.
+  // Nor behind a dialog that is open over the page.
+  if (document.querySelector("dialog[open]")) return;
+  const sessions = document.body.dataset.view === "session-list";
+  // A row's actions by their keys, without opening its menu: star, hide, name, follow, stop.
   // They act on the row the keyboard is on, else on the session selected. The keyboard then
   // rests on the row now in that place, so a list can be gone down marking as it goes.
-  if (["h", "x", "l", "+", "-"].includes(event.key) && document.body.dataset.view === "session-list" && open) {
+  if (["s", "x", "n", "+", "-"].includes(event.key) && sessions && open) {
     const rows = stepRows();
     const at = stepAt(rows);
     const act = rows[at]?.closest("li").act?.(event.key);
     if (act) {
       event.preventDefault();
       act();
-      if (event.key !== "l") {
+      if (event.key !== "n") {
         const left = stepRows();
         left[Math.min(at, left.length - 1)]?.focus({ preventScroll: true });
       }
@@ -3662,11 +3695,11 @@ document.addEventListener("keydown", (event) => {
     }
   }
   // Go between the session picked in the cabinet and those followed.
-  if (event.key === "f" && document.body.dataset.view === "session-list") {
+  if (event.key === "f" && sessions) {
     event.preventDefault();
     return switchView(viewing === "peek" ? "follow" : "peek");
   }
-  if (event.key === "`" && document.body.dataset.view === "session-list") {
+  if (event.key === "`" && sessions) {
     event.preventDefault();
     return setDrawer(!open);
   }
@@ -3675,21 +3708,43 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     return setReplay({ open: event.key === "\\" && !replayDock.open });
   }
-  // The rest act only from the page, a heading or a command list.
-  if (!(event.target === document.body || event.target.matches?.("h1, h2") || event.target.closest?.(".tape"))) return;
   if (event.key === "/") {
     event.preventDefault();
     go("history");
-    byId("search-query").focus();
+    return byId("search-query").focus();
   }
+  // Left and right between the panes that are open.
+  const side = { h: -1, l: 1 }[event.key];
+  if (side) {
+    event.preventDefault();
+    const panes = openPanes();
+    const at = panes.includes(keyPane) ? panes.indexOf(keyPane) : panes.indexOf("main");
+    return focusPane(panes[Math.max(0, Math.min(panes.length - 1, at + side))]);
+  }
+  // A command's fold opens with o and closes with c. Enter is left out of it: see below.
+  if (event.key === "o" || event.key === "c") {
+    const fold = document.activeElement.closest?.(".command-entry")?.querySelector(".command-fold");
+    if (!fold) return;
+    event.preventDefault();
+    fold.open = event.key === "o";
+    return;
+  }
+  // Down and up the items of the pane the keyboard is in.
   const step = { j: 1, k: -1 }[event.key];
   if (!step) return;
-  // Commands only: a metadata fold inside an open one is not a step.
-  const rows = [...document.querySelectorAll(".tape summary.command-head")].filter(row => row.offsetParent);
-  const at = rows.indexOf(document.activeElement);
-  const next = rows[at < 0 ? 0 : at + step];
+  event.preventDefault();
+  const pane = openPanes().includes(keyPane) ? keyPane : "main";
+  if (pane === "cabinet") return stepSession(step);
+  if (pane === "replay") return;
+  const rows = commandRows();
+  const at = rows.indexOf(document.activeElement) >= 0 ? rows.indexOf(document.activeElement) : rows.indexOf(lastCommand);
+  const next = rows[at < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, at + step))];
   next?.focus({ preventScroll: true });
   next?.scrollIntoView({ block: "nearest" });
+});
+// Enter does not fold a command: o and c do, each meaning one thing.
+document.addEventListener("keydown", event => {
+  if (event.key === "Enter" && event.target.matches?.("summary.command-head")) event.preventDefault();
 });
 function findSessions(filter) {
   recordingFilter = filter;
@@ -3821,7 +3876,7 @@ byId("label-form").addEventListener("submit", async event => {
   const value = byId("session-label").value.trim();
   try {
     await saveLabel(terminal.recording, value);
-    label("label-status", value ? "Saved." : "Label removed.");
+    label("label-status", value ? "Saved." : "Name removed.");
     leaveLabel();
     byId("sessions").dataset.snapshot = "";
     heading();

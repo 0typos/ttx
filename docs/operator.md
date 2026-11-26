@@ -795,7 +795,7 @@ recording as it starts: letters, digits, `.`, `_` and `-`, at most 64, and
 not a name one of your running sessions has (that is refused before the
 command starts). `ttx store label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
-dashboard any signed-in viewer can name a session, with the pencil beside its label
+dashboard any signed-in viewer can name a session, with the pencil beside its name
 under **About this session** on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share
@@ -1078,7 +1078,7 @@ Label lookup applies the time window after selecting the newest matching
 recordings, so an older label match can be omitted without that indicator.
 
 Each session in the cabinet ends in a **⋯** button for its actions, each with
-a key: highlight it (**h**), hide it (**x**), label it (**l**), and follow it
+a key: star it (**s**), hide it (**x**), name it (**n**), and follow it
 (**+**) or stop following it (**-**); the **+** or **−** button before it does
 the last directly. The same keys act without the menu on the row the keyboard
 is on, or on the selected session: **x** hides it and, on a hidden one, shows
@@ -1090,10 +1090,17 @@ followed session also stays in place, marked with a magenta diamond, and is
 listed again under **Following**. **Selected** and **Following** above the
 session, or the **f** key, go between the session selected and those followed;
 each keeps what it has loaded, and with nothing followed **Following** shows
-the latest commands. **Ctrl-J** and **Ctrl-K** step down and up the sessions
-listed, selecting each as a click would, with the keyboard staying in the
-cabinet; pressed fast, only the session come to rest on is opened. A
-highlighted session carries a star and leads its group; a hidden one waits in
+the latest commands.
+
+The keyboard moves as in a pager. **h** and **l** go left and right between
+the cabinet, the main view and the replay, those of them that are open; they
+never open one. **j** and **k** go down and up where the keyboard is: the
+cabinet's sessions, or the main view's commands, starting from the top where
+nothing has been chosen. In the cabinet the keyboard is on each session at
+once, and the one it comes to rest on is selected as a click would; pressed
+fast, only that one is opened. **o** opens the command in focus and **c**
+closes it; Enter does neither. A
+starred session carries a star and leads its group; a hidden one waits in
 a fold at the foot of its day. The two marks are the tags
 `ttx_tagged_highlight` and `ttx_tagged_hide`. Tags are kept in the browser,
 not by ttx: another browser, the CLI and retention do not see them, and
@@ -1243,8 +1250,8 @@ in use), and a session too large to replay in the browser cannot be
 joined. A
 reload reopens the session you were reading.
 
-Press `j` and `k` to move between commands, `Enter` to fold one, and `/`
-to search. **Search** matches commands and output across sessions and can
+Press `j` and `k` to move between commands, `o` and `c` to open and close
+one, and `/` to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** shows the store's volume
 as one bar (each kind of recording, the searchable text, other files, free
 space) and one table that is both what each kind uses and its retention

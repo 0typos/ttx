@@ -32,7 +32,7 @@
   <aside id="drawer" class="session-browser" aria-label="Session browser" inert>
     <div class="shell">
       <form id="recording-search" role="search" aria-label="Find sessions">
-        <input id="recording-query" type="text" aria-label="Find sessions containing a command, output or label" placeholder="Find: a command, output or label" maxlength="1000">
+        <input id="recording-query" type="text" aria-label="Find sessions containing a command, output or name" placeholder="Find: a command, output or name" maxlength="1000">
         <button type="submit">Find</button>
         <button id="recording-clear" class="secondary" type="button" hidden>Clear</button>
         <button id="drawer-close" class="secondary" type="button" aria-label="Collapse the session list">« Collapse</button>
@@ -156,7 +156,7 @@
                 <p id="terminal-foreground" aria-live="polite"></p>
                 <p id="terminal-recording" class="meta"></p>
                 <div id="session-meta" class="session-meta" hidden>
-                  <span id="meta-star" class="star" hidden><span aria-hidden="true">★</span><span class="visually-hidden">Highlighted</span></span>
+                  <span id="meta-star" class="star" hidden><span aria-hidden="true">★</span><span class="visually-hidden">Starred</span></span>
                   <ul id="meta-tags" aria-label="Tags"></ul>
                   <form id="tag-form"><input id="tag-input" type="text" maxlength="64" placeholder="+ tag" aria-label="Add a tag" list="tag-names" autocomplete="off" spellcheck="false"><datalist id="tag-names"></datalist></form>
                   <span id="meta-kept"></span>
@@ -164,16 +164,16 @@
                 <details id="about" hidden>
                   <summary class="meta">About this session</summary>
                   <dl class="facts">
-                    <dt>Label</dt><dd>
-                      <span id="label-shown"><span id="about-label"></span> <button id="label-edit" class="secondary" type="button" aria-label="Change the label" title="Change the label">✎</button></span>
+                    <dt>Name</dt><dd>
+                      <span id="label-shown"><span id="about-label"></span> <button id="label-edit" class="secondary" type="button" aria-label="Change the name" title="Change the name">✎</button></span>
                       <form id="label-form" class="label-form" hidden>
-                        <input id="session-label" type="text" maxlength="64" aria-label="Session label" placeholder="Label, or empty for none" autocomplete="off" spellcheck="false">
+                        <input id="session-label" type="text" maxlength="64" aria-label="Session name" placeholder="Name, or empty for none" autocomplete="off" spellcheck="false">
                         <button class="secondary" type="submit">Save</button>
                         <button id="label-cancel" class="secondary" type="button">Cancel</button>
                       </form>
                       <span id="label-status" class="meta" role="status"></span></dd>
                     <dt>Tags</dt><dd><span id="about-tags"></span> <span class="meta">Kept in this browser until ttx stores tags.</span></dd>
-                    <dt>Mark</dt><dd><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Highlight</button> <button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></dd>
+                    <dt>Mark</dt><dd><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Star</button> <button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></dd>
                     <dt>Origin</dt><dd id="about-origin"></dd>
                     <dt>Groups</dt><dd id="about-groups" class="meta"></dd>
                     <dt>Retention</dt><dd id="about-retention"></dd>
@@ -418,7 +418,7 @@
 </dialog>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>
-  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down or up the commands</dd><dt><kbd>Enter</kbd></dt><dd>Fold or unfold the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd><dt><kbd>f</kbd></dt><dd>Go between the selected session and those followed</dd><dt><kbd>Ctrl</kbd><kbd>j</kbd> <kbd>Ctrl</kbd><kbd>k</kbd></dt><dd>Step down and up the sessions in the cabinet, selecting each</dd><dt><kbd>h</kbd> <kbd>x</kbd> <kbd>l</kbd> <kbd>+</kbd> <kbd>-</kbd></dt><dd>On the cabinet row the keyboard is on, or the selected session: highlight, hide, label, follow, stop following. Again undoes a mark</dd></dl>
+  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>h</kbd><kbd>l</kbd></dt><dd>Go left and right between the session list, the main view and the replay, those that are open</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down and up where the keyboard is: the sessions in the list, or the commands. A session come to rest on is selected</dd><dt><kbd>o</kbd><kbd>c</kbd></dt><dd>Open and close the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd><dt><kbd>f</kbd></dt><dd>Go between the selected session and those followed</dd><dt><kbd>s</kbd> <kbd>x</kbd> <kbd>n</kbd> <kbd>+</kbd> <kbd>-</kbd></dt><dd>On the session the keyboard is on, or the selected one: star, hide, name, follow, stop following. Again undoes a star or a hide</dd></dl>
   <p class="meta">Single keys act anywhere outside a text field.</p>
   <form method="dialog"><button class="secondary">Close</button></form>
 </dialog>
