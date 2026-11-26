@@ -1725,6 +1725,7 @@ function switchView(mode, show = true) {
   viewing = mode;
   watched = sets[mode];
   tapeSnapshot = "";
+  openedFor = "";
   if (!show) return;
   byId("terminal-detail").hidden = !watched.length;
   byId("session-placeholder").hidden = watched.length > 0;
@@ -1813,6 +1814,7 @@ function closeSessions() {
   focusReplay();
   watched = [];
   tapeSnapshot = "";
+  openedFor = "";
   commandEntries("terminal-commands", []);
   remember();
   byId("terminal-detail").hidden = true;
@@ -1877,11 +1879,20 @@ function tapeRows(all = false) {
     });
 }
 
+// The sessions whose first command has been opened for the viewer: done once each time they
+// come into view, so a command the viewer then closes stays closed.
+let openedFor = "";
 function renderTape() {
   const rows = tapeRows();
   const snapshot = JSON.stringify([rows, watched.map(terminal => terminal.title)]);
   if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
   tapeSnapshot = snapshot;
+  // A session opens with its first command unfolded, so there is output to read at once.
+  const inView = watched.map(terminal => terminal.recording).join("\n");
+  if (rows.length && openedFor !== inView && watched.every(terminal => terminal.page?.loaded)) {
+    openedFor = inView;
+    byId("terminal-commands").querySelector(".command-fold")?.setAttribute("open", "");
+  }
   byId("older-terminal").hidden = !watched.some(({ page }) => page?.more());
   const loaded = tapeFilters?.active() ? tapeRows(true).length : rows.length;
   tapeFilters?.note(tapeFilters.active() ? `${rows.length} of ${count(loaded, "loaded command")}` : "");
