@@ -645,6 +645,11 @@ function renderMeta() {
   byId("tag-names").replaceChildren(...[...new Set([...tags.values()].flat())].filter(tag => tag !== HIDE && tag !== HIGHLIGHT && !mine.includes(tag)).sort()
     .map(tag => Object.assign(document.createElement("option"), { value: tag })));
   label("about-label", labelOf(one) ?? "None.");
+  // The session's id and the key it is stored under, each copied by a click on it.
+  for (const [id, value] of [["about-id", metaId.split("/").at(-1)], ["about-key", metaId]]) {
+    delete byId(id).dataset.label;
+    label(id, value);
+  }
   label("about-tags", mine.join(", ") || "None.");
   byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
   byId("mark-hide").setAttribute("aria-pressed", String(hasTag(metaId, HIDE)));
@@ -1761,8 +1766,12 @@ function heading() {
   const name = terminal => labelOf(terminal.recording) ?? labelOf(terminal.id) ?? terminal.title;
   label("terminal-detail-title", watched.length === 1 ? name(watched[0]) : count(watched.length, "session"));
   // Several are named where they are listed, in the cabinet and on the replay's tabs, not again here.
-  label("terminal-recording", watched.length === 1
-    ? [labelOf(watched[0].recording) ?? labelOf(watched[0].id) ? watched[0].title : null, watched[0].recording].filter(Boolean).join(" · ") : "");
+  // A named session's id is not repeated beside its name: it is under About, to be copied, and
+  // by the button here. Named and live it still says which terminal it is; unnamed, its key.
+  const [only] = watched.length === 1 ? watched : [];
+  const named = only && (labelOf(only.recording) ?? labelOf(only.id));
+  label("terminal-recording", !only ? "" : !named ? only.recording : activeRecording(only.id) ?? activeRecording(only.recording) ? only.title : "");
+  byId("copy-session-id").hidden = !only;
   for (const terminal of watched) {
     const tab = replays.get(terminal.recording)?.tab;
     if (tab) tab.textContent = name(terminal);
@@ -3621,6 +3630,8 @@ byId("tag-form").addEventListener("submit", event => {
   if (tag === HIDE || tag === HIGHLIGHT) mark(metaId, tag);
   else setTags(metaId, [...tagsOf(metaId), tag]);
 });
+for (const id of ["about-id", "about-key"]) byId(id).onclick = event => copy(event.currentTarget, event.currentTarget.dataset.label ?? event.currentTarget.textContent);
+byId("copy-session-id").onclick = event => metaId && copy(event.currentTarget, metaId.split("/").at(-1));
 byId("mark-highlight").onclick = () => metaId && mark(metaId, HIGHLIGHT);
 byId("mark-hide").onclick = () => metaId && mark(metaId, HIDE);
 

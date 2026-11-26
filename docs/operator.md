@@ -1208,7 +1208,9 @@ session that has ended has none.
 
 An open session has one line under its name: its star if highlighted, its
 tags (click one to remove it, type in **+ tag** to add one) and how long it
-is likely to be kept. **About this session** unfolds the rest: the label,
+is likely to be kept. A named session's id is not repeated beside its name:
+the button after the name copies it, and **About this session** lists it and
+the key the session is stored under, each copied by a click. **About this session** unfolds the rest: the label,
 the marks, where the session came from, and the retention rule for its kind.
 Retention is by kind, so the date is an estimate from the kind's age limit;
 storage pressure can remove a recording sooner. Several
