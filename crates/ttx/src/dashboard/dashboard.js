@@ -300,7 +300,10 @@ let feedRuns = false;
 try { feedRuns = localStorage.getItem("ttx-feed-runs") === "1"; } catch {}
 
 function render(report) {
-  if (report.storage) renderStorage(report.storage);
+  if (report.storage) {
+    renderStorage(report.storage);
+    renderMeta();
+  }
   if (report.sessions) renderTerminals(report.sessions);
   if (report.commands) {
     feedRows = report.commands.slice(0, feedLimit);
@@ -400,6 +403,7 @@ function setTags(id, list) {
 
 function saveTags() {
   try { localStorage.setItem(tagKey, JSON.stringify(Object.fromEntries(tags))); } catch {}
+  metaSnapshot = "";
   for (const list of ["following", "recordings"]) byId(list).dataset.snapshot = "";
   renderRecordings();
 }
@@ -421,6 +425,50 @@ function mergeTags(read) {
     if (merged.length) tags.set(id, merged);
   }
   saveTags();
+}
+
+// What ttx and the viewer have added to the one open session: a quiet line under its name, and
+// the whole of it in a fold. `metaId` is the key its tags are kept under.
+let metaId = null;
+let metaSnapshot = "";
+function renderMeta() {
+  const one = watched.length === 1 ? watched[0].recording : null;
+  byId("session-meta").hidden = byId("about").hidden = !one;
+  // A running `ttx shell` is listed, once it ends, under its own key, not the daemon's copy of it.
+  metaId = one ? activeRecording(one)?.managed ?? one : null;
+  if (!one) return;
+  const listed = recordingRows.find(item => item.recording === metaId) ?? { recording: metaId };
+  const kind = metaId.startsWith("owned/") ? "shells" : isRun(listed) ? "pipes" : "ptys";
+  const snapshot = JSON.stringify([metaId, tagsOf(metaId), listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), Boolean(activeRecording(one))]);
+  if (snapshot === metaSnapshot) return;
+  metaSnapshot = snapshot;
+  const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
+  byId("meta-star").hidden = !hasTag(metaId, HIGHLIGHT);
+  byId("meta-tags").replaceChildren(...mine.map(tag => {
+    const chip = button(`${tag} ×`, () => setTags(metaId, tagsOf(metaId).filter(other => other !== tag)));
+    chip.setAttribute("aria-label", `Remove the tag ${tag}`);
+    const item = document.createElement("li");
+    item.append(chip);
+    return item;
+  }));
+  byId("tag-names").replaceChildren(...[...new Set([...tags.values()].flat())].filter(tag => tag !== HIDE && tag !== HIGHLIGHT && !mine.includes(tag)).sort()
+    .map(tag => Object.assign(document.createElement("option"), { value: tag })));
+  label("about-tags", mine.join(", ") || "None.");
+  byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
+  byId("mark-hide").setAttribute("aria-pressed", String(hasTag(metaId, HIDE)));
+  label("about-origin", [originOf(listed), listed.by ? `by ${listed.by}` : null,
+    isRun(listed) ? listed.launcher && `launched by ${listed.launcher}` : listed.shell].filter(Boolean).join(" · "));
+  // Retention is by kind: what is said of this session is its kind's rule, and where that puts it.
+  if (!latest) return label("meta-kept", ""), label("about-retention", "Shown once the first storage report arrives.");
+  const cap = limitOf(latest, `${kind}_cap_bytes`);
+  const maxAge = limitOf(latest, `${kind}_max_age_secs`);
+  const used = latest[`${kind}_bytes`] ?? null;
+  const due = maxAge !== "0" && listed.ended_ms && !activeRecording(one) ? new Date(listed.ended_ms + Number(maxAge) * 1000) : null;
+  const day = due?.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  label("meta-kept", due ? `· kept until about ${day}` : "· kept while its kind has room");
+  label("about-retention", `${kindNames[kind]} are kept ${maxAge === "0" ? "with no age limit" : `${age(maxAge)} after their last write`}, ${
+    cap === "0" ? "within their share of the raw target" : `or until they pass ${size(cap)}`}${used === null ? "" : ` (${size(used)} used)`}. Oldest go first.${
+    due ? ` This session is due to expire about ${day}.` : ""}`);
 }
 
 // One menu serves every row: its actions, under the button that opened it. Each has a key.
@@ -654,6 +702,7 @@ function markSession() {
 
 function markRows() {
   renderFollowing();
+  renderMeta();
   for (const row of document.querySelectorAll(".session-row")) {
     const id = row.dataset.recording;
     const shown = isWatched(id) || [...liveTerminals.values()].some(item => item.recording === id && isWatched(item.managed));
@@ -2729,6 +2778,18 @@ byId("row-menu").addEventListener("keydown", event => {
   else return;
   event.preventDefault();
 });
+
+byId("tag-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const tag = byId("tag-input").value.trim();
+  byId("tag-input").value = "";
+  if (!tag || !metaId || hasTag(metaId, tag)) return;
+  // The two marks are tags too, and typed here they act as marks do.
+  if (tag === HIDE || tag === HIGHLIGHT) mark(metaId, tag);
+  else setTags(metaId, [...tagsOf(metaId), tag]);
+});
+byId("mark-highlight").onclick = () => metaId && mark(metaId, HIGHLIGHT);
+byId("mark-hide").onclick = () => metaId && mark(metaId, HIDE);
 
 byId("tags-export").onclick = () => {
   const link = Object.assign(document.createElement("a"), {

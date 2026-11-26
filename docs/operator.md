@@ -796,7 +796,7 @@ not a name one of your running sessions has (that is refused before the
 command starts). `ttx store label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
 dashboard any signed-in viewer can name a session, from the **Label** box
-on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
+under **About this session** on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share
 one label from the first time a signed-in dashboard lists the running
@@ -1084,7 +1084,14 @@ a fold at the foot of its day. The two marks are the tags
 `ttx_tagged_highlight` and `ttx_tagged_hide`. Tags are kept in the browser,
 not by ttx: another browser, the CLI and retention do not see them, and
 **Export** and **Import** at the foot of the cabinet carry them between
-browsers (`docs/dashboard-backend-deferred.md`). Several
+browsers (`docs/dashboard-backend-deferred.md`).
+
+An open session has one line under its name: its star if highlighted, its
+tags (click one to remove it, type in **+ tag** to add one) and how long it
+is likely to be kept. **About this session** unfolds the rest: the label,
+the marks, where the session came from, and the retention rule for its kind.
+Retention is by kind, so the date is an estimate from the kind's age limit;
+storage pressure can remove a recording sooner. Several
 sessions read as one stream in time order, each command tagged with its
 session, and each session gets its own replay tab. Expanding a command
 brings its session's replay to the front. **Play commands** plays the

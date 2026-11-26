@@ -158,17 +158,33 @@
                 <h2 id="terminal-detail-title" tabindex="-1"></h2>
                 <p id="terminal-foreground" aria-live="polite"></p>
                 <p id="terminal-recording" class="meta"></p>
+                <div id="session-meta" class="session-meta" hidden>
+                  <span id="meta-star" class="star" hidden><span aria-hidden="true">★</span><span class="visually-hidden">Highlighted</span></span>
+                  <ul id="meta-tags" aria-label="Tags"></ul>
+                  <form id="tag-form"><input id="tag-input" type="text" maxlength="64" placeholder="+ tag" aria-label="Add a tag" list="tag-names" autocomplete="off" spellcheck="false"><datalist id="tag-names"></datalist></form>
+                  <span id="meta-kept"></span>
+                </div>
+                <details id="about" hidden>
+                  <summary class="meta">About this session</summary>
+                  <form id="label-form" class="label-form" hidden>
+                    <label for="session-label">Label</label>
+                    <input id="session-label" type="text" maxlength="64" autocomplete="off" spellcheck="false">
+                    <button class="secondary" type="submit">Save label</button>
+                    <span id="label-status" class="meta" role="status"></span>
+                  </form>
+                  <dl class="facts">
+                    <dt>Tags</dt><dd><span id="about-tags"></span> <span class="meta">Kept in this browser until ttx stores tags.</span></dd>
+                    <dt>Mark</dt><dd><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Highlight</button> <button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></dd>
+                    <dt>Origin</dt><dd id="about-origin"></dd>
+                    <dt>Groups</dt><dd class="meta">The groups a session belonged to are not recorded yet.</dd>
+                    <dt>Retention</dt><dd id="about-retention"></dd>
+                  </dl>
+                </details>
                 <details id="environment" hidden>
                   <summary id="environment-summary" class="meta"></summary>
                   <p class="meta">What the shell was started with. Values whose names look like secrets are hidden; what it exported later is not here.</p>
                   <dl id="environment-list" class="facts"></dl>
                 </details>
-                <form id="label-form" class="label-form" hidden>
-                  <label for="session-label">Label</label>
-                  <input id="session-label" type="text" maxlength="64" autocomplete="off" spellcheck="false">
-                  <button class="secondary" type="submit">Save label</button>
-                  <span id="label-status" class="meta" role="status"></span>
-                </form>
                 <form id="delete-form" class="label-form" hidden>
                   <label for="delete-confirm">Delete for good: type <code id="delete-end"></code></label>
                   <input id="delete-confirm" type="text" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false">

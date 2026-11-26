@@ -170,7 +170,7 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 .session-more { flex: none; min-height: 0; inline-size: 1.9rem; padding: 0; font: 1rem var(--mono); border-color: transparent; color: var(--muted); }
 /* A highlighted session carries a star and a yellow edge; a hidden one waits, dimmed, in its day's last fold. */
 .session-row[data-mark=highlight] { border-inline-start-color: var(--yellow); }
-.session-row .star { color: var(--yellow); }
+.session-row .star, .session-meta .star { color: var(--yellow); }
 details.origin, details.hidden-fold { margin: 0; padding: 0; border: 0; color: inherit; }
 details.origin > summary { padding: .25rem .5rem .05rem; font: 650 .7rem var(--mono); color: var(--cyan); }
 details.hidden-fold > summary { padding: .1rem .5rem .25rem; font: .72rem var(--mono); color: var(--muted); }
@@ -390,4 +390,15 @@ label:has(> .sort) { font-size: .76rem; color: var(--muted); }
 /* Started within a millisecond of a neighbour: their order is not certain. */
 .command-entry[data-moment] .command-when::after { content: " ≈"; color: var(--magenta); }
 #environment { margin-block-start: .4rem; }
+/* What ttx and the viewer add to a session: one quiet line under its name, the rest in a fold. */
+.session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; margin-block-start: .35rem; font: .78rem var(--mono); color: var(--muted); }
+#meta-tags, #meta-tags li { display: contents; list-style: none; }
+#meta-tags button, #tag-input { min-height: 1.5rem; padding: 0 .55rem; font: 400 .76rem var(--mono); color: var(--ink); background: transparent; border: 1px solid var(--stroke); border-radius: 1rem; }
+#tag-input { inline-size: 6.5rem; border-style: dashed; }
+#about { margin-block-start: .4rem; padding: 0; border: 0; }
+#about summary { cursor: pointer; }
+#about .facts { max-block-size: none; grid-template-columns: 6rem 1fr; gap: .4rem .8rem; }
+#about .facts dd:not(.meta) { color: var(--ink); }
+#about button { min-height: 1.5rem; padding: .05rem .5rem; font-size: .74rem; }
+#about button[aria-pressed=true] { color: var(--yellow); border-color: var(--yellow); }
 #environment-list dt { color: var(--cyan); }
