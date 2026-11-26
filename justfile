@@ -9,6 +9,10 @@ check:
     cargo test --all-targets
     just check-ebpf
 
+# The dashboard's filter rules, which have no page to run in. Needs Node; not part of `check`.
+check-dashboard:
+    node --test crates/ttx/src/dashboard/filters.test.js
+
 # The eBPF crate is a detached workspace built for the BPF target by
 # ttx-capture's build.rs, so the root checks do not format it. The nightly BPF
 # toolchain carries no clippy or rustfmt, so we format with the stable one

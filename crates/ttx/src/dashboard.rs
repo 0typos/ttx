@@ -508,6 +508,15 @@ fn router(state: Arc<Dashboard>) -> Router {
             }),
         )
         .route(
+            "/filters.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("dashboard/filters.js"),
+                )
+            }),
+        )
+        .route(
             "/player.js",
             get(|| async {
                 (
