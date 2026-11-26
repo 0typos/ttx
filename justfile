@@ -123,11 +123,12 @@ root-smoke:
     check "indexer has a separate network namespace" "net=\$(sudo readlink /proc/$pid/ns/net) && [ -n \"\$net\" ] && [ \"\$net\" != \"\$(readlink /proc/self/ns/net)\" ]"
     check "ttx private refuses without a controlling tty" "! setsid --wait '$bin/ttx' private true </dev/null"
     # A ttx shell in a pty that script holds: what is typed there is not typed by hand.
-    { sleep 2; echo "'$bin/ttx' token issue smoke-script"; sleep 3; echo exit; } |
+    # To a file: a secret is never printed to a terminal, a refusal that comes before the check.
+    { sleep 2; echo "'$bin/ttx' token issue smoke-script >'$run/script-token.txt' 2>&1"; sleep 3; echo exit; } |
         SHELL=/bin/sh timeout --kill-after=2s 20s script -qfc "'$bin/ttx' shell --fixed" /dev/null \
         >"$run/script-typed.txt" 2>&1 || true
     check "a token typed into script's terminal is refused, naming script" \
-        "grep -qF 'held by script' '$run/script-typed.txt'"
+        "grep -qF 'held by script' '$run/script-token.txt'"
     # The same in a listed terminal (tmux, listed above; its send-keys is the documented residual),
     # directly and through a nested ttx shell: issued.
     if command -v tmux >/dev/null; then
