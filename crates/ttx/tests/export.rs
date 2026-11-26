@@ -9,8 +9,13 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
+mod common;
+
 fn ttx(args: &[&str], env: &[(&str, &Path)]) -> Vec<u8> {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    c.env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
     c.args(args).stdin(Stdio::null());
     for (k, v) in env {
         c.env(k, v);

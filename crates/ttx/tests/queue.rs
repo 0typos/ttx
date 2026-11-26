@@ -15,6 +15,8 @@ mod common;
 
 fn submit(runtime: &std::path::Path, d: &common::Daemon, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["send", "--line"])
         .args(args)
         .env("XDG_RUNTIME_DIR", runtime)
@@ -34,6 +36,8 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     // `w` too: `send --raw` types keys with it.
     let daemon = common::daemon_for(tmp.path(), "agent-7", 3600, "rwx");
     let mut shell = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "bash", "--norc", "--noprofile", "-i"])
         .env("TTX_SPOOL", &spool)
         .env("TTX_SOCKET", &daemon.socket)
@@ -66,6 +70,8 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     std::thread::sleep(Duration::from_millis(500));
 
     let typed = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         // The start of the id, lowercased: `send --line` resolves it as a name or prefix.
         .args([
             "send",
@@ -87,6 +93,8 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     );
     // Raw keys, escapes and all, with the token's `w` bit.
     let raw = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["send", "--raw", &id, r"echo raw-$((2*3))\r"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
@@ -150,6 +158,8 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     let db = tmp.path().join("i.sqlite");
     let ttx = |args: &[&std::ffi::OsStr]| {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(args)
             .output()
             .expect("ttx");

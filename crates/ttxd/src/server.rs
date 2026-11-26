@@ -361,7 +361,7 @@ fn allowed_keys(data: &Path, uid: u32, owners: &crate::delete::Owners) -> Vec<St
             .iter()
             .filter(|(id, recs)| {
                 recs.iter().all(|o| crate::delete::sole(o, uid))
-                    && canonical_id(id).is_some_and(|id| {
+                    && Id::parse_canonical(id).is_some_and(|id| {
                         recording_available(data, &RecordingKey::Observed(id).dir(data))
                     })
             })
@@ -710,12 +710,12 @@ impl RecordingKey {
     fn parse(key: &str) -> Option<Self> {
         let mut fields = key.splitn(4, '/');
         match [fields.next(), fields.next(), fields.next(), fields.next()] {
-            [Some(id), None, None, None] => Some(Self::Observed(canonical_id(id)?)),
+            [Some(id), None, None, None] => Some(Self::Observed(Id::parse_canonical(id)?)),
             [Some("owned"), Some(uid), Some(id), None] => {
-                Some(Self::Owned(canonical_uid(uid)?, canonical_id(id)?))
+                Some(Self::Owned(canonical_uid(uid)?, Id::parse_canonical(id)?))
             }
             [Some("runs"), Some(uid), Some(id), None] => {
-                Some(Self::Run(canonical_uid(uid)?, canonical_id(id)?))
+                Some(Self::Run(canonical_uid(uid)?, Id::parse_canonical(id)?))
             }
             _ => None,
         }
@@ -741,11 +741,6 @@ impl RecordingKey {
                 }),
         }
     }
-}
-
-/// Parse the unique spelling used in the store's directory and segment names.
-fn canonical_id(s: &str) -> Option<Id> {
-    s.parse::<Id>().ok().filter(|id| id.to_string() == s)
 }
 
 /// Parse a canonical user directory name.
@@ -4309,7 +4304,9 @@ mod tests {
             assert!(RecordingKey::parse(&key.to_string()) == Some(key));
         }
         for invalid in [
-            id.to_string().to_ascii_lowercase(),
+            id.to_string().to_ascii_uppercase(),
+            id.to_string().replace('-', ""),
+            id.to_legacy(),
             format!("/{id}"),
             format!("owned/+1/{id}"),
             format!("owned/4294967296/{id}"),

@@ -53,7 +53,8 @@ pub(crate) fn name(text: &str) -> Result<String, String> {
     if text.starts_with('-') {
         return Err("a name does not start with '-'".into());
     }
-    if text.parse::<Id>().is_ok() {
+    // An old id only as ttx wrote it: a lowercase word of that shape is a name.
+    if text.parse::<Id>().is_ok() || Id::from_legacy(text).is_some() {
         return Err("that is a recording id, not a name".into());
     }
     Ok(text.to_owned())
@@ -254,7 +255,17 @@ pub(crate) struct Live {
 impl Live {
     /// A detachable session's socket, beside its entry.
     pub(crate) fn socket(&self) -> PathBuf {
-        self.dir.join(format!("{}.sock", self.entry.id))
+        let path = self.dir.join(format!("{}.sock", self.entry.id));
+        // A proxy started before the UUID ids bound its socket under the old spelling.
+        let legacy = self
+            .entry
+            .id
+            .parse::<Id>()
+            .map(|id| self.dir.join(format!("{}.sock", id.to_legacy())));
+        match legacy {
+            Ok(legacy) if !path.exists() && legacy.exists() => legacy,
+            _ => path,
+        }
     }
 
     /// Whether a terminal is attached: `fixed` for a proxy that stays with the one it
@@ -341,10 +352,13 @@ fn read_entry(path: &Path) -> Option<Live> {
     }
     let mut buf = Vec::new();
     f.take(MAX_ENTRY).read_to_end(&mut buf).ok()?;
-    let entry: Entry = serde_json::from_slice(&buf).ok()?;
+    let mut entry: Entry = serde_json::from_slice(&buf).ok()?;
     // As a proxy writes it: under its own id, and any name and group a valid one.
     let file_id = path.file_stem()?.to_str()?;
-    if entry.id.parse::<Id>().is_err()
+    // A proxy started before the UUID ids files itself under the old spelling: still
+    // live, so listed and pruned as any other, and shown by its UUID text.
+    let id = Id::parse_canonical(&entry.id).or_else(|| Id::from_legacy(&entry.id));
+    if id.is_none()
         || entry.id != file_id
         || !(entry.name.is_empty() || name(&entry.name).is_ok())
         || entry.groups.len() > ttx_api::MAX_GROUPS
@@ -352,6 +366,7 @@ fn read_entry(path: &Path) -> Option<Live> {
     {
         return None;
     }
+    entry.id = id?.to_string();
     Some(Live {
         entry,
         owner: meta.uid(),
@@ -382,6 +397,26 @@ pub(crate) fn own_entries() -> Vec<Entry> {
         .filter(|l| l.owner == me)
         .map(|l| l.entry)
         .collect()
+}
+
+/// Whether the spool directory `dir`, named by an id in the old spelling, belongs to a
+/// session of this user still running: a proxy started before the UUID ids, which would
+/// recreate the directory under that name if it were renamed now.
+/// Looked for in this process's registry and in the `/tmp` one a proxy without
+/// `XDG_RUNTIME_DIR` uses.
+pub(crate) fn writes_spool(dir: &Path) -> bool {
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let Some(name) = dir.file_name() else {
+        return false;
+    };
+    [
+        self::dir(),
+        PathBuf::from(format!("/tmp/ttx-{me}/sessions")),
+    ]
+    .iter()
+    .filter_map(|registry| read_entry(&registry.join(name).with_extension("json")))
+    .any(|l| l.owner == me && alive(&l.entry, l.owner))
 }
 
 /// The sessions the caller may see: their own, or everyone's for root.
@@ -485,7 +520,7 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
         .unwrap_or(0)
         .max(4);
     let mut out = format!(
-        "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<16} VIEWERS{}\n",
+        "{:<width$} {:<36} {:<5} {:<9} {:<7} {:<7} {:<8} {:<16} VIEWERS{}\n",
         "NAME",
         "ID",
         "KIND",
@@ -504,7 +539,7 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
             e.shell_pid.to_string()
         };
         let row = format!(
-            "{:<width$} {:<26} {:<5} {:<9} {:<7} {:<7} {:<8} {:<16} {:<7}{}",
+            "{:<width$} {:<36} {:<5} {:<9} {:<7} {:<7} {:<8} {:<16} {:<7}{}",
             shown(&e.name),
             shown(&e.id),
             kind(e),
@@ -530,14 +565,11 @@ fn table(live: &[Live], now: u64, owners: bool) -> String {
     out
 }
 
-/// The shortest start of an id that names a session: long enough not to be typed by accident.
-const MIN_PREFIX: usize = 6;
-
 /// The running session `target` names among those the caller may see, as every command
-/// that takes one reads it: its name, its recording id, or the start of its id (six
-/// characters at least) that no other session's shares. A name or a whole id is matched
-/// before an id's start, so a session's name never stops working because another's id
-/// begins that way. `None` when nothing matches; refused, listing them, when several do
+/// that takes one reads it: its name, its recording id, or the start or end of its id (six
+/// hex digits at least, dashes optional) that no other session's shares. A name or a whole
+/// id is matched before part of an id, so a session's name never stops working because
+/// another's id begins that way. `None` when nothing matches; refused, listing them, when several do
 /// (root sees every user's sessions, and a user can copy another's name).
 pub(crate) fn resolve(target: &str) -> anyhow::Result<Option<Live>> {
     pick(visible(), target)
@@ -545,7 +577,19 @@ pub(crate) fn resolve(target: &str) -> anyhow::Result<Option<Live>> {
 
 /// [`resolve`], with nothing matching an error.
 pub(crate) fn require(target: &str) -> anyhow::Result<Live> {
-    resolve(target)?.with_context(|| format!("no running session {target}: see `ttx shell list`"))
+    require_in(visible(), target)
+}
+
+/// [`require`] over `live`, apart from where the sessions are read.
+fn require_in(live: Vec<Live>, target: &str) -> anyhow::Result<Live> {
+    if let Some(l) = pick(live, target)? {
+        return Ok(l);
+    }
+    // Only once nothing matched: an old spelling is named with its UUID text.
+    if let Err(e @ ttx_id::ParseIdError::Legacy(..)) = target.parse::<Id>() {
+        anyhow::bail!("{target}: {e}");
+    }
+    anyhow::bail!("no running session {target}: see `ttx shell list`")
 }
 
 /// The session id `target` names: a whole id as it is, though no session the caller may see
@@ -558,7 +602,7 @@ pub(crate) fn id_of(target: &str) -> anyhow::Result<Id> {
     l.entry
         .id
         .parse()
-        .map_err(|e| anyhow::anyhow!("{}: {e:?}", l.entry.id))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", l.entry.id))
 }
 
 /// The sessions a command that takes several means: `@GROUP`'s members (none is an error,
@@ -585,22 +629,16 @@ fn pick(live: Vec<Live>, target: &str) -> anyhow::Result<Option<Live>> {
         |l: &Live| l.entry.id == target || (!l.entry.name.is_empty() && l.entry.name == target);
     let mut found: Vec<Live> = if live.iter().any(exact) {
         live.into_iter().filter(exact).collect()
-    } else if target.len() >= MIN_PREFIX {
-        // Ids are written in capitals, and read as Crockford's base32 reads them:
-        // in either case, with I and L as 1 and O as 0.
-        let start: String = target
-            .chars()
-            .map(|c| match c.to_ascii_uppercase() {
-                'I' | 'L' => '1',
-                'O' => '0',
-                c => c,
-            })
-            .collect();
-        live.into_iter()
-            .filter(|l| l.entry.id.starts_with(&start))
-            .collect()
     } else {
-        Vec::new()
+        // Ids are validated in `visible`; part of one is hex in either case.
+        live.into_iter()
+            .filter(|l| {
+                l.entry
+                    .id
+                    .parse::<Id>()
+                    .is_ok_and(|id| id.is_abbreviated_by(target))
+            })
+            .collect()
     };
     anyhow::ensure!(
         found.len() < 2,
@@ -768,6 +806,7 @@ mod tests {
             "-v",
             "--force",
             &id,
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         ] {
             assert!(name(bad).is_err(), "{bad:?}");
         }
@@ -928,12 +967,34 @@ mod tests {
         assert_eq!(scan(&dir, false).len(), 1);
     }
 
+    #[test]
+    fn a_proxy_filed_under_the_old_spelling_is_live_and_shown_as_a_uuid() {
+        let (_base, dir) = registry();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("registry");
+        let id = Id::try_now().expect("id");
+        let old = id.to_legacy();
+        write_entry(
+            &dir.join(format!("{old}.json")),
+            &this_process(&old, "build"),
+        )
+        .expect("old");
+        let live = scan(&dir, true);
+        assert_eq!(live.len(), 1, "not pruned");
+        assert_eq!(live[0].entry.id, id.to_string());
+        assert_eq!(live[0].socket(), dir.join(format!("{id}.sock")));
+        fs::write(dir.join(format!("{old}.sock")), b"").expect("its socket");
+        assert_eq!(live[0].socket(), dir.join(format!("{old}.sock")));
+    }
+
     fn sample() -> Vec<Live> {
         vec![
             Live {
                 entry: Entry {
                     name: "release-night".into(),
-                    id: "0kx3qgz8f5m2a7r9c1d4e6h8j0".into(),
+                    id: "019ab3c4-d5e6-7a00-8000-00000000aa01".into(),
                     proxy_pid: 900,
                     proxy_start: 1,
                     shell_pid: 901,
@@ -951,7 +1012,7 @@ mod tests {
             Live {
                 entry: Entry {
                     name: "build".into(),
-                    id: "0kx3qgz8f5m2a7r9c1d4e6h8j1".into(),
+                    id: "019ab3c4-d5e6-7a00-8000-00000000bb02".into(),
                     proxy_pid: 920,
                     proxy_start: 1,
                     shell_pid: 921,
@@ -969,7 +1030,7 @@ mod tests {
             Live {
                 entry: Entry {
                     name: String::new(),
-                    id: "0kx3qh1b2c3d4e5f6g7h8j9k0m".into(),
+                    id: "019ab3c7-1111-7000-8000-0000000cc003".into(),
                     proxy_pid: 950,
                     proxy_start: 1,
                     shell_pid: 0,
@@ -987,7 +1048,7 @@ mod tests {
             Live {
                 entry: Entry {
                     name: "fixed".into(),
-                    id: "0kx3qh1b2c3d4e5f6g7h8j9k0n".into(),
+                    id: "019ab3c7-1111-7000-8000-0000000dd004".into(),
                     proxy_pid: 960,
                     proxy_start: 1,
                     shell_pid: 961,
@@ -1010,11 +1071,11 @@ mod tests {
         assert_eq!(
             table(&sample(), 10_000, false),
             "\
-NAME          ID                         KIND  TERMINAL  PID     STARTED LAST OUT STATE            VIEWERS
-release-night 0kx3qgz8f5m2a7r9c1d4e6h8j0 shell pts/3     901     2h      5s       attached         1
-build         0kx3qgz8f5m2a7r9c1d4e6h8j1 shell -         921     10m     1m       detached         0
--             0kx3qh1b2c3d4e5f6g7h8j9k0m agent -         -       1m      1m       running          -
-fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s      attached (fixed) -
+NAME          ID                                   KIND  TERMINAL  PID     STARTED LAST OUT STATE            VIEWERS
+release-night 019ab3c4-d5e6-7a00-8000-00000000aa01 shell pts/3     901     2h      5s       attached         1
+build         019ab3c4-d5e6-7a00-8000-00000000bb02 shell -         921     10m     1m       detached         0
+-             019ab3c7-1111-7000-8000-0000000cc003 agent -         -       1m      1m       running          -
+fixed         019ab3c7-1111-7000-8000-0000000dd004 shell pts/7     961     30s     30s      attached (fixed) -
 "
         );
         let root = table(&sample(), 10_000, true);
@@ -1033,44 +1094,63 @@ fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s    
     }
 
     #[test]
-    fn a_session_is_named_by_its_name_its_id_or_a_start_of_its_id_no_other_shares() {
+    fn a_session_is_named_by_its_name_its_id_or_a_start_or_end_of_its_id_no_other_shares() {
         fn pid(live: &[Live], target: &str) -> anyhow::Result<Option<u32>> {
             pick(live.to_vec(), target).map(|l| l.map(|l| l.entry.proxy_pid))
         }
-        // As a proxy writes them: in capitals.
-        let mut live = sample();
-        for l in &mut live {
-            l.entry.id = l.entry.id.to_ascii_uppercase();
-        }
+        let live = sample();
         assert_eq!(pid(&live, "build").ok(), Some(Some(920)));
         assert_eq!(
-            pid(&live, "0KX3QGZ8F5M2A7R9C1D4E6H8J0").ok(),
+            pid(&live, "019ab3c4-d5e6-7a00-8000-00000000aa01").ok(),
             Some(Some(900))
         );
         assert_eq!(
-            pid(&live, "0kx3qh1b2c3d4e5f6g7h8j9k0m").ok(),
+            pid(&live, "019AB3C7-1111-7000-8000-0000000CC003").ok(),
             Some(Some(950)),
-            "typed in lower case"
+            "typed in upper case"
         );
-        live[0].entry.id = "1ABCDEFGH2JKMNPQRSTVWXYZ01".into();
-        assert_eq!(pid(&live, "1abcde").ok(), Some(Some(900)), "a start");
-        assert_eq!(pid(&live, "labcde").ok(), Some(Some(900)), "l is 1");
-        live[0].entry.id = "0KX3QGZ8F5M2A7R9C1D4E6H8J0".into();
-        let two = pid(&live, "0kx3qh1b2c3d4e5f6g7h8j9k0")
+        assert_eq!(
+            pid(&live, "019ab3c4d5e67a00800000000000aa").ok(),
+            Some(Some(900)),
+            "a start, without dashes"
+        );
+        assert_eq!(pid(&live, "00aa01").ok(), Some(Some(900)), "an end");
+        // 26 hex digits also spell an old id: a start of one all the same (the samples
+        // share 26, so one alone).
+        let start = "019ab3c4d5e67a008000000000";
+        assert!(matches!(
+            start.parse::<Id>(),
+            Err(ttx_id::ParseIdError::TooShort(26))
+        ));
+        assert_eq!(
+            require_in(live[..1].to_vec(), start)
+                .map(|l| l.entry.proxy_pid)
+                .ok(),
+            Some(900)
+        );
+        let old = require_in(live.clone(), "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .expect_err("an old id no session has")
+            .to_string();
+        assert!(
+            old.contains("01563e3a-b5d3-d676-4c61-efb99302bd5b"),
+            "{old}"
+        );
+        let two = pid(&live, "019ab3c7-1111")
             .expect_err("a start two share")
             .to_string();
         assert!(
-            two.contains("0KX3QH1B2C3D4E5F6G7H8J9K0M - (uid 1001)")
-                && two.contains("0KX3QH1B2C3D4E5F6G7H8J9K0N fixed (uid 1000)")
+            two.contains("019ab3c7-1111-7000-8000-0000000cc003 - (uid 1001)")
+                && two.contains("019ab3c7-1111-7000-8000-0000000dd004 fixed (uid 1000)")
                 && two.contains("give the whole id"),
             "{two}"
         );
-        assert!(pid(&live, "0KX3QG").is_err(), "six characters two share");
-        assert_eq!(pid(&live, "0KX3Q").ok(), Some(None), "five are no start");
+        assert!(pid(&live, "019ab3").is_err(), "six characters all share");
+        assert_eq!(pid(&live, "019ab").ok(), Some(None), "five are no start");
         assert_eq!(pid(&live, "nothing").ok(), Some(None));
+        let mut live = live;
         // A name is matched before a start of an id that spells it.
-        live[1].entry.name = "0KX3QH".into();
-        assert_eq!(pid(&live, "0KX3QH").ok(), Some(Some(920)));
+        live[1].entry.name = "019ab3".into();
+        assert_eq!(pid(&live, "019ab3").ok(), Some(Some(920)));
         // Two users' sessions of one name, as root sees them: listed with their owners.
         live[1].entry.name = "build".into();
         live[3].entry.name = "build".into();
@@ -1096,13 +1176,13 @@ fixed         0kx3qh1b2c3d4e5f6g7h8j9k0n shell pts/7     961     30s     30s    
         let joined = vec![
             (
                 1000,
-                "0kx3qgz8f5m2a7r9c1d4e6h8j1".to_owned(),
+                "019ab3c4-d5e6-7a00-8000-00000000bb02".to_owned(),
                 vec!["cd".to_owned()],
             ),
             // Another owner's join of a copied id joins nothing of this one's.
             (
                 1001,
-                "0kx3qh1b2c3d4e5f6g7h8j9k0n".to_owned(),
+                "019ab3c7-1111-7000-8000-0000000dd004".to_owned(),
                 vec!["cd".to_owned()],
             ),
         ];

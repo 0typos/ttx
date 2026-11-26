@@ -104,7 +104,14 @@ fn request(wait: Option<f64>, env: Vec<String>) -> anyhow::Result<Submit> {
 }
 
 fn ask(terminal: &str, req: &Submit) -> anyhow::Result<Reply> {
-    let path = socket_path(terminal);
+    let mut path = socket_path(terminal);
+    // A proxy started before the UUID ids bound its queue under the old spelling.
+    if let Ok(id) = terminal.parse::<ttx_id::Id>()
+        && !path.exists()
+        && socket_path(&id.to_legacy()).exists()
+    {
+        path = socket_path(&id.to_legacy());
+    }
     let mut s = UnixStream::connect(&path).with_context(|| {
         format!(
             "connect to {} (is the terminal owned and open?)",

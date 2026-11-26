@@ -35,6 +35,9 @@ fn a_client_lists_terminals_and_exits() {
     let child = Command::new(&ttx)
         .arg("list")
         .env("TTX_SOCKET", &sock)
+        // Never the user's own state or spool: `ttx` renames old ids there.
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env_remove("TTX_SPOOL")
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn ttx list; build the workspace or set TTX_TEST_CLI");
@@ -60,6 +63,9 @@ fn a_client_lists_terminals_and_exits() {
     let untrack = Command::new(&ttx)
         .args(["capture", "untrack", "pts3", "testing"])
         .env("TTX_SOCKET", &sock)
+        // Never the user's own state or spool: `ttx` renames old ids there.
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .env_remove("TTX_SPOOL")
         .output()
         .expect("run ttx capture untrack");
     assert!(!untrack.status.success());

@@ -834,10 +834,10 @@ fn shell_words(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Time-sortable by the evidence's wall clock, the rest a hash of the
-/// record kind, the terminal, and the coordinate: the same evidence always
-/// gives the same id, and a command started by a return differs from the
-/// return's submission.
+/// A UUIDv7, time-sortable by the evidence's wall clock, its random bits a
+/// hash of the record kind, the terminal, and the coordinate: the same
+/// evidence always gives the same id, and a command started by a return
+/// differs from the return's submission.
 fn id(kind: u8, terminal: Id, at: Coord, unix_ns: u64) -> Id {
     let mut h = blake3::Hasher::new();
     h.update(&[kind]);
@@ -860,6 +860,22 @@ mod tests {
             offset,
             byte: 0,
         }
+    }
+
+    #[test]
+    fn a_command_id_is_a_v7_uuid_fixed_by_its_evidence() {
+        let made = id(b'c', Id::from_u128(1), at(3), 1_700_000_000_123_456_789);
+        assert_eq!((made.as_u128() >> 76) & 0xf, 7, "version");
+        assert_eq!((made.as_u128() >> 62) & 0b11, 0b10, "variant");
+        assert_eq!(made.unix_millis(), 1_700_000_000_123);
+        assert_eq!(
+            made,
+            id(b'c', Id::from_u128(1), at(3), 1_700_000_000_123_456_789)
+        );
+        assert_ne!(
+            made,
+            id(b's', Id::from_u128(1), at(3), 1_700_000_000_123_456_789)
+        );
     }
 
     #[test]

@@ -8,8 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+libc = "0.2"
 ttx-id = { path = "../ttx-id" }
 
 [dev-dependencies]
 tempfile = "3"
-libc = "0.2"

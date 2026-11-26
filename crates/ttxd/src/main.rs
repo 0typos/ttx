@@ -85,6 +85,22 @@ fn main() -> anyhow::Result<()> {
     daemon.stop()
 }
 
+/// The store's names in UUID text (DISCOVERY decision 52), once, before anything reads it.
+/// Any failure stops the start: deletion and the spool mirror look only under UUID names, so
+/// on a half-renamed store a deleted recording would come back and a mirrored one be doubled.
+fn migrate_ids(data_dir: &Path) -> anyhow::Result<ttx_log::migrate::Outcome> {
+    let ids = ttx_log::migrate::run(data_dir, 5, true, true, |_| false).context(
+        "rename the store to UUID ids (see `Upgrading to UUID ids` in docs/operator.md)",
+    )?;
+    anyhow::ensure!(
+        ids.skipped == 0,
+        "rename the store to UUID ids: {} directories under old names were left as they \
+         are (unreadable, or deeper than the walk goes)",
+        ids.skipped
+    );
+    Ok(ids)
+}
+
 /// Open the store and the capture, close what an unclean stop left, and start the server and
 /// the background threads: everything the capture loop holds, in the order it is taken.
 fn start(opts: config::Options) -> anyhow::Result<Daemon> {
@@ -105,6 +121,13 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         }
         None => None,
     };
+    let ids = migrate_ids(&data_dir)?;
+    if ids.renamed + ids.rewritten > 0 {
+        eprintln!(
+            "ttxd: store ids in UUID text: {} renamed, {} rewritten",
+            ids.renamed, ids.rewritten
+        );
+    }
     // What root set last outlasts a restart; the flags set only the first.
     let loaded_settings = settings::Settings::load(&data_dir, opts.level, opts.allow_input);
     let keep_pinned_evidence = loaded_settings.is_ok();
@@ -133,6 +156,14 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         "{boot_id}/{}",
         health::unix_ns()
     )));
+    if ids.repeated {
+        health.emit(
+            "ids-migrated",
+            ids.renamed as u64,
+            "store names in the old 26-character id spelling were found and renamed again: \
+             an older ttxd or ttx wrote to the store",
+        );
+    }
     // Age takes only text the indexer logged: without one, only copies a `ttx shell` also saved.
     if opts.indexer.is_none() && policy.kind_max_ages.iter().any(|&age| age != 0) {
         let warning = "maximum ages are set but there is no indexer: no text is logged, so \
@@ -3242,6 +3273,17 @@ mod tests {
 
         fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(prepare_store(&store).is_err());
+    }
+
+    #[test]
+    fn any_failure_renaming_the_store_to_uuid_ids_stops_the_start() {
+        let root = tempfile::tempdir().expect("store");
+        // A rewrite's debris that cannot be removed: EISDIR, not two names for one id.
+        fs::create_dir(root.path().join(".labels.ids-new")).unwrap();
+        let error = migrate_ids(root.path()).expect_err("a half-renamed store");
+        let io = error.downcast_ref::<std::io::Error>().expect("io error");
+        assert_ne!(io.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!root.path().join(ttx_log::migrate::MARKER).exists());
     }
 
     #[test]

@@ -10,6 +10,8 @@ mod common;
 
 fn private(socket: &std::path::Path, spool: &std::path::Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["private", "sh", "-c", "echo SECRET-$((40+2))"])
         .env("TTX_SOCKET", socket)
         .env("TTX_SPOOL", spool)
@@ -51,6 +53,8 @@ fn no_terminal_is_started_inside_a_private_one() {
         &["shell", "--agent"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(line)
             .env("TTX_PRIVATE", "1")
             .stdin(Stdio::null())
@@ -66,6 +70,8 @@ fn a_shell_command_runs_under_a_proxy_and_passes_its_exit_code_on() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spool = tmp.path().join("spool");
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "--", "sh", "-c", "echo EXEC-$((40+2)); exit 3"])
         .env("TTX_SPOOL", &spool)
         .env("TTX_SOCKET", tmp.path().join("none.sock"))
@@ -80,6 +86,8 @@ fn a_shell_command_runs_under_a_proxy_and_passes_its_exit_code_on() {
 #[test]
 fn a_command_on_pipes_runs_inside_a_private_terminal_unrecorded() {
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["exec", "sh", "-c", "echo ran"])
         .env("TTX_PRIVATE", "1")
         .stdin(Stdio::null())

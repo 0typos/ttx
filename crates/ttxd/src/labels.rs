@@ -193,8 +193,8 @@ impl Labels {
 mod tests {
     use super::*;
 
-    const OWN: &str = "owned/1000/0123456789ABCDEFGHJKMNPQRS";
-    const COPY: &str = "0123456789ABCDEFGHJKMNPQRT";
+    const OWN: &str = "owned/1000/019ab3c4-d5e6-7a00-8000-000000000001";
+    const COPY: &str = "019ab3c4-d5e6-7a00-8000-000000000002";
 
     fn label<'a>(labels: &'a Labels, key: &str) -> Option<&'a str> {
         labels.get(key).map(String::as_str)
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn a_label_is_kept_across_a_restart_until_cleared_or_its_recording_is_deleted() {
         let data = tempfile::tempdir().expect("tempdir");
-        let other = "0123456789ABCDEFGHJKMNPQRV";
+        let other = "019ab3c4-d5e6-7a00-8000-000000000003";
         let mut labels = Labels::load(data.path());
         assert!(labels.set(OWN, "deploy", false).expect("set"));
         assert!(!labels.set(OWN, "deploy", false).expect("same"));
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(label(&labels, other), Some("build"));
         assert!(labels.set(OWN, "", false).expect("clear"));
         labels
-            .forget(&["0123456789ABCDEFGHJKMNPQRV".into()])
+            .forget(&["019ab3c4-d5e6-7a00-8000-000000000003".into()])
             .expect("forget");
         let labels = Labels::load(data.path());
         assert!(labels.get(OWN).is_none() && labels.get(other).is_none());
@@ -245,8 +245,8 @@ mod tests {
 
         // The shell's own name wins over one the copy was given meanwhile.
         let (copy, own) = (
-            "0123456789ABCDEFGHJKMNPQRW",
-            "owned/1000/0123456789ABCDEFGHJKMNPQRX",
+            "019ab3c4-d5e6-7a00-8000-000000000004",
+            "owned/1000/019ab3c4-d5e6-7a00-8000-000000000005",
         );
         labels.set(copy, "copy", false).expect("set");
         labels.set(own, "shell", false).expect("set");
@@ -255,7 +255,7 @@ mod tests {
 
         // Deleting the shell's recording takes the copy's alias and the name with it.
         labels
-            .forget(&["0123456789ABCDEFGHJKMNPQRX".into()])
+            .forget(&["019ab3c4-d5e6-7a00-8000-000000000005".into()])
             .expect("forget");
         let labels = Labels::load(data.path());
         assert!(labels.get(copy).is_none() && !labels.paired(copy));

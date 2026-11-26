@@ -10,6 +10,9 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
+mod common;
+
 fn frame(n: u64, body: Body) -> Vec<u8> {
     ttx_frame::encode(&v1::Frame {
         time: Some(v1::Time {
@@ -32,6 +35,8 @@ fn output(n: u64, data: &[u8]) -> Vec<u8> {
 
 fn ttx(args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(args)
         .output()
         .expect("run ttx");
@@ -61,6 +66,8 @@ fn index_reports_unchanged_and_failed_recordings_separately() {
         "indexed 0 terminals, 1 unchanged",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(["index", "build", "--db"])
             .arg(&db)
             .arg(&source)
@@ -118,6 +125,8 @@ fn standalone_index_scrubs_on_an_empty_scan_or_after_a_later_root_error() {
         if missing_root {
             ttx_log::tombstone::bury(&recording, "test deletion").expect("tombstone");
             let error = Command::new(env!("CARGO_BIN_EXE_ttx"))
+                .env("XDG_STATE_HOME", common::state_home())
+                .env_remove("TTX_SPOOL")
                 .args(["index", "build", "--db", db_arg])
                 .arg(&source)
                 .arg(&absent)
@@ -163,6 +172,8 @@ fn the_running_indexer_indexes_a_recording_created_after_startup() {
         fs::create_dir(root.path().join(directory)).expect("store directory");
     }
     let indexer = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .arg("__indexd")
         .arg(root.path())
         .spawn()
@@ -274,6 +285,8 @@ fn a_marked_command_is_derived_and_its_output_names_it() {
         .to_string();
     assert_eq!(ttx(&["search", "--db", db, "no-such-match"]), "[]\n");
     let invalid = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .current_dir(root.path())
         .args(["search", "--db", "--pretty", "widget-frobnicator"])
         .output()

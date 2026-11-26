@@ -818,7 +818,7 @@ mod tests {
             "  /usr/bin/ttx track pts3",
             "ttx pause because",
             "ttx resume",
-            "ttx delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
+            "ttx delete 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
             "env A=1 ttx private",
             "/usr/bin/ttx __private sh",
             "echo hi; ttx untrack",
@@ -826,7 +826,7 @@ mod tests {
             "  /usr/bin/ttx capture track pts3",
             "ttx capture pause --for 1m because",
             "ttx capture resume",
-            "ttx store delete 01M5TCQPD3NT98JMNFQZ4M7MZT",
+            "ttx store delete 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
             "ttx store prune --older-than 1h --yes",
             "ttx token issue x",
             "ttx token unlock --proxy 1",
@@ -839,7 +839,7 @@ mod tests {
             "/usr/bin/ttx shell --token=ci --group prod --agent",
             "ttx shell --group prod --token ci --agent",
             "ttx key create ci --session x",
-            "ttx key approve 01M5TCQPD3NT98JMNFQZ4M7MZT",
+            "ttx key approve 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
             "ttx shell group add build deploy",
         ] {
             assert!(is_privacy_command(t), "{t}");

@@ -35,6 +35,7 @@ impl Fixture {
             ("TTX_SPOOL".into(), p.join("spool")),
             ("TTX_SOCKET".into(), p.join("absent.sock")),
             ("XDG_RUNTIME_DIR".into(), p.join("runtime")),
+            ("XDG_STATE_HOME".into(), p.join("state")),
         ]
     }
 
@@ -627,6 +628,7 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
     let runtime = f.dir.path().join("runtime");
     let agent_spool = f.dir.path().join("agent-spool");
     let mut agent = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
         .args(["shell", "--agent"])
         .env("TTX_SPOOL", &agent_spool)
         .env("XDG_RUNTIME_DIR", &runtime)
@@ -650,6 +652,8 @@ fn a_command_in_an_agent_terminal_only_watches_a_session() {
         std::thread::sleep(Duration::from_millis(20));
     };
     let run = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
+        .env_remove("TTX_SPOOL")
         .args([
             "exec",
             "--session",

@@ -97,7 +97,10 @@ fn gather(storage: bool) -> Report {
         level: Err(String::new()),
         tty,
         terminal: Err(String::new()),
-        shell: std::env::var("TTX_TERMINAL").ok(),
+        // A shell started before the UUID ids (decision 52) names itself the old way.
+        shell: std::env::var("TTX_TERMINAL")
+            .ok()
+            .map(|here| ttx_id::Id::legacy_token(&here).unwrap_or(here)),
         notices: Err(String::new()),
         storage: Err(String::new()),
         now_unix_ns: now,
@@ -532,7 +535,7 @@ mod tests {
     #[test]
     fn root_sees_storage_and_an_untracked_ttx_shell_says_so() {
         let mut report = healthy();
-        report.shell = Some("01ABC".into());
+        report.shell = Some("01a174cb-d9a3-7e92-8952-afbfc943d3fa".into());
         report.notices = Ok(Vec::new());
         if let Ok(Some(t)) = &mut report.terminal {
             t.untracked = true;
@@ -553,7 +556,7 @@ mod tests {
             [
                 "indexer   /usr/local/bin/ttx, no failures in the past hour",
                 "here      pts4, not recorded now (untracked or paused), no output recorded yet, owner uid 1000",
-                "          inside a ttx shell (TTX_TERMINAL), recorded as 01ABC",
+                "          inside a ttx shell (TTX_TERMINAL), recorded as 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
                 "notices   none in the past hour",
                 "storage   raw 3.0 GiB of 8.0 GiB, 120.0 GiB free on its filesystem",
             ]

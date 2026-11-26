@@ -1,7 +1,7 @@
 [package]
 name = "ttx-id"
 version = "0.1.0"
-description = "128-bit time-sortable identifiers for ttx entities"
+description = "128-bit time-sortable identifiers for ttx entities (UUIDv7)"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

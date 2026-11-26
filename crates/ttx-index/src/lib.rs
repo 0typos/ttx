@@ -41,7 +41,8 @@ pub enum Error {
     LivePrefixChanged,
 }
 
-const SCHEMA_VERSION: i64 = 7;
+// 8: ids are UUID text (decision 52); keys and command ids are derived again.
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS text_chunks (

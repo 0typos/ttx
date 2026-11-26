@@ -1719,7 +1719,11 @@ pub(crate) fn attach(live: &crate::session::Live, view: bool) -> anyhow::Result<
         "the socket of {name} is held by another process"
     );
     anyhow::ensure!(
-        std::env::var("TTX_TERMINAL").ok().as_deref() != Some(e.id.as_str()),
+        std::env::var("TTX_TERMINAL")
+            .ok()
+            .map(|here| ttx_id::Id::legacy_token(&here).unwrap_or(here))
+            .as_deref()
+            != Some(e.id.as_str()),
         "you are in {name} already"
     );
     // SAFETY: isatty only queries the descriptor.

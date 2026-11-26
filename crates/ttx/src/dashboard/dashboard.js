@@ -2480,7 +2480,7 @@ function codeCommand() {
   else if (byId("opt-manage").checked) parts.push("--manage-retention");
   const tty = byId("opt-control-tty");
   const terminal = tty.value.trim();
-  const goodTty = /^(pts\d{1,6}|[0-9A-Za-z]{26})$/.test(terminal);
+  const goodTty = /^(pts\d{1,6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(terminal);
   tty.setAttribute("aria-invalid", byId("opt-control").checked && !goodTty ? "true" : "false");
   if (byId("opt-control").checked) {
     if (goodTty) parts.push("--control", terminal);

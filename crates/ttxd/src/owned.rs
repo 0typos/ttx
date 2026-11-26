@@ -128,11 +128,13 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
     };
     // A spool full of junk costs no budget but still costs a walk.
     for entry in entries.flatten().take(MAX_ENTRIES) {
-        // The canonical spelling: id parsing folds case and look-alikes.
+        // The canonical spelling, or the pre-UUID one a spool not yet renamed
+        // (or an old writer) has, copied under its UUID text. An uppercase
+        // or undashed name is another directory, never merged into it.
         let Some(terminal) = entry
             .file_name()
             .to_str()
-            .and_then(|n| n.parse::<Id>().ok())
+            .and_then(|n| Id::parse_canonical(n).or_else(|| Id::from_legacy(n)))
             .map(|id| id.to_string())
         else {
             continue;
@@ -145,13 +147,21 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
         {
             continue;
         }
-        let Ok(dir) = open_at(
+        let dir = match open_at(
             spool,
             Path::new(&entry.file_name()),
             rustix::fs::OFlags::DIRECTORY,
-        ) else {
-            done.refuse(format!("{terminal}: not a directory"));
-            continue;
+        ) {
+            Ok(dir) => dir,
+            // Renamed under us (`ttx` spelling it in UUID text): the next pass finds it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                done.retry = true;
+                continue;
+            }
+            Err(_) => {
+                done.refuse(format!("{terminal}: not a directory"));
+                continue;
+            }
         };
         if dir.metadata().map_or(true, |m| m.uid() != uid) {
             done.refuse(format!("{terminal}: not a directory of uid {uid}"));
@@ -171,7 +181,13 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
             if budget == 0 || room == 0 {
                 return Ok(done);
             }
-            let to = dst.join(&terminal).join(fname);
+            // In the store under its UUID text, the one spelling the expired
+            // marker below and retention use.
+            let to = dst.join(&terminal).join(
+                ttx_log::migrate::uuid_name(fname)
+                    .as_deref()
+                    .unwrap_or(fname),
+            );
             // Expired by retention: copying it again would undo that.
             if ttx_log::tombstone::expired_marker(&to).exists() {
                 continue;
@@ -187,8 +203,19 @@ fn mirror(spool: &File, dst: &Path, uid: u32, budget: u64, cap: u64) -> io::Resu
             } else {
                 room
             };
-            let opened = open_at(&dir, Path::new(fname), rustix::fs::OFlags::NONBLOCK);
-            match opened.and_then(|f| append_growth(f, &to, uid, budget.min(data_room))) {
+            let opened = match open_at(&dir, Path::new(fname), rustix::fs::OFlags::NONBLOCK) {
+                Ok(opened) => opened,
+                // Renamed under us, as above: not a refusal.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    done.retry = true;
+                    continue;
+                }
+                Err(e) => {
+                    done.refuse(format!("{terminal}/{fname}: {e}"));
+                    continue;
+                }
+            };
+            match append_growth(opened, &to, uid, budget.min(data_room)) {
                 Ok(n) => {
                     done.bytes += n;
                     budget -= n.min(budget);
@@ -1321,6 +1348,48 @@ mod tests {
     }
 
     #[test]
+    fn old_spelled_names_are_copied_under_their_uuid_text() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
+        let id = Id::now();
+        let [early, late, new, expired] = [(); 4].map(|()| Id::now());
+        let (legacy, upper, t) = (
+            id.to_legacy(),
+            id.to_string().to_uppercase(),
+            id.to_string(),
+        );
+        let put = |dir: &str, name: String, bytes: &[u8]| {
+            fs::create_dir_all(src.join(dir)).expect("mkdir");
+            fs::write(src.join(dir).join(name), bytes).expect("write");
+        };
+        // A spool not renamed yet (its session ended before any new `ttx` ran),
+        // beside one renamed under a live old writer that then made more.
+        put(&legacy, format!("{}.seg", early.to_legacy()), b"old");
+        put(&legacy, format!("{}.seg", late.to_legacy()), b"late");
+        put(&t, format!("{new}.seg"), b"new");
+        // Retention took it in the store: its old name must not bring it back.
+        put(&t, format!("{}.seg", expired.to_legacy()), b"gone");
+        fs::create_dir_all(dst.join(&t)).expect("mkdir");
+        fs::write(
+            ttx_log::tombstone::expired_marker(&dst.join(&t).join(format!("{expired}.seg"))),
+            b"",
+        )
+        .expect("marker");
+        put(&upper, format!("{new}.seg"), b"upper");
+        let m = mirror(&src, &dst, me(), u64::MAX, u64::MAX).expect("mirror");
+        assert_eq!(
+            m.bytes, 10,
+            "both spellings, one recording; expired and uppercase not"
+        );
+        let copied = |seg: Id| fs::read(dst.join(&t).join(format!("{seg}.seg"))).ok();
+        assert_eq!(copied(early).as_deref(), Some(&b"old"[..]));
+        assert_eq!(copied(late).as_deref(), Some(&b"late"[..]));
+        assert_eq!(copied(new).as_deref(), Some(&b"new"[..]));
+        assert_eq!(copied(expired), None);
+        assert!(!dst.join(&legacy).exists() && !dst.join(&upper).exists());
+    }
+
+    #[test]
     fn growth_is_appended_and_replacements_and_links_are_refused() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (src, dst) = (tmp.path().join("spool"), tmp.path().join("store"));
@@ -1718,15 +1787,15 @@ mod tests {
         let [ended, earlier, live, buried, finished, misspelled] = ids[..] else {
             unreachable!()
         };
-        let lowercase = misspelled.to_string().to_lowercase();
-        assert_ne!(lowercase, misspelled.to_string());
+        let uppercase = misspelled.to_string().to_uppercase();
+        assert_ne!(uppercase, misspelled.to_string());
         let dir = |id: Id| user.join(id.to_string());
         bind_private(&dir(ended), &owner_of(pid, start + 1, "boot")).expect("bound");
         bind_private(&dir(earlier), &owner_of(pid, start, "earlier")).expect("bound");
         for id in [live, buried, finished] {
             bind_private(&dir(id), &owner_of(pid, start, "boot")).expect("bound");
         }
-        bind_private(&user.join(lowercase), &owner_of(pid, start, "boot")).expect("bound");
+        bind_private(&user.join(uppercase), &owner_of(pid, start, "boot")).expect("bound");
         fs::write(dir(buried).join(ttx_log::tombstone::TOMBSTONE), b"").expect("tombstone");
         fs::write(dir(finished).join(PRIVATE_CLOSED), b"").expect("completion");
 

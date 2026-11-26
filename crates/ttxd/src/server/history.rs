@@ -16,8 +16,8 @@ use ttx_log::unsearchable::Unsearchable;
 use crate::labels::Labels;
 
 use super::{
-    RecordingKey, allowed_keys, canonical_id, canonical_uid, history_child, owners_cached,
-    resolve_store_hit, retain_recordings,
+    RecordingKey, allowed_keys, canonical_uid, history_child, owners_cached, resolve_store_hit,
+    retain_recordings,
 };
 
 /// What root's rules keep out of search in each recording a reply names, read once a reply:
@@ -292,7 +292,7 @@ fn list_recordings(
                 .is_some_and(|label| label.to_uppercase().contains(&query)))
             && RecordingKey::parse(key).is_some_and(|key| recording_available(data, &key.dir(data)))
     });
-    // All key forms end in a 26-character time-ordered ID.
+    // All key forms end in a time-ordered ID.
     newest_recordings_first(&mut keys);
     // The index counts each one's commands. A list is still a list without them: the
     // index may not be built yet, or the installed ttx may predate the question.
@@ -397,9 +397,10 @@ fn count_failure_message(status: &Status) -> Option<&str> {
 /// Sort all recording key forms by their shared time-ordered ID suffix.
 fn newest_recordings_first(keys: &mut [String]) {
     keys.sort_unstable_by(|left, right| {
-        right[right.len() - 26..]
-            .cmp(&left[left.len() - 26..])
-            .then_with(|| left.cmp(right))
+        fn id(key: &str) -> &str {
+            key.rsplit('/').next().unwrap_or(key)
+        }
+        id(right).cmp(id(left)).then_with(|| left.cmp(right))
     });
 }
 
@@ -440,7 +441,7 @@ pub(super) fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
         .filter(|entry| {
             entry.file_type().is_ok_and(|kind| kind.is_dir()) && !is_tombstoned(&entry.path())
         })
-        .filter_map(|entry| canonical_id(entry.file_name().to_str()?))
+        .filter_map(|entry| Id::parse_canonical(entry.file_name().to_str()?))
         .collect()
 }
 
@@ -1454,5 +1455,13 @@ exec /bin/cat "$index/reply"
         assert!(!recording_is_quiet(now, 100));
         assert!(recording_is_quiet(now + Duration::from_millis(1), 100));
         assert!(!recording_is_quiet(UNIX_EPOCH - Duration::from_secs(1), 0));
+    }
+
+    #[test]
+    fn every_key_form_sorts_newest_first_by_its_id() {
+        let [a, b, c] = [1, 2, 3].map(|ms| Id::from_parts(ms, 0).to_string());
+        let mut keys = vec![format!("owned/1000/{a}"), c.clone(), format!("runs/0/{b}")];
+        newest_recordings_first(&mut keys);
+        assert_eq!(keys, [c, format!("runs/0/{b}"), format!("owned/1000/{a}")]);
     }
 }

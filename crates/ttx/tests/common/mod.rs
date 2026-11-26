@@ -74,3 +74,30 @@ pub fn principal(name: &str) -> String {
     // SAFETY: getuid cannot fail.
     format!("uid{}/{name}", unsafe { libc::getuid() })
 }
+
+/// `XDG_STATE_HOME` for the running test alone, empty when it first asks: never the user's
+/// state (whose old ids `ttx` renames), and never another test's. A `ttx` given it is also
+/// given its own `TTX_SPOOL` or none, so the developer's spool is not renamed either.
+pub fn state_home() -> PathBuf {
+    static MADE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    // The harness names each test's thread after it; one a test spawned gets its own.
+    let Some(name) = std::thread::current().name().map(|n| n.replace("::", "-")) else {
+        return tempfile::Builder::new()
+            .prefix("state-")
+            .tempdir_in(root)
+            .expect("state home")
+            .keep();
+    };
+    let dir = root.join(env!("CARGO_CRATE_NAME")).join(name);
+    let mut made = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !made.contains(&dir) {
+        // What an earlier run of this test left.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state home");
+        made.push(dir.clone());
+    }
+    dir
+}

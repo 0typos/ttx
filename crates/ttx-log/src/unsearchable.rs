@@ -61,8 +61,14 @@ impl Unsearchable {
         let mut u = Unsearchable::default();
         for line in text.lines() {
             let words: Vec<&str> = line.split(' ').collect();
+            // A segment named before the UUID ids still counts: dropping its
+            // line would make what it hides searchable.
             let at = |segment: &str, offset: &str| -> Option<At> {
-                Some((segment.parse().ok()?, offset.parse().ok()?))
+                let segment = segment
+                    .parse::<Id>()
+                    .ok()
+                    .or_else(|| Id::from_legacy(segment))?;
+                Some((segment, offset.parse().ok()?))
             };
             match words.as_slice() {
                 ["command", cid, segment, offset] => {

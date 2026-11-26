@@ -8,6 +8,8 @@ mod common;
 
 fn status(socket: &std::path::Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["status", "--json"])
         .env("TTX_SOCKET", socket)
         .stdin(Stdio::null())

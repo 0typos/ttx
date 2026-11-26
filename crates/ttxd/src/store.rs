@@ -9,6 +9,9 @@
 //! <root>/terminals/<terminal id>/<segment id>.seg    state, output, input, gap
 //! ```
 //!
+//! Every id in a name is lowercase UUID text (DISCOVERY decision 52); a store from before
+//! is renamed once at start (`ttx_log::migrate`).
+//!
 //! A terminal is a kernel tty object within one boot. The object address is
 //! the key. The kernel's release of the object (the `release_tty` hook) ends
 //! the terminal; as a backstop, a sighting of the same address with a

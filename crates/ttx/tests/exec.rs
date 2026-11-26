@@ -8,10 +8,16 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
+mod common;
+
 /// `ttx exec` with every signal it handles at its default, whatever this runner inherited,
 /// except `ignore`, ignored as `nohup` would.
 fn exec(socket: &std::path::Path, ignore: Option<libc::c_int>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
     command
         .arg("exec")
         .env("TTX_SOCKET", socket)

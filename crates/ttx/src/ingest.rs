@@ -726,7 +726,7 @@ pub fn submissions(db: Option<PathBuf>) -> anyhow::Result<()> {
 /// coordinate the id stands for, then re-index to see it applied.
 pub fn assert(db: Option<PathBuf>, verb: &str, id: &str, reason: &[String]) -> anyhow::Result<()> {
     let db = db_or_default(db)?;
-    let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
+    let id: Id = id.parse().map_err(|e| anyhow::anyhow!("{id}: {e}"))?;
     // An agent asserts under its grant's principal, vouched for by the
     // daemon; an unusable grant is an error, not the human's name.
     let principal = match crate::client::optional_grant()? {
@@ -862,8 +862,8 @@ fn assertion_terminal(recording: &str) -> Option<Id> {
     };
     let (uid, terminal) = owned.split_once('/')?;
     let owner = uid.parse::<u32>().ok()?;
-    let id: Id = terminal.parse().ok()?;
-    (owner.to_string() == uid && id.to_string() == terminal).then_some(id)
+    let id = Id::parse_canonical(terminal)?;
+    (owner.to_string() == uid).then_some(id)
 }
 
 /// Give `a` an id and append it to the log.
@@ -907,7 +907,15 @@ fn assertion_frames(dir: &Path) -> Vec<v1::Assertion> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .collect();
-    segments.sort();
+    // In the order made, by segment id: a log beside a `--db` may still hold old-spelled
+    // names, which sort after the lowercase UUID text of later ones.
+    segments.sort_by_key(|seg| {
+        let stem = seg.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        (
+            Id::parse_canonical(stem).or_else(|| Id::from_legacy(stem)),
+            seg.clone(),
+        )
+    });
     for seg in segments {
         let Ok(reader) = Reader::open(&seg) else {
             continue;
@@ -915,10 +923,14 @@ fn assertion_frames(dir: &Path) -> Vec<v1::Assertion> {
         for payload in reader {
             let Ok(payload) = payload else { break };
             if let Ok(v1::Frame {
-                body: Some(Body::Assertion(a)),
+                body: Some(Body::Assertion(mut a)),
                 ..
             }) = ttx_frame::decode(&payload)
             {
+                // The log is never rewritten: a key made before the UUID ids is read in its new spelling.
+                if let Some(key) = a.recording.as_deref().and_then(ttx_log::migrate::uuid_key) {
+                    a.recording = Some(key);
+                }
                 out.push(a);
             }
         }
@@ -2151,6 +2163,59 @@ mod tests {
         assert_eq!(
             restored.in_force.get(&id.to_string()),
             original.in_force.get(&id.to_string())
+        );
+    }
+
+    #[test]
+    fn an_assertion_made_under_an_old_spelling_applies_to_the_uuid_key() {
+        let log = tempfile::tempdir().expect("assertion log");
+        let id = Id::from_legacy("01ARZ3NDEKTSV4RRFFQ69G5FAV").expect("legacy id");
+        let made = v1::Assertion {
+            kind: v1::assertion::Kind::Reject.into(),
+            segment: Id::from_u128(2).to_bytes().to_vec(),
+            recording: Some(format!("owned/1000/{}", id.to_legacy())),
+            ..Default::default()
+        };
+        append_assertion(log.path(), made, "reject", id).expect("assertion");
+        let read = read_assertions(log.path());
+        assert!(read.in_force.contains_key(&format!("owned/1000/{id}")));
+        assert_eq!(
+            ttx_log::migrate::uuid_key(&id.to_legacy()),
+            Some(id.to_string())
+        );
+        assert_eq!(ttx_log::migrate::uuid_key(&id.to_string()), None);
+    }
+
+    #[test]
+    fn assertion_segments_are_read_in_id_order_across_spellings() {
+        let log = tempfile::tempdir().expect("assertion log");
+        let made = |n: u128| v1::Assertion {
+            kind: v1::assertion::Kind::Reject.into(),
+            recording: Some(format!("owned/1000/{}", Id::from_u128(n))),
+            ..Default::default()
+        };
+        // The older one keeps its old name, which sorts after the newer one's UUID text.
+        let older = Id::from_parts(1_700_000_000_000, 1);
+        let newer = Id::from_parts(1_700_000_000_001, 1);
+        assert!(newer.to_string() < older.to_legacy());
+        for (n, name) in [(1, older.to_legacy()), (2, newer.to_string())] {
+            let one = tempfile::tempdir().expect("one");
+            append_assertion(one.path(), made(n), "reject", Id::from_u128(n)).expect("append");
+            let seg = fs::read_dir(one.path())
+                .expect("list")
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|e| e == "seg"))
+                .expect("a segment");
+            fs::rename(seg, log.path().join(format!("{name}.seg"))).expect("move");
+        }
+        let order: Vec<_> = assertion_frames(log.path())
+            .into_iter()
+            .map(|a| a.recording.expect("key"))
+            .collect();
+        assert_eq!(
+            order,
+            [1, 2].map(|n| format!("owned/1000/{}", Id::from_u128(n)))
         );
     }
 

@@ -497,8 +497,12 @@ fn one(
         .iter()
         .filter_map(|path| {
             let name = path.file_name()?.to_string_lossy();
-            let is_output =
-                name.ends_with(".out") || (name.ends_with(".expired") && name.contains('-'));
+            // `<cid>-<slot>.expired`, not a segment's `<uuid>.expired` (nor, in a directory
+            // not yet renamed, its old spelling's).
+            let is_output = name.ends_with(".out")
+                || name.strip_suffix(".expired").is_some_and(|stem| {
+                    ttx_log::segment_id(path).is_none() && Id::from_legacy(stem).is_none()
+                });
             is_output.then(|| {
                 let size = fs::symlink_metadata(path).map_or(0, |metadata| metadata.len());
                 format!("{name}:{size}")
@@ -654,14 +658,15 @@ fn index_one(
     // Take the frozen records before a replay interrupted by expiry can
     // replace a previously complete command with a shortened one.
     let (mut submissions, mut commands) = log.frozen(expired);
-    let frozen_commands: HashSet<_> = commands.iter().map(|command| command.id).collect();
+    // By start, as the text log keys them: a frozen record may carry a pre-v7 id.
+    let frozen_commands: HashSet<_> = commands.iter().map(|command| command.start).collect();
     derived.submissions.retain(|sub| {
         expired.binary_search(&sub.at.segment).is_err() && shown(sub.at.segment, sub.at.offset)
     });
     submissions.retain(|sub| shown(sub.at.segment, sub.at.offset));
     derived.commands.retain(|command| {
         expired.binary_search(&command.start.segment).is_err()
-            && !frozen_commands.contains(&command.id)
+            && !frozen_commands.contains(&command.start)
             && shown(command.start.segment, command.start.offset)
     });
     commands.retain(|command| shown(command.start.segment, command.start.offset));
@@ -1884,6 +1889,58 @@ mod tests {
                 .expect("rebuilt search"),
             before
         );
+    }
+
+    #[test]
+    fn a_frozen_command_logged_before_uuid_ids_survives_its_rederivation_once() {
+        let data = tempfile::tempdir().expect("store");
+        let dir = data
+            .path()
+            .join("owned/1000")
+            .join(Id::from_u128(1).to_string());
+        fs::create_dir_all(&dir).expect("recording");
+        for (id, bytes) in [
+            (10u64, b"\x1b]133;C;cmdline_url=make\x07".as_slice()),
+            (20, b"middle\r\n"),
+            (30, b"\x1b]133;D;0\x07"),
+        ] {
+            let segment = Id::from_u128(u128::from(id));
+            let mut log = ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment)
+                .expect("segment");
+            log.append(&output(id, bytes)).expect("output");
+            log.sync().expect("sync");
+        }
+        fs::write(dir.join(PRIVATE_CLOSED), b"").expect("closed");
+        let db = data.path().join("first.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("index");
+        // The text log as a pre-v7 indexer wrote it: the same command under its old id.
+        let middle = Id::from_u128(20);
+        let text = text_dir(data.path(), &dir).expect("text dir");
+        let mut log = TextLog::open(&text, "t");
+        let (_, frozen) = log.frozen(&[middle]);
+        let [logged] = frozen.as_slice() else {
+            panic!("one command spans the middle: {frozen:?}");
+        };
+        let v7_bits = (0xf << 76) | (0b11 << 62);
+        let old = ttx_model::Command {
+            id: Id::from_u128(logged.id.as_u128() & !v7_bits),
+            ..logged.clone()
+        };
+        log.records(&[], &[old]).expect("old record");
+        log.sync().expect("sync");
+        drop(log);
+
+        let seg = dir.join(format!("{middle}.seg"));
+        fs::write(seg.with_extension("expired"), "retention").expect("expiry marker");
+        fs::remove_file(seg).expect("eviction");
+        let db = data.path().join("rebuilt.sqlite");
+        let mut rebuilt = ingest::open(&db).expect("empty index");
+        pass(data.path(), &db, &mut rebuilt, &mut HashMap::new()).expect("rebuild");
+        let commands = rebuilt.commands(10).expect("commands");
+        assert_eq!(commands.len(), 1, "one command at that start: {commands:?}");
+        assert_eq!(Id::from_bytes(commands[0].id), logged.id, "re-derived, v7");
+        assert_eq!(commands[0].text.as_deref(), Some("make"));
     }
 
     #[test]

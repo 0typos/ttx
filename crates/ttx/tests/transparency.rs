@@ -197,6 +197,7 @@ fn compare(argv: &[&str], steps: &[Step], expect: &str, alt: bool) {
         ("TTX_SOCKET", socket.to_str().expect("utf-8 path")),
         ("PS1", "$ "),
         ("HOME", home.path().to_str().expect("utf-8 path")),
+        ("XDG_STATE_HOME", home.path().to_str().expect("utf-8 path")),
         ("TMUX_TMPDIR", home.path().to_str().expect("utf-8 path")),
     ];
     let direct = run(argv, steps, &env);

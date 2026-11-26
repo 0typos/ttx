@@ -281,6 +281,62 @@ silently ignores search filters the daemon does not know (`--kind`,
 asked. Pruning across the two refuses rather than guesses, so nothing is
 deleted.
 
+#### Upgrading to UUID ids
+
+Ids are UUIDv7 text (`019ab3c4-d5e6-7a00-8a3c-5d1f0c2e9b41`) everywhere: the CLI,
+the API, `--json`, logs and file names. The old 26-character spelling is refused,
+with the UUID text it now reads as. An id made before keeps its 128 bits, so its
+version digit (the 13th) is not `7`. A command's id is derived again from its
+evidence and changes once: saved `--json` or scripts that name command ids need the
+new ones. A command whose raw bytes had already expired is kept from its derived text
+alone, and its new id is made from its old one (the same time, with the v7 bits set).
+
+- **The store.** The first start of the new `ttxd` renames every id-named file and
+  directory under the data directory to UUID text, and rewrites the ids in `labels`,
+  each run's `launcher`, `unsearchable` and the indexer's `rendered`, before it reads
+  anything else. Every step is an atomic rename, so a crash or a stop part way is
+  finished by the next start. `ids-uuid` in the data directory records that it ran.
+  Any failure, such as a full disk or two files of one name (below), stops the start
+  with the path it failed at; fix that and start it again, and the walk resumes. The
+  daemon never runs on a half-renamed store: deletion and the spool mirror look only
+  under UUID names, so a deleted recording would come back and a copied one be doubled.
+  The search index is rebuilt by the indexer's first pass. A name in the old spelling
+  found later (an older binary ran) is renamed at the next start and raised as an
+  `ids-migrated` health notice. The walk runs before the daemon drains its capture
+  rings, so a large store delays the first start: 8,000 recordings (5,000 terminals,
+  3,000 runs, their text; 52,000 renames, 13,000 rewrites) took 3 s on btrfs on NVMe.
+- **Your own files.** The first `ttx` command renames `~/.local/state/ttx` (assertion
+  logs, older spools) and `$TTX_SPOOL` the same way. A spool a `ttx shell` or agent
+  started before the upgrade still writes is left under its old name until that
+  session has ended. The daemon copies a spool under either spelling, always into the
+  store under UUID names, and `ttx store delete` removes it under either name. Such a session is found in the registry of the `ttx`
+  run's `XDG_RUNTIME_DIR` and of `/tmp/ttx-<uid>`; one started under another runtime
+  directory is not, so its spool is renamed under it and the old one recreated at its
+  next segment, then merged into the renamed one by a later `ttx` run (nothing is
+  lost). A `$TTX_SPOOL` set only in some shells is renamed by the first `ttx` run with
+  it set. A run that finds another `ttx` renaming goes on without waiting. Either that
+  or a failure is said once a day while it stays the same (`ids-uuid-said-*` in the
+  state directory remembers it), so scripts' stderr stays clean. Only directories, and
+  segment files and notes inside a recording's directory, are touched: another tool's
+  files in a shared `$TTX_SPOOL` keep their names. A directory there it cannot read (root's, left by an older `sudo -E ttx`) is left
+  under its old name.
+- **Running sessions.** A session started before the upgrade is still listed (by its
+  UUID text), stopped, attached, sent keys and given `ttx exec --session`, its
+  recording still reaches the store, and `ttx store label .` in it works. Restarting
+  `ttx shell`s and agents after upgrading lets their spools be renamed sooner.
+- **Two names for one id** (a recording written under both spellings, after a
+  downgrade and an upgrade again) are merged, directory by directory: a `TOMBSTONE` on
+  either side deletes both, a segment whose `.expired` marker is on either side is
+  dropped, and two `unsearchable` notes become one holding the lines of both.
+  Two other files of one name (a segment under both spellings) stop `ttxd` with both
+  paths: move one aside and start it again.
+- **Downgrading** is not supported. An older `ttxd` or `ttx` ignores recordings under
+  UUID names and writes new ones in the old spelling. An older
+  indexer refuses the rebuilt index (schema 8), so search stops, and with it age
+  retention for everything; size retention still runs but may evict out of time order
+  while both spellings are present. Upgrading again renames what the older binaries
+  wrote.
+
 ### Choose a storage budget
 
 Run `sudo ttx store status` to see the effective retention targets, the last
@@ -578,8 +634,11 @@ Every command that takes a running session (`ttx attach`, `ttx shell stop`,
 `ttx shell group add`, `ttx token issue --session`, `ttx send --line` and
 `--raw`, `ttx attach --view`, `ttx exec --session`, `ttx key create`, `add`
 and `request --session`) names it
-the same way: by its name, its recording id, or the start of its id, six
-characters at least and in either case, that no other session's id shares.
+the same way: by its name, its recording id, or the start or end of its id, six
+hex digits at least, in either case and with or without dashes, that no other
+session's id shares. Ids are UUIDv7 text (`019ab3c4-d5e6-7a00-8a3c-5d1f0c2e9b41`):
+the start is the time, so sessions started within hours of each other share it,
+and the end (the last six digits, which the dashboard shows) tells them apart.
 A name or a whole id is matched first, so a session's name keeps working
 when another's id happens to start with it. When a name or a start matches
 more than one session (root sees every user's, so two users' `build`), the

@@ -18,20 +18,15 @@ use ttx_id::Id;
 use crate::tombstone::is_tombstoned;
 use crate::{IndexWriter, Writer};
 
-/// Parse a canonical stored segment ID.
-fn canonical_id(name: &str) -> Option<Id> {
-    name.parse::<Id>().ok().filter(|id| id.to_string() == name)
-}
-
 /// The canonical ID shared by a segment and its sidecars.
 pub fn segment_id(path: &Path) -> Option<Id> {
-    canonical_id(path.file_stem()?.to_str()?)
+    Id::parse_canonical(path.file_stem()?.to_str()?)
 }
 
 /// Parse a segment or inclusive `FIRST..LAST` selector.
 pub fn parse_segment_selection(selector: &str) -> Option<RangeInclusive<Id>> {
     let (first, last) = selector.split_once("..").unwrap_or((selector, selector));
-    let (first, last) = (canonical_id(first)?, canonical_id(last)?);
+    let (first, last) = (Id::parse_canonical(first)?, Id::parse_canonical(last)?);
     (first <= last).then_some(first..=last)
 }
 
@@ -143,17 +138,18 @@ impl Rotating {
     /// Start a new segment in `dir`, creating the directory if needed.
     pub fn open(dir: &Path) -> io::Result<Rotating> {
         // Seeded from the segments already there, so a restart after the
-        // clock stepped back still sorts after them.
+        // clock stepped back still sorts after them, old-spelled ones (a directory never
+        // migrated) too.
         let last_id = fs::read_dir(dir)
             .into_iter()
             .flatten()
             .filter_map(|e| {
                 let name = e.ok()?.file_name();
-                let name = name.to_str()?;
-                name.strip_suffix(".seg")
-                    .or_else(|| name.strip_suffix(".expired"))?
-                    .parse::<Id>()
-                    .ok()
+                let stem = name.to_str()?;
+                let stem = stem
+                    .strip_suffix(".seg")
+                    .or_else(|| stem.strip_suffix(".expired"))?;
+                stem.parse::<Id>().ok().or_else(|| Id::from_legacy(stem))
             })
             .max();
         let dir = dir.to_path_buf();
@@ -199,12 +195,12 @@ impl Rotating {
     fn start(&mut self) -> io::Result<()> {
         let now = Id::try_now()?;
         let id = match self.last_id {
+            // A millisecond past the last keeps the v7 bits and sorts after it,
+            // whether the last was v7 or an older id.
             Some(last) if now <= last => {
-                let next = last
-                    .as_u128()
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("segment ids exhausted"))?;
-                Id::from_u128(next)
+                Some(Id::from_parts(last.unix_millis() + 1, now.as_u128()))
+                    .filter(|next| *next > last)
+                    .ok_or_else(|| io::Error::other("segment ids exhausted"))?
             }
             _ => now,
         };
@@ -539,6 +535,42 @@ mod tests {
         std::fs::write(dir.path().join(format!("{future}.seg")), b"").expect("write");
         let seg = Rotating::open(dir.path()).expect("open");
         assert!(seg.last_id.expect("id") > future);
+    }
+
+    #[test]
+    fn a_clock_behind_still_gives_a_later_v7_id() {
+        let future_ms = u64::MAX >> 20;
+        // A pre-UUID id whose version digit is above 7, and a v7 one.
+        let legacy = Id::from_u128((u128::from(future_ms) << 80) | (0xf << 76) | u128::MAX >> 52);
+        let v7 = Id::from_parts(future_ms, u128::MAX);
+        for last in [legacy, v7] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            fs::write(dir.path().join(format!("{last}.seg")), b"").expect("write");
+            let next = Rotating::open(dir.path())
+                .expect("open")
+                .last_id
+                .expect("id");
+            assert!(next > last, "{next} after {last}");
+            assert_eq!((next.as_u128() >> 76) & 0xf, 7, "v7");
+        }
+    }
+
+    #[test]
+    fn a_reopened_stream_sorts_after_its_old_spelled_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let future = Id::from_parts(u64::MAX >> 20, 5);
+        let legacy = future.to_legacy();
+        std::fs::write(dir.path().join(format!("{legacy}.seg")), b"").expect("write");
+        let seg = Rotating::open(dir.path()).expect("open");
+        assert!(seg.last_id.expect("id") > future);
+    }
+
+    #[test]
+    fn ids_at_the_end_of_time_are_exhausted() {
+        let last = Id::from_u128(u128::MAX);
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join(format!("{last}.seg")), b"").expect("write");
+        assert!(Rotating::open(dir.path()).is_err());
     }
 
     #[cfg(target_os = "linux")]

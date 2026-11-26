@@ -218,7 +218,7 @@ pub enum Command {
         /// Only watch the session; accepts a service key (TTX_KEY_FILE or TTX_KEY).
         #[arg(long, conflicts_with = "observed")]
         view: bool,
-        /// The session's name, id or the start of its id (6 characters at least), or a
+        /// The session's name, id or the start or end of its id (6 hex digits at least), or a
         /// recording id.
         #[arg(value_name = "ID|NAME")]
         recording: String,

@@ -28,9 +28,16 @@ pub(crate) fn with_daemon<T>(
 /// `ttx store label <recording> [text...]`: name a recording, or with no
 /// text take its name away. `.` is the `ttx shell` this is typed in.
 pub fn label(recording: &str, text: &[String]) -> anyhow::Result<()> {
+    let last = recording.rsplit('/').next().unwrap_or(recording);
+    if let Err(e @ ttx_id::ParseIdError::Legacy(..)) = last.parse::<ttx_id::Id>() {
+        anyhow::bail!("{recording}: {e}");
+    }
     let recording = match std::env::var("TTX_TERMINAL") {
         // SAFETY: geteuid has no preconditions.
         Ok(here) if recording == "." || *recording == here => {
+            // A shell started before the UUID migration still carries its old spelling: only
+            // `.` reaches here with it, an old-spelled argument was refused above.
+            let here = ttx_id::Id::legacy_token(&here).unwrap_or(here);
             format!("owned/{}/{here}", unsafe { libc::geteuid() })
         }
         _ if recording == "." => anyhow::bail!("`.` names a ttx shell, and this is not one"),
@@ -204,7 +211,7 @@ async fn terminal_id_on(
         }
         _ => Ok(terminal
             .parse::<ttx_id::Id>()
-            .map_err(|e| anyhow::anyhow!("{terminal}: {e:?}"))?
+            .map_err(|e| anyhow::anyhow!("{terminal}: {e}"))?
             .to_bytes()
             .to_vec()),
     }
@@ -732,7 +739,7 @@ fn program_path(name: &str) -> anyhow::Result<String> {
 pub fn delete(id: &str) -> anyhow::Result<()> {
     let id = id
         .parse::<ttx_id::Id>()
-        .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?
+        .map_err(|e| anyhow::anyhow!("{id}: {e}"))?
         .to_string();
     let request = id.clone();
     let removed = with_daemon(async move |mut c| {
@@ -779,20 +786,49 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// After the store deleted `id`: bury the caller's own spool of it, if there is one.
+/// After the store deleted `id`: bury the caller's own spool of it, if there is one. A
+/// spool a shell started before the UUID ids still writes keeps its old name.
 fn bury_spool(id: &str) -> anyhow::Result<bool> {
-    let spool = crate::shell::spool_dir()?.join(id);
-    let owned = spool.is_dir();
-    if owned {
+    bury_spool_in(&crate::shell::spool_dir()?, id)
+}
+
+/// [`bury_spool`] in the spool directory `dir`: whether a spool of `id` was there.
+fn bury_spool_in(dir: &std::path::Path, id: &str) -> anyhow::Result<bool> {
+    let legacy = id.parse::<ttx_id::Id>().ok().map(ttx_id::Id::to_legacy);
+    let spellings: Vec<_> = std::iter::once(id)
+        .chain(legacy.as_deref())
+        .map(|name| dir.join(name))
+        .collect();
+    let mut owned = false;
+    for (n, spool) in spellings.iter().enumerate() {
+        if !spool.is_dir() {
+            continue;
+        }
+        owned = true;
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        ttx_log::tombstone::bury(&spool, &format!("deleted by uid {uid} at {now}\n"))
+        let other = &spellings[spellings.len() - 1 - n];
+        bury_either(spool, other, &format!("deleted by uid {uid} at {now}\n"))
             .with_context(|| format!("delete the spool {}", spool.display()))?;
     }
     Ok(owned)
+}
+
+/// Bury `spool`, or `other` if it went (a `ttx` beside this one renamed it to UUID text).
+fn bury_either(
+    spool: &std::path::Path,
+    other: &std::path::Path,
+    note: &str,
+) -> std::io::Result<()> {
+    match ttx_log::tombstone::bury(spool, note) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && other != spool => {
+            ttx_log::tombstone::bury(other, note)
+        }
+        done => done,
+    }
 }
 
 /// `ttx store prune`'s arguments: an age, and the filters search takes. With a command
@@ -881,6 +917,9 @@ struct Pruning {
     progress: Option<std::time::Instant>,
 }
 
+/// The longest key, `owned/<u32 uid>/<UUID>`: the column the streamed sizes line up after.
+const KEY_WIDTH: usize = "owned/4294967295/".len() + 36;
+
 impl Pruning {
     fn new(delete: bool) -> Pruning {
         use std::io::IsTerminal;
@@ -959,9 +998,9 @@ impl Pruning {
             (*n, *bytes) = (*n + 1, *bytes + r.bytes);
             writeln!(
                 std::io::stdout(),
-                "{:<42} {:>11}  last write {last_write:>4} ago",
+                "{:<KEY_WIDTH$} {:>11}  last write {last_write:>4} ago",
                 r.key,
-                mib(r.bytes)
+                mib(r.bytes),
             )?;
             return Ok(());
         }
@@ -1135,16 +1174,22 @@ pub fn list() -> anyhow::Result<()> {
     if runs.is_empty() {
         return Ok(());
     }
+    let width = runs
+        .iter()
+        .map(|r| r.recording.len())
+        .chain(["RUN (no terminal)".len()])
+        .max()
+        .unwrap_or_default();
     writeln!(
         out,
-        "\n{:<41} {:<22} {:<5} {:<7} {:<10} OWNER",
+        "\n{:<width$} {:<22} {:<5} {:<7} {:<10} OWNER",
         "RUN (no terminal)", "LAUNCHER", "PROCS", "WRITING", "LAST OUT"
     )?;
     let now = now_unix_ns();
     for r in &runs {
         writeln!(
             out,
-            "{:<41} {:<22} {:<5} {:<7} {:<10} uid{}",
+            "{:<width$} {:<22} {:<5} {:<7} {:<10} uid{}",
             r.recording,
             launcher(r),
             procs(r),
@@ -1359,6 +1404,34 @@ mod tests {
 
     use super::*;
     use crate::cli::{Cli, Command};
+
+    #[test]
+    fn a_deleted_recordings_spool_is_buried_under_either_spelling() {
+        let spool = tempfile::tempdir().expect("spool");
+        let id = ttx_id::Id::now();
+        let old = spool.path().join(id.to_legacy());
+        std::fs::create_dir(&old).expect("a spool an old shell still writes");
+        std::fs::write(old.join("a.seg"), b"secret").expect("segment");
+        assert!(bury_spool_in(spool.path(), &id.to_string()).expect("bury"));
+        assert!(ttx_log::tombstone::is_tombstoned(&old));
+        assert!(!old.join("a.seg").exists());
+        assert!(!bury_spool_in(spool.path(), &ttx_id::Id::now().to_string()).expect("none"));
+    }
+
+    #[test]
+    fn a_spool_renamed_before_its_burial_is_buried_under_its_new_name() {
+        let spool = tempfile::tempdir().expect("spool");
+        let id = ttx_id::Id::now();
+        let (old, new) = (
+            spool.path().join(id.to_legacy()),
+            spool.path().join(id.to_string()),
+        );
+        std::fs::create_dir(&new).expect("renamed");
+        std::fs::write(new.join("a.seg"), b"secret").expect("segment");
+        bury_either(&old, &new, "deleted\n").expect("bury");
+        assert!(ttx_log::tombstone::is_tombstoned(&new));
+        assert!(!new.join("a.seg").exists());
+    }
 
     #[test]
     fn store_status_reads_as_a_table_with_unknowns_dashed() {

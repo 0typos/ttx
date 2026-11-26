@@ -7,6 +7,9 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
+mod common;
+
 fn frame(mono_ns: u64, body: Body) -> v1::Frame {
     v1::Frame {
         time: Some(v1::Time {
@@ -74,6 +77,8 @@ fn write_segment(path: &Path) {
 
 fn ttx(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(args)
         .output()
         .expect("run ttx")
@@ -131,7 +136,7 @@ fn a_missing_file_fails_with_a_message() {
 #[test]
 fn an_expired_segment_says_so() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let seg = dir.path().join("01M5TCQPD3NT98JMNFQZ4M7MZT.seg");
+    let seg = dir.path().join("01a174cb-d9a3-7e92-8952-afbfc943d3fa.seg");
     std::fs::write(seg.with_extension("expired"), "retention at 7\n").expect("expire");
     for args in [
         vec![
@@ -146,6 +151,8 @@ fn an_expired_segment_says_so() {
         ],
     ] {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(&args)
             .output()
             .expect("run ttx");
@@ -219,6 +226,8 @@ fn the_search_child_answers_only_for_the_keys_it_is_given() {
         ..Default::default()
     };
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["__search", &db.display().to_string()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -294,6 +303,8 @@ fn attach_shows_from_now_on_and_leaves_when_the_proxy_has_ended() {
     .expect("output");
     w.sync().expect("sync");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["attach", &id.to_string()])
         .env("TTX_SPOOL", dir.path())
         .output()
@@ -309,6 +320,9 @@ fn attach_dispatches_observed_and_granted_requests_to_the_daemon() {
     let id = ttx_id::Id::from_u128(1).to_string();
     let invoke = |flag: Option<&str>, grant: Option<&str>| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL");
         command
             .arg("attach")
             .args(flag)
@@ -345,6 +359,8 @@ fn browse_requires_both_streams_to_be_terminals() {
         (Stdio::null(), Stdio::from(pty)),
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .arg("browse")
             .env("TTX_SOCKET", dir.path().join("absent.sock"))
             .env_remove("TTX_TOKEN")

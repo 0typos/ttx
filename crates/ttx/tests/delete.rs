@@ -17,6 +17,8 @@ fn a_deletion_the_daemon_did_not_make_leaves_the_spool_alone() {
     let daemon = common::daemon(tmp.path(), "unused");
     for socket in [tmp.path().join("no-daemon.sock"), daemon.socket.clone()] {
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(["store", "delete", &id])
             .env("TTX_SOCKET", &socket)
             .env("TTX_SPOOL", &spool)

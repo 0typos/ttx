@@ -1228,9 +1228,7 @@ fn id_string(bytes: &[u8]) -> Option<String> {
 }
 
 fn parse_id(id: &str) -> Result<Vec<u8>, (StatusCode, String)> {
-    id.parse::<Id>()
-        .ok()
-        .filter(|parsed| parsed.to_string() == id)
+    Id::parse_canonical(id)
         .map(|parsed| parsed.to_bytes().to_vec())
         .ok_or_else(|| {
             (
@@ -1712,12 +1710,16 @@ mod tests {
 
     #[test]
     fn dashboard_ids_have_one_wire_spelling_and_require_sixteen_bytes() {
-        const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const ID: &str = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
         let bytes = ID.parse::<Id>().unwrap().to_bytes();
         assert_eq!(id_string(&bytes).as_deref(), Some(ID));
         assert_eq!(id_string(&bytes[..15]), None);
         assert_eq!(parse_id(ID).unwrap(), bytes);
-        for invalid in [ID.to_ascii_lowercase(), ID.replacen('0', "O", 1)] {
+        for invalid in [
+            ID.to_ascii_uppercase(),
+            ID.replace('-', ""),
+            Id::from_bytes(bytes).to_legacy(),
+        ] {
             assert_eq!(parse_id(&invalid).unwrap_err().0, StatusCode::BAD_REQUEST);
         }
     }

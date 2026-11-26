@@ -1037,7 +1037,7 @@ mod tests {
             .create(new_key("ci", &[(build.id, "x")], &[]), NOW)
             .expect("create");
         assert!(secret.starts_with(&format!("ttxk_{}_", id_of(&key.id))));
-        assert_eq!(secret.len(), "ttxk_".len() + 26 + 1 + 32);
+        assert_eq!(secret.len(), "ttxk_".len() + 36 + 1 + 32);
         assert_eq!(bits(&k, &secret, &build), Ok("x".into()));
         // A new session named `build` (or anything else) is another id.
         let renamed = session(false, &[]);

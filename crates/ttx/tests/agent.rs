@@ -47,6 +47,9 @@ impl Drop for Reap {
 /// Start `ttx shell --agent` and wait for its socket; returns it with its id.
 fn agent(spool: &Path, runtime: &Path, d: &common::Daemon, stdout: Stdio) -> (Child, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
     command.args(["shell", "--agent"]);
     launch_agent(command, spool, runtime, d, stdout)
 }
@@ -96,6 +99,8 @@ fn run_in(
     argv: &[&str],
 ) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["exec", "--session", id, "--"])
         .env("TTX_SOCKET", &d.socket)
         .env("TTX_TOKEN", &d.token)
@@ -144,6 +149,8 @@ fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default()
         let tmp = tempfile::tempdir().expect("tempdir");
         let daemon = common::daemon_for(tmp.path(), "parent", 3600, parent);
         let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(["token", "issue", "--from-env", "child"])
             .env("TTX_SOCKET", &daemon.socket)
             .env("TTX_TOKEN", &daemon.token)
@@ -166,6 +173,8 @@ fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default()
     let tmp = tempfile::tempdir().expect("tempdir");
     let daemon = common::daemon_for(tmp.path(), "parent", 3600, "w");
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["token", "issue", "--from-env", "child"])
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", &daemon.token)
@@ -185,6 +194,9 @@ fn a_failed_agent_token_write_removes_the_file_and_revokes_the_grant() {
     let runtime = tmp.path().join("runtime");
     let daemon = common::daemon(tmp.path(), "preissued");
     let mut proxy = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    proxy
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
     proxy
         .args(["shell", "--agent", "--token", "write-failure"])
         .env("TTX_SOCKET", &daemon.socket)
@@ -240,6 +252,9 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
     let runtime = tmp.path().join("runtime");
     let daemon = common::daemon(tmp.path(), "preissued");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
     command.args(["shell", "--agent", "--token", "proxy-lifetime"]);
     let now_ns = || {
         SystemTime::now()
@@ -280,6 +295,8 @@ fn an_agent_grant_is_usable_until_the_proxy_exits() {
         (before + lifetime..=now_ns() + lifetime).contains(&u128::from(issued.expires_unix_ns))
     );
     let result = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["exec", "--session", &id, "--", "/bin/true"])
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", token.trim())
@@ -321,6 +338,8 @@ fn agent_marks_only_changes_in_its_tracking_state() {
     let _daemon = UnixListener::bind(&daemon_socket).expect("bind test daemon identity");
     let spool = tmp.path().join("spool");
     let proxy = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "--agent"])
         .env("TTX_SOCKET", &daemon_socket)
         .env("TTX_SPOOL", &spool)
@@ -486,6 +505,8 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
     // Indexed, each run is an exact command of its principal with its exit.
     let db = tmp.path().join("i.sqlite");
     let index = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["index", "build"])
         .arg("--db")
         .arg(&db)
@@ -494,6 +515,8 @@ fn run_executes_exact_argv_and_returns_the_exit_code() {
         .expect("index");
     assert!(index.status.success());
     let commands = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["index", "commands"])
         .arg("--db")
         .arg(&db)
@@ -571,6 +594,8 @@ fn a_command_that_ignores_the_hangup_does_not_keep_the_terminal_open() {
     let (proxy, id) = agent(&spool, &runtime, &daemon, Stdio::null());
     let mut proxy = Reap(proxy);
     let client = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "exec",
             "--session",
@@ -609,11 +634,16 @@ fn env_overrides_apply_and_the_last_value_wins() {
     let daemon = common::daemon(tmp.path(), "agent-9");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
     command
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
+    command
         .args(["shell", "--agent"])
         .env("GREETING", "inherited")
         .env("TTX_PRINCIPAL", "inherited");
     let (agent, id) = launch_agent(command, &spool, &runtime, &daemon, Stdio::piped());
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "exec",
             "--session",
@@ -663,6 +693,9 @@ fn path_lookup_skips_directories_and_nonexecutables_in_the_requested_directory()
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
     command
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
+    command
         .args(["shell", "--agent"])
         .env("PATH", "directory:nonexecutable:good:later");
     let (mut child, id) = launch_agent(
@@ -687,6 +720,8 @@ fn a_run_that_goes_away_cancels_its_command() {
     let daemon = common::daemon(tmp.path(), "agent-9");
     let (mut agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
     let mut client = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["exec", "--session", &id, "--", "sleep", "600"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
@@ -709,6 +744,8 @@ fn a_run_that_goes_away_cancels_its_command() {
     client.wait().expect("reap client");
     let start = Instant::now();
     let next = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["exec", "--wait", "5", "--session", &id, "--", "/bin/true"])
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("TTX_SOCKET", &daemon.socket)
@@ -736,6 +773,9 @@ fn a_disconnected_client_cannot_leave_a_hangup_resistant_command_running() {
     let mut proxy = Reap(proxy);
     let run = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL");
         command
             .args(["exec", "--wait", "5", "--session", &id, "--"])
             .env("TTX_SOCKET", &daemon.socket)
@@ -776,6 +816,8 @@ fn headless_recording_keeps_output_when_nobody_reads_its_stdout() {
     let (proxy, id) = agent(&spool, &runtime, &daemon, Stdio::piped());
     let mut proxy = Reap(proxy);
     let client = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "exec",
             "--session",
@@ -819,6 +861,9 @@ fn piped_stdin_reaches_the_command_and_eof_leaves_the_agent_available() {
     let mut proxy = Reap(proxy);
     let run = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL");
         command
             .args(["exec", "--session", &id, "--"])
             .env("TTX_SOCKET", &daemon.socket)
@@ -925,6 +970,8 @@ fn without_a_valid_grant_nothing_runs_and_the_refusal_is_recorded() {
     let (agent, id) = agent(&spool, &runtime, &daemon, Stdio::null());
     let run = |grant: &str| {
         Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL")
             .args(["exec", "--session", &id, "--", "/bin/true"])
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("TTX_SOCKET", &daemon.socket)

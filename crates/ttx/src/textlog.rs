@@ -1,8 +1,8 @@
 //! The derived-text log (decision 30): one terminal's rendered chunks,
 //! submissions, and commands as indexing derived them, kept past the raw
 //! bytes they came from. Chunks are logged once, when final; a submission
-//! or command is logged again whenever it changes, and the last record of
-//! an id is the one that holds. Once a segment's raw has expired, what was
+//! or command is logged again whenever it changes, and the last record
+//! starting at a coordinate is the one that holds. Once a segment's raw has expired, what was
 //! derived from it is what this log says (frozen under the rules of the
 //! time); what was derived from raw still kept is derived again.
 
@@ -32,8 +32,10 @@ pub struct TextLog {
     fed: usize,
     fed_key: Option<ChunkKey>,
     chunks: Vec<(Seen, String)>,
-    commands: HashMap<Id, (Command, u32)>,
-    submissions: HashMap<Id, Submission>,
+    /// By where they start, not by id: a record logged before the UUID ids
+    /// (decision 52) is replaced by its re-derivation under its new id.
+    commands: HashMap<Coord, (Command, u32)>,
+    submissions: HashMap<Coord, Submission>,
 }
 
 /// Where a chunk ends in the raw, never when (clocks step): the output
@@ -117,12 +119,12 @@ impl TextLog {
                     }
                     Some(Body::Command(c)) => {
                         if let Some(cmd) = command_of(&c) {
-                            log.commands.insert(cmd.id, (cmd, c.rule_version));
+                            log.commands.insert(cmd.start, (cmd, c.rule_version));
                         }
                     }
                     Some(Body::Submission(s)) => {
                         if let Some(sub) = submission_of(&s) {
-                            log.submissions.insert(sub.id, sub);
+                            log.submissions.insert(sub.at, sub);
                         }
                     }
                     _ => {}
@@ -206,7 +208,7 @@ impl TextLog {
     /// Log the commands and submissions that are new or changed.
     pub fn records(&mut self, submissions: &[Submission], commands: &[Command]) -> io::Result<()> {
         for s in submissions {
-            if self.submissions.get(&s.id) != Some(s) {
+            if self.submissions.get(&s.at) != Some(s) {
                 self.append(Body::Submission(v1::DerivedSubmission {
                     id: s.id.to_bytes().to_vec(),
                     at: Some(coord(s.at)),
@@ -214,11 +216,11 @@ impl TextLog {
                     text: s.text.clone(),
                     principal: s.principal.clone(),
                 }))?;
-                self.submissions.insert(s.id, s.clone());
+                self.submissions.insert(s.at, s.clone());
             }
         }
         for c in commands {
-            if self.commands.get(&c.id).map(|(c, _)| c) != Some(c) {
+            if self.commands.get(&c.start).map(|(c, _)| c) != Some(c) {
                 self.append(Body::Command(v1::DerivedCommand {
                     id: c.id.to_bytes().to_vec(),
                     start: Some(coord(c.start)),
@@ -245,7 +247,7 @@ impl TextLog {
                     cid: c.cid,
                 }))?;
                 self.commands
-                    .insert(c.id, (c.clone(), ttx_model::RULE_VERSION));
+                    .insert(c.start, (c.clone(), ttx_model::RULE_VERSION));
             }
         }
         Ok(())
@@ -371,9 +373,16 @@ fn seen_of(terminal: &str, c: &v1::Chunk) -> Seen {
     }
 }
 
+/// A command or submission id as indexing derives it now: one logged before the UUID ids
+/// (decision 52) is the same hash without the v7 version and variant bits, so setting them
+/// is its re-derivation, and a v7 id is unchanged.
+fn derived(id: Id) -> Id {
+    Id::from_parts(id.unix_millis(), id.as_u128())
+}
+
 fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
     Some(Command {
-        id: id_of(&c.id)?,
+        id: derived(id_of(&c.id)?),
         start: coord_of(c.start.as_ref())?,
         start_ns: c.start_ns,
         end_ns: c.end_ns,
@@ -391,7 +400,7 @@ fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
         exit: c.exit,
         cwd: c.cwd.clone(),
         method: Method::from_name(&c.method)?,
-        submission: c.submission.as_deref().and_then(id_of),
+        submission: c.submission.as_deref().and_then(id_of).map(derived),
         principal: c.principal.clone(),
         pid: c.pid,
         ppid: c.ppid,
@@ -402,7 +411,7 @@ fn command_of(c: &v1::DerivedCommand) -> Option<Command> {
 
 fn submission_of(s: &v1::DerivedSubmission) -> Option<Submission> {
     Some(Submission {
-        id: id_of(&s.id)?,
+        id: derived(id_of(&s.id)?),
         at: coord_of(s.at.as_ref())?,
         unix_ns: s.unix_ns,
         text: s.text.clone(),
@@ -427,7 +436,7 @@ mod tests {
 
     fn command(seg: Id, n: u64, text: &str) -> Command {
         Command {
-            id: Id::from_u128(u128::from(n)),
+            id: Id::from_parts(0, u128::from(n)),
             start: Coord {
                 segment: seg,
                 offset: n,
@@ -447,6 +456,58 @@ mod tests {
             stdio: None,
             cid: None,
         }
+    }
+
+    #[test]
+    fn a_command_rederived_under_a_new_id_replaces_its_old_record() {
+        let dir = tempfile::tempdir().expect("archive");
+        let seg = Id::from_u128(1);
+        let old = Command {
+            id: Id::from_u128(5),
+            ..command(seg, 5, "make")
+        };
+        let mut log = TextLog::open(dir.path(), "t");
+        log.records(&[], std::slice::from_ref(&old))
+            .expect("old id");
+        let new = Command {
+            id: Id::from_parts(0, 5),
+            ..old
+        };
+        log.records(&[], std::slice::from_ref(&new))
+            .expect("new id");
+        log.sync().expect("sync");
+        assert_eq!(
+            log.frozen(&[seg]).1,
+            std::slice::from_ref(&new),
+            "without a reload"
+        );
+        assert_eq!(TextLog::open(dir.path(), "t").frozen(&[seg]).1, [new]);
+    }
+
+    #[test]
+    fn a_record_logged_before_uuid_ids_reads_back_under_its_rederived_id() {
+        let dir = tempfile::tempdir().expect("archive");
+        let seg = Id::from_u128(1);
+        let v7 = Id::from_parts(1_700_000_000_123, 0xabc_def);
+        let old_id = Id::from_u128(v7.as_u128() & !((0xf << 76) | (0b11 << 62)));
+        let mut log = TextLog::open(dir.path(), "t");
+        let old = Command {
+            id: old_id,
+            submission: Some(old_id),
+            ..command(seg, 5, "make")
+        };
+        log.records(&[], std::slice::from_ref(&old))
+            .expect("old id");
+        log.sync().expect("sync");
+        let (_, frozen) = TextLog::open(dir.path(), "t").frozen(&[seg]);
+        assert_eq!(
+            frozen,
+            [Command {
+                id: v7,
+                submission: Some(v7),
+                ..old
+            }]
+        );
     }
 
     #[test]
@@ -592,7 +653,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (old, kept) = (Id::from_u128(1), Id::from_u128(2));
         let submission = |segment, offset, text: &str| Submission {
-            id: Id::from_u128(u128::from(offset)),
+            id: Id::from_parts(0, u128::from(offset)),
             at: Coord {
                 segment,
                 offset,

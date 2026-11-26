@@ -62,7 +62,13 @@ fn main() -> anyhow::Result<()> {
     if starts_terminal && std::env::var_os("TTX_PRIVATE").is_some() {
         anyhow::bail!(IN_PRIVATE);
     }
+    let internal = word(1).is_some_and(|w| w.starts_with("__"));
+    // After parsing, so `--help`, `--version` and a usage error touch no files.
     let command = Cli::parse_grouped(args).command;
+    // Internal commands (`__indexd`, a session's proxy) leave this to the one the user ran.
+    if !internal {
+        migrate_ids();
+    }
     if command.needs_root() {
         relay::enable();
     }
@@ -72,6 +78,82 @@ fn main() -> anyhow::Result<()> {
         Err(e) if is_broken_pipe(&e) => Ok(()),
         other => other,
     }
+}
+
+/// This user's state directory and `$TTX_SPOOL` in UUID text (DISCOVERY decision 52), once.
+/// A spool a session started before the upgrade still writes is left for a later run.
+fn migrate_ids() {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let state = shell::state_home().map(|home| home.join("ttx"));
+    let spool = std::env::var_os("TTX_SPOOL")
+        .map(std::path::PathBuf::from)
+        .filter(|spool| {
+            state
+                .as_ref()
+                .is_none_or(|state| !spool_covered_by_state(spool, state))
+        });
+    // A spool is listed by others (and by the daemon): it gets no marker file.
+    for (root, depth, marker, what) in [
+        (spool, 2, false, "spool"),
+        (state.clone(), 3, true, "state"),
+    ] {
+        let Some(root) = root else { continue };
+        // Only one's own: `sudo -E` keeps the user's directories, and root's files go not there.
+        if !std::fs::metadata(&root).is_ok_and(|m| m.uid() == me) {
+            continue;
+        }
+        // Never waits: a slow migrator elsewhere must not stall every command.
+        let message =
+            match ttx_log::migrate::run(&root, depth, marker, false, session::writes_spool) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => format!(
+                    "ttx: another ttx is renaming {} to UUID ids; skipped",
+                    root.display()
+                ),
+                Err(e) => format!("ttx: rename {} to UUID ids: {e}", root.display()),
+            };
+        say_daily(
+            state
+                .as_ref()
+                .map(|s| s.join(format!("ids-uuid-said-{what}"))),
+            &message,
+        );
+    }
+}
+
+/// Whether the state walk covers `spool`, so it is not its own root: the state directory or
+/// one of its entries (the default `owned/`), links resolved; two migrators, two locks, one
+/// subtree. One deeper inside goes first, so that walk finds it done.
+fn spool_covered_by_state(spool: &Path, state: &Path) -> bool {
+    match (std::fs::canonicalize(spool), std::fs::canonicalize(state)) {
+        (Ok(spool), Ok(state)) => spool
+            .strip_prefix(&state)
+            .is_ok_and(|rest| rest.components().count() <= 1),
+        _ => false,
+    }
+}
+
+/// Print `message` unless `stamp` says it was said in the last day: a failure that stays
+/// would otherwise follow every command onto stderr, scripts' and `--json` ones' included.
+/// Whether it was printed.
+fn say_daily(stamp: Option<std::path::PathBuf>, message: &str) -> bool {
+    let said = stamp.as_ref().is_some_and(|stamp| {
+        std::fs::read_to_string(stamp).is_ok_and(|said| said == message)
+            && std::fs::metadata(stamp)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() < 86_400))
+    });
+    if said {
+        return false;
+    }
+    eprintln!("{message}");
+    if let Some(stamp) = stamp {
+        // Not said down, it is said again next time: no worse than before.
+        let _ = std::fs::write(stamp, message);
+    }
+    true
 }
 
 /// Run one parsed command. Those that run a child leave with its exit code.
@@ -570,5 +652,41 @@ fn escape(b: u8) -> String {
         b'\r' => "\\r".into(),
         0x1b => "\\e".into(),
         _ => format!("\\x{b:02x}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_spool_is_covered_by_the_state_walk_only_at_or_one_below_it() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let state = tmp.path().join("state");
+        for dir in ["state/owned", "state/a/b", "elsewhere"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+        }
+        std::os::unix::fs::symlink(state.join("owned"), tmp.path().join("link")).expect("link");
+        for (spool, covered) in [
+            ("state", true),
+            ("state/owned", true),
+            ("state/a/b", false),
+            ("link", true),
+            ("elsewhere", false),
+        ] {
+            assert_eq!(
+                super::spool_covered_by_state(&tmp.path().join(spool), &state),
+                covered,
+                "{spool}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_migration_failure_is_said_once_a_day_while_it_stays_the_same() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let stamp = || Some(tmp.path().join("said"));
+        assert!(super::say_daily(stamp(), "ttx: rename x: disk full"));
+        assert!(!super::say_daily(stamp(), "ttx: rename x: disk full"));
+        assert!(super::say_daily(stamp(), "ttx: rename x: denied"));
+        assert!(super::say_daily(None, "ttx: no state directory"));
     }
 }

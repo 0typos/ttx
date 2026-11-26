@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
+mod common;
+
 fn spooled(dir: &std::path::Path) -> Vec<v1::Frame> {
     let terminals: Vec<_> = std::fs::read_dir(dir).expect("spool").collect();
     assert_eq!(terminals.len(), 1, "one owned terminal");
@@ -38,6 +41,8 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
         std::fs::File::open("/dev/ptmx").expect("reserve another PTY index"),
     ];
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "shell",
             "sh",
@@ -164,6 +169,8 @@ fn a_command_runs_on_its_own_pty_and_is_recorded() {
 fn the_end_of_a_piped_stdin_ends_the_commands_input() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "cat"])
         .env("TTX_SPOOL", spool.path())
         .stdin(Stdio::piped())
@@ -186,6 +193,8 @@ fn the_end_of_a_piped_stdin_ends_the_commands_input() {
 fn a_slow_raw_terminal_receives_large_piped_input_in_order() {
     let spool = tempfile::tempdir().expect("spool");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "shell",
             "/bin/sh",
@@ -219,6 +228,9 @@ fn a_slow_raw_terminal_receives_large_piped_input_in_order() {
 /// A `ttx` with its own runtime directory (the session registry) and spool, and no daemon.
 fn ttx(fixture: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+    command
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL");
     command
         .env("TTX_SPOOL", fixture.join("spool"))
         .env("TTX_SOCKET", fixture.join("absent.sock"))
@@ -551,6 +563,8 @@ fn a_spool_open_failure_prevents_the_command_from_starting() {
     std::fs::write(&spool, b"this is a file").expect("block the spool directory");
     let marker = fixture.path().join("started");
     let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "/bin/sh", "-c", ": > \"$1\"", "sh"])
         .arg(&marker)
         .env("TTX_SPOOL", &spool)
@@ -567,6 +581,8 @@ fn a_spool_open_failure_prevents_the_command_from_starting() {
 fn a_command_can_reopen_its_terminal_and_keep_its_exit_status() {
     let spool = tempfile::tempdir().expect("spool");
     let output = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "shell",
             "/bin/sh",
@@ -602,6 +618,8 @@ fn the_proxy_can_still_hang_up_a_command_after_its_pty_closes() {
     let ready = tempfile::tempdir().expect("readiness directory");
     let marker = ready.path().join("closed");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "shell",
             "/bin/sh",
@@ -656,6 +674,8 @@ fn spool_bytes(dir: &std::path::Path) -> Vec<u8> {
 fn a_password_typed_ahead_of_a_no_echo_read_is_not_stored() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+.env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args([
             "shell",
             "sh",
@@ -699,6 +719,8 @@ fn a_password_typed_ahead_of_a_no_echo_read_is_not_stored() {
 fn a_closed_stdout_hangs_the_command_up_instead_of_hanging() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "yes"])
         .env("TTX_SPOOL", spool.path())
         .stdin(Stdio::null())
@@ -726,6 +748,8 @@ fn a_closed_stdout_hangs_the_command_up_instead_of_hanging() {
 fn sigterm_to_the_proxy_hangs_up_the_command_and_closes_the_recording() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "sleep", "300"])
         .env("TTX_SPOOL", spool.path())
         .stdin(Stdio::piped())
@@ -756,6 +780,8 @@ fn sigterm_to_the_proxy_hangs_up_the_command_and_closes_the_recording() {
 fn an_interactive_shell_on_a_piped_stdin_exits_at_its_end() {
     let spool = tempfile::tempdir().expect("tempdir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(["shell", "bash", "--norc", "--noprofile", "-i"])
         .env("TTX_SPOOL", spool.path())
         .stdin(Stdio::piped())

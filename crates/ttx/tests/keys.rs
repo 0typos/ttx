@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
+mod common;
+
 struct Daemon {
     child: std::process::Child,
     socket: PathBuf,
@@ -55,6 +58,8 @@ fn daemon(dir: &Path, args: &[&str]) -> Daemon {
 
 fn ttx(d: &Daemon, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
         .args(args)
         .env("TTX_SOCKET", &d.socket)
         .env("TTX_KEY_FILE", &d.key_file)
@@ -68,7 +73,7 @@ fn refused(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-const SESSION: &str = "01M5TCQPD3NT98JMNFQZ4M7MZT";
+const SESSION: &str = "01a174cb-d9a3-7e92-8952-afbfc943d3fa";
 
 #[test]
 fn a_key_held_for_another_uid_is_refused_before_any_session_is_looked_for() {
@@ -155,6 +160,9 @@ fn a_new_keys_secret_never_replaces_a_file_already_there() {
 fn a_line_or_keys_are_refused_before_they_could_be_typed_wrong_or_without_a_credential() {
     let send_as = |mode: &str, args: &[&str], key: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ttx"));
+        command
+            .env("XDG_STATE_HOME", common::state_home())
+            .env_remove("TTX_SPOOL");
         command
             .args(["send", mode])
             .args(args)

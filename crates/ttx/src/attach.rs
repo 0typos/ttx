@@ -35,9 +35,14 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         );
         id = live.entry.id;
     }
-    let id = id
-        .parse::<Id>()
-        .map_err(|e| anyhow::anyhow!("{id}: {e:?}"))?;
+    let id = match id.parse::<Id>() {
+        Ok(id) => id,
+        // A start or end of an id that no running session has.
+        Err(ttx_id::ParseIdError::TooShort(..)) => {
+            anyhow::bail!("no running session {id}: see `ttx shell list`")
+        }
+        Err(e) => anyhow::bail!("{id}: {e}"),
+    };
     let grant = crate::client::optional_grant()?;
     if observed {
         anyhow::ensure!(
@@ -58,17 +63,19 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     if let Some(token) = grant {
         return attach_granted(id, token);
     }
+    let spool = crate::shell::spool_dir()?;
+    // A session started before UUID ids writes under the old spelling until it ends, and
+    // may write there again after a `ttx` renamed it: its segments are in either directory.
+    let dirs = [spool.join(id.to_string()), spool.join(id.to_legacy())];
     let id = id.to_string();
-    let dir = crate::shell::spool_dir()?.join(&id);
-    let mut segments_at_start = segments(&dir);
-    let Some(segment) = segments_at_start.pop() else {
+    let segments_at_start = segments(&dirs);
+    let Some(segment) = segments_at_start.last().cloned() else {
         anyhow::bail!(
             "no local recording {id} in {}; managed live observation requires a token holding l (live observation)",
-            dir.display()
+            dirs[0].display()
         );
     };
-    let first = segments_at_start.first().unwrap_or(&segment);
-    let proxy = proxy_of(first).map(|pid| PathBuf::from(format!("/proc/{pid}")));
+    let proxy = proxy_in(&segments_at_start).map(|pid| PathBuf::from(format!("/proc/{pid}")));
     let offset = complete_tail(&segment)?;
     eprintln!("ttx: attached to {id}, from now on (observe only; Ctrl-C leaves)");
     follow_local(
@@ -76,7 +83,7 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         offset,
         &mut std::io::stdout(),
         || proxy.as_ref().is_some_and(|path| path.exists()),
-        || segments(&dir),
+        || segments(&dirs),
     )?;
     eprintln!("\r\nttx: {id} has ended");
     Ok(())
@@ -128,7 +135,9 @@ fn follow_local(
         }
         // The successor seals the current segment. Reopen the sealed file
         // once to read any bytes written after the last pass reached EOF.
-        successor = list_segments().into_iter().find(|path| *path > segment);
+        successor = list_segments()
+            .into_iter()
+            .find(|path| order(path) > order(&segment));
         if successor.is_some() {
             continue;
         }
@@ -211,16 +220,35 @@ async fn print_stream(id: Id, mut stream: tonic::Streaming<LiveOutput>) -> anyho
     Ok(())
 }
 
-fn segments(dir: &Path) -> Vec<PathBuf> {
-    let mut s: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
+/// The segments in `dirs`, in the order they were written.
+fn segments(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut s: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(std::fs::read_dir)
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .collect();
-    s.sort();
+    s.sort_by(|a, b| order(a).cmp(&order(b)));
     s
+}
+
+/// Where a segment falls: by its id in either spelling (UUID first for one id), then name.
+fn order(path: &Path) -> (Option<Id>, bool, &Path) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    match Id::parse_canonical(stem) {
+        Some(id) => (Some(id), false, path),
+        None => (Id::from_legacy(stem), true, path),
+    }
+}
+
+/// The proxy, from the earliest segment that names it.
+fn proxy_in(segments: &[PathBuf]) -> Option<u32> {
+    segments.iter().find_map(|segment| proxy_of(segment))
 }
 
 /// The proxy recording it, from its terminal frame.
@@ -300,8 +328,10 @@ mod tests {
             false
         };
         let mut seen = Vec::new();
-        follow_local(first, offset, &mut seen, stopped, || segments(temp.path()))
-            .expect("finish attach");
+        follow_local(first, offset, &mut seen, stopped, || {
+            segments(&[temp.path().to_path_buf()])
+        })
+        .expect("finish attach");
         assert_eq!(seen, b"last frame and rotation");
     }
 
@@ -334,7 +364,7 @@ mod tests {
                     writer.sync().expect("finish segment");
                     Writer::create(&temp.path().join("b.seg"), Id::from_u128(2)).expect("rotate");
                 }
-                segments(temp.path())
+                segments(&[temp.path().to_path_buf()])
             },
         )
         .expect("finish attach");
@@ -360,6 +390,87 @@ mod tests {
             writer.flush().expect("flush");
             assert_eq!(proxy_of(&path), expected);
         }
+    }
+
+    #[test]
+    fn the_proxy_is_found_across_the_old_and_uuid_spool_directories() {
+        let segment = |dir: &Path, name: String, pid: Option<u32>| {
+            std::fs::create_dir_all(dir).expect("spool");
+            let mut writer = Writer::create(&dir.join(format!("{name}.seg")), Id::from_u128(1))
+                .expect("segment");
+            let body = match pid {
+                Some(proxy_pid) => Body::Terminal(v1::Terminal {
+                    proxy_pid,
+                    ..Default::default()
+                }),
+                None => Body::Output(v1::Output::default()),
+            };
+            writer
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: None,
+                    body: Some(body),
+                }))
+                .expect("frame");
+            writer.flush().expect("flush");
+        };
+        let (rec, first, second) = (
+            Id::from_parts(1, 7),
+            Id::from_parts(2, 0),
+            Id::from_parts(3, 0),
+        );
+        for old_first in [true, false] {
+            let temp = tempfile::tempdir().expect("temporary spool");
+            let dirs = [
+                temp.path().join(rec.to_string()),
+                temp.path().join(rec.to_legacy()),
+            ];
+            // The earlier segment, under the old spelling, holds the terminal frame or not.
+            let (pid_old, pid_new) = if old_first {
+                (Some(42), None)
+            } else {
+                (None, Some(42))
+            };
+            segment(&dirs[1], first.to_legacy(), pid_old);
+            segment(&dirs[0], second.to_string(), pid_new);
+            let found = segments(&dirs);
+            assert_eq!(
+                found,
+                [
+                    dirs[1].join(format!("{}.seg", first.to_legacy())),
+                    dirs[0].join(format!("{second}.seg"))
+                ],
+                "in the order written, across both"
+            );
+            assert_eq!(proxy_in(&found), Some(42), "old first: {old_first}");
+        }
+    }
+
+    #[test]
+    fn one_segment_under_both_spellings_reads_the_uuid_copy_first() {
+        let temp = tempfile::tempdir().expect("temporary spool");
+        let rec = Id::from_parts(1, 7);
+        let (new, old) = (
+            temp.path().join(rec.to_string()),
+            temp.path().join(rec.to_legacy()),
+        );
+        let (seg, later) = (Id::from_parts(2, 0), Id::from_parts(3, 0));
+        for (dir, name) in [
+            (&old, seg.to_legacy()),
+            (&new, seg.to_string()),
+            (&old, later.to_legacy()),
+        ] {
+            std::fs::create_dir_all(dir).expect("spool");
+            std::fs::write(dir.join(format!("{name}.seg")), b"").expect("segment");
+        }
+        assert_eq!(
+            segments(&[new.clone(), old.clone()]),
+            [
+                new.join(format!("{seg}.seg")),
+                old.join(format!("{}.seg", seg.to_legacy())),
+                old.join(format!("{}.seg", later.to_legacy())),
+            ],
+            "by id across both directories, the UUID copy before the old one"
+        );
     }
 
     #[test]
