@@ -1138,8 +1138,9 @@ full-screen program, or of a command it could not find again) is listed in
 the fold **Output outside a command**. A filter on exit, directory, time or
 duration leaves out output that is not tied to a command, and a condition on
 exit or duration the server was not sent cannot be checked on output outside
-a command: the page says so when either applies. The session cabinet is not
-shown on this page.
+a command: the page says so when either applies.
+
+The session cabinet is part of the **Sessions** page only.
 
 An open session has one line under its name: its star if highlighted, its
 tags (click one to remove it, type in **+ tag** to add one) and how long it
