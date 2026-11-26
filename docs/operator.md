@@ -729,9 +729,10 @@ most a day, and never in the host log. `sudo ttx debug dump` prints a run's
 segment; remove a run with `ttx store delete`, never by hand under `<data>/runs`. Each becomes a command in the index (found by `kernel-argv`, with
 its line, directory, exit and duration, and nothing of what it printed), so
 `ttx index commands`, search and the dashboard have them; a run of 2,000 commands
-is continued in another. In the dashboard a run is a row under **No
-terminal** in the cabinet, folded under the program that launched its
-commands (`claude`, `codex`, `make`), and a run's commands are listed as the
+is continued in another. In the dashboard a run is a row under **no
+terminal** in the cabinet, in the day it started, with the program that launched its
+commands (`claude`, `codex`, `make`) as its kind; a run `ttx exec` launched is under
+**ttx exec** instead. A run's commands are listed as the
 tree they were started in (**By process** in Sort: a command sits under the
 one that started it, by process id). Its commands join the latest-commands feed when **No terminal** there
 is switched on (off by default: an agent at work starts many a minute). Runs count against the
@@ -795,7 +796,7 @@ not a name one of your running sessions has (that is refused before the
 command starts). `ttx store label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
 dashboard any signed-in viewer can name a session, from the **Label** box
-on an open session or the pencil beside it in the list; everyone sees the names, and the cabinet's search
+on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share
 one label from the first time a signed-in dashboard lists the running
@@ -1059,7 +1060,9 @@ Open it in a browser session you trust.
 250, by the buttons above them) beside a cabinet on the left. The cabinet
 has three folding sections: the sessions you are following, live terminals,
 and recorded sessions. Recorded sessions fold by day under shared column
-headings; a click on a heading orders the sessions within each day by that
+headings, and within a day by where they came from: **ttx shell**, **ttx exec**
+(run without a terminal; at a terminal it is kept as a `ttx shell` session is),
+**terminals**, and **no terminal**, which starts folded; a click on a heading orders the sessions within each day by that
 column, and a second click turns the order round. The headings are: label or short id, kind, user, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
@@ -1073,8 +1076,15 @@ recordings for label matching. The dashboard flags some truncated searches.
 Label lookup applies the time window after selecting the newest matching
 recordings, so an older label match can be omitted without that indicator.
 
-Each session in the cabinet has a **+** button that watches it alongside
-the sessions already in view, and **−** takes it back out. Several
+Each session in the cabinet ends in a **⋯** button for its actions, each with
+a key: highlight it (**h**), hide it (**x**), label it (**l**), and watch it
+alongside the sessions already in view or take it back out (**+**). A
+highlighted session carries a star and leads its group; a hidden one waits in
+a fold at the foot of its day. The two marks are the tags
+`ttx_tagged_highlight` and `ttx_tagged_hide`. Tags are kept in the browser,
+not by ttx: another browser, the CLI and retention do not see them, and
+**Export** and **Import** at the foot of the cabinet carry them between
+browsers (`docs/dashboard-backend-deferred.md`). Several
 sessions read as one stream in time order, each command tagged with its
 session, and each session gets its own replay tab. Expanding a command
 brings its session's replay to the front. **Play commands** plays the

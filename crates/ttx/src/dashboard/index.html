@@ -61,17 +61,17 @@
           <p id="recording-status" class="meta" role="status"></p>
           <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="by">By</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num">Output</button></div>
           <div id="recordings"></div>
-          <details id="runs-box" class="bucket" open hidden>
-            <summary class="rail-heading">No terminal <span id="runs-count"></span></summary>
-            <p class="meta">Commands started without a terminal, as a coding agent starts them: a row for each program that launched them. What they print is kept where the daemon records command output.</p>
-            <div id="runs"></div>
-          </details>
           <details id="quiet-box" hidden>
             <summary class="rail-heading">No commands <span id="quiet-count"></span></summary>
             <p class="meta">Captured, with no command to list: a terminal a program opened for itself, or one where nothing was typed at a shell. Each still replays.</p>
             <ul id="quiet"></ul>
           </details>
         </details>
+        <p id="tag-tools" class="meta">Marks and tags are kept in this browser.
+          <button id="tags-export" class="secondary" type="button">Export</button>
+          <button id="tags-import" class="secondary" type="button">Import</button>
+          <input id="tags-file" type="file" accept="application/json" hidden>
+          <span id="tag-status" role="status"></span></p>
       </div>
     </div>
   </aside>
@@ -378,6 +378,7 @@
     <p id="announce" class="visually-hidden" role="status"></p>
   </div>
 </main>
+<div id="row-menu" popover role="menu" aria-label="Session actions"></div>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>
   <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down or up the commands</dd><dt><kbd>Enter</kbd></dt><dd>Fold or unfold the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd></dl>

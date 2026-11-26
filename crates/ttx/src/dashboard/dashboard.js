@@ -383,6 +383,67 @@ function showDelete() {
   label("delete-status", "");
 }
 
+// Tags on sessions, by recording. They are kept in this browser until ttx stores tags
+// (docs/dashboard-backend-deferred.md). Two are marks the cabinet draws rather than lists.
+const HIDE = "ttx_tagged_hide";
+const HIGHLIGHT = "ttx_tagged_highlight";
+const tagKey = "ttx-tags";
+let tags = new Map();
+try { tags = new Map(Object.entries(JSON.parse(localStorage.getItem(tagKey)) ?? {})); } catch {}
+const tagsOf = id => tags.get(id) ?? [];
+const hasTag = (id, tag) => tagsOf(id).includes(tag);
+
+function setTags(id, list) {
+  if (list.length) tags.set(id, list); else tags.delete(id);
+  saveTags();
+}
+
+function saveTags() {
+  try { localStorage.setItem(tagKey, JSON.stringify(Object.fromEntries(tags))); } catch {}
+  for (const list of ["following", "recordings"]) byId(list).dataset.snapshot = "";
+  renderRecordings();
+}
+
+// Highlight or hide a session, or take that mark away. A session has one mark at most.
+function mark(id, tag) {
+  const had = hasTag(id, tag);
+  setTags(id, [...tagsOf(id).filter(other => other !== HIDE && other !== HIGHLIGHT), ...(had ? [] : [tag])]);
+}
+
+// Tags read from an export are added to those here: a file never takes a tag away.
+function mergeTags(read) {
+  if (!read || typeof read !== "object") throw new Error("no tags");
+  for (const [id, list] of Object.entries(read)) {
+    if (!Array.isArray(list)) continue;
+    const merged = [...new Set([...tagsOf(id), ...list.filter(tag => typeof tag === "string" && tag && tag.length <= 64)])];
+    // Marked both ways between here and the file, a session stays in view.
+    if (merged.includes(HIDE) && merged.includes(HIGHLIGHT)) merged.splice(merged.indexOf(HIDE), 1);
+    if (merged.length) tags.set(id, merged);
+  }
+  saveTags();
+}
+
+// One menu serves every row: its actions, under the button that opened it. Each has a key.
+function rowMenu(anchor, items) {
+  const menu = byId("row-menu");
+  menu.replaceChildren(...items.map(([text, key, act]) => {
+    const item = button(text, () => {
+      menu.hidePopover();
+      act();
+    });
+    item.setAttribute("role", "menuitem");
+    item.dataset.key = key;
+    item.setAttribute("aria-keyshortcuts", key);
+    item.append(Object.assign(document.createElement("kbd"), { textContent: key, ariaHidden: "true" }));
+    return item;
+  }));
+  menu.showPopover();
+  const at = anchor.getBoundingClientRect();
+  menu.style.top = `${Math.max(0, Math.min(at.bottom, innerHeight - menu.offsetHeight))}px`;
+  menu.style.left = `${Math.max(0, at.right - menu.offsetWidth)}px`;
+  menu.firstChild.focus();
+}
+
 // Take in what a listing says of a session's label: a string names it, null says it has none.
 function learnLabel(key, value) {
   if (!key || value === undefined) return;
@@ -474,22 +535,19 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   const short = id.slice(-7).toLowerCase();
   button.dataset.name = title || short;
   button.title = id;
-  button.onclick = () => live ? openTerminal(id, opens, true) : openSession(id);
-  const add = document.createElement("button");
-  add.type = "button";
-  add.className = "secondary session-add";
-  add.dataset.recording = id;
-  add.textContent = "+";
-  add.setAttribute("aria-label", `Watch ${title || short} alongside`);
-  add.onclick = () => {
-    if (live) openTerminal(id, opens, true, false, null, true); else openSession(id, false, null, true);
-    // The row has moved to another bucket: the keyboard stays on it.
-    [...document.querySelectorAll("#drawer .session-add")].find(el => el.dataset.recording === id)?.focus({ preventScroll: true });
-  };
+  const open = add => live ? openTerminal(id, opens, true, !add, null, add) : openSession(id, !add, null, add);
+  button.onclick = () => open(false);
   heading.className = "session-row-title";
   heading.textContent = title || short;
   heading.title = title || id;
   heading.classList.toggle("unnamed", !title);
+  // Marks are kept under a recording's key, which a live row may not go by yet.
+  const marked = !live && hasTag(id, HIGHLIGHT);
+  if (marked) {
+    button.dataset.mark = "highlight";
+    heading.prepend(Object.assign(document.createElement("span"), { className: "star", textContent: "★", ariaHidden: "true" }),
+      Object.assign(document.createElement("span"), { className: "visually-hidden", textContent: "Highlighted: " }));
+  }
   status.className = "meta session-row-state";
   status.textContent = state;
   if (live) status.setAttribute(paused ? "data-paused" : "data-live", "");
@@ -508,15 +566,29 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
       return cell;
     }));
   }
-  const name = document.createElement("button");
-  name.type = "button";
-  name.className = "secondary session-name";
-  name.dataset.recording = id;
-  name.textContent = "✎";
-  name.title = labelOf(id) ? "Change the label" : "Give it a label";
-  name.setAttribute("aria-label", `Label ${title || short}`);
-  name.onclick = () => nameSession(row, id);
-  row.append(button, add, name);
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "secondary session-more";
+  more.dataset.recording = id;
+  more.textContent = "⋯";
+  more.setAttribute("aria-label", `Actions for ${title || short}`);
+  more.setAttribute("aria-haspopup", "menu");
+  // The lists are dealt again by most of these: the keyboard stays on the row's button.
+  const after = act => () => {
+    act();
+    const again = [...document.querySelectorAll("#drawer .session-more")].find(el => el.dataset.recording === id);
+    // A row just hidden is inside a closed fold: the fold's heading takes the keyboard instead.
+    (again?.checkVisibility() ? again : again?.closest("details")?.querySelector("summary"))?.focus({ preventScroll: true });
+  };
+  more.onclick = () => rowMenu(more, [
+    ...(live ? [] : [
+      [marked ? "Remove highlight" : "Highlight", "h", after(() => mark(id, HIGHLIGHT))],
+      [hasTag(id, HIDE) ? "Show again" : "Hide", "x", after(() => mark(id, HIDE))],
+    ]),
+    [labelOf(id) ? "Change the label" : "Give it a label", "l", () => nameSession(row, id)],
+    [button.hasAttribute("aria-current") ? "Stop watching" : "Watch alongside", "+", after(() => open(true))],
+  ]);
+  row.append(button, more);
   return row;
 }
 
@@ -587,10 +659,6 @@ function markRows() {
     const shown = isWatched(id) || [...liveTerminals.values()].some(item => item.recording === id && isWatched(item.managed));
     if (shown) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
-    const add = row.nextElementSibling;
-    const name = row.dataset.name;
-    add.textContent = shown ? "−" : "+";
-    add.setAttribute("aria-label", shown ? `Stop watching ${name}` : `Watch ${name} alongside`);
   }
 }
 
@@ -645,10 +713,28 @@ function sessionKind(item) {
   return item.shell ?? (item.commands == null ? "—" : item.commands > 0 ? "shell" : "program");
 }
 
-// Which of the cabinet's days are folded open, as the viewer left them.
+// Where a session came from: the cabinet lists each day's sessions under these, in this order.
+// `ttx exec` at a terminal is kept as a `ttx shell` session is, and is listed with them.
+const origins = ["ttx shell", "ttx exec", "terminals", "no terminal"];
+function originOf(item) {
+  if (item.recording.startsWith("owned/")) return "ttx shell";
+  if (isRun(item)) return sessionKind(item) === "ttx" ? "ttx exec" : "no terminal";
+  return "terminals";
+}
+
+// Which of the cabinet's days, and the groups within them, are folded open, as the viewer left them.
 const dayFolds = new Map();
-// And which launching programs, under No terminal.
-const programFolds = new Map();
+function cabinetFold(className, key, open, title, note, ...body) {
+  const fold = Object.assign(document.createElement("details"), { className });
+  fold.open = dayFolds.get(key) ?? open;
+  const summary = document.createElement("summary");
+  // Only the viewer's own folding is kept: a click arrives before the fold has changed.
+  summary.addEventListener("click", () => dayFolds.set(key, !fold.open));
+  summary.textContent = title;
+  if (note) summary.append(Object.assign(document.createElement("span"), { className: "meta", textContent: ` ${note}` }));
+  fold.append(summary, ...body);
+  return fold;
+}
 
 function renderRecordings() {
   const found = recordingFilter !== null;
@@ -675,9 +761,6 @@ function renderRecordings() {
   // A session with no commands has nothing to list: those wait in a fold of their own.
   // A run with no commands has nothing at all to show, not even a replay: it is left out.
   const quiet = found ? [] : rows.filter(item => item.commands === 0 && !isRun(item));
-  const runs = found ? [] : rows.filter(item => isRun(item) && item.commands !== 0);
-  byId("runs-box").hidden = !runs.length;
-  label("runs-count", runs.length);
   byId("quiet-box").hidden = !quiet.length;
   label("quiet-count", quiet.length);
   const focused = document.activeElement;
@@ -687,7 +770,7 @@ function renderRecordings() {
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
       activeRecording(item.recording) ? "Live" : isRun(item) ? "" : "Ended", false, false, undefined, ran(item.last_ms))
     : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", "", false, false, undefined, null, [
-      [sessionKind(item)], [item.by ?? "—"], [dated && !isRun(item) ? hour(item.created_ms) : ran(item.created_ms)],
+      [sessionKind(item)], [item.by ?? "—"], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
       [item.bytes == null ? "—" : size(item.bytes), true],
@@ -695,54 +778,42 @@ function renderRecordings() {
   // Recorded sessions fold by the day they started, whatever they are ordered by: the order
   // is within each day, and the days run newest first unless the oldest starts are asked for.
   const dated = !found;
-  const listing = () => Object.assign(document.createElement("ul"), { className: "session-list" });
-  const busy = rows.filter(item => !quiet.includes(item) && (found || !isRun(item)));
+  const listing = items => {
+    const all = Object.assign(document.createElement("ul"), { className: "session-list" });
+    all.append(...items.map(row));
+    return all;
+  };
+  const busy = rows.filter(item => !quiet.includes(item) && (found || !isRun(item) || item.commands !== 0));
+  const hidden = item => hasTag(item.recording, HIDE);
   byId("session-cols").hidden = found || !rows.length;
-  label("recorded-count", found ? "" : busy.length);
+  label("recorded-count", found ? "" : busy.filter(item => !hidden(item)).length);
   if (!dated) {
-    const all = listing();
-    all.append(...busy.map(row));
-    list.replaceChildren(all);
+    // What was searched for is listed whole, hidden or not.
+    list.replaceChildren(listing(busy));
   } else {
-    // A fold a day, newest first unless the oldest were asked for; the first starts open, and
-    // each stays as the viewer left it.
+    // A fold a day, newest first unless the oldest were asked for; the first starts open. Within
+    // a day sessions are grouped by where they came from, the highlighted leading each group, and
+    // the hidden ones wait in a fold at its foot.
     const days = Map.groupBy(busy, item => new Date(item.created_ms).toDateString());
     const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (order === "started" && !down ? -1 : 1));
     list.replaceChildren(...byDay.map(([day, items], index) => {
-      const fold = Object.assign(document.createElement("details"), { className: "day" });
-      fold.dataset.day = day;
-      fold.open = dayFolds.get(day) ?? index === 0;
-      const summary = document.createElement("summary");
-      // Only the viewer's own folding is kept: a click arrives before the fold has changed.
-      summary.addEventListener("click", () => dayFolds.set(day, !fold.open));
-      summary.textContent = new Date(day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
-      summary.append(Object.assign(document.createElement("span"), { className: "meta", textContent: ` ${count(items.length, "session")}` }));
-      const all = listing();
-      all.append(...items.map(row));
-      fold.append(summary, all);
-      return fold;
+      const kept = items.filter(item => !hidden(item));
+      const away = items.filter(hidden);
+      const groups = origins.flatMap(origin => {
+        const mine = kept.filter(item => originOf(item) === origin)
+          .sort((a, b) => hasTag(b.recording, HIGHLIGHT) - hasTag(a.recording, HIGHLIGHT));
+        // Programs can start commands by the hundred: those wait folded.
+        return mine.length ? [cabinetFold("origin", `${day}|${origin}`, origin !== "no terminal", origin, mine.length, listing(mine))] : [];
+      });
+      return cabinetFold("day", day, index === 0,
+        new Date(day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" }),
+        count(kept.length, "session"), ...groups,
+        ...(away.length ? [cabinetFold("hidden-fold", `${day}|hidden`, false, `${away.length} hidden`, "", listing(away))] : []));
     }));
   }
   byId("quiet").replaceChildren(...quiet.map(row));
   refocus(list, focused);
-  // Runs under the program that launched them: what one source program started, together.
-  const programs = Map.groupBy(runs, sessionKind);
-  byId("runs").replaceChildren(...[...programs].map(([program, items]) => {
-    const fold = Object.assign(document.createElement("details"), { className: "day program" });
-    fold.dataset.program = program;
-    fold.open = programFolds.get(program) ?? true;
-    const summary = document.createElement("summary");
-    summary.textContent = program;
-    summary.addEventListener("click", () => programFolds.set(program, !fold.open));
-    const commands = items.reduce((sum, item) => sum + (item.commands ?? 0), 0);
-    summary.append(Object.assign(document.createElement("span"), { className: "meta", textContent: ` ${count(items.length, "launch", "es")} · ${count(commands, "command")}` }));
-    const all = listing();
-    all.append(...items.map(row));
-    fold.append(summary, all);
-    return fold;
-  }));
   refocus(byId("quiet"), focused);
-  refocus(byId("runs"), focused);
   markRows();
 }
 
@@ -2646,6 +2717,40 @@ byId("close-terminal").addEventListener("click", closeSessions);
 byId("stream-play").addEventListener("click", playStream);
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
+// In the row menu a key picks its action and the arrows move; nothing reaches the page's own keys.
+byId("row-menu").addEventListener("keydown", event => {
+  if (event.key === "Escape" || event.key === "Tab") return;
+  event.stopPropagation();
+  const items = [...event.currentTarget.children];
+  const picked = items.find(item => item.dataset.key === event.key);
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (picked) picked.click();
+  else if (step) items[(items.indexOf(document.activeElement) + step + items.length) % items.length].focus();
+  else return;
+  event.preventDefault();
+});
+
+byId("tags-export").onclick = () => {
+  const link = Object.assign(document.createElement("a"), {
+    href: URL.createObjectURL(new Blob([JSON.stringify({ tags: Object.fromEntries(tags) }, null, 2)], { type: "application/json" })),
+    download: "ttx-tags.json",
+  });
+  link.click();
+  URL.revokeObjectURL(link.href);
+};
+byId("tags-import").onclick = () => byId("tags-file").click();
+byId("tags-file").onchange = async event => {
+  const [file] = event.target.files;
+  event.target.value = "";
+  if (!file) return;
+  try {
+    mergeTags(JSON.parse(await file.text()).tags);
+    label("tag-status", "Imported.");
+  } catch {
+    label("tag-status", "That file is not a ttx tags export.");
+  }
+};
+
 document.addEventListener("keydown", (event) => {
   const open = byId("drawer").hasAttribute("data-open");
   if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden) return;
