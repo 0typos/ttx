@@ -26,9 +26,9 @@ use serde_json::{Value, json};
 use tonic::transport::Channel;
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
-    DeleteRecordingRequest, GetStorageRequest, ListStoreCommandsRequest, ListTerminalsRequest,
-    SendInputRequest, SetLabelRequest, SetLevelRequest, SetRetentionRequest, StoreCommand,
-    WatchCommandsRequest, WatchHealthRequest, WatchObservedLiveRequest,
+    DeleteRecordingRequest, GetStorageRequest, ListRunsRequest, ListStoreCommandsRequest,
+    ListTerminalsRequest, SendInputRequest, SetLabelRequest, SetLevelRequest, SetRetentionRequest,
+    StoreCommand, WatchCommandsRequest, WatchHealthRequest, WatchObservedLiveRequest,
 };
 use ttx_id::Id;
 
@@ -1174,13 +1174,15 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
         let mut daemon = crate::client::connect().await?;
         let mut sessions_client = daemon.clone();
         let mut history_client = daemon.clone();
-        let (store, sessions, history) = tokio::join!(
+        let mut runs_client = daemon.clone();
+        let (store, sessions, running, history) = tokio::join!(
             daemon.get_storage(GetStorageRequest {}),
             sessions_client.list_terminals(ListTerminalsRequest {
                 // Managed recordings matter only to the history the page then shows.
                 resolve_managed: include_history,
                 ..Default::default()
             }),
+            runs_client.list_runs(ListRunsRequest {}),
             async {
                 if include_history {
                     Some(
@@ -1212,8 +1214,23 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
                 })
             })
             .collect();
+        // The runs still going: a run's launcher, and those of its commands that have not ended.
+        // A daemon that cannot list them leaves the page saying of none that it is running.
+        let running: Vec<_> = running
+            .map(|reply| reply.into_inner().runs)
+            .unwrap_or_default()
+            .iter()
+            .map(|run| {
+                json!({
+                    "recording": run.recording,
+                    "launcher": run.launcher.as_ref().map(|launcher| &launcher.comm),
+                    "commands": run.commands.iter().map(|command| &command.comm).collect::<Vec<_>>(),
+                    "last_output_ms": run.last_output_unix_ns / 1_000_000,
+                })
+            })
+            .collect();
         let (notices, health_error) = HealthFeed::recent();
-        let mut report = json!({ "storage": storage, "sessions": sessions,
+        let mut report = json!({ "storage": storage, "sessions": sessions, "running": running,
             "notices": notices, "health_error": health_error });
         if let Some(history) = history {
             let (commands, history_error) = match history {

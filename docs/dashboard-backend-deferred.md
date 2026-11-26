@@ -16,6 +16,9 @@ listed here, with what the dashboard does in the meantime.
 | `ttx exec` at a terminal told apart from `ttx shell` | Separates only `ttx exec` run without a terminal | Launch context recorded with the recording |
 | The cabinet listing sessions by when they started, however old | A `started` filter narrows the newest sessions listed, and narrows Find when there is text to find | The daemon refuses filters on a listing of recordings (`metadata filters require commands`); it would have to take a time window there |
 | An output match under the command that printed it, exactly | Looks the command up by its text and the time of the match, and lists what it cannot place under "Output outside a command" | The command's id in a search hit |
+| A `ttx exec` run named by what it ran | Lists it by its launcher (`ttx` and a pid) under **ttx exec**, with **Running** and the commands still going while it runs; what it ran is seen on opening it | The run's first command line among a recording's facts, so a listing can show it without a request per run |
+| Filtering commands by whether they wrote anything | A session that wrote nothing is found with `output:0`; a run's command says where its output pointed once opened | Whether a command has output, and how much, in a command listing (today it comes only with a single command asked for by id) |
+| Filtering sessions by their commands | Session filters see only what a listing says of a session: name, origin, times, counts, size | See "Session filters over commands" below |
 | Search by environment variable | Filters within one opened session | Environment indexed |
 | Storage page: lifetimes per tier, compression saving, scrub damage, why something expired | Shows use, limit and age per kind | Layered retention and the cold format (`docs/storage-design.md`) |
 | Key history: past extensions, who made them, every use | Shows the key's facts and its recent uses | An audit record per key |
@@ -24,3 +27,36 @@ listed here, with what the dashboard does in the meantime.
 | A sign-in permission for managing access alone | Extending a key needs the existing manage sign-in | A new scope in sign-in codes and passkeys |
 | Filters answered fast by the server | Each filter field says whether the server or the browser evaluates it | Index support per field; only that declaration changes |
 | An assistant that builds a search | A profile is plain JSON that can be imported | An interface for it to call (decision 45) |
+
+## Session filters over commands
+
+Wanted: narrow the cabinet's sessions by what their commands did, such as
+"sessions where a command failed", "sessions where every command wrote
+nothing", or "sessions with no `cargo` command".
+
+The cabinet filters what a recording listing says of each session, and a
+listing says nothing of the commands inside it but their number. The page
+could ask for every session's commands and decide for itself, at a history
+request a session; the daemon serves a user two of those at a time, so that
+is not an answer.
+
+What it would take in the daemon, as a filter on a listing of recordings:
+
+- a quantifier over a session's commands: `any`, `every` or `no` command;
+- the command conditions it applies to, which are today's command filters
+  (`exit`, `directory`, command patterns, minimum duration, time window)
+  plus one new one, whether the command wrote output (none, some, or at
+  least so many bytes);
+- in the reply, how many of each session's commands matched, so the list can
+  say "3 of 40 commands".
+
+A listing of recordings refuses command filters today (`metadata filters
+require commands`), so this is new behaviour there, not a parameter passed
+through.
+
+In the dashboard's filters it would read as one more kind of condition in
+the same list, for example `any-command: exit:>0`, `every-command: output:0`
+or `no-command: command:/^cargo/`, merged in order like the rest. Until
+then the same command conditions can be applied to the commands of one open
+session, or across sessions on the Search page, which lists commands and
+names the session each ran in.

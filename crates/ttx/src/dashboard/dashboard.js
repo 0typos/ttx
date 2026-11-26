@@ -55,6 +55,9 @@ let liveTerminals = new Map();
 // The names given to sessions, by each key a session is kept under.
 const labels = new Map();
 let recordingRows = [];
+// The runs still going, by recording: commands started without a terminal, as `ttx exec` or an
+// agent starts them, whose launcher has not exited.
+let openRuns = new Map();
 let recordingFilter = null;
 let recordingRequest = 0;
 let recordingRefreshAt = 0;
@@ -312,6 +315,7 @@ function render(report) {
     renderStorage(report.storage);
     renderMeta();
   }
+  if (report.running) openRuns = new Map(report.running.map(run => [run.recording, run]));
   if (report.sessions) renderTerminals(report.sessions);
   if (report.commands) {
     feedRows = report.commands.slice(0, feedLimit);
@@ -1251,7 +1255,8 @@ const cabinetFields = {
   ended: { type: "time", get: item => item.ended_ms },
   took: { type: "span", get: item => item.ended_ms > item.created_ms ? item.ended_ms - item.created_ms : null },
   cmds: { type: "number", get: item => item.commands },
-  output: { type: "bytes", get: item => item.bytes },
+  // A session that wrote nothing is listed with no size: `output:0` finds it.
+  output: { type: "bytes", get: item => item.bytes ?? 0 },
   group: { type: "text", get: () => null, missing: "the groups a session belonged to are not recorded yet" },
 };
 
@@ -1303,7 +1308,8 @@ function renderRecordings() {
   byId("recording-clear").hidden = !found;
   const list = byId("recordings");
   for (const item of rows) learnLabel(item.recording, found && !item.label ? undefined : item.label);
-  const signature = JSON.stringify([sessionSort, rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
+  const signature = JSON.stringify([sessionSort, rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording))),
+    rows.map(item => openRuns.get(item.recording)?.commands ?? null)]);
   if (list.dataset.snapshot === signature || naming?.isConnected) return markRows();
   list.dataset.snapshot = signature;
   // A session with no commands has nothing to list: those wait in a fold of their own.
@@ -1313,11 +1319,22 @@ function renderRecordings() {
   label("quiet-count", quiet.length);
   const focused = document.activeElement;
   const hour = ms => new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  const row = item => found
+  // A run still going says so, with the commands of it that have not ended: one with no word
+  // beside its name has finished.
+  const going = item => {
+    const run = openRuns.get(item.recording);
+    return run ? `Running${run.commands.length ? ` · ${[...new Set(run.commands)].join(", ")}` : ""}` : "";
+  };
+  const row = item => {
+    const made = rowFor(item);
+    if (openRuns.has(item.recording)) made.querySelector(".session-row-state").setAttribute("data-live", "");
+    return made;
+  };
+  const rowFor = item => found
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
-      activeRecording(item.recording) ? "Live" : isRun(item) ? "" : "Ended", false, false, undefined, ran(item.last_ms))
-    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", "", false, false, undefined, null, [
+      activeRecording(item.recording) ? "Live" : isRun(item) ? going(item) : "Ended", false, false, undefined, ran(item.last_ms))
+    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", going(item), false, false, undefined, null, [
       [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
@@ -1876,7 +1893,9 @@ function updateFollowing() {
   const process = terminal ? (terminal.foreground ? `Foreground process · ${terminal.foreground}` : "Waiting for foreground activity") : "";
   if (byId("terminal-foreground").textContent !== process) label("terminal-foreground", process);
   byId("terminal-follow").toggleAttribute("data-live", live.length > 0);
-  label("terminal-follow", !live.length ? "Viewing retained command history."
+  const going = watched.filter(terminal => openRuns.has(terminal.recording)).length;
+  label("terminal-follow", going ? `Still running${watched.length > 1 ? `: ${going} of ${watched.length}` : ""}. Commands appear as the index updates.`
+    : !live.length ? "Viewing retained command history."
     : watched.length === 1 ? "Following this session. Commands appear as the index updates."
     : `Following ${count(live.length, "live session")} of ${watched.length}. Commands appear as the index updates.`);
 }
