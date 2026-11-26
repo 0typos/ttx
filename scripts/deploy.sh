@@ -55,8 +55,10 @@ start_daemon() {
         systemctl restart ttxd
     fi
 }
+# A first start after an upgrade can migrate the store before it answers (ids: about
+# 10 s for 175k entries), so this waits up to two minutes.
 up() {
-    for ((i = 0; i < 40; i++)); do
+    for ((i = 0; i < 480; i++)); do
         status 1 >/dev/null 2>&1 && return 0
         sleep .25
     done
