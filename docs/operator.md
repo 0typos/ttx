@@ -1118,6 +1118,20 @@ added to. Profiles are shared by every place that has filters, are kept in
 the browser like tags, and travel in the same export file. Rules kept by an
 earlier build for a session's commands become its filters.
 
+The **Search** page has the same folds under its search box. Its text is
+searched by the server across every retained session; its filters are
+`command`, `directory`, `exit`, `took`, `started`, `origin`, `session`, `tag`
+and `mark`. Those the server can answer are sent with the search, so they
+reach further back than what the page has loaded: `exit` with a whole number,
+`directory` with "is" (compared exactly, case included), `took` over a length
+of time, `started`, and an `origin` of `ttx shell`, `ttx exec` or
+`no terminal`. Everything in effect is then checked again on the commands
+that come back. Filters alone, with no text, list commands. Output matches
+are listed under the session they came from. A filter on exit, directory,
+time or duration leaves out output that is not tied to a command, and a
+condition on exit or duration the server was not sent cannot be checked on
+an output match: the page says so when either applies.
+
 An open session has one line under its name: its star if highlighted, its
 tags (click one to remove it, type in **+ tag** to add one) and how long it
 is likely to be kept. **About this session** unfolds the rest: the label,

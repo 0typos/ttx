@@ -31,6 +31,14 @@ test("an item passes only when every show matches and no hide does", () => {
   assert.equal(pass({ ...shell, label: "scratch" }), false, "caught by the hide");
 });
 
+test("an item can be passed through only the conditions that apply to it", () => {
+  const { pass } = run(show("origin", "is", "ttx shell"), show("cmds", "over", "5"));
+  const uncounted = { origin: "ttx shell" };
+  assert.equal(pass(uncounted), false, "a field the item lacks matches no show");
+  assert.equal(pass(uncounted, cond => cond.field !== "cmds"), true);
+  assert.equal(pass({ origin: "ttx exec" }, cond => cond.field !== "cmds"), false, "the rest still apply");
+});
+
 test("no conditions let everything through", () => {
   assert.equal(run().pass(exec), true);
 });

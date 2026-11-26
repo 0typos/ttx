@@ -426,4 +426,5 @@ details.fold details.fold { margin-inline-start: .9rem; }
 .dropped-list s { color: var(--muted); }
 .dropped-list em { display: block; font-style: normal; color: var(--yellow); }
 .profile-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .4rem; align-items: center; padding: .1rem 0; border: 0; }
-#cabinet-filters { margin-block-start: .5rem; }
+#cabinet-filters, #search-filters { margin-block-start: .5rem; }
+#output-matches .match-session { margin-block-start: .7rem; padding-block-start: .35rem; border: 0; border-block-start: 1px solid var(--stroke); font: 650 .82rem var(--mono); }

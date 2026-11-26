@@ -722,8 +722,9 @@ function filterPanel({ key, host, fields, changed }) {
 
   const panel = {
     draw,
-    pass: item => current().pass(item),
+    pass: (item, applies) => current().pass(item, applies),
     active: () => current().kept.length,
+    conditions: () => current().kept.map(({ cond }) => cond),
     // The first and last moment the conditions in effect allow a time field, or nothing where none pins it.
     span(name) {
       const cond = current().kept.findLast(({ cond }) => cond.field === name && !cond.hide)?.cond;
@@ -1159,7 +1160,7 @@ async function refreshRecordings(force = false) {
     // The cabinet's own filter on when a session started narrows what the server looks through.
     const [since, before] = cabinetFilters?.span("started") ?? [];
     if (Number.isFinite(since)) params.set("since_ms", Math.floor(since));
-    if (Number.isFinite(before)) params.set("before_ms", Math.ceil(before));
+    if (Number.isFinite(before)) params.set("before_ms", Math.floor(before) + 1);
   }
   try {
     const data = await api(filter ? `/api/sessions?${params}` : "/api/recordings");
@@ -1658,21 +1659,84 @@ function commandPage(list, status, older, filter, follow = false, render = (rows
   return page;
 }
 
+// What the search page can filter what it found by. A found thing is a command or an output
+// match, and a field one of them lacks matches no "show".
+let searchFilters = null;
+const searchFields = {
+  command: { type: "text", loose: true, get: item => item.command ?? "" },
+  directory: { type: "text", loose: true, get: item => item.directory ?? "" },
+  exit: { type: "number", get: item => item.exit },
+  took: { type: "span", get: item => item.ended_ms == null || item.started_ms == null ? null : item.ended_ms - item.started_ms },
+  started: { type: "time", get: item => item.started_ms ?? item.time_ms },
+  origin: { type: "text", get: item => foundOrigin(item.recording) },
+  session: { type: "text", loose: true, get: item => [labelOf(item.recording), item.recording].filter(Boolean).join("\n") },
+  tag: { type: "text", many: true, get: item => tagsOf(item.recording).filter(tag => tag !== HIDE && tag !== HIGHLIGHT) },
+  mark: { type: "text", get: item => hasTag(item.recording, HIGHLIGHT) ? "highlighted" : hasTag(item.recording, HIDE) ? "hidden" : "none" },
+  env: { type: "text", get: () => null, missing: "environment variables are not indexed yet" },
+};
+// Where something found came from. What was found names its recording but not what launched it:
+// a run this page has no listing for could be either kind of run, and is taken for both.
+function foundOrigin(recording) {
+  const listed = recordingRows.find(row => row.recording === recording);
+  return recording.startsWith("runs/") && !listed?.launcher ? ["ttx exec", "no terminal"] : originOf(listed ?? { recording });
+}
+
+// The conditions the server can answer itself: `asked` as its search takes them, and `sent` the
+// conditions they stand for. They reach further back than what the page has loaded. A command
+// that comes back is still checked here against everything in effect; an output match is checked
+// against all but `sent`, which the server has answered of the command the match belongs to.
+function searchNarrow() {
+  const asked = {};
+  const sent = new Set();
+  // A `ttx shell` and the daemon's own copy of it are both "shells" there, so asking for shells
+  // can only bring back more than wanted; "terminals" has no kind that is sure to hold them all.
+  const kinds = { "ttx shell": "shells", "no terminal": "pipes", "ttx exec": "pipes" };
+  const sane = n => Number.isFinite(n) && n >= 0 && n < 1e15;
+  const conditions = searchFilters?.conditions() ?? [];
+  for (const cond of conditions) {
+    const text = cond.value.trim();
+    const took = cond.field === "took" && cond.op === "over" ? Math.floor(Filters.span(text)) : NaN;
+    if (cond.hide) continue;
+    // A kind only narrows what the server reads: which origin a run has is still told here.
+    if (cond.field === "origin" && cond.op === "is" && kinds[Filters.norm(text)]) asked.kind = kinds[Filters.norm(text)];
+    if (cond.field === "exit" && cond.op === "is" && /^-?\d{1,9}$/.test(text)) asked.exit = text;
+    // The server compares a directory exactly, case and all.
+    else if (cond.field === "directory" && cond.op === "is") asked.directory = text;
+    else if (sane(took)) asked.min_ms = Math.max(asked.min_ms ?? 0, took);
+    else continue;
+    sent.add(cond);
+  }
+  const started = conditions.findLast(cond => cond.field === "started" && !cond.hide);
+  const [since, before] = started ? Filters.range(started.op, started.value, Date.now()) : [];
+  if (sane(since)) asked.since_ms = Math.floor(since);
+  // The range runs to its last millisecond; the server's end is the first one after.
+  if (sane(before)) asked.before_ms = Math.floor(before) + 1;
+  if (started && (sane(since) || sane(before))) sent.add(started);
+  return { asked, sent };
+}
+
 function loadHistory(query = "") {
   commandEntries("history-commands", []);
   byId("older-history").hidden = true;
-  label("history-status", query ? "Loading indexed commands…" : "");
-  if (!query) {
+  const wanted = query || searchFilters?.active();
+  label("history-status", wanted ? "Loading indexed commands…" : "");
+  if (!wanted) {
     historyPage = null;
+    searchFilters?.note("");
     return;
   }
-  historyPage = commandPage("history-commands", "history-status", "older-history", { query });
+  historyPage = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, (rows, changed) => {
+    const shown = rows.filter(item => searchFilters.pass(item));
+    searchFilters.note(searchFilters.active() ? `${shown.length} of ${count(rows.length, "loaded command")}` : "");
+    if (rows.length && !shown.length && !historyPage?.note) label("history-status", "No loaded command passes the filters. Load older commands, or change the filters.");
+    if (changed) commandEntries("history-commands", shown, true);
+  });
   return historyPage.load();
 }
 
 async function searchHistory(query) {
   const request = ++searchRequest;
-  byId("search-results").hidden = !query;
+  byId("search-results").hidden = !query && !searchFilters?.active();
   byId("search-output").hidden = !query;
   byId("clear-search").hidden = !query;
   loadHistory(query);
@@ -1680,28 +1744,43 @@ async function searchHistory(query) {
   byId("output-matches").replaceChildren();
   label("search-status", "Searching indexed output…");
   try {
-    const data = await api(`/api/search?${new URLSearchParams({ query })}`);
+    const { asked, sent } = searchNarrow();
+    const data = await api(`/api/search?${new URLSearchParams({ query, ...asked })}`);
     if (request !== searchRequest) return;
     const terms = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-    byId("output-matches").replaceChildren(...data.hits.map(item => {
-      const row = document.createElement("li");
-      const match = document.createElement("pre");
-      // The index brackets each match. Brackets that hold no query term were in the output itself.
-      match.append(...item.match.split(/(\[[^\[\]]+\])/).map(part => {
-        const word = part.slice(1, -1).toLowerCase();
-        return part.startsWith("[") && part.endsWith("]") && terms.some(term => word.includes(term) || term.includes(word))
-          ? Object.assign(document.createElement("mark"), { textContent: part.slice(1, -1) }) : part;
-      }));
-      const meta = Object.assign(document.createElement("span"), { className: "meta" });
-      meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory, item.recording].filter(Boolean).join(" · ");
-      const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
-      tools.append(button("Open session", () => openSession(item.recording)));
-      // What a command without a terminal wrote is in its own fold, not in a replay.
-      if (item.kind !== "piped") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
-      row.append(match, meta, tools);
-      return row;
+    // An output match carries no exit code or duration. What the server was sent it has answered;
+    // a condition on those it was not sent cannot be told of a match, and that is said below.
+    const untold = searchFilters.conditions().filter(cond => !sent.has(cond) && (cond.field === "exit" || cond.field === "took"));
+    const hits = data.hits.filter(item => searchFilters.pass(item, cond => !sent.has(cond) && !untold.includes(cond)));
+    // Matches are listed under the session they came from, the session with the newest first.
+    byId("output-matches").replaceChildren(...[...Map.groupBy(hits, item => item.recording)].flatMap(([recording, found]) => {
+      const head = Object.assign(document.createElement("li"), { className: "match-session" });
+      head.append(labelOf(recording) ?? recording.slice(-7).toLowerCase(),
+        Object.assign(document.createElement("span"), { className: "meta", textContent: ` · ${[foundOrigin(recording)].flat().at(-1)} · ${count(found.length, "match", "es")}` }));
+      return [head, ...found.map(item => {
+        const row = document.createElement("li");
+        const match = document.createElement("pre");
+        // The index brackets each match. Brackets that hold no query term were in the output itself.
+        match.append(...item.match.split(/(\[[^\[\]]+\])/).map(part => {
+          const word = part.slice(1, -1).toLowerCase();
+          return part.startsWith("[") && part.endsWith("]") && terms.some(term => word.includes(term) || term.includes(word))
+            ? Object.assign(document.createElement("mark"), { textContent: part.slice(1, -1) }) : part;
+        }));
+        const meta = Object.assign(document.createElement("span"), { className: "meta" });
+        meta.textContent = [clock(item.time_ms), item.kind, item.command, item.directory].filter(Boolean).join(" · ");
+        const tools = Object.assign(document.createElement("div"), { className: "toolbar" });
+        tools.append(button("Open session", () => openSession(item.recording)));
+        // What a command without a terminal wrote is in its own fold, not in a replay.
+        if (item.kind !== "piped") tools.append(button("Replay from here", () => openSession(item.recording, true, item.time_ms)));
+        row.append(match, meta, tools);
+        return row;
+      })];
     }));
-    label("search-status", data.hits.length ? `${data.hits.length} ${data.hits.length === 1 ? "match" : "matches"} shown` : "No indexed output matches.");
+    label("search-status", [!data.hits.length ? "No indexed output matches."
+      : hits.length === data.hits.length ? `${count(hits.length, "match", "es")} shown.` : `${hits.length} of ${count(data.hits.length, "match", "es")} pass the filters.`,
+      // The daemon ties these filters to commands, and leaves out output it cannot tie to one.
+      Object.keys(asked).some(name => name !== "kind") ? "Filters on exit, directory, time or duration leave out output that is not tied to a command." : "",
+      untold.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output and ${untold.length === 1 ? "is" : "are"} not applied here.` : ""].filter(Boolean).join(" "));
   } catch (error) {
     if (request === searchRequest) label("search-status", error.message);
   }
@@ -3127,6 +3206,10 @@ cabinetFilters = filterPanel({
     // A find in progress is asked again, in case when a session started is now filtered differently.
     if (recordingFilter) refreshRecordings(true);
   },
+});
+searchFilters = filterPanel({
+  key: "search", host: byId("search-filters"), fields: searchFields,
+  changed: () => key && searchHistory(byId("search-query").value.trim()),
 });
 tapeFilters = filterPanel({
   key: "tape", host: byId("tape-filters"), fields: tapeFields,

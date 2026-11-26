@@ -83,7 +83,8 @@ const Filters = (() => {
 
   // Read a list of conditions in order. `kept` are those in effect, `dropped` those that are not,
   // each numbered `at` as the list shows it, with the reason and the number `by` which it lost.
-  // `pass` says whether an item gets through what is kept.
+  // `pass` says whether an item gets through what is kept; given `applies`, only through the
+  // conditions it accepts, for an item that something else has already answered the rest for.
   function resolve(conditions, fields, now = Date.now()) {
     const kept = [];
     const dropped = [];
@@ -108,7 +109,8 @@ const Filters = (() => {
       kept.push({ at, cond, test });
     });
     dropped.sort((a, b) => a.at - b.at);
-    return { kept, dropped, pass: item => kept.every(({ cond, test }) => test(item) !== Boolean(cond.hide)) };
+    const pass = (item, applies = () => true) => kept.every(({ cond, test }) => !applies(cond) || test(item) !== Boolean(cond.hide));
+    return { kept, dropped, pass };
   }
 
   // A typed line: `field:value` words, a leading `-` to hide. `/…/` matches, `"…"` holds spaces,
@@ -146,7 +148,7 @@ const Filters = (() => {
     return `${hide ? "-" : ""}${field}:${body}`;
   }
 
-  return { OPS, norm, slug, range, resolve, parse, format };
+  return { OPS, norm, slug, span, range, resolve, parse, format };
 })();
 
 if (typeof module !== "undefined") module.exports = Filters;

@@ -19,6 +19,7 @@ use ttx_api::v1::{
 
 use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
 use crate::client::connect;
+use crate::ingest::fts_query;
 
 const PAGE: u32 = 40;
 const RECORDINGS: u32 = 200;
@@ -168,7 +169,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
         if !query.is_empty() {
             let hits = daemon
                 .search_store(SearchStoreRequest {
-                    query: crate::ingest::fts_query(std::slice::from_ref(&query)),
+                    query: fts_query(std::slice::from_ref(&query)),
                     limit: RECORDINGS,
                     filters: Some(filters),
                     ..Default::default()
@@ -232,7 +233,8 @@ fn session_json((recording, found): (String, Found)) -> Value {
     })
 }
 
-/// Select a single page of indexed commands, optionally within one recording.
+/// Select a single page of indexed commands or output matches, optionally within one recording,
+/// narrowed by what the daemon's command filters can answer.
 #[derive(Deserialize)]
 pub(super) struct History {
     recording: Option<String>,
@@ -241,11 +243,36 @@ pub(super) struct History {
     /// A listing of recordings: those started in this window, in Unix milliseconds.
     started_since_ms: Option<u64>,
     started_before_ms: Option<u64>,
+    exit: Option<i32>,
+    directory: Option<String>,
+    since_ms: Option<u64>,
+    before_ms: Option<u64>,
+    min_ms: Option<u64>,
+    /// `pipes`, `ptys` or `shells`.
+    kind: Option<String>,
+}
+
+impl History {
+    /// The daemon's filters for what was asked, or none where nothing narrows the search: an
+    /// older daemon is then never asked for filters it does not know.
+    fn filters(&self) -> Option<CommandFilters> {
+        let filters = CommandFilters {
+            exit: self.exit,
+            directory: self.directory.clone(),
+            since_unix_ns: self.since_ms.map(|ms| ms.saturating_mul(1_000_000)),
+            before_unix_ns: self.before_ms.map(|ms| ms.saturating_mul(1_000_000)),
+            min_duration_ns: self.min_ms.map(|ms| ms.saturating_mul(1_000_000)),
+            kinds: self.kind.iter().cloned().collect(),
+            ..Default::default()
+        };
+        (filters != CommandFilters::default()).then_some(filters)
+    }
 }
 
 /// List commands using the daemon's exclusive position instead of a fixed cap.
 pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
     let page_before = filter.before.as_deref().map(position).transpose()?;
+    let filters = filter.filters();
     dashboard_call(async {
         let mut daemon = connect().await?;
         let reply = daemon
@@ -253,11 +280,16 @@ pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
                 recording: filter.recording.clone(),
                 query: filter.query.unwrap_or_default(),
                 page_before: page_before.clone(),
+                filters: filters.clone(),
                 limit: PAGE,
                 ..Default::default()
             })
             .await?
             .into_inner();
+        anyhow::ensure!(
+            filters.is_none() || reply.filters_applied,
+            "update ttxd to filter commands"
+        );
         anyhow::ensure!(
             page_before.is_none() || reply.page_applied,
             "update ttxd to load older commands"
@@ -308,21 +340,25 @@ fn bad_position() -> (StatusCode, String) {
     )
 }
 
-/// The output search uses the existing store search language.
-#[derive(Deserialize)]
-pub(super) struct Search {
-    query: String,
-}
-
 /// Search across indexed output, keeping the matched excerpt separate.
-pub(super) async fn search(Query(filter): Query<Search>) -> Reply {
+pub(super) async fn search(Query(filter): Query<History>) -> Reply {
+    let filters = filter.filters();
     dashboard_call(async {
         let mut daemon = connect().await?;
-        let hits = daemon.search_store(SearchStoreRequest {
-            query: crate::ingest::fts_query(&[filter.query]),
-            limit: PAGE,
-            ..Default::default()
-        }).await?.into_inner().hits.into_iter().map(|hit| json!({
+        let reply = daemon
+            .search_store(SearchStoreRequest {
+                query: fts_query(&[filter.query.unwrap_or_default()]),
+                limit: PAGE,
+                recording: filter.recording.clone(),
+                filters: filters.clone(),
+            })
+            .await?
+            .into_inner();
+        anyhow::ensure!(
+            filters.is_none() || reply.filters_applied,
+            "update ttxd to filter output matches"
+        );
+        let hits = reply.hits.into_iter().map(|hit| json!({
             "recording": hit.recording, "kind": hit.kind, "time_ms": hit.last_unix_ns / 1_000_000,
             "match": hit.snippet, "command": hit.command, "directory": hit.cwd,
             "command_id": hit.command_id.as_deref().and_then(super::id_string),
@@ -436,6 +472,39 @@ pub(super) async fn replay(
 
 #[cfg(test)]
 mod tests {
+    use axum::extract::Query;
+    use axum::http::Uri;
+    use ttx_api::v1::CommandFilters;
+
+    use super::History;
+
+    /// What a search address asks the daemon to filter by.
+    fn asked(query: &str) -> Option<CommandFilters> {
+        let uri: Uri = format!("/api/history?{query}").parse().unwrap();
+        Query::<History>::try_from_uri(&uri).unwrap().0.filters()
+    }
+
+    #[test]
+    fn a_search_that_narrows_nothing_sends_the_daemon_no_filters() {
+        assert_eq!(asked("query=cargo&recording=owned/x"), None);
+    }
+
+    #[test]
+    fn a_search_narrows_by_the_daemons_command_filters_in_its_units() {
+        assert_eq!(
+            asked("exit=101&directory=/srv/app&since_ms=1000&before_ms=2000&min_ms=5&kind=shells"),
+            Some(CommandFilters {
+                exit: Some(101),
+                directory: Some("/srv/app".into()),
+                since_unix_ns: Some(1_000_000_000),
+                before_unix_ns: Some(2_000_000_000),
+                min_duration_ns: Some(5_000_000),
+                kinds: vec!["shells".into()],
+                ..Default::default()
+            })
+        );
+    }
+
     #[test]
     fn a_user_goes_by_the_hosts_name_for_it_or_by_number() {
         let passwd =

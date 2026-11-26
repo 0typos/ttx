@@ -252,12 +252,13 @@
         </div>
     </section>
     <section class="view" aria-labelledby="history-title" id="history" hidden>
-      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands and output across retained sessions.</p></div>
+      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands and output across retained sessions. Text is searched by the server; filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></div>
       <form id="search" class="copy-field" role="search">
         <input id="search-query" type="text" aria-label="Search commands and output" placeholder="Search commands and output" maxlength="1000">
         <button type="submit">Search</button>
         <button id="clear-search" class="secondary" type="button" hidden>Clear</button>
       </form>
+      <div id="search-filters"></div>
       <div class="search-results" id="search-results" hidden>
         <section aria-labelledby="command-matches-title">
           <h2 id="command-matches-title">Command matches</h2>
