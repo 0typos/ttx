@@ -1631,7 +1631,7 @@ impl Ttxd for Service {
                 "token {} issued: {} holds {} on proxy {} for {} s, by {}",
                 g.id,
                 g.principal,
-                caps::words(&g.bits),
+                caps::show(&g.bits),
                 g.proxy.pid,
                 req.ttl_secs,
                 g.issuer
@@ -1686,7 +1686,7 @@ impl Ttxd for Service {
                 g.id,
                 g.parent.map_or_else(String::new, |p| p.to_string()),
                 g.principal,
-                caps::words(&g.bits),
+                caps::show(&g.bits),
                 g.proxy.pid,
                 g.expires_unix_ns
             ),
@@ -2749,7 +2749,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         require_root(
             uid,
-            "typing through the daemon is root's; in a ttx shell use `ttx send --raw SESSION KEYS` with a token allowing input",
+            "typing through the daemon is root's; in a ttx shell use `ttx send --raw SESSION KEYS` with a token holding w",
         )?;
         let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {
@@ -3952,11 +3952,10 @@ fn granted_proxy(
         .usable(token, uid, now_unix_ns())
         .map_err(Status::permission_denied)?;
     if grant.any_proxy || !grant.bits.contains(bit) {
-        let message = if bit == 'l' {
-            "the token does not allow live observation"
-        } else {
-            "the token does not allow read"
-        };
+        let message = format!(
+            "the token does not hold {}",
+            caps::explain(&bit.to_string())
+        );
         return Err(Status::permission_denied(message));
     }
     Ok((grant.proxy, grant.owner_uid))
@@ -4667,7 +4666,7 @@ mod tests {
             granted_proxy(&grants, &token, uid, 'l')
                 .unwrap_err()
                 .message(),
-            "the token does not allow live observation"
+            "the token does not hold l (live observation)"
         );
         let (_, observer) = issue("l", proxy);
         assert_eq!(
@@ -4676,7 +4675,7 @@ mod tests {
         );
         assert_eq!(
             read_grant(&grants, &observer, uid).unwrap_err().message(),
-            "the token does not allow read"
+            "the token does not hold r (read history)"
         );
         let (_, write_only) = issue("x", proxy);
         assert!(read_grant(&grants, &write_only, uid).is_err());

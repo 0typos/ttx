@@ -4,18 +4,17 @@
 //! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx send --line`
 //! and `ttx attach --view` exchange it for a token on the session they name.
 //!
-//!   ttx key create NAME [--session S[:CAPS]]... [--group G[:CAPS]]... [--follow]
-//!       [--allow run] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
-//!   ttx key add NAME [--session S[:CAPS]]... [--group G[:CAPS]]... [--allow read]
+//!   ttx key create NAME [--session S[:BITS]]... [--group G[:BITS]]... [--follow]
+//!       [--bits rx] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
+//!   ttx key add NAME [--session S[:BITS]]... [--group G[:BITS]]... [--bits r]
 //!   ttx key extend NAME --expires 90d
 //!   ttx key revoke NAME
 //!   ttx key list | ttx key show NAME
-//!   ttx key request --session S --allow run REASON   (the holder)
+//!   ttx key request --session S --bits x REASON   (the holder)
 //!   ttx key requests | ttx key approve ID | ttx key deny ID
 //!
-//! CAPS is `read`, `read:live` and `run` joined by `+` (the legacy letters
-//! `r`, `l`, `x` too): `ttx attach --view` needs read:live, `ttx send --line`
-//! run.
+//! BITS are some of `lrx` (the hidden word alias `read+read:live+run` too):
+//! `ttx attach --view` needs l, `ttx send --line` x.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -35,13 +34,13 @@ use crate::client::{clean, with_daemon};
 /// What a key covers, as given to `create` and `add`.
 #[derive(clap::Args, Debug)]
 pub struct ScopeArgs {
-    /// A running session by name, id or the start of its id, with what the key gives there:
-    /// read, read:live, run, joined by + (legacy letters: r, l, x).
-    #[arg(long, value_name = "S[:CAPS]")]
+    /// A running session by name, id or the start of its id, with the bits the key gives
+    /// there: some of l, r, x (as --bits).
+    #[arg(long, value_name = "S[:BITS]")]
     pub session: Vec<String>,
-    /// A group's running members now, by id, with what it gives (and with --follow, later
+    /// A group's running members now, by id, with the bits (and with --follow, later
     /// ones); never an agent's session, which --session names.
-    #[arg(long, value_name = "G[:CAPS]")]
+    #[arg(long, value_name = "G[:BITS]")]
     pub group: Vec<String>,
     /// Root: the owner whose sessions these are, when they (or the key's name) are not one user's.
     #[arg(long, value_name = "UID")]
@@ -58,15 +57,17 @@ pub struct CreateArgs {
     /// Groups also cover sessions that join later: agent-owned ones, and ones joined by hand.
     #[arg(long)]
     pub follow: bool,
-    /// What it gives for sessions and groups that name nothing, comma-separated: read
-    /// (history), read:live (live output, for `ttx attach --view`), run (whole lines at a
-    /// clear prompt). Default: read,run; kept as the key's own, for what `ttx key add`
-    /// names without it.
-    #[arg(long, value_name = "CAPS", value_parser = allow, conflicts_with = "bits")]
-    pub allow: Option<String>,
-    /// Legacy spelling of --allow: the letters r, l, x.
-    #[arg(long, hide = true)]
+    /// The bits for sessions and groups that name none (default rx), kept as the key's own
+    /// for what `ttx key add` names without bits:
+    ///   l  live observation: output as it arrives (`ttx attach --view`)
+    ///   r  read: the session's history, replay and search
+    ///   x  execute: a whole line at a clear prompt (`ttx send --line`)
+    /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
+    #[arg(long, value_name = "BITS", value_parser = bits, verbatim_doc_comment)]
     pub bits: Option<String>,
+    /// Hidden alias of --bits, in words: read, read:live, run.
+    #[arg(long, hide = true, value_parser = bits, conflicts_with = "bits")]
+    pub allow: Option<String>,
     /// How long the key lives: 90d, 12h, or seconds.
     #[arg(long, default_value = "90d", value_parser = lifetime)]
     pub expires: u64,
@@ -95,13 +96,16 @@ pub enum Key {
         name: String,
         #[command(flatten)]
         scope: ScopeArgs,
-        /// What it gives new sessions and groups that name nothing: read, read:live, run,
-        /// comma-separated (default: the key's own).
-        #[arg(long, value_name = "CAPS", value_parser = allow, conflicts_with = "bits")]
-        allow: Option<String>,
-        /// Legacy spelling of --allow: the letters r, l, x.
-        #[arg(long, hide = true)]
+        /// The bits for new sessions and groups that name none (default: the key's own):
+        ///   l  live observation: output as it arrives
+        ///   r  read: the session's history, replay and search
+        ///   x  execute: a whole line at a clear prompt
+        /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
+        #[arg(long, value_name = "BITS", value_parser = bits, verbatim_doc_comment)]
         bits: Option<String>,
+        /// Hidden alias of --bits, in words: read, read:live, run.
+        #[arg(long, hide = true, value_parser = bits, conflicts_with = "bits")]
+        allow: Option<String>,
         /// Root: take the groups' members in without asking (an owner confirms them at a
         /// terminal).
         #[arg(short, long)]
@@ -138,18 +142,22 @@ pub enum Key {
         /// The session, by id.
         #[arg(long, value_name = "ID")]
         session: String,
-        /// What is wanted there: read, read:live, run, comma-separated.
+        /// The bits wanted there:
+        ///   l  live observation: output as it arrives
+        ///   r  read: the session's history, replay and search
+        ///   x  execute: a whole line at a clear prompt
+        /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
         #[arg(
             long,
-            value_name = "CAPS",
-            value_parser = allow,
-            conflicts_with = "bits",
-            required_unless_present = "bits"
+            value_name = "BITS",
+            value_parser = bits,
+            required_unless_present = "allow",
+            verbatim_doc_comment
         )]
-        allow: Option<String>,
-        /// Legacy spelling of --allow: the letters r, l, x.
-        #[arg(long, hide = true)]
         bits: Option<String>,
+        /// Hidden alias of --bits, in words: read, read:live, run.
+        #[arg(long, hide = true, value_parser = bits, conflicts_with = "bits")]
+        allow: Option<String>,
         /// Why, for the owner to read.
         #[arg(required = true, trailing_var_arg = true)]
         reason: Vec<String>,
@@ -178,7 +186,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             bits,
             yes,
         } => {
-            let bits = caps::named(allow, bits, "");
+            let bits = caps::named(bits, allow, "");
             let groups = !scope.group.is_empty();
             let (entries, uid) = entries(scope)?;
             let mut req = AddToKeyRequest {
@@ -247,7 +255,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             bits,
             reason,
         } => {
-            let bits = caps::named(allow, bits, "");
+            let bits = caps::named(bits, allow, "");
             let key = secret()?.context("set TTX_KEY_FILE (or TTX_KEY) to the key")?;
             let session = crate::session::id_of(&session)?;
             let r = call(async move |mut c| {
@@ -294,7 +302,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
         out,
         yes,
     } = args;
-    let bits = caps::named(allow, bits, caps::KEY_DEFAULT);
+    let bits = caps::named(bits, allow, caps::KEY_DEFAULT);
     let out = out.unwrap_or_else(|| PathBuf::from(format!("{name}.key")));
     let to_stdout = out.as_os_str() == "-";
     if to_stdout {
@@ -470,7 +478,7 @@ fn secret() -> anyhow::Result<Option<String>> {
         .transpose()
 }
 
-/// `--session S[:CAPS]` and `--group G[:CAPS]` as scope entries.
+/// `--session S[:BITS]` and `--group G[:BITS]` as scope entries.
 fn entries(scope: ScopeArgs) -> anyhow::Result<(Vec<KeyScope>, Option<u32>)> {
     let mut out = Vec::new();
     for s in &scope.session {
@@ -492,10 +500,10 @@ fn entries(scope: ScopeArgs) -> anyhow::Result<(Vec<KeyScope>, Option<u32>)> {
     Ok((out, scope.uid))
 }
 
-/// A `NAME[:CAPS]` value: the name, and the letters CAPS spells (empty: none named).
+/// A `NAME[:BITS]` value: the name, and its letters (empty: none named).
 fn target(s: &str) -> anyhow::Result<(&str, String)> {
-    let (name, caps) = s.split_once(':').unwrap_or((s, ""));
-    let bits = caps::parse_suffix(caps).map_err(|e| anyhow::anyhow!("{s}: {e}"))?;
+    let (name, bits) = s.split_once(':').unwrap_or((s, ""));
+    let bits = caps::parse_suffix(bits).map_err(|e| anyhow::anyhow!("{s}: {e}"))?;
     Ok((name, bits))
 }
 
@@ -552,15 +560,15 @@ fn show(k: &KeyInfo, uses: bool) -> String {
         crate::time(k.created_unix_ns),
         clean(&k.created_by),
         state(k),
-        // An older daemon's key made before its own bits were kept gives run.
-        caps::words(if k.bits.is_empty() { "x" } else { &k.bits })
+        // An older daemon's key made before its own bits were kept gives x.
+        caps::show(if k.bits.is_empty() { "x" } else { &k.bits })
     );
     for s in &k.sessions {
         let barred = k.barred.contains(&s.id);
         out += &format!(
-            "  session {} {:<8} {}{}\n",
+            "  session {} {:<3} {}{}\n",
             id(&s.id),
-            caps::words(&s.bits),
+            caps::show(&s.bits),
             clean(&s.name),
             if barred { " (barred)" } else { "" }
         );
@@ -569,7 +577,7 @@ fn show(k: &KeyInfo, uses: bool) -> String {
         out += &format!(
             "  group {} {}{}\n",
             g.group,
-            caps::words(&g.bits),
+            caps::show(&g.bits),
             if k.follow { " (followed)" } else { "" }
         );
     }
@@ -594,7 +602,7 @@ fn show(k: &KeyInfo, uses: bool) -> String {
                 if u.bits.is_empty() {
                     "all".into()
                 } else {
-                    caps::words(&u.bits)
+                    caps::show(&u.bits)
                 }
             );
         }
@@ -683,10 +691,10 @@ fn members(captured: &[GroupMember], now: u64, before: bool) -> String {
     for m in captured {
         let unknown = m.started_unix_ns == 0 || m.started_from.is_empty();
         out += &format!(
-            "  {} {} {:<8} on {} started {} from {}{}\n",
+            "  {} {} {:<3} on {} started {} from {}{}\n",
             shown(&m.name),
             id(&m.id),
-            caps::words(&m.bits),
+            caps::show(&m.bits),
             shown(&m.terminal),
             if m.started_unix_ns == 0 {
                 "at an unknown time".to_owned()
@@ -728,7 +736,7 @@ fn request_line(r: &KeyRequestInfo) -> String {
         r.key_name,
         r.owner_uid,
         r.holder_uid,
-        caps::words(&r.bits),
+        caps::show(&r.bits),
         id(&r.session),
         clean(&r.session_name),
         clean(&r.reason)
@@ -739,9 +747,9 @@ fn id(b: &[u8]) -> String {
     <[u8; 16]>::try_from(b).map_or_else(|_| "?".into(), |b| Id::from_bytes(b).to_string())
 }
 
-/// A key's `--allow` value: read, read:live, run, comma-separated, as letters.
-fn allow(s: &str) -> Result<String, String> {
-    caps::parse_key(s, ',')
+/// A key's `--bits` (or `--allow`) value: some of `lrx`, or the word alias, as letters.
+fn bits(s: &str) -> Result<String, String> {
+    caps::parse_key(s)
 }
 
 /// A key's lifetime: 90d, 12h, 10m, or seconds.
@@ -780,7 +788,7 @@ mod tests {
         assert!(lines[0].contains("would take in"), "{said}");
         let id = Id::from_bytes([1; 16]).to_string();
         assert!(
-            lines[1].starts_with(&format!("  build? {id} run      on pts/9 started "))
+            lines[1].starts_with(&format!("  build? {id} x   on pts/9 started "))
                 && lines[1].ends_with("from pts/3"),
             "{said}"
         );
@@ -798,18 +806,22 @@ mod tests {
     }
 
     #[test]
-    fn a_target_names_its_capabilities_in_words_or_letters() {
+    fn a_target_names_its_bits_in_letters_or_the_word_alias() {
         let read = |s| target(s).map_err(|e| e.to_string());
         assert_eq!(read("build").unwrap(), ("build", String::new()));
-        assert_eq!(read("build:read+run").unwrap(), ("build", "rx".into()));
-        assert_eq!(read("ci:rx").unwrap(), ("ci", "rx".into()));
-        assert_eq!(read("ci:run").unwrap(), ("ci", "x".into()));
-        assert!(read("ci:read,run").is_err());
+        assert_eq!(read("build:rx").unwrap(), ("build", "rx".into()));
+        assert_eq!(read("ci:xl").unwrap(), ("ci", "lx".into()));
+        assert_eq!(read("ci:read+run").unwrap(), ("ci", "rx".into()));
         assert_eq!(read("ci:read:live").unwrap(), ("ci", "l".into()));
-        assert_eq!(read("ci:read+read:live").unwrap(), ("ci", "rl".into()));
-        assert!(read("ci:input").unwrap_err().contains("a key gives"));
-        assert_eq!(allow("read,read:live"), Ok("rl".into()));
-        assert!(allow("input").is_err());
+        let w = read("ci:w").unwrap_err();
+        assert!(
+            w.contains("w (write raw keystrokes)") && w.contains("a key gives"),
+            "{w}"
+        );
+        assert!(read("ci:input").is_err());
+        assert_eq!(bits("rl"), Ok("lr".into()));
+        assert_eq!(bits("read,read:live"), Ok("lr".into()));
+        assert!(bits("rw").is_err());
         assert!(
             read("ci:read:since-issue")
                 .unwrap_err()

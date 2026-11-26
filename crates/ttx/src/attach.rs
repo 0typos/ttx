@@ -47,7 +47,7 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
         return attach_observed(id);
     }
     // A key, where configured, before a token: it is what the holder was given.
-    // The view follows live output from now on and replays no history: read:live
+    // The view follows live output from now on and replays no history: l
     // alone, which the daemon's refusal names when the key lacks it.
     if view
         && !own
@@ -63,7 +63,7 @@ pub fn attach(target: &str, observed: bool, view: bool) -> anyhow::Result<()> {
     let mut segments_at_start = segments(&dir);
     let Some(segment) = segments_at_start.pop() else {
         anyhow::bail!(
-            "no local recording {id} in {}; managed live observation requires a token allowing read:live",
+            "no local recording {id} in {}; managed live observation requires a token holding l (live observation)",
             dir.display()
         );
     };

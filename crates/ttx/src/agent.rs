@@ -50,7 +50,7 @@ struct Running {
 }
 
 /// `ttx shell --agent [--token NAME]`. With a name, the agent terminal is
-/// granted read and run for its agent at creation: this command, typed at a human's
+/// granted rx for its agent at creation: this command, typed at a human's
 /// `ttx shell`, is attested as a token's issue is, and the token goes to a
 /// file only this user reads (never the terminal, where it would be
 /// recorded), removed when the terminal ends.
@@ -694,9 +694,9 @@ fn grant_for_agent(name: &str, id: &Id) -> anyhow::Result<(PathBuf, Vec<u8>)> {
     }
     let _ = writeln!(
         io::stderr().lock(),
-        "ttx: {} may {} here: export TTX_TOKEN=$(cat {})",
+        "ttx: {} holds {} here: export TTX_TOKEN=$(cat {})",
         g.principal,
-        caps::words(&g.bits),
+        caps::show(&g.bits),
         path.display()
     );
     Ok((path, g.id))

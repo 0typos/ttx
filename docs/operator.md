@@ -709,21 +709,27 @@ shell, and a token issued for it (`ttx token issue`, typed there; or
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
 through the shell's own rules with `ttx send --line SESSION TEXT` (as the
 session's owner: a holder with another uid uses a service key), or, with the
-token allowing `input`, send keys with `ttx send --raw SESSION KEYS` (for both, the proxy caps
+token's `w` bit, send keys with `ttx send --raw SESSION KEYS` (for both, the proxy caps
 `--wait` at ten minutes).
 
-`--allow` names what a token allows, comma-separated: `read` (the
-session's history: replay and search), `read:live` (output as it
-arrives), `run` (whole lines at a clear prompt, or an exact argv on an
-agent's terminal, each recorded as a command with its sender) and `input`
-(raw keystrokes at any time, recorded as no command, and able to type
-into a password prompt). Without `--allow`, a token allows `read,run`;
-`read:live` and `input` are always named. `ttx token issue --from-env`
-narrows the token in `TTX_TOKEN` to some of what it allows (when nothing
-is named, as much of `read,run` as it allows, and never `read:live` or
-`input`). `ttx token list` shows them as `read+run`. The
-older `--bits` with the letters `r`, `l`, `x` and `w` still works, but not
-together with `--allow`. Reads from a given time are not yet supported.
+`--bits` names what a token holds, as letters:
+
+| Bit | Allows |
+| --- | --- |
+| `l` | live observation: output as it arrives |
+| `r` | read: the session's history, replay and search |
+| `w` | write: raw keystrokes at any time, recorded as no command, and able to type into a password prompt |
+| `x` | execute: a whole line at a clear prompt, or an exact argv on an agent's terminal, each recorded as a command with its sender |
+
+`w` does not include `x`, and neither deletes anything: `w` is raw
+keystrokes only. Without `--bits`, a token holds `rx`; `l` and `w` are
+always named. `ttx token issue --from-env` narrows the token in
+`TTX_TOKEN` to some of its bits (when none are named, as much of `rx` as
+it holds, and never `l` or `w`). `ttx token list`, `ttx key show` and the
+host log show bits in the order `lrwx`. The words `read`, `read:live`,
+`input` and `run` (joined by `,` or `+`) are accepted for `r`, `l`, `w`
+and `x` wherever bits are, as is the hidden `--allow` for `--bits`, but
+not together with it. Reads from a given time are not yet supported.
 This reports whether the proxy accepted the line and returns without waiting
 for the command to complete.
 For both `send --line` and `attach --view`, a configured service key takes
@@ -925,7 +931,7 @@ least once a minute. A busy store is indexed in larger passes, each
 followed by a rest ten times its length, so indexing stays near a tenth
 of one core. Use `target/release/ttx index commands --store`
 for recent derived commands. With `TTX_TOKEN` set, both use the token's
-`read` and cover its owned recording.
+`r` bit and cover its owned recording.
 
 Search emits a JSON array by default for both `--store` and local indexes.
 Each result groups the annotated snippet under `match`, recording and command
@@ -1102,12 +1108,12 @@ keyboard, typed at a `ttx shell` like `ttx token issue`:
 ```sh
 ttx shell --name build --group ci        # later sessions can join too
 ttx shell group add build deploy         # typed by hand at your ttx shell
-ttx key create ci-runner --session build:read+read:live+run --group ci:run --expires 30d \
+ttx key create ci-runner --session build:lrx --group ci:x --expires 30d \
     --holder-uid 980 --out /etc/ci/ttx.key
 ```
 
-`--session S[:CAPS]` names a running session by id or name and
-`--group G[:CAPS]` takes the group's running members now, except sessions
+`--session S[:BITS]` names a running session by id or name and
+`--group G[:BITS]` takes the group's running members now, except sessions
 an agent owns (`ttx shell --agent --group G`); name one with `--session` to
 have it. Any program running as you could put a session in the group just
 before you make the key, so `ttx key create` and `ttx key add` with
@@ -1126,26 +1132,24 @@ the sessions shown: one that joined the group since is not taken in, and
 one that ended is skipped. There is no `--yes` for a user, and nothing is
 confirmed away from a terminal; root's `--yes` skips the question. Each is stored
 by its session id, so a session started later under the same name is not
-covered. CAPS is `read` (history: replay and search), `read:live` (output as
-it arrives, which `ttx attach --view` needs) and `run` (submit lines), joined
-by `+` (`read+read:live+run`); the older letters `r`, `l` and `x` still
-parse. Each means what it means on a token. Without CAPS, `--allow`
-applies (default `read,run`), and the key keeps it as its own. A key never
-gives `input`. With
+covered. Bits are `r` (history: replay and search), `l` (output as it
+arrives, which `ttx attach --view` needs) and `x` (submit lines), each
+meaning what it means on a token. Without bits, `--bits` applies (default
+`rx`), and the key keeps it as its own. A key never gives `w`. With
 `--follow`, a group also covers sessions that join it later. That covers
 only `ttx shell --agent --group G` sessions and sessions added with
 `ttx shell group add` by you or root. A plain `ttx shell --group G` started
 later is not covered, because any program running as you could start one.
 A program running as you can also start a `ttx shell --agent --group G`, and
 that session is covered, but for reading only: the daemon gives a followed
-group's `read` and `read:live` there and never its `run`, whatever the group
-gives, and so for an agent's session you join to the group by hand. (The
+group's `r` and `l` there and never its `x`, whatever bits the group has,
+and so for an agent's session you join to the group by hand. (The
 terminal's proxy would refuse a relayed line too; the daemon does not rely
 on it.)
-`ttx key add NAME --session S` widens a key. Without CAPS, a session or
-group the key already names keeps what it gives, and a new one gets the
-key's own (what it was made with), never more; `ttx key add --allow` gives
-new ones something else. `ttx key extend NAME --expires 30d` moves the key's
+`ttx key add NAME --session S` widens a key. Without bits, a session or
+group the key already names keeps its bits, and a new one gets the key's
+own bits (those it was made with), never more; `ttx key add --bits` gives
+new ones other bits. `ttx key extend NAME --expires 30d` moves the key's
 expiry to 30 days from now, earlier or later, at most 366 days, and leaves
 its scope alone. It is typed by hand, like `create`, and marked in the host
 log. Brought earlier, it ends the tokens the key was exchanged for, so none
@@ -1183,16 +1187,16 @@ the daemon. A key's tokens type only lines at a session's clear prompt
 never into observed terminals.
 
 Each line, or watch, uses the token the key last got for that session (and
-`run` or `read:live`) again while it has a minute left, and the key is exchanged
+`x` or `l`) again while it has a minute left, and the key is exchanged
 anew after that, about once an hour. A key has at most eight live tokens at
 once; one the owner revokes frees its place. At most four relayed lines
 wait for a clear prompt at once per holder uid, and 32 in all. More are
 refused at once: send them again later.
 
-`ttx key list` and `ttx key show NAME` show what a key gives, sessions (with
+`ttx key list` and `ttx key show NAME` show a key's bits, sessions (with
 their names), groups, expiry, holder, creator and recent uses: when, the
 holder's uid and pid, the executable it ran (from `/proc`, not the name a
-process gives itself), session and capabilities. Only the key's owner and root see
+process gives itself), session and bits. Only the key's owner and root see
 them. The host log marks every exchange, as it marks token issues. That
 mark is the audit record. The list of recent uses is a convenience, saved
 at most once a minute.
@@ -1208,18 +1212,18 @@ cannot revoke its tokens at all. A holder of your uid can, and doing so
 does not bar the key.
 
 A key made with `--may-request` lets its holder ask for one exchange
-outside its scope: `ttx key request --session S --allow run "deploy v2"`. The
+outside its scope: `ttx key request --session S --bits x "deploy v2"`. The
 reason must be plain text of at most 200 characters, with no escape
 sequences or invisible characters, and at most three requests wait at a
 time. `ttx key requests` lists them, with each session's name and owner from
 the daemon's records rather than from the holder. `ttx key approve ID` or
 `ttx key deny ID`, typed by hand, decides one. An approval allows one
-exchange for that key and session, of those capabilities or some of them,
+exchange for that key and session, of those bits or some of them,
 within a day, and the token it gives serves the holder's later lines there
 for its life (an hour at most). `ttx attach --view` exchanges for
-`read:live` alone and `ttx send --line` for `run`, so ask for those; a
-`read` approved or asked for before keys carried `read:live` is
-`read+read:live` now and still lets a watch through.
+`l` alone and `ttx send --line` for `x`, so ask for those; an `r`
+approved or asked for before keys carried `l` is `lr` now and still lets
+a watch through.
 It never widens the key. A request for, or an approval on, a session the
 key is barred from is refused.
 
@@ -1241,26 +1245,25 @@ What this protects against, in plain words:
   is used once and lapses after a day.
 - **Not covered:** a root compromise; a holder's own machine account, if it
   is compromised, getting what the key gives; anything a submitted line does
-  once the shell runs it. A key gives what a token allowing the same gives,
-  for longer.
+  once the shell runs it. A key gives what a token with the same bits
+  gives, for longer.
 
 Keys, their revocation records and requests are kept in `keys.pb` in the
-store and survive reboots. Keys made before keys carried `read:live` gave
-it with every `read`; the first daemon to load such a `keys.pb` rewrites each
-`read` in it (the key's own, its sessions', groups', uses' and requests') as
-`read+read:live` and writes it back, once, so none loses what it gave; a
-key's `read` made since is history alone. The file records its format, but
-an older `ttxd` reads every `read` as `read+read:live` and drops that mark
-when it writes the file. While an older `ttxd` runs, a key made since with
-`read` alone (without `read:live`) gives `read+read:live`; after upgrading
-again, every key made with `read` alone before the downgrade holds
-`read+read:live` and must be recreated. An older `ttxd` refuses a key's own
-`read:live` when `ttx key add` names no CAPS, so name them while it runs.
-Requests approved before a downgrade cannot be used under the older daemon;
-ask for them again. In a key, the legacy letter `r` (`--bits r`,
-`--session build:r`) now means history alone, and `ttx attach --view` with a
-key needs `read:live`, so a client from before this change, which asks for
-`r`, is refused by a newer daemon: upgrade both together.
+store and survive reboots. Keys made before keys carried `l` gave it with
+every `r`; the first daemon to load such a `keys.pb` rewrites each `r` in
+it (the key's own, its sessions', groups', uses' and requests') as `lr` and
+writes it back, once, so none loses what it gave; a key's `r` made since is
+history alone. The file records its format, but an older `ttxd` reads every
+`r` as `lr` and drops that mark when it writes the file. While an older
+`ttxd` runs, a key made since with `r` alone (without `l`) gives `lr`; after
+upgrading again, every key made with `r` alone before the downgrade holds
+`lr` and must be recreated. An older `ttxd` refuses a key's own `l` when
+`ttx key add` names no bits, so name them while it runs. Requests approved
+before a downgrade cannot be used under the older daemon; ask for them
+again. In a key, `r` (`--bits r`, `--session build:r`) now means history
+alone, and `ttx attach --view` with a key needs `l`, so a client from before
+this change, which asks for `r`, is refused by a newer daemon: upgrade both
+together.
 A `keys.pb` of a newer format than the daemon knows loads
 no keys and is never written over. A change that cannot be written is refused. A
 revocation or bar that cannot be written still applies at once, and the
@@ -1273,7 +1276,7 @@ are kept by the session's proxy.
 
 ### Follow live output
 
-A token allowing `read:live` authorizes `ttx attach <terminal id>` over the daemon socket.
+A token with the `l` bit authorizes `ttx attach <terminal id>` over the daemon socket.
 Attach shows new terminal output as it arrives. Use `ttx replay` to play what
 was recorded, and export for an asciicast.
 

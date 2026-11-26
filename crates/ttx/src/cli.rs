@@ -595,19 +595,21 @@ pub enum Debug {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use clap::CommandFactory;
 
     use super::*;
 
     /// Parse a command line.
     fn parse(line: &[&str]) -> Cli {
-        let args = std::iter::once("ttx").chain(line.iter().copied());
+        let args = iter::once("ttx").chain(line.iter().copied());
         Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{line:?}: {e}"))
     }
 
     /// The help a command line prints, or why it printed none.
     fn help(line: &[&str]) -> String {
-        let mut args: Vec<std::ffi::OsString> = std::iter::once("ttx")
+        let mut args: Vec<std::ffi::OsString> = iter::once("ttx")
             .chain(line.iter().copied())
             .map(Into::into)
             .collect();
@@ -648,7 +650,7 @@ mod tests {
             &["exec", "--pty", "help"],
             &["exec", "--no-pty", "help"],
         ] {
-            let mut args: Vec<std::ffi::OsString> = std::iter::once("ttx")
+            let mut args: Vec<std::ffi::OsString> = iter::once("ttx")
                 .chain(line.iter().copied())
                 .map(Into::into)
                 .collect();
@@ -705,7 +707,7 @@ mod tests {
             &["agent", "watch", "abc"],
             &["tree"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
@@ -775,7 +777,7 @@ mod tests {
             &["store", "prune", "--older-than", "0"],
             &["store", "prune", "--older-than", "1h", "--kind", "files"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
@@ -787,7 +789,7 @@ mod tests {
             "create",
             "ci",
             "--session",
-            "build:read+run",
+            "build:rx",
             "--group",
             "prod",
             "--follow",
@@ -809,30 +811,26 @@ mod tests {
                 a.scope.session.as_slice(),
                 a.scope.group.as_slice()
             ),
-            (
-                "ci",
-                &["build:read+run".to_owned()][..],
-                &["prod".to_owned()][..]
-            )
+            ("ci", &["build:rx".to_owned()][..], &["prod".to_owned()][..])
         );
         assert!(a.follow && a.may_request);
         assert_eq!(
             (
                 a.expires,
                 a.holder_uid,
-                a.allow.as_deref(),
-                a.bits.as_deref()
+                a.bits.as_deref(),
+                a.allow.as_deref()
             ),
             (30 * 86_400, Some(998), None, None),
-            "nothing named: caps::named applies the key default, read and run, when sent"
+            "nothing named: caps::named applies the key default, rx, when sent"
         );
         let cli = parse(&[
             "key",
             "request",
             "--session",
             "abc",
-            "--allow",
-            "run",
+            "--bits",
+            "x",
             "deploy",
             "v2",
         ]);
@@ -851,52 +849,49 @@ mod tests {
                 &cli.command,
                 Command::Key {
                     command: key::Key::Add {
-                        allow: None,
                         bits: None,
+                        allow: None,
                         ..
                     }
                 }
             ),
             "nothing named: the key's own: {cli:?}"
         );
-        // A key gives read:live by name, as `ttx attach --view` needs.
-        let cli = parse(&[
-            "key",
-            "create",
-            "ci",
-            "--session",
-            "b",
-            "--allow",
-            "read:live,run",
-        ]);
+        // A key gives l by name, as `ttx attach --view` needs.
+        let cli = parse(&["key", "create", "ci", "--session", "b", "--bits", "xl"]);
         assert!(
-            matches!(&cli.command, Command::Key { command: key::Key::Create(a) } if a.allow.as_deref() == Some("lx")),
+            matches!(&cli.command, Command::Key { command: key::Key::Create(a) } if a.bits.as_deref() == Some("lx")),
             "{cli:?}"
         );
         for line in [
-            &["key", "add", "ci", "--allow", "read:live"][..],
-            &[
-                "key",
-                "request",
-                "--session",
-                "s",
-                "--allow",
-                "read:live",
-                "watch",
-            ],
+            &["key", "add", "ci", "--bits", "l"][..],
+            &["key", "request", "--session", "s", "--bits", "l", "watch"],
         ] {
             let cli = parse(line);
-            let allow = match &cli.command {
+            let bits = match &cli.command {
                 Command::Key {
-                    command: key::Key::Add { allow, .. } | key::Key::Request { allow, .. },
-                } => allow.as_deref(),
+                    command: key::Key::Add { bits, .. } | key::Key::Request { bits, .. },
+                } => bits.as_deref(),
                 _ => None,
             };
-            assert_eq!(allow, Some("l"), "{line:?}");
+            assert_eq!(bits, Some("l"), "{line:?}");
+        }
+        for line in [
+            &["key", "add", "ci", "--bits", "w"][..],
+            &["key", "create", "ci", "--session", "b", "--bits", "rw"],
+        ] {
+            let args = iter::once("ttx").chain(line.iter().copied());
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "a key never gives w: {line:?}"
+            );
         }
         for sub in ["create", "add", "request"] {
             let shown = help(&["key", sub, "--help"]);
-            assert!(shown.contains("read:live"), "{sub}: {shown}");
+            assert!(
+                shown.contains("l  live observation") && !shown.contains("--allow"),
+                "{sub}: {shown}"
+            );
         }
         let cli = parse(&["shell", "--group", "prod", "--group", "ci.1", "--", "make"]);
         assert!(
@@ -916,7 +911,7 @@ mod tests {
             &["key", "extend", "ci"],
             &["key", "extend", "ci", "--expires", "0"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
@@ -990,7 +985,7 @@ mod tests {
             &["send", "--raw", "--line", "abc", "q"],
             &["send", "--raw", "--wrap", "abc"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
         let cli = parse(&["capture", "notify"]);
@@ -1046,36 +1041,41 @@ mod tests {
             &["token", "issue", "--session", "build", "--proxy", "1", "ci"][..],
             &["token", "issue", "--session", "build", "--from-env", "ci"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
 
     #[test]
-    fn capabilities_are_allowed_in_words_and_the_letters_still_parse() {
+    fn bits_are_letters_and_the_hidden_words_parse_alike() {
         let issued = |line: &[&str]| match parse(line).command {
             Command::Token {
                 command: Token::Issue(a),
-            } => (a.allow, a.bits),
+            } => (a.bits, a.allow),
             c => panic!("{c:?}"),
         };
         assert_eq!(
-            issued(&["token", "issue", "--allow", "read,run", "ci"]),
+            issued(&["token", "issue", "--bits", "xr", "ci"]),
             (Some("rx".into()), None)
         );
         assert_eq!(
-            issued(&["token", "issue", "--allow", "read:live,input", "ci"]),
+            issued(&["token", "issue", "--bits", "lw", "ci"]),
             (Some("lw".into()), None)
         );
         assert_eq!(
-            issued(&["token", "issue", "--bits", "x", "ci"]),
+            issued(&["token", "issue", "--allow", "read:live,input", "ci"]),
+            (None, Some("lw".into()))
+        );
+        assert_eq!(
+            issued(&["token", "issue", "--allow", "x", "ci"]),
             (None, Some("x".into()))
         );
         assert_eq!(issued(&["token", "issue", "ci"]), (None, None));
         for line in [
             &["token", "issue", "--allow", "run", "--bits", "x", "ci"][..],
-            &["token", "issue", "--allow", "x", "ci"],
-            &["token", "issue", "--allow", "read:since-issue", "ci"],
+            &["token", "issue", "--bits", "rq", "ci"],
+            &["token", "issue", "--bits", "", "ci"],
+            &["token", "issue", "--bits", "read:since-issue", "ci"],
             &["key", "request", "--session", "abc", "deploy"],
             &[
                 "key",
@@ -1089,12 +1089,15 @@ mod tests {
                 "x",
             ],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
         let shown = help(&["token", "issue", "--help"]);
         assert!(
-            shown.contains("--allow") && !shown.contains("--bits"),
+            shown.contains("--bits")
+                && !shown.contains("--allow")
+                && shown.contains("w  write: raw keystrokes")
+                && shown.contains("w does not include x"),
             "{shown}"
         );
     }
@@ -1183,7 +1186,7 @@ mod tests {
             &["shell", "--name", "two words"],
             &["shell", "--label", "x"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
@@ -1206,7 +1209,7 @@ mod tests {
             &["exec", "--pty", "--no-pty", "true"],
             &["exec", "--odd"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }
@@ -1269,7 +1272,7 @@ mod tests {
             &["search", "--store", "--since", "yesterday", "word"][..],
             &["search", "--store", "--kind", "files", "word"],
         ] {
-            let args = std::iter::once("ttx").chain(line.iter().copied());
+            let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
         }
     }

@@ -3,11 +3,11 @@
 //! what the code, the API and the decisions call a grant: the user-facing
 //! name changed, the internal one did not.
 //!
-//!   ttx token issue [--allow read,run] [--ttl 1h] [--session S | --proxy PID] <name>
-//!   ttx token issue --from-env [--allow run] [--ttl 1h] <name>   (narrow TTX_TOKEN)
+//!   ttx token issue [--bits rx] [--ttl 1h] [--session S | --proxy PID] <name>
+//!   ttx token issue --from-env [--bits x] [--ttl 1h] <name>   (narrow TTX_TOKEN)
 //!   ttx token list
 //!   ttx token revoke <token id>
-//!   ttx token lock [--ttl 10m]     (with TTX_TOKEN: hold the terminal's run)
+//!   ttx token lock [--ttl 10m]     (with TTX_TOKEN: hold the terminal's x)
 //!   ttx token unlock [--proxy PID] (release it; with --proxy, preempt as owner)
 
 use std::time::Duration;
@@ -81,15 +81,18 @@ pub struct IssueArgs {
     /// Narrow the token in TTX_TOKEN instead: same terminal, no more than it allows, less time.
     #[arg(long)]
     pub from_env: bool,
-    /// What the holder may do, comma-separated: read (the session's history: replay and
-    /// search), read:live (output as it arrives), run (whole lines at a clear prompt, or an
-    /// argv on an agent's terminal), input (raw keystrokes). Default: read,run; with
-    /// --from-env, as much of read,run as TTX_TOKEN allows.
-    #[arg(long, value_name = "CAPS", value_parser = allow, conflicts_with = "bits")]
-    pub allow: Option<String>,
-    /// Legacy spelling of --allow: the letters r, l, x, w.
-    #[arg(long, hide = true)]
+    /// What the holder may do, as letters (default rx; with --from-env, as much of rx as
+    /// TTX_TOKEN holds):
+    ///   l  live observation: output as it arrives
+    ///   r  read: the session's history, replay and search
+    ///   w  write: raw keystrokes, at any time
+    ///   x  execute: a whole line at a clear prompt, or an exact argv on an agent's terminal
+    /// w does not include x, and neither deletes anything: w is raw keystrokes only.
+    #[arg(long, value_name = "BITS", value_parser = bits, verbatim_doc_comment)]
     pub bits: Option<String>,
+    /// Hidden alias of --bits, in words: read, read:live, run, input.
+    #[arg(long, hide = true, value_parser = bits, conflicts_with = "bits")]
+    pub allow: Option<String>,
     /// How long it lasts: 90s, 10m, 1h, or seconds.
     #[arg(long, default_value = "1h", value_parser = ttl)]
     pub ttl: u32,
@@ -125,9 +128,9 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
     };
     // Narrowed with nothing named: as much of the default as the parent
     // allows, tried widest first (the client cannot read the parent's).
-    let tries: Vec<String> = match (allow.is_some() || bits.is_some(), from_env) {
+    let tries: Vec<String> = match (bits.is_some() || allow.is_some(), from_env) {
         (false, true) => caps::DEFAULT_NARROWINGS.map(String::from).to_vec(),
-        _ => vec![caps::named(allow, bits, caps::DEFAULT)],
+        _ => vec![caps::named(bits, allow, caps::DEFAULT)],
     };
     let parent = if from_env {
         anyhow::ensure!(proxy == 0, "a narrowed token keeps its parent's terminal");
@@ -160,7 +163,10 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
                 .await;
             match r {
                 Ok(r) => return Ok(r.into_inner()),
-                Err(s) if s.message().starts_with(caps::OUTSIDE_PARENT) => {
+                Err(s)
+                    if s.message().starts_with(caps::OUTSIDE_PARENT)
+                        || s.message().starts_with(caps::OUTSIDE_PARENT_WORDS) =>
+                {
                     first = first.or(Some(s.message().to_owned()));
                 }
                 Err(s) => anyhow::bail!("{}", s.message()),
@@ -174,7 +180,7 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
         "ttx: token {} for {}: {} on proxy {} for {left} s",
         id(&g.id),
         g.principal,
-        caps::words(&g.bits),
+        caps::show(&g.bits),
         g.proxy_pid
     );
     // The secret alone on stdout, so `export TTX_TOKEN=$(ttx token issue ...)`.
@@ -211,10 +217,10 @@ pub fn grants() -> anyhow::Result<()> {
             format!("until {}", crate::time(g.expires_unix_ns))
         };
         println!(
-            "{}  {:<24} {:<24} proxy {:<7} {}  ({})",
+            "{}  {:<24} {:<4} proxy {:<7} {}  ({})",
             id(&g.id),
             crate::client::clean(&g.principal),
-            caps::words(&g.bits),
+            caps::show(&g.bits),
             g.proxy_pid,
             state,
             crate::client::clean(&g.issuer)
@@ -342,9 +348,9 @@ fn id(b: &[u8]) -> String {
     <[u8; 16]>::try_from(b).map_or_else(|_| "?".into(), |b| Id::from_bytes(b).to_string())
 }
 
-/// An `--allow` option's value: capability words, comma-separated, as letters.
-pub(crate) fn allow(s: &str) -> Result<String, String> {
-    caps::parse(s, ',')
+/// A `--bits` (or `--allow`) value: letters, or the word alias, as letters.
+pub(crate) fn bits(s: &str) -> Result<String, String> {
+    caps::parse(s)
 }
 
 /// A lifetime option's value: 90s, 10m, 1h, or seconds.

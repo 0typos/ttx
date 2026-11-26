@@ -23,11 +23,11 @@ pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> an
     submit_to(&terminal.to_string(), words, wait, false)
 }
 
-/// Send raw keys to a shell by name or id, with a TTX_TOKEN allowing `input`.
+/// Send raw keys to a shell by name or id, with a TTX_TOKEN holding `w`.
 pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<()> {
     anyhow::ensure!(
         crate::client::optional_grant()?.is_some(),
-        "send --raw needs a TTX_TOKEN allowing input; a service key sends lines (--line)"
+        "send --raw needs a TTX_TOKEN holding w (write raw keystrokes); a service key sends lines (--line)"
     );
     let terminal = crate::session::id_of(target)?;
     submit_to(&terminal.to_string(), words, wait, true)
@@ -37,7 +37,7 @@ pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> any
 fn submit_to(terminal: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyhow::Result<()> {
     let mut req = request(wait, Vec::new())?;
     if raw {
-        // Raw input (the grant's `input`, letter `w`): escapes for what a key sends,
+        // Raw input (the grant's `w`): escapes for what a key sends,
         // `\r`, `\n`, `\t`, `\e`, `\\`, and `\xNN`.
         req.raw = unescape(&words.join(" "))?;
         anyhow::ensure!(!req.raw.is_empty(), "no keys to send");

@@ -31,11 +31,11 @@ use ttx_api::v1::{KeyInfo, KeyRequestInfo, KeyScope, KeySession, KeyUse, KeysFil
 use ttx_frame::Message;
 use ttx_id::Id;
 
-/// The bits a key may give, in their stored order: live output (`l`,
-/// read:live), history (`r`, read) and submission (`x`, run). Never raw input.
+/// The bits a key may give, in their stored order: live output (`l`),
+/// history (`r`) and execute (`x`). Never raw keystrokes (`w`).
 const BITS: &str = ttx_api::caps::KEY_ALLOWS;
-/// The refusal of anything else, in the words a person types.
-const ONLY: &str = "a key gives read, read:live and run, never input";
+/// The refusal of anything else.
+const ONLY: &str = "a key gives some of lrx, never w (write raw keystrokes)";
 /// [`KeysFile::format`] as written now; below it, a key's `r` meant `lr`.
 const FORMAT: u32 = 1;
 /// The longest a key lives.
@@ -534,8 +534,8 @@ impl Keys {
                 let missing: String = wanted.chars().filter(|b| !scope.contains(*b)).collect();
                 Err(format!(
                     "the key gives {} on that session, not {}",
-                    ttx_api::caps::words(&scope),
-                    ttx_api::caps::words(&missing)
+                    ttx_api::caps::show(&scope),
+                    ttx_api::caps::explain(&missing)
                 ))
             }
         }
@@ -1048,7 +1048,10 @@ mod tests {
         );
         // `ttx attach --view` asks for live output: the refusal names it.
         let live = k.authorize(&secret, OWNER, &build, "l", NOW).unwrap_err();
-        assert_eq!(live, "the key gives run on that session, not read:live");
+        assert_eq!(
+            live,
+            "the key gives x on that session, not l (live observation)"
+        );
     }
 
     #[test]
@@ -1081,7 +1084,7 @@ mod tests {
         let agent_joined = session(true, &[]);
         k.join(OWNER, agent_joined.id, "prod").expect("join");
         assert_eq!(bits(&k, &followed, &agent_joined), Ok("r".into()));
-        // A group's read:live reaches an agent's session too; its run never does.
+        // A group's l reaches an agent's session too; its x never does.
         let mut live = new_key("watch", &[], &[("prod", "lrx")]);
         live.follow = true;
         let (_, watching) = k.create(live, NOW).expect("create");

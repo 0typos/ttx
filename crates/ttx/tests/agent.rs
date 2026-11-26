@@ -137,7 +137,7 @@ fn listed_grant(daemon: &common::Daemon, name: &str) -> Grant {
         })
 }
 
-/// A narrowed token that names nothing gets as much of read+run as its parent allows.
+/// A narrowed token that names nothing gets as much of rx as its parent holds.
 #[test]
 fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default() {
     for (parent, want) in [("x", "x"), ("lrwx", "rx"), ("lr", "r")] {
@@ -162,7 +162,7 @@ fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default()
             "parent {parent}"
         );
     }
-    // A parent with none of the default refuses, naming what it allows.
+    // A parent with none of the default refuses, naming what it holds.
     let tmp = tempfile::tempdir().expect("tempdir");
     let daemon = common::daemon_for(tmp.path(), "parent", 3600, "w");
     let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
@@ -175,7 +175,7 @@ fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default()
         .expect("run ttx token issue");
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("only what the token allows (input)"), "{err}");
+    assert!(err.contains("only bits the token holds (w)"), "{err}");
 }
 
 #[test]

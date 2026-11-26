@@ -20,7 +20,7 @@ use ttx_id::Id;
 
 /// Bits a grant may hold in canonical order. The proxy queue enforces
 /// raw input (`w`). Live observation uses `l`.
-const BITS: &str = "lrwx";
+const BITS: &str = ttx_api::caps::ALL;
 /// The longest a grant lives, and how many live grants one uid may hold:
 /// the table is a root daemon's memory.
 const MAX_TTL_SECS: u32 = 24 * 3600;
@@ -334,7 +334,10 @@ impl Grants {
             return Err("a token name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
         }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
-            return Err("a token allows some of read, read:live, run and input".into());
+            return Err(format!(
+                "a token holds some of {BITS}: {}",
+                caps::explain(BITS)
+            ));
         }
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
             return Err(format!("a token lives 1 s to {MAX_TTL_SECS} s"));
@@ -414,8 +417,8 @@ impl Grants {
         }
         if !g.bits.contains(bit) {
             return Err(format!(
-                "the token does not allow {}",
-                caps::word(bit).unwrap_or("that")
+                "the token does not hold {}",
+                caps::explain(&bit.to_string())
             ));
         }
         Ok(g)
@@ -442,7 +445,7 @@ impl Grants {
             return Err(format!(
                 "{} ({})",
                 caps::OUTSIDE_PARENT,
-                caps::words(&parent.bits)
+                caps::show(&parent.bits)
             ));
         }
         let left = (parent.expires_unix_ns - now_unix_ns) / 1_000_000_000;
@@ -523,7 +526,7 @@ impl Grants {
     ) -> Result<(Proxy, Lock), String> {
         let g = self.usable(token, uid, now_unix_ns)?;
         if !g.bits.contains('x') && !g.bits.contains('w') {
-            return Err("a lock needs a token allowing run or input".into());
+            return Err("a lock needs a token holding x or w".into());
         }
         if g.any_proxy {
             return Err("a test token names no terminal to lock".into());
@@ -848,7 +851,7 @@ mod tests {
         );
         assert_eq!(
             ok(&g, P, 1000, 'w', NOW),
-            Err("the token does not allow input".into())
+            Err("the token does not hold w (write raw keystrokes)".into())
         );
         assert_eq!(
             g.check("nope", 'x', P, 1000, NOW).err().as_deref(),
@@ -1061,7 +1064,7 @@ mod tests {
         let (child, _) = g
             .attenuate(&wide, 1000, "c", caps::DEFAULT, 30, NOW)
             .expect("the default");
-        assert_eq!(child.bits, "rx", "no read:live or input unless named");
+        assert_eq!(child.bits, "rx", "no l or w unless named");
         let (child, ct) = g
             .attenuate(&token, 1000, "tests", "x", 9_999, NOW)
             .expect("narrow");

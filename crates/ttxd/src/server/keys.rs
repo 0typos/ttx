@@ -848,7 +848,7 @@ impl Service {
                      {} on session {id}, proxy {}{}",
                     ex.name,
                     out.grant.id,
-                    caps::words(&ex.bits),
+                    caps::show(&ex.bits),
                     proxy.pid,
                     ex.approval
                         .map_or_else(String::new, |a| format!(", by approval {a}"))
@@ -959,7 +959,7 @@ impl Service {
                 "request {} on key {} (uid {owner}) by uid {uid}: {} on session {id}",
                 id_of(&r.id),
                 r.key_name,
-                caps::words(&r.bits)
+                caps::show(&r.bits)
             ),
         );
         Ok(Response::new(self.shown_request(r)))
@@ -1005,7 +1005,7 @@ impl Service {
                 r.key_name,
                 r.owner_uid,
                 r.state,
-                caps::words(&r.bits),
+                caps::show(&r.bits),
                 id_of(&r.session)
             ),
         );
@@ -1177,12 +1177,12 @@ fn scope_text(key: &KeyInfo) -> String {
     let sessions: Vec<String> = key
         .sessions
         .iter()
-        .map(|s| format!("{}:{}", id_of(&s.id), caps::words(&s.bits)))
+        .map(|s| format!("{}:{}", id_of(&s.id), caps::show(&s.bits)))
         .collect();
     let groups: Vec<String> = key
         .groups
         .iter()
-        .map(|g| format!("{}:{}", g.group, caps::words(&g.bits)))
+        .map(|g| format!("{}:{}", g.group, caps::show(&g.bits)))
         .collect();
     format!(
         "sessions [{}], groups [{}]{}, until {}",
