@@ -16,6 +16,7 @@ Confidence: exploring | leaning | firm
 | P7 | Where the config file lives and what it may name: `~/.config/ttx/config.toml` with a `[send]` table; whether the default target may be a group as well as a session. The key is kept in a directory of its own, apart from the config, so that a container can be given the one and not the other. | exploring | 1 | 2026-11-25 | #p7-open |
 | P8 | The threat the typed-only key answers is an overeager agent, not one turned against the user. The defence against the second is to run agents in restricted containers with shared mounts, each given its own config or a short-lived token and never the user's key. | leaning | 0 | 2026-11-25 | #p8-threat |
 | P9 | Whether a key and a token stay two things. | exploring | 0 | 2026-11-25 | #p9-open |
+| P10 | How agents are started is not ttx's or ttxd's job, and no launcher is built into either. ttx documents recipes for keeping a key from an agent and giving it its own config or token (podman, docker, bubblewrap, systemd), as a convention for systems that use ttx and ttxd as a resource. | firm | 0 | 2026-11-25 | #p10-recipes |
 
 ## P1 eye test
 
@@ -203,6 +204,16 @@ separate file.
 A container that keeps the user's uid looks like the user to the daemon, so
 a key bound to a uid (P5) tells nothing apart there: what the agent can do
 is what its config or token allows.
+
+## P10 recipes
+
+Stated by the user (2026-11-25): "its also not ttx's job to manage how agents
+are started ... we should provide good documentation but not make this a
+feature that is integrated into ttx or ttxd. it should be more of a
+convention." Several recipes are wanted, for different ways of launching:
+podman, docker, bubblewrap and systemd to start with. They are written with
+the config file and key directory of P2 and P7, so they wait for those; the
+commands under P8 are their first draft.
 
 ## P9 open
 
