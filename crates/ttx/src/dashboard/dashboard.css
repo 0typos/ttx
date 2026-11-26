@@ -249,6 +249,9 @@ summary.command-head:hover, .command-fold[open] > .command-head { background: va
 /* A command is one line however long it is; the whole of it is in its metadata. */
 .command-name { flex: 1; min-width: 0; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
 .command-name::before { content: "❯ "; color: var(--state); }
+/* The command the viewer is on is shown whole, on as many lines as it takes: the one the keyboard
+   is on, one unfolded, and the one the replay is at. The rest keep to a line each. */
+:is(.command-head:focus, .command-fold[open] > .command-head, .command-entry[aria-current] .command-head) .command-name { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; }
 [data-state=fail] .command-name { color: var(--magenta); }
 .command-when { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
 .command-meta { min-inline-size: 5.5em; font-family: var(--mono); white-space: nowrap; text-align: end; color: var(--state); }

@@ -1209,7 +1209,9 @@ are loaded to different depths, the stream stops at the shallowest until
 
 Select a session to read its commands as a tape in the middle of the
 window, between the session cabinet on the left and its replay on the
-right (below it in a narrow window). Each line carries its exit state,
+right (below it in a narrow window). A command is cut to one line, except the one
+you are on, which is shown whole: the one the keyboard is on, one unfolded,
+and the one the replay is at. Each line carries its exit state,
 duration, and start time, and expands to show captured output up to 4 MiB,
 including supported terminal colors. Use the prompt toggle to show the
 shell prompt when available. **Filters** narrow the commands
