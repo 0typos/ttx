@@ -1211,7 +1211,7 @@ characters of its id (the random part, which tells ids apart) with
 **unnamed** beside it. Click the name to change it: Enter keeps it, Escape
 leaves it, and an empty name removes it. Beside the name are its kind
 (**shell**, **exec**, **pty** or **piped**) and whether it is **live**,
-**running** or **ended**, then a button that copies its whole id. Under
+**paused**, **running** or **ended**, then a button that copies its whole id. Under
 that is one line of facts: the shell or what started it, what is in front,
 since when or for how long, its commands, its output and how long it is
 kept. Then **Star** and **Hide**, and its tags (click one to remove it,
@@ -1226,7 +1226,7 @@ live terminal's parent, session leader and foreground program, or a running
 run's launcher and the commands still going, each with its pid and command
 line, as a table or a tree. The dashboard reads the command lines from
 `/proc` while the session runs; once it has ended only the names the store
-kept are shown.
+kept are shown, and a terminal whose capture is paused lists none.
 Retention is by kind, so the date is an estimate from the kind's age limit;
 storage pressure can remove a recording sooner. Several
 sessions read as one stream in time order, each command tagged with its

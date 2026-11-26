@@ -645,7 +645,7 @@ function renderMeta() {
   const launcher = isRun(listed) && (listed.launcher || run?.launcher) ? sessionKind(launched) : null;
   label("session-kind", kind === "shells" ? "shell" : kind === "ptys" ? "pty" : originOf(launched) === "ttx exec" ? "exec" : "piped");
   label("session-state", live ? (live.paused ? "paused" : "live") : run ? "running" : "ended");
-  byId("session-state").toggleAttribute("data-live", going);
+  byId("session-state").toggleAttribute("data-live", going && !live?.paused);
   // Retention is by kind: what is said of this session is its kind's rule, and where that puts it.
   const maxAge = latest && limitOf(latest, `${kind}_max_age_secs`);
   const due = latest && maxAge !== "0" && listed.ended_ms && !going ? dayOf(listed.ended_ms + Number(maxAge) * 1000) : null;
@@ -658,13 +658,16 @@ function renderMeta() {
     !latest ? null : due ? `kept until ${due}` : maxAge === "0" ? "kept while its kind has room" : `kept ${age(maxAge)} after its last write`,
   ].filter(Boolean).join(" · "));
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
-  byId("meta-tags").replaceChildren(...mine.map(tag => {
+  // The tags are dealt again only when they change: a session still running redraws the rest each second.
+  const tagged = JSON.stringify([metaId, mine]);
+  if (byId("meta-tags").dataset.snapshot !== tagged) byId("meta-tags").replaceChildren(...mine.map(tag => {
     const chip = button(`${tag} ×`, () => setTags(metaId, tagsOf(metaId).filter(other => other !== tag)));
     chip.setAttribute("aria-label", `Remove the tag ${tag}`);
     const item = document.createElement("li");
     item.append(chip);
     return item;
   }));
+  byId("meta-tags").dataset.snapshot = tagged;
   byId("tag-names").replaceChildren(...[...new Set([...tags.values()].flat())].filter(tag => tag !== HIDE && tag !== HIGHLIGHT && !mine.includes(tag)).sort()
     .map(tag => Object.assign(document.createElement("option"), { value: tag })));
   byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
@@ -1094,8 +1097,8 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
   button.dataset.name = title || short;
   button.title = id;
   const open = add => live ? openTerminal(id, opens, true, !add, null, add) : openSession(id, !add, null, add);
-  // A click on the session already selected closes it. Not the keyboard resting on it: that has no click count.
-  button.onclick = event => event.detail && viewing === "peek" && inSet("peek", id) ? closeSessions() : open(false);
+  // A click on the session already selected closes it. Not the keyboard resting on it, which has no click count, nor the second of a double click.
+  button.onclick = event => event.detail === 1 && viewing === "peek" && inSet("peek", id) ? closeSessions() : open(false);
   heading.className = "session-row-title";
   heading.textContent = title || short;
   heading.title = title || id;
@@ -3804,7 +3807,7 @@ document.addEventListener("keydown", (event) => {
     return setReplay({ open: event.key === "\\" && !replayDock.open });
   }
   // Escape in the main view closes the session selected. Those followed are stopped with -.
-  if (event.key === "Escape" && sessions && viewing === "peek" && watched.length && !document.querySelector(":popover-open")) {
+  if (event.key === "Escape" && !event.repeat && sessions && viewing === "peek" && watched.length && !document.querySelector(":popover-open")) {
     event.preventDefault();
     return closeSessions();
   }
