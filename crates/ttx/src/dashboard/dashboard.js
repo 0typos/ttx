@@ -1609,7 +1609,8 @@ async function openTerminal(id, title, live, focus = true, at = null, add = fals
   const terminal = terminalFor(id, title, live, at);
   watched.push(terminal);
   showDetail();
-  if (focus) {
+  // Stepped to from the keyboard, a session is opened without the keyboard leaving the cabinet.
+  if (focus && !stepping) {
     const title = byId("terminal-detail-title");
     title.focus({ preventScroll: true });
     title.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
@@ -3565,7 +3566,32 @@ byId("tags-file").onchange = async event => {
   }
 };
 
+// Ctrl-J and Ctrl-K step down and up the cabinet's sessions, selecting each as a click would.
+// The keyboard stays on the row. Held or pressed fast, only the session come to rest on is
+// opened: each one opened asks the daemon for its commands.
+let stepping = null;
+function stepSession(by) {
+  if (!byId("drawer").hasAttribute("data-open")) return setDrawer(true);
+  const rows = [...document.querySelectorAll("#sessions .session-row, #recordings .session-row, #quiet .session-row")].filter(row => row.checkVisibility());
+  if (!rows.length) return;
+  const focused = rows.indexOf(document.activeElement);
+  const at = focused >= 0 ? focused : rows.findIndex(row => row.hasAttribute("aria-current"));
+  const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))];
+  next.focus({ preventScroll: true });
+  next.scrollIntoView({ block: "nearest" });
+  clearTimeout(stepping?.timer);
+  stepping = { timer: setTimeout(() => {
+    if (next.isConnected) next.click();
+    stepping = null;
+  }, 180) };
+}
+
 document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && (event.key === "j" || event.key === "k")
+    && !byId("dashboard").hidden && document.body.dataset.view === "session-list") {
+    event.preventDefault();
+    return stepSession(event.key === "j" ? 1 : -1);
+  }
   const open = byId("drawer").hasAttribute("data-open");
   if (event.isComposing || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || byId("dashboard").hidden) return;
   if (event.key === "Escape" && event.target.closest?.("#drawer")) return setDrawer(false);

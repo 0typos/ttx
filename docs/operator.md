@@ -1087,7 +1087,9 @@ followed session also stays in place, marked with a magenta diamond, and is
 listed again under **Following**. **Selected** and **Following** above the
 session, or the **f** key, go between the session selected and those followed;
 each keeps what it has loaded, and with nothing followed **Following** shows
-the latest commands. A
+the latest commands. **Ctrl-J** and **Ctrl-K** step down and up the sessions
+listed, selecting each as a click would, with the keyboard staying in the
+cabinet; pressed fast, only the session come to rest on is opened. A
 highlighted session carries a star and leads its group; a hidden one waits in
 a fold at the foot of its day. The two marks are the tags
 `ttx_tagged_highlight` and `ttx_tagged_hide`. Tags are kept in the browser,
