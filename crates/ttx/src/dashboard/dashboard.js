@@ -1927,8 +1927,11 @@ function loadHistory(query = "") {
     return;
   }
   historyPage = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, rows => {
-    found.byText = rows;
+    // The daemon finds the text anywhere in a command: here it must be there as whole words,
+    // so `ps` does not bring back `git push upstream`.
+    found.byText = query ? rows.filter(item => Filters.hasWords(item.command ?? "", query)) : rows;
     renderFound();
+    if (rows.length && !found.byText.length && !historyPage?.note) label("history-status", historyPage?.more() ? "No command on this page has that as a whole word. Load older commands." : "No command has that as a whole word.");
   });
   return historyPage.load();
 }

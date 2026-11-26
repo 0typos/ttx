@@ -3,7 +3,7 @@
 // filter folds promise the viewer: merge order, what is reported as not applied, and the typed line.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { resolve, parse, format, slug, range } = require("./filters.js");
+const { resolve, parse, format, slug, range, hasWords } = require("./filters.js");
 
 const HOUR = 3600e3;
 const NOW = new Date(2026, 10, 25, 15).getTime();
@@ -124,6 +124,18 @@ test("text is compared without regard to case or to how words are divided", () =
   assert.equal(run(show("label", "contains", "Deploy Staging")).pass(shell), true);
   assert.equal(run(show("origin", "is", "ttx")).pass(shell), false, "is means the whole value");
   assert.equal(run(show("origin", "contains", "ttx")).pass(shell), true);
+});
+
+test("contains finds what was typed as whole words, not inside a longer word", () => {
+  for (const [text, want, held] of [
+    ["sudo ps aux", "ps", true], ["/usr/bin/ps", "ps", true], ["ps", "ps", true], ["watch -n1 ps|grep x", "ps", true],
+    ["git push upstream main", "ps", false], ["pstree", "ps", false], ["cups", "ps", false],
+    ["cargo test -p ttx-log", "cargo test", true], ["cargo testing", "cargo test", false],
+    ["cargo build --release", "--release", true], ["g++ a.c", "g++", true], ["x", "", false],
+  ]) assert.equal(hasWords(text, want), held, `${JSON.stringify(want)} in ${JSON.stringify(text)}`);
+  const piece = run(show("label", "contains", "stag"));
+  assert.equal(piece.pass(shell), false, "a piece of a word is not the word");
+  assert.equal(run(show("label", "matches", "stag")).pass(shell), true, "an expression still finds pieces");
 });
 
 test("a typed line becomes conditions and profile names in the order typed, and what was not understood", () => {

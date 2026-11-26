@@ -1119,7 +1119,10 @@ the browser like tags, and travel in the same export file. Rules kept by an
 earlier build for a session's commands become its filters.
 
 The **Search** page has the same folds under its search box. Its text is
-searched by the server across every retained session; its filters are
+searched by the server across every retained session, and is looked for as
+whole words: `ps` finds `sudo ps aux` and `/usr/bin/ps`, not
+`git push upstream`. A filter's "contains" works the same way, and "matches"
+with a regular expression finds a piece of a word; its filters are
 `command`, `directory`, `exit`, `took`, `started`, `origin`, `session`, `tag`
 and `mark`. Those the server can answer are sent with the search, so they
 reach further back than what the page has loaded: `exit` with a whole number,

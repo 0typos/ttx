@@ -16,7 +16,8 @@
 //   type     "text", "time", "number", "bytes" or "span": its operators, and how a value is read
 //   get      item => its value: a string, a number (milliseconds for time and span), or an array
 //   many     an item can hold several values at once (tags), so two "is" conditions can both hold
-//   loose    typed bare, a value means "contains" rather than "is" (free text such as a command)
+//   loose    typed bare, a value means "contains" rather than "is" (free text such as a command);
+//            "contains" finds the value as whole words, not as part of a longer one
 //   missing  why the field cannot be answered yet; its conditions are reported, not obeyed
 // Each field is evaluated in the browser. One the server learns to answer keeps its name and
 // operators, so saved profiles do not change (docs/dashboard-backend-deferred.md).
@@ -29,6 +30,13 @@ const Filters = (() => {
   // its words: `ttx-shell` typed on a line is the origin "ttx shell".
   const norm = text => String(text).trim().toLowerCase().replace(/[\s_-]+/g, " ");
   const slug = text => norm(text).replaceAll(" ", "-");
+  // Whether `text` holds `want` as whole words: `ps` is in `sudo ps aux` and `/usr/bin/ps`, and
+  // not in `git push upstream`. Something typed is looked for as itself, not as a piece of a
+  // longer word; `matches` with an expression finds pieces.
+  function hasWords(text, want) {
+    const words = norm(want).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return Boolean(words) && new RegExp(`(?<![\\p{L}\\p{N}])${words}(?![\\p{L}\\p{N}])`, "u").test(norm(text));
+  }
 
   const UNITS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
   function span(text) {
@@ -67,7 +75,7 @@ const Filters = (() => {
         return any(held => pattern.test(held));
       }
       const want = norm(text);
-      return any(op === "is" ? held => norm(held) === want : held => norm(held).includes(want));
+      return any(op === "is" ? held => norm(held) === want : held => hasWords(held, text));
     }
     if (field.type === "time") {
       const [from, to] = range(op, text, now);
@@ -148,7 +156,7 @@ const Filters = (() => {
     return `${hide ? "-" : ""}${field}:${body}`;
   }
 
-  return { OPS, norm, slug, span, range, resolve, parse, format };
+  return { OPS, norm, slug, hasWords, span, range, resolve, parse, format };
 })();
 
 if (typeof module !== "undefined") module.exports = Filters;

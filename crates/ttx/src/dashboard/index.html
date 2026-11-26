@@ -253,7 +253,7 @@
         </div>
     </section>
     <section class="view" aria-labelledby="history-title" id="history" hidden>
-      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands by their text or by what they printed, across retained sessions. Each is listed as on a session's page, with the line that matched under it. Filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></div>
+      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands by their text or by what they printed, across retained sessions. What you type is looked for as whole words: <code>ps</code> finds <code>sudo ps aux</code>, not <code>git push upstream</code>. Each is listed as on a session's page, with the line that matched under it. Filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></div>
       <form id="search" class="copy-field" role="search">
         <input id="search-query" type="text" aria-label="Search commands and output" placeholder="Search commands and output" maxlength="1000">
         <button type="submit">Search</button>
