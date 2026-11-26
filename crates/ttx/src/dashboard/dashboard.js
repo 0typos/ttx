@@ -2281,6 +2281,8 @@ function showView(focus = false) {
   const requested = location.hash.slice(1);
   const view = requested === "history" || requested === "storage" ? requested : "session-list";
   for (const id of ["session-list", "history", "storage"]) byId(id).hidden = id !== view;
+  // The session cabinet belongs to the sessions it opens: the search page has the window to itself.
+  document.body.dataset.view = view;
   for (const link of byId("dashboard-nav").querySelectorAll("a")) {
     if (link.hash === `#${view}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -3155,7 +3157,7 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     return byId("help").open ? byId("help").close() : byId("help").showModal();
   }
-  if (event.key === "`") {
+  if (event.key === "`" && document.body.dataset.view !== "history") {
     event.preventDefault();
     return setDrawer(!open);
   }

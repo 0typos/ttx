@@ -115,7 +115,8 @@ input[type=checkbox] { accent-color: var(--cyan); }
 .drawer-lists { margin-top: .5rem; }
 #sessions, #recordings { margin: 0 0 .6rem; }
 /* On a wide window the open cabinet takes its own column and the page moves over. */
-@media (min-width: 72.01rem) { body:has(#drawer[data-open]) main.shell { padding-inline-start: calc(var(--cabinet) + 1rem); } }
+body[data-view=history] :is(.drawer-clip, #drawer-toggle) { display: none; }
+@media (min-width: 72.01rem) { body:not([data-view=history]):has(#drawer[data-open]) main.shell { padding-inline-start: calc(var(--cabinet) + 1rem); } }
 .rail-heading { font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-block: .5rem .35rem; }
 .rail-heading span { color: var(--cyan); }
 .rail-heading #recordings-title { color: inherit; }
