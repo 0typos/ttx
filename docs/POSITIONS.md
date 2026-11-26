@@ -13,7 +13,9 @@ Confidence: exploring | leaning | firm
 | P4 | Anything not typed by hand (a script, make, an editor, an agent) sends only with a credential in its environment: `TTX_TOKEN`, or `TTX_KEY_FILE` / `TTX_KEY` for a service key. One in the environment is used before the config file, and a send never falls back from it to the typed-only key. | firm | 0 | 2026-11-25 | #p4-eye-test |
 | P5 | ttx does not require agents to run under their own uid. A key bound to another uid (`--holder-uid`) stays available for whoever wants scripts to send without a token. | leaning | 1 | 2026-11-25 | #p5-eye-test |
 | P6 | What `sudo ttx send pts7 KEYS` does once P1 lands: refused with the new spelling named, or kept working for a `ptsN` target for a time. | exploring | 0 | 2026-11-25 | #p6-open |
-| P7 | Where the config file lives and what it may name: `~/.config/ttx/config.toml` with a `[send]` table; whether the default target may be a group as well as a session. | exploring | 0 | 2026-11-25 | #p7-open |
+| P7 | Where the config file lives and what it may name: `~/.config/ttx/config.toml` with a `[send]` table; whether the default target may be a group as well as a session. The key is kept in a directory of its own, apart from the config, so that a container can be given the one and not the other. | exploring | 1 | 2026-11-25 | #p7-open |
+| P8 | The threat the typed-only key answers is an overeager agent, not one turned against the user. The defence against the second is to run agents in restricted containers with shared mounts, each given its own config or a short-lived token and never the user's key. | leaning | 0 | 2026-11-25 | #p8-threat |
+| P9 | Whether a key and a token stay two things. | exploring | 0 | 2026-11-25 | #p9-open |
 
 ## P1 eye test
 
@@ -160,10 +162,52 @@ inference P1 chose against.
 
 ## P7 open
 
+Revision 1 (2026-11-25): the key file is to sit in its own directory, apart
+from the config; see P8.
+
 Not decided. A key may be scoped to a group and follow the sessions that
 join it, so a default of `@work` is possible where a single name is not
 stable; what a line sent to a group of several sessions should do is then a
 question of its own.
+
+## P8 threat
+
+Stated by the user (2026-11-25): "overeager for the most part, as a true
+defense mechanism we will likely be placing agents in more restricted
+containers that have shared mounts but this should make it easy to protect a
+key." Their preferred way to launch an agent is one where it has either its
+own config file, with its permissions set there, or a specific short-lived
+token.
+
+Keeping one file out of a container that is given a tree by bind mount:
+
+```
+# keep it where no shared tree reaches, and share only what the agent works on
+podman run -v ~/work/proj:/work ...
+
+# or mask it: a later mount over the path hides what is under it
+podman run -v "$HOME:$HOME" -v /dev/null:"$HOME/.config/ttx/keys/me.key":ro ...
+podman run -v "$HOME:$HOME" --tmpfs "$HOME/.config/ttx/keys" ...
+bwrap --bind "$HOME" "$HOME" --tmpfs "$HOME/.config/ttx/keys" ...
+
+# and give the agent its own config at the path ttx reads
+podman run ... -v ~/.config/ttx/agents/claude.toml:"$HOME/.config/ttx/config.toml":ro
+```
+
+A mask is by path: a copy or a hard link of the key elsewhere in the shared
+tree is still seen. Hence P7's revision: the key lives in a directory of its
+own that holds nothing else, so the whole directory is masked or simply never
+shared, and the config, which is safe to replace per container, is a
+separate file.
+
+A container that keeps the user's uid looks like the user to the daemon, so
+a key bound to a uid (P5) tells nothing apart there: what the agent can do
+is what its config or token allows.
+
+## P9 open
+
+The user may revisit the distinction between a key and a token. Not
+discussed further.
 
 ## Before building
 
