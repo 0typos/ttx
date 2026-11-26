@@ -451,7 +451,16 @@ function saveTags() {
 // Highlight or hide a session, or take that mark away. A session has one mark at most.
 function mark(id, tag) {
   const had = hasTag(id, tag);
+  // Hiding the session being looked at, or the one the keyboard is on, moves on to the session
+  // that takes its place in the list: the page does not stay on what was just put away.
+  const rows = stepRows();
+  const at = rows.findIndex(row => row.dataset.recording === id);
+  const moves = tag === HIDE && !had && at >= 0 && (inSet("peek", id) || rows[at].closest("li").contains(document.activeElement));
   setTags(id, [...tagsOf(id).filter(other => other !== HIDE && other !== HIGHLIGHT), ...(had ? [] : [tag])]);
+  if (!moves) return;
+  const left = stepRows();
+  if (left.length) restOn(left[Math.min(at, left.length - 1)]);
+  else closeSessions();
 }
 
 // Tags read from an export are added to those here: a file never takes a tag away.
@@ -3607,7 +3616,10 @@ function stepSession(by) {
   const rows = stepRows();
   if (!rows.length) return;
   const at = stepAt(rows);
-  const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))];
+  restOn(rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))]);
+}
+// Put the keyboard on a row and, once it has rested there, select its session.
+function restOn(next) {
   next.focus({ preventScroll: true });
   next.scrollIntoView({ block: "nearest" });
   clearTimeout(stepping?.timer);

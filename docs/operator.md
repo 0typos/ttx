@@ -1082,7 +1082,8 @@ a key: highlight it (**h**), hide it (**x**), label it (**l**), and follow it
 (**+**) or stop following it (**-**); the **+** or **−** button before it does
 the last directly. The same keys act without the menu on the row the keyboard
 is on, or on the selected session: **x** hides it and, on a hidden one, shows
-it again, and the keyboard rests on the row that takes its place. A live session's row says how many commands it has run so
+it again. Hiding the session being looked at moves on to the one that takes
+its place in the list, and selects it. A live session's row says how many commands it has run so
 far, how much it has written and when it began. Clicking a session selects it: it opens on the
 right and stays where it is in the list, so the list can be read on. A
 followed session also stays in place, marked with a magenta diamond, and is
