@@ -795,7 +795,7 @@ recording as it starts: letters, digits, `.`, `_` and `-`, at most 64, and
 not a name one of your running sessions has (that is refused before the
 command starts). `ttx store label <recording> [text]` names or (with no text) unnames one
 afterwards, and `ttx store label . text` names the `ttx shell` you are in. In the
-dashboard any signed-in viewer can name a session, from the **Label** box
+dashboard any signed-in viewer can name a session, with the pencil beside its label
 under **About this session** on an open session or **⋯** beside it in the list; everyone sees the names, and the cabinet's search
 finds sessions by them. A label is at most 64 characters of plain text. A
 `ttx shell` has its own recording and the daemon's copy of it. They share

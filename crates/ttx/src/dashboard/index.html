@@ -166,13 +166,15 @@
                 </div>
                 <details id="about" hidden>
                   <summary class="meta">About this session</summary>
-                  <form id="label-form" class="label-form" hidden>
-                    <label for="session-label">Label</label>
-                    <input id="session-label" type="text" maxlength="64" autocomplete="off" spellcheck="false">
-                    <button class="secondary" type="submit">Save label</button>
-                    <span id="label-status" class="meta" role="status"></span>
-                  </form>
                   <dl class="facts">
+                    <dt>Label</dt><dd>
+                      <span id="label-shown"><span id="about-label"></span> <button id="label-edit" class="secondary" type="button" aria-label="Change the label" title="Change the label">✎</button></span>
+                      <form id="label-form" class="label-form" hidden>
+                        <input id="session-label" type="text" maxlength="64" aria-label="Session label" placeholder="Label, or empty for none" autocomplete="off" spellcheck="false">
+                        <button class="secondary" type="submit">Save</button>
+                        <button id="label-cancel" class="secondary" type="button">Cancel</button>
+                      </form>
+                      <span id="label-status" class="meta" role="status"></span></dd>
                     <dt>Tags</dt><dd><span id="about-tags"></span> <span class="meta">Kept in this browser until ttx stores tags.</span></dd>
                     <dt>Mark</dt><dd><button id="mark-highlight" class="secondary" type="button" aria-pressed="false">★ Highlight</button> <button id="mark-hide" class="secondary" type="button" aria-pressed="false">Hide</button></dd>
                     <dt>Origin</dt><dd id="about-origin"></dd>

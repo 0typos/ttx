@@ -439,7 +439,7 @@ function renderMeta() {
   if (!one) return;
   const listed = recordingRows.find(item => item.recording === metaId) ?? { recording: metaId };
   const kind = metaId.startsWith("owned/") ? "shells" : isRun(listed) ? "pipes" : "ptys";
-  const snapshot = JSON.stringify([metaId, tagsOf(metaId), listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), Boolean(activeRecording(one))]);
+  const snapshot = JSON.stringify([metaId, labelOf(one), tagsOf(metaId), listed, latest && kinds.map(k => [latest[`${k}_bytes`], latest[`${k}_cap_bytes`], latest[`${k}_max_age_secs`]]), Boolean(activeRecording(one))]);
   if (snapshot === metaSnapshot) return;
   metaSnapshot = snapshot;
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
@@ -453,6 +453,7 @@ function renderMeta() {
   }));
   byId("tag-names").replaceChildren(...[...new Set([...tags.values()].flat())].filter(tag => tag !== HIDE && tag !== HIGHLIGHT && !mine.includes(tag)).sort()
     .map(tag => Object.assign(document.createElement("option"), { value: tag })));
+  label("about-label", labelOf(one) ?? "None.");
   label("about-tags", mine.join(", ") || "None.");
   byId("mark-highlight").setAttribute("aria-pressed", String(hasTag(metaId, HIGHLIGHT)));
   byId("mark-hide").setAttribute("aria-pressed", String(hasTag(metaId, HIDE)));
@@ -1175,13 +1176,12 @@ function heading() {
   // Commands without a terminal have no output to follow and no prompt to show.
   const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
   for (const dead of document.querySelectorAll(".tape-tools:not(:has(.feed-runs)) :is(.follow, .prompts)")) dead.hidden = bare;
-  // Any signed-in viewer may name a session; the form is for one session at a time.
+  // Any signed-in viewer may name a session. Its label is plain text until the pencil is pressed,
+  // and a field opened for one session does not stay open on the next.
   const form = byId("label-form");
-  const editable = watched.length === 1;
-  if (form.hidden === editable || form.dataset.recording !== watched[0]?.recording) {
-    form.hidden = !editable;
+  if (form.dataset.recording !== (watched[0]?.recording ?? "")) {
     form.dataset.recording = watched[0]?.recording ?? "";
-    byId("session-label").value = editable ? labelOf(watched[0].recording) ?? "" : "";
+    editLabel(false);
     label("label-status", "");
   }
   try { sessionStorage.setItem(openKey, JSON.stringify(watched.map(terminal => terminal.recording))); } catch {}
@@ -2935,6 +2935,27 @@ byId("delete-form").addEventListener("submit", async event => {
     button.disabled = false;
   }
 });
+// Swap a session's label between the text it is shown as and the field it is changed in.
+function editLabel(on) {
+  byId("label-form").hidden = !on;
+  byId("label-shown").hidden = on;
+  if (!on) return;
+  const field = byId("session-label");
+  field.value = (watched[0] && labelOf(watched[0].recording)) ?? "";
+  field.focus();
+  field.select();
+}
+const leaveLabel = () => {
+  editLabel(false);
+  byId("label-edit").focus();
+};
+byId("label-edit").onclick = () => editLabel(true);
+byId("label-cancel").onclick = leaveLabel;
+byId("session-label").addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  event.stopPropagation();
+  leaveLabel();
+});
 byId("label-form").addEventListener("submit", async event => {
   event.preventDefault();
   const terminal = watched[0];
@@ -2943,6 +2964,7 @@ byId("label-form").addEventListener("submit", async event => {
   try {
     await saveLabel(terminal.recording, value);
     label("label-status", value ? "Saved." : "Label removed.");
+    leaveLabel();
     byId("sessions").dataset.snapshot = "";
     heading();
     renderRecordings();

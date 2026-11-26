@@ -12,6 +12,7 @@ listed here, with what the dashboard does in the meantime.
 | Saved filter profiles shared across browsers | Keeps them in the browser, with export and import | A place to store them per user |
 | Groups a session ever belonged to | Shows the current groups of live `ttx shell` sessions | Group membership recorded past the session's end |
 | Retention rule for one session | Shows the rule for its kind and when it would expire | Per-session retention, which arrives with tags |
+| Sessions that never expire | Nothing: keeping a session is the store's decision, not the browser's. Once ttx has it, the session page shows it in the retention line and offers the switch | A hold on a recording that age and storage pressure both respect, set and cleared through `ttxd` |
 | `ttx exec` at a terminal told apart from `ttx shell` | Separates only `ttx exec` run without a terminal | Launch context recorded with the recording |
 | Search by environment variable | Filters within one opened session | Environment indexed |
 | Storage page: lifetimes per tier, compression saving, scrub damage, why something expired | Shows use, limit and age per kind | Layered retention and the cold format (`docs/storage-design.md`) |

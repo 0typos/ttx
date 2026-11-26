@@ -399,6 +399,10 @@ label:has(> .sort) { font-size: .76rem; color: var(--muted); }
 #about summary { cursor: pointer; }
 #about .facts { max-block-size: none; grid-template-columns: 6rem 1fr; gap: .4rem .8rem; }
 #about .facts dd:not(.meta) { color: var(--ink); }
+/* These hold controls laid out in the page's source, not recorded text whose spacing matters. */
+#about .facts dd { white-space: normal; }
+#about .label-form { display: inline-flex; margin: 0; gap: .3rem; }
+#about .label-form input { flex: none; inline-size: 14rem; min-height: 1.5rem; padding: 0 .45rem; font: .78rem var(--mono); }
 #about button { min-height: 1.5rem; padding: .05rem .5rem; font-size: .74rem; }
 #about button[aria-pressed=true] { color: var(--yellow); border-color: var(--yellow); }
 #environment-list dt { color: var(--cyan); }
