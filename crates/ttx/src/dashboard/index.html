@@ -121,6 +121,11 @@
     <section class="view" id="session-list" aria-labelledby="session-title">
       <h1 id="session-title" class="visually-hidden" tabindex="-1">Terminal sessions</h1>
         <div class="workspace">
+          <div id="viewing" class="filter-mode viewing" role="group" aria-label="What is in view">
+            <button type="button" data-view="peek" aria-pressed="true">Selected</button>
+            <button type="button" data-view="follow" aria-pressed="false">Following <span id="viewing-count"></span></button>
+            <kbd title="Go between the selected session and those followed">f</kbd>
+          </div>
           <section id="session-placeholder" aria-labelledby="command-title">
             <div class="session-heading">
               <h2 id="command-title">Latest system commands</h2>
@@ -412,7 +417,7 @@
 </dialog>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>
-  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down or up the commands</dd><dt><kbd>Enter</kbd></dt><dd>Fold or unfold the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd></dl>
+  <dl class="help-keys"><dt><kbd>?</kbd></dt><dd>Show or hide this help</dd><dt><kbd>`</kbd></dt><dd>Show or hide the session list</dd><dt><kbd>/</kbd></dt><dd>Search the sessions</dd><dt><kbd>j</kbd><kbd>k</kbd></dt><dd>Move down or up the commands</dd><dt><kbd>Enter</kbd></dt><dd>Fold or unfold the command in focus</dd><dt><kbd>\</kbd></dt><dd>Show or hide the replay of an open session</dd><dt><kbd>Esc</kbd></dt><dd>Close the session list, the replay or this help</dd><dt><kbd>f</kbd></dt><dd>Go between the selected session and those followed</dd></dl>
   <p class="meta">Single keys act anywhere outside a text field.</p>
   <form method="dialog"><button class="secondary">Close</button></form>
 </dialog>

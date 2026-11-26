@@ -1078,8 +1078,14 @@ Label lookup applies the time window after selecting the newest matching
 recordings, so an older label match can be omitted without that indicator.
 
 Each session in the cabinet ends in a **⋯** button for its actions, each with
-a key: highlight it (**h**), hide it (**x**), label it (**l**), and watch it
-alongside the sessions already in view or take it back out (**+**). A
+a key: highlight it (**h**), hide it (**x**), label it (**l**), and follow it
+or stop following it (**+**). Clicking a session selects it: it opens on the
+right and stays where it is in the list, so the list can be read on. A
+followed session also stays in place, marked with a magenta diamond, and is
+listed again under **Following**. **Selected** and **Following** above the
+session, or the **f** key, go between the session selected and those followed;
+each keeps what it has loaded, and with nothing followed **Following** shows
+the latest commands. A
 highlighted session carries a star and leads its group; a hidden one waits in
 a fold at the foot of its day. The two marks are the tags
 `ttx_tagged_highlight` and `ttx_tagged_hide`. Tags are kept in the browser,

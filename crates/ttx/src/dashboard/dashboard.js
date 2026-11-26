@@ -40,6 +40,12 @@ let refreshing = false;
 let mutation = 0;
 // The sessions in view. Their commands are read as one stream.
 let watched = [];
+// The cabinet's two sets of sessions: `peek`, the one picked in the cabinet to look at, and
+// `follow`, those being followed. The pane shows one set at a time, `viewing`, and `watched` is
+// that set. `remember` keeps both for a reload.
+const sets = { peek: watched, follow: [] };
+let viewing = "peek";
+const inSet = (set, id) => sets[set].some(terminal => terminal.id === id || terminal.recording === id);
 let tapeSnapshot = "";
 let streaming = null;
 const outputPanels = new Map();
@@ -63,6 +69,16 @@ const outputLimit = 4 << 20;
 const clockLate = 5;
 let restore = null;
 const openKey = "ttx-open";
+function remember() {
+  sets[viewing] = watched;
+  try { sessionStorage.setItem(openKey, JSON.stringify({ follow: sets.follow.map(terminal => terminal.recording), peek: sets.peek[0]?.recording ?? null, viewing })); } catch {}
+  renderViewing();
+}
+// The control that goes between the session picked and those followed says which is in view.
+function renderViewing() {
+  for (const control of byId("viewing").querySelectorAll("button")) control.setAttribute("aria-pressed", String(control.dataset.view === viewing));
+  label("viewing-count", sets.follow.length || "");
+}
 const raw = byId("raw-input");
 const text = byId("text-input");
 const save = byId("save");
@@ -923,7 +939,6 @@ function renderTerminals(sessions) {
   list.dataset.named = named;
 }
 
-const isWatched = id => watched.some(terminal => terminal.id === id || terminal.recording === id);
 
 function liveRow(item) {
   const title = `pts${item.tty}`;
@@ -935,7 +950,7 @@ function liveRow(item) {
 
 // Active terminals not already being followed.
 function renderLive() {
-  const rows = [...liveTerminals.values()].filter(item => !isWatched(item.recording) && !isWatched(item.managed));
+  const rows = [...liveTerminals.values()];
   label("session-count", liveTerminals.size);
   label("session-empty", liveTerminals.size ? "" : "No active terminal has a recording yet.");
   const list = byId("sessions");
@@ -950,9 +965,9 @@ function renderLive() {
 // The sessions in view, live or ended, in a bucket of their own at the top of the cabinet.
 function renderFollowing() {
   const list = byId("following");
-  byId("following-box").hidden = !watched.length;
-  label("following-count", watched.length || "");
-  const rows = watched.map(terminal => {
+  byId("following-box").hidden = !sets.follow.length;
+  label("following-count", sets.follow.length || "");
+  const rows = sets.follow.map(terminal => {
     const live = activeRecording(terminal.id) ?? activeRecording(terminal.recording);
     return { terminal: [terminal.id, terminal.recording, terminal.title], live, named: labelOf(terminal.recording) ?? labelOf(terminal.id),
       listed: recordingRows.find(item => item.recording === terminal.recording) };
@@ -1033,7 +1048,7 @@ function sessionRow(id, title, meta, state, live = false, paused = false, opens 
       [hasTag(id, HIDE) ? "Show again" : "Hide", "x", after(() => mark(id, HIDE))],
     ]),
     [labelOf(id) ? "Change the label" : "Give it a label", "l", () => nameSession(row, id)],
-    [button.hasAttribute("aria-current") ? "Stop watching" : "Watch alongside", "+", after(() => open(true))],
+    [button.hasAttribute("data-followed") ? "Stop following" : "Follow", "+", after(() => open(true))],
   ]);
   row.append(button, more);
   return row;
@@ -1104,9 +1119,11 @@ function markRows() {
   renderMeta();
   for (const row of document.querySelectorAll(".session-row")) {
     const id = row.dataset.recording;
-    const shown = isWatched(id) || [...liveTerminals.values()].some(item => item.recording === id && isWatched(item.managed));
-    if (shown) row.setAttribute("aria-current", "true");
+    // A live shell goes by its own key and by the daemon's copy of it.
+    const within = set => inSet(set, id) || [...liveTerminals.values()].some(item => item.recording === id && inSet(set, item.managed));
+    if (within("peek")) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
+    row.toggleAttribute("data-followed", within("follow"));
   }
 }
 
@@ -1205,7 +1222,8 @@ function cabinetFold(className, key, open, title, note, ...body) {
 
 function renderRecordings() {
   const found = recordingFilter !== null;
-  const base = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording) && !isWatched(item.recording));
+  // A session stays where it is listed whether it is picked or followed: the list can be read on.
+  const base = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording));
   const listed = base.filter(item => cabinetFilters?.pass(item) ?? true);
   cabinetFilters?.note(cabinetFilters.active() ? `${listed.length} of ${count(base.length, "session")}` : "");
   const none = "No recorded session passes the filters.";
@@ -1543,15 +1561,11 @@ function entries(id, records, describe) {
   }));
 }
 
-// Open a session on its own, or with `add` put it beside those already in view (or take it back out).
-async function openTerminal(id, title, live, focus = true, at = null, add = false) {
-  // The cabinet covers a narrow window, so it steps aside there.
-  if (!add && window.matchMedia("(max-width: 56rem)").matches) setDrawer(false, false);
-  const known = watched.find(terminal => terminal.id === id || terminal.recording === id);
-  if (add && known) return closeSession(known);
-  if (!add) closeSessions();
-  const terminal = { id, recording: id, title, at, page: null };
-  watched.push(terminal);
+// A session as one of the cabinet's sets holds it: `page` is its loaded commands, once asked for.
+const terminalFor = (id, title, live, at = null) => ({ id, recording: id, title, at, page: null, live });
+
+// The pane has something in view: the session's page takes the place of the latest commands.
+function showDetail() {
   byId("terminal-detail").hidden = false;
   byId("session-placeholder").hidden = true;
   if (watched.length === 1) {
@@ -1559,26 +1573,99 @@ async function openTerminal(id, title, live, focus = true, at = null, add = fals
     setFilter("all");
   }
   heading();
+}
+
+// Pick a session to look at on its own; with `add`, follow it or stop following it instead.
+async function openTerminal(id, title, live, focus = true, at = null, add = false) {
+  if (add) return followSession(id, title, live);
+  // The cabinet covers a narrow window, so it steps aside there.
+  if (window.matchMedia("(max-width: 56rem)").matches) setDrawer(false, false);
+  // What is picked is looked at alone: those followed are left as they are, out of view.
+  switchView("peek", false);
+  closeSessions();
+  const terminal = terminalFor(id, title, live, at);
+  watched.push(terminal);
+  showDetail();
   if (focus) {
     const title = byId("terminal-detail-title");
     title.focus({ preventScroll: true });
     title.scrollIntoView({ block: window.matchMedia("(max-width: 56rem)").matches ? "start" : "nearest" });
   }
   updateFollowing();
-  if (live) {
+  return settleTerminal(terminal);
+}
+
+// Follow a session, or stop following it. It changes what is in view only while those followed are.
+function followSession(id, title, live) {
+  const known = sets.follow.find(terminal => terminal.id === id || terminal.recording === id);
+  if (viewing === "follow") {
+    if (known) return closeSession(known);
+    const terminal = terminalFor(id, title, live);
+    watched.push(terminal);
+    showDetail();
+    updateFollowing();
+    return settleTerminal(terminal);
+  }
+  sets.follow = known ? sets.follow.filter(terminal => terminal !== known) : [...sets.follow, terminalFor(id, title, live)];
+  remember();
+  markSession();
+}
+
+// Find which recording a session in view is kept under, and load its commands.
+async function settleTerminal(terminal) {
+  if (terminal.live) {
     try {
-      const data = await api(`/api/terminals/${encodeURIComponent(id)}`);
+      const data = await api(`/api/terminals/${encodeURIComponent(terminal.id)}`);
       if (!watched.includes(terminal)) return;
       terminal.recording = data.recording;
     } catch (error) {
       if (!watched.includes(terminal)) return;
       if (error.status === 401) return lock("The session expired. Sign in again.");
-      terminal.recording = liveTerminals.get(id)?.managed ?? id;
+      terminal.recording = liveTerminals.get(terminal.id)?.managed ?? terminal.id;
     }
   }
   // A live terminal and its recording are one session.
   if (watched.some(other => other !== terminal && other.recording === terminal.recording)) return dropTwin(terminal);
   return loadTerminalPage(terminal);
+}
+
+// Put the other set in view: the session picked in the cabinet, or those followed. Each set keeps
+// the commands it has loaded, so going between them shows at once and asks the daemon for nothing
+// new but what has happened since. With nothing in the set, the latest commands show.
+function switchView(mode, show = true) {
+  if (mode === viewing) return;
+  stopStream();
+  replay = null;
+  for (const recording of [...replays.keys()]) stopReplay(recording);
+  focusReplay();
+  viewing = mode;
+  watched = sets[mode];
+  tapeSnapshot = "";
+  if (!show) return;
+  byId("terminal-detail").hidden = !watched.length;
+  byId("session-placeholder").hidden = watched.length > 0;
+  commandEntries("terminal-commands", tapeRows(), false);
+  if (!watched.length) {
+    remember();
+    return markSession();
+  }
+  setFilter("all");
+  heading();
+  renderTape();
+  updateFollowing();
+  resumeSet();
+}
+
+// What a set coming back into view needs: commands for a session followed while out of view, a
+// replay for each as when it was first opened, and whatever has happened since.
+async function resumeSet() {
+  const set = watched;
+  for (const terminal of [...set]) {
+    if (watched !== set || !set.includes(terminal)) return;
+    if (terminal.page) await startReplay(terminal);
+    else await settleTerminal(terminal);
+  }
+  if (watched === set) refreshTerminal();
 }
 
 // Name what is in view, and remember it for a reload.
@@ -1608,18 +1695,21 @@ function heading() {
     editLabel(false);
     label("label-status", "");
   }
-  try { sessionStorage.setItem(openKey, JSON.stringify(watched.map(terminal => terminal.recording))); } catch {}
+  label("close-terminal", viewing === "follow" ? (watched.length > 1 ? "Stop following all" : "Stop following") : "Close session");
+  remember();
   markSession();
 }
 
 // Forget a second entry for a session already in view, leaving that session's replay alone.
 function dropTwin(terminal) {
   watched = watched.filter(other => other !== terminal);
+  sets[viewing] = watched;
   heading();
 }
 
 function closeSession(terminal) {
   watched = watched.filter(other => other !== terminal);
+  sets[viewing] = watched;
   if (!watched.length) return closeSessions();
   stopStream();
   stopReplay(terminal.recording);
@@ -1640,7 +1730,7 @@ function closeSessions() {
   watched = [];
   tapeSnapshot = "";
   commandEntries("terminal-commands", []);
-  try { sessionStorage.removeItem(openKey); } catch {}
+  remember();
   byId("terminal-detail").hidden = true;
   byId("session-placeholder").hidden = false;
   markSession();
@@ -1654,12 +1744,16 @@ function loadTerminalPage(terminal) {
     if (terminal.page !== page || !watched.includes(terminal)) return;
     const { at = null } = terminal;
     terminal.at = null;
-    // A session opened at a moment plays from it. Otherwise the first replay waits at the start,
-    // and a session added beside it is fetched when its tab is first wanted.
-    if (terminal.recording.startsWith("runs/")) return;
-    if (at === null && replay && !replay.shell) return void replayShell(terminal.recording);
-    return showInReplay(terminal.recording, at, at !== null);
+    return startReplay(terminal, at);
   });
+}
+
+// A session opened at a moment plays from it. Otherwise the first replay waits at the start,
+// and a session beside it is fetched when its tab is first wanted.
+function startReplay(terminal, at = null) {
+  if (terminal.recording.startsWith("runs/")) return;
+  if (at === null && replay && !replay.shell) return void replayShell(terminal.recording);
+  return showInReplay(terminal.recording, at, at !== null);
 }
 
 // The watched sessions' commands as one stream, newest first.
@@ -2585,6 +2679,10 @@ function lock(message = "") {
   socket?.close();
   socket = null;
   closeSessions();
+  sets.peek = watched = [];
+  sets.follow = [];
+  viewing = "peek";
+  renderViewing();
   // Nothing of who can reach what stays on a locked page.
   accessData = openedKey = null;
   liveGroups = [];
@@ -2670,11 +2768,20 @@ function connect() {
     render(report);
     // Only history reports resolve a live terminal's managed recording.
     if (restore && report.commands) {
-      // An earlier build stored one recording as plain text.
-      let saved = [restore];
-      try { saved = [JSON.parse(restore)].flat(); } catch {}
-      for (const [index, recording] of saved.entries()) openSession(String(recording), false, null, index > 0);
+      // Earlier builds stored the sessions in view: one as plain text, then a list of them.
+      let saved = restore;
+      try { saved = JSON.parse(restore); } catch {}
+      if (typeof saved !== "object" || saved === null || Array.isArray(saved)) saved = { follow: [saved].flat(), viewing: "follow" };
       restore = null;
+      // Those followed are noted, to be loaded when they are next in view; the one picked is opened.
+      for (const recording of [saved.follow].flat().filter(key => typeof key === "string")) {
+        const live = activeRecording(recording);
+        if (!inSet("follow", recording)) sets.follow.push(terminalFor(live?.recording ?? recording, live ? `pts${live.tty}` : `Recorded …${recording.slice(-6)}`, Boolean(live)));
+      }
+      if (typeof saved.peek === "string") openSession(saved.peek, false);
+      if (saved.viewing === "follow") switchView("follow");
+      else remember();
+      markSession();
     }
     if (report.commands) refreshDetails();
   });
@@ -3358,6 +3465,7 @@ byId("limits-edit").onclick = () => editLimits(true);
 byId("limits-cancel").onclick = () => editLimits(false);
 byId("refresh").addEventListener("click", refresh);
 byId("close-terminal").addEventListener("click", closeSessions);
+for (const control of byId("viewing").querySelectorAll("button")) control.onclick = () => switchView(control.dataset.view);
 byId("stream-play").addEventListener("click", playStream);
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
@@ -3443,6 +3551,11 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "?") {
     event.preventDefault();
     return byId("help").open ? byId("help").close() : byId("help").showModal();
+  }
+  // Go between the session picked in the cabinet and those followed.
+  if (event.key === "f" && document.body.dataset.view === "session-list") {
+    event.preventDefault();
+    return switchView(viewing === "peek" ? "follow" : "peek");
   }
   if (event.key === "`" && document.body.dataset.view === "session-list") {
     event.preventDefault();

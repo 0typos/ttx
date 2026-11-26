@@ -183,7 +183,12 @@ details.hidden-fold .session-row { opacity: .62; }
 #tag-tools button { min-height: 1.5rem; padding: .05rem .45rem; font-size: .74rem; }
 .session-row { background: transparent; text-align: left; color: var(--ink); width: 100%; min-width: 0; min-height: 0; padding: .22rem .5rem; display: flex; align-items: baseline; gap: .6rem; border: 0; border-inline-start: 2px solid var(--stroke); border-radius: 0; }
 .session-row:hover:not(:disabled) { background: var(--raised); filter: none; }
+/* A followed session keeps its place in the list, marked in magenta; the one picked to look at is the raised, cyan one. */
+.session-row[data-followed] { border-inline-start-color: var(--magenta); }
+.session-row[data-followed] .session-row-title::before { content: "◆"; flex: none; font-size: .6rem; color: var(--magenta); }
 .session-row[aria-current=true] { border-inline-start-color: var(--cyan); background: var(--raised); }
+.viewing { align-items: center; margin-block-end: .2rem; }
+.viewing button span { color: inherit; }
 .session-row-title { display: flex; flex: 0 1 auto; min-inline-size: 0; max-inline-size: 62%; gap: .5rem; align-items: baseline; overflow: hidden; white-space: nowrap; font: 650 .82rem var(--mono); }
 .session-row .meta { font-weight: 400; }
 /* One line a session: its name and state, then what is known of it, cut short where it runs out of room. */
