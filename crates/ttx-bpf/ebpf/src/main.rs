@@ -261,6 +261,12 @@ static OFF_INODE_UID: u32 = 0;
 static OFF_REGS_NR: u32 = 0;
 #[unsafe(no_mangle)]
 static OFF_REGS_ARG0: u32 = 0;
+/// `tty_file_private.tty`, what an open tty file's `private_data` leads to, and
+/// `task_struct.flags`.
+#[unsafe(no_mangle)]
+static OFF_TFP_TTY: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_TASK_FLAGS: u32 = 0;
 /// The native calls whose first argument is the descriptor a pty write came through.
 #[unsafe(no_mangle)]
 static NR_WRITE: u32 = u32::MAX;
@@ -453,15 +459,25 @@ fn add_stat(index: u32, value: u64) {
     }
 }
 
-/// The descriptor of the write(2), writev(2) or pwritev2(2) the current task is in, from its
-/// saved registers, else [`FD_UNKNOWN`] (kernel echo, io_uring, a 32-bit caller).
+/// The descriptor `tty` is being written through: the first argument of the write(2),
+/// writev(2) or pwritev2(2) the current task is in, from its saved registers, when that
+/// descriptor is open on `tty`. Else [`FD_UNKNOWN`]: kernel echo, io_uring, a 32-bit or x32
+/// caller, or registers that name a call made for another file (an io_uring worker inherits
+/// its maker's; work run at a call's exit sees that call's). One gap is left: io_uring work run
+/// at the exit of a write to the same tty through another descriptor is given that one.
 ///
 /// Read only where a pty is written. It was once stashed at every write's entry, which put a
 /// hash insert and delete on every write on the system.
 #[inline(always)]
-fn syscall_fd() -> u32 {
+fn syscall_fd(tty: *const u8) -> u32 {
+    const PF_IO_WORKER: u32 = 0x10;
+    const PF_KTHREAD: u32 = 0x0020_0000;
     let nr_at = off(&OFF_REGS_NR);
     if nr_at == 0 {
+        return FD_UNKNOWN;
+    }
+    let task = current_task();
+    if kread(task, off(&OFF_TASK_FLAGS), PF_KTHREAD) & (PF_IO_WORKER | PF_KTHREAD) != 0 {
         return FD_UNKNOWN;
     }
     // SAFETY: helpers for tracing programs; the registers are read with the probe helper.
@@ -476,7 +492,18 @@ fn syscall_fd() -> u32 {
     if !fd_call {
         return FD_UNKNOWN;
     }
-    kread(regs, off(&OFF_REGS_ARG0), FD_UNKNOWN)
+    let fd: u32 = kread(regs, off(&OFF_REGS_ARG0), FD_UNKNOWN);
+    let fdt: *const u8 = kptr(kptr(task, &OFF_TASK_FILES), &OFF_FILES_FDT);
+    if fd >= kread(fdt, off(&OFF_FDT_MAX), 0u32) {
+        return FD_UNKNOWN;
+    }
+    let file: *const u8 =
+        kread(kptr(fdt, &OFF_FDT_FD), fd as usize * 8, 0u64) as usize as *const u8;
+    let private: *const u8 = kptr(file, &OFF_FILE_PRIVATE);
+    if kread(private, off(&OFF_TFP_TTY), 0u64) != tty as u64 {
+        return FD_UNKNOWN;
+    }
+    fd
 }
 
 // ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
@@ -1257,7 +1284,7 @@ fn write_meta(tty: *const u8, total: u64, side: Pty, pid_tgid: u64) -> Option<Me
     // struct winsize opens with ws_row, ws_col (uapi, fixed).
     let winsize: [u16; 2] = kread(slave, off(&OFF_TTY_WINSIZE), [0; 2]);
 
-    let fd = syscall_fd();
+    let fd = syscall_fd(tty);
     stat(if fd == FD_UNKNOWN {
         STAT_FD_MISS
     } else {

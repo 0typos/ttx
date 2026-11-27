@@ -36,7 +36,10 @@ install_program "$bin/ttxd"
 install_program "$bin/ttx"
 # The bench scenario profiles the daemon when perf is there.
 [[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(command -v perf)"
-for helper in mix gapcheck handoffs bench bpfstat; do
+helpers=(mix gapcheck handoffs)
+# The bench's own, which need the kernel's headers.
+[[ " ${scenarios[*]} " != *" bench "* ]] || helpers+=(bench bpfstat)
+for helper in "${helpers[@]}"; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done
 cc -O1 -shared -fPIC -o "$root/lib64/libttx-stall.so" "$here/stall.c"

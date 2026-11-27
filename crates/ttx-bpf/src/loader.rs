@@ -183,6 +183,9 @@ const FEXITS: [(&str, &str); 3] = [
     ("on_jobctrl", "tty_jobctrl_ioctl"),
 ];
 const MAPS: [&str; 3] = ["BYTES", "META", "STATS"];
+/// Pins of earlier builds that no program or map here has: removed with the set, or a hook
+/// an upgrade replaced would stay attached. The fd stash ran at the entry of every write.
+const RETIRED: [&str; 3] = ["link-on_ksys_write", "link-on_do_writev", "FDS"];
 /// Pinned too, but not part of a complete set: a set pinned by a build
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
@@ -489,20 +492,6 @@ impl Capture {
             signal_live = resolver.member_offset("signal_struct", "live")?;
             loader.override_global("OFF_SIGNAL_LIVE", &signal_live, true);
         }
-        let frame = SYSCALL_FRAME.and_then(|(nr, arg0, calls)| {
-            Some((
-                resolver.member_offset("pt_regs", nr).ok()?,
-                resolver.member_offset("pt_regs", arg0).ok()?,
-                calls,
-            ))
-        });
-        if let Some((nr, arg0, [write, writev, pwritev2])) = &frame {
-            loader.override_global("OFF_REGS_NR", nr, true);
-            loader.override_global("OFF_REGS_ARG0", arg0, true);
-            loader.override_global("NR_WRITE", write, true);
-            loader.override_global("NR_WRITEV", writev, true);
-            loader.override_global("NR_PWRITEV2", pwritev2, true);
-        }
         let owner_offsets = OWNER_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
         for ((global, _, _), off) in OWNER_OFFSETS.iter().zip(&owner_offsets) {
             if let Ok(off) = off {
@@ -510,6 +499,31 @@ impl Capture {
             }
         }
         let stdio_offsets = STDIO_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
+        // The descriptor is checked to be one of the tty written, through the task's table of
+        // open files: the registers name the last call the task entered, which an io_uring
+        // worker or work run at a call's exit did not make for this write.
+        let frame = SYSCALL_FRAME
+            .filter(|_| stdio_offsets.iter().all(Result::is_ok))
+            .and_then(|(nr, arg0, calls)| {
+                Some((
+                    resolver.member_offset("pt_regs", nr).ok()?,
+                    resolver.member_offset("pt_regs", arg0).ok()?,
+                    resolver.member_offset("file", "private_data").ok()?,
+                    resolver.member_offset("tty_file_private", "tty").ok()?,
+                    resolver.member_offset("task_struct", "flags").ok()?,
+                    calls,
+                ))
+            });
+        if let Some((nr, arg0, private, tty, flags, [write, writev, pwritev2])) = &frame {
+            loader.override_global("OFF_REGS_NR", nr, true);
+            loader.override_global("OFF_REGS_ARG0", arg0, true);
+            loader.override_global("OFF_FILE_PRIVATE", private, true);
+            loader.override_global("OFF_TFP_TTY", tty, true);
+            loader.override_global("OFF_TASK_FLAGS", flags, true);
+            loader.override_global("NR_WRITE", write, true);
+            loader.override_global("NR_WRITEV", writev, true);
+            loader.override_global("NR_PWRITEV2", pwritev2, true);
+        }
         // The programs read a process's file through these: without them no rule can hold one.
         let rule_offsets = RULE_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
         let reads_files =
@@ -888,6 +902,7 @@ impl Capture {
         }
         paths.extend(TASK_HOOKS.iter().map(|(p, _)| link_pin(pins, p)));
         paths.extend(programs().map(|p| link_pin(pins, p)));
+        paths.extend(RETIRED.iter().map(|name| pins.join(name)));
         paths.push(link_pin(pins, OWNER_HOOK.0));
         paths.push(link_pin(pins, OUTPUT_HOOK.0));
         for (entry, exit, _) in SPLICE_HOOKS {
@@ -1476,6 +1491,11 @@ mod tests {
         for hook in &hooks {
             fs::write(hook, b"").expect("task hook");
         }
+        // An earlier build's write-entry stash goes with its set.
+        let retired: Vec<_> = RETIRED.iter().map(|name| dir.path().join(name)).collect();
+        for pin in &retired {
+            fs::write(pin, b"").expect("retired pin");
+        }
         assert!(!Capture::pins_complete(dir.path()));
         Capture::remove_pins(dir.path(), true).expect("prepare replacement");
         assert!(!dir.path().join("BYTES").exists());
@@ -1486,6 +1506,7 @@ mod tests {
             );
         }
         assert!(hooks.iter().all(|hook| !hook.exists()));
+        assert!(retired.iter().all(|pin| !pin.exists()));
         Capture::unload(dir.path()).expect("unload");
         assert!(privacy.iter().all(|name| !dir.path().join(name).exists()));
     }

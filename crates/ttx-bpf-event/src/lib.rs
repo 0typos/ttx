@@ -68,6 +68,7 @@ pub const STAT_BYTE_DROP: u32 = 1;
 pub const STAT_BYTE_READ_ERR: u32 = 2;
 pub const STAT_FD_HIT: u32 = 3;
 pub const STAT_FD_MISS: u32 = 4;
+/// Retired with the fd stash, always 0; the slot stays, as pinned counters are by position.
 pub const STAT_FD_INSERT_ERR: u32 = 5;
 pub const STAT_META_DROP: u32 = 6;
 pub const STAT_EXEC: u32 = 7;
