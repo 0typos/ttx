@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS commands (
     output_bytes INTEGER
 );
 CREATE INDEX IF NOT EXISTS commands_terminal ON commands(terminal, start_ns);
+-- The newest commands of every recording, in listing order, without sorting them all.
+CREATE INDEX IF NOT EXISTS commands_start ON commands(start_ns, id);
 CREATE TABLE IF NOT EXISTS command_output_bounds (
     id BLOB PRIMARY KEY,
     from_segment BLOB NOT NULL,

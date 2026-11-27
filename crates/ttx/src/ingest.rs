@@ -649,6 +649,9 @@ fn commands_store(args: CommandsArgs) -> anyhow::Result<()> {
 /// Old daemons can silently ignore selectors. The recording-list reply
 /// proves support for the fields introduced alongside it.
 fn require_store_selectors(recording: Option<String>) -> anyhow::Result<()> {
+    // With no recording named, one that cannot exist: the reply proves the same, and the
+    // daemon does not walk the whole store to list one recording nobody reads.
+    let recording = recording.or_else(|| Some(Id::from_u128(0).to_string()));
     let reply = list_store(ListStoreCommandsRequest {
         limit: 1,
         recording,
