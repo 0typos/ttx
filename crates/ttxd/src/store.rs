@@ -1719,6 +1719,127 @@ fn newest_has_crash_boundary(dir: &Path, window: &[u8; 16]) -> bool {
     })
 }
 
+/// Bump when the frames [`Replaying::frame`] reads change: a sidecar another version made
+/// lacks what this one would look for, and is not used.
+const BIND_VERSION: u32 = 1;
+
+/// Whether a replay reads this frame. Of a host log these are few: nearly all of it is
+/// processes starting and ending.
+fn binds(frame: &v1::Frame) -> bool {
+    matches!(
+        frame.body,
+        Some(Body::Terminal(_) | Body::Release(_) | Body::Gap(_))
+    )
+}
+
+/// A finished host segment's frames a replay reads, from the sidecar a replay left beside
+/// it, where that can be trusted: this version's, made from the segment at the length it has
+/// now, whole (every frame sound and as many as it says), each frame decoding with a time.
+/// Anything else is no sidecar, and the segment is read.
+fn bound_frames(segment: &Path) -> Option<Vec<v1::Frame>> {
+    let mut reader = ttx_log::Reader::open(&segment.with_extension("bind")).ok()?;
+    let header = reader.next()?.ok()?;
+    let (version, rest) = header.split_first_chunk::<4>()?;
+    let (len, count) = rest.split_first_chunk::<8>()?;
+    if u32::from_le_bytes(*version) != BIND_VERSION
+        || u64::from_le_bytes(*len) != fs::metadata(segment).ok()?.len()
+    {
+        return None;
+    }
+    let frames = reader
+        .map(|payload| {
+            ttx_frame::decode(&payload.ok()?)
+                .ok()
+                .filter(|frame| frame.time.is_some())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (u64::from_le_bytes(count.try_into().ok()?) == frames.len() as u64).then_some(frames)
+}
+
+/// Leave the sidecar [`bound_frames`] reads beside a finished segment read to its end:
+/// `kept` are the payloads of its frames a replay reads, in order. It is a copy of what the
+/// segment says and is made again if lost, so nothing waits for the disk and no failure is
+/// reported: a start must not fail, or slow, for want of it.
+fn keep_bound_frames(segment: &Path, stream: Id, len: u64, kept: &[Vec<u8>]) {
+    let Some(dir) = segment.parent() else {
+        return;
+    };
+    let scratch = dir.join("bind.tmp");
+    let _ = fs::remove_file(&scratch);
+    let written = (|| {
+        let mut sidecar = ttx_log::Writer::create(&scratch, stream)?;
+        let mut header = BIND_VERSION.to_le_bytes().to_vec();
+        header.extend_from_slice(&len.to_le_bytes());
+        header.extend_from_slice(&(kept.len() as u64).to_le_bytes());
+        sidecar.append(&header)?;
+        for payload in kept {
+            sidecar.append(payload)?;
+        }
+        sidecar.flush()?;
+        // Read by whoever reads the segment: the indexer's sandbox among them.
+        fs::set_permissions(&scratch, fs::metadata(segment)?.permissions())?;
+        fs::rename(&scratch, segment.with_extension("bind"))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&scratch);
+    }
+}
+
+/// A replay as it reads: what it has found, and the bindings in the order to apply them.
+struct Replaying<'a> {
+    replay: Replay,
+    /// (when, tty, bound or released); tty 0 with a release: all of them.
+    events: Vec<(u64, u64, Option<Known>)>,
+    complete: bool,
+    boot_id: &'a str,
+    window: Option<&'a [u8; 16]>,
+    map_id: Option<u32>,
+}
+
+impl Replaying<'_> {
+    /// Take in one frame; none where it lacks what every frame of the daemon's has, which
+    /// ends the replay with no answer.
+    fn frame(&mut self, frame: v1::Frame) -> Option<()> {
+        let (window, map_id) = (self.window, self.map_id);
+        let at = frame.time?.mono_ns;
+        if let Some(Body::Gap(gap)) = &frame.body
+            && map_id == Some(gap.kernel_byte_map)
+        {
+            self.replay.kernel_output = self.replay.kernel_output.max(gap.kernel_output_total);
+        }
+        match frame.body {
+            Some(Body::Terminal(t)) if t.boot_id == self.boot_id => {
+                let tty = t.tty?;
+                let bound = Known {
+                    id: Id::from_bytes(<[u8; 16]>::try_from(t.id.as_slice()).ok()?),
+                    index: tty.index,
+                };
+                self.events.push((at, tty.tty_ptr, Some(bound)));
+            }
+            Some(Body::Release(release)) => {
+                self.events.push((at, release.tty?.tty_ptr, None));
+            }
+            // A pinned event read after this marker can predate the marker.
+            Some(Body::Gap(g))
+                if matches!(g.reason.as_str(), UNCLEAN_GAP | COUNTED_CRASH | STORAGE_GAP) =>
+            {
+                self.replay.committed |= window.is_some_and(|window| g.crash_window == window);
+                self.events.clear();
+                self.complete = true;
+            }
+            Some(Body::Gap(g)) if g.reason == META_GAP => {
+                self.events.push((at, 0, None));
+            }
+            Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => {
+                self.replay.discard_committed |=
+                    window.is_some_and(|window| g.crash_window == window);
+            }
+            _ => {}
+        }
+        Some(())
+    }
+}
+
 fn replay(
     host: &Path,
     boot_id: &str,
@@ -1726,9 +1847,8 @@ fn replay(
     window: Option<&[u8; 16]>,
     map_id: Option<u32>,
 ) -> Option<Replay> {
-    let mut replay = Replay::default();
     let Ok(entries) = fs::read_dir(host) else {
-        return Some(replay);
+        return Some(Replay::default());
     };
     let mut segments = Vec::new();
     for entry in entries {
@@ -1740,56 +1860,56 @@ fn replay(
     // Read the physical stream in order to find the last crash boundary.
     // Within that run, events are ordered by their kernel stamps.
     segments.sort();
-    // (when, tty, bound or released); tty 0 with a release: all of them.
-    let mut events: Vec<(u64, u64, Option<Known>)> = Vec::new();
-    let mut complete = true;
-    for path in segments {
-        let Ok(reader) = ttx_log::Reader::open(&path) else {
-            complete = false;
+    let mut state = Replaying {
+        replay: Replay::default(),
+        events: Vec::new(),
+        complete: true,
+        boot_id,
+        window,
+        map_id,
+    };
+    // Every segment but the newest is finished: none is written again once the next is
+    // made. Nearly all a host log holds a replay passes over, so what it reads of a
+    // finished segment is kept beside it, and a later start reads that and not the segment.
+    let newest = segments.len().saturating_sub(1);
+    for (n, path) in segments.iter().enumerate() {
+        if n != newest
+            && let Some(frames) = bound_frames(path)
+        {
+            for frame in frames {
+                state.frame(frame)?;
+            }
+            continue;
+        }
+        let Ok(mut reader) = ttx_log::Reader::open(path) else {
+            state.complete = false;
             continue;
         };
-        for payload in reader {
-            let Some(frame) = payload.ok().and_then(|p| ttx_frame::decode(&p).ok()) else {
-                complete = false;
+        let (mut kept, mut whole) = (Vec::new(), true);
+        for payload in reader.by_ref() {
+            let Some((frame, payload)) = payload
+                .ok()
+                .and_then(|p| Some((ttx_frame::decode(&p).ok()?, p)))
+            else {
+                state.complete = false;
+                whole = false;
                 break;
             };
-            let at = frame.time?.mono_ns;
-            if let Some(Body::Gap(gap)) = &frame.body
-                && map_id == Some(gap.kernel_byte_map)
-            {
-                replay.kernel_output = replay.kernel_output.max(gap.kernel_output_total);
+            if binds(&frame) {
+                kept.push(payload);
             }
-            match frame.body {
-                Some(Body::Terminal(t)) if t.boot_id == boot_id => {
-                    let tty = t.tty?;
-                    let bound = Known {
-                        id: Id::from_bytes(<[u8; 16]>::try_from(t.id.as_slice()).ok()?),
-                        index: tty.index,
-                    };
-                    events.push((at, tty.tty_ptr, Some(bound)));
-                }
-                Some(Body::Release(release)) => {
-                    events.push((at, release.tty?.tty_ptr, None));
-                }
-                // A pinned event read after this marker can predate the marker.
-                Some(Body::Gap(g))
-                    if matches!(g.reason.as_str(), UNCLEAN_GAP | COUNTED_CRASH | STORAGE_GAP) =>
-                {
-                    replay.committed |= window.is_some_and(|window| g.crash_window == window);
-                    events.clear();
-                    complete = true;
-                }
-                Some(Body::Gap(g)) if g.reason == META_GAP => {
-                    events.push((at, 0, None));
-                }
-                Some(Body::Gap(g)) if g.reason == ttx_frame::OUTPUT_DISCARD_REASON => {
-                    replay.discard_committed |=
-                        window.is_some_and(|window| g.crash_window == window);
-                }
-                _ => {}
-            }
+            state.frame(frame)?;
+        }
+        if n != newest && whole && fs::metadata(path).is_ok_and(|m| m.len() == reader.offset()) {
+            keep_bound_frames(path, reader.stream(), reader.offset(), &kept);
         }
     }
+    let Replaying {
+        mut replay,
+        mut events,
+        complete,
+        ..
+    } = state;
     if require_complete && !complete {
         return None;
     }
@@ -3891,5 +4011,158 @@ mod tests {
         store.sync().expect("sync");
         drop(store);
         assert_eq!(opened(root.path()).bindings(), 0);
+    }
+
+    #[test]
+    fn a_replay_reads_the_same_from_the_frames_kept_beside_finished_segments() {
+        let host = tempfile::tempdir().expect("tempdir");
+        let window = [7u8; 16];
+        let at = |mono_ns| {
+            Some(v1::Time {
+                mono_ns,
+                ..Default::default()
+            })
+        };
+        let tty = |tty_ptr, index| Some(v1::TtyRef { tty_ptr, index });
+        let terminal = |mono_ns, boot: &str, id: u128, ptr| v1::Frame {
+            time: at(mono_ns),
+            body: Some(Body::Terminal(v1::Terminal {
+                id: Id::from_u128(id).to_bytes().to_vec(),
+                boot_id: boot.into(),
+                tty: tty(ptr, 3),
+                ..Default::default()
+            })),
+        };
+        let release = |mono_ns, ptr| v1::Frame {
+            time: at(mono_ns),
+            body: Some(Body::Release(v1::Release { tty: tty(ptr, 3) })),
+        };
+        let gap = |mono_ns, reason: &str, crash_window: &[u8]| v1::Frame {
+            time: at(mono_ns),
+            body: Some(Body::Gap(v1::Gap {
+                reason: reason.into(),
+                crash_window: crash_window.to_vec(),
+                kernel_byte_map: 5,
+                kernel_output_total: mono_ns,
+                ..Default::default()
+            })),
+        };
+        let passed_over = |mono_ns| v1::Frame {
+            time: at(mono_ns),
+            body: Some(Body::Exit(v1::Exit::default())),
+        };
+        let segment = |n: u128, frames: &[v1::Frame]| {
+            let id = Id::from_u128(n);
+            let path = host.path().join(format!("{id}.seg"));
+            let mut w = ttx_log::Writer::create(&path, id).expect("segment");
+            for frame in frames {
+                w.append(&ttx_frame::encode(frame)).expect("append");
+            }
+            w.sync().expect("sync");
+            path
+        };
+        // Bound before a crash boundary, which forgets it; then bound, released, bound
+        // out of order by their stamps, with a meta gap and another boot's terminal between.
+        let first = segment(
+            1,
+            &[
+                terminal(10, "boot", 1, 0xa),
+                passed_over(11),
+                gap(12, UNCLEAN_GAP, &window),
+                terminal(30, "boot", 2, 0xb),
+                passed_over(31),
+            ],
+        );
+        let second = segment(
+            2,
+            &[
+                release(25, 0xb),
+                terminal(40, "other boot", 3, 0xc),
+                gap(41, ttx_frame::OUTPUT_DISCARD_REASON, &window),
+                terminal(50, "boot", 4, 0xd),
+                gap(45, META_GAP, &[]),
+                passed_over(60),
+            ],
+        );
+        segment(3, &[terminal(70, "boot", 5, 0xe), passed_over(71)]);
+        let read = |window: Option<&[u8; 16]>, map_id| {
+            let r = replay(host.path(), "boot", true, window, map_id).expect("replay");
+            let mut bound: Vec<_> = r.bindings.into_iter().collect();
+            bound.sort_by_key(|(ptr, _)| *ptr);
+            (bound, r.committed, r.discard_committed, r.kernel_output)
+        };
+        let sidecar = |segment: &Path| segment.with_extension("bind");
+        assert!(!sidecar(&first).exists());
+        let cold = [read(None, None), read(Some(&window), Some(5))];
+        assert_eq!(
+            cold[0].0,
+            [0xd, 0xe].map(|ptr: u64| {
+                let id = if ptr == 0xd { 4 } else { 5 };
+                (
+                    ptr,
+                    Known {
+                        id: Id::from_u128(id),
+                        index: 3,
+                    },
+                )
+            })
+        );
+        assert_eq!((cold[1].1, cold[1].2, cold[1].3), (true, true, 45));
+        // The finished segments now have their frames beside them; the newest never does.
+        assert!(sidecar(&first).is_file() && sidecar(&second).is_file());
+        assert!(
+            !host
+                .path()
+                .join(format!("{}.bind", Id::from_u128(3)))
+                .exists()
+        );
+        let warm = || [read(None, None), read(Some(&window), Some(5))];
+        // Read from them: the segments themselves may be unreadable now.
+        let whole = fs::read(&first).expect("first");
+        let mut torn = whole.clone();
+        let last = torn.len() - 1;
+        torn[last] ^= 0xff;
+        fs::write(&first, &torn).expect("damage the segment, its length kept");
+        assert_eq!(warm(), cold, "the sidecar is read, not the segment");
+        fs::write(&first, &whole).expect("restore");
+        // A sidecar that cannot be trusted is no sidecar: damaged, cut at a frame, made
+        // from a segment of another length, or by another version.
+        let kept = fs::read(sidecar(&first)).expect("sidecar");
+        let mut damaged = kept.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xff;
+        fs::write(sidecar(&first), &damaged).expect("damage");
+        assert_eq!(warm(), cold, "damaged");
+        // Sound in itself, but not to be trusted: fewer frames than it says, made from a
+        // segment of another length, or by another version. Each would bind nothing.
+        let forged = |version: u32, len: u64, count: u64| {
+            fs::remove_file(sidecar(&first)).expect("drop");
+            let mut w = ttx_log::Writer::create(&sidecar(&first), Id::from_u128(1)).expect("new");
+            let mut header = version.to_le_bytes().to_vec();
+            header.extend_from_slice(&len.to_le_bytes());
+            header.extend_from_slice(&count.to_le_bytes());
+            w.append(&header).expect("header");
+            w.sync().expect("sync");
+        };
+        let len = whole.len() as u64;
+        forged(BIND_VERSION, len, 3);
+        assert_eq!(warm(), cold, "cut short");
+        forged(BIND_VERSION, len + 1, 0);
+        assert_eq!(warm(), cold, "another length");
+        forged(BIND_VERSION + 1, len, 0);
+        assert_eq!(warm(), cold, "another version");
+        // Each was made again from its segment.
+        assert_eq!(fs::read(sidecar(&first)).expect("made again"), kept);
+        // With nowhere to write one, the answer is the same.
+        fs::remove_file(sidecar(&second)).expect("drop");
+        let mode = fs::metadata(host.path()).expect("mode").permissions();
+        fs::set_permissions(
+            host.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o555),
+        )
+        .expect("read-only");
+        let read_only = warm();
+        fs::set_permissions(host.path(), mode).expect("writable");
+        assert_eq!(read_only, cold, "nowhere to keep one");
     }
 }
