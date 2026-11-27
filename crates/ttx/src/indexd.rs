@@ -499,6 +499,7 @@ fn one(
             // `<cid>-<slot>.expired`, not a segment's `<uuid>.expired` (nor, in a directory
             // not yet renamed, its old spelling's).
             let is_output = name.ends_with(".out")
+                || name == ttx_log::piped::ENDS
                 || name.strip_suffix(".expired").is_some_and(|stem| {
                     ttx_log::segment_id(path).is_none() && Id::from_legacy(stem).is_none()
                 });

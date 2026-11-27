@@ -15,9 +15,18 @@
 //! record is still being written, or its writer stopped (a torn record ends it).
 //!
 //! When retention takes a file past its user's cap, an `.expired` marker replaces it.
+//!
+//! A destination that ended with no bytes kept has no file (most write nothing, and a file
+//! each was two thirds of the store's files): its end record is one line of the run's
+//! [`ENDS`] file, so "wrote nothing" still reads apart from "not followed". A line is
+//!
+//! ```text
+//! cid u64 | ts_unix_ns u64 | offset u64 | kind u8 | slot u8 | 0 0 0 0 0 0
+//! ```
 
+use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// The extension of a destination's file.
@@ -199,13 +208,86 @@ pub enum Found {
     None,
 }
 
-/// Find a command's destination in its run.
+/// Find a command's destination in its run: its file, or its line among the run's ends.
 pub fn find(run: &Path, cid: u64, slot: u8) -> Found {
+    match find_file(run, cid, slot) {
+        Found::None => Ends::read(run).found(cid, slot),
+        found => found,
+    }
+}
+
+/// A destination's own file, or its expiry marker.
+fn find_file(run: &Path, cid: u64, slot: u8) -> Found {
     let file = path(run, cid, slot);
     match read(&file) {
         Ok(piped) => Found::Piped(piped),
         Err(_) if crate::tombstone::expired_marker(&file).exists() => Found::Expired,
         Err(_) => Found::None,
+    }
+}
+
+/// The file of a run holding the ends of its destinations that kept no bytes.
+pub const ENDS: &str = "ends";
+/// Bytes of a line of it.
+const END_LINE: usize = 32;
+
+/// A run's [`ENDS`] file as read: the end record of each destination that has no file of
+/// its own. Read once by a reader that looks up many of a run's destinations.
+#[derive(Debug, Default)]
+pub struct Ends(HashMap<(u64, u8), Record>);
+
+impl Ends {
+    /// Read a run's ends: every whole line, the first for a destination standing. A run
+    /// with none, or whose file cannot be read, has no ends.
+    pub fn read(run: &Path) -> Ends {
+        let bytes = fs::read(run.join(ENDS)).unwrap_or_default();
+        let mut ends = HashMap::new();
+        for line in bytes.as_chunks::<END_LINE>().0 {
+            let word = |at: usize| u64::from_le_bytes(line[at..at + 8].try_into().expect("8"));
+            let Some(kind) = Kind::from_u8(line[24]).filter(|k| k.ends()) else {
+                continue;
+            };
+            ends.entry((word(0), line[25])).or_insert(Record {
+                ts_unix_ns: word(8),
+                offset: word(16),
+                kind,
+                data: Vec::new(),
+            });
+        }
+        Ends(ends)
+    }
+
+    /// Add the end of a destination that kept nothing to a run's ends, in one append.
+    pub fn append(run: &Path, cid: u64, slot: u8, end: &Record) -> io::Result<()> {
+        let mut line = [0u8; END_LINE];
+        line[..8].copy_from_slice(&cid.to_le_bytes());
+        line[8..16].copy_from_slice(&end.ts_unix_ns.to_le_bytes());
+        line[16..24].copy_from_slice(&end.offset.to_le_bytes());
+        line[24] = end.kind as u8;
+        line[25] = slot;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run.join(ENDS))?
+            .write_all(&line)
+    }
+
+    /// A destination with no file of its own: ended with nothing kept, or not known here.
+    pub fn found(&self, cid: u64, slot: u8) -> Found {
+        self.0.get(&(cid, slot)).map_or(Found::None, |end| {
+            Found::Piped(Piped {
+                records: Vec::new(),
+                end: Some(end.clone()),
+            })
+        })
+    }
+
+    /// Find a command's destination in the run these ends were read from, as [`find`] does.
+    pub fn find(&self, run: &Path, cid: u64, slot: u8) -> Found {
+        match find_file(run, cid, slot) {
+            Found::None => self.found(cid, slot),
+            found => found,
+        }
     }
 }
 
@@ -272,5 +354,40 @@ mod tests {
         )
         .expect("mark");
         assert_eq!(find(run.path(), 6, 1), Found::Expired);
+    }
+
+    #[test]
+    fn a_destination_that_wrote_nothing_is_found_ended_without_a_file() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let end = |offset, kind| Record {
+            ts_unix_ns: 9,
+            offset,
+            kind,
+            data: Vec::new(),
+        };
+        Ends::append(run.path(), 5, 0, &end(0, Kind::End)).expect("append");
+        Ends::append(run.path(), 5, 1, &end(40, Kind::Cut)).expect("append");
+        // A torn line at the end is left off.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(run.path().join(ENDS))
+            .and_then(|mut f| f.write_all(&[7; END_LINE - 1]))
+            .expect("tear");
+        let Found::Piped(nothing) = find(run.path(), 5, 0) else {
+            panic!("an ended destination reads as kept, with no bytes");
+        };
+        assert_eq!((nothing.kept(), nothing.seen()), (0, Some(0)));
+        assert_eq!(nothing.end, Some(end(0, Kind::End)));
+        // Bytes seen and none kept are still said, and a cut is still a cut.
+        let Found::Piped(lost) = find(run.path(), 5, 1) else {
+            panic!("found");
+        };
+        assert_eq!(lost.text(|n| format!("[{n}]").into_bytes()), b"[40]");
+        assert_eq!(lost.end.map(|e| e.kind), Some(Kind::Cut));
+        // Not followed is still told apart, and a file of its own comes first.
+        assert_eq!(find(run.path(), 6, 0), Found::None);
+        fs::write(path(run.path(), 5, 0), data(0, b"x").encode()).expect("write");
+        let ends = Ends::read(run.path());
+        assert!(matches!(ends.find(run.path(), 5, 0), Found::Piped(p) if p.kept() == 1));
     }
 }

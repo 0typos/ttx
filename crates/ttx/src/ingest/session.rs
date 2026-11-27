@@ -363,6 +363,8 @@ impl Session {
             !hidden.hides_command(w.cid) && !hidden.hides((Id::from_bytes(w.from.0), w.from.1))
         });
         let (chunks, sizes) = (&mut self.chunks, &mut self.sizes);
+        // Read once for every command waiting: most ended with nothing kept, and are there.
+        let ends = piped::Ends::read(dir);
         self.piped.retain_mut(|command| {
             let still_waiting = now.saturating_sub(command.start_ns) < PIPED_WAIT_NS;
             let bytes = &mut command.bytes;
@@ -374,7 +376,7 @@ impl Session {
                     *bytes = None;
                     return false;
                 }
-                let output = match piped::find(dir, command.cid, slot) {
+                let output = match ends.find(dir, command.cid, slot) {
                     Found::Piped(output) => output,
                     Found::Expired => {
                         *bytes = None;
@@ -1266,6 +1268,36 @@ mod tests {
             "one that never finished is not known"
         );
         assert_eq!(seen.last_unix_ns, start_ns + 2);
+    }
+
+    #[test]
+    fn a_command_whose_ends_alone_are_kept_is_known_to_have_written_nothing() {
+        use ttx_log::piped::{Ends, Kind, Record};
+
+        let run = tempfile::tempdir().expect("run directory");
+        let id = Id::from_u128(1).to_string();
+        let mut session = Session::keyed(&format!("runs/{id}"), &id).expect("run session");
+        session.piped = vec![Waiting {
+            cid: 5,
+            from: (Id::from_u128(2).to_bytes(), 48),
+            start_ns: 100,
+            slots: vec![0, 1],
+            bytes: Some(0),
+        }];
+        let end = Record {
+            ts_unix_ns: 101,
+            offset: 0,
+            kind: Kind::End,
+            data: Vec::new(),
+        };
+        Ends::append(run.path(), 5, 0, &end).expect("end");
+        session.piped_at(run.path(), 102);
+        assert_eq!(session.piped[0].slots, [1], "its error has not ended");
+        Ends::append(run.path(), 5, 1, &end).expect("end");
+        session.piped_at(run.path(), 103);
+        assert!(session.piped.is_empty());
+        assert_eq!(session.sizes.piped.get(&5), Some(&0), "wrote nothing");
+        assert!(session.final_chunks().is_empty(), "and nothing to search");
     }
 
     #[test]

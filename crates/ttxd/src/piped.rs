@@ -1,6 +1,6 @@
 //! What recorded commands write (decision 33): the kernel's chunks of each command's
 //! standard output and error, kept per destination as its head and its tail in a file of
-//! the command's run (`ttx_log::piped`).
+//! the command's run (`ttx_log::piped`); one that kept nothing is a line of the run's ends.
 //!
 //! The head is written as it comes; the tail is held here until the command ends, then
 //! written. A destination that is a regular file on a local filesystem is held by name from
@@ -453,10 +453,29 @@ impl Piped {
                 }])
                 .collect(),
         };
-        if write(&mut dest, dir, cid, slot, &records).is_err() {
+        // Nothing kept: its end is a line among its run's ends, not a file of its own.
+        let wrote = match &records[..] {
+            [end] if dest.out.is_none() => end_alone(dir, cid, slot, end),
+            _ => write(&mut dest, dir, cid, slot, &records),
+        };
+        if wrote.is_err() {
             self.failed += 1;
         }
     }
+}
+
+/// Note the end of a destination that kept nothing in its run's ends. As [`write`], not
+/// into a run that was deleted.
+fn end_alone(dir: &std::path::Path, cid: u64, slot: u8, end: &Record) -> io::Result<()> {
+    if tombstone::is_tombstoned(dir) || !dir.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    piped::Ends::append(dir, cid, slot, end)?;
+    if tombstone::is_tombstoned(dir) {
+        let _ = fs::remove_file(dir.join(piped::ENDS));
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(())
 }
 
 /// Append `records` to a destination's file, made on the first write. Nothing is written
@@ -668,5 +687,29 @@ mod tests {
         let p = kept(other.path(), 6, 0);
         assert_eq!(p.end.map(|e| e.kind), Some(Kind::Cut));
         assert!(piped.cmds.is_empty());
+    }
+
+    #[test]
+    fn a_destination_that_wrote_nothing_leaves_its_end_and_no_file() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(64);
+        let both = [
+            stdio(1, v1::stdio::Kind::Pipe),
+            stdio(2, v1::stdio::Kind::Pipe),
+        ];
+        piped.follow(5, (50, own()), run.path().into(), &both, [None, None]);
+        piped.data(1, 5, 1, 0, b"oops");
+        piped.end(2, 5, 0, 0);
+        piped.end(2, 5, 1, 4);
+        assert!(!piped::path(run.path(), 5, 0).exists());
+        let nothing = kept(run.path(), 5, 0);
+        assert_eq!((nothing.kept(), nothing.seen()), (0, Some(0)));
+        assert_eq!(kept(run.path(), 5, 1).kept(), 4);
+        // Nor into a deleted run.
+        let gone = tempfile::tempdir().expect("tempdir");
+        piped.follow(6, (60, own()), gone.path().into(), &both[..1], [None, None]);
+        tombstone::bury(gone.path(), "deleted\n").expect("bury");
+        piped.end(2, 6, 0, 0);
+        assert!(!gone.path().join(piped::ENDS).exists());
     }
 }
