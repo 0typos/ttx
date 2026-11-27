@@ -12,7 +12,8 @@
 //! little-endian, `len` the bytes after the checksum, which covers them. It is appended to
 //! by the daemon alone, never from the capture path, and a batch is one flush. A reader
 //! stops at the first record that is torn or does not check, and a writer cuts that tail
-//! off before it appends. The file may be rewritten whole ([`rewrite`]): a reader holds it
+//! off before it appends; more than a torn record's worth of it is damage inside the file,
+//! which a writer refuses rather than cut. The file may be rewritten whole ([`rewrite`]): a reader holds it
 //! open, so it tells a new file from the old by its inode and reads it afresh.
 //!
 //! [`tombstone::is_tombstoned`](crate::tombstone::is_tombstoned) reads this ledger as well
@@ -22,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,8 @@ pub const LEDGER: &str = "removals";
 const FIXED: usize = 8 + 24;
 /// The longest name a record may carry: past it the record is taken as damage.
 const NAME_MAX: usize = 255;
+/// The longest record: a torn tail is shorter.
+const RECORD_MAX: usize = FIXED + NAME_MAX;
 
 /// How much of a recording, or of one command, a removal took (POSITIONS P21): a ladder,
 /// each level taking what the ones before it take.
@@ -57,23 +60,6 @@ impl Level {
         [Level::Output, Level::Input, Level::Command, Level::All]
             .into_iter()
             .find(|l| *l as u8 == b)
-    }
-
-    /// The level as it is written and typed.
-    pub fn name(self) -> &'static str {
-        match self {
-            Level::Output => "output",
-            Level::Input => "input",
-            Level::Command => "command",
-            Level::All => "all",
-        }
-    }
-
-    /// The level a name means.
-    pub fn parse(name: &str) -> Option<Level> {
-        [Level::Output, Level::Input, Level::Command, Level::All]
-            .into_iter()
-            .find(|l| l.name() == name)
     }
 }
 
@@ -167,8 +153,9 @@ struct Ledger {
     valid: u64,
     /// Recordings removed whole.
     gone: HashSet<String>,
-    /// Commands of runs whose output, or more, was removed.
-    commands: HashSet<(String, u64)>,
+    /// More follows what was read than one torn record, and it is not an unwritten
+    /// stretch of zeros: a bad record inside the file, with whole ones perhaps after it.
+    damaged: bool,
 }
 
 impl Ledger {
@@ -187,6 +174,8 @@ impl Ledger {
             ..Ledger::default()
         };
         ledger.take(&bytes);
+        let rest = &bytes[ledger.valid as usize..];
+        ledger.damaged = rest.len() >= RECORD_MAX && rest.iter().any(|&b| b != 0);
         Ok(ledger)
     }
 
@@ -202,9 +191,19 @@ impl Ledger {
     fn note(&mut self, removal: Removal) {
         if removal.whole() {
             self.gone.insert(removal.name);
-        } else if removal.cid != 0 {
-            self.commands.insert((removal.name, removal.cid));
         }
+    }
+
+    /// Refuse to write after a bad record inside the file: cutting there would take the
+    /// whole records that follow it.
+    fn writable(&self) -> io::Result<()> {
+        if self.damaged {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a damaged record inside the ledger of removals: not cut, not appended to",
+            ));
+        }
+        Ok(())
     }
 
     /// Catch up with a ledger another process writes: its new records, or all of it where
@@ -275,92 +274,113 @@ pub fn removed(dir: &Path) -> bool {
     })
 }
 
-/// Whether the ledger says anything was removed from command `cid` of the run at `dir`.
-pub fn removed_from(dir: &Path, cid: u64) -> bool {
-    place(dir).is_some_and(|(parent, name)| {
-        with(parent, |ledger, _| {
-            ledger.commands.contains(&(name.to_owned(), cid))
-        })
-        .unwrap_or(false)
-    })
-}
-
 /// Make this process the ledgers' writer, reading each of `parents`' now: from here it
-/// answers from what it holds, and a ledger that cannot be read is an error, not silence.
+/// answers from what it holds, and a ledger that cannot be read, or is damaged inside, is
+/// an error, not silence.
 pub fn writer(parents: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
+    let mut ledgers = LEDGERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ledgers = ledgers.get_or_insert_with(HashMap::new);
     for parent in parents {
-        with(&parent, |_, _| ())?;
+        let path = parent.join(LEDGER);
+        // Afresh, whatever an earlier look held: that look forgave what this must not.
+        let ledger = Ledger::load(&path)?;
+        ledger.writable()?;
+        ledgers.insert(path, ledger);
     }
     WRITER.store(true, Ordering::Relaxed);
     Ok(())
 }
 
+/// Open a store file to write, as the store's others are made: its owner's alone.
+fn create(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Append `removals` to the ledger of the directory `parent`, in one write. With `sync`
 /// they are on the disk when this returns; without, the caller flushes (a batch does, once,
-/// with the whole filesystem) before it removes what they name.
+/// with the whole filesystem) before it removes what they name. The flush is made with no
+/// lock held: a guard asked meanwhile, on the capture path too, does not wait for the disk.
 pub fn append(parent: &Path, removals: &[Removal], sync: bool) -> io::Result<()> {
-    with(parent, |ledger, path| {
+    if removals.iter().any(|r| r.name.len() > NAME_MAX) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a recording's name too long for the ledger",
+        ));
+    }
+    let (file, made) = with(parent, |ledger, path| {
         let made = !path.exists();
         // Opened to write here: what reading holds open is for reading.
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let file = create(path)?;
         let meta = file.metadata()?;
         let held = ledger.file.as_ref().map(|(_, dev, ino)| (*dev, *ino));
-        if !made && held != Some((meta.dev(), meta.ino())) {
+        if made {
+            // Nothing is there, whatever was: a ledger removed under its writer.
+            *ledger = Ledger::default();
+        } else if held != Some((meta.dev(), meta.ino())) {
             // Replaced since it was read: what it says now is what is appended to.
             *ledger = Ledger::load(path)?;
         }
-        ledger.file = Some((file, meta.dev(), meta.ino()));
-        let (file, ..) = ledger.file.as_ref().expect("set above");
+        ledger.writable()?;
         // A torn tail would hide everything written after it.
-        if file.metadata()?.len() != ledger.valid {
+        if meta.len() != ledger.valid {
             file.set_len(ledger.valid)?;
         }
         let bytes: Vec<u8> = removals.iter().flat_map(Removal::encode).collect();
         file.write_all_at(&bytes, ledger.valid)?;
-        if sync {
-            file.sync_all()?;
-            if made {
-                File::open(parent)?.sync_all()?;
-            }
-        }
         ledger.valid += bytes.len() as u64;
         for removal in removals {
             ledger.note(removal.clone());
         }
-        Ok(())
-    })?
+        let writing = file.try_clone()?;
+        ledger.file = Some((file, meta.dev(), meta.ino()));
+        Ok::<_, io::Error>((writing, made))
+    })??;
+    if sync {
+        file.sync_all()?;
+        if made {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite the ledger of `parent` whole, each removal as `edit` returns it. Dropping the
 /// removal of a whole recording makes its name read as never deleted: that is for a
-/// recording brought back on purpose, not for tidying.
+/// recording brought back on purpose, not for tidying. The caller holds whatever keeps
+/// appends away meanwhile (the deleter's lock): one made between the reading and the
+/// renaming would be lost. Only the renaming is done under the readers' lock.
 pub fn rewrite(parent: &Path, mut edit: impl FnMut(Removal) -> Option<Removal>) -> io::Result<()> {
+    let path = parent.join(LEDGER);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let kept: Vec<u8> = decode(&bytes)
+        .0
+        .into_iter()
+        .filter_map(&mut edit)
+        .flat_map(|removal| removal.encode())
+        .collect();
+    let tmp = parent.join(format!(".{LEDGER}.tmp"));
+    let file = create(&tmp)?;
+    file.set_len(0)?;
+    file.write_all_at(&kept, 0)?;
+    file.sync_all()?;
     with(parent, |ledger, path| {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let kept: Vec<u8> = decode(&bytes)
-            .0
-            .into_iter()
-            .filter_map(&mut edit)
-            .flat_map(|removal| removal.encode())
-            .collect();
-        let tmp = parent.join(format!(".{LEDGER}.tmp"));
-        let file = File::create(&tmp)?;
-        file.write_all_at(&kept, 0)?;
-        file.sync_all()?;
         fs::rename(&tmp, path)?;
-        File::open(parent)?.sync_all()?;
         *ledger = Ledger::load(path)?;
-        Ok(())
-    })?
+        Ok::<_, io::Error>(())
+    })??;
+    File::open(parent)?.sync_all()
 }
 
 #[cfg(test)]
@@ -384,7 +404,8 @@ mod tests {
         append(parent.path(), &[gone("a"), output.clone()], true).expect("append");
         assert!(removed(&dir("a")), "no directory was ever there");
         assert!(!removed(&dir("b")), "one command's output is not the run");
-        assert!(removed_from(&dir("b"), 5) && !removed_from(&dir("b"), 6));
+        let long = gone(&"n".repeat(NAME_MAX + 1));
+        assert!(append(parent.path(), &[long], true).is_err());
         let read = decode(&fs::read(parent.path().join(LEDGER)).expect("read")).0;
         assert_eq!(read, [gone("a"), output]);
     }
@@ -402,11 +423,40 @@ mod tests {
         append(parent.path(), &[gone("c")], true).expect("append");
         let read = decode(&fs::read(&path).expect("read")).0;
         assert_eq!(read, [gone("a"), gone("c")]);
-        // A record that does not check ends the reading too.
-        let mut flipped = gone("d").encode();
-        let last = flipped.len() - 1;
-        flipped[last] ^= 1;
-        assert_eq!(decode(&flipped), (Vec::new(), 0));
+        // A bad record inside, with whole ones after it, is not a tail to cut.
+        let inside = tempfile::tempdir().expect("tempdir");
+        let mut bytes = gone("a").encode();
+        bytes.extend(vec![0xAA; RECORD_MAX]);
+        bytes.extend(gone("b").encode());
+        fs::write(inside.path().join(LEDGER), &bytes).expect("write");
+        assert!(removed(&inside.path().join("a")));
+        assert!(append(inside.path(), &[gone("c")], true).is_err());
+        assert_eq!(fs::read(inside.path().join(LEDGER)).expect("read"), bytes);
+        assert!(writer([inside.path().to_owned()]).is_err());
+    }
+
+    #[test]
+    fn no_damage_to_a_ledger_reads_as_a_removal_it_did_not_hold() {
+        let whole: Vec<u8> = [gone("a"), gone("bb"), gone("ccc")]
+            .iter()
+            .flat_map(Removal::encode)
+            .collect();
+        let all = decode(&whole).0;
+        for cut in 0..whole.len() {
+            let (read, valid) = decode(&whole[..cut]);
+            assert!(valid <= cut && all.starts_with(&read));
+        }
+        for at in 0..whole.len() {
+            for bit in 0..8 {
+                let mut flipped = whole.clone();
+                flipped[at] ^= 1 << bit;
+                let (read, _) = decode(&flipped);
+                assert!(
+                    read.iter().zip(&all).all(|(got, was)| got == was) && read.len() < all.len(),
+                    "a flipped bit ends the reading where it is"
+                );
+            }
+        }
     }
 
     #[test]
@@ -416,10 +466,12 @@ mod tests {
         let dir = |name: &str| parent.path().join(name);
         fs::write(&path, gone("a").encode()).expect("write");
         assert!(removed(&dir("a")) && !removed(&dir("b")));
-        // Another process appends: only the tail is new.
-        let mut all = fs::read(&path).expect("read");
-        all.extend(gone("b").encode());
-        fs::write(&path, &all).expect("append");
+        // Another process appends to the same file: only the tail is new.
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| io::Write::write_all(&mut f, &gone("b").encode()))
+            .expect("append");
         assert!(removed(&dir("b")));
         // And replaces the file: a new inode, read afresh, the old one still held open.
         let other = parent.path().join("other");

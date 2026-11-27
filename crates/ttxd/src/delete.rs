@@ -234,7 +234,10 @@ impl Deleter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut removed = Vec::new();
-        let proxy = if tombstone::is_tombstoned(dir) {
+        // By the tombstone itself, which holds the proxy's line: a ledger line whose
+        // tombstone a crash lost (a batch flushes them together, in no order) is deleted
+        // again from the start, proxy and all.
+        let proxy = if dir.join(tombstone::TOMBSTONE).exists() {
             // Deleted before: finish it, and look again for its pty's
             // recording (it may have ended, or been recorded, since).
             finish_or_defer(dir, deferred.as_deref_mut())?;
@@ -357,16 +360,18 @@ impl Deleter {
         };
         tombstone::mark(dir, &format!("deleted by uid {by} at {now_ns}\n{proxy}"))
             .map_err(failed)?;
+        if deferred.is_none() {
+            // The note and its name first: a ledger line on the disk without them would
+            // have the next start empty the directory with the proxy's line unread.
+            fs::File::open(dir.join(tombstone::TOMBSTONE))
+                .and_then(|note| note.sync_all())
+                .and_then(|()| fs::File::open(dir)?.sync_all())
+                .map_err(failed)?;
+        }
         let removal = Removal::recording(name, by, now_ns);
         removals::append(parent, &[removal], deferred.is_none()).map_err(failed)?;
         match deferred {
-            None => {
-                // The note itself, which the look for a proxy's pty reads back.
-                fs::File::open(dir.join(tombstone::TOMBSTONE))
-                    .and_then(|note| note.sync_all())
-                    .map_err(failed)?;
-                tombstone::finish(dir).map_err(failed)?;
-            }
+            None => tombstone::finish(dir).map_err(failed)?,
             Some(later) => later.push(dir.to_owned()),
         }
         let Ok(rel) = dir.strip_prefix(&self.data) else {
@@ -471,46 +476,50 @@ pub(crate) fn owners_from(seg: &Path, offset: u64) -> (Vec<(String, ttx_frame::v
 }
 
 /// The directories of `data` that hold recordings, each with a ledger of removals of its
-/// own: the daemon reads them all as it starts, as their one writer.
-pub fn ledger_parents(data: &Path) -> Vec<PathBuf> {
-    let users = |kind: &str| {
+/// own: the daemon reads them all as it starts, as their one writer. A kind's directory
+/// not made yet holds none; one that cannot be listed is an error, not an empty answer.
+pub fn ledger_parents(data: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut parents = vec![data.join("terminals")];
+    for kind in ["runs", "owned"] {
+        let users = match fs::read_dir(data.join(kind)) {
+            Ok(users) => users,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for user in users {
+            let path = user?.path();
+            if path.is_dir() {
+                parents.push(path);
+            }
+        }
+    }
+    Ok(parents)
+}
+
+/// Finish deletions a crash interrupted: a run or an observed recording by its tombstone
+/// or its ledger line, a managed one by its tombstone alone, whose proxy line a deletion
+/// begun again still has to read.
+pub fn finish_all(data: &Path) {
+    let within = |kind: &str| {
         fs::read_dir(data.join(kind))
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
     };
-    std::iter::once(data.join("terminals"))
-        .chain(users("runs"))
-        .chain(users("owned"))
-        .collect()
-}
-
-/// Finish deletions a crash interrupted.
-pub fn finish_all(data: &Path) {
-    let dirs = fs::read_dir(data.join("owned"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .chain(
-            fs::read_dir(data.join("runs"))
-                .into_iter()
-                .flatten()
-                .flatten(),
-        )
-        .flat_map(|u| fs::read_dir(u.path()).into_iter().flatten().flatten())
-        .chain(
-            fs::read_dir(data.join("terminals"))
-                .into_iter()
-                .flatten()
-                .flatten(),
-        )
-        .map(|e| e.path());
-    for d in dirs {
-        if tombstone::is_tombstoned(&d)
-            && let Err(e) = tombstone::finish(&d)
-        {
+    let recordings = |users: Vec<PathBuf>| {
+        users
+            .into_iter()
+            .flat_map(|u| fs::read_dir(u).into_iter().flatten().flatten())
+            .map(|e| e.path())
+    };
+    let owned =
+        recordings(within("owned").collect()).filter(|d| d.join(tombstone::TOMBSTONE).exists());
+    let others = recordings(within("runs").collect())
+        .chain(within("terminals"))
+        .filter(|d| d.is_dir() && tombstone::is_tombstoned(d));
+    for d in owned.chain(others) {
+        if let Err(e) = tombstone::finish(&d) {
             eprintln!("ttxd: finish deleting {}: {e}", d.display());
         }
     }
@@ -641,6 +650,19 @@ mod tests {
         fs::write(dir.join("b.seg"), b"left over").expect("write");
         assert_eq!(d.delete(&id, None, 0, 8, &|_| false), Ok(vec![id.clone()]));
         assert!(!dir.join("b.seg").exists());
+        // A ledger line whose tombstone a crash lost: the start leaves the spool, which
+        // names its proxy, and the deletion begun again notes that proxy.
+        let lost = recording(data.path(), 1000, u32::MAX - 1);
+        let dir = crate::owned::store_dir(data.path(), 1000).join(&lost);
+        let line = Removal::recording(&lost, 1000, 9);
+        removals::append(dir.parent().expect("parent"), &[line], true).expect("ledger");
+        finish_all(data.path());
+        assert!(dir.join("a.seg").exists());
+        assert_eq!(
+            d.delete(&lost, Some(1000), 1000, 9, &|_| false),
+            Ok(vec![lost.clone()])
+        );
+        assert!(proxy_noted(&dir).is_some() && !dir.join("a.seg").exists());
     }
 
     #[test]
@@ -844,11 +866,15 @@ mod tests {
             removals::decode(&ledger).0,
             [Removal::recording(&theirs, 0, 3)]
         );
-        // A crash between the tombstone and the removal is finished at the next start.
+        // A crash between the tombstone and the removal is finished at the next start; and
+        // one that kept the ledger's line and lost the tombstone.
         let (_, crashed, _) = run(1000);
         fs::write(crashed.join(tombstone::TOMBSTONE), b"deleted\n").expect("tombstone");
+        let (lost, noted, _) = run(1000);
+        let line = Removal::recording(&lost, 1000, 4);
+        removals::append(noted.parent().expect("parent"), &[line], true).expect("ledger");
         finish_all(data.path());
-        assert!(!crashed.join("a.seg").exists());
+        assert!(!crashed.join("a.seg").exists() && !noted.join("a.seg").exists());
     }
 
     #[test]

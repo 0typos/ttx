@@ -196,7 +196,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     }
     // Read whole before anything asks what is deleted: an unreadable ledger must stop the
     // start, not answer that nothing was.
-    ttx_log::removals::writer(delete::ledger_parents(&data_dir))
+    delete::ledger_parents(&data_dir)
+        .and_then(ttx_log::removals::writer)
         .context("read the ledgers of removals")?;
     delete::finish_all(&data_dir);
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
