@@ -87,21 +87,27 @@ pub fn mark(dir: &Path, note: &str) -> io::Result<()> {
 }
 
 /// Remove what a tombstoned directory still holds besides its tombstone, without waiting
-/// for the disk.
-pub fn clear(dir: &Path) -> io::Result<()> {
+/// for the disk. Whether anything was there to remove.
+pub fn clear(dir: &Path) -> io::Result<bool> {
+    let mut any = false;
     for e in fs::read_dir(dir)? {
         let e = e?;
         if e.file_name() != TOMBSTONE && e.file_type()?.is_file() {
             fs::remove_file(e.path())?;
+            any = true;
         }
     }
-    Ok(())
+    Ok(any)
 }
 
-/// Remove what a tombstoned directory still holds besides its tombstone.
+/// Remove what a tombstoned directory still holds besides its tombstone. The disk is
+/// waited for only where something went: a start that finishes every tombstone it finds
+/// must not flush each one that was finished long ago.
 pub fn finish(dir: &Path) -> io::Result<()> {
-    clear(dir)?;
-    File::open(dir)?.sync_all()
+    if clear(dir)? {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

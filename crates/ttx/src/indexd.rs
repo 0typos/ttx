@@ -273,6 +273,12 @@ impl Watch {
                     Some((dir, Kind::Parent)) if made && !name.is_empty() => {
                         dirs.insert(dir.join(std::ffi::OsStr::from_bytes(name)));
                     }
+                    // A deleted recording's directory going: the pass forgets it by its
+                    // ledger line, and need not visit every other for it.
+                    Some((dir, Kind::Parent))
+                        if ttx_log::tombstone::is_tombstoned(
+                            &dir.join(std::ffi::OsStr::from_bytes(name)),
+                        ) => {}
                     // The pass reads which terminals the new facts concern.
                     Some((_, Kind::Host)) => {}
                     _ => all = true,
@@ -301,6 +307,24 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
         dirs.extend(subdirs(&uid));
     }
     dirs
+}
+
+/// The runs and observed recordings deleted since `follower` last read their ledgers, as
+/// the directories they had: [`one`] forgets each. A managed recording keeps its
+/// directory and its tombstone, and is found there.
+fn removed(data: &Path, follower: &mut ttx_log::removals::Follower) -> Vec<PathBuf> {
+    let mut parents = subdirs(&data.join("runs"));
+    parents.push(data.join("terminals"));
+    parents
+        .iter()
+        .flat_map(|parent| {
+            follower
+                .news(parent)
+                .into_iter()
+                .filter(ttx_log::removals::Removal::whole)
+                .map(|removal| parent.join(removal.name))
+        })
+        .collect()
 }
 
 /// The stored byte count used to notice growth between full sweeps.
@@ -333,8 +357,10 @@ fn pass(
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>(),
     );
+    // Deleted since the last pass, whatever this one covers: nothing else names them.
+    let removed = removed(data, &mut host.removals);
     let (host, spoken) = host.read(&data.join("host"));
-    let dirs = match only {
+    let mut dirs = match only {
         Some(only) => {
             let mut dirs: Vec<PathBuf> = only.iter().cloned().collect();
             // A process fact concerns its terminal even when no byte followed.
@@ -348,6 +374,7 @@ fn pass(
         }
         None => recordings(data),
     };
+    dirs.extend(removed);
     let owed = db.with_extension("scrub-owed");
     if dirs.is_empty() {
         return finish_pass(open, idx, &owed, Instant::now());
@@ -1191,6 +1218,44 @@ mod tests {
         scrub_if_owed(&mut idx, &owed).expect("scrub");
         record(&mut idx).expect("revisit tombstone");
         assert!(!owed.exists());
+    }
+
+    #[test]
+    fn a_recording_deleted_with_no_directory_left_is_forgotten_by_its_ledger_line() {
+        use ttx_log::removals::{self, Removal};
+
+        let data = tempfile::tempdir().expect("tempdir");
+        let id = Id::now().to_string();
+        let terminals = data.path().join("terminals");
+        let recording = terminals.join(&id);
+        fs::create_dir_all(&recording).expect("recording");
+        segment(&recording, 1, "ledgerword");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        let mut open = HashMap::new();
+        let mut host = ingest::HostReader::default();
+        let mut scoped = |idx: &mut Index, open: &mut HashMap<PathBuf, Open>| {
+            // A pass that was told of no directory: the ledger alone names what went.
+            super::pass(
+                data.path(),
+                &db,
+                idx,
+                open,
+                &mut host,
+                Some(&HashSet::new()),
+            )
+        };
+        pass(data.path(), &db, &mut idx, &mut open).expect("initial pass");
+        assert!(hits(&idx, "ledgerword") > 0);
+        removals::append(&terminals, &[Removal::recording(&id, 7, 9)], true).expect("ledger");
+        fs::remove_dir_all(&recording).expect("no directory is kept");
+        scoped(&mut idx, &mut open).expect("pass");
+        assert_eq!(hits(&idx, "ledgerword"), 0);
+        assert_eq!(
+            idx.ingested(&id).unwrap().as_deref(),
+            Some(ttx_index::DELETED)
+        );
+        assert!(!text_dir(data.path(), &recording).unwrap().exists());
     }
 
     #[test]

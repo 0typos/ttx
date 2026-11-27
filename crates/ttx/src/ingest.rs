@@ -1644,6 +1644,9 @@ pub(crate) struct HostReader {
     /// release first).
     orphans: HashMap<u64, Vec<(u64, Fact)>>,
     boot_dir: Option<PathBuf>,
+    /// Where the ledgers of removals were read to: a deleted run or observed recording
+    /// has no directory to visit, and is forgotten by its ledger line.
+    pub(crate) removals: ttx_log::removals::Follower,
 }
 
 impl HostReader {

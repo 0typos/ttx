@@ -89,7 +89,7 @@ impl Removal {
     }
 
     /// Whether this removal took the whole recording: what a deletion guard asks.
-    fn whole(&self) -> bool {
+    pub fn whole(&self) -> bool {
         self.cid == 0 && self.level == Level::All
     }
 
@@ -293,6 +293,41 @@ pub fn writer(parents: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+/// A reader that takes each removal once, as an indexer does to forget what was removed:
+/// where it has read to in each ledger, and in which file. It holds no ledger open and
+/// shares nothing with the guards' reading.
+#[derive(Default)]
+pub struct Follower(HashMap<PathBuf, (u64, u64, u64)>);
+
+impl Follower {
+    /// The removals added to the ledger of `parent` since the last call; all of them at
+    /// the first, and again where the ledger was rewritten. A ledger that cannot be read
+    /// gives none, and is read from the same place next time.
+    pub fn news(&mut self, parent: &Path) -> Vec<Removal> {
+        let path = parent.join(LEDGER);
+        let Ok(file) = File::open(&path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Vec::new();
+        };
+        let at = match self.0.get(&path) {
+            Some(&(dev, ino, at)) if (dev, ino) == (meta.dev(), meta.ino()) && at <= meta.len() => {
+                at
+            }
+            _ => 0,
+        };
+        let mut tail = vec![0u8; (meta.len() - at) as usize];
+        if file.read_exact_at(&mut tail, at).is_err() {
+            return Vec::new();
+        }
+        let (removals, read) = decode(&tail);
+        self.0
+            .insert(path, (meta.dev(), meta.ino(), at + read as u64));
+        removals
+    }
+}
+
 /// Open a store file to write, as the store's others are made: its owner's alone.
 fn create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -482,5 +517,19 @@ mod tests {
         append(parent.path(), &[gone("d")], true).expect("append");
         rewrite(parent.path(), |r| (r.name != "c").then_some(r)).expect("rewrite");
         assert!(removed(&dir("d")) && !removed(&dir("c")));
+    }
+
+    #[test]
+    fn a_follower_is_given_each_removal_once_and_all_again_after_a_rewrite() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let mut follower = Follower::default();
+        assert!(follower.news(parent.path()).is_empty(), "no ledger yet");
+        append(parent.path(), &[gone("a"), gone("b")], true).expect("append");
+        assert_eq!(follower.news(parent.path()), [gone("a"), gone("b")]);
+        assert!(follower.news(parent.path()).is_empty());
+        append(parent.path(), &[gone("c")], true).expect("append");
+        assert_eq!(follower.news(parent.path()), [gone("c")]);
+        rewrite(parent.path(), |r| (r.name != "a").then_some(r)).expect("rewrite");
+        assert_eq!(follower.news(parent.path()), [gone("b"), gone("c")]);
     }
 }

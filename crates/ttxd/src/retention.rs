@@ -60,6 +60,9 @@ struct Pass {
     held: [u64; 3],
     /// Kept output held, which pipes count and the raw cap does not.
     output: u64,
+    /// Directories of runs and observed recordings that are deleted and still there: the
+    /// deleter's sweep takes a piece of them after the pass.
+    deleted: Vec<PathBuf>,
 }
 
 pub fn spawn(
@@ -105,6 +108,18 @@ pub fn spawn(
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
                         raw_held = Some(pass.held);
+                        // Under the lock deletions take, and never on the capture thread.
+                        if let Err(e) = crate::delete::sweep(
+                            &pass.deleted,
+                            crate::delete::SWEEP_MOST,
+                            crate::delete::SWEEP_WITHIN,
+                        ) {
+                            health.emit(
+                                "retention-failed",
+                                1,
+                                &format!("removing deleted recordings' directories failed: {e}"),
+                            );
+                        }
                     }
                     Err(e) => health.emit("retention-failed", 1, &format!("retention failed: {e}")),
                 }
@@ -524,6 +539,12 @@ fn subdirs(d: &Path) -> Vec<PathBuf> {
 
 /// The recording directories retention covers.
 fn recordings(data: &Path) -> Vec<PathBuf> {
+    covered(data).0
+}
+
+/// The recording directories retention covers, and the directories of runs and observed
+/// recordings that are deleted and still there, from the one walk.
+fn covered(data: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut out = subdirs(&data.join("terminals"));
     // Under `runs/` only a user's directory, by its number, holds runs.
     let users = subdirs(&data.join("runs")).into_iter().filter(|user| {
@@ -534,9 +555,10 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
     for uid in users {
         out.extend(subdirs(&uid));
     }
+    let (deleted, mut out): (Vec<PathBuf>, Vec<PathBuf>) =
+        out.into_iter().partition(|d| tombstone::is_tombstoned(d));
     out.extend(owned_recordings(data));
-    out.retain(|d| !tombstone::is_tombstoned(d));
-    out
+    (out, deleted)
 }
 
 /// The `ttx shell` recordings, `owned/<uid>/<id>`, not deleted.
@@ -563,7 +585,9 @@ fn evict(
     let mut candidates = Vec::new();
     let terminals = data.join("terminals");
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
-    for dir in recordings(data) {
+    let (dirs, deleted) = covered(data);
+    pass.deleted = deleted;
+    for dir in dirs {
         if dir.parent() != Some(terminals.as_path())
             && run_owner(&dir).is_none()
             && let Some(boot) = &boot

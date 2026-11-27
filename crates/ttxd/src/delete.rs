@@ -8,10 +8,20 @@
 //! records the daemon writes at release (never by the spool's claims
 //! alone); the terminal the proxy ran on is deleted by its own id.
 //! Observed recordings are deleted by the uid every owner record names.
+//!
+//! A managed recording's directory stays, with its tombstone: its id is the user's own
+//! naming, and a spool could bring it back. A run's and an observed recording's directory
+//! does not (POSITIONS P13): the line in the ledger of removals beside it is what says it
+//! was deleted, and [`sweep`] removes, a piece at a time, the tombstoned directories an
+//! older daemon kept and whatever a crash or a late writer leaves of a deleted one.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use ttx_frame::v1::frame::Body;
 use ttx_log::Reader;
@@ -48,8 +58,10 @@ impl Deleter {
         now_ns: u64,
         is_live: &dyn Fn(&str) -> bool,
     ) -> Result<Vec<String>, String> {
+        // A deleted one has no directory, and is still found: deleting it again is no error.
+        let there = |dir: &Path| dir.is_dir() || tombstone::is_tombstoned(dir);
         let observed = self.data.join("terminals").join(id);
-        if observed.is_dir() {
+        if there(&observed) {
             // Refused before the host is read, which a live one would waste.
             if is_live(id) {
                 return Err(format!("{id} is still open: delete it once it ends"));
@@ -71,7 +83,7 @@ impl Deleter {
         let run = users
             .iter()
             .map(|uid| self.data.join("runs").join(uid.to_string()).join(id))
-            .find(|dir| dir.is_dir());
+            .find(|dir| there(dir));
         if let Some(dir) = run {
             return self.delete_run(&dir, id, by, now_ns, None);
         }
@@ -134,7 +146,7 @@ impl Deleter {
             Kind::Run(uid) => self.data.join("runs").join(uid.to_string()).join(id),
             Kind::Owned(uid) => crate::owned::store_dir(&self.data, uid).join(id),
         };
-        if !dir.is_dir() {
+        if !dir.is_dir() && !tombstone::is_tombstoned(&dir) {
             return Err(missing());
         }
         match kind {
@@ -160,8 +172,10 @@ impl Deleter {
     /// Make the deferred deletions of `dirs` durable and complete: their tombstones are
     /// flushed with the whole filesystem at once, then their files removed (under the mirror
     /// lock, as retention works) and flushed the same way. The store is one filesystem.
-    /// A crash before the end leaves tombstones that [`finish_all`] completes at the next
-    /// start. Every directory is tried; the failures are said together.
+    /// A crash before the end leaves what [`finish_all`] completes at the next start (a
+    /// managed recording's tombstone) or [`sweep`] within minutes of it (a run's or an
+    /// observed recording's directory, which its ledger line already says is deleted).
+    /// Every directory is tried; the failures are said together.
     pub fn settle(&self, store: &fs::File, dirs: &[PathBuf]) -> Result<(), String> {
         if dirs.is_empty() {
             return Ok(());
@@ -176,7 +190,7 @@ impl Deleter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for dir in dirs {
-                if let Err(e) = tombstone::clear(dir) {
+                if let Err(e) = self.empty(dir) {
                     failed.push(format!("{}: {e}", dir.display()));
                 }
             }
@@ -208,7 +222,7 @@ impl Deleter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tombstone::is_tombstoned(dir) {
-            finish_or_defer(dir, deferred)?;
+            self.finish_or_defer(dir, deferred)?;
             return Ok(Vec::new());
         }
         self.bury(dir, (by, now_ns), "", deferred)?;
@@ -240,7 +254,7 @@ impl Deleter {
         let proxy = if dir.join(tombstone::TOMBSTONE).exists() {
             // Deleted before: finish it, and look again for its pty's
             // recording (it may have ended, or been recorded, since).
-            finish_or_defer(dir, deferred.as_deref_mut())?;
+            self.finish_or_defer(dir, deferred.as_deref_mut())?;
             removed.push(id.to_owned());
             proxy_noted(dir)
         } else {
@@ -320,7 +334,7 @@ impl Deleter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tombstone::is_tombstoned(dir) {
-            finish_or_defer(dir, deferred)?;
+            self.finish_or_defer(dir, deferred)?;
             return Ok(Vec::new());
         }
         if let Some(uid) = owner {
@@ -339,10 +353,62 @@ impl Deleter {
         Ok(vec![id.to_owned()])
     }
 
-    /// Tombstone a recording directory, deleted by `by` at `now_ns`, note its removal in
-    /// the ledger beside it, and remove its derived text (not left to the indexer, which
-    /// may not run; it forgets it from the root index). `proxy` is the tombstone's line
-    /// for a managed recording's proxy, which the ledger does not carry.
+    /// Whether a deleted recording's directory stays, holding its tombstone: a managed
+    /// one's, whose id the user named.
+    fn keeps_directory(&self, dir: &Path) -> bool {
+        dir.starts_with(self.data.join("owned"))
+    }
+
+    /// Take what a deleted recording still holds, without waiting for the disk: a managed
+    /// one's files, its tombstone staying; a run's or an observed one's whole directory.
+    /// One already gone is done.
+    fn empty(&self, dir: &Path) -> io::Result<()> {
+        let emptied = if self.keeps_directory(dir) {
+            tombstone::clear(dir).map(drop)
+        } else {
+            fs::remove_dir_all(dir)
+        };
+        match emptied {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`empty`](Deleter::empty) a deleted recording, and wait for the disk.
+    fn finish(&self, dir: &Path) -> io::Result<()> {
+        if self.keeps_directory(dir) {
+            return tombstone::finish(dir);
+        }
+        self.empty(dir)?;
+        match dir.parent() {
+            Some(parent) => fs::File::open(parent)?.sync_all(),
+            None => Ok(()),
+        }
+    }
+
+    /// Finish a recording deleted before, or, deferred, leave it for the batch's settle:
+    /// its removal may not be on disk yet, and its files must not go before it is.
+    fn finish_or_defer(
+        &self,
+        dir: &Path,
+        deferred: Option<&mut Vec<PathBuf>>,
+    ) -> Result<(), String> {
+        match deferred {
+            Some(later) => {
+                later.push(dir.to_owned());
+                Ok(())
+            }
+            None => self
+                .finish(dir)
+                .map_err(|e| format!("{}: {e}", dir.display())),
+        }
+    }
+
+    /// Delete a recording directory, by `by` at `now_ns`: note its removal in the ledger
+    /// beside it, take its files, and remove its derived text (not left to the indexer,
+    /// which may not run; it forgets it from the root index). A managed recording is
+    /// tombstoned first, `proxy` its tombstone's line for its proxy, which the ledger does
+    /// not carry; a run or an observed recording gets no tombstone and keeps no directory.
     ///
     /// The removal is on the disk before a file goes: at once here, or deferred, with the
     /// batch's flush of the whole filesystem, so a batch's removals cost one flush.
@@ -353,25 +419,27 @@ impl Deleter {
         proxy: &str,
         deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<(), String> {
-        let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+        let failed = |e: io::Error| format!("{}: {e}", dir.display());
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
         else {
             return Err(format!("{}: not a recording", dir.display()));
         };
-        tombstone::mark(dir, &format!("deleted by uid {by} at {now_ns}\n{proxy}"))
-            .map_err(failed)?;
-        if deferred.is_none() {
-            // The note and its name first: a ledger line on the disk without them would
-            // have the next start empty the directory with the proxy's line unread.
-            fs::File::open(dir.join(tombstone::TOMBSTONE))
-                .and_then(|note| note.sync_all())
-                .and_then(|()| fs::File::open(dir)?.sync_all())
+        if self.keeps_directory(dir) {
+            tombstone::mark(dir, &format!("deleted by uid {by} at {now_ns}\n{proxy}"))
                 .map_err(failed)?;
+            if deferred.is_none() {
+                // The note and its name first: a ledger line on the disk without them would
+                // have the next start empty the directory with the proxy's line unread.
+                fs::File::open(dir.join(tombstone::TOMBSTONE))
+                    .and_then(|note| note.sync_all())
+                    .and_then(|()| fs::File::open(dir)?.sync_all())
+                    .map_err(failed)?;
+            }
         }
         let removal = Removal::recording(name, by, now_ns);
         removals::append(parent, &[removal], deferred.is_none()).map_err(failed)?;
         match deferred {
-            None => tombstone::finish(dir).map_err(failed)?,
+            None => self.finish(dir).map_err(failed)?,
             Some(later) => later.push(dir.to_owned()),
         }
         let Ok(rel) = dir.strip_prefix(&self.data) else {
@@ -496,45 +564,99 @@ pub fn ledger_parents(data: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(parents)
 }
 
-/// Finish deletions a crash interrupted: a run or an observed recording by its tombstone
-/// or its ledger line, a managed one by its tombstone alone, whose proxy line a deletion
-/// begun again still has to read.
+/// Finish the deletions of managed recordings a crash interrupted, by their tombstones
+/// (whose proxy line a deletion begun again still has to read). Runs and observed
+/// recordings are not walked at a start: [`sweep`] finishes theirs.
 pub fn finish_all(data: &Path) {
-    let within = |kind: &str| {
-        fs::read_dir(data.join(kind))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-    };
-    let recordings = |users: Vec<PathBuf>| {
-        users
-            .into_iter()
-            .flat_map(|u| fs::read_dir(u).into_iter().flatten().flatten())
-            .map(|e| e.path())
-    };
-    let owned =
-        recordings(within("owned").collect()).filter(|d| d.join(tombstone::TOMBSTONE).exists());
-    let others = recordings(within("runs").collect())
-        .chain(within("terminals"))
-        .filter(|d| d.is_dir() && tombstone::is_tombstoned(d));
-    for d in owned.chain(others) {
+    let users = fs::read_dir(data.join("owned"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let tombstoned = users
+        .flat_map(|u| fs::read_dir(u.path()).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|d| d.join(tombstone::TOMBSTONE).exists());
+    for d in tombstoned {
         if let Err(e) = tombstone::finish(&d) {
             eprintln!("ttxd: finish deleting {}: {e}", d.display());
         }
     }
 }
 
-/// Finish a recording tombstoned before, or, deferred, leave it for the batch's settle: its
-/// tombstone may not be on disk yet, and its files must not go before it is.
-fn finish_or_defer(dir: &Path, deferred: Option<&mut Vec<PathBuf>>) -> Result<(), String> {
-    match deferred {
-        Some(later) => {
-            later.push(dir.to_owned());
-            Ok(())
+/// The most directories one piece of [`sweep`] removes, and how long it may take over
+/// them (the user's choice, 2026-11-27): the count bounds its work where the disk is
+/// fast, the time where it is slow.
+pub const SWEEP_MOST: usize = 2000;
+pub const SWEEP_WITHIN: Duration = Duration::from_millis(50);
+
+/// One piece of clean-up: remove up to `most` of `deleted`, the directories of runs and
+/// observed recordings that are deleted and still there, stopping once `within` has
+/// passed. They are what an older daemon kept for its tombstones, what a crash left of a
+/// deletion, and what a late writer made again; the latest touched go first, so a
+/// deletion cut short does not wait behind the old ones. A directory deleted by its
+/// tombstone alone gets its line in the ledger, on the disk, before it goes.
+///
+/// For the caller that holds the deleter's lock, off the capture path; how many went.
+pub fn sweep(deleted: &[PathBuf], most: usize, within: Duration) -> io::Result<usize> {
+    let began = Instant::now();
+    let touched = |dir: &PathBuf| fs::metadata(dir).and_then(|m| m.modified()).ok();
+    let mut piece: Vec<(Option<SystemTime>, &PathBuf)> =
+        deleted.iter().map(|dir| (touched(dir), dir)).collect();
+    piece.sort_by_key(|(at, _)| Reverse(*at));
+    piece.truncate(most);
+    let mut unnoted: BTreeMap<&Path, Vec<Removal>> = BTreeMap::new();
+    for (_, dir) in &piece {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+        else {
+            continue;
+        };
+        let lines = unnoted.entry(parent).or_default();
+        if !removals::removed(dir) {
+            lines.push(noted(dir, name));
         }
-        None => tombstone::finish(dir).map_err(|e| format!("{}: {e}", dir.display())),
     }
+    for (parent, lines) in &unnoted {
+        if !lines.is_empty() {
+            removals::append(parent, lines, true)?;
+        }
+    }
+    let mut gone = 0;
+    for (_, dir) in &piece {
+        // Always one, however long the ledger took: a slow disk still makes progress.
+        if gone != 0 && began.elapsed() >= within {
+            break;
+        }
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => gone += 1,
+        }
+    }
+    for parent in unnoted.keys() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(gone)
+}
+
+/// The ledger's line for a directory deleted by its tombstone alone: who and when as the
+/// tombstone's note says, or, where it does not, no one and when the tombstone was made.
+fn noted(dir: &Path, name: &str) -> Removal {
+    let tombstone = dir.join(tombstone::TOMBSTONE);
+    let said = fs::read_to_string(&tombstone).ok().and_then(|note| {
+        let (by, at) = note
+            .lines()
+            .next()?
+            .strip_prefix("deleted by uid ")?
+            .split_once(" at ")?;
+        Some((by.parse().ok()?, at.parse().ok()?))
+    });
+    let (by, at) = said.unwrap_or_else(|| {
+        let made = fs::metadata(&tombstone)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        (u32::MAX, made.map_or(0, |d| d.as_nanos() as u64))
+    });
+    Removal::recording(name, by, at)
 }
 
 /// Which kind of recording a key names, as the store files it, with its user's uid.
@@ -847,7 +969,8 @@ mod tests {
             deleter.delete(&mine, Some(1000), 1000, 1, &|_| false),
             Ok(vec![mine.clone()])
         );
-        assert!(tombstone::is_tombstoned(&dir) && !dir.join("a.seg").exists() && !text.exists());
+        // Deleted, by the ledger beside it: no directory is kept for it.
+        assert!(tombstone::is_tombstoned(&dir) && !dir.exists() && !text.exists());
         // Again, it is already gone; root deletes anyone's.
         assert_eq!(
             deleter.delete(&mine, Some(1000), 1000, 2, &|_| false),
@@ -857,24 +980,77 @@ mod tests {
             deleter.delete(&theirs, None, 0, 3, &|_| false),
             Ok(vec![theirs.clone()])
         );
-        assert!(tombstone::is_tombstoned(&their_dir));
-        // The ledger beside it says so with the tombstone and the directory gone.
-        fs::remove_dir_all(&their_dir).expect("remove");
-        assert!(tombstone::is_tombstoned(&their_dir));
+        assert!(tombstone::is_tombstoned(&their_dir) && !their_dir.exists());
         let ledger = fs::read(their_dir.with_file_name(removals::LEDGER)).expect("ledger");
         assert_eq!(
             removals::decode(&ledger).0,
             [Removal::recording(&theirs, 0, 3)]
         );
-        // A crash between the tombstone and the removal is finished at the next start; and
-        // one that kept the ledger's line and lost the tombstone.
-        let (_, crashed, _) = run(1000);
-        fs::write(crashed.join(tombstone::TOMBSTONE), b"deleted\n").expect("tombstone");
-        let (lost, noted, _) = run(1000);
-        let line = Removal::recording(&lost, 1000, 4);
-        removals::append(noted.parent().expect("parent"), &[line], true).expect("ledger");
-        finish_all(data.path());
-        assert!(!crashed.join("a.seg").exists() && !noted.join("a.seg").exists());
+        // A batch's deletions go at its settle, and a second settle of them is no failure.
+        let (batched, later, _) = run(1000);
+        let store = deleter.batch().expect("batch");
+        let mut deferred = Vec::new();
+        assert_eq!(
+            deleter.delete_kind(
+                Kind::Run(1000),
+                &batched,
+                Some(1000),
+                1000,
+                5,
+                &|_| false,
+                &Owners::default(),
+                Some(&mut deferred),
+            ),
+            Ok(vec![batched])
+        );
+        assert!(tombstone::is_tombstoned(&later) && later.join("a.seg").exists());
+        deleter.settle(&store, &deferred).expect("settle");
+        assert!(!later.exists());
+        deleter.settle(&store, &deferred).expect("already gone");
+    }
+
+    #[test]
+    fn a_piece_of_clean_up_removes_deleted_directories_and_notes_those_only_tombstoned() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let terminals = data.path().join("terminals");
+        let made = |name: &str| {
+            let dir = terminals.join(name);
+            fs::create_dir_all(&dir).expect("recording");
+            fs::write(dir.join("a.seg"), b"bytes").expect("segment");
+            dir
+        };
+        // What an older daemon kept: a tombstone that says who and when, and one that does not.
+        let (said, unsaid) = (made("said"), made("unsaid"));
+        fs::write(said.join(tombstone::TOMBSTONE), "deleted by uid 7 at 9\n").expect("note");
+        fs::write(unsaid.join(tombstone::TOMBSTONE), "deleted\n").expect("note");
+        // What a crash left of a deletion, or a late writer made again: a ledger line only.
+        let left = made("left");
+        removals::append(&terminals, &[Removal::recording("left", 1, 2)], true).expect("ledger");
+        let live = made("live");
+        let deleted = [said.clone(), unsaid.clone(), left.clone()];
+        // A piece is bounded by its count: one goes, the latest touched.
+        assert_eq!(
+            sweep(&deleted, 1, Duration::from_secs(60)).expect("sweep"),
+            1
+        );
+        assert_eq!(deleted.iter().filter(|d| d.exists()).count(), 2);
+        // And by its time, which always lets one go.
+        assert_eq!(sweep(&deleted, 9, Duration::ZERO).expect("sweep"), 1);
+        assert_eq!(
+            sweep(&deleted, 9, Duration::from_secs(60)).expect("sweep"),
+            3
+        );
+        assert!(
+            deleted
+                .iter()
+                .all(|d| !d.exists() && tombstone::is_tombstoned(d))
+        );
+        assert!(live.join("a.seg").exists() && !tombstone::is_tombstoned(&live));
+        let ledger = removals::decode(&fs::read(terminals.join(removals::LEDGER)).expect("read")).0;
+        assert!(ledger.contains(&Removal::recording("said", 7, 9)));
+        let unsaid = ledger.iter().find(|r| r.name == "unsaid").expect("noted");
+        assert_eq!(unsaid.by_uid, u32::MAX, "who is not known");
+        assert_eq!(ledger.iter().filter(|r| r.name == "left").count(), 1);
     }
 
     #[test]
