@@ -327,6 +327,12 @@ fn pass(
     host: &mut ingest::HostReader,
     only: Option<&HashSet<PathBuf>>,
 ) -> anyhow::Result<()> {
+    let owned = host.owned.read(
+        &subdirs(&data.join("owned"))
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>(),
+    );
     let (host, spoken) = host.read(&data.join("host"));
     let dirs = match only {
         Some(only) => {
@@ -347,13 +353,6 @@ fn pass(
         return finish_pass(open, idx, &owed, Instant::now());
     }
     let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
-    let uids: Vec<PathBuf> = subdirs(&data.join("owned"));
-    let owned = ingest::owned_proxies(
-        &uids
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>(),
-    );
     for dir in dirs {
         // One terminal must not stop the rest; it is retried next pass.
         match one(data, &dir, host, &owned, &assertions, &owed, idx, open) {
