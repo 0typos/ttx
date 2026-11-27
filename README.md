@@ -20,6 +20,7 @@
   <a href="#first-session">First session</a> ·
   <a href="#choose-what-is-recorded">Levels</a> ·
   <a href="#open-the-dashboard">Dashboard</a> ·
+  <a href="#roadmap">Roadmap</a> ·
   <a href="#documentation">Docs</a>
 </p>
 
@@ -33,7 +34,8 @@ from that evidence with their provenance attached. History is searchable across
 every terminal, and any recording plays back through asciinema.
 
 It is a single-host beta that supports daily capture, search, live viewing
-and replay.
+and replay. The [roadmap](#roadmap) shows what is done and what 1.0 still
+needs, and [how ttx works](docs/architecture.md) explains the parts.
 
 ## At a glance
 
@@ -201,11 +203,43 @@ reads as `TTX_KEY_FILE`. Sessions join groups with `ttx shell --group`. See
 - Typing into an ordinary terminal (`TIOCSTI`) can land in the middle of
   what someone is typing; prefer a `ttx shell`.
 
+## Roadmap
+
+ttx is a beta: version 0.1.0, with no tagged release yet. 1.0 is a
+single-host release an operator can install, configure, diagnose, upgrade,
+roll back and remove, with capture, search and replay inside measured
+resource budgets. The four numbered milestones below are what stands
+between the beta and that.
+
+| Area | Status | Notes |
+|---|---|---|
+| Capture of every terminal from the kernel | ✅ Done | Gaps from bursts are marked |
+| Lossless managed shells, detach and attach | ✅ Done | `ttx shell`, `ttx exec`, `ttx private` |
+| Commands started without a terminal | ✅ Done | Level `pipes`, with what they write |
+| Store, retention per kind, delete and prune | ✅ Done | Raw segments are not compressed yet |
+| Search, derived commands, corrections | ✅ Done | With provenance on every derived field |
+| Replay and asciicast export | ✅ Done | A whole recording, a range, or one command |
+| Agent access: tokens, locks, service keys, groups | ✅ Done | |
+| gRPC API and `--json` contract | ✅ Done | [docs/api.md](docs/api.md) |
+| Dashboard: sign-in, sessions, search, replay, storage, access | ✅ Done | Loopback, or behind a TLS proxy |
+| `ttx send` defaults and one client config file | 🚧 In progress | Decisions 54 to 57 |
+| 1. Capture and spool budgets | 🚧 In progress | Latency and loss under burst output, slow disks, restarts |
+| 2. Storage, indexing and history bounds | 📋 Planned | Long sessions, concurrent queries, visible index lag |
+| 3. Install, upgrade, rollback and uninstall tooling | 📋 Planned | `just deploy` covers one host today |
+| 4. Dashboard with large histories | 📋 Planned | Pagination, slow or unavailable components |
+| Compressed cold storage and delta history | 📋 Planned | [Design](docs/storage-design.md) |
+| Packages and prebuilt binaries | ⬜ Not started | Build from source today |
+| Fleet view across hosts | ⬜ Not started | After 1.0 |
+| Encryption at rest, signed tokens | ⬜ Not started | After 1.0 |
+
+Each milestone's exit evidence, the open risks and the build history are in
+[the implementation status](IMPLEMENTATION.md).
+
 ## Documentation
 
 | Operate | Use | Design |
 |---|---|---|
-| [Install and run](docs/operator.md#install-and-run)<br>[Storage budget](docs/operator.md#choose-a-storage-budget)<br>[Upgrade](docs/operator.md#upgrade-an-existing-installation) | [Dashboard](docs/operator.md#open-the-local-dashboard)<br>[Search and export](docs/operator.md#find-a-recorded-build)<br>[CLI selectors](docs/operator.md#inspect-a-recording-from-the-cli)<br>[Live output](docs/operator.md#follow-live-output)<br>[API and `--json`](docs/api.md) | [Decisions and evidence](DISCOVERY.md)<br>[Implementation status](IMPLEMENTATION.md)<br>[Acceptance baseline](DELIVERABLES.md) |
+| [Install and run](docs/operator.md#install-and-run)<br>[Storage budget](docs/operator.md#choose-a-storage-budget)<br>[Upgrade](docs/operator.md#upgrade-an-existing-installation) | [Dashboard](docs/operator.md#open-the-local-dashboard)<br>[Search and export](docs/operator.md#find-a-recorded-build)<br>[CLI selectors](docs/operator.md#inspect-a-recording-from-the-cli)<br>[Live output](docs/operator.md#follow-live-output)<br>[API and `--json`](docs/api.md) | [How ttx works](docs/architecture.md)<br>[Decisions and evidence](DISCOVERY.md)<br>[Implementation status](IMPLEMENTATION.md)<br>[Acceptance baseline](DELIVERABLES.md) |
 
 ## Development
 
