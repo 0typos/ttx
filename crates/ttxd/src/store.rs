@@ -1733,11 +1733,16 @@ fn binds(frame: &v1::Frame) -> bool {
 }
 
 /// A finished host segment's frames a replay reads, from the sidecar a replay left beside
-/// it, where that can be trusted: this version's, made from the segment at the length it has
-/// now, whole (every frame sound and as many as it says), each frame decoding with a time.
+/// it, where that can be trusted: this version's, this segment's, made from it at the length
+/// it has now, whole (every frame sound and as many as it says), each frame decoding with a time.
 /// Anything else is no sidecar, and the segment is read.
 fn bound_frames(segment: &Path) -> Option<Vec<v1::Frame>> {
     let mut reader = ttx_log::Reader::open(&segment.with_extension("bind")).ok()?;
+    // Its own segment's: finished segments are nearly of one length, so the length alone
+    // would take another's sidecar, put here by a copy or a restore.
+    if Some(reader.stream()) != ttx_log::segment_id(segment) {
+        return None;
+    }
     let header = reader.next()?.ok()?;
     let (version, rest) = header.split_first_chunk::<4>()?;
     let (len, count) = rest.split_first_chunk::<8>()?;
@@ -1776,8 +1781,6 @@ fn keep_bound_frames(segment: &Path, stream: Id, len: u64, kept: &[Vec<u8>]) {
             sidecar.append(payload)?;
         }
         sidecar.flush()?;
-        // Read by whoever reads the segment: the indexer's sandbox among them.
-        fs::set_permissions(&scratch, fs::metadata(segment)?.permissions())?;
         fs::rename(&scratch, segment.with_extension("bind"))
     })();
     if written.is_err() {
@@ -4133,6 +4136,17 @@ mod tests {
         damaged[last] ^= 0xff;
         fs::write(sidecar(&first), &damaged).expect("damage");
         assert_eq!(warm(), cold, "damaged");
+        assert_eq!(fs::read(sidecar(&first)).expect("made again"), kept);
+        // Another segment's, though sound and of this length, is not this one's.
+        fs::remove_file(sidecar(&first)).expect("drop");
+        let mut w = ttx_log::Writer::create(&sidecar(&first), Id::from_u128(2)).expect("other");
+        let mut header = BIND_VERSION.to_le_bytes().to_vec();
+        header.extend_from_slice(&(whole.len() as u64).to_le_bytes());
+        header.extend_from_slice(&0u64.to_le_bytes());
+        w.append(&header).expect("header");
+        w.sync().expect("sync");
+        drop(w);
+        assert_eq!(warm(), cold, "another segment's");
         // Sound in itself, but not to be trusted: fewer frames than it says, made from a
         // segment of another length, or by another version. Each would bind nothing.
         let forged = |version: u32, len: u64, count: u64| {
@@ -4164,5 +4178,38 @@ mod tests {
         let read_only = warm();
         fs::set_permissions(host.path(), mode).expect("writable");
         assert_eq!(read_only, cold, "nowhere to keep one");
+    }
+
+    #[test]
+    fn a_host_segment_a_replay_cannot_read_whole_gets_no_frames_kept_beside_it() {
+        let host = tempfile::tempdir().expect("tempdir");
+        let timed = ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time::default()),
+            body: Some(Body::Exit(v1::Exit::default())),
+        });
+        let segment = |n: u128, payloads: &[&[u8]]| {
+            let id = Id::from_u128(n);
+            let path = host.path().join(format!("{id}.seg"));
+            let mut w = ttx_log::Writer::create(&path, id).expect("segment");
+            for payload in payloads {
+                w.append(payload).expect("append");
+            }
+            w.sync().expect("sync");
+            path
+        };
+        // Sound as a segment to its end, but its last frame is no frame; and one torn.
+        let undecodable = segment(1, &[&timed, &[0xff, 0xff, 0xff]]);
+        let torn = segment(2, &[&timed, &timed]);
+        let mut bytes = fs::read(&torn).expect("torn");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&torn, bytes).expect("tear");
+        segment(3, &[&timed]);
+        for _ in 0..2 {
+            assert!(replay(host.path(), "boot", true, None, None).is_none());
+            assert!(replay(host.path(), "boot", false, None, None).is_some());
+            assert!(!undecodable.with_extension("bind").exists());
+            assert!(!torn.with_extension("bind").exists());
+        }
     }
 }
