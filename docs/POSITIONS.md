@@ -28,6 +28,10 @@ Confidence: exploring | leaning | firm
 | P19 | A command can be removed from inside a recording: its frames are replaced by one of the same length saying so, so nothing after it moves, and a list of removed ranges keeps derivation and the text log from bringing it back. Sealed segments only. Amends the non-goal "no edits inside a committed segment" and decision 35. Arbitrary spans of time are not built. | leaning | 2 | 2026-11-27 | #p22-second-pass |
 | P20 | A store can be read where it was not written. Now: a generated machine id, and the host's and the user's names, in the frame that opens a run or a terminal and in each removal's record. Later: what is imported lies under its origin with a ledger of its own, apart from what is being captured, so unpacking into a running store adds files and rewrites none; an archive is the store's own files and its ledger's slice. | leaning | 1 | 2026-11-27 | #p22-second-pass |
 | P21 | Removal has levels, each taking what the one before took, named on the mark: `output` (the default: what was printed, its text and its search entries; the command line stays), `input` (what was typed for it), `context` (environment, working directory, launcher; a level of its own), `command` (command line, arguments, program path), `all` (everything but the note). Below them all, what retention already does: replay gone, text kept. A ladder, not separate choices. | leaning | 0 | 2026-11-27 | #p21-levels |
+| P55 | An archive is a tar of the store's own files for a selection (recordings, cut by period, owner or kind), their `text/` records, and the slice of the removals ledger (P12) that names them, with a manifest first: format, origin machine id and host name (P20), the origin's uid to user-name map, the selection, and each file's size and checksum. No index: it is rebuilt (P17). Packing reads only sealed files and writes nothing in the store. | exploring | 0 | 2026-11-27 | #p40-archive |
+| P56 | Unpacking makes a store of its own and never enters the capturing one: a new directory named by origin machine and archive id, staged under a temporary name and renamed into place whole, so it adds files, rewrites none, and a second unpack of one archive is refused, not merged. The capturing daemon never reads it; an imported store's uids grant nothing to local users until root maps them. | exploring | 0 | 2026-11-27 | #p41-unpack |
+| P57 | Restoring to view is P56's unpack read by P58's daemon, and nothing more: no restore into the capturing store, no index built by capture. Whether the unpack builds the index, or the viewer does on request (`--reindex`), is open. | exploring | 0 | 2026-11-27 | #p42-restore-to-view |
+| P58 | `ttxd --view` serves a store for reading only: no kernel programs, retention, indexer, spool mirror, unclean-stop repair or settings; grants and keys in memory; `TTX_SOCKET` required and never the capturing daemon's path; root only. It reads the index the store has. Built. | leaning | 1 | 2026-11-27 | #p43-view |
 
 ## P1 eye test
 
@@ -753,3 +757,127 @@ not by the skeptic:
 - The live daemon has taken marks since the deploy, so `keep` marks may be
   on disk: P47's reading of them as suggestions to pin is no longer only
   about a test store.
+
+## P55 archive
+
+The user, 2026-11-27: "An archive format that is easy to pack and unpack.
+Unpacking into a running system must never conflict with it." Already in
+P20: "an archive is the store's own files and its ledger's slice".
+
+Options, with what separates them:
+
+- A, a tar of the store's files and a manifest. Packing is a walk and a
+  copy; unpacking is `tar -x` into an empty directory, and the result is a
+  store any reader of this version reads. The cost: the layout of the store
+  is the format, so a change to the layout is a change to archives.
+- B, a container of its own (one file per recording in the cold format of
+  storage step 1, with an index of offsets). Smaller and seekable without
+  unpacking, but a second format to keep, and nothing reads it until the
+  cold format exists.
+- Dropped: a database dump. Files are the record (P17).
+
+Eye test, the manifest each way:
+
+```text
+# A: tar, manifest first, store paths beneath
+manifest.pb      format 1; origin 7f3c…/hostname "typo"; uids {1000: "me"}
+                 selection: ptys, shells; 2026-10-01..2026-11-01
+                 files: [(path, size, crc32c)]
+removals.pb      the ledger's records for the recordings selected
+terminals/<id>/… as in the store
+owned/1000/<id>/…
+text/…           the frozen text records of those recordings
+```
+
+```text
+# B: one container
+header           format 1; origin; uids; selection
+recordings[]     id, kind, owner, then cold-format blocks (frames, output)
+removals[]
+offsets          recording id -> offset
+```
+
+Leaning A, unconfirmed: it is what P20 says, `tar -t` lists it, and a
+viewer (P58) reads it as soon as it is unpacked. B waits on step 1 and can
+replace the inner files later without changing the manifest.
+
+Not decided: which `text/` files a selection takes (the text log is laid
+out by recording, not traced yet); whether shared host segments
+(`host/<boot>/`) go in, since they hold every user's process stream and an
+archive cut by owner must not carry other users' commands; compression
+(zstd over the tar, or the cold format inside).
+
+## P56 unpack
+
+Where an unpacked archive lies decides whether it can conflict:
+
+- A, its own store: `<dir>/<origin machine>/<archive id>/`, outside the
+  capturing daemon's root, or under a root-owned `imports/` it never walks.
+  Nothing the running system holds is touched, by construction. Reading it
+  takes a viewer (P58), not the capturing daemon.
+- B, merged into the capturing store under `imports/<origin>/`: one daemon
+  serves both, but every walk (retention, the indexer's sweep, deletion's
+  guards, listing) must learn to skip or scope it, and an import's uid
+  1000 sits beside the local uid 1000.
+
+Leaning A: B is every reader changed, and the uid rule (P20) is enforced
+in each of them; A enforces it once, at the viewer's socket. B can come
+later by serving several roots from one daemon.
+
+The unpack itself: extract into `<target>.partial-<pid>`, check every
+file against the manifest, fsync, rename to `<target>`; `<target>`
+existing refuses. Rename is the commit, so a cut unpack leaves only a
+`.partial` directory, and no reader ever sees half an archive.
+
+## P57 restore to view
+
+The user, 2026-11-27: "Restoring from captured content only to view it."
+With P56 A this is `unpack` then `ttxd --view` on the result. The one gap:
+the archive has no index (P55) and the viewer builds none (P58), so a
+restored store finds nothing until an index is built. Either the unpack
+runs the sandboxed indexer over the new store before its rename, or the
+viewer takes `--reindex`. The first keeps the viewer writing nothing; the
+second keeps unpack a copy.
+
+## P58 view
+
+Built 2026-11-27 behind `--view`. What `start` assumed of capture, from
+`crates/ttxd/src/main.rs` `start` and `store.rs` `Store::open`: the pin
+lock and kernel programs; the UUID rename (rewrites the store); saved
+settings and the loader's level; retention's policy and thread (deletes);
+`delete::finish_all` (finishes deletions); `Store::open` (creates
+`host/<boot>/` and opens runs); the clean-stop file and an unclean stop's
+repair (writes); `/proc` census; the owned-spool mirror (copies users'
+spools in); `grants.pb` and `keys.pb` in the store; the indexer (writes
+`index/` and `text/`); the drain loop and its stop.
+
+The view keeps the root-owned 0700 check, refuses a missing store and one
+still in the old id spelling, and serves the sandboxed history queries
+through the existing `tracking: None` path of the server, which already
+answered "this daemon captures nothing" to everything else.
+
+Revised once, by the skeptic: the first draft ran the indexer and held a
+lock on the data directory in both daemons. `text/` is the only copy of a
+command line once raw expires, so another version's indexer must not
+append to it; and a lock held by a viewer would have stopped the capturing
+daemon's restart. No indexer, no lock, nothing in capture changed. Also
+from that read: labels are written into the store, so `set_label` is
+refused; `TTX_SOCKET` is required, since a viewer bound to the default
+path during a restart would be taken for the daemon.
+
+Run as root on 2026-11-27 against a 705 MiB copy of `index/`, `owned/` and
+`labels` from `/var/lib/ttx`, in `/var/tmp`. Search found hits, and an
+owned recording exported. Label was refused. Without `TTX_SOCKET`, at the
+default path, or at a socket already answered, the start was refused. The
+socket was root's 0600, and uid 1000 was refused at connect. The copy
+gained `index/index.sqlite-shm` and an empty `text/`, nothing else, and the
+capturing daemon stayed up. Not run: delete through the view (the CLI
+refused the key's spelling first; the server answers "keeps no store").
+Found on the way: history queries run without root's capabilities, so a
+store under a home directory (0700) failed on every query; the view now
+refuses such a place at start.
+
+Open: whether a non-root user may read their own recordings in a view of
+this machine's own earlier store (needs P20's machine id to tell it from
+another machine's).
+
