@@ -194,14 +194,46 @@ pub(super) fn commands_child(
     }
     let mut keys = scope.keys(data);
     restrict_recording(data, &mut keys, req.recording.clone())?;
-    let mut keys = keys.unwrap_or_else(|| live_recording_keys(data));
+    let limit = req.limit.clamp(1, 250);
+    let child_request = |keys: Vec<String>, all: bool| ttx_api::v1::SearchChildRequest {
+        keys,
+        all,
+        terminals_only: all && req.terminals_only,
+        limit,
+        query: req.query.clone(),
+        command_id: req.command_id.clone(),
+        filters: req.filters.clone(),
+        page_before: req.page_before.clone(),
+        ..Default::default()
+    };
+    // A caller that may read every recording, asking of them all: the worker reads the
+    // index without a list, which would name the whole store and take a walk of it to
+    // make. What it returns is still checked against the store below. An older worker
+    // does not know the question and says so by leaving `all_applied` unset.
+    let everything = keys.is_none()
+        && !req.recordings_only
+        && req.filters.as_ref().is_none_or(|f| !f.on_recordings());
+    let unlisted = everything
+        .then(|| {
+            history_child::<ListStoreCommandsReply>(
+                binary,
+                data,
+                "__commands",
+                child_request(Vec::new(), true),
+            )
+        })
+        .transpose()?
+        .filter(|reply| reply.all_applied);
+    let mut keys = match &unlisted {
+        Some(_) => Vec::new(),
+        None => keys.unwrap_or_else(|| live_recording_keys(data)),
+    };
     if req.terminals_only && req.recording.is_none() {
         keys.retain(|key| !key.starts_with("runs/"));
     }
     if let Some(filters) = req.filters.as_ref().filter(|f| f.on_recordings()) {
         retain_recordings(data, &mut keys, filters);
     }
-    let limit = req.limit.clamp(1, 250);
     if req.recordings_only {
         if windowed {
             keys.retain(|key| started_within(key, window));
@@ -213,23 +245,23 @@ pub(super) fn commands_child(
             ..Default::default()
         });
     }
-    if keys.is_empty() {
+    let listed = unlisted.is_none();
+    if listed && keys.is_empty() {
         return Ok(ListStoreCommandsReply {
             filters_applied: req.filters.is_some(),
             page_applied: req.page_before.is_some(),
             ..Default::default()
         });
     }
-    let request = ttx_api::v1::SearchChildRequest {
-        keys: keys.clone(),
-        limit,
-        query: req.query.clone(),
-        command_id: req.command_id.clone(),
-        filters: req.filters.clone(),
-        page_before: req.page_before.clone(),
-        ..Default::default()
+    let mut reply = match unlisted {
+        Some(reply) => reply,
+        None => history_child(
+            binary,
+            data,
+            "__commands",
+            child_request(keys.clone(), false),
+        )?,
     };
-    let mut reply: ListStoreCommandsReply = history_child(binary, data, "__commands", request)?;
     if req.filters.is_some() && !reply.filters_applied {
         return Err(Status::failed_precondition(
             "update ttx to apply command metadata filters",
@@ -245,7 +277,10 @@ pub(super) fn commands_child(
         row.id.len() == 16
             && i64::try_from(row.start_ns).is_ok()
             && req.command_id.as_ref().is_none_or(|id| *id == row.id)
-            && keys.contains(&row.recording)
+            && (!listed || keys.contains(&row.recording))
+            && !(req.terminals_only
+                && req.recording.is_none()
+                && row.recording.starts_with("runs/"))
             && req
                 .page_before
                 .as_ref()
@@ -277,6 +312,7 @@ pub(super) fn commands_child(
         filters_applied: req.filters.is_some(),
         page_applied: req.page_before.is_some(),
         next_page_before,
+        all_applied: false,
     })
 }
 

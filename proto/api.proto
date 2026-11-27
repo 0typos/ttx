@@ -586,6 +586,8 @@ message ListStoreCommandsReply {
   bool filters_applied = 3;
   bool page_applied = 4;
   optional CommandPageBefore next_page_before = 5;
+  // From the daemon's worker to the daemon only: it read every recording, as asked.
+  bool all_applied = 6;
 }
 
 message StoreRecordings {
@@ -762,6 +764,8 @@ message SearchChildRequest {
   bool matches = 11;
   reserved 12;
   reserved "patterns";
+  // For the command worker, with `all`: leave out the commands of runs.
+  bool terminals_only = 13;
 }
 
 message WatchCommandsRequest {

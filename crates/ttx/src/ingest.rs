@@ -1260,8 +1260,9 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
             Ok((i64::try_from(page.start_ns)?, page.id.as_slice()))
         })
         .transpose()?;
-    let rows = idx.page_commands_in(
-        &req.keys,
+    let rows = idx.page_commands(
+        (!req.all).then_some(req.keys.as_slice()),
+        req.all && req.terminals_only,
         if id.is_some() { 1 } else { limit },
         &req.query,
         id,
@@ -1300,6 +1301,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         filters_applied: req.filters.is_some(),
         page_applied: req.page_before.is_some(),
         next_page_before: None,
+        all_applied: req.all,
     };
     std::io::stdout().write_all(&reply.encode_to_vec())?;
     Ok(())

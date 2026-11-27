@@ -787,7 +787,14 @@ impl Index {
 
     /// The newest `limit` commands, newest first.
     pub fn commands(&self, limit: usize) -> Result<Vec<CommandRow>, Error> {
-        self.commands_where(false, limit, "", None, &CommandFilters::default(), None)
+        self.commands_where(
+            (false, false),
+            limit,
+            "",
+            None,
+            &CommandFilters::default(),
+            None,
+        )
     }
 
     /// Newest commands in the allowed recordings, filtered before the limit.
@@ -866,14 +873,40 @@ impl Index {
         metadata: &CommandFilters<'_>,
         page_before: Option<(i64, &[u8])>,
     ) -> Result<Vec<CommandRow>, Error> {
-        self.allow_keys(keys)?;
-        self.commands_where(true, limit, text, id, metadata, page_before)
+        self.page_commands(Some(keys), false, limit, text, id, metadata, page_before)
+    }
+
+    /// Page commands as [`Self::page_commands_in`] does, in the recordings of `keys` or, with
+    /// none, in every recording: for a caller that may read them all, whose list would name
+    /// the whole store. `terminals_only` leaves out the commands of runs.
+    #[expect(clippy::too_many_arguments, reason = "one listing's selectors")]
+    pub fn page_commands(
+        &self,
+        keys: Option<&[String]>,
+        terminals_only: bool,
+        limit: usize,
+        text: &str,
+        id: Option<&[u8]>,
+        metadata: &CommandFilters<'_>,
+        page_before: Option<(i64, &[u8])>,
+    ) -> Result<Vec<CommandRow>, Error> {
+        if let Some(keys) = keys {
+            self.allow_keys(keys)?;
+        }
+        self.commands_where(
+            (keys.is_some(), terminals_only),
+            limit,
+            text,
+            id,
+            metadata,
+            page_before,
+        )
     }
 
     /// Read the command rows after applying any recording filter.
     fn commands_where(
         &self,
-        only_allowed: bool,
+        (only_allowed, terminals_only): (bool, bool),
         limit: usize,
         text: &str,
         id: Option<&[u8]>,
@@ -885,15 +918,27 @@ impl Index {
         } else {
             ""
         };
+        // Stated plainly, so one command is found by its key and not by reading them all.
+        let by_id = if id.is_some() {
+            "AND id = :id"
+        } else {
+            "AND :id IS NULL"
+        };
+        let without_runs = if terminals_only {
+            "AND terminal NOT LIKE 'runs/%'"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT terminal, start_ns, end_ns, text, exit, cwd, method, id, principal, pid, ppid,
                     stdio, cid, output_bytes
              FROM commands cmd
              WHERE (:text = '' OR instr(lower(text), lower(:text)) > 0)
-               AND (:id IS NULL OR id = :id)
+               {by_id}
                AND (:page_ns IS NULL OR (start_ns, id) < (:page_ns, :page_id))
                {COMMAND_FILTERS}
                {filter}
+               {without_runs}
              ORDER BY start_ns DESC, id DESC LIMIT :limit"
         );
         self.set_patterns(metadata.commands)?;
@@ -1641,6 +1686,30 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = first.iter().chain(&older).map(|row| row.id).collect();
         assert_eq!(ids, [3, 2, 1].map(|id| Id::from_u128(id).to_bytes()));
+        // With no list every recording is read, and one command is found by its id.
+        let all = idx
+            .page_commands(None, false, 10, "", None, &filters, None)
+            .unwrap();
+        let ids: Vec<_> = all.iter().map(|row| row.id).collect();
+        assert_eq!(ids, [4, 3, 2, 1].map(|id| Id::from_u128(id).to_bytes()));
+        let wanted = Id::from_u128(4).to_bytes();
+        let one = idx
+            .page_commands(None, false, 1, "", Some(&wanted), &filters, None)
+            .unwrap();
+        assert_eq!((one.len(), one[0].terminal.as_str()), (1, "other"));
+        assert!(
+            idx.page_commands(Some(&keys), false, 1, "", Some(&wanted), &filters, None)
+                .unwrap()
+                .is_empty(),
+            "an id outside the list is not found"
+        );
+        // A run's commands are left out on request.
+        idx.replace("runs/1000/r", "segment", &Derived::default())
+            .unwrap();
+        let terminals = idx
+            .page_commands(None, true, 10, "", None, &filters, None)
+            .unwrap();
+        assert_eq!(terminals.len(), 4);
     }
 
     #[test]
