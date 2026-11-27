@@ -1,6 +1,6 @@
 //! Scoped history queries and recording listings over the sandboxed index.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -344,12 +344,21 @@ fn list_recordings(
         .clone();
     // A recording is found by its key or by the name it was given.
     // Whether each still exists is asked below, of those the cut is about to keep: asked of
-    // every one, it is several looks at the disk for each recording in the store.
+    // every one, it is several looks at the disk for each recording in the store. One found
+    // deleted is remembered, so that it is asked once and not at every listing: most of an
+    // old store's directories are tombstones, which are kept and never lifted.
+    static DELETED: Mutex<Option<HashMap<PathBuf, HashSet<String>>>> = Mutex::new(None);
+    let mut deleted = DELETED
+        .lock()
+        .ok()
+        .and_then(|mut all| all.as_mut()?.remove(data))
+        .unwrap_or_default();
     keys.retain(|key| {
-        key.to_ascii_uppercase().contains(&query)
-            || labels
-                .get(key)
-                .is_some_and(|label| label.to_uppercase().contains(&query))
+        !deleted.contains(key)
+            && (key.to_ascii_uppercase().contains(&query)
+                || labels
+                    .get(key)
+                    .is_some_and(|label| label.to_uppercase().contains(&query)))
     });
     // All key forms end in a time-ordered ID.
     newest_recordings_first(&mut keys);
@@ -387,13 +396,31 @@ fn list_recordings(
         })
         .flatten();
     let mut available = |key: &str| {
-        RecordingKey::parse(key).is_some_and(|key| recording_available(data, &key.dir(data)))
+        let Some(dir) = RecordingKey::parse(key).map(|key| key.dir(data)) else {
+            return false;
+        };
+        let available = recording_available(data, &dir);
+        if !available && is_tombstoned(&dir) {
+            deleted.insert(key.to_owned());
+        }
+        available
     };
     // Runs and terminals are cut to their newest apart: neither crowds out the other.
     let (mut runs, mut terminals): (Vec<_>, Vec<_>) =
         keys.into_iter().partition(|key| key.starts_with("runs/"));
     newest_of_each(&mut terminals, counted.as_ref(), limit, &mut available);
     newest_of_each(&mut runs, counted.as_ref(), limit, &mut available);
+    // Put back; beside what a listing running at the same time found, if one did.
+    if let Ok(mut all) = DELETED.lock() {
+        match all.get_or_insert_default().entry(data.to_path_buf()) {
+            std::collections::hash_map::Entry::Vacant(place) => {
+                place.insert(deleted);
+            }
+            std::collections::hash_map::Entry::Occupied(mut found) => {
+                found.get_mut().extend(deleted);
+            }
+        }
+    }
     let mut keys = terminals;
     keys.append(&mut runs);
     // One list again, newest first, as its readers take it.
