@@ -745,12 +745,13 @@ message SearchStoreReply {
 }
 
 // What ttxd asks its sandboxed history child, on stdin. The worker
-// subcommand selects output search or command listing. Only search uses all.
+// subcommand selects output search or command listing.
 message SearchChildRequest {
   string query = 1;
   repeated string keys = 2;
   uint32 limit = 3;
-  // Root's search: no filter.
+  // A caller that may read every recording: no list of them, and no filter by one. The
+  // command worker answers with `all_applied`, so that an older one is told apart.
   bool all = 4;
   optional bytes command_id = 5;
   optional CommandFilters filters = 6;

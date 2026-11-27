@@ -1639,7 +1639,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
-        for (terminal, ids) in [("mine", &[1, 2, 3][..]), ("other", &[4][..])] {
+        for (terminal, ids) in [
+            ("mine", &[1, 2, 3][..]),
+            ("other", &[4][..]),
+            ("runs/1000/r", &[5][..]),
+        ] {
             let commands = ids
                 .iter()
                 .map(|id| Command {
@@ -1691,7 +1695,7 @@ mod tests {
             .page_commands(None, false, 10, "", None, &filters, None)
             .unwrap();
         let ids: Vec<_> = all.iter().map(|row| row.id).collect();
-        assert_eq!(ids, [4, 3, 2, 1].map(|id| Id::from_u128(id).to_bytes()));
+        assert_eq!(ids, [5, 4, 3, 2, 1].map(|id| Id::from_u128(id).to_bytes()));
         let wanted = Id::from_u128(4).to_bytes();
         let one = idx
             .page_commands(None, false, 1, "", Some(&wanted), &filters, None)
@@ -1704,12 +1708,12 @@ mod tests {
             "an id outside the list is not found"
         );
         // A run's commands are left out on request.
-        idx.replace("runs/1000/r", "segment", &Derived::default())
-            .unwrap();
-        let terminals = idx
-            .page_commands(None, true, 10, "", None, &filters, None)
-            .unwrap();
-        assert_eq!(terminals.len(), 4);
+        let count = |terminals_only| {
+            idx.page_commands(None, terminals_only, 10, "", None, &filters, None)
+                .unwrap()
+                .len()
+        };
+        assert_eq!((count(false), count(true)), (5, 4));
     }
 
     #[test]

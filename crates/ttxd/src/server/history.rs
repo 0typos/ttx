@@ -210,9 +210,11 @@ pub(super) fn commands_child(
     // index without a list, which would name the whole store and take a walk of it to
     // make. What it returns is still checked against the store below. An older worker
     // does not know the question and says so by leaving `all_applied` unset.
+    // With no index yet there is nothing to ask: the listed path answers an empty store.
     let everything = keys.is_none()
         && !req.recordings_only
-        && req.filters.as_ref().is_none_or(|f| !f.on_recordings());
+        && req.filters.as_ref().is_none_or(|f| !f.on_recordings())
+        && data.join("index/index.sqlite").is_file();
     let unlisted = everything
         .then(|| {
             history_child::<ListStoreCommandsReply>(
