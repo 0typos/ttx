@@ -383,11 +383,6 @@ fn pass(
     };
     dirs.extend(removed.iter().map(|(dir, _)| dir.clone()));
     let owed = db.with_extension("scrub-owed");
-    // Part of a recording removed: its text leaves the index as the run is derived again,
-    // and the database's pages only with a scrub, which no tombstone asks for here.
-    if removed.iter().any(|(_, whole)| !whole) {
-        fs::write(&owed, b"")?;
-    }
     // What is held of each from an earlier pass was read before the removal: a run still
     // open keeps its logged text in memory, and would index it again.
     for (dir, _) in &removed {
@@ -561,8 +556,18 @@ fn one(
         })
         .collect();
     outputs.sort();
+    // What the ledger says was removed from the run's commands: the first word on their
+    // output, whatever of it the files or the text log still hold.
+    let removed = ttx_log::removals::removed_commands(dir);
+    let mut without: Vec<u64> = removed.keys().copied().collect();
+    without.sort_unstable();
+    let without = if without.is_empty() {
+        String::new()
+    } else {
+        format!(", removed {without:?}")
+    };
     let source = format!(
-        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}, {}{closure}",
+        "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}",
         ttx_model::RULE_VERSION,
         facts.len(),
         facts.last().map_or(0, |(t, _)| *t),
@@ -579,6 +584,11 @@ fn one(
     );
     if idx.ingested(&key)?.as_deref() == Some(source.as_str()) {
         return Ok(());
+    }
+    if !removed.is_empty() {
+        // Its text leaves the index as the run is derived again here, and the database's
+        // pages only with a scrub, which no tombstone asks for.
+        fs::write(owed, b"")?;
     }
     // The daemon also observes every `ttx shell`'s inner pty: the proxy's
     // spool is that recording, and this copy is left out of the index. The
@@ -629,6 +639,8 @@ fn index_one(
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
 ) -> anyhow::Result<()> {
+    // The ledger's word on what its commands wrote, as this pass begins on it.
+    let removed = ttx_log::removals::removed_commands(dir);
     if open.get(dir).is_none_or(|o| o.text_expired != text_expired) {
         let mut session = Session::keyed(key, id)?;
         if let Some(first) = segments.first().and_then(|p| ttx_log::segment_id(p)) {
@@ -789,6 +801,14 @@ fn index_one(
                 })
                 .cloned(),
         );
+        // Nor what the ledger says was removed, by where its command starts: the log may
+        // still hold it, from a pass that crossed the removal.
+        chunks.retain(|(seen, _)| {
+            seen.kind != ttx_index::PIPED
+                || !seen
+                    .from
+                    .is_some_and(|from| removed.values().any(|at| *at == from))
+        });
     }
     submissions.extend(derived.submissions);
     commands.extend(derived.commands);
@@ -816,6 +836,13 @@ fn index_one(
             .with_context(|| format!("index tail for terminal {key}"))?;
         open.get_mut(dir).context("open terminal")?.indexed_prefix = Some(next);
     } else {
+        // Removed from while this pass read it: what it logged may hold what went. The
+        // text is made again by the pass that reads the ledger's new word.
+        if ttx_log::removals::removed_commands(dir) != removed {
+            open.remove(dir);
+            let _ = fs::remove_dir_all(text);
+            anyhow::bail!("output was removed from {key} during the pass: derived again next");
+        }
         idx.replace(key, source, &all)
             .with_context(|| format!("index terminal {key}"))?;
     }
@@ -1328,7 +1355,7 @@ mod tests {
     #[test]
     fn what_a_command_wrote_leaves_the_index_and_the_text_log_once_it_is_removed() {
         use ttx_log::piped::{Kind, Record};
-        use ttx_log::removals::{self, Level, Removal};
+        use ttx_log::removals::{self, Removal};
         let data = tempfile::tempdir().expect("tempdir");
         let name = Id::now().to_string();
         let dir = data.path().join("runs/1000").join(&name);
@@ -1337,7 +1364,9 @@ mod tests {
         let mut w =
             ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("seg");
         const S: u64 = 1_000_000_000;
+        let mut starts = HashMap::new();
         for (tgid, cid) in [(10, 1), (20, 2)] {
+            starts.insert(cid, w.position());
             let args = v1::Args {
                 pid: tgid,
                 tgid,
@@ -1388,21 +1417,19 @@ mod tests {
             (hits(&idx, "output1word"), hits(&idx, "output2word")),
             (1, 1)
         );
-        // As the daemon removes it: the ledger's line, the run's text, then the file.
-        let removal = Removal {
-            cid: 1,
-            level: Level::Output,
-            ..Removal::recording(&name, 1000, 9)
-        };
+        // The ledger's line alone, as a crash after it would leave things: the file and
+        // the logged text still there, and neither is indexed.
+        let removal = Removal::output(&name, 1, (segment.to_bytes(), starts[&1]), 1000, 9);
         removals::append(dir.parent().expect("parent"), &[removal], true).expect("ledger");
+        pass(data.path(), &db, &mut idx, &mut open).expect("pass");
+        let found = |idx: &Index| (hits(idx, "output1word"), hits(idx, "output2word"));
+        assert_eq!(found(&idx), (0, 1));
+        // Then as the daemon finishes it: the run's text, then the file.
         let text = text_dir(data.path(), &dir).expect("text");
         fs::remove_dir_all(&text).expect("text");
         fs::remove_file(ttx_log::piped::path(&dir, 1, 0)).expect("file");
         pass(data.path(), &db, &mut idx, &mut open).expect("pass");
-        assert_eq!(
-            (hits(&idx, "output1word"), hits(&idx, "output2word")),
-            (0, 1)
-        );
+        assert_eq!(found(&idx), (0, 1));
         let commands = idx.commands(10).expect("commands");
         assert_eq!(commands.len(), 2, "the commands themselves stay");
         let logged: Vec<u8> = fs::read_dir(&text)

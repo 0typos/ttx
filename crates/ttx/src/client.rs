@@ -295,11 +295,7 @@ pub fn mark(
 
 /// Remove what one command of a run wrote: the daemon is asked which command of the run
 /// the id names to the kernel, then to remove its output.
-pub fn remove(recording: String, command: &str, level: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        level == "output",
-        "only `output` (what a command wrote) is removed yet: {level} is not built"
-    );
+pub fn remove(recording: String, command: &str) -> anyhow::Result<()> {
     let id: ttx_id::Id = command
         .parse()
         .map_err(|e| anyhow::anyhow!("{command}: {e}"))?;

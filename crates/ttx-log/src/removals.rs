@@ -6,7 +6,8 @@
 //! user's removals lie with that user's recordings. It is a run of records,
 //!
 //! ```text
-//! len u32 | crc32c u32 | at_unix_ns u64 | by_uid u32 | level u8 | 0 0 0 | cid u64 | name
+//! len u32 | crc32c u32 | at_unix_ns u64 | by_uid u32 | level u8 | 0 0 0 | cid u64 |
+//! segment 16 bytes | offset u64 | name
 //! ```
 //!
 //! little-endian, `len` the bytes after the checksum, which covers them. It is appended to
@@ -33,7 +34,7 @@ use crate::crc32c;
 /// The ledger's file name in a directory of recordings.
 pub const LEDGER: &str = "removals";
 /// Bytes before a record's name: its length and checksum, then the fixed fields.
-const FIXED: usize = 8 + 24;
+const FIXED: usize = 8 + 48;
 /// The longest name a record may carry: past it the record is taken as damage.
 const NAME_MAX: usize = 255;
 /// The longest record: a torn tail is shorter.
@@ -87,6 +88,10 @@ pub struct Removal {
     pub name: String,
     /// The command of a run it was taken from; 0 for the recording itself.
     pub cid: u64,
+    /// Where that command starts in the run, its argument frame's segment and offset:
+    /// what its output's text is known by to a reader that has no command ids. Zeros for
+    /// the recording itself.
+    pub from: ([u8; 16], u64),
     pub level: Level,
     /// Who removed it; `u32::MAX` where that was not recorded.
     pub by_uid: u32,
@@ -99,9 +104,26 @@ impl Removal {
         Removal {
             name: name.to_owned(),
             cid: 0,
+            from: ([0; 16], 0),
             level: Level::All,
             by_uid,
             at_unix_ns,
+        }
+    }
+
+    /// What command `cid` of a run wrote, removed; `from` is where the command starts.
+    pub fn output(
+        name: &str,
+        cid: u64,
+        from: ([u8; 16], u64),
+        by_uid: u32,
+        at_unix_ns: u64,
+    ) -> Removal {
+        Removal {
+            cid,
+            from,
+            level: Level::Output,
+            ..Removal::recording(name, by_uid, at_unix_ns)
         }
     }
 
@@ -113,11 +135,13 @@ impl Removal {
     /// The removal as it is written.
     pub fn encode(&self) -> Vec<u8> {
         let name = &self.name.as_bytes()[..self.name.len().min(NAME_MAX)];
-        let mut body = Vec::with_capacity(24 + name.len());
+        let mut body = Vec::with_capacity(FIXED - 8 + name.len());
         body.extend_from_slice(&self.at_unix_ns.to_le_bytes());
         body.extend_from_slice(&self.by_uid.to_le_bytes());
         body.extend_from_slice(&[self.level as u8, 0, 0, 0]);
         body.extend_from_slice(&self.cid.to_le_bytes());
+        body.extend_from_slice(&self.from.0);
+        body.extend_from_slice(&self.from.1.to_le_bytes());
         body.extend_from_slice(name);
         let mut out = Vec::with_capacity(8 + body.len());
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -142,7 +166,7 @@ pub fn decode(bytes: &[u8]) -> (Vec<Removal>, usize) {
             break;
         };
         let word = |i: usize| u64::from_le_bytes(body[i..i + 8].try_into().expect("8 bytes"));
-        let (Some(level), Ok(name)) = (Level::from_u8(body[12]), str::from_utf8(&body[24..]))
+        let (Some(level), Ok(name)) = (Level::from_u8(body[12]), str::from_utf8(&body[48..]))
         else {
             break;
         };
@@ -152,6 +176,7 @@ pub fn decode(bytes: &[u8]) -> (Vec<Removal>, usize) {
         out.push(Removal {
             name: name.to_owned(),
             cid: word(16),
+            from: (body[24..40].try_into().expect("16 bytes"), word(40)),
             level,
             by_uid: u32::from_le_bytes(body[8..12].try_into().expect("4 bytes")),
             at_unix_ns: word(0),
@@ -170,8 +195,8 @@ struct Ledger {
     valid: u64,
     /// Recordings removed whole.
     gone: HashSet<String>,
-    /// The commands of each run that something was removed from.
-    commands: HashMap<String, HashSet<u64>>,
+    /// The commands of each run that something was removed from, and where each starts.
+    commands: HashMap<String, HashMap<u64, ([u8; 16], u64)>>,
     /// More follows what was read than one torn record, and it is not an unwritten
     /// stretch of zeros: a bad record inside the file, with whole ones perhaps after it.
     damaged: bool,
@@ -214,7 +239,7 @@ impl Ledger {
             self.commands
                 .entry(removal.name)
                 .or_default()
-                .insert(removal.cid);
+                .insert(removal.cid, removal.from);
         }
     }
 
@@ -300,7 +325,8 @@ pub fn removed(dir: &Path) -> bool {
 
 /// The commands of the run at `dir` that the ledger says something was removed from: what
 /// they wrote is not to be read, kept or indexed again, whatever is still found of it.
-pub fn removed_commands(dir: &Path) -> HashSet<u64> {
+/// Each with where it starts in the run.
+pub fn removed_commands(dir: &Path) -> HashMap<u64, ([u8; 16], u64)> {
     place(dir)
         .and_then(|(parent, name)| {
             with(parent, |ledger, _| ledger.commands.get(name).cloned()).ok()?
@@ -315,7 +341,7 @@ pub fn removed_from(dir: &Path, cid: u64) -> bool {
             ledger
                 .commands
                 .get(name)
-                .is_some_and(|cids| cids.contains(&cid))
+                .is_some_and(|cids| cids.contains_key(&cid))
         })
         .unwrap_or(false)
     })
@@ -478,16 +504,15 @@ mod tests {
         let parent = tempfile::tempdir().expect("tempdir");
         let dir = |name: &str| parent.path().join(name);
         assert!(!removed(&dir("a")));
-        let output = Removal {
-            cid: 5,
-            level: Level::Output,
-            ..gone("b")
-        };
+        let output = Removal::output("b", 5, ([3; 16], 48), 7, 9);
         append(parent.path(), &[gone("a"), output.clone()], true).expect("append");
         assert!(removed(&dir("a")), "no directory was ever there");
         assert!(!removed(&dir("b")), "one command's output is not the run");
         assert!(removed_from(&dir("b"), 5) && !removed_from(&dir("b"), 6));
-        assert_eq!(removed_commands(&dir("b")), HashSet::from([5]));
+        assert_eq!(
+            removed_commands(&dir("b")),
+            HashMap::from([(5, ([3; 16], 48))])
+        );
         assert!(removed_commands(&dir("a")).is_empty());
         let long = gone(&"n".repeat(NAME_MAX + 1));
         assert!(append(parent.path(), &[long], true).is_err());

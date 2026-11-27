@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ttx_frame::v1::frame::Body;
 use ttx_log::Reader;
 use ttx_log::piped;
-use ttx_log::removals::{self, Level, Removal};
+use ttx_log::removals::{self, Removal};
 use ttx_log::tombstone;
 
 pub struct Deleter {
@@ -119,116 +119,98 @@ impl Deleter {
         self.delete_owned(&dir, uid, id, by, now_ns, is_live, &records, None)
     }
 
-    /// Remove what command `cid` of run `id` wrote (POSITIONS P21's `output`), and nothing
-    /// else of it: of `owner` (anyone's, for root), as `by`. Its kept output goes, its
-    /// expiry markers with it, and the run's derived text, which the indexer makes again
-    /// from the run without it; the ledger says what was removed before any of it goes,
-    /// and from then no reader gives that output even if a crash left some of it.
+    /// Remove what command `cid` of the run `id` of `uid` wrote (POSITIONS P21's `output`),
+    /// and nothing else of it, as `by`. Its kept output goes, its expiry markers with it,
+    /// and the run's derived text, which the indexer makes again from the run without it.
+    /// The ledger says what was removed, and where the command starts, before any of it
+    /// goes: from then no reader gives that output, whatever a crash leaves of it, and
+    /// asking again finishes the removal.
     ///
-    /// Only for a run whose recording is whole. Where a segment of it has expired, the
-    /// derived text is the only copy of what its commands were, and one command's output
-    /// cannot be cut out of that yet: the run is deleted whole instead.
+    /// Only for a run nothing of which has expired. Where a segment has, or another
+    /// command's output, the derived text is the only copy of it, and one command's
+    /// output cannot be cut out of that yet: the run is deleted whole instead.
     pub fn remove_output(
         &self,
         id: &str,
         cid: u64,
-        owner: Option<u32>,
+        uid: u32,
         by: u32,
         now_ns: u64,
     ) -> Result<(), String> {
-        let users: Vec<u32> = match owner {
-            Some(uid) => vec![uid],
-            None => fs::read_dir(self.data.join("runs"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().to_str()?.parse().ok())
-                .collect(),
-        };
-        let run = users
-            .iter()
-            .map(|uid| self.data.join("runs").join(uid.to_string()).join(id))
-            .find(|dir| dir.is_dir());
-        let Some(dir) = run else {
-            return Err(format!("no run {id} of yours in the store"));
-        };
-        let failed = |e: io::Error| format!("{}: {e}", dir.display());
-        let text = dir
-            .strip_prefix(&self.data)
-            .map(|rel| self.data.join("text").join(rel))
-            .map_err(|_| format!("{}: not in the store", dir.display()))?;
+        let dir = self.data.join("runs").join(uid.to_string()).join(id);
+        let text = self.data.join("text/runs").join(uid.to_string()).join(id);
         if !tombstone::no_links(&self.data, &dir) || !tombstone::no_links(&self.data, &text) {
-            return Err(format!("{}: a link in the path", dir.display()));
+            return Err(format!("{id}: a link in the path"));
         }
         // Not while retention is expiring its segments or its output.
         let _pass = self
             .mirror
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tombstone::is_tombstoned(&dir) {
-            return Err(format!("{id} is deleted"));
+        if !dir.is_dir() || tombstone::is_tombstoned(&dir) {
+            return Err(format!("no run {id} of yours in the store"));
         }
+        let failed = |e: io::Error| format!("{id}: {e}");
+        let outputs = [0, 1].map(|slot| piped::path(&dir, cid, slot));
+        let own: Vec<PathBuf> = outputs
+            .iter()
+            .map(|out| tombstone::expired_marker(out))
+            .collect();
         let expired = |within: &Path| {
             fs::read_dir(within)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .any(|e| {
-                    let path = e.path();
-                    path.extension().is_some_and(|x| x == "expired")
-                        && (within != dir || ttx_log::segment_id(&path).is_some())
+                .map(|e| e.path())
+                .any(|path| {
+                    path.extension().is_some_and(|x| x == "expired") && !own.contains(&path)
                 })
         };
         if expired(&dir) || expired(&text) {
             return Err(format!(
-                "part of {id} has expired, and what its commands were is kept only as text \
-                 that one command's output cannot be cut out of yet: delete the run instead"
+                "part of {id} has expired, and is kept only as text that one command's output \
+                 cannot be cut out of yet: delete the run instead"
             ));
         }
-        let mut files = Vec::new();
-        for slot in 0..2 {
-            let out = piped::path(&dir, cid, slot);
-            let marker = tombstone::expired_marker(&out);
-            if out.exists() {
-                // One still written to would be made again by the next of its bytes.
-                let abandoned = fs::metadata(&out)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|at| {
-                        at.elapsed()
-                            .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
-                    });
-                if !piped::finished(&out) && !abandoned {
-                    return Err(format!(
-                        "command {cid} of {id} is still writing: remove what it wrote once it ends"
-                    ));
-                }
-                files.push(out);
-            }
-            if marker.exists() {
-                files.push(marker);
-            }
+        let Some(from) = command_start(&dir, cid) else {
+            return Err(format!("{id} holds no command {cid}"));
+        };
+        // Begun before, and cut short: finished now, whatever is left of it. The capture
+        // side keeps nothing more of the command once the ledger has its line.
+        let begun = removals::removed_from(&dir, cid);
+        // One still written to would be made again by the next of its bytes.
+        let writing = outputs.iter().any(|out| {
+            let abandoned = fs::metadata(out)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| {
+                    at.elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
+                });
+            out.exists() && !piped::finished(out) && !abandoned
+        });
+        if !begun && writing {
+            return Err(format!(
+                "command {cid} of {id} is still writing: remove what it wrote once it ends"
+            ));
         }
-        if files.is_empty() {
+        if !begun && !outputs.iter().chain(&own).any(|path| path.exists()) {
             return Err(format!("nothing command {cid} of {id} wrote is kept"));
         }
         let Some((parent, name)) = place(&dir) else {
-            return Err(format!("{}: not a run", dir.display()));
+            return Err(format!("{id}: not a run"));
         };
-        let removal = Removal {
-            cid,
-            level: Level::Output,
-            ..Removal::recording(name, by, now_ns)
-        };
-        removals::append(parent, &[removal], true).map_err(failed)?;
+        if !begun {
+            let removal = Removal::output(name, cid, from, by, now_ns);
+            removals::append(parent, &[removal], true).map_err(failed)?;
+        }
         // The text before the files: an indexer that finds the files gone finds this gone.
         match fs::remove_dir_all(&text) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", text.display()));
-            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
             _ => {}
         }
-        for file in files {
-            match fs::remove_file(&file) {
+        // Both, looked for or not: the capture side may have made one since.
+        for file in outputs.iter().chain(&own) {
+            match fs::remove_file(file) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(failed(e)),
                 _ => {}
             }
@@ -766,6 +748,39 @@ pub fn sweep(deleted: &[PathBuf], most: usize, within: Duration) -> io::Result<u
     failure.map_or(Ok(gone), Err)
 }
 
+/// Where command `cid` starts in the run at `dir`: the segment and offset of its first
+/// argument frame, which its output's text is known by.
+fn command_start(dir: &Path, cid: u64) -> Option<([u8; 16], u64)> {
+    let mut segments: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+        .collect();
+    segments.sort();
+    for segment in segments {
+        let (Some(id), Ok(mut reader)) = (ttx_log::segment_id(&segment), Reader::open(&segment))
+        else {
+            continue;
+        };
+        loop {
+            let at = reader.offset();
+            let Some(Ok(payload)) = reader.next() else {
+                break;
+            };
+            if let Ok(ttx_frame::v1::Frame {
+                body: Some(Body::Args(args)),
+                ..
+            }) = ttx_frame::decode(&payload)
+                && args.cid == cid
+            {
+                return Some((id.to_bytes(), at));
+            }
+        }
+    }
+    None
+}
+
 /// The directory a recording is in, and its name there.
 fn place(dir: &Path) -> Option<(&Path, &str)> {
     Some((dir.parent()?, dir.file_name()?.to_str()?))
@@ -1152,80 +1167,123 @@ mod tests {
         deleter.settle(&store, &deferred).expect("already gone");
     }
 
-    #[test]
-    fn what_one_command_wrote_is_removed_from_a_whole_run_and_noted() {
-        use ttx_log::piped::{Found, Kind as Part, Record};
-        let data = tempfile::tempdir().expect("tempdir");
-        let deleter = Deleter::new(data.path().to_path_buf());
+    /// A run of uid 1000 with commands 5, 6 and 7, each having written `secret` to its
+    /// output, 7 not yet ended, and derived text: its id, directory and text directory.
+    fn run_with_output(data: &Path) -> (String, PathBuf, PathBuf) {
+        use ttx_log::piped::{Kind as Part, Record};
         let id = Id::now().to_string();
-        let dir = data.path().join("runs/1000").join(&id);
-        let text = data.path().join("text/runs/1000").join(&id);
+        let dir = data.join("runs/1000").join(&id);
+        let text = data.join("text/runs/1000").join(&id);
         fs::create_dir_all(&dir).expect("run");
         fs::create_dir_all(&text).expect("text");
-        let segment = dir.join(format!("{}.seg", Id::now()));
-        fs::write(&segment, b"frames").expect("segment");
-        fs::write(text.join("a.seg"), b"derived").expect("text");
-        let output = |cid: u64, end: bool| {
-            let mut bytes = Record {
+        let segment = Id::now();
+        let mut w =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("segment");
+        for cid in [5, 6, 7] {
+            let args = v1::Args {
+                cid,
+                ..Default::default()
+            };
+            w.append(&ttx_frame::encode(&v1::Frame {
+                time: None,
+                body: Some(Body::Args(args)),
+            }))
+            .expect("append");
+            let record = |kind, data: &[u8]| Record {
                 ts_unix_ns: 1,
                 offset: 0,
-                kind: Part::Data,
-                data: b"secret".to_vec(),
-            }
-            .encode();
-            if end {
-                let end = Record {
-                    ts_unix_ns: 2,
-                    offset: 6,
-                    kind: Part::End,
-                    data: Vec::new(),
-                };
-                bytes.extend(end.encode());
+                kind,
+                data: data.to_vec(),
+            };
+            let mut bytes = record(Part::Data, b"secret").encode();
+            if cid != 7 {
+                bytes.extend(record(Part::End, b"").encode());
             }
             fs::write(piped::path(&dir, cid, 0), bytes).expect("output");
-        };
-        output(5, true);
-        output(6, true);
-        output(7, false);
+        }
+        w.sync().expect("sync");
+        fs::write(text.join("a.seg"), b"derived").expect("text");
+        (id, dir, text)
+    }
+
+    #[test]
+    fn what_one_command_wrote_is_removed_from_its_run_and_noted() {
+        use ttx_log::piped::Found;
+        let data = tempfile::tempdir().expect("tempdir");
+        let deleter = Deleter::new(data.path().to_path_buf());
+        let (id, dir, text) = run_with_output(data.path());
+        // Its error expired before: that marker is its own, and goes with the rest.
         fs::write(tombstone::expired_marker(&piped::path(&dir, 5, 1)), b"cap").expect("marker");
-        let remove = |cid, owner| deleter.remove_output(&id, cid, owner, 1000, 9);
-        // Not another user's, not one still writing, not one that kept nothing.
-        assert!(remove(5, Some(1001)).is_err());
-        assert!(
-            remove(7, Some(1000))
-                .expect_err("writing")
-                .contains("still writing")
-        );
-        assert!(
-            remove(8, Some(1000))
-                .expect_err("nothing")
-                .contains("nothing")
-        );
-        assert!(text.exists(), "a refusal removes nothing");
-        remove(5, Some(1000)).expect("remove");
+        deleter
+            .remove_output(&id, 5, 1000, 1000, 9)
+            .expect("remove");
         assert!(!piped::path(&dir, 5, 0).exists());
         assert!(!tombstone::expired_marker(&piped::path(&dir, 5, 1)).exists());
         assert!(!text.exists(), "the indexer makes the run's text again");
         // Said removed, not expired or never kept; the rest of the run is as it was.
         assert_eq!(piped::find(&dir, 5, 0), Found::Removed);
         assert!(matches!(piped::find(&dir, 6, 0), Found::Piped(_)));
-        assert!(segment.exists() && !tombstone::is_tombstoned(&dir));
-        let ledger = fs::read(dir.with_file_name(removals::LEDGER)).expect("ledger");
-        let line = Removal {
-            cid: 5,
-            level: Level::Output,
-            ..Removal::recording(&id, 1000, 9)
+        assert!(!tombstone::is_tombstoned(&dir));
+        let ledger =
+            removals::decode(&fs::read(dir.with_file_name(removals::LEDGER)).expect("read")).0;
+        let [line] = ledger.as_slice() else {
+            panic!("one line: {ledger:?}");
         };
-        assert_eq!(removals::decode(&ledger).0, [line]);
-        // A run part of which has expired: its text is the only copy of what its commands
-        // were, and is not cut into.
-        fs::write(tombstone::expired_marker(&segment), b"retention").expect("expire");
-        assert!(
-            remove(6, Some(1000))
-                .expect_err("expired")
-                .contains("expired")
+        assert_eq!(
+            (line.name.as_str(), line.cid, line.by_uid),
+            (id.as_str(), 5, 1000)
         );
-        assert!(piped::path(&dir, 6, 0).exists());
+        assert_eq!(
+            Some(line.from),
+            command_start(&dir, 5),
+            "where the command starts"
+        );
+        // Cut short after its line: asked again, what is left of it goes, with no second line.
+        fs::create_dir_all(&text).expect("text, as a crash left it");
+        fs::write(piped::path(&dir, 5, 0), b"left").expect("left over");
+        deleter
+            .remove_output(&id, 5, 1000, 1000, 10)
+            .expect("again");
+        assert!(!text.exists() && !piped::path(&dir, 5, 0).exists());
+        let ledger = fs::read(dir.with_file_name(removals::LEDGER)).expect("read");
+        assert_eq!(removals::decode(&ledger).0.len(), 1);
+    }
+
+    #[test]
+    fn what_a_command_wrote_is_not_removed_where_that_would_take_more_or_less() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let deleter = Deleter::new(data.path().to_path_buf());
+        let (id, dir, text) = run_with_output(data.path());
+        let remove = |cid, uid| deleter.remove_output(&id, cid, uid, uid, 9);
+        // Not another user's run, a command still writing, one the run does not hold, or
+        // one that kept nothing.
+        assert!(remove(5, 1001).is_err());
+        assert!(
+            remove(7, 1000)
+                .expect_err("writing")
+                .contains("still writing")
+        );
+        assert!(remove(8, 1000).expect_err("unknown").contains("no command"));
+        fs::remove_file(piped::path(&dir, 6, 0)).expect("nothing kept");
+        assert!(remove(6, 1000).expect_err("nothing").contains("nothing"));
+        // Where anything else of the run has expired, its text is the only copy of that:
+        // another command's output, a segment of the run, or a segment of the text.
+        let other = tombstone::expired_marker(&piped::path(&dir, 6, 0));
+        let segment = dir.join(format!("{}.expired", Id::now()));
+        let logged = text.join("a.expired");
+        for marker in [&other, &segment, &logged] {
+            fs::write(marker, b"retention").expect("expire");
+            assert!(
+                remove(5, 1000).expect_err("expired").contains("expired"),
+                "{marker:?}"
+            );
+            fs::remove_file(marker).expect("unexpire");
+        }
+        assert!(text.join("a.seg").exists() && piped::path(&dir, 5, 0).exists());
+        assert!(
+            !dir.with_file_name(removals::LEDGER).exists(),
+            "a refusal notes nothing"
+        );
     }
 
     #[test]

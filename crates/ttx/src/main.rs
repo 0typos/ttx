@@ -315,11 +315,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 command,
             } => client::mark(recording, &verb, level, command),
             Store::Marks => client::marks(),
-            Store::Remove {
-                recording,
-                command,
-                level,
-            } => client::remove(recording, &command, &level),
+            Store::Remove { recording, command } => client::remove(recording, &command),
         },
         Command::Index { command } => match command {
             Index::Build(build) => ingest::index(build),

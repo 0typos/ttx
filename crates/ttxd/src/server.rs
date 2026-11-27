@@ -2408,13 +2408,14 @@ impl Ttxd for Service {
             // Not undone: only by the run's user's own hand (as a grant is issued), or root.
             if uid != 0 {
                 typed_by_hand(&live, pid, &peer, "what a command wrote is removed")?;
-                if of != uid {
-                    return Err(Status::not_found("no such run of yours"));
-                }
+            }
+            // Past the attestation: a refusal now is worth recording.
+            if uid != 0 && of != uid {
+                return Ok(Err(Status::not_found("no such run of yours")));
             }
             Ok::<_, Status>(
                 deleter
-                    .remove_output(&id.to_string(), cid, Some(of), uid, now_unix_ns())
+                    .remove_output(&id.to_string(), cid, of, uid, now_unix_ns())
                     .map_err(Status::failed_precondition),
             )
         })

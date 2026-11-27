@@ -652,9 +652,6 @@ pub enum Store {
         /// The command, by id (`ttx index commands --store --recording` shows them).
         #[arg(long, value_name = "ID")]
         command: String,
-        /// How much of it. Only `output` (what it wrote) is removed yet.
-        #[arg(long, default_value = "output", value_parser = ["output", "input", "command", "all"])]
-        level: String,
     },
     /// Mark a recording, or one of its commands, to keep or to remove; `clear` takes the
     /// mark away. A mark is a note: nothing is removed, hidden or kept by it yet.

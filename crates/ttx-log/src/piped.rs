@@ -267,7 +267,7 @@ impl Ends {
         }
         Ends {
             ends,
-            removed: crate::removals::removed_commands(run),
+            removed: crate::removals::removed_commands(run).into_keys().collect(),
         }
     }
 
@@ -410,18 +410,14 @@ mod tests {
 
     #[test]
     fn what_a_command_wrote_is_not_given_once_the_ledger_says_it_was_removed() {
-        use crate::removals::{self, Level, Removal};
+        use crate::removals::{self, Removal};
 
         let parent = tempfile::tempdir().expect("tempdir");
         let run = parent.path().join("run");
         fs::create_dir(&run).expect("run");
         fs::write(path(&run, 5, 0), data(0, b"secret").encode()).expect("write");
         fs::write(path(&run, 6, 0), data(0, b"kept").encode()).expect("write");
-        let removal = Removal {
-            cid: 5,
-            level: Level::Output,
-            ..Removal::recording("run", 7, 9)
-        };
+        let removal = Removal::output("run", 5, ([0; 16], 0), 7, 9);
         removals::append(parent.path(), &[removal], true).expect("ledger");
         // Its file still there, as a crash would leave it: the ledger is read first.
         assert_eq!(find(&run, 5, 0), Found::Removed);

@@ -55,6 +55,22 @@ impl Unsearchables {
     }
 }
 
+/// Whether a hit begins where a command starts whose output was removed on purpose: the
+/// ledger is the first word, and the index, which an indexer clears in its own time, is
+/// not served past it.
+fn removed_output(data: &Path, hit: &ttx_api::v1::StoreHit) -> bool {
+    let (Some(key), Ok(segment), Some(offset)) = (
+        RecordingKey::parse(&hit.recording),
+        <[u8; 16]>::try_from(hit.segment.as_slice()),
+        hit.offset,
+    ) else {
+        return false;
+    };
+    ttx_log::removals::removed_commands(&key.dir(data))
+        .values()
+        .any(|from| *from == (segment, offset))
+}
+
 /// The recordings a history request may read.
 pub(super) enum HistoryScope {
     All,
@@ -149,7 +165,9 @@ pub(super) fn search_child(
     }
     let mut unsearchable = Unsearchables::default();
     reply.hits.retain_mut(|hit| {
-        !unsearchable.hides_hit(data, hit) && resolve_store_hit(data, hit, requires_root)
+        !unsearchable.hides_hit(data, hit)
+            && !removed_output(data, hit)
+            && resolve_store_hit(data, hit, requires_root)
     });
     Ok(reply)
 }

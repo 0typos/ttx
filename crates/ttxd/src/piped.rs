@@ -502,7 +502,7 @@ fn write(
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         // Deleted between the look and the making: the deletion has already swept the
         // directory, so this file is removed here or nowhere.
-        if tombstone::is_tombstoned(dir) {
+        if gone(dir, cid) {
             let _ = fs::remove_file(&path);
             return Err(io::ErrorKind::NotFound.into());
         }
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn nothing_more_is_kept_of_a_command_whose_output_was_removed() {
-        use ttx_log::removals::{self, Level, Removal};
+        use ttx_log::removals::{self, Removal};
         let parent = tempfile::tempdir().expect("tempdir");
         let run = parent.path().join("run");
         fs::create_dir(&run).expect("run");
@@ -734,15 +734,17 @@ mod tests {
         piped.follow(5, (50, own()), run.clone(), &both, [None, None]);
         piped.follow(6, (60, own()), run.clone(), &both[..1], [None, None]);
         // Its output ended and was removed while its error is still followed.
-        let removal = Removal {
-            cid: 5,
-            level: Level::Output,
-            ..Removal::recording("run", 7, 9)
-        };
+        let removal = Removal::output("run", 5, ([0; 16], 0), 7, 9);
         removals::append(parent.path(), &[removal], true).expect("ledger");
         piped.data(1, 5, 1, 0, b"late");
         piped.end(2, 5, 1, 4);
         assert!(!piped::path(&run, 5, 1).exists());
+        // Nor the end of one that wrote nothing.
+        piped.follow(7, (70, own()), run.clone(), &both[..1], [None, None]);
+        let removal = Removal::output("run", 7, ([0; 16], 0), 7, 9);
+        removals::append(parent.path(), &[removal], true).expect("ledger");
+        piped.end(2, 7, 0, 0);
+        assert!(!run.join(piped::ENDS).exists());
         // Another command of the run is kept as before.
         piped.data(1, 6, 0, 0, b"kept");
         piped.end(2, 6, 0, 4);
