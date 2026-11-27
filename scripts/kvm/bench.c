@@ -1,0 +1,73 @@
+// Fixed loads for the bench scenario. Each prints one `wall_ns=<n> bytes=<n> calls=<n>` line.
+//   bench lines BYTES LEN   lines of LEN bytes (newline included) to stdout, 64 KiB a write
+//   bench blocks BYTES      newline-free 64 KiB writes to stdout
+//   bench devnull N         N one-byte writes to /dev/null: the cost every write(2) pays
+//   bench spawn N PATH      N fork+exec+wait of PATH
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
+static int stream(uint64_t bytes, const char *block, size_t size) {
+    uint64_t done = 0, calls = 0, start = ns();
+    while (done < bytes) {
+        size_t n = bytes - done < size ? (size_t)(bytes - done) : size;
+        ssize_t w = write(STDOUT_FILENO, block, n);
+        if (w <= 0) return 2;
+        done += (uint64_t)w;
+        calls++;
+    }
+    fprintf(stderr, "wall_ns=%lu bytes=%lu calls=%lu\n", ns() - start, done, calls);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    static char block[65536];
+    if (argc == 4 && strcmp(argv[1], "lines") == 0) {
+        size_t len = strtoul(argv[3], 0, 10);
+        if (len < 2) return 1;
+        for (size_t i = 0; i < sizeof(block); i++)
+            block[i] = (i + 1) % len == 0 ? '\n' : 'a' + i % 26;
+        // Whole lines only, so every write starts at a line.
+        return stream(strtoull(argv[2], 0, 10), block, sizeof(block) / len * len);
+    }
+    if (argc == 3 && strcmp(argv[1], "blocks") == 0) {
+        for (size_t i = 0; i < sizeof(block); i++) block[i] = 'a' + i % 26;
+        return stream(strtoull(argv[2], 0, 10), block, sizeof(block));
+    }
+    if (argc == 3 && strcmp(argv[1], "devnull") == 0) {
+        uint64_t n = strtoull(argv[2], 0, 10), start;
+        int fd = open("/dev/null", O_WRONLY);
+        if (fd < 0) return 2;
+        start = ns();
+        for (uint64_t i = 0; i < n; i++)
+            if (write(fd, "x", 1) != 1) return 3;
+        fprintf(stderr, "wall_ns=%lu bytes=%lu calls=%lu\n", ns() - start, n, n);
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "spawn") == 0) {
+        uint64_t n = strtoull(argv[2], 0, 10), start = ns();
+        for (uint64_t i = 0; i < n; i++) {
+            pid_t child = fork();
+            if (child == 0) {
+                execl(argv[3], argv[3], (char *)0);
+                _exit(127);
+            }
+            int status;
+            if (child < 0 || waitpid(child, &status, 0) != child) return 2;
+        }
+        fprintf(stderr, "wall_ns=%lu bytes=0 calls=%lu\n", ns() - start, n);
+        return 0;
+    }
+    return 1;
+}

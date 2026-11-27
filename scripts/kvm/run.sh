@@ -34,7 +34,9 @@ done
 ln -s bash "$root/bin/sh"
 install_program "$bin/ttxd"
 install_program "$bin/ttx"
-for helper in mix gapcheck handoffs; do
+# The bench scenario profiles the daemon when perf is there.
+[[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(command -v perf)"
+for helper in mix gapcheck handoffs bench bpfstat; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done
 cc -O1 -shared -fPIC -o "$root/lib64/libttx-stall.so" "$here/stall.c"
@@ -44,18 +46,18 @@ for scenario in "${scenarios[@]}"; do
     cat "$here/prelude.sh" "$here/$scenario.sh" >"$root/init"
     chmod +x "$root/init"
     (cd "$root" && find . -print0 | cpio --quiet --null -o -H newc | gzip -1) >"$work/initramfs.gz"
-    timeout 120 qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 4 -nodefaults \
+    # TTX_KVM_CPUS pins the guest to host CPUs (a bench's numbers are steadier).
+    timeout "${TTX_KVM_TIMEOUT:-120}" ${TTX_KVM_CPUS:+taskset -c "$TTX_KVM_CPUS"} qemu-system-x86_64 -enable-kvm -cpu host -m 1536 -smp 4 -nodefaults \
         -serial stdio -display none -nic none -no-reboot -kernel "$kernel" \
         -initrd "$work/initramfs.gz" -append 'console=ttyS0 quiet panic=-1' \
         </dev/null >"$work/$scenario.log" 2>&1 || true
+    grep -a '^TTX-BENCH' "$work/$scenario.log" || true
+    [[ -z ${TTX_KVM_KEEP:-} ]] || cp "$work/$scenario.log" "$TTX_KVM_KEEP/"
     if grep -aq 'TTX-CONTROL-OK' "$work/$scenario.log" && grep -aq 'TTX-GUEST-EXIT=0' "$work/$scenario.log"; then
         echo "PASS $scenario"
     else
         echo "FAIL $scenario"
         grep -a 'TTX-CONTROL-FAIL\|TTX-GUEST-EXIT\|panicked' "$work/$scenario.log" | tail -5 || true
-        if [[ -n ${TTX_KVM_KEEP:-} ]]; then
-            cp "$work/$scenario.log" "$TTX_KVM_KEEP/"
-        fi
         failed=1
     fi
 done
