@@ -35,7 +35,7 @@ use ttx_api::proxy::PRIVATE_INTERVAL;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 
-use ttx_log::Rotating;
+use ttx_log::{Rotating, origin};
 
 use crate::spool::{Delivery, start_writer};
 use ttx_proxy::Spool;
@@ -1892,6 +1892,14 @@ pub(crate) fn terminal_frame(id: Id, index: i32) -> v1::Frame {
         subtype: 0,
         proxy_pid: std::process::id(),
         proxy_start: own_start_ticks(),
+        origin: Some(v1::Origin {
+            machine: origin::published(&ttx_api::socket_path())
+                .map(|id| id.to_bytes().to_vec())
+                .unwrap_or_default(),
+            host: origin::host(),
+            // SAFETY: getuid cannot fail.
+            user: origin::user(unsafe { libc::getuid() }),
+        }),
     }))
 }
 

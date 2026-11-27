@@ -17,6 +17,19 @@ message Time {
   uint64 unix_ns = 2;
 }
 
+// Where a recording was made (POSITIONS P20), as its writer knew it then: a number alone
+// does not say whose a recording is once it is read on another machine. A reader finds any
+// of these empty in frames written before them, and where the writer could not tell.
+message Origin {
+  // The id the machine's store generated for itself: 16 bytes.
+  bytes machine = 1;
+  // The host's name.
+  string host = 2;
+  // The login name of the user it was recorded for. Empty for an observed terminal, whose
+  // owner is known only at its release (`Owner`).
+  string user = 3;
+}
+
 message Frame {
   Time time = 1;
   oneof body {
@@ -62,6 +75,7 @@ message Run {
   // after lost events). Empty after a daemon start: the launcher's runs are joined by boot,
   // pid and start.
   bytes continues = 9;
+  Origin origin = 10;
 }
 
 // What a command was started with, read from the kernel as it was started, in its
@@ -367,6 +381,9 @@ message Terminal {
   // The proxy's start, in clock ticks since boot: with the pid and boot,
   // which process it was (a pid is reused).
   uint64 proxy_start = 6;
+  // A `ttx shell` writes this frame itself: there the origin is what the user's own
+  // process said.
+  Origin origin = 7;
 }
 
 // A change in what is recorded, written where it happened: `untracked`

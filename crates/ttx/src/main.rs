@@ -491,12 +491,13 @@ fn describe(frame: &v1::Frame) -> String {
         }
         Some(Body::Exec(e)) => format!("{} {}", process(e.process.as_ref()), tty(e.ctty.as_ref())),
         Some(Body::Run(r)) => format!(
-            "uid {} launcher {} {}[{}] started {} ns after boot",
+            "uid {} launcher {} {}[{}] started {} ns after boot{}",
             r.uid,
             if r.launcher_pid == 0 { "(any)" } else { "" },
             client::clean(&r.launcher_comm),
             r.launcher_pid,
-            r.launcher_start_ns
+            r.launcher_start_ns,
+            origin(r.origin.as_ref())
         ),
         Some(Body::Args(a)) => format!(
             "pid {}{} {:?}{}{}{}",
@@ -538,10 +539,11 @@ fn describe(frame: &v1::Frame) -> String {
                 String::new()
             };
             format!(
-                "{id} boot {} {} subtype {}{proxy}",
+                "{id} boot {} {} subtype {}{proxy}{}",
                 t.boot_id,
                 tty(t.tty.as_ref()),
-                t.subtype
+                t.subtype,
+                origin(t.origin.as_ref())
             )
         }
         Some(Body::Release(r)) => tty(r.tty.as_ref()),
@@ -647,6 +649,19 @@ fn process(p: Option<&v1::Process>) -> String {
         format!(
             "{}[{}] ppid {} pgid {} sid {}",
             p.comm, p.pid, p.ppid, p.pgid, p.sid
+        )
+    })
+}
+
+/// Where a frame says it was recorded, for a dump; nothing for a frame that says none.
+fn origin(o: Option<&v1::Origin>) -> String {
+    o.map_or_else(String::new, |o| {
+        let machine = <[u8; 16]>::try_from(o.machine.as_slice())
+            .map_or_else(|_| "?".into(), |b| ttx_id::Id::from_bytes(b).to_string());
+        format!(
+            " machine {machine} host {} user {}",
+            client::clean(&o.host),
+            client::clean(&o.user)
         )
     })
 }

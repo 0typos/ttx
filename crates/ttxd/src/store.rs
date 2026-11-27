@@ -155,6 +155,9 @@ pub struct Store {
     /// Whether those are recorded at all (`--record-commands`): off, what the kernel still
     /// sends, from programs loaded with another setting, is dropped here.
     pub record_commands: bool,
+    /// Where this store records (the machine and host), for the frames that name a
+    /// terminal; none in a store opened without one.
+    pub(crate) origin: Option<v1::Origin>,
     /// The kernel's counts, as last read, of commands its queue had no room for and of
     /// private processes it had no room to mark.
     args_lost: Option<[u64; 3]>,
@@ -299,6 +302,7 @@ impl Store {
         Ok(Store {
             runs,
             record_commands: false,
+            origin: None,
             args_lost: None,
             out_lost: None,
             root: root.to_path_buf(),
@@ -1634,6 +1638,7 @@ impl Store {
                         subtype: u32::from(h.subtype),
                         proxy_pid: 0,
                         proxy_start: 0,
+                        origin: self.origin.clone(),
                     })),
                 })?;
                 w.frames += 1;

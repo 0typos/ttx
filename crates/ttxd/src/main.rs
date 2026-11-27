@@ -200,6 +200,18 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .with_context(|| format!("open store at {}", data_dir.display()))?;
     store.record_commands = level == Level::Pipes;
     store.runs.piped = Some(piped::Piped::new(opts.output_max));
+    // Without a machine id the frames say no origin, rather than half of one.
+    let machine = ttx_log::origin::machine(&data_dir)
+        .inspect_err(|e| {
+            eprintln!("ttxd: machine id: {e}: recordings will not say where they were made")
+        })
+        .ok();
+    store.origin = machine.map(|id| ttx_frame::v1::Origin {
+        machine: id.to_bytes().to_vec(),
+        host: ttx_log::origin::host(),
+        user: String::new(),
+    });
+    store.runs.origin = store.origin.clone();
     let mutes = Arc::new(Mutex::new(mute::Mutes::load(&data_dir, &boot_id)));
     let rules = Arc::new(Mutex::new(rules::Rules::new(opts.rules.clone())));
     store.runs.mutes = Some(Arc::clone(&mutes));
@@ -314,8 +326,9 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         health.emit("pty-owner", 1, "the kernel PTY owner hook is unavailable");
     }
     let pending_spools = Arc::new(owned::PendingSpools::default());
+    let socket = ttx_api::socket_path();
     server::spawn(
-        &ttx_api::socket_path(),
+        &socket,
         Arc::clone(&live),
         Some(server::Tracking {
             storage: Arc::clone(&storage),
@@ -349,6 +362,12 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         // Unlike grants, keys outlive a reboot: they name sessions by id.
         Arc::new(Mutex::new(keys::Keys::load(data_dir.join("keys.pb")))),
     )?;
+    // Beside the socket, where a `ttx shell` can read it for its own terminal frame.
+    if let Some(id) = machine
+        && let Err(e) = ttx_log::origin::publish(&socket, id)
+    {
+        eprintln!("ttxd: publish the machine id: {e}");
+    }
     install_signals();
     {
         let live = Arc::clone(&live);

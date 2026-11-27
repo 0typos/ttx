@@ -80,6 +80,10 @@ pub(crate) struct Runs {
     slices: HashMap<u64, u32>,
     /// What the commands write, where that is kept.
     pub(crate) piped: Option<crate::piped::Piped>,
+    /// Where the store records (the machine and host), for each run's first frame.
+    pub(crate) origin: Option<v1::Origin>,
+    /// Login names asked for already: the name service is not asked at every run.
+    users: HashMap<u32, String>,
     /// Launchers not to record.
     pub(crate) mutes: Option<std::sync::Arc<std::sync::Mutex<crate::mute::Mutes>>>,
     /// Runs whose note of unsearchable commands has lines not yet synced.
@@ -182,6 +186,8 @@ impl Runs {
             slices_root: PathBuf::from("/sys/fs/cgroup/user.slice"),
             slices: HashMap::new(),
             piped: None,
+            origin: None,
+            users: HashMap::new(),
             mutes: None,
             noted: std::collections::HashSet::new(),
         })
@@ -370,6 +376,14 @@ impl Runs {
             .unwrap_or_default();
         let (tty, terminal) = launcher.filter(|_| key.1 != 0).unzip();
         let terminal_id = terminal.flatten();
+        let origin = self.origin.clone().map(|origin| v1::Origin {
+            user: self
+                .users
+                .entry(uid)
+                .or_insert_with(|| ttx_log::origin::user(uid))
+                .clone(),
+            ..origin
+        });
         append(
             &mut run,
             &v1::Frame {
@@ -390,6 +404,7 @@ impl Runs {
                         .get(&key)
                         .map(|(id, _)| id.to_bytes().to_vec())
                         .unwrap_or_default(),
+                    origin,
                 })),
             },
         )?;
@@ -899,6 +914,38 @@ mod tests {
 
         assert!(real_run.join(CLOSED).is_file());
         assert!(!external_run.join(CLOSED).exists());
+    }
+
+    #[test]
+    fn a_run_says_where_it_was_recorded_and_for_which_user_by_name() {
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        // Root's uid: the one name every host has.
+        let mut h = header(std::process::id(), 5, 7);
+        h.uid = 0;
+        let here = v1::Origin {
+            machine: Id::from_u128(9).to_bytes().to_vec(),
+            host: "here".into(),
+            user: String::new(),
+        };
+        runs.origin = Some(here.clone());
+        let argv = b"example\0";
+        h.len = argv.len() as u32;
+        h.total = h.len;
+        runs.args(time(1), &h, argv, true, None)
+            .expect("record command");
+        runs.sync().expect("publish run");
+        let frames = frames(&run_dirs(root.path(), 0)[0]);
+        let Body::Run(run) = &frames[0] else {
+            panic!("a run frame first");
+        };
+        assert_eq!(
+            run.origin,
+            Some(v1::Origin {
+                user: "root".into(),
+                ..here
+            })
+        );
     }
 
     #[test]

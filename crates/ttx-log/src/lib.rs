@@ -14,6 +14,7 @@
 mod crc32c;
 mod index;
 pub mod migrate;
+pub mod origin;
 pub mod piped;
 mod rotating;
 pub mod tombstone;
