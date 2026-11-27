@@ -1518,15 +1518,18 @@ pub(crate) fn owned_proxies(dirs: &[String]) -> std::collections::HashSet<(Strin
 
 /// What [`owned_proxies`] found, kept by recording directory between reads: a recording's
 /// terminal frame is its first and is never rewritten, so each is opened once, not at every
-/// pass of an indexer that stays up.
+/// pass of an indexer that stays up. A recording stays in the answer while its directory
+/// does, so also once it is deleted or its first segment has expired, where a fresh read
+/// would no longer find it: the answer only ever leaves more observed copies out.
 #[derive(Default)]
 pub(crate) struct OwnedProxies {
-    seen: HashMap<PathBuf, (String, u32)>,
+    /// By directory: the proxy, or none where the first frame names none.
+    seen: HashMap<PathBuf, Option<(String, u32)>>,
 }
 
 impl OwnedProxies {
     /// (boot id, proxy pid) of every owned recording among `dirs` now: one no longer listed
-    /// is forgotten, and one whose terminal frame could not be read yet is tried again.
+    /// is forgotten, and one whose first frame could not be read yet is tried again.
     pub(crate) fn read(&mut self, dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
         let mut listed = std::collections::HashSet::new();
         for dir in dirs {
@@ -1543,26 +1546,27 @@ impl OwnedProxies {
             }
         }
         self.seen.retain(|dir, _| listed.contains(dir));
-        self.seen.values().cloned().collect()
+        self.seen.values().flatten().cloned().collect()
     }
 }
 
 /// The boot id and proxy pid in an owned recording's terminal frame, the first frame of its
-/// first segment.
-fn owned_proxy(recording: &Path) -> Option<(String, u32)> {
+/// first segment: none inside where that frame is something else or names no proxy, and
+/// none at all while there is no frame to read.
+fn owned_proxy(recording: &Path) -> Option<Option<(String, u32)>> {
     let first = fs::read_dir(recording)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "seg"))
         .min()?;
     let payload = Reader::open(&first).ok()?.next()?.ok()?;
-    match ttx_frame::decode(&payload) {
-        Ok(v1::Frame {
+    Some(match ttx_frame::decode(&payload).ok()? {
+        v1::Frame {
             body: Some(Body::Terminal(term)),
             ..
-        }) if term.proxy_pid != 0 => Some((term.boot_id, term.proxy_pid)),
+        } if term.proxy_pid != 0 => Some((term.boot_id, term.proxy_pid)),
         _ => None,
-    }
+    })
 }
 
 /// The process that first wrote this observed terminal's master.
@@ -1666,7 +1670,10 @@ impl HostReader {
                     },
                 );
         if !appended {
-            *self = Self::default();
+            *self = Self {
+                owned: std::mem::take(&mut self.owned),
+                ..Self::default()
+            };
         }
         // The newest segment read may have grown; those before it are done,
         // and reading them again would take their boot for a new one.
@@ -2166,6 +2173,25 @@ mod tests {
         // Read once and remembered: its segments are not opened again, and a recording
         // that is gone is forgotten.
         let mut remembered = OwnedProxies::default();
+        // One with no frame yet is tried again at the next read.
+        let late = root.path().join("late");
+        fs::create_dir(&late).unwrap();
+        assert_eq!(remembered.read(&dirs), HashSet::from([expected.clone()]));
+        let id = Id::from_u128(7);
+        let mut segment = ttx_log::Writer::create(&late.join(format!("{id}.seg")), id).unwrap();
+        segment
+            .append(&ttx_frame::encode(&v1::Frame {
+                body: Some(Body::Terminal(v1::Terminal {
+                    boot_id: "boot-c".into(),
+                    proxy_pid: 789,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }))
+            .unwrap();
+        segment.sync().unwrap();
+        assert!(remembered.read(&dirs).contains(&("boot-c".to_owned(), 789)));
+        fs::remove_dir_all(&late).unwrap();
         assert_eq!(remembered.read(&dirs), HashSet::from([expected.clone()]));
         fs::remove_file(recording.join(format!("{}.seg", Id::from_u128(1)))).unwrap();
         assert_eq!(remembered.read(&dirs), HashSet::from([expected]));
