@@ -64,6 +64,11 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// How long captured frames may sit in the daemon before readers can see
 /// them. A flush is a write per terminal that spoke, and no disk sync.
 const FLUSH_EVERY: Duration = Duration::from_millis(50);
+/// How long a pass waits after one that wrote fewer than [`PACE_BELOW`] frames while bytes kept
+/// coming. A pass costs some twenty microseconds of system calls whatever it writes, and one
+/// stops at the moment it began: unpaced, a steady stream is read a few items a pass.
+const PACE: Duration = Duration::from_millis(1);
+const PACE_BELOW: u64 = 256;
 const STORAGE_RETELL: Duration = Duration::from_secs(600);
 /// How soon a timed pause's end is tried again when capture was too busy for it.
 const RETRY_RESUME: Duration = Duration::from_secs(1);
@@ -499,6 +504,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         last_sync,
         last_flush,
         spoken: false,
+        paced: false,
         told_bytes,
         told_meta,
         storage_told: None,
@@ -725,6 +731,8 @@ struct Daemon {
     last_flush: Instant,
     /// Frames may be waiting in the daemon: look again soon whatever the rings say.
     spoken: bool,
+    /// The last pass left bytes unread yet wrote few: the next waits [`PACE`] first.
+    paced: bool,
     /// The byte drops the notices have told of so far.
     told_bytes: u64,
     /// The metadata drops the notices have told of so far.
@@ -754,7 +762,9 @@ impl Daemon {
             self.groups.clear();
         }
         self.end_timed_pauses()?;
-        self.run.drain()?;
+        let before = self.run.totals.frames;
+        let more = self.run.drain()?;
+        self.paced = more && self.run.totals.frames - before < PACE_BELOW;
         self.notice_privacy_stop()?;
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
@@ -773,6 +783,9 @@ impl Daemon {
 
     /// Wait for either ring, briefly while frames may be waiting. Returns what poll returned.
     fn wait(&mut self) -> anyhow::Result<i32> {
+        if self.paced {
+            std::thread::sleep(PACE);
+        }
         let wait = if self.spoken {
             FLUSH_EVERY.as_millis() as i32
         } else {
