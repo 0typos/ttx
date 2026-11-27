@@ -314,10 +314,12 @@ fn recordings(data: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The runs and observed recordings deleted since `follower` last read their ledgers, as
-/// the directories they had: [`one`] forgets each. A managed recording keeps its
-/// directory and its tombstone, and is found there.
-fn removed(data: &Path, follower: &mut ttx_log::removals::Follower) -> Vec<PathBuf> {
+/// The runs and observed recordings the ledgers say something was removed from since
+/// `follower` last read them, as the directories they have or had, each with whether it
+/// went whole: [`one`] forgets one that did, and derives a run again without what one of
+/// its commands wrote. A managed recording keeps its directory and its tombstone, and is
+/// found there.
+fn removed(data: &Path, follower: &mut ttx_log::removals::Follower) -> Vec<(PathBuf, bool)> {
     let mut parents = subdirs(&data.join("runs"));
     parents.push(data.join("terminals"));
     parents
@@ -326,8 +328,7 @@ fn removed(data: &Path, follower: &mut ttx_log::removals::Follower) -> Vec<PathB
             follower
                 .news(parent)
                 .into_iter()
-                .filter(ttx_log::removals::Removal::whole)
-                .map(|removal| parent.join(removal.name))
+                .map(|removal| (parent.join(&removal.name), removal.whole()))
         })
         .collect()
 }
@@ -380,8 +381,18 @@ fn pass(
         }
         None => recordings(data),
     };
-    dirs.extend(removed.iter().cloned());
+    dirs.extend(removed.iter().map(|(dir, _)| dir.clone()));
     let owed = db.with_extension("scrub-owed");
+    // Part of a recording removed: its text leaves the index as the run is derived again,
+    // and the database's pages only with a scrub, which no tombstone asks for here.
+    if removed.iter().any(|(_, whole)| !whole) {
+        fs::write(&owed, b"")?;
+    }
+    // What is held of each from an earlier pass was read before the removal: a run still
+    // open keeps its logged text in memory, and would index it again.
+    for (dir, _) in &removed {
+        open.remove(dir);
+    }
     if dirs.is_empty() {
         return finish_pass(open, idx, &owed, Instant::now());
     }
@@ -394,7 +405,7 @@ fn pass(
             Err(e) => {
                 open.remove(&dir);
                 eprintln!("ttx indexd: {}: {e:#}", dir.display());
-                forgotten &= !removed.contains(&dir);
+                forgotten &= !removed.iter().any(|(gone, _)| *gone == dir);
             }
         }
     }
@@ -1312,6 +1323,95 @@ mod tests {
         let recording = &open[&recording];
         let prefix = recording.indexed_prefix.as_ref().expect("updated prefix");
         assert_eq!(prefix.committed(), recording.session.final_chunks().len());
+    }
+
+    #[test]
+    fn what_a_command_wrote_leaves_the_index_and_the_text_log_once_it_is_removed() {
+        use ttx_log::piped::{Kind, Record};
+        use ttx_log::removals::{self, Level, Removal};
+        let data = tempfile::tempdir().expect("tempdir");
+        let name = Id::now().to_string();
+        let dir = data.path().join("runs/1000").join(&name);
+        fs::create_dir_all(&dir).expect("run");
+        let segment = Id::from_u128(7);
+        let mut w =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("seg");
+        const S: u64 = 1_000_000_000;
+        for (tgid, cid) in [(10, 1), (20, 2)] {
+            let args = v1::Args {
+                pid: tgid,
+                tgid,
+                cid,
+                argv: vec![format!("tool{cid}")],
+                stdio: vec![v1::Stdio {
+                    fd: 1,
+                    kind: v1::stdio::Kind::Pipe.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            w.append(&ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: S,
+                    unix_ns: S + u64::from(tgid),
+                }),
+                body: Some(Body::Args(args)),
+            }))
+            .expect("append");
+            let records: Vec<u8> = [
+                Record {
+                    ts_unix_ns: 2 * S,
+                    offset: 0,
+                    kind: Kind::Data,
+                    data: format!("output{cid}word\n").into_bytes(),
+                },
+                Record {
+                    ts_unix_ns: 3 * S,
+                    offset: 12,
+                    kind: Kind::End,
+                    data: Vec::new(),
+                },
+            ]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+            fs::write(ttx_log::piped::path(&dir, cid, 0), records).expect("output");
+        }
+        w.sync().expect("sync");
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        // The run is still open: what the indexer holds of it lasts from pass to pass.
+        let mut open = HashMap::new();
+        pass(data.path(), &db, &mut idx, &mut open).expect("pass");
+        assert_eq!(
+            (hits(&idx, "output1word"), hits(&idx, "output2word")),
+            (1, 1)
+        );
+        // As the daemon removes it: the ledger's line, the run's text, then the file.
+        let removal = Removal {
+            cid: 1,
+            level: Level::Output,
+            ..Removal::recording(&name, 1000, 9)
+        };
+        removals::append(dir.parent().expect("parent"), &[removal], true).expect("ledger");
+        let text = text_dir(data.path(), &dir).expect("text");
+        fs::remove_dir_all(&text).expect("text");
+        fs::remove_file(ttx_log::piped::path(&dir, 1, 0)).expect("file");
+        pass(data.path(), &db, &mut idx, &mut open).expect("pass");
+        assert_eq!(
+            (hits(&idx, "output1word"), hits(&idx, "output2word")),
+            (0, 1)
+        );
+        let commands = idx.commands(10).expect("commands");
+        assert_eq!(commands.len(), 2, "the commands themselves stay");
+        let logged: Vec<u8> = fs::read_dir(&text)
+            .expect("text log, made again")
+            .flatten()
+            .flat_map(|e| fs::read(e.path()).unwrap_or_default())
+            .collect();
+        let holds = |word: &[u8]| logged.windows(word.len()).any(|w| w == word);
+        assert!(holds(b"output2word") && !holds(b"output1word"));
     }
 
     #[test]

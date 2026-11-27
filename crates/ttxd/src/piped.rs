@@ -464,10 +464,17 @@ impl Piped {
     }
 }
 
+/// Whether nothing more is to be kept of command `cid` in the run at `dir`: the run was
+/// deleted, or what the command wrote was removed (its other destination may still be
+/// followed, and must not bring a file back).
+fn gone(dir: &std::path::Path, cid: u64) -> bool {
+    tombstone::is_tombstoned(dir) || !dir.is_dir() || ttx_log::removals::removed_from(dir, cid)
+}
+
 /// Note the end of a destination that kept nothing in its run's ends. As [`write`], not
 /// into a run that was deleted.
 fn end_alone(dir: &std::path::Path, cid: u64, slot: u8, end: &Record) -> io::Result<()> {
-    if tombstone::is_tombstoned(dir) || !dir.is_dir() {
+    if gone(dir, cid) {
         return Err(io::ErrorKind::NotFound.into());
     }
     piped::Ends::append(dir, cid, slot, end)?;
@@ -488,7 +495,7 @@ fn write(
     records: &[Record],
 ) -> io::Result<()> {
     if dest.out.is_none() {
-        if tombstone::is_tombstoned(dir) || !dir.is_dir() {
+        if gone(dir, cid) {
             return Err(io::ErrorKind::NotFound.into());
         }
         let path = piped::path(dir, cid, slot);
@@ -711,5 +718,34 @@ mod tests {
         tombstone::bury(gone.path(), "deleted\n").expect("bury");
         piped.end(2, 6, 0, 0);
         assert!(!gone.path().join(piped::ENDS).exists());
+    }
+
+    #[test]
+    fn nothing_more_is_kept_of_a_command_whose_output_was_removed() {
+        use ttx_log::removals::{self, Level, Removal};
+        let parent = tempfile::tempdir().expect("tempdir");
+        let run = parent.path().join("run");
+        fs::create_dir(&run).expect("run");
+        let mut piped = Piped::new(64);
+        let both = [
+            stdio(1, v1::stdio::Kind::Pipe),
+            stdio(2, v1::stdio::Kind::Pipe),
+        ];
+        piped.follow(5, (50, own()), run.clone(), &both, [None, None]);
+        piped.follow(6, (60, own()), run.clone(), &both[..1], [None, None]);
+        // Its output ended and was removed while its error is still followed.
+        let removal = Removal {
+            cid: 5,
+            level: Level::Output,
+            ..Removal::recording("run", 7, 9)
+        };
+        removals::append(parent.path(), &[removal], true).expect("ledger");
+        piped.data(1, 5, 1, 0, b"late");
+        piped.end(2, 5, 1, 4);
+        assert!(!piped::path(&run, 5, 1).exists());
+        // Another command of the run is kept as before.
+        piped.data(1, 6, 0, 0, b"kept");
+        piped.end(2, 6, 0, 4);
+        assert_eq!(kept(&run, 6, 0).kept(), 4);
     }
 }

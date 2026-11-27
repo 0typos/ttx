@@ -293,6 +293,40 @@ pub fn mark(
     Ok(())
 }
 
+/// Remove what one command of a run wrote: the daemon is asked which command of the run
+/// the id names to the kernel, then to remove its output.
+pub fn remove(recording: String, command: &str, level: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        level == "output",
+        "only `output` (what a command wrote) is removed yet: {level} is not built"
+    );
+    let id: ttx_id::Id = command
+        .parse()
+        .map_err(|e| anyhow::anyhow!("{command}: {e}"))?;
+    let listed = crate::ingest::list_store(ttx_api::v1::ListStoreCommandsRequest {
+        limit: 1,
+        recording: Some(recording.clone()),
+        command_id: Some(id.to_bytes().to_vec()),
+        ..Default::default()
+    })?;
+    let cid = listed
+        .commands
+        .iter()
+        .find(|c| c.id == id.to_bytes())
+        .and_then(|c| c.cid)
+        .with_context(|| format!("{recording} holds no command {id} of a run"))?;
+    let request = ttx_api::v1::RemoveOutputRequest {
+        recording: recording.clone(),
+        cid,
+    };
+    daemon_call(None, async move |mut client| {
+        Ok(client.remove_output(request).await.map(|_| ()))
+    })?
+    .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    println!("what command {id} of {recording} wrote is removed");
+    Ok(())
+}
+
 /// List the marks the daemon holds on the caller's recordings.
 pub fn marks() -> anyhow::Result<()> {
     let reply = daemon_call(None, async move |mut client| {

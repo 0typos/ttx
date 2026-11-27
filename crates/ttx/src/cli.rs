@@ -645,6 +645,17 @@ pub enum Store {
         /// The recording id (`ttx list --tree` shows them).
         id: String,
     },
+    /// Remove what one command of a run wrote, and nothing else of it. Not undone.
+    Remove {
+        /// The run: runs/<uid>/<id>.
+        recording: String,
+        /// The command, by id (`ttx index commands --store --recording` shows them).
+        #[arg(long, value_name = "ID")]
+        command: String,
+        /// How much of it. Only `output` (what it wrote) is removed yet.
+        #[arg(long, default_value = "output", value_parser = ["output", "input", "command", "all"])]
+        level: String,
+    },
     /// Mark a recording, or one of its commands, to keep or to remove; `clear` takes the
     /// mark away. A mark is a note: nothing is removed, hidden or kept by it yet.
     Mark {
@@ -1551,6 +1562,7 @@ mod tests {
             &["store", "mark", "abc", "keep", "--command", "def"],
             &["store", "mark", "abc", "clear"],
             &["store", "marks"],
+            &["store", "remove", "runs/1000/abc", "--command", "def"],
             // Root sees and stops everyone's as typed; a user, their own.
             &["shell", "list"],
             &["shell", "stop", "--force", "build"],

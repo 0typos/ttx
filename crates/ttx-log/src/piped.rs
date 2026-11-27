@@ -14,7 +14,9 @@
 //! whose `offset` is every byte the command was seen to write. A file read before its end
 //! record is still being written, or its writer stopped (a torn record ends it).
 //!
-//! When retention takes a file past its user's cap, an `.expired` marker replaces it.
+//! When retention takes a file past its user's cap, an `.expired` marker replaces it. When
+//! its owner removes what one command wrote, the ledger of removals beside the run says so
+//! ([`crate::removals`]), and that is read first: nothing found of it afterwards is given.
 //!
 //! A destination that ended with no bytes kept has no file (most write nothing, and a file
 //! each was two thirds of the store's files): its end record is one line of the run's
@@ -24,7 +26,7 @@
 //! cid u64 | ts_unix_ns u64 | offset u64 | kind u8 | slot u8 | 0 0 0 0 0 0
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -204,12 +206,17 @@ pub enum Found {
     Piped(Piped),
     /// Retention took it, past its user's cap.
     Expired,
+    /// Removed on purpose, with what else its command wrote.
+    Removed,
     /// Nothing was kept: not followed, or not yet written.
     None,
 }
 
 /// Find a command's destination in its run: its file, or its line among the run's ends.
 pub fn find(run: &Path, cid: u64, slot: u8) -> Found {
+    if crate::removals::removed_from(run, cid) {
+        return Found::Removed;
+    }
     match find_file(run, cid, slot) {
         Found::None => Ends::read(run).found(cid, slot),
         found => found,
@@ -234,7 +241,11 @@ const END_LINE: usize = 32;
 /// A run's [`ENDS`] file as read: the end record of each destination that has no file of
 /// its own. Read once by a reader that looks up many of a run's destinations.
 #[derive(Debug, Default)]
-pub struct Ends(HashMap<(u64, u8), Record>);
+pub struct Ends {
+    ends: HashMap<(u64, u8), Record>,
+    /// The run's commands whose output was removed on purpose, as the ledger had them.
+    removed: HashSet<u64>,
+}
 
 impl Ends {
     /// Read a run's ends: every whole line, the first for a destination standing. A run
@@ -254,7 +265,10 @@ impl Ends {
                 data: Vec::new(),
             });
         }
-        Ends(ends)
+        Ends {
+            ends,
+            removed: crate::removals::removed_commands(run),
+        }
     }
 
     /// Add the end of a destination that kept nothing to a run's ends, in one append.
@@ -274,7 +288,7 @@ impl Ends {
 
     /// A destination with no file of its own: ended with nothing kept, or not known here.
     pub fn found(&self, cid: u64, slot: u8) -> Found {
-        self.0.get(&(cid, slot)).map_or(Found::None, |end| {
+        self.ends.get(&(cid, slot)).map_or(Found::None, |end| {
             Found::Piped(Piped {
                 records: Vec::new(),
                 end: Some(end.clone()),
@@ -284,6 +298,9 @@ impl Ends {
 
     /// Find a command's destination in the run these ends were read from, as [`find`] does.
     pub fn find(&self, run: &Path, cid: u64, slot: u8) -> Found {
+        if self.removed.contains(&cid) {
+            return Found::Removed;
+        }
         match find_file(run, cid, slot) {
             Found::None => self.found(cid, slot),
             found => found,
@@ -389,5 +406,26 @@ mod tests {
         fs::write(path(run.path(), 5, 0), data(0, b"x").encode()).expect("write");
         let ends = Ends::read(run.path());
         assert!(matches!(ends.find(run.path(), 5, 0), Found::Piped(p) if p.kept() == 1));
+    }
+
+    #[test]
+    fn what_a_command_wrote_is_not_given_once_the_ledger_says_it_was_removed() {
+        use crate::removals::{self, Level, Removal};
+
+        let parent = tempfile::tempdir().expect("tempdir");
+        let run = parent.path().join("run");
+        fs::create_dir(&run).expect("run");
+        fs::write(path(&run, 5, 0), data(0, b"secret").encode()).expect("write");
+        fs::write(path(&run, 6, 0), data(0, b"kept").encode()).expect("write");
+        let removal = Removal {
+            cid: 5,
+            level: Level::Output,
+            ..Removal::recording("run", 7, 9)
+        };
+        removals::append(parent.path(), &[removal], true).expect("ledger");
+        // Its file still there, as a crash would leave it: the ledger is read first.
+        assert_eq!(find(&run, 5, 0), Found::Removed);
+        assert_eq!(Ends::read(&run).find(&run, 5, 1), Found::Removed);
+        assert!(matches!(find(&run, 6, 0), Found::Piped(p) if p.kept() == 4));
     }
 }

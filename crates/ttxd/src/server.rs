@@ -35,9 +35,9 @@ use ttx_api::v1::{
     ListGrantsRequest, ListMarksReply, ListMarksRequest, ListStoreCommandsReply,
     ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply,
     MuteReply, MuteRequest, PreemptLockRequest, QueueOwnedSpoolReply, QueueOwnedSpoolRequest,
-    ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest,
-    SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest, SendInputReply,
-    SendInputRequest, SetLabelReply, SetLabelRequest, SetMarkReply, SetMarkRequest,
+    ReleaseLockReply, ReleaseLockRequest, RemoveOutputReply, RemoveOutputRequest, RevokeGrantReply,
+    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
+    SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest, SetMarkReply, SetMarkRequest,
     SetTrackingReply, SetTrackingRequest, StoreHit, Terminal, WatchCommandsRequest,
     WatchHealthRequest, WatchLiveRequest,
 };
@@ -2379,6 +2379,58 @@ impl Ttxd for Service {
             });
         }
         Ok(Response::new(DeleteRecordingReply { removed }))
+    }
+
+    async fn remove_output(
+        &self,
+        request: Request<RemoveOutputRequest>,
+    ) -> Result<Response<RemoveOutputReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
+        let req = request.into_inner();
+        // Canonical, so it names one directory and never a path.
+        let Some(RecordingKey::Run(of, id)) = RecordingKey::parse(&req.recording) else {
+            return Err(Status::invalid_argument(
+                "not a run: what one command wrote is removed only from a run",
+            ));
+        };
+        if req.cid == 0 {
+            return Err(Status::invalid_argument("not a command of a run"));
+        }
+        let deleter = self
+            .tracking
+            .as_ref()
+            .map(|t| Arc::clone(&t.deleter))
+            .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
+        let live = Arc::clone(&self.live);
+        let cid = req.cid;
+        let result = tokio::task::spawn_blocking(move || {
+            // Not undone: only by the run's user's own hand (as a grant is issued), or root.
+            if uid != 0 {
+                typed_by_hand(&live, pid, &peer, "what a command wrote is removed")?;
+                if of != uid {
+                    return Err(Status::not_found("no such run of yours"));
+                }
+            }
+            Ok::<_, Status>(
+                deleter
+                    .remove_output(&id.to_string(), cid, Some(of), uid, now_unix_ns())
+                    .map_err(Status::failed_precondition),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        let what = format!("output of command {cid} of {}", req.recording);
+        match result {
+            Ok(()) => {
+                self.audit("removed", uid, &what);
+                Ok(Response::new(RemoveOutputReply {}))
+            }
+            Err(s) => {
+                self.audit("refused", uid, &format!("remove {what}: {}", s.message()));
+                Err(s)
+            }
+        }
     }
 
     type PruneRecordingsStream = ReceiverStream<Result<PruneEvent, Status>>;

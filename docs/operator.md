@@ -815,6 +815,15 @@ change is in the audit trail, and a mark goes with a deleted recording. The API'
 listing of recordings carries the marks; the dashboard and `ttx browse` do not show them
 yet.
 
+What one command of a run wrote can be removed without the command or its run:
+`ttx store remove runs/<uid>/<id> --command ID` (the id as `ttx index commands --store
+--recording` shows it). Its kept output goes, and its text from search; the command, its
+arguments and its run stay, and an export of it says its output was removed on purpose.
+It is noted in the store's ledger of removals and in the audit trail, and is not undone.
+Only the run's user, from their keyboard, or root; only once the command has ended; and
+only while the run's recording is whole: where part of it has expired, delete the run
+(`ttx store delete`). The further levels (`input`, `command`, `all`) are not built.
+
 `ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
 `ttx shell --agent`s: name, recording id, kind, the terminal typing into it (for
 one that stays with its terminal, the one it was started on), the shell's pid,

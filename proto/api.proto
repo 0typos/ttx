@@ -44,6 +44,10 @@ service Ttxd {
   // observed recording of its pty), tombstoned. Its owner, attested as for
   // a grant, or root.
   rpc DeleteRecording(DeleteRecordingRequest) returns (DeleteRecordingReply);
+  // Remove what one command of a run wrote, and nothing else of the command or the run:
+  // the first level of removal. Noted in the store, and not undone. The run's user,
+  // attested as for a grant, or root. Refused for a run part of which has expired.
+  rpc RemoveOutput(RemoveOutputRequest) returns (RemoveOutputReply);
   // List, or delete, whole recordings last written more than an age ago: the
   // caller's own, every user's for root. One still being written is left and
   // named. Deleting is as DeleteRecording, a batch at a time made durable
@@ -649,6 +653,15 @@ message SetLabelRequest {
 }
 
 message SetLabelReply {}
+
+message RemoveOutputRequest {
+  // The run: runs/<uid>/<id>.
+  string recording = 1;
+  // The command, as a listing of the run's commands names it to the kernel (`cid`).
+  uint64 cid = 2;
+}
+
+message RemoveOutputReply {}
 
 // A note that a recording, or one of its commands, is to be kept or removed.
 message Mark {

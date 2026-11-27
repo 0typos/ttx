@@ -378,7 +378,9 @@ impl Session {
                 }
                 let output = match ends.find(dir, command.cid, slot) {
                     Found::Piped(output) => output,
-                    Found::Expired => {
+                    // Expired, or removed on purpose: nothing of it is indexed, and how much
+                    // it wrote is not told from here.
+                    Found::Expired | Found::Removed => {
                         *bytes = None;
                         return false;
                     }

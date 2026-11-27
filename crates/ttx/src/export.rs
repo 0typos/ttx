@@ -318,6 +318,10 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
                     "{name} expired, past its user's cap for kept output"
                 ));
             }
+            Found::Removed => {
+                kept = true;
+                notes.push(format!("{name} was removed on purpose"));
+            }
             Found::None => {}
         }
     }

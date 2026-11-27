@@ -170,6 +170,8 @@ struct Ledger {
     valid: u64,
     /// Recordings removed whole.
     gone: HashSet<String>,
+    /// The commands of each run that something was removed from.
+    commands: HashMap<String, HashSet<u64>>,
     /// More follows what was read than one torn record, and it is not an unwritten
     /// stretch of zeros: a bad record inside the file, with whole ones perhaps after it.
     damaged: bool,
@@ -208,6 +210,11 @@ impl Ledger {
     fn note(&mut self, removal: Removal) {
         if removal.whole() {
             self.gone.insert(removal.name);
+        } else if removal.cid != 0 {
+            self.commands
+                .entry(removal.name)
+                .or_default()
+                .insert(removal.cid);
         }
     }
 
@@ -288,6 +295,29 @@ fn place(dir: &Path) -> Option<(&Path, &str)> {
 pub fn removed(dir: &Path) -> bool {
     place(dir).is_some_and(|(parent, name)| {
         with(parent, |ledger, _| ledger.gone.contains(name)).unwrap_or(false)
+    })
+}
+
+/// The commands of the run at `dir` that the ledger says something was removed from: what
+/// they wrote is not to be read, kept or indexed again, whatever is still found of it.
+pub fn removed_commands(dir: &Path) -> HashSet<u64> {
+    place(dir)
+        .and_then(|(parent, name)| {
+            with(parent, |ledger, _| ledger.commands.get(name).cloned()).ok()?
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the ledger says something was removed from command `cid` of the run at `dir`.
+pub fn removed_from(dir: &Path, cid: u64) -> bool {
+    place(dir).is_some_and(|(parent, name)| {
+        with(parent, |ledger, _| {
+            ledger
+                .commands
+                .get(name)
+                .is_some_and(|cids| cids.contains(&cid))
+        })
+        .unwrap_or(false)
     })
 }
 
@@ -456,6 +486,9 @@ mod tests {
         append(parent.path(), &[gone("a"), output.clone()], true).expect("append");
         assert!(removed(&dir("a")), "no directory was ever there");
         assert!(!removed(&dir("b")), "one command's output is not the run");
+        assert!(removed_from(&dir("b"), 5) && !removed_from(&dir("b"), 6));
+        assert_eq!(removed_commands(&dir("b")), HashSet::from([5]));
+        assert!(removed_commands(&dir("a")).is_empty());
         let long = gone(&"n".repeat(NAME_MAX + 1));
         assert!(append(parent.path(), &[long], true).is_err());
         let read = decode(&fs::read(parent.path().join(LEDGER)).expect("read")).0;
