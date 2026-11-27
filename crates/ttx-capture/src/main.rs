@@ -1,7 +1,7 @@
 //! Root smoke test for ttx observed capture.
 //!
-//! Loads the combined eBPF object (the E2 byte hook, the E2 descriptor stash,
-//! the E8 foreground handoff, and the exec/exit tracepoints), attaches every
+//! Loads the combined eBPF object (the E2 byte hook, the E8 foreground handoff,
+//! the output-following write exits, and the exec/exit tracepoints), attaches every
 //! hook, and drains both rings until Ctrl-C, printing a summary and the
 //! kernel counters. This proves the merged multi-program object verifies and
 //! attaches on the real kernel; turning the drain into segment writes is the

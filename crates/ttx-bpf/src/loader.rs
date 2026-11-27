@@ -153,6 +153,16 @@ fn tasks_max() -> u32 {
     .max(1 << 16)
 }
 
+/// Where a task's saved registers keep its system call's number and first argument, and the
+/// native calls a pty write's descriptor is the first argument of (write, writev, pwritev2):
+/// the programs read the descriptor there. Elsewhere none is known.
+#[cfg(target_arch = "x86_64")]
+const SYSCALL_FRAME: Option<(&str, &str, [u32; 3])> = Some(("orig_ax", "di", [1, 20, 328]));
+#[cfg(target_arch = "aarch64")]
+const SYSCALL_FRAME: Option<(&str, &str, [u32; 3])> = Some(("syscallno", "orig_x0", [64, 66, 287]));
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SYSCALL_FRAME: Option<(&str, &str, [u32; 3])> = None;
+
 const OWNER_OFFSETS: [(&str, &str, &str); 2] = [
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
     ("OFF_INODE_UID", "inode", "i_uid"),
@@ -162,9 +172,7 @@ const TRACEPOINTS: [(&str, &str, &str); 2] = [
     ("on_exec", "sched", "sched_process_exec"),
     ("on_exit", "sched", "sched_process_exit"),
 ];
-const FENTRIES: [(&str, &str); 5] = [
-    ("on_ksys_write", "ksys_write"),
-    ("on_do_writev", "do_writev"),
+const FENTRIES: [(&str, &str); 3] = [
     ("on_pty_write", "pty_write"),
     ("on_release", "release_tty"),
     ("on_ctty", "__proc_set_tty"),
@@ -174,7 +182,7 @@ const FEXITS: [(&str, &str); 3] = [
     ("on_do_writev_ret", "do_writev"),
     ("on_jobctrl", "tty_jobctrl_ioctl"),
 ];
-const MAPS: [&str; 4] = ["BYTES", "META", "STATS", "FDS"];
+const MAPS: [&str; 3] = ["BYTES", "META", "STATS"];
 /// Pinned too, but not part of a complete set: a set pinned by a build
 /// from before untracking existed is still drained and replaced properly.
 const UNTRACKED_MAP: &str = "UNTRACKED";
@@ -247,11 +255,9 @@ const SETTINGS_MAP: &str = "SETTINGS";
 /// must stay open in the object or in [`Capture`] (the rings, the counters, the level, the
 /// dark and untracked sets), which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need
 /// not.
-const RECORDING: [&str; 7] = [
+const RECORDING: [&str; 5] = [
     "on_exit",
-    "on_ksys_write",
     "on_ksys_write_ret",
-    "on_do_writev",
     "on_do_writev_ret",
     "on_pty_write",
     "on_pty_output",
@@ -482,6 +488,20 @@ impl Capture {
             // signal.live is an atomic_t with its integer counter at byte zero.
             signal_live = resolver.member_offset("signal_struct", "live")?;
             loader.override_global("OFF_SIGNAL_LIVE", &signal_live, true);
+        }
+        let frame = SYSCALL_FRAME.and_then(|(nr, arg0, calls)| {
+            Some((
+                resolver.member_offset("pt_regs", nr).ok()?,
+                resolver.member_offset("pt_regs", arg0).ok()?,
+                calls,
+            ))
+        });
+        if let Some((nr, arg0, [write, writev, pwritev2])) = &frame {
+            loader.override_global("OFF_REGS_NR", nr, true);
+            loader.override_global("OFF_REGS_ARG0", arg0, true);
+            loader.override_global("NR_WRITE", write, true);
+            loader.override_global("NR_WRITEV", writev, true);
+            loader.override_global("NR_PWRITEV2", pwritev2, true);
         }
         let owner_offsets = OWNER_OFFSETS.map(|(_, ty, field)| resolver.member_offset(ty, field));
         for ((global, _, _), off) in OWNER_OFFSETS.iter().zip(&owner_offsets) {
@@ -1045,27 +1065,22 @@ fn attach_tracepoint(
     Ok(())
 }
 
-/// The maps an entry leaves a mark in for its exit, by thread, and the size of their values.
-const STASHES: [(&str, usize); 3] = [("FDS", 4), ("SPLICE_AT", 8), ("SPLICE_TO", 8)];
+/// The maps an entry leaves a mark in for its exit, by thread; their values are 8 bytes.
+const STASHES: [&str; 2] = ["SPLICE_AT", "SPLICE_TO"];
 
 /// Remove every entry of a map keyed by thread.
-fn clear_keys(ebpf: &mut Ebpf, (name, value): (&str, usize)) {
-    fn clear<const N: usize>(name: &str, map: &mut Map) {
-        match HashMap::<&mut MapData, u64, [u8; N]>::try_from(map) {
-            Ok(mut map) => {
-                let keys: Vec<u64> = map.keys().filter_map(Result::ok).collect();
-                for key in keys {
-                    let _ = map.remove(&key);
-                }
+fn clear_keys(ebpf: &mut Ebpf, name: &str) {
+    let Some(map) = ebpf.map_mut(name) else {
+        return;
+    };
+    match HashMap::<&mut MapData, u64, [u8; 8]>::try_from(map) {
+        Ok(mut map) => {
+            let keys: Vec<u64> = map.keys().filter_map(Result::ok).collect();
+            for key in keys {
+                let _ = map.remove(&key);
             }
-            Err(e) => eprintln!("ttxd: clear {name}: {e}"),
         }
-    }
-    if let Some(map) = ebpf.map_mut(name) {
-        match value {
-            4 => clear::<4>(name, map),
-            _ => clear::<8>(name, map),
-        }
+        Err(e) => eprintln!("ttxd: clear {name}: {e}"),
     }
 }
 

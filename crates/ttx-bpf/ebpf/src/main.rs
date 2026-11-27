@@ -4,14 +4,13 @@
 
 //! ttx observed-capture programs, merged from the phase-0 spikes:
 //!   - fentry/fexit `pty_write`     TTY input and accepted output (E2)
-//!   - fentry/fexit `ksys_write`,
-//!     `do_writev`                   descriptor stash for the byte writer (E2)
 //!   - fexit `tty_jobctrl_ioctl`     foreground handoff, TIOCSPGRP (E8)
 //!   - fentry `release_tty`          tty object freed; ends a terminal
 //!   - fentry `__proc_set_tty`       controlling tty acquired
 //!   - tracepoint sched exec/exit    process lifetime (E3)
-//!   - the write and writev exits     also what a recorded command writes to the standard
-//!                                    output and error it was started with
+//!   - fexit `ksys_write`,
+//!     `do_writev`                   what a recorded command writes to the standard output
+//!                                    and error it was started with
 //!
 //! Struct field offsets are resolved from the running kernel's BTF by
 //! userspace and patched into the globals below; Rust BPF objects carry no
@@ -36,10 +35,10 @@ use ttx_bpf_event::{
     KIND_EXEC, KIND_EXIT, KIND_HANDOFF, KIND_RELEASE, LARGE, MAX_CHUNKS, MID, MetaEvent, OUT_END,
     OUT_HELD, OUT_VERSION, OutBudget, OutCmd, OutEvent, OutHeader, PTY_TYPE_MASTER, PTY_TYPE_SLAVE,
     RULE_DESCENDANTS, RULE_NO_OUTPUT, RULE_RUN, SMALL, STAT_ARGS_DROP, STAT_BYTE_DROP,
-    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT,
-    STAT_FD_INSERT_ERR, STAT_FD_MISS, STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP,
-    STAT_OUT_DROP, STAT_OUT_LOST_BYTES, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS,
-    STAT_RELEASE, STAT_UNTRACKED, STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
+    STAT_BYTE_READ_ERR, STAT_COUNT, STAT_CTTY, STAT_EXEC, STAT_EXIT, STAT_FD_HIT, STAT_FD_MISS,
+    STAT_HANDOFF, STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_DROP, STAT_OUT_LOST_BYTES,
+    STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, STAT_PTY_CALLS, STAT_RELEASE, STAT_UNTRACKED,
+    STDIO_APPEND, StdioFact, TIOCGPGRP, TIOCSPGRP,
 };
 
 // Resolved from BTF by userspace, patched into .rodata before load. Read
@@ -255,6 +254,21 @@ static VMEMMAP_BASE_AT: u64 = 0;
 #[unsafe(no_mangle)]
 static OFF_INODE_UID: u32 = 0;
 
+// The writer's system call, from its saved registers (`struct pt_regs`): the number and the
+// first argument (x86-64 `orig_ax` and `di`, arm64 `syscallno` and `orig_x0`). With the number
+// offset left at 0 (another architecture) no descriptor is known.
+#[unsafe(no_mangle)]
+static OFF_REGS_NR: u32 = 0;
+#[unsafe(no_mangle)]
+static OFF_REGS_ARG0: u32 = 0;
+/// The native calls whose first argument is the descriptor a pty write came through.
+#[unsafe(no_mangle)]
+static NR_WRITE: u32 = u32::MAX;
+#[unsafe(no_mangle)]
+static NR_WRITEV: u32 = u32::MAX;
+#[unsafe(no_mangle)]
+static NR_PWRITEV2: u32 = u32::MAX;
+
 /// A pty side and the slave object that names its terminal.
 struct Pty {
     /// 0 when `tty` is not a pty.
@@ -322,10 +336,6 @@ static ARGS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
-
-/// pid_tgid -> fd of the write-family syscall currently in flight.
-#[map]
-static FDS: HashMap<u64, u32> = HashMap::with_max_entries(65536, 0);
 
 /// Eligibility and terminal state sampled before the write wakes the reader.
 #[map]
@@ -443,33 +453,35 @@ fn add_stat(index: u32, value: u64) {
     }
 }
 
-// ---- descriptor stash: fentry/fexit on the kernel write entry points ----
-//
-// ksys_write(fd, buf, count) serves write(2); do_writev(fd, vec, vlen, flags)
-// serves writev(2). Both take fd first. The syscall tracepoints would be
-// simpler but their BPF programs skip most calls on this kernel (E2).
-
-fn stash_fd(fd: u32) {
-    if FDS.insert(&bpf_get_current_pid_tgid(), &fd, 0).is_err() {
-        stat(STAT_FD_INSERT_ERR);
+/// The descriptor of the write(2), writev(2) or pwritev2(2) the current task is in, from its
+/// saved registers, else [`FD_UNKNOWN`] (kernel echo, io_uring, a 32-bit caller).
+///
+/// Read only where a pty is written. It was once stashed at every write's entry, which put a
+/// hash insert and delete on every write on the system.
+#[inline(always)]
+fn syscall_fd() -> u32 {
+    let nr_at = off(&OFF_REGS_NR);
+    if nr_at == 0 {
+        return FD_UNKNOWN;
     }
-}
-
-fn drop_fd() {
-    let _ = FDS.remove(&bpf_get_current_pid_tgid());
-}
-
-#[fentry(function = "ksys_write")]
-pub fn on_ksys_write(ctx: FEntryContext) -> u32 {
-    let fd: u32 = ctx.arg(0);
-    stash_fd(fd);
-    0
+    // SAFETY: helpers for tracing programs; the registers are read with the probe helper.
+    let regs = unsafe { generated::bpf_task_pt_regs(generated::bpf_get_current_task_btf()) }
+        as usize as *const u8;
+    let nr: u32 = kread(regs, nr_at, u32::MAX);
+    let fd_call = unsafe {
+        nr == read_volatile(&NR_WRITE)
+            || nr == read_volatile(&NR_WRITEV)
+            || nr == read_volatile(&NR_PWRITEV2)
+    };
+    if !fd_call {
+        return FD_UNKNOWN;
+    }
+    kread(regs, off(&OFF_REGS_ARG0), FD_UNKNOWN)
 }
 
 // ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
 #[fexit(function = "ksys_write")]
 pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
-    drop_fd();
     let ret: i64 = ctx.arg(3);
     if ret > 0
         && let Some(out) = followed(ctx.arg(0), ret as u64)
@@ -480,18 +492,10 @@ pub fn on_ksys_write_ret(ctx: FExitContext) -> u32 {
     0
 }
 
-#[fentry(function = "do_writev")]
-pub fn on_do_writev(ctx: FEntryContext) -> u32 {
-    let fd: u32 = ctx.arg(0);
-    stash_fd(fd);
-    0
-}
-
 // ssize_t do_writev(unsigned long fd, const struct iovec __user *vec, unsigned long vlen,
 //                   rwf_t flags)
 #[fexit(function = "do_writev")]
 pub fn on_do_writev_ret(ctx: FExitContext) -> u32 {
-    drop_fd();
     let ret: i64 = ctx.arg(4);
     let fd: u64 = ctx.arg(0);
     if ret > 0
@@ -1253,16 +1257,12 @@ fn write_meta(tty: *const u8, total: u64, side: Pty, pid_tgid: u64) -> Option<Me
     // struct winsize opens with ws_row, ws_col (uapi, fixed).
     let winsize: [u16; 2] = kread(slave, off(&OFF_TTY_WINSIZE), [0; 2]);
 
-    let fd = match unsafe { FDS.get(&pid_tgid) } {
-        Some(fd) => {
-            stat(STAT_FD_HIT);
-            *fd
-        }
-        None => {
-            stat(STAT_FD_MISS);
-            FD_UNKNOWN
-        }
-    };
+    let fd = syscall_fd();
+    stat(if fd == FD_UNKNOWN {
+        STAT_FD_MISS
+    } else {
+        STAT_FD_HIT
+    });
     Some(Meta {
         pid_tgid,
         ts_ns: unsafe { bpf_ktime_get_ns() },
