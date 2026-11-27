@@ -338,6 +338,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             mutes: Arc::clone(&mutes),
             rules: Arc::clone(&rules),
             run_members: store.runs.members(),
+            open_runs: store.runs.opened(),
             settings: Arc::clone(&settings),
             levels: level_tx,
         }),

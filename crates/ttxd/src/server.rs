@@ -151,6 +151,8 @@ pub struct LevelState {
 /// Each running recorded command's run (its user and id), by tgid: the capture loop's,
 /// shared.
 pub type RunMembers = Arc<Mutex<std::collections::HashMap<u32, (u32, Id)>>>;
+/// The runs the daemon holds open: each one's uid and id.
+pub type OpenRuns = Arc<Mutex<std::collections::HashSet<(u32, Id)>>>;
 
 pub struct Tracking {
     /// Effective caps and the last completed retention sample.
@@ -178,6 +180,8 @@ pub struct Tracking {
     pub rules: Arc<Mutex<crate::rules::Rules>>,
     /// Each running recorded command's run, by tgid.
     pub run_members: RunMembers,
+    /// The runs still open, for listing them without walking the store.
+    pub open_runs: OpenRuns,
     /// The recording level and whether terminals may be typed into, as root last set them.
     pub settings: Arc<Mutex<crate::settings::Settings>>,
     /// Level changes, for the capture loop, which holds the kernel programs.
@@ -1314,13 +1318,14 @@ impl Ttxd for Service {
         let data = tracking.deleter.data_dir().to_path_buf();
         // A user's runs are theirs by where the daemon files them; root sees every user's.
         let owner = (uid != 0).then_some(uid);
-        // Each call stats every retained run of the user (root: of every user).
-        static SCANNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let _scan = SCANNING
-            .acquire()
-            .await
-            .map_err(|_| Status::unavailable("shutting down"))?;
-        let found = tokio::task::spawn_blocking(move || crate::mute::open_runs(&data, owner))
+        let open: Vec<(u32, String)> = tracking
+            .open_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(uid, id)| (*uid, id.to_string()))
+            .collect();
+        let found = tokio::task::spawn_blocking(move || crate::mute::open_runs(&data, owner, open))
             .await
             .map_err(|_| Status::internal("listing runs failed"))?;
         // The commands each run recorded and that still run.

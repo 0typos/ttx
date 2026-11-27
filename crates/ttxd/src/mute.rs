@@ -402,27 +402,23 @@ pub(crate) struct Running {
     pub comm: String,
 }
 
-/// The open runs of user `uid` (every user's, for none) whose launcher is still the
-/// process the note beside the run names, this boot. A run left open by a lost exit or a
-/// failed seal, and a user's catch-all, run nothing and are left out.
-pub(crate) fn open_runs(data: &Path, uid: Option<u32>) -> Vec<Running> {
+/// Of the runs the daemon holds open, `open` (each its uid and directory name), those of user
+/// `uid` (every user's, for none) whose launcher is still the process the note beside the run
+/// names, this boot. A run left open by a failed seal, and a user's catch-all, run nothing
+/// and are left out. Only those are looked at: the store keeps every sealed run beside them.
+pub(crate) fn open_runs(
+    data: &Path,
+    uid: Option<u32>,
+    open: impl IntoIterator<Item = (u32, String)>,
+) -> Vec<Running> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-    let users: Vec<PathBuf> = match uid {
-        Some(uid) => vec![data.join("runs").join(uid.to_string())],
-        None => fs::read_dir(data.join("runs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect(),
-    };
     let mut found = Vec::new();
-    for user in users {
-        let Some(uid) = user.file_name().and_then(|n| n.to_str()?.parse().ok()) else {
-            continue;
-        };
-        for run in fs::read_dir(&user).into_iter().flatten().flatten() {
-            let dir = run.path();
+    {
+        for (uid, name) in open
+            .into_iter()
+            .filter(|(of, _)| uid.is_none_or(|uid| uid == *of))
+        {
+            let dir = data.join("runs").join(uid.to_string()).join(&name);
             if dir.join(ttx_log::tombstone::RUN_CLOSED).exists() {
                 continue;
             }
@@ -444,9 +440,6 @@ pub(crate) fn open_runs(data: &Path, uid: Option<u32>) -> Vec<Running> {
                 .is_some_and(|(b, start)| {
                     b == boot.trim() && crate::live::start_ticks(pid) == Some(ticks(start))
                 });
-            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
             if pid == 0 || !alive {
                 continue;
             }
@@ -627,18 +620,28 @@ mod tests {
             format!("agent x {me}\n\n\nnot-this-boot {start_ns}\n"),
             false,
         );
-        let found = open_runs(data.path(), None);
+        let open = || {
+            [
+                "a-live",
+                "b-sealed",
+                "c-reused-pid",
+                "d-catch-all",
+                "e-other-boot",
+            ]
+            .map(|name| (1000, name.to_owned()))
+        };
+        let found = open_runs(data.path(), None, open());
         let keys: Vec<_> = found.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["runs/1000/a-live"]);
         assert_eq!(
             (found[0].uid, found[0].pid, found[0].comm.as_str()),
             (1000, me, "agent x")
         );
-        let mine: Vec<_> = open_runs(data.path(), Some(1000))
+        let mine: Vec<_> = open_runs(data.path(), Some(1000), open())
             .into_iter()
             .map(|r| r.key)
             .collect();
         assert_eq!(mine, ["runs/1000/a-live"]);
-        assert!(open_runs(data.path(), Some(1001)).is_empty());
+        assert!(open_runs(data.path(), Some(1001), open()).is_empty());
     }
 }

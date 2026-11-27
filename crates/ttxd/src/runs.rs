@@ -62,6 +62,8 @@ pub(crate) struct Runs {
     root: PathBuf,
     boot_id: String,
     open: HashMap<Key, Run>,
+    /// `open`'s runs, shared for listings: changed only with it.
+    listed: crate::server::OpenRuns,
     /// Commands still running, by tgid: where each one's exit is to be recorded.
     commands: Commands,
     /// The run each launcher last had sealed under it and when, for its next to name.
@@ -151,6 +153,11 @@ impl Runs {
         std::sync::Arc::clone(&self.commands.shared)
     }
 
+    /// The runs held open, each its uid and id, as they open and are sealed.
+    pub(crate) fn opened(&self) -> crate::server::OpenRuns {
+        std::sync::Arc::clone(&self.listed)
+    }
+
     /// Open the runs under `root`, sealing every one a previous daemon left open: its
     /// launchers' next commands start others.
     pub(crate) fn open(root: &Path, boot_id: String) -> io::Result<Runs> {
@@ -166,6 +173,7 @@ impl Runs {
             root,
             boot_id,
             open: HashMap::new(),
+            listed: Default::default(),
             commands: Commands::default(),
             last: HashMap::new(),
             opened: HashMap::new(),
@@ -403,6 +411,10 @@ impl Runs {
             format!("{launcher}\n{on}\n{exe}\n{} {}\n", self.boot_id, key.2),
         )?;
         self.owed.pop();
+        self.listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((key.0, run.id));
         self.open.insert(key, run);
         Ok(())
     }
@@ -514,6 +526,10 @@ impl Runs {
         let Some(mut run) = self.open.remove(&key) else {
             return Ok(());
         };
+        self.listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(key.0, run.id));
         self.commands.forget_run(key);
         self.last.insert(key, (run.id, Instant::now()));
         let dir = self.dir(key.0, run.id);
@@ -1604,6 +1620,25 @@ mod tests {
             )
             .expect("args")
         };
+        // The runs listed as open are exactly those on disk with no seal.
+        let listed = runs.opened();
+        let listed_matches_disk = || {
+            let mut listed: Vec<_> = listed
+                .lock()
+                .expect("open runs")
+                .iter()
+                .map(|(uid, id)| root.path().join(format!("runs/{uid}/{id}")))
+                .collect();
+            listed.sort();
+            let mut unsealed: Vec<_> = directories(&root.path().join("runs"))
+                .iter()
+                .flat_map(|uid| directories(uid))
+                .filter(|run| !run.join(CLOSED).exists())
+                .collect();
+            unsealed.sort();
+            assert!(!listed.is_empty() || unsealed.is_empty());
+            listed == unsealed
+        };
         args(&mut runs, 10, 5, 77);
         // Started by a recorded command: that command's run.
         args(&mut runs, 11, 10, 1);
@@ -1612,6 +1647,7 @@ mod tests {
         assert!(run_of(10).is_dir(), "the key names the run's directory");
         assert_eq!(run_of(10), run_of(11));
         assert_ne!(run_of(10), run_of(20));
+        assert!(listed_matches_disk(), "two runs open");
         runs.exit(time(30), &process(11), 0).expect("exit");
         assert_eq!(members(), [10, 20]);
         // A run sealed full: its running commands are no run's, the next is the new run's.
@@ -1621,9 +1657,11 @@ mod tests {
         }
         assert_ne!(run_of(1000 + RUN_COMMANDS as u32 - 1), full);
         assert!(!members().contains(&20));
+        assert!(listed_matches_disk(), "a run sealed full and its successor");
         // A sealed run's commands are no run's members, and lost events forget them all.
         runs.gone(5).expect("launcher gone");
         assert!(!members().contains(&10));
+        assert!(listed_matches_disk(), "a launcher gone");
         runs.interrupt();
         assert!(members().is_empty());
     }
