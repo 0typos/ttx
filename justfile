@@ -128,11 +128,18 @@ root-smoke:
     check "ttx private refuses without a controlling tty" "! setsid --wait '$bin/ttx' private true </dev/null"
     # A ttx shell in a pty that script holds: what is typed there is not typed by hand.
     # To a file: a secret is never printed to a terminal, a refusal that comes before the check.
-    { sleep 2; echo "'$bin/ttx' token issue smoke-script >'$run/script-token.txt' 2>&1"; sleep 3; echo exit; } |
+    # A detached shell for the owner's sends below: typed by hand, a line is typed there.
+    # Its prompt carries the OSC 133 marks the proxy needs to see a clear line.
+    PS1='\[\e]133;A\a\]$ \[\e]133;B\a\]' PS0='\e]133;C\a' \
+        "$bin/ttx" shell -d --name smoke-send -- bash --norc --noprofile -i </dev/null >"$run/smoke-send.txt" 2>&1 || true
+    { sleep 2; echo "'$bin/ttx' token issue smoke-script >'$run/script-token.txt' 2>&1"; sleep 1
+      echo "'$bin/ttx' send smoke-send 'touch $run/script-sent' >'$run/script-send.txt' 2>&1"; sleep 3; echo exit; } |
         SHELL=/bin/sh timeout --kill-after=2s 20s script -qfc "'$bin/ttx' shell --fixed" /dev/null \
         >"$run/script-typed.txt" 2>&1 || true
     check "a token typed into script's terminal is refused, naming script" \
         "grep -qF 'held by script' '$run/script-token.txt'"
+    check "a send typed into script's terminal is refused, naming script" \
+        "grep -qF 'held by script' '$run/script-send.txt' && [ ! -e '$run/script-sent' ]"
     # The same in a listed terminal (tmux, listed above; its send-keys is the documented residual),
     # directly and through a nested ttx shell: issued.
     if command -v tmux >/dev/null; then
@@ -141,14 +148,18 @@ root-smoke:
         typed() { tm send-keys -l "$1" || true; tm send-keys Enter || true; sleep 3; }
         sleep 2
         typed "'$bin/ttx' token issue smoke-tmux >'$run/tmux-token.txt' 2>&1; echo \$? >'$run/tmux-token.rc'"
+        typed "'$bin/ttx' send smoke-send 'touch $run/tmux-sent' >'$run/tmux-send.txt' 2>&1"
         typed "'$bin/ttx' shell --fixed"
         typed "'$bin/ttx' token issue smoke-nested >'$run/nested-token.txt' 2>&1; echo \$? >'$run/nested-token.rc'"
         tm kill-server 2>/dev/null || true
         check "a token typed in tmux is issued" "grep -qx 0 '$run/tmux-token.rc'"
         check "a token typed in a nested ttx shell in tmux is issued" "grep -qx 0 '$run/nested-token.rc'"
+        check "a send typed in tmux is typed in the owner's session: $(cat "$run/tmux-send.txt" 2>/dev/null)" \
+            "[ -e '$run/tmux-sent' ]"
     else
         echo "SKIP tmux is not installed: no listed-terminal case"
     fi
+    "$bin/ttx" shell stop smoke-send >/dev/null 2>&1 || true
     echo "waiting 70 s for an index pass"
     sleep 70
     check "root index finds the observed text" "sudo '$bin/ttx' search --db '$run/store/index/index.sqlite' SMOKE-OBSERVED-42 | grep SMOKE"

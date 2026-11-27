@@ -184,12 +184,16 @@ fn a_line_or_keys_are_refused_before_they_could_be_typed_wrong_or_without_a_cred
         &["-x", "ls"],
     ] {
         let why = refused(&send_as("--line", args, true));
-        assert!(why.contains("usage: ttx send --line"), "{args:?}: {why}");
+        assert!(
+            why.contains("usage: ttx send [--wait SECS] SESSION"),
+            "{args:?}: {why}"
+        );
     }
     let why = refused(&send_as("--raw", &["build", "--help"], true));
     assert!(why.contains("usage: ttx send --raw"), "{why}");
+    // Without a credential, only the owner's own session, typed by hand, takes it.
     let why = refused(&send_as("--line", &["build", "make"], false));
-    assert!(why.contains("needs TTX_TOKEN, or a service key"), "{why}");
+    assert!(why.contains("no running session build"), "{why}");
     // Keys take a token holding w: a service key types lines only.
     let why = refused(&send_as("--raw", &["build", "q"], true));
     assert!(

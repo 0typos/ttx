@@ -1,4 +1,4 @@
-//! `ttx send --line`, `ttx send --raw` and `ttx exec --session`: the clients of an
+//! `ttx send`, `ttx send --raw` and `ttx exec --session`: the clients of an
 //! owned terminal's submission queue (`ttx_proxy::queue`).
 
 use std::io::{Read, Write};
@@ -14,7 +14,7 @@ pub(crate) struct Sent {
     /// The session, or for root's keys the terminal.
     pub target: ttx_id::Id,
     pub bytes: usize,
-    /// `token`, `key` or `root`.
+    /// `token`, `key`, `owner` (typed by hand, decision 56) or `root`.
     pub via: &'static str,
 }
 
@@ -32,10 +32,6 @@ impl Sent {
 
 /// Submit prompt-aware input to a shell by name or id.
 pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<Sent> {
-    anyhow::ensure!(
-        crate::key::configured() || crate::client::optional_grant()?.is_some(),
-        "send --line needs TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY"
-    );
     if crate::key::configured() {
         let wait_ms = wait.map_or(10_000, |secs| (secs * 1000.0) as u32);
         let text = words.join(" ");
@@ -47,28 +43,76 @@ pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> an
             via: "key",
         });
     }
-    let terminal = crate::session::id_of(target)?;
-    submit_to(terminal, words, wait, false)
+    submit(target, words, wait, false)
 }
 
-/// Send raw keys to a shell by name or id, with a TTX_TOKEN holding `w`.
+/// Send raw keys to a shell by name or id: the owner's typed by hand, or a TTX_TOKEN's
+/// holding `w`.
 pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<Sent> {
     anyhow::ensure!(
-        crate::client::optional_grant()?.is_some(),
-        "send --raw needs a TTX_TOKEN holding w (write raw keystrokes); a service key sends lines (--line)"
+        !crate::key::configured(),
+        "send --raw needs a TTX_TOKEN holding w (write raw keystrokes); a service key sends lines"
     );
-    let terminal = crate::session::id_of(target)?;
-    submit_to(terminal, words, wait, true)
+    submit(target, words, wait, true)
 }
 
-/// Send a line or raw keys through the terminal's queue.
+/// With TTX_TOKEN, through the queue with it; without, the owner's own send (decision 56).
+fn submit(target: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyhow::Result<Sent> {
+    // `ttx send pts7 KEYS` was root's before a line was the default (decision 54).
+    let pts = target
+        .strip_prefix("pts")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let hint = |e: anyhow::Error| {
+        if pts && crate::json::kind(&e) == "not_found" {
+            crate::json::refused(
+                "not_found",
+                format!(
+                    "{e}; root types keys into a terminal with `sudo ttx send --keys {target} KEYS`"
+                ),
+            )
+        } else {
+            e
+        }
+    };
+    if let Some(token) = crate::client::optional_grant()? {
+        let terminal = crate::session::id_of(target).map_err(hint)?;
+        return submit_to(terminal, words, wait, raw, token, "token");
+    }
+    // Typed at the owner's own `ttx shell`: the daemon issues a token for this one send
+    // only to a command typed by hand there (decision 57), so a script or agent of the
+    // same user is refused and must carry its own.
+    let live = crate::session::require(target).map_err(hint)?;
+    let terminal: ttx_id::Id = live
+        .entry
+        .id
+        .parse()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", live.entry.id))?;
+    // The proxy checks the token again as it types, up to its own cap on --wait.
+    let ttl = (wait.unwrap_or(10.0).clamp(0.0, 600.0).ceil() as u32) + 10;
+    let bits = if raw { "w" } else { "x" };
+    let grant = crate::grant::issue("send".into(), bits.into(), ttl, live.entry.proxy_pid)
+        .map_err(|e| {
+            anyhow::anyhow!("send without TTX_TOKEN or a key is the owner's, typed by hand: {e:#}")
+        })?;
+    let sent = submit_to(terminal, words, wait, raw, grant.token, "owner");
+    // It would lapse with the wait; revoked now so that it holds for this send only.
+    if let Err(e) = crate::grant::revoke_id(grant.id) {
+        eprintln!("ttx: the send's token was not revoked (it lapses in {ttl} s): {e:#}");
+    }
+    sent
+}
+
+/// Send a line or raw keys through the terminal's queue with `grant`.
 fn submit_to(
     terminal: ttx_id::Id,
     words: &[String],
     wait: Option<f64>,
     raw: bool,
+    grant: String,
+    via: &'static str,
 ) -> anyhow::Result<Sent> {
     let mut req = request(wait, Vec::new())?;
+    req.grant = grant;
     if raw {
         // Raw input (the grant's `w`): escapes for what a key sends,
         // `\r`, `\n`, `\t`, `\e`, `\\`, and `\xNN`.
@@ -87,7 +131,7 @@ fn submit_to(
     Ok(Sent {
         target: terminal,
         bytes: if raw { req.raw.len() } else { req.text.len() },
-        via: "token",
+        via,
     })
 }
 

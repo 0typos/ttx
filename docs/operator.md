@@ -826,7 +826,7 @@ with CAP_KILL may stop any of them: the owner is the file's, and a session
 counts only while its proxy runs as that owner.
 
 Every command that takes a running session (`ttx attach`, `ttx shell stop`,
-`ttx shell group add`, `ttx token issue --session`, `ttx send --line` and
+`ttx shell group add`, `ttx token issue --session`, `ttx send` and
 `--raw`, `ttx attach --view`, `ttx exec --session`, `ttx key create`, `add`
 and `request --session`) names it
 the same way: by its name, its recording id, or the start or end of its id, six
@@ -926,7 +926,7 @@ the shell's pty and records it whether or not a terminal is attached, so:
   `proxy_pid` in `ttx shell list --json`) to discard what is unsaved.
 
 Root can type into a running `ttx shell` through the daemon:
-`sudo ttx send pts7 'make test\r'` (or a terminal id; `\r` is return,
+`sudo ttx send --keys pts7 'make test\r'` (or a terminal id; `\r` is return,
 and `\e`, `\t`, `\xNN` work as in `ttx send --raw`), one line at a
 time. The shell's own proxy does the typing, by its own rules: it waits
 for the keyboard to be quiet, refuses while the terminal reads a line
@@ -962,10 +962,16 @@ issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's
 shell, and a token issued for it (`ttx token issue`, typed there; or
 `ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
-through the shell's own rules with `ttx send --line SESSION TEXT` (as the
+through the shell's own rules with `ttx send SESSION LINE` (as the
 session's owner: a holder with another uid uses a service key), or, with the
 token's `w` bit, send keys with `ttx send --raw SESSION KEYS` (for both, the proxy caps
-`--wait` at ten minutes).
+`--wait` at ten minutes). The owner, typing `ttx send` by hand at one of their own
+`ttx shell`s, needs no token: the daemon issues one for that send alone, only to a
+command typed by hand (as `ttx token issue` is), and `ttx send` revokes it once the
+send is answered. Until its wait is over it counts among your 64 live tokens, revoked
+or not, so a typed loop of many sends can briefly hold `ttx token issue` off. A script or agent of the same user is refused and carries its own token or
+key. `--line` is still accepted; a bare `sudo ttx send pts7 …` from before `--keys`
+is refused with the new spelling.
 
 `--bits` names what a token holds, as letters:
 
@@ -987,7 +993,7 @@ and `x` wherever bits are, as is the hidden `--allow` for `--bits`, but
 not together with it. Reads from a given time are not yet supported.
 This reports whether the proxy accepted the line and returns without waiting
 for the command to complete.
-For both `send --line` and `attach --view`, a configured service key takes
+For both `send` and `attach --view`, a configured service key takes
 precedence over a session token. There is no token for typing straight into an ordinary
 terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
@@ -1598,7 +1604,7 @@ says so. The holder passes the key in a file, never as an argument:
 
 ```sh
 # systemd: LoadCredential=ttx.key:/etc/ci/ttx.key
-TTX_KEY_FILE=$CREDENTIALS_DIRECTORY/ttx.key ttx send --line SESSION_ID 'make test'
+TTX_KEY_FILE=$CREDENTIALS_DIRECTORY/ttx.key ttx send SESSION_ID 'make test'
 TTX_KEY_FILE=... ttx attach --view SESSION_ID
 ```
 
@@ -1607,7 +1613,7 @@ shell it starts. A holder of another uid cannot reach the session's queue
 socket, so the daemon passes the line, with the token, to the session's
 proxy, which checks it as it would any client's. The token's secret stays in
 the daemon. A key's tokens type only lines at a session's clear prompt
-(`ttx send --line`): never root's raw keys (`ttx send` without `--line`), and
+(`ttx send`): never root's raw keys (`ttx send --keys`), and
 never into observed terminals.
 
 Each line, or watch, uses the token the key last got for that session (and
@@ -1645,7 +1651,7 @@ the daemon's records rather than from the holder. `ttx key approve ID` or
 exchange for that key and session, of those bits or some of them,
 within a day, and the token it gives serves the holder's later lines there
 for its life (an hour at most). `ttx attach --view` exchanges for
-`l` alone and `ttx send --line` for `x`, so ask for those; an `r`
+`l` alone and `ttx send` for `x`, so ask for those; an `r`
 approved or asked for before keys carried `l` is `lr` now and still lets
 a watch through.
 It never widens the key. A request for, or an approval on, a session the

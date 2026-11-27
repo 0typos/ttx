@@ -337,16 +337,19 @@ pub fn revoke(grant: &str) -> anyhow::Result<()> {
     let grant: Id = grant
         .parse()
         .map_err(|e| anyhow::anyhow!("{grant}: {e:?}"))?;
-    with_daemon(async move |mut c| {
-        c.revoke_grant(RevokeGrantRequest {
-            id: grant.to_bytes().to_vec(),
-        })
-        .await
-        .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
-        Ok(())
-    })?;
+    revoke_id(grant.to_bytes().to_vec())?;
     eprintln!("ttx: token {grant} revoked");
     Ok(())
+}
+
+/// Revoke the token whose id is `id`.
+pub(crate) fn revoke_id(id: Vec<u8>) -> anyhow::Result<()> {
+    with_daemon(async move |mut c| {
+        c.revoke_grant(RevokeGrantRequest { id })
+            .await
+            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+        Ok(())
+    })
 }
 
 /// `ttx token lock [--ttl 10m]`: take or renew the lock, for `ttl`

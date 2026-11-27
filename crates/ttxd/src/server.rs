@@ -2770,7 +2770,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         require_root(
             uid,
-            "typing through the daemon is root's; in a ttx shell use `ttx send --raw SESSION KEYS` with a token holding w",
+            "typing into a terminal through the daemon is root's (`sudo ttx send --keys`); in a ttx shell use `ttx send SESSION LINE`, or `ttx send --raw SESSION KEYS`",
         )?;
         let id = id_arg(&req.terminal, "a terminal id is 16 bytes")?;
         if req.data.is_empty() || req.data.len() > MAX_INPUT {

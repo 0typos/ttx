@@ -1,7 +1,7 @@
 //! Service keys from the command line (docs/operator.md, "Service keys and
 //! session groups"): the owner makes, widens and revokes them and decides
 //! requests, typed at their own `ttx shell` (or root, naming the owner);
-//! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx send --line`
+//! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx send`
 //! and `ttx attach --view` exchange it for a token on the session they name.
 //!
 //!   ttx key create NAME [--session S[:BITS]]... [--group G[:BITS]]... [--follow]
@@ -14,7 +14,7 @@
 //!   ttx key requests | ttx key approve ID | ttx key deny ID
 //!
 //! BITS are some of `lrx` (the hidden word alias `read+read:live+run` too):
-//! `ttx attach --view` needs l, `ttx send --line` x.
+//! `ttx attach --view` needs l, `ttx send` x.
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -63,7 +63,7 @@ pub struct CreateArgs {
     /// for what `ttx key add` names without bits:
     ///   l  live observation: output as it arrives (`ttx attach --view`)
     ///   r  read: the session's history, replay and search
-    ///   x  execute: a whole line at a clear prompt (`ttx send --line`)
+    ///   x  execute: a whole line at a clear prompt (`ttx send`)
     /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
     #[arg(long, value_name = "BITS", value_parser = bits, verbatim_doc_comment)]
     pub bits: Option<String>,
@@ -481,7 +481,7 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)
     Ok(Some((session, g.token)))
 }
 
-/// `ttx send --line S`: the daemon exchanges the key (or uses
+/// `ttx send S`: the daemon exchanges the key (or uses
 /// again the grant it last did there) and hands the line to the session's
 /// proxy, which checks the grant and the line as from any client. No token
 /// reaches this process. The session it went to.

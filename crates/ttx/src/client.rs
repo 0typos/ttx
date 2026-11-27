@@ -64,20 +64,24 @@ pub struct SendArgs {
     /// keys, 10 for a line or --raw unless given.
     #[arg(long, value_name = "SECS")]
     pub wait: Option<f64>,
-    /// Start a ttx shell on the terminal instead of typing keys.
-    #[arg(long, conflicts_with = "line")]
+    /// Root: start a ttx shell on the terminal (ptsN or id) instead of typing keys.
+    #[arg(long, conflicts_with_all = ["line", "keys"])]
     pub wrap: bool,
-    /// Submit a line at a clear shell prompt with TTX_TOKEN or a service key.
-    #[arg(long)]
+    /// A line at a clear shell prompt: the default, accepted.
+    #[arg(long, hide = true)]
     pub line: bool,
-    /// Send keys with a TTX_TOKEN holding w (raw keystrokes): \r, \n, \t, \e, \\ and \xNN escapes.
-    #[arg(long, conflicts_with_all = ["line", "wrap"])]
+    /// Keys instead of a line, through the session's rules (w): \r, \n, \t, \e, \\ and \xNN
+    /// escapes.
+    #[arg(long, conflicts_with_all = ["line", "wrap", "keys"])]
     pub raw: bool,
+    /// Root: type keys into any running terminal (ptsN or id); \r is return, one at the end.
+    #[arg(long, conflicts_with = "line")]
+    pub keys: bool,
     /// One JSON object saying what was handed over, for scripts (docs/api.md).
     #[arg(short, long)]
     pub json: bool,
-    /// With --line or --raw: the session name or id, then the line or keys. Otherwise:
-    /// the terminal (ptsN or id), then the keys; \r is return, one at the end.
+    /// The session's name or id, then the line (--raw: the keys). With --keys: the
+    /// terminal, then the keys; with --wrap, the terminal alone.
     #[arg(
         required = true,
         value_name = "TARGET INPUT",
@@ -87,23 +91,34 @@ pub struct SendArgs {
     pub words: Vec<String>,
 }
 
-/// `ttx send --line SESSION TEXT`: a line at the session's clear prompt, with the
-/// holder's token or key; `ttx send --raw SESSION KEYS`: keys, with a token holding `w`.
-/// Otherwise `ttx send [--wait SECS] <ptsN | terminal id> <keys...>`:
+/// `ttx send SESSION LINE`: a line at the session's clear prompt, typed by its owner at
+/// their `ttx shell` or with the holder's token or key (decisions 54, 56); `ttx send --raw
+/// SESSION KEYS`: keys, `w`. `ttx send --keys [--wait SECS] <ptsN | terminal id> <keys...>`:
 /// root has the daemon type keys into a running `ttx shell`. One return at most, and
 /// last: what follows a return would be read by whatever runs next.
 pub fn send(args: SendArgs) -> anyhow::Result<()> {
-    const USAGE: &str = "usage: sudo ttx send [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id> | ttx send --line|--raw [--wait SECS] SESSION [--] TEXT   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
+    const USAGE: &str = "usage: sudo ttx send --keys [--wait SECS] <ptsN | terminal id> <keys...> | sudo ttx send --wrap <ptsN | terminal id>   (\\r is return, one a time; `ttx list` shows terminals; --wrap starts a ttx shell there)";
+    let root = args.keys || args.wrap;
     // A line or keys through the proxy: its queue checks --wait and caps it.
-    if let Some(secs) = args.wait.filter(|_| !(args.line || args.raw)) {
+    if let Some(secs) = args.wait.filter(|_| root) {
         anyhow::ensure!(
             secs > 0.0 && secs <= 30.0,
             "--wait takes more than 0, up to 30 seconds"
         );
     }
-    if args.line || args.raw {
-        const LINE: &str = "usage: ttx send --line [--wait SECS] SESSION [--] TEXT   (with TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY; after `--` the line may start with '-')";
-        const RAW: &str = "usage: ttx send --raw [--wait SECS] SESSION [--] KEYS   (with a TTX_TOKEN holding w; \\r, \\n, \\t, \\e, \\\\ and \\xNN escapes; after `--` the keys may start with '-')";
+    // Root typed keys with a bare `ttx send` before it took a line (decision 54); a line
+    // is the session's owner's or a holder's, sent without sudo.
+    // SAFETY: geteuid only reads the caller's id.
+    if !root && unsafe { libc::geteuid() } == 0 {
+        return Err(json::refused(
+            "usage",
+            "root types keys into a terminal with `sudo ttx send --keys TERMINAL KEYS`; \
+             a line is typed without sudo: `ttx send SESSION LINE`",
+        ));
+    }
+    if !root {
+        const LINE: &str = "usage: ttx send [--wait SECS] SESSION [--] LINE   (typed by hand at your own ttx shell, or with TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY; after `--` the line may start with '-')";
+        const RAW: &str = "usage: ttx send --raw [--wait SECS] SESSION [--] KEYS   (typed by hand at your own ttx shell, or with a TTX_TOKEN holding w; \\r, \\n, \\t, \\e, \\\\ and \\xNN escapes; after `--` the keys may start with '-')";
         let usage = if args.raw { RAW } else { LINE };
         let (target, text) = match args.words.as_slice() {
             [target, dashes, text @ ..] if dashes == "--" => (target, text),
@@ -1713,7 +1728,7 @@ mod tests {
             &["-h"],
             &["-j", "x"],
         ] {
-            let line = ["ttx", "send", "-j", "pts1"].iter().chain(keys);
+            let line = ["ttx", "send", "--keys", "-j", "pts1"].iter().chain(keys);
             let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
                 panic!("not `ttx send`");
             };
@@ -1724,7 +1739,7 @@ mod tests {
             );
             assert_eq!(json::kind(&error), "usage", "{keys:?}");
         }
-        let line = ["ttx", "send", "-j", "--", "-x", "y"];
+        let line = ["ttx", "send", "--keys", "-j", "--", "-x", "y"];
         let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
             panic!("not `ttx send`");
         };
@@ -1733,13 +1748,15 @@ mod tests {
             "usage"
         );
         for words in [&["-j", "make"][..], &["--json", "make"], &["-h"]] {
-            let line = ["ttx", "send", "--line", "build"].iter().chain(words);
+            let line = ["ttx", "send", "build"].iter().chain(words);
             let Command::Send(args) = Cli::try_parse_from(line).expect("parses").command else {
                 panic!("not `ttx send`");
             };
             let error = send(args).expect_err("an option is not the line");
             assert!(
-                error.to_string().starts_with("usage: ttx send --line"),
+                error
+                    .to_string()
+                    .starts_with("usage: ttx send [--wait SECS] SESSION"),
                 "{words:?}: {error}"
             );
             assert_eq!(json::kind(&error), "usage", "{words:?}");

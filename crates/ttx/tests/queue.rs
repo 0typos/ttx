@@ -130,6 +130,21 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     assert!(!refused.status.success());
     let why = String::from_utf8_lossy(&refused.stderr);
     assert!(why.contains("the foreground is sleep"), "{why}");
+    // No credential: the owner's own send, which this test, typed by no one, is not.
+    let untyped = Command::new(env!("CARGO_BIN_EXE_ttx"))
+        .env("XDG_STATE_HOME", common::state_home())
+        .env_remove("TTX_SPOOL")
+        .args(["send", &id, "echo untyped"])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("TTX_SOCKET", &daemon.socket)
+        .env_remove("TTX_TOKEN")
+        .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_KEY")
+        .output()
+        .expect("run ttx send");
+    assert!(!untyped.status.success());
+    let why = String::from_utf8_lossy(&untyped.stderr);
+    assert!(why.contains("the owner's, typed by hand"), "{why}");
 
     drop(shell.stdin.take());
     shell.wait().expect("wait");
@@ -137,6 +152,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
     assert!(shown.contains("queued-42"), "{shown}");
     assert!(shown.contains("raw-6"), "{shown}");
     assert!(!shown.contains("never"), "{shown}");
+    assert!(!shown.contains("untyped"), "{shown}");
 
     let dir = spool.join(&id);
     let mut queued = Vec::new();

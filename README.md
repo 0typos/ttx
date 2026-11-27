@@ -170,7 +170,8 @@ Make it a `ttx shell` (`sudo ttx send --wrap pts7` starts one in a running
 terminal), issue a token from inside it with `ttx token issue <name>` (or from
 another of your terminals, `ttx token issue --session NAME <name>`), and the
 holder sets it as `TTX_TOKEN` and types through the shell's own rules with
-`ttx send --line SESSION TEXT`. A token holds `rx` (`r` history, `x` whole
+`ttx send SESSION LINE`. Typed by hand at another of your own `ttx shell`s,
+`ttx send` needs no token. A token holds `rx` (`r` history, `x` whole
 lines) unless `--bits` names others: `l` for output as it arrives, `w` for raw
 keystrokes (which is not `x`, and deletes nothing). The shell waits
 for the keyboard to fall quiet, refuses while a password is being read, and

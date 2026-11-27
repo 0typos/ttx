@@ -330,7 +330,8 @@ pub enum Command {
         #[arg(long)]
         storage: bool,
     },
-    /// Type a line (token or key) or keys (token) into a session, or, as root, keys into a terminal.
+    /// Type a line (or --raw keys) into a session: yours typed by hand, or with a token or key;
+    /// as root, --keys into a terminal.
     Send(client::SendArgs),
     /// Search rendered text across every indexed terminal.
     Search(ingest::SearchArgs),
@@ -462,8 +463,8 @@ impl Command {
                 command: Store::Status { .. },
             } => true,
             // A line or raw keys go through the session's own rules, with the holder's
-            // token or key.
-            Command::Send(args) => !args.line && !args.raw,
+            // token or key, or typed by its owner.
+            Command::Send(args) => args.keys || args.wrap,
             Command::Attach { observed, .. } => *observed,
             Command::Status { storage, .. } => *storage,
             // Showing the level is anyone's; setting it is root's.
@@ -892,7 +893,7 @@ mod tests {
             &["submit", "abc", "ls"],
             &["notify"],
             &["shell", "--grant", "a", "--agent"],
-            // The `agent` group: `shell --agent`, `exec --session`, `send --line|--raw`
+            // The `agent` group: `shell --agent`, `exec --session`, `send [--line|--raw]`
             // and `attach --view` took its place.
             &["agent", "shell"],
             &["agent", "run", "abc", "--", "true"],
@@ -1190,6 +1191,8 @@ mod tests {
             &["exec", "--session", "abc"],
             &["send", "--raw", "--line", "abc", "q"],
             &["send", "--raw", "--wrap", "abc"],
+            &["send", "--raw", "--keys", "abc", "q"],
+            &["send", "--line", "--keys", "pts1", "q"],
         ] {
             let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
@@ -1503,7 +1506,8 @@ mod tests {
     #[test]
     fn only_what_root_alone_may_do_connects_through_sudo() {
         let root = [
-            &["send", "pts1", "ls\\r"][..],
+            &["send", "--keys", "pts1", "ls\\r"][..],
+            &["send", "--wrap", "pts1"],
             &["store", "status"],
             &["store", "status", "--json"],
             &["attach", "--observed", "abc"],
@@ -1543,6 +1547,7 @@ mod tests {
             &["send", "--raw", "abc", "q"],
             &["send", "--raw", "--wait", "1", "abc", "q"],
             &["send", "--line", "build", "make", "test"],
+            &["send", "build", "make", "test"],
             &["attach", "--view", "build"],
             &["token", "unlock", "--proxy", "1"],
             // Mints through sudo, then opens the user's own browser.

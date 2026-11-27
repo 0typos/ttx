@@ -98,7 +98,7 @@ These commands are the contract. Each one takes `--json`, or `-j`:
 | `ttx store status` | `ttx.store.status/1` |
 | `ttx token list`, `ttx token show ID\|NAME` | `ttx.token.list/1`, `ttx.token.show/1` |
 | `ttx key list`, `ttx key show NAME` | `ttx.key.list/1`, `ttx.key.show/1` |
-| `ttx send` (keys, `--line`, `--raw`) | `ttx.send/1` |
+| `ttx send` (a line, `--raw`, `--keys`) | `ttx.send/1` |
 | `ttx exec`, here or `--session` | `ttx.exec/1` |
 | any of them, failing | `ttx.error/1` |
 
@@ -132,7 +132,7 @@ The same rules hold for every command in the table:
   `unsupported`, or `error` (anything else). A consumer must accept kinds
   that are not on this list. A usage error that clap finds (an unknown
   option, a missing argument) exits 2; one the command finds itself (such
-  as `ttx send --line` with no line) exits 1. Both have kind `usage`.
+  as `ttx send SESSION` with no line) exits 1. Both have kind `usage`.
 
 Two commands report in their own shape and not with `ttx.error/1`.
 `ttx status` reports a daemon that is down in `daemon.error` and then exits
@@ -476,7 +476,8 @@ command fails with `invalid`, and root runs it as the owner instead.
 
 `ttx send --json`: `mode` is `line`, `raw`, or `keys` (root typing into a
 terminal through the daemon). `target` is the session's id, or for `keys`
-the terminal's. `via` is `token`, `key` or `root`. `bytes` is the number of
+the terminal's. `via` is `token`, `key`, `owner` (typed by hand at the owner's
+own `ttx shell`, with no credential) or `root`. `bytes` is the number of
 bytes handed over: the line without its return, or the keys after their
 escapes are read.
 
