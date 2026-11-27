@@ -266,8 +266,16 @@ pub fn mark(
     level: Option<String>,
     command: Option<String>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        verb != "clear" || level.is_none(),
+        "clear takes no level: it takes the mark away"
+    );
+    let what = match &command {
+        Some(command) => format!("{recording} command {command}"),
+        None => recording.clone(),
+    };
     let request = ttx_api::v1::SetMarkRequest {
-        recording: recording.clone(),
+        recording,
         command: command.unwrap_or_default(),
         verb: if verb == "clear" { "" } else { verb }.to_owned(),
         level: level.unwrap_or_default(),
@@ -277,9 +285,9 @@ pub fn mark(
     })?
     .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
     match verb {
-        "clear" => println!("{recording} has no mark now"),
+        "clear" => println!("{what} has no mark now"),
         verb => {
-            println!("{recording} is marked to {verb}; nothing is removed or kept by a mark yet")
+            println!("{what} is marked to {verb}; nothing is removed or kept by a mark yet");
         }
     }
     Ok(())

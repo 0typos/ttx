@@ -7,7 +7,7 @@
 //! ledger's to say.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,9 @@ use ttx_log::removals::Level;
 const FILE: &str = "marks";
 /// How many marks are kept: the table is a root daemon's memory.
 const MOST: usize = 50_000;
+/// How many of them one recording and its commands may hold: a command's id is taken on
+/// the marker's word, and one recording's owner must not fill the table for everyone.
+const MOST_OF_ONE: usize = 1024;
 
 /// What a mark asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,11 @@ impl Marks {
         }
     }
 
+    /// The store the marks are kept beside.
+    pub fn data(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(Path::parent)
+    }
+
     /// Every mark, by what it is on.
     pub fn all(&self) -> impl Iterator<Item = (&Target, &Mark)> {
         self.marks.iter()
@@ -100,7 +108,8 @@ impl Marks {
         let mut next = self.marks.clone();
         match mark {
             Some(mark) => {
-                if next.len() >= MOST && !next.contains_key(&target) {
+                let of_one = next.keys().filter(|(key, _)| *key == target.0).count();
+                if !next.contains_key(&target) && (next.len() >= MOST || of_one >= MOST_OF_ONE) {
                     return Err(io::Error::other("too many marks"));
                 }
                 next.insert(target, mark);
@@ -113,9 +122,8 @@ impl Marks {
         Ok(true)
     }
 
-    /// Drop the marks on deleted recordings, named by bare id, and on their commands.
-    pub fn forget(&mut self, ids: &[String]) -> io::Result<()> {
-        let gone = |key: &str| ids.iter().any(|id| key.rsplit('/').next() == Some(id));
+    /// Drop the marks on the recordings `gone` says are, by key, and on their commands.
+    pub fn forget(&mut self, gone: impl Fn(&str) -> bool) -> io::Result<()> {
         if !self.marks.keys().any(|(key, _)| gone(key)) {
             return Ok(());
         }
@@ -151,6 +159,10 @@ impl Marks {
             }
             file.sync_all()?;
             fs::rename(&temp, path)?;
+            // The rename is what a restart reads; a directory that will not sync is not undone.
+            if let Some(dir) = path.parent() {
+                let _ = File::open(dir).and_then(|dir| dir.sync_all());
+            }
         }
         self.marks = next;
         Ok(())
@@ -210,24 +222,51 @@ mod tests {
         // Cleared, and clearing what is not marked changes nothing.
         assert!(marks.set(run("c1"), None).expect("clear"));
         assert!(!marks.set(run("c1"), None).expect("clear again"));
-        // A deleted recording's marks go with it, its commands' too.
+        // A deleted recording's marks go with it, its commands' too, and no other's.
         marks.set(run("c2"), Some(remove)).expect("command");
-        marks.forget(&["a".to_owned()]).expect("forget");
+        marks.forget(|key| key == "runs/1000/a").expect("forget");
         let read = Marks::load(data.path());
         let left: Vec<&Target> = read.all().map(|(target, _)| target).collect();
         assert_eq!(left, [&("b".to_owned(), String::new())]);
     }
 
     #[test]
+    fn one_recording_cannot_fill_the_table_and_a_damaged_line_is_dropped() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let mut marks = Marks::load(data.path());
+        let keep = mark(Verb::Keep, Level::All);
+        let of = |key: &str, command: &str| (key.to_owned(), command.to_owned());
+        marks.marks = (0..MOST_OF_ONE)
+            .map(|n| (of("a", &n.to_string()), keep))
+            .collect();
+        assert!(marks.set(of("a", "one more"), Some(keep)).is_err());
+        // Another recording still has room, and one of the full one's is still replaced.
+        assert!(marks.set(of("b", ""), Some(keep)).expect("room"));
+        let remove = mark(Verb::Remove, Level::Output);
+        assert!(marks.set(of("a", "0"), Some(remove)).expect("replace"));
+        let whole = "c\t\tremove\tinput\t7\t9\n";
+        let damaged = format!("{whole}d\t\tshred\tall\t7\t9\ne\t\tkeep\n");
+        fs::write(data.path().join(FILE), damaged).expect("write");
+        let read = Marks::load(data.path());
+        assert_eq!(read.all().count(), 1);
+        let kept = read.of("c").map(|m| (m.verb, m.level, m.uid));
+        assert_eq!(kept, Some((Verb::Remove, Level::Input, 7)));
+    }
+
+    #[test]
     fn an_unreadable_marks_file_is_left_as_it_is() {
         let data = tempfile::tempdir().expect("tempdir");
-        fs::create_dir(data.path().join(FILE)).expect("a directory in its place");
+        // Not text: it cannot be read, and what it holds is not known.
+        fs::write(data.path().join(FILE), [0xFF, 0xFE]).expect("write");
         let mut marks = Marks::load(data.path());
         let set = marks.set(
             ("a".to_owned(), String::new()),
             Some(mark(Verb::Keep, Level::All)),
         );
         assert!(set.is_err());
-        assert!(data.path().join(FILE).is_dir());
+        assert_eq!(
+            fs::read(data.path().join(FILE)).expect("read"),
+            [0xFF, 0xFE]
+        );
     }
 }

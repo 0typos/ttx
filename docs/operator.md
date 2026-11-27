@@ -809,8 +809,11 @@ nothing is removed, hidden or kept longer by it yet. `ttx store marks` lists the
 listing of recordings carries each one's mark. The level says how much: `output` (what it
 wrote; the default to remove), `input` (and what was typed for it), `command` (and its
 command line, directory and environment), `all` (the default to keep). Whoever owns a
-recording may mark it, from their keyboard, and root any; one mark stands per recording
-or command, each change is in the audit trail, and a mark goes with a deleted recording.
+recording may mark it, from their keyboard, and root any (a token or a key that reads a
+session's history does not mark it yet); one mark stands per recording or command, each
+change is in the audit trail, and a mark goes with a deleted recording. The API's
+listing of recordings carries the marks; the dashboard and `ttx browse` do not show them
+yet.
 
 `ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
 `ttx shell --agent`s: name, recording id, kind, the terminal typing into it (for

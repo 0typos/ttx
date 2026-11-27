@@ -2704,6 +2704,9 @@ impl Ttxd for Service {
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
+        if let Ok(reply) = &reply {
+            forget_marks(&self.marks, &reply.deleted);
+        }
         match &reply {
             Ok(reply) if !reply.notes.is_empty() || !reply.deleted.is_empty() => {
                 self.audit(
@@ -2792,7 +2795,8 @@ impl Ttxd for Service {
         // Canonical, so it names one recording and never a path; and a command by its id.
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("not a recording key"))?;
-        if !req.command.is_empty() && req.command.parse::<ttx_id::Id>().is_err() {
+        // In its one spelling: another would be another target, and a second mark.
+        if !req.command.is_empty() && ttx_id::Id::parse_canonical(&req.command).is_none() {
             return Err(Status::invalid_argument("not a command id"));
         }
         let mark = match Verb::parse(&req.verb) {
@@ -2828,12 +2832,18 @@ impl Ttxd for Service {
                 "recordings are marked",
                 &Default::default(),
             )?;
+            // Root marks what the store holds, and clears any: a mark can be left on a
+            // recording that went.
             let readable = match scope.keys(&data) {
                 Some(keys) => keys.contains(&target.0),
-                None => recording_available(&data, &key.dir(&data)),
+                None => mark.is_none() || recording_available(&data, &key.dir(&data)),
             };
             if !readable {
-                return Err(Status::not_found("no such recording of yours"));
+                return Err(Status::not_found(if uid == 0 {
+                    "no such recording"
+                } else {
+                    "no such recording of yours"
+                }));
             }
             marks
                 .lock()
@@ -4080,8 +4090,6 @@ fn private_spool_status(error: std::io::Error) -> Status {
     }
 }
 
-/// History with no grant is available to root and an attested keyboard owner. `passed`
-/// keeps a caller asked again and again ([`typed_by_hand_checked`]).
 /// A mark as the API gives it.
 fn mark_reply(recording: &str, command: &str, mark: &Mark) -> ttx_api::v1::Mark {
     ttx_api::v1::Mark {
@@ -4094,15 +4102,28 @@ fn mark_reply(recording: &str, command: &str, mark: &Mark) -> ttx_api::v1::Mark 
     }
 }
 
-/// Drop the marks on deleted recordings: a mark does not outlive what it is on.
-fn forget_marks(marks: &Mutex<crate::marks::Marks>, gone: &[String]) {
-    if let Ok(mut marks) = marks.lock()
-        && let Err(e) = marks.forget(gone)
-    {
+/// Drop the marks on deleted recordings, named by bare id: a mark does not outlive what it
+/// is on. Only where the store no longer holds the recording a key names: an id is a
+/// user's own claim under `owned/`, and deleting one's own must not unmark another's.
+fn forget_marks(marks: &Mutex<crate::marks::Marks>, ids: &[String]) {
+    let Ok(mut marks) = marks.lock() else {
+        return;
+    };
+    let Some(data) = marks.data().map(Path::to_owned) else {
+        return;
+    };
+    let gone = |key: &str| {
+        ids.iter().any(|id| key.rsplit('/').next() == Some(id))
+            && RecordingKey::parse(key)
+                .is_none_or(|key| !recording_available(&data, &key.dir(&data)))
+    };
+    if let Err(e) = marks.forget(gone) {
         eprintln!("ttxd: forget marks of deleted recordings: {e}");
     }
 }
 
+/// History with no grant is available to root and an attested keyboard owner. `passed`
+/// keeps a caller asked again and again ([`typed_by_hand_checked`]).
 fn owner_history_scope(
     live: &SharedLive,
     uid: u32,
