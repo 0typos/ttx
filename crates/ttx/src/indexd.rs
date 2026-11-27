@@ -620,14 +620,17 @@ fn index_one(
         .unsearchable()
         .clone();
     let shown = |segment: Id, offset: u64| !hidden.hides((segment, offset));
-    let (mut derived, log): (Derived, &mut TextLog) = if ended {
-        let o = open.remove(dir).context("open terminal")?;
-        // When the store closed it, by its marker; an observed terminal has none.
-        let closed_ns = [RUN_CLOSED, PRIVATE_CLOSED].iter().find_map(|marker| {
+    // When the store closed it, by its marker; an observed terminal has none.
+    let closed_ns = [RUN_CLOSED, PRIVATE_CLOSED]
+        .iter()
+        .filter(|_| ended)
+        .find_map(|marker| {
             let at = fs::metadata(dir.join(marker)).ok()?.modified().ok()?;
             let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
             u64::try_from(since.as_nanos()).ok()
         });
+    let (mut derived, log): (Derived, &mut TextLog) = if ended {
+        let o = open.remove(dir).context("open terminal")?;
         let d = o.session.finish_closed(facts, closed_ns)?;
         ended_log = o.log;
         // The completed log already holds the full screen and seam between
@@ -738,7 +741,7 @@ fn index_one(
     }
     submissions.extend(derived.submissions);
     commands.extend(derived.commands);
-    let all = ingest::asserted(
+    let mut all = ingest::asserted(
         id,
         Derived {
             chunks,
@@ -747,6 +750,15 @@ fn index_one(
         },
         asserts,
     );
+    // A closed recording leaves no command open: this reaches the records the evidence no
+    // longer derives (logged before their raw expired) and those an assertion made.
+    if ended {
+        let known = all.commands.iter().map(|c| c.end_ns.unwrap_or(c.start_ns));
+        let at = closed_ns.or_else(|| known.max()).unwrap_or(0);
+        for command in all.commands.iter_mut().filter(|c| c.end_ns.is_none()) {
+            command.end_ns = Some(at.max(command.start_ns));
+        }
+    }
     if incremental {
         let next = idx
             .replace_live(key, source, &all, prefix.as_ref(), finals - indexed)
@@ -1676,12 +1688,19 @@ mod tests {
                 .count()
         };
         fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
+        fs::File::options()
+            .write(true)
+            .open(dir.join(RUN_CLOSED))
+            .and_then(|marker| {
+                marker.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(900))
+            })
+            .expect("the seal's time");
         // The seal ends the command that was still open, which is logged once.
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         let before_expiry = logged_commands();
         let sealed = rows(&idx);
         assert!(
-            sealed[..2] == want[..2] && sealed[2].2.is_none() && sealed[2].3.is_some(),
+            sealed[..2] == want[..2] && sealed[2].2.is_none() && sealed[2].3 == Some(900),
             "what still ran is ended by the seal, its exit unknown: {sealed:?}"
         );
         // Its file expires while the run's raw stays, and the index is rebuilt: the logged

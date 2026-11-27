@@ -660,7 +660,13 @@ fn append(run: &mut Run, frame: &v1::Frame) -> io::Result<ttx_log::unsearchable:
 
 /// Mark a run sealed, with the marker's name on disk before anything takes it as such.
 fn close(dir: &Path) -> io::Result<()> {
-    fs::File::create(dir.join(CLOSED))?.sync_all()?;
+    // Not truncated: a seal tried again keeps the time of the first, which the index reads
+    // as when the run closed.
+    fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join(CLOSED))?
+        .sync_all()?;
     fs::File::open(dir)?.sync_all()
 }
 

@@ -656,8 +656,9 @@ impl Deriver {
     }
 
     /// The recording is closed, so nothing more will be read: what still ran ended unseen,
-    /// no earlier than `unix_ns`, with no exit known. Without this such a command stays
-    /// open for good (its launcher left first, say, or the exit event was lost).
+    /// and is ended at `unix_ns` (when the recording closed, not when the command did) with
+    /// no exit known. Without this such a command stays open for good (its launcher left
+    /// first, say, or the exit event was lost).
     pub fn ended(&mut self, unix_ns: u64) {
         let open_from = self.open.as_ref().map_or(unix_ns, |c| c.start_ns);
         self.close(unix_ns.max(open_from), None);

@@ -1432,8 +1432,11 @@ Use an updated daemon for these selectors.
 A command with no end is still running. Once its recording is closed (a run
 sealed because its launcher left, a `ttx shell` that ended, a released
 terminal), a command whose exit was never seen is listed as ended when the
-recording closed, with no exit code: it ended no earlier than that. Existing
-recordings are corrected the first time the upgraded indexer runs.
+recording closed, with no exit code. That time is the recording's, not the
+command's: after a crash or reboot it is when the daemon next started, so
+such a command's duration can read far too long. Existing recordings are
+corrected the first time the upgraded indexer runs. `ttx index build`, the
+local index, does not apply this yet.
 
 To play one command's recorded output, take its recording key and command ID
 from the command list or detail view.
