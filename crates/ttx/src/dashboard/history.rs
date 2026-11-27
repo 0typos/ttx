@@ -23,9 +23,19 @@ use crate::ingest::fts_query;
 
 const PAGE: u32 = 40;
 const RECORDINGS: u32 = 200;
+/// The daemon runs two history children at once for one uid and refuses a third ("too many
+/// history requests running"), and every sign-in here is root to it. So the dashboard's
+/// history requests take turns: one that finds both busy waits for a turn instead of failing.
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// A turn at the daemon's history, held until dropped.
+pub(super) async fn turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    TURNS.acquire().await.ok()
+}
 
 /// Find retained recording keys, including sessions that have already ended.
 pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
+    let _turn = turn().await;
     let ns = |ms: Option<u64>| ms.map(|ms| ms.saturating_mul(1_000_000));
     let (since, before) = (ns(filter.started_since_ms), ns(filter.started_before_ms));
     dashboard_call(async {
@@ -127,6 +137,7 @@ impl Found {
 
 /// Find the sessions whose commands started in a window, or whose commands or output hold text.
 pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
+    let _turn = turn().await;
     let query = find.query.unwrap_or_default();
     let filters = CommandFilters {
         since_unix_ns: find.since_ms.map(|ms| ms.saturating_mul(1_000_000)),
@@ -271,6 +282,7 @@ impl History {
 
 /// List commands using the daemon's exclusive position instead of a fixed cap.
 pub(super) async fn commands(Query(filter): Query<History>) -> Reply {
+    let _turn = turn().await;
     let page_before = filter.before.as_deref().map(position).transpose()?;
     let filters = filter.filters();
     dashboard_call(async {
@@ -342,6 +354,7 @@ fn bad_position() -> (StatusCode, String) {
 
 /// Search across indexed output, keeping the matched excerpt separate.
 pub(super) async fn search(Query(filter): Query<History>) -> Reply {
+    let _turn = turn().await;
     let filters = filter.filters();
     dashboard_call(async {
         let mut daemon = connect().await?;
@@ -389,6 +402,8 @@ pub(super) async fn replay(
         Ok(id) => id,
         Err(error) => return error.into_response(),
     };
+    // Held while the cast streams, as the daemon holds its child.
+    let slot = (slot, turn().await);
     let opened = tokio::time::timeout(Duration::from_secs(5), async {
         let mut daemon = connect().await?;
         let response = if let Some(command_id) = command {
@@ -512,5 +527,17 @@ mod tests {
         assert_eq!(super::user(passwd, 1000), "me");
         assert_eq!(super::user(passwd, 0), "root");
         assert_eq!(super::user(passwd, 77), "77");
+    }
+
+    #[tokio::test]
+    async fn a_third_history_request_waits_for_a_turn() {
+        use std::time::Duration;
+        let (first, second) = (super::turn().await, super::turn().await);
+        let third = tokio::time::timeout(Duration::from_millis(20), super::turn()).await;
+        assert!(third.is_err(), "both turns are taken");
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(5), super::turn()).await;
+        assert!(third.is_ok_and(|turn| turn.is_some()), "a turn given back");
+        drop(second);
     }
 }

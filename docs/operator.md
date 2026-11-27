@@ -1280,6 +1280,12 @@ in use), and a session too large to replay in the browser cannot be
 joined. A
 reload reopens the session you were reading.
 
+The daemon answers two history requests at a time for one user, and the
+dashboard is root to it. The dashboard's own listings, searches and replays
+take turns at those two, so a busy page fills in as each answer arrives. A
+root `ttx search --store` or export running at the same moment can still
+have one refused with "too many history requests running": try it again.
+
 Press `j` and `k` to move between commands, `o` and `c` to open and close
 one, and `/` to search. **Search** matches commands and output across sessions and can
 open the session behind any match. **Storage** shows the store's volume

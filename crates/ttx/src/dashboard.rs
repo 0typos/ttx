@@ -454,7 +454,8 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
             logins,
             keys,
             command_epoch: AtomicU64::new(0),
-            requests: tokio::sync::Semaphore::new(4),
+            // Room for requests waiting their turn at history; the work itself is bounded there.
+            requests: tokio::sync::Semaphore::new(32),
             sockets: Arc::new(tokio::sync::Semaphore::new(4)),
             // The daemon lets root follow two terminals at once.
             lives: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -1185,6 +1186,7 @@ async fn snapshot(include_history: bool, (commands, runs): (u32, bool)) -> Reply
             runs_client.list_runs(ListRunsRequest {}),
             async {
                 if include_history {
+                    let _turn = history::turn().await;
                     Some(
                         history_client
                             .list_store_commands(ListStoreCommandsRequest {
@@ -1383,6 +1385,7 @@ fn terminal_processes(t: &ttx_api::v1::Terminal) -> Vec<Value> {
 /// Retrieve one invocation, with the daemon's indexed output preview.
 async fn command(Path((id, recording)): Path<(String, String)>) -> Reply {
     let id = parse_id(&id)?;
+    let _turn = history::turn().await;
     dashboard_call(async {
         let mut daemon = crate::client::connect().await?;
         let row = daemon
