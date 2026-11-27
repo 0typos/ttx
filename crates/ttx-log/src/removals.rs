@@ -6,7 +6,8 @@
 //! user's removals lie with that user's recordings. It is a run of records,
 //!
 //! ```text
-//! len u32 | crc32c u32 | at_unix_ns u64 | by_uid u32 | level u8 | 0 0 0 | cid u64 | name
+//! len u32 | crc32c u32 | at_unix_ns u64 | by_uid u32 | level u8 | 0 0 0 | cid u64 |
+//! segment 16 bytes | offset u64 | name
 //! ```
 //!
 //! little-endian, `len` the bytes after the checksum, which covers them. It is appended to
@@ -33,7 +34,7 @@ use crate::crc32c;
 /// The ledger's file name in a directory of recordings.
 pub const LEDGER: &str = "removals";
 /// Bytes before a record's name: its length and checksum, then the fixed fields.
-const FIXED: usize = 8 + 24;
+const FIXED: usize = 8 + 48;
 /// The longest name a record may carry: past it the record is taken as damage.
 const NAME_MAX: usize = 255;
 /// The longest record: a torn tail is shorter.
@@ -70,6 +71,10 @@ pub struct Removal {
     pub name: String,
     /// The command of a run it was taken from; 0 for the recording itself.
     pub cid: u64,
+    /// Where that command starts in the run, its argument frame's segment and offset:
+    /// what its output's text is known by to a reader that has no command ids. Zeros for
+    /// the recording itself.
+    pub from: ([u8; 16], u64),
     pub level: Level,
     /// Who removed it; `u32::MAX` where that was not recorded.
     pub by_uid: u32,
@@ -82,6 +87,7 @@ impl Removal {
         Removal {
             name: name.to_owned(),
             cid: 0,
+            from: ([0; 16], 0),
             level: Level::All,
             by_uid,
             at_unix_ns,
@@ -96,11 +102,13 @@ impl Removal {
     /// The removal as it is written.
     pub fn encode(&self) -> Vec<u8> {
         let name = &self.name.as_bytes()[..self.name.len().min(NAME_MAX)];
-        let mut body = Vec::with_capacity(24 + name.len());
+        let mut body = Vec::with_capacity(FIXED - 8 + name.len());
         body.extend_from_slice(&self.at_unix_ns.to_le_bytes());
         body.extend_from_slice(&self.by_uid.to_le_bytes());
         body.extend_from_slice(&[self.level as u8, 0, 0, 0]);
         body.extend_from_slice(&self.cid.to_le_bytes());
+        body.extend_from_slice(&self.from.0);
+        body.extend_from_slice(&self.from.1.to_le_bytes());
         body.extend_from_slice(name);
         let mut out = Vec::with_capacity(8 + body.len());
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -125,7 +133,7 @@ pub fn decode(bytes: &[u8]) -> (Vec<Removal>, usize) {
             break;
         };
         let word = |i: usize| u64::from_le_bytes(body[i..i + 8].try_into().expect("8 bytes"));
-        let (Some(level), Ok(name)) = (Level::from_u8(body[12]), str::from_utf8(&body[24..]))
+        let (Some(level), Ok(name)) = (Level::from_u8(body[12]), str::from_utf8(&body[48..]))
         else {
             break;
         };
@@ -135,6 +143,7 @@ pub fn decode(bytes: &[u8]) -> (Vec<Removal>, usize) {
         out.push(Removal {
             name: name.to_owned(),
             cid: word(16),
+            from: (body[24..40].try_into().expect("16 bytes"), word(40)),
             level,
             by_uid: u32::from_le_bytes(body[8..12].try_into().expect("4 bytes")),
             at_unix_ns: word(0),
