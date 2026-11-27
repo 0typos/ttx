@@ -68,7 +68,10 @@ const FLUSH_EVERY: Duration = Duration::from_millis(50);
 /// coming. A pass costs some twenty microseconds of system calls whatever it writes, and one
 /// stops at the moment it began: unpaced, a steady stream is read a few items a pass.
 const PACE: Duration = Duration::from_millis(1);
-const PACE_BELOW: u64 = 256;
+/// Below a pass's smallest budget (an observer's): a pass its budget cut short is not slowed,
+/// or a millisecond a pass would cap the drain below what a flood writes.
+const PACE_BELOW: u64 = 64;
+const _: () = assert!(PACE_BELOW < observed::DRAIN_BUDGET as u64);
 const STORAGE_RETELL: Duration = Duration::from_secs(600);
 /// How soon a timed pause's end is tried again when capture was too busy for it.
 const RETRY_RESUME: Duration = Duration::from_secs(1);

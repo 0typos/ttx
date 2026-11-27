@@ -37,8 +37,8 @@ install_program "$bin/ttx"
 # The bench scenario profiles the daemon when perf is there.
 [[ -z ${TTX_KVM_PERF:-} ]] || install_program "$(command -v perf)"
 helpers=(mix gapcheck handoffs)
-# The bench's own, which need the kernel's headers.
-[[ " ${scenarios[*]} " != *" bench "* ]] || helpers+=(bench bpfstat)
+# The bench scenarios' own (bench, bench-*), which need the kernel's headers.
+[[ " ${scenarios[*]} " != *" bench"* ]] || helpers+=(bench bpfstat)
 for helper in "${helpers[@]}"; do
     cc -O1 -o "$root/bin/$helper" "$here/$helper.c"
 done
