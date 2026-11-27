@@ -61,6 +61,23 @@ impl Level {
             .into_iter()
             .find(|l| *l as u8 == b)
     }
+
+    /// The level as it is written and typed.
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Output => "output",
+            Level::Input => "input",
+            Level::Command => "command",
+            Level::All => "all",
+        }
+    }
+
+    /// The level a name means.
+    pub fn parse(name: &str) -> Option<Level> {
+        [Level::Output, Level::Input, Level::Command, Level::All]
+            .into_iter()
+            .find(|l| l.name() == name)
+    }
 }
 
 /// One removal: what went, how much of it, by whom and when.

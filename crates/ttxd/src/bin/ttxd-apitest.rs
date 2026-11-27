@@ -28,6 +28,9 @@ mod labels;
 #[path = "../live.rs"]
 mod live;
 #[allow(dead_code)]
+#[path = "../marks.rs"]
+mod marks;
+#[allow(dead_code)]
 #[path = "../mute.rs"]
 mod mute;
 #[allow(dead_code)]

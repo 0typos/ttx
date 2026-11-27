@@ -308,6 +308,13 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             Store::Delete { id } => client::delete(&id),
             Store::Prune(args) => client::prune(args),
             Store::Label { recording, text } => client::label(&recording, &text),
+            Store::Mark {
+                recording,
+                verb,
+                level,
+                command,
+            } => client::mark(recording, &verb, level, command),
+            Store::Marks => client::marks(),
         },
         Command::Index { command } => match command {
             Index::Build(build) => ingest::index(build),

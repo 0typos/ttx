@@ -104,6 +104,13 @@ service Ttxd {
   // any; an owner names their own from their keyboard; a `ttx shell` names
   // its own recording once, at launch.
   rpc SetLabel(SetLabelRequest) returns (SetLabelReply);
+  // Mark a recording, or one of its commands, to keep or to remove, at a level; or with
+  // an empty verb take its mark away. A mark is a note and no more: it removes nothing,
+  // hides nothing and changes no access. Root marks any; an owner marks their own from
+  // their keyboard.
+  rpc SetMark(SetMarkRequest) returns (SetMarkReply);
+  // The marks on the caller's recordings and their commands: root's are all.
+  rpc ListMarks(ListMarksRequest) returns (ListMarksReply);
   // Type into a running terminal. Root with full administrative capability
   // only. A `ttx shell` is asked to type it by its own rules (the keyboard
   // quiet, never into a password read, never a privacy control) and records
@@ -596,6 +603,8 @@ message StoreRecordings {
   map<string, string> labels = 2;
   // What is known of each listed key besides its name. Absent from an older daemon.
   map<string, RecordingFacts> facts = 3;
+  // The mark on each listed key that has one: a marked recording is listed still.
+  map<string, Mark> marks = 4;
 }
 
 message RecordingFacts {
@@ -640,6 +649,39 @@ message SetLabelRequest {
 }
 
 message SetLabelReply {}
+
+// A note that a recording, or one of its commands, is to be kept or removed.
+message Mark {
+  // An observed id, runs/<uid>/<id> or owned/<uid>/<id>.
+  string recording = 1;
+  // The id of the command of it that is marked; empty for the recording itself.
+  string command = 2;
+  // `keep` or `remove`.
+  string verb = 3;
+  // How much of it: `output` (what it wrote), `input` (and what was typed for it),
+  // `command` (and its command line, directory and environment) or `all`.
+  string level = 4;
+  // Who set it, and when.
+  uint32 uid = 5;
+  uint64 at_unix_ns = 6;
+}
+
+message SetMarkRequest {
+  string recording = 1;
+  string command = 2;
+  // Empty takes the mark away.
+  string verb = 3;
+  // Empty: `output` for a mark to remove, `all` for one to keep.
+  string level = 4;
+}
+
+message SetMarkReply {}
+
+message ListMarksRequest {}
+
+message ListMarksReply {
+  repeated Mark marks = 1;
+}
 
 message SendInputRequest {
   // The running terminal's id, as `ListTerminals` gives it.

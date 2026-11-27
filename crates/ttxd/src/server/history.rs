@@ -488,6 +488,8 @@ fn list_recordings(
         keys,
         labels,
         facts,
+        // The daemon's, added where the listing is answered.
+        marks: Default::default(),
     })
 }
 

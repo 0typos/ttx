@@ -32,11 +32,12 @@ use ttx_api::v1::{
     CommitPrivateSegmentRequest, DeleteRecordingReply, DeleteRecordingRequest,
     ExportCommandRequest, ExportStoreChunk, ExportStoreRequest, FinishPrivateRecordingReply,
     FinishPrivateRecordingRequest, HealthNotice, IssueGrantRequest, ListGrantsReply,
-    ListGrantsRequest, ListStoreCommandsReply, ListStoreCommandsRequest, ListTerminalsReply,
-    ListTerminalsRequest, LiveOutput, LockReply, MuteReply, MuteRequest, PreemptLockRequest,
-    QueueOwnedSpoolReply, QueueOwnedSpoolRequest, ReleaseLockReply, ReleaseLockRequest,
-    RevokeGrantReply, RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply,
-    SearchStoreRequest, SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest,
+    ListGrantsRequest, ListMarksReply, ListMarksRequest, ListStoreCommandsReply,
+    ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply,
+    MuteReply, MuteRequest, PreemptLockRequest, QueueOwnedSpoolReply, QueueOwnedSpoolRequest,
+    ReleaseLockReply, ReleaseLockRequest, RevokeGrantReply, RevokeGrantRequest,
+    SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest, SendInputReply,
+    SendInputRequest, SetLabelReply, SetLabelRequest, SetMarkReply, SetMarkRequest,
     SetTrackingReply, SetTrackingRequest, StoreHit, Terminal, WatchCommandsRequest,
     WatchHealthRequest, WatchLiveRequest,
 };
@@ -47,7 +48,10 @@ use ttx_api::v1::{
 
 use ttx_frame::{Message, v1 as frame};
 use ttx_id::Id;
+use ttx_log::removals::Level;
 use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
+
+use crate::marks::{Mark, Verb};
 use ttx_log::{parse_segment_selection, retained_segments};
 
 use crate::delete::Deleter;
@@ -951,6 +955,7 @@ struct Service {
     tracking: Option<Tracking>,
     grants: Arc<Mutex<crate::grants::Grants>>,
     labels: Arc<Mutex<crate::labels::Labels>>,
+    marks: Arc<Mutex<crate::marks::Marks>>,
     keys: Arc<Mutex<crate::keys::Keys>>,
 }
 
@@ -1952,6 +1957,7 @@ impl Ttxd for Service {
         let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
         let labels = Arc::clone(&self.labels);
+        let marks = Arc::clone(&self.marks);
         self.run_history(uid, move |binary, data| {
             let scope = match &req.token {
                 Some(token) => {
@@ -1967,9 +1973,17 @@ impl Ttxd for Service {
                     &Default::default(),
                 )?,
             };
-            let reply = commands_child(binary, data, scope, &req, &labels)?;
+            let mut reply = commands_child(binary, data, scope, &req, &labels)?;
             if let Some(token) = &req.token {
                 grant_recording(&grants, token, uid, binary)?;
+            }
+            // A marked recording is listed still, with its mark.
+            if let (Some(listed), Ok(marks)) = (&mut reply.recordings, marks.lock()) {
+                listed.marks = listed
+                    .keys
+                    .iter()
+                    .filter_map(|key| Some((key.clone(), mark_reply(key, "", marks.of(key)?))))
+                    .collect();
             }
             Ok(reply)
         })
@@ -2354,12 +2368,14 @@ impl Ttxd for Service {
         if !removed.is_empty() {
             self.audit("deleted", uid, &format!("{}{by}", removed.join(" ")));
             let (labels, gone) = (Arc::clone(&self.labels), removed.clone());
+            let marks = Arc::clone(&self.marks);
             tokio::task::spawn_blocking(move || {
                 if let Ok(mut labels) = labels.lock()
                     && let Err(e) = labels.forget(&gone)
                 {
                     eprintln!("ttxd: forget labels of deleted recordings: {e}");
                 }
+                forget_marks(&marks, &gone);
             });
         }
         Ok(Response::new(DeleteRecordingReply { removed }))
@@ -2390,6 +2406,7 @@ impl Ttxd for Service {
         let open = Arc::clone(&tracking.open);
         let audit = tracking.audit.clone();
         let labels = Arc::clone(&self.labels);
+        let marks = Arc::clone(&self.marks);
         let live = Arc::clone(&self.live);
         let now = now_unix_ns();
         let cutoff_ms = (now / 1_000_000).saturating_sub(older_than_secs.saturating_mul(1000));
@@ -2481,6 +2498,7 @@ impl Ttxd for Service {
                             {
                                 eprintln!("ttxd: forget labels of deleted recordings: {e}");
                             }
+                            forget_marks(&marks, &recording.removed);
                         } else if !recording.refused.is_empty() {
                             mark(
                                 &audit,
@@ -2762,6 +2780,116 @@ impl Ttxd for Service {
             self.audit("labelled", uid, &req.recording);
         }
         Ok(Response::new(SetLabelReply {}))
+    }
+
+    async fn set_mark(
+        &self,
+        request: Request<SetMarkRequest>,
+    ) -> Result<Response<SetMarkReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
+        let req = request.into_inner();
+        // Canonical, so it names one recording and never a path; and a command by its id.
+        let key = RecordingKey::parse(&req.recording)
+            .ok_or_else(|| Status::invalid_argument("not a recording key"))?;
+        if !req.command.is_empty() && req.command.parse::<ttx_id::Id>().is_err() {
+            return Err(Status::invalid_argument("not a command id"));
+        }
+        let mark = match Verb::parse(&req.verb) {
+            Some(verb) => {
+                let level = match (req.level.as_str(), verb) {
+                    ("", Verb::Remove) => Level::Output,
+                    ("", Verb::Keep) => Level::All,
+                    (name, _) => Level::parse(name).ok_or_else(|| {
+                        Status::invalid_argument("a level is output, input, command or all")
+                    })?,
+                };
+                Some(Mark {
+                    verb,
+                    level,
+                    uid,
+                    at_unix_ns: crate::health::unix_ns(),
+                })
+            }
+            None if req.verb.is_empty() => None,
+            None => return Err(Status::invalid_argument("a mark is keep or remove")),
+        };
+        let (_, data) = self.history_store()?;
+        let live = Arc::clone(&self.live);
+        let marks = Arc::clone(&self.marks);
+        let target = (req.recording.clone(), req.command.clone());
+        let changed = tokio::task::spawn_blocking(move || {
+            // Whoever can read it may mark it: its owner, or root.
+            let scope = owner_history_scope(
+                &live,
+                uid,
+                pid,
+                &peer,
+                "recordings are marked",
+                &Default::default(),
+            )?;
+            let readable = match scope.keys(&data) {
+                Some(keys) => keys.contains(&target.0),
+                None => recording_available(&data, &key.dir(&data)),
+            };
+            if !readable {
+                return Err(Status::not_found("no such recording of yours"));
+            }
+            marks
+                .lock()
+                .map_err(|_| Status::internal("marks poisoned"))?
+                .set(target, mark)
+                .map_err(|error| Status::internal(format!("could not save the mark: {error}")))
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        if changed {
+            let what = mark.map_or("unmarked".to_owned(), |mark| {
+                format!("{} {}", mark.verb.name(), mark.level.name())
+            });
+            self.audit(
+                "marked",
+                uid,
+                &format!("{} {} {what}", req.recording, req.command),
+            );
+        }
+        Ok(Response::new(SetMarkReply {}))
+    }
+
+    async fn list_marks(
+        &self,
+        request: Request<ListMarksRequest>,
+    ) -> Result<Response<ListMarksReply>, Status> {
+        let (uid, pid) = caller(&request)?;
+        let peer = peer_handle(&request);
+        let (_, data) = self.history_store()?;
+        let live = Arc::clone(&self.live);
+        let marks = Arc::clone(&self.marks);
+        let marks = tokio::task::spawn_blocking(move || {
+            let scope = owner_history_scope(
+                &live,
+                uid,
+                pid,
+                &peer,
+                "marks are listed",
+                &Default::default(),
+            )?;
+            // Root's are all; an owner's, those on their own recordings.
+            let own = scope.keys(&data);
+            let marks = marks
+                .lock()
+                .map_err(|_| Status::internal("marks poisoned"))?;
+            Ok::<_, Status>(
+                marks
+                    .all()
+                    .filter(|((key, _), _)| own.as_ref().is_none_or(|keys| keys.contains(key)))
+                    .map(|((key, command), mark)| mark_reply(key, command, mark))
+                    .collect(),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(ListMarksReply { marks }))
     }
 
     async fn send_input(
@@ -3412,6 +3540,13 @@ pub fn spawn(
                                 .map(|(_, data)| crate::labels::Labels::load(data))
                                 .unwrap_or_default(),
                         )),
+                        marks: Arc::new(Mutex::new(
+                            tracking
+                                .as_ref()
+                                .and_then(|t| t.search.as_ref())
+                                .map(|(_, data)| crate::marks::Marks::load(data))
+                                .unwrap_or_default(),
+                        )),
                         tracking,
                         grants,
                         keys,
@@ -3947,6 +4082,27 @@ fn private_spool_status(error: std::io::Error) -> Status {
 
 /// History with no grant is available to root and an attested keyboard owner. `passed`
 /// keeps a caller asked again and again ([`typed_by_hand_checked`]).
+/// A mark as the API gives it.
+fn mark_reply(recording: &str, command: &str, mark: &Mark) -> ttx_api::v1::Mark {
+    ttx_api::v1::Mark {
+        recording: recording.to_owned(),
+        command: command.to_owned(),
+        verb: mark.verb.name().to_owned(),
+        level: mark.level.name().to_owned(),
+        uid: mark.uid,
+        at_unix_ns: mark.at_unix_ns,
+    }
+}
+
+/// Drop the marks on deleted recordings: a mark does not outlive what it is on.
+fn forget_marks(marks: &Mutex<crate::marks::Marks>, gone: &[String]) {
+    if let Ok(mut marks) = marks.lock()
+        && let Err(e) = marks.forget(gone)
+    {
+        eprintln!("ttxd: forget marks of deleted recordings: {e}");
+    }
+}
+
 fn owner_history_scope(
     live: &SharedLive,
     uid: u32,

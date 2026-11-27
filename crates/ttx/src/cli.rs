@@ -645,6 +645,24 @@ pub enum Store {
         /// The recording id (`ttx list --tree` shows them).
         id: String,
     },
+    /// Mark a recording, or one of its commands, to keep or to remove; `clear` takes the
+    /// mark away. A mark is a note: nothing is removed, hidden or kept by it yet.
+    Mark {
+        /// The recording.
+        recording: String,
+        /// keep, remove or clear.
+        #[arg(value_parser = ["keep", "remove", "clear"])]
+        verb: String,
+        /// How much of it: output, input (and what was typed), command (and its command
+        /// line, directory and environment) or all. Default: output to remove, all to keep.
+        #[arg(long, value_parser = ["output", "input", "command", "all"])]
+        level: Option<String>,
+        /// One command of the recording, by id, instead of the whole of it.
+        #[arg(long, value_name = "ID")]
+        command: Option<String>,
+    },
+    /// The marks on your recordings and their commands (root's: all).
+    Marks,
     /// Name a recording, or with no text take its name away.
     Label {
         /// The recording, or `.` for the ttx shell this is typed in.
@@ -1529,6 +1547,10 @@ mod tests {
             &["store", "prune", "--older-than", "1h"],
             &["store", "delete", "abc"],
             &["store", "label", ".", "name"],
+            &["store", "mark", "abc", "remove", "--level", "command"],
+            &["store", "mark", "abc", "keep", "--command", "def"],
+            &["store", "mark", "abc", "clear"],
+            &["store", "marks"],
             // Root sees and stops everyone's as typed; a user, their own.
             &["shell", "list"],
             &["shell", "stop", "--force", "build"],

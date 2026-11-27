@@ -802,6 +802,16 @@ finds sessions by them. A label is at most 64 characters of plain text. A
 one label from the first time a signed-in dashboard lists the running
 session; a shell that ran with no dashboard open keeps them apart.
 
+A recording, or one command of it, can be marked to keep or to remove:
+`ttx store mark <recording> keep|remove [--level output|input|command|all] [--command ID]`,
+and `ttx store mark <recording> clear` takes the mark away. A mark is a note and no more:
+nothing is removed, hidden or kept longer by it yet. `ttx store marks` lists them, and a
+listing of recordings carries each one's mark. The level says how much: `output` (what it
+wrote; the default to remove), `input` (and what was typed for it), `command` (and its
+command line, directory and environment), `all` (the default to keep). Whoever owns a
+recording may mark it, from their keyboard, and root any; one mark stands per recording
+or command, each change is in the audit trail, and a mark goes with a deleted recording.
+
 `ttx shell list` (`--json` for scripts) shows your running `ttx shell`s and
 `ttx shell --agent`s: name, recording id, kind, the terminal typing into it (for
 one that stays with its terminal, the one it was started on), the shell's pid,

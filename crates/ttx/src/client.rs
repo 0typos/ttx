@@ -259,6 +259,61 @@ async fn terminal_id_on(
     }
 }
 
+/// Mark a recording or one of its commands, or with `clear` take its mark away.
+pub fn mark(
+    recording: String,
+    verb: &str,
+    level: Option<String>,
+    command: Option<String>,
+) -> anyhow::Result<()> {
+    let request = ttx_api::v1::SetMarkRequest {
+        recording: recording.clone(),
+        command: command.unwrap_or_default(),
+        verb: if verb == "clear" { "" } else { verb }.to_owned(),
+        level: level.unwrap_or_default(),
+    };
+    daemon_call(None, async move |mut client| {
+        Ok(client.set_mark(request).await.map(|_| ()))
+    })?
+    .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    match verb {
+        "clear" => println!("{recording} has no mark now"),
+        verb => {
+            println!("{recording} is marked to {verb}; nothing is removed or kept by a mark yet")
+        }
+    }
+    Ok(())
+}
+
+/// List the marks the daemon holds on the caller's recordings.
+pub fn marks() -> anyhow::Result<()> {
+    let reply = daemon_call(None, async move |mut client| {
+        Ok(client
+            .list_marks(ttx_api::v1::ListMarksRequest {})
+            .await
+            .map(tonic::Response::into_inner))
+    })?
+    .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    if reply.marks.is_empty() {
+        println!("nothing is marked");
+    }
+    for mark in reply.marks {
+        let command = if mark.command.is_empty() {
+            String::new()
+        } else {
+            format!(" command {}", clean(&mark.command))
+        };
+        println!(
+            "{}{command}  {} {}  by uid {}",
+            clean(&mark.recording),
+            clean(&mark.verb),
+            clean(&mark.level),
+            mark.uid
+        );
+    }
+    Ok(())
+}
+
 /// Ask the daemon to label a recording.
 fn set_label(
     deadline: Option<Duration>,
