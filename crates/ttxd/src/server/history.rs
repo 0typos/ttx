@@ -226,9 +226,11 @@ pub(super) fn commands_child(
         })
         .transpose()?
         .filter(|reply| reply.all_applied);
+    // A listing of recordings checks the few it keeps, not every one it could have kept.
+    let every = keys.is_none();
     let mut keys = match &unlisted {
         Some(_) => Vec::new(),
-        None => keys.unwrap_or_else(|| live_recording_keys(data)),
+        None => keys.unwrap_or_else(|| recording_keys(data, !req.recordings_only)),
     };
     if req.terminals_only && req.recording.is_none() {
         keys.retain(|key| !key.starts_with("runs/"));
@@ -240,7 +242,7 @@ pub(super) fn commands_child(
         if windowed {
             keys.retain(|key| started_within(key, window));
         }
-        let recordings = list_recordings(binary, data, req, keys, limit as usize, labels)?;
+        let recordings = list_recordings(binary, data, req, (keys, every), limit as usize, labels)?;
         return Ok(ListStoreCommandsReply {
             recordings: Some(recordings),
             filters_applied: windowed,
@@ -323,7 +325,7 @@ fn list_recordings(
     binary: &Path,
     data: &Path,
     req: &ListStoreCommandsRequest,
-    mut keys: Vec<String>,
+    (mut keys, every): (Vec<String>, bool),
     limit: usize,
     labels: &Mutex<Labels>,
 ) -> Result<StoreRecordings, Status> {
@@ -334,40 +336,55 @@ fn list_recordings(
         .map_err(|_| Status::internal("labels poisoned"))?
         .clone();
     // A recording is found by its key or by the name it was given.
+    // Whether each still exists is asked below, of those the cut is about to keep: asked of
+    // every one, it is several looks at the disk for each recording in the store.
     keys.retain(|key| {
-        (key.to_ascii_uppercase().contains(&query)
+        key.to_ascii_uppercase().contains(&query)
             || labels
                 .get(key)
-                .is_some_and(|label| label.to_uppercase().contains(&query)))
-            && RecordingKey::parse(key).is_some_and(|key| recording_available(data, &key.dir(data)))
+                .is_some_and(|label| label.to_uppercase().contains(&query))
     });
     // All key forms end in a time-ordered ID.
     newest_recordings_first(&mut keys);
     // The index counts each one's commands. A list is still a list without them: the
     // index may not be built yet, or the installed ttx may predate the question.
+    let count = |keys: Vec<String>, all: bool| {
+        let request = ttx_api::v1::SearchChildRequest {
+            keys,
+            all,
+            counts: true,
+            ..Default::default()
+        };
+        history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
+            .inspect_err(|status| {
+                if let Some(message) = count_failure_message(status) {
+                    eprintln!("ttxd: counting commands: {message}");
+                }
+            })
+            .ok()
+    };
+    // For a caller that may read every recording the worker counts them all in one
+    // question, with no list of the store to take in. An older worker, or a count too
+    // large to send back, leaves the listed question to ask.
     let counted = (req.facts && !keys.is_empty())
         .then(|| {
-            let request = ttx_api::v1::SearchChildRequest {
-                keys: keys.clone(),
-                counts: true,
-                ..Default::default()
-            };
-            history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
-                .inspect_err(|status| {
-                    if let Some(message) = count_failure_message(status) {
-                        eprintln!("ttxd: counting commands: {message}");
-                    }
-                })
-                .ok()?
+            every
+                .then(|| count(Vec::new(), true))
+                .flatten()
+                .filter(|reply| reply.all_applied)
+                .or_else(|| count(keys.clone(), false))?
                 .recordings
                 .map(|counted| counted.facts)
         })
         .flatten();
+    let mut available = |key: &str| {
+        RecordingKey::parse(key).is_some_and(|key| recording_available(data, &key.dir(data)))
+    };
     // Runs and terminals are cut to their newest apart: neither crowds out the other.
     let (mut runs, mut terminals): (Vec<_>, Vec<_>) =
         keys.into_iter().partition(|key| key.starts_with("runs/"));
-    newest_of_each(&mut terminals, counted.as_ref(), limit);
-    newest_of_each(&mut runs, counted.as_ref(), limit);
+    newest_of_each(&mut terminals, counted.as_ref(), limit, &mut available);
+    newest_of_each(&mut runs, counted.as_ref(), limit, &mut available);
     let mut keys = terminals;
     keys.append(&mut runs);
     // One list again, newest first, as its readers take it.
@@ -466,7 +483,13 @@ fn newest_recordings_first(keys: &mut [String]) {
 
 /// Root's command query includes retained directories regardless of owner.
 pub(super) fn live_recording_keys(data: &Path) -> Vec<String> {
-    let mut keys: Vec<_> = recording_ids(data, &data.join("terminals"))
+    recording_keys(data, true)
+}
+
+/// Every recording directory by its key: with `live`, only those not deleted, which costs a
+/// look into each. Without it the caller checks the ones it goes on to use.
+fn recording_keys(data: &Path, live: bool) -> Vec<String> {
+    let mut keys: Vec<_> = recording_ids_where(data, &data.join("terminals"), live)
         .into_iter()
         .map(|id| id.to_string())
         .collect();
@@ -480,7 +503,7 @@ pub(super) fn live_recording_keys(data: &Path) -> Vec<String> {
                 continue;
             };
             keys.extend(
-                recording_ids(data, &entry.path())
+                recording_ids_where(data, &entry.path(), live)
                     .into_iter()
                     .map(|id| format!("{kind}/{uid}/{id}")),
             );
@@ -491,6 +514,10 @@ pub(super) fn live_recording_keys(data: &Path) -> Vec<String> {
 
 /// Enumerate real recording directories that have not been deleted.
 pub(super) fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
+    recording_ids_where(data, parent, true)
+}
+
+fn recording_ids_where(data: &Path, parent: &Path, live: bool) -> Vec<Id> {
     if !no_links(data, parent) {
         return Vec::new();
     }
@@ -499,33 +526,36 @@ pub(super) fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
         .flatten()
         .flatten()
         .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir()) && !is_tombstoned(&entry.path())
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !(live && is_tombstoned(&entry.path()))
         })
         .filter_map(|entry| Id::parse_canonical(entry.file_name().to_str()?))
         .collect()
 }
 
-/// Cut a newest-first list to the newest `limit`. Where the commands were counted, to the
-/// newest `limit` that have any and the newest `limit` that have none: most terminals are
-/// opened by programs for themselves, and would crowd out the ones somebody worked in.
+/// Cut a newest-first list to the newest `limit` that are `available`, which is asked only
+/// of one about to be kept. Where the commands were counted, to the newest `limit` that have
+/// any and the newest `limit` that have none: most terminals are opened by programs for
+/// themselves, and would crowd out the ones somebody worked in.
 pub(super) fn newest_of_each(
     keys: &mut Vec<String>,
     counted: Option<&HashMap<String, ttx_api::v1::RecordingFacts>>,
     limit: usize,
+    available: &mut dyn FnMut(&str) -> bool,
 ) {
-    let Some(counted) = counted else {
-        return keys.truncate(limit);
-    };
     let (mut busy, mut quiet) = (0, 0);
     keys.retain(|key| {
-        let commands = counted.get(key).and_then(|facts| facts.commands);
-        let seen = if commands.unwrap_or(0) > 0 {
+        let commands = counted.and_then(|counted| counted.get(key)?.commands);
+        let seen = if counted.is_none() || commands.unwrap_or(0) > 0 {
             &mut busy
         } else {
             &mut quiet
         };
+        if *seen >= limit || !available(key) {
+            return false;
+        }
         *seen += 1;
-        *seen <= limit
+        true
     });
 }
 

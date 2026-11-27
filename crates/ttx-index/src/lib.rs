@@ -829,11 +829,22 @@ impl Index {
 
     /// How many commands each of the authorized recordings has. One with none is left out.
     pub fn command_counts(&self, keys: &[String]) -> Result<Vec<(String, u64)>, Error> {
-        self.allow_keys(keys)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT terminal, COUNT(*) FROM commands
-             WHERE terminal IN (SELECT key FROM temp.allowed) GROUP BY terminal",
-        )?;
+        self.command_counts_in(Some(keys))
+    }
+
+    /// As [`Self::command_counts`], of every recording where `keys` is none: one grouped read
+    /// of the commands, for a caller that may read them all.
+    pub fn command_counts_in(&self, keys: Option<&[String]>) -> Result<Vec<(String, u64)>, Error> {
+        let filter = match keys {
+            Some(keys) => {
+                self.allow_keys(keys)?;
+                "WHERE terminal IN (SELECT key FROM temp.allowed)"
+            }
+            None => "",
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT terminal, COUNT(*) FROM commands {filter} GROUP BY terminal"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
         })?;
@@ -1600,6 +1611,10 @@ mod tests {
                 .expect("counts"),
             [("mine".to_owned(), 1)]
         );
+        // With no list, every recording that holds a command.
+        let mut all = idx.command_counts_in(None).expect("counts of all");
+        all.sort();
+        assert_eq!(all, [("mine".to_owned(), 1), ("peer".to_owned(), 1)]);
         // Matched against patterns, blanks around the text ignored; one never taken in,
         // left out, and one taken in with no commands, holding none.
         idx.replace("empty", "segment", &Derived::default())

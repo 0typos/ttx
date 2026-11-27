@@ -1233,7 +1233,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
     }
     if req.counts {
         let facts = idx
-            .command_counts(&req.keys)?
+            .command_counts_in((!req.all).then_some(req.keys.as_slice()))?
             .into_iter()
             .map(|(key, commands)| {
                 let facts = ttx_api::v1::RecordingFacts {
@@ -1248,6 +1248,7 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
                 facts,
                 ..Default::default()
             }),
+            all_applied: req.all,
             ..Default::default()
         };
         std::io::stdout().write_all(&reply.encode_to_vec())?;

@@ -4417,12 +4417,26 @@ mod tests {
             .collect();
         let newest = || ["f", "e", "d", "c", "b", "a"].map(String::from).to_vec();
         let mut keys = newest();
-        super::newest_of_each(&mut keys, Some(&counted), 2);
+        super::newest_of_each(&mut keys, Some(&counted), 2, &mut |_| true);
         assert_eq!(keys, ["f", "e", "d", "b"]);
         // Uncounted, it is the newest and no more.
         let mut keys = newest();
-        super::newest_of_each(&mut keys, None, 2);
+        super::newest_of_each(&mut keys, None, 2, &mut |_| true);
         assert_eq!(keys, ["f", "e"]);
+        // One that is gone gives its place to the next, and only those in reach are asked.
+        let (mut keys, mut asked) = (newest(), Vec::new());
+        super::newest_of_each(&mut keys, Some(&counted), 2, &mut |key| {
+            asked.push(key.to_owned());
+            key != "e" && key != "d"
+        });
+        assert_eq!(keys, ["f", "c", "b", "a"]);
+        assert_eq!(asked, ["f", "e", "d", "c", "b", "a"]);
+        let (mut keys, mut asked) = (newest(), 0);
+        super::newest_of_each(&mut keys, None, 2, &mut |_| {
+            asked += 1;
+            true
+        });
+        assert_eq!((keys.len(), asked), (2, 2));
     }
 
     #[test]
