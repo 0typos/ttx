@@ -1,5 +1,10 @@
 //! Output locations written before the BPF ring acknowledges the output.
 //! After SIGKILL, segment CRCs distinguish retained frames from buffered loss.
+//!
+//! Receipts are queued and written a batch at a time ([`Journal`]): before the byte ring is
+//! told the batch is read ([`ByteRing::publish`]), and before any of its frames reaches the
+//! kernel (the terminal segments' [`ttx_log::Gate`]). A receipt in the file is therefore
+//! never behind its frame, and a frame never reaches the kernel without its receipt.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -8,7 +13,8 @@ use std::os::fd::RawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ttx_frame::v1::frame::Body;
 use ttx_id::Id;
@@ -79,8 +85,8 @@ impl Drop for Cursor {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Receipt {
+#[derive(Clone, Copy, Debug)]
+pub struct Receipt {
     cursor: u64,
     terminal: Id,
     segment: Id,
@@ -89,6 +95,11 @@ struct Receipt {
 }
 
 impl Receipt {
+    /// Where the item is in the ring.
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
     fn encode(self) -> [u8; RECORD] {
         let mut buf = [0; RECORD];
         buf[..8].copy_from_slice(&self.cursor.to_le_bytes());
@@ -160,20 +171,127 @@ pub struct Loss {
     pub window: Option<Id>,
     pub bytes: u64,
     pub terminals: HashSet<Id>,
-    pub duplicate: Option<u64>,
+    /// Receipts of items not yet acknowledged whose output is on record already: replayed,
+    /// they are passed over, not written twice. In file order, which a restart's carried
+    /// receipts put out of ring order. Written into the next receipts file at its start, so a
+    /// crash before they are passed finds them again.
+    pub duplicates: Vec<Receipt>,
+    /// The byte ring the receipts are of, where they were read for a restart.
+    pub map: Option<u32>,
     pub kernel: Option<(u32, u64)>,
     pub kernel_base: u64,
 }
 
-pub struct Receipts {
+/// The receipts file and the receipts queued for it, shared with every terminal segment as
+/// its [`ttx_log::Gate`]. Empty until [`Receipts::start`].
+#[derive(Clone, Default)]
+pub struct Journal(Arc<Mutex<Option<Queue>>>);
+
+/// The receipts file, and the receipts not yet written to it.
+struct Queue {
     file: File,
+    pending: Vec<Receipt>,
+    /// A torn receipt could not be cut off: what follows would be read out of step, so
+    /// nothing more is written until a checkpoint truncates the file.
+    torn: bool,
+}
+
+impl Journal {
+    /// What a terminal segment's writes to the kernel wait on: the queued receipts written.
+    pub fn gate(&self) -> ttx_log::Gate {
+        let journal = self.clone();
+        Arc::new(move || journal.flush())
+    }
+
+    /// Write the queued receipts, in one call where the kernel takes them whole.
+    pub fn flush(&self) -> io::Result<()> {
+        self.lock().as_mut().map_or(Ok(()), Queue::flush)
+    }
+
+    /// Forget the queued receipts, as storage fails: the bytes of output they were for, which
+    /// is lost (its frames wait behind them, and are dropped with the segments).
+    pub fn discard_pending(&self) -> u64 {
+        self.lock().as_mut().map_or(0, |queue| {
+            queue
+                .pending
+                .drain(..)
+                .fold(0, |bytes, receipt| bytes.saturating_add(receipt.len))
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Queue>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Queue {
+    /// Write `receipts` ahead of the queue: output already on record, so not counted lost if
+    /// they cannot be written now (they are written again on the next attempt).
+    fn write_first(&mut self, receipts: &[Receipt]) -> io::Result<()> {
+        let queued = std::mem::replace(&mut self.pending, receipts.to_vec());
+        let result = self.flush();
+        self.pending = queued;
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.torn {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let bytes: Vec<u8> = self.pending.iter().flat_map(|r| r.encode()).collect();
+        let mut written = 0;
+        let result = loop {
+            if written == bytes.len() {
+                break Ok(());
+            }
+            match self.file.write(&bytes[written..]) {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => written += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        self.pending.drain(..written / RECORD);
+        // A torn receipt is cut off, or the next one written would be read out of step.
+        let torn = (written % RECORD) as u64;
+        if torn != 0 {
+            let cut = self.file.stream_position().and_then(|end| {
+                self.file.set_len(end - torn)?;
+                self.file.seek(SeekFrom::Start(end - torn))
+            });
+            self.torn = cut.is_err();
+        }
+        result
+    }
+}
+
+pub struct Receipts {
+    journal: Journal,
+    /// The byte ring's consumer as the kernel has it: what is acknowledged.
     cursor: Cursor,
+    /// The ring position of the item being written: its receipt's cursor.
+    at: u64,
     last_cursor: Option<u64>,
     window: Id,
+    /// A restart's duplicates ([`carry`](Self::carry)), written again into each new window
+    /// until the ring has passed them.
+    carried: Vec<Receipt>,
 }
 
 impl Receipts {
-    pub fn start(path: &Path, map_id: u32, cursor: Cursor, kernel_base: u64) -> io::Result<Self> {
+    /// Start a receipts file at `path` for the byte ring `map_id`, queued through `journal`.
+    pub fn start(
+        path: &Path,
+        map_id: u32,
+        cursor: Cursor,
+        kernel_base: u64,
+        journal: &Journal,
+    ) -> io::Result<Self> {
         let window = Id::try_now()?;
         let mut file = File::options()
             .create(true)
@@ -188,53 +306,251 @@ impl Receipts {
         header[12..28].copy_from_slice(&window.to_bytes());
         header[28..].copy_from_slice(&kernel_base.to_le_bytes());
         file.write_all(&header)?;
-        Ok(Self {
+        let mut queue = journal.lock();
+        debug_assert!(
+            queue.as_ref().is_none_or(|old| old.pending.is_empty()),
+            "receipts left queued for the file being replaced"
+        );
+        *queue = Some(Queue {
             file,
+            pending: Vec::new(),
+            torn: false,
+        });
+        drop(queue);
+        Ok(Self {
+            journal: journal.clone(),
+            at: cursor.read(),
             cursor,
             last_cursor: None,
             window,
+            carried: Vec::new(),
         })
     }
 
+    /// Write `kept` into the file now: receipts of output on record whose items the ring has
+    /// not had acknowledged yet, found at a restart.
+    pub fn carry(&mut self, kept: &[Receipt]) -> io::Result<()> {
+        self.carried.extend_from_slice(kept);
+        let mut journal = self.journal.lock();
+        journal
+            .as_mut()
+            .map_or(Ok(()), |queue| queue.write_first(&self.carried))
+    }
+
+    /// The item at ring position `at` is the one being written now.
+    pub fn at(&mut self, at: u64) {
+        self.at = at;
+    }
+
+    /// Queue the receipt of the item being written: where its output frame starts.
     pub fn record(&mut self, terminal: Id, segment: Id, offset: u64, len: usize) -> io::Result<()> {
-        let cursor = self.cursor.read();
+        let cursor = self.at;
         if self.last_cursor == Some(cursor) {
             return Err(io::Error::other(
                 "retried output that already has a receipt",
             ));
         }
-        let record = Receipt {
-            cursor,
-            terminal,
-            segment,
-            offset,
-            len: len as u64,
-        };
-        self.file.write_all(&record.encode())?;
+        if let Some(queue) = self.journal.lock().as_mut() {
+            queue.pending.push(Receipt {
+                cursor,
+                terminal,
+                segment,
+                offset,
+                len: len as u64,
+            });
+        }
         self.last_cursor = Some(cursor);
         Ok(())
     }
 
     pub fn current_is_recorded(&self) -> bool {
-        self.last_cursor == Some(self.cursor.read())
+        self.last_cursor == Some(self.at)
     }
 
     pub fn window(&self) -> Id {
         self.window
     }
 
+    /// Start a new window: what the file held is on disk. Receipts still queued go into it,
+    /// after a restart's duplicates the ring has not passed yet. The window id is written
+    /// after those: cut short, the old window holds only them, which decide what is skipped
+    /// and count no loss.
     pub fn checkpoint(&mut self) -> io::Result<()> {
+        let consumer = self.cursor.read();
+        self.carried.retain(|receipt| receipt.cursor >= consumer);
         let window = Id::try_now()?;
-        self.file.set_len(HEADER)?;
-        self.file.write_all_at(&window.to_bytes(), 12)?;
-        self.file.seek(SeekFrom::Start(HEADER))?;
+        let mut journal = self.journal.lock();
+        if let Some(queue) = journal.as_mut() {
+            queue.file.set_len(HEADER)?;
+            queue.file.seek(SeekFrom::Start(HEADER))?;
+            queue.torn = false;
+            queue.write_first(&self.carried)?;
+            queue.file.write_all_at(&window.to_bytes(), 12)?;
+        }
         self.last_cursor = None;
         self.window = window;
-        Ok(())
+        journal.as_mut().map_or(Ok(()), Queue::flush)
     }
 
     pub fn pending_loss(&self, root: &Path) -> io::Result<Loss> {
-        read_loss(BufReader::new(&self.file), root, self.cursor.read(), None)
+        let journal = self.journal.lock();
+        let Some(queue) = journal.as_ref() else {
+            return Ok(Loss::default());
+        };
+        read_loss(BufReader::new(&queue.file), root, self.cursor.read(), None)
+    }
+}
+
+/// The byte ring read where the kernel writes it. What is read stays unacknowledged until
+/// [`publish`](Self::publish), so the receipts of a batch are written before the kernel may
+/// reuse its space; aya's reader acknowledges each item as it is dropped.
+pub struct ByteRing {
+    /// The consumer page, written.
+    consumer: NonNull<AtomicUsize>,
+    /// The producer page, then the data pages twice over (a record that wraps reads whole).
+    producer: NonNull<u8>,
+    producer_len: usize,
+    page: usize,
+    mask: u64,
+    /// The next position to read, and the last published.
+    pos: u64,
+    published: u64,
+    /// Positions passed over unread: their output is on record from before a restart.
+    skip: Vec<u64>,
+}
+
+// SAFETY: the mappings are owned by this value; the kernel shares them through atomics.
+unsafe impl Send for ByteRing {}
+
+impl std::fmt::Debug for ByteRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ByteRing")
+            .field("pos", &self.pos)
+            .field("published", &self.published)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The kernel's record header bits (`BPF_RINGBUF_BUSY_BIT`, `BPF_RINGBUF_DISCARD_BIT`) and
+/// size.
+const RINGBUF_BUSY: u32 = 1 << 31;
+const RINGBUF_DISCARD: u32 = 1 << 30;
+const RINGBUF_HEADER: u64 = 8;
+
+impl ByteRing {
+    /// Map the ring `fd` of `size` data bytes (a power of two), to pass over the positions in
+    /// `skip`.
+    pub fn map(fd: RawFd, size: u32, mut skip: Vec<u64>) -> io::Result<Self> {
+        skip.sort_unstable();
+        skip.dedup();
+        // SAFETY: sysconf with the Linux page size selector.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 || !size.is_power_of_two() {
+            return Err(io::Error::other("unexpected ring geometry"));
+        }
+        let page = page as usize;
+        let map = |len, prot, offset| {
+            // SAFETY: a shared mapping of the ring's own pages, unmapped on drop.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    prot,
+                    libc::MAP_SHARED,
+                    fd,
+                    offset,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(NonNull::new(ptr.cast::<u8>()).expect("non-null mmap"))
+            }
+        };
+        let consumer = map(page, libc::PROT_READ | libc::PROT_WRITE, 0)?;
+        let producer_len = page + 2 * size as usize;
+        let producer = match map(producer_len, libc::PROT_READ, page as libc::off_t) {
+            Ok(producer) => producer,
+            Err(error) => {
+                // SAFETY: the consumer page mapped just above.
+                unsafe { libc::munmap(consumer.as_ptr().cast(), page) };
+                return Err(error);
+            }
+        };
+        let consumer = consumer.cast::<AtomicUsize>();
+        // SAFETY: the mapped consumer page opens with the kernel's aligned cursor.
+        let pos = unsafe { consumer.as_ref() }.load(Ordering::Acquire) as u64;
+        Ok(Self {
+            consumer,
+            producer,
+            producer_len,
+            page,
+            mask: u64::from(size) - 1,
+            pos,
+            published: pos,
+            skip,
+        })
+    }
+
+    /// The next item and its position, past discarded records and positions to skip; `None`
+    /// at the producer or at a record still being written. Read again until
+    /// [`consume`](Self::consume)d.
+    pub fn next(&mut self) -> Option<(u64, &[u8])> {
+        loop {
+            // SAFETY: the producer page opens with the kernel's aligned cursor.
+            let producer = unsafe { self.producer.cast::<AtomicUsize>().as_ref() };
+            if self.pos >= producer.load(Ordering::Acquire) as u64 {
+                return None;
+            }
+            let at = self.page + (self.pos & self.mask) as usize;
+            // SAFETY: a record header lies within the first copy of the data pages, aligned.
+            let header = unsafe { self.producer.add(at).cast::<AtomicU32>().as_ref() };
+            let word = header.load(Ordering::Acquire);
+            if word & RINGBUF_BUSY != 0 {
+                return None;
+            }
+            let len = word & !(RINGBUF_BUSY | RINGBUF_DISCARD);
+            if u64::from(len) > self.mask {
+                return None;
+            }
+            let pos = self.pos;
+            if word & RINGBUF_DISCARD != 0 || self.skip.binary_search(&pos).is_ok() {
+                self.consume(pos, len as usize);
+                continue;
+            }
+            // SAFETY: the record's data follows its header, whole thanks to the second copy.
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    self.producer.add(at + RINGBUF_HEADER as usize).as_ptr(),
+                    len as usize,
+                )
+            };
+            return Some((pos, data));
+        }
+    }
+
+    /// The item at `pos` of `len` bytes is read; the next starts after it.
+    pub fn consume(&mut self, pos: u64, len: usize) {
+        self.pos = pos + (RINGBUF_HEADER + len as u64).next_multiple_of(8);
+    }
+
+    /// Tell the kernel everything read so far may be overwritten. Their receipts first.
+    pub fn publish(&mut self) {
+        if self.pos != self.published {
+            // SAFETY: the mapped consumer page, written only here.
+            unsafe { self.consumer.as_ref() }.store(self.pos as usize, Ordering::Release);
+            self.published = self.pos;
+        }
+    }
+}
+
+impl Drop for ByteRing {
+    fn drop(&mut self) {
+        // SAFETY: munmap the ranges this value mapped.
+        unsafe {
+            libc::munmap(self.consumer.as_ptr().cast(), self.page);
+            libc::munmap(self.producer.as_ptr().cast(), self.producer_len);
+        }
     }
 }
 
@@ -269,6 +585,7 @@ fn read_loss(
         return Ok(Loss::default());
     }
     let mut loss = Loss {
+        map: map_id,
         window: Some(Id::from_bytes(
             header[12..28].try_into().expect("receipt window id"),
         )),
@@ -284,11 +601,12 @@ fn read_loss(
             Err(error) => return Err(error),
         }
         let receipt = Receipt::decode(&buf)?;
-        if receipt.cursor <= consumer && receipt.retained(root)? {
-            if receipt.cursor == consumer {
-                loss.duplicate = Some(receipt.cursor);
+        if receipt.cursor >= consumer {
+            // Written, not acknowledged: still in the ring, to be passed over if on record.
+            if receipt.retained(root)? {
+                loss.duplicates.push(receipt);
             }
-        } else if receipt.cursor < consumer {
+        } else if !receipt.retained(root)? {
             loss.bytes = loss.bytes.saturating_add(receipt.len);
             if receipt.terminal != Id::from_u128(0) {
                 loss.terminals.insert(receipt.terminal);
@@ -329,12 +647,21 @@ mod tests {
         let path = root.path().join("receipts");
         let terminal = Id::from_u128(1);
         let discard = Id::from_u128(0);
-        let mut receipts = Receipts::start(&path, 17, positions.consumer, 5).expect("start");
+        let journal = Journal::default();
+        let mut receipts =
+            Receipts::start(&path, 17, positions.consumer, 5, &journal).expect("start");
         let first_window = receipts.window();
         receipts.record(terminal, discard, 0, 7).expect("record");
         assert!(receipts.current_is_recorded());
         assert!(receipts.record(terminal, discard, 0, 7).is_err());
+        assert_eq!(
+            std::fs::metadata(&path).expect("receipt header").len(),
+            HEADER,
+            "queued, not written"
+        );
+        journal.flush().expect("write the queue");
         write_consumer(96);
+        receipts.at(96);
         assert!(!receipts.current_is_recorded());
         let loss = receipts
             .pending_loss(root.path())
@@ -352,6 +679,7 @@ mod tests {
         receipts
             .record(terminal, discard, 0, 11)
             .expect("record after checkpoint");
+        journal.flush().expect("write the queue");
         let recovered = recover(&path, root.path(), 17, 120).expect("restore latest window");
         assert_eq!(recovered.window, Some(second_window));
         assert_eq!(recovered.bytes, 11);
@@ -365,6 +693,166 @@ mod tests {
         drop(receipts);
         drop(positions.producer);
         assert!(!mapped());
+    }
+
+    #[test]
+    fn every_retained_receipt_ahead_of_the_consumer_is_a_duplicate() {
+        let root = tempfile::tempdir().expect("store");
+        let (terminal, segment) = (Id::from_u128(1), Id::from_u128(2));
+        let dir = root.path().join("terminals").join(terminal.to_string());
+        std::fs::create_dir_all(&dir).expect("recording");
+        let mut writer =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("segment");
+        let output = ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Output(v1::Output {
+                data: b"text".to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let kept = writer.position();
+        writer.append(&output).expect("frame");
+        let lost = writer.position();
+        writer.sync().expect("sync");
+        let mut journal = MAGIC.to_vec();
+        journal.extend(3_u32.to_le_bytes());
+        journal.extend(Id::from_u128(4).to_bytes());
+        journal.extend(0_u64.to_le_bytes());
+        // A batch written whole, its first item's frame missing (another terminal's buffer
+        // spilled first), and none of it acknowledged.
+        for (cursor, offset) in [(80, lost), (160, kept), (240, kept)] {
+            journal.extend(
+                Receipt {
+                    cursor,
+                    terminal,
+                    segment,
+                    offset,
+                    len: 4,
+                }
+                .encode(),
+            );
+        }
+        let loss =
+            read_loss(io::Cursor::new(&journal), root.path(), 80, Some(3)).expect("receipts");
+        assert_eq!(loss.bytes, 0, "the missing frame is still in the ring");
+        assert_eq!(positions(&loss), [160, 240]);
+
+        // Carried into the next file, they are found again by a restart before they are passed.
+        let path = root.path().join("receipts");
+        let ring = tempfile::tempfile().expect("cursor");
+        ring.set_len(8).expect("cursor page");
+        let cursor = Cursor::map(ring.as_raw_fd()).expect("cursor");
+        let journal = Journal::default();
+        let mut next = Receipts::start(&path, 3, cursor, 0, &journal).expect("start");
+        next.carry(&loss.duplicates).expect("carry");
+        let again = recover(&path, root.path(), 3, 80).expect("recover");
+        assert_eq!(positions(&again), [160, 240]);
+        assert_eq!(again.map, Some(3));
+        // A checkpoint before the ring passes them keeps them, in a new window all the same:
+        // loss after it is not taken for what an earlier gap reported.
+        next.checkpoint().expect("checkpoint");
+        let after = recover(&path, root.path(), 3, 80).expect("recover");
+        assert_eq!(positions(&after), [160, 240]);
+        assert_ne!(after.window, again.window);
+        assert_eq!(after.window, Some(next.window()));
+        next.at(40);
+        next.record(terminal, Id::from_u128(0), 0, 9)
+            .expect("a discard");
+        journal.flush().expect("written");
+        let counted = recover(&path, root.path(), 3, 80).expect("recover");
+        assert_eq!((counted.bytes, counted.window), (9, after.window));
+        assert_eq!(positions(&counted), [160, 240]);
+        // Once the consumer is past them, the next window leaves them out.
+        ring.write_all_at(&250usize.to_ne_bytes(), 0)
+            .expect("consumer");
+        next.checkpoint().expect("checkpoint");
+        let past = recover(&path, root.path(), 3, 250).expect("recover");
+        assert!(past.duplicates.is_empty());
+        assert_eq!(past.bytes, 0);
+    }
+
+    fn positions(loss: &Loss) -> Vec<u64> {
+        loss.duplicates.iter().map(Receipt::cursor).collect()
+    }
+
+    #[test]
+    fn discarded_receipts_give_the_bytes_of_their_output_and_are_not_written() {
+        let root = tempfile::tempdir().expect("store");
+        let path = root.path().join("receipts");
+        let ring = tempfile::tempfile().expect("cursor");
+        ring.set_len(8).expect("cursor page");
+        let journal = Journal::default();
+        let mut receipts = Receipts::start(
+            &path,
+            3,
+            Cursor::map(ring.as_raw_fd()).expect("cursor"),
+            0,
+            &journal,
+        )
+        .expect("start");
+        for (at, len) in [(0, 5), (16, 7)] {
+            receipts.at(at);
+            receipts
+                .record(Id::from_u128(1), Id::from_u128(2), 0, len)
+                .expect("record");
+        }
+        assert_eq!(journal.discard_pending(), 12);
+        journal.flush().expect("nothing left");
+        assert_eq!(std::fs::metadata(&path).expect("receipts").len(), HEADER);
+    }
+
+    #[test]
+    fn the_byte_ring_is_read_in_place_and_acknowledged_only_when_published() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let size = 4 * page;
+        let ring = tempfile::tempfile().expect("fake ring");
+        ring.set_len(2 * page + 2 * size).expect("ring pages");
+        let data = 2 * page;
+        let record = |at: u64, word: u32, body: &[u8]| {
+            ring.write_all_at(&word.to_ne_bytes(), data + at)
+                .expect("header");
+            ring.write_all_at(body, data + at + 8).expect("body");
+        };
+        record(0, 3, b"one");
+        record(16, 2 | RINGBUF_DISCARD, b"xx");
+        record(32, 3, b"two");
+        record(48, 5, b"three");
+        record(64, 4 | RINGBUF_BUSY, b"");
+        ring.write_all_at(&80usize.to_ne_bytes(), page)
+            .expect("producer");
+        let mut reader = ByteRing::map(ring.as_raw_fd(), size as u32, vec![32]).expect("map");
+        let consumer = || {
+            let mut word = [0; 8];
+            ring.read_exact_at(&mut word, 0).expect("consumer");
+            usize::from_ne_bytes(word)
+        };
+        let (pos, item) = reader.next().expect("first");
+        assert_eq!((pos, item), (0, &b"one"[..]));
+        assert_eq!(
+            reader.next().map(|(pos, _)| pos),
+            Some(0),
+            "read again until consumed"
+        );
+        reader.consume(0, 3);
+        // The discarded record and the skipped position are passed over.
+        let (pos, item) = reader.next().expect("third");
+        assert_eq!((pos, item), (48, &b"three"[..]));
+        reader.consume(48, 5);
+        assert!(reader.next().is_none(), "a busy record stops the read");
+        assert_eq!(consumer(), 0, "nothing acknowledged yet");
+        reader.publish();
+        assert_eq!(consumer(), 64);
+        // Skips in file order, carried ones first, are passed over all the same.
+        drop(reader);
+        ring.write_all_at(&0usize.to_ne_bytes(), 0).expect("rewind");
+        let mut reader =
+            ByteRing::map(ring.as_raw_fd(), size as u32, vec![48, 32, 48]).expect("map");
+        assert_eq!(reader.next().map(|(pos, _)| pos), Some(0));
+        reader.consume(0, 3);
+        assert!(
+            reader.next().is_none(),
+            "32 and 48 passed over, then the busy record"
+        );
     }
 
     #[test]
@@ -469,7 +957,7 @@ mod tests {
         assert_eq!(loss.kernel_base, 50);
         assert_eq!(loss.bytes, 4);
         assert_eq!(loss.terminals, HashSet::from([terminal]));
-        assert_eq!(loss.duplicate, Some(160));
+        assert_eq!(positions(&loss), [160]);
         assert_eq!(
             read(11, 80).bytes,
             0,
@@ -486,8 +974,8 @@ mod tests {
         let loss = read(11, 160);
         assert_eq!(loss.bytes, 0);
         assert_eq!(
-            loss.duplicate,
-            Some(160),
+            positions(&loss),
+            [160],
             "intentional removal must stay removed"
         );
     }

@@ -632,7 +632,9 @@ fn end_unclean_run(
     store: &mut Store,
     health: &health::Health,
 ) -> anyhow::Result<Option<(u32, u64)>> {
-    let loss = recover_receipts(pin_dir, receipt_file, data_dir)?;
+    let mut loss = recover_receipts(pin_dir, receipt_file, data_dir)?;
+    // Written and on record, not acknowledged: the drain passes over them.
+    store.replay(&mut loss);
     let map_id = loss.kernel.map(|k| k.0);
     let mut counted = loss.kernel.map(|k| k.1);
     stored(store, |s| s.end_unclean(loss).map(|last| counted = last))
@@ -1570,48 +1572,85 @@ fn write_bytes(
 ) -> anyhow::Result<bool> {
     live.held.make_contiguous().sort_by_key(|ev| ev.ts_ns);
     let observing = store.observed_drop_cursor().is_some();
-    let mut budget = if observing {
+    let budget = if observing {
         observed::DRAIN_BUDGET
     } else {
         DRAIN_BUDGET
     };
-    let mut deferred = false;
-    let ring = cap.bytes();
+    let mut ring = store
+        .take_byte_ring(
+            cap.bytes().as_raw_fd(),
+            cap.byte_ring_size(),
+            cap.byte_map_id(),
+        )
+        .context("map the byte ring")?;
+    let result = write_items(
+        &mut ring,
+        store,
+        live,
+        totals,
+        bad_version,
+        frontier,
+        budget,
+    );
+    // Every exit: the receipts reach the kernel before the ring forgets their items.
+    let flushed = store.settle(&mut ring).context("write output receipts");
+    store.put_byte_ring(ring);
+    let deferred = result?;
+    flushed?;
+    Ok(deferred || ring_pending(cap.bytes().as_raw_fd())?)
+}
+
+/// Items read between acknowledgements: each batch's receipts are written in one call.
+const RECEIPT_BATCH: u32 = 256;
+
+/// The loop of [`write_bytes`]. Returns whether it stopped at the frontier.
+fn write_items(
+    ring: &mut receipts::ByteRing,
+    store: &mut Store,
+    live: &mut Live,
+    totals: &mut Written,
+    bad_version: &mut u64,
+    frontier: u64,
+    mut budget: u32,
+) -> anyhow::Result<bool> {
+    let mut batch = 0;
     while budget > 0
-        && let Some(item) = ring.next()
+        && let Some((pos, item)) = ring.next()
     {
         budget -= 1;
+        let len = item.len();
         let Some((h, data)) = header_and_payload::<ByteHeader>(
-            &item,
+            item,
             EVENT_VERSION,
             |h| (h.version, h.len),
             totals,
             bad_version,
         ) else {
+            ring.consume(pos, len);
             continue;
         };
         let uncertain = h.ts_ns <= live.uncertain_through;
         if !uncertain && h.ts_ns >= frontier {
-            // Dropping the item would acknowledge it without a log position.
-            std::mem::forget(item);
-            deferred = true;
-            break;
+            // Left unread: acknowledged, it would have no log position.
+            return Ok(true);
         }
-        let result = if uncertain {
+        store.at_ring(pos);
+        if uncertain {
             if h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE {
-                store_discard(store, h.tty_ptr, data.len(), totals)
-            } else {
-                Ok(())
+                store_discard(store, h.tty_ptr, data.len(), totals)?;
             }
         } else {
-            write_byte(&h, data, store, live, totals)
-        };
-        if let Err(error) = result {
-            std::mem::forget(item);
-            return Err(error);
+            write_byte(&h, data, store, live, totals)?;
+        }
+        ring.consume(pos, len);
+        batch += 1;
+        if batch == RECEIPT_BATCH {
+            store.settle(ring).context("write output receipts")?;
+            batch = 0;
         }
     }
-    Ok(deferred || ring_pending(ring.as_raw_fd())?)
+    Ok(false)
 }
 
 /// Deliver this pass's output to its observers, or cut them all if the kernel lost bytes.
@@ -2867,17 +2906,6 @@ fn recover_receipts(
             .context("read pinned output loss")?
             .map(|total| (map_id, total));
     }
-    if let Some(replayed) = loss.duplicate {
-        let item = cap
-            .bytes()
-            .next()
-            .context("read already recorded byte ring item")?;
-        if cursor.read() != replayed {
-            std::mem::forget(item);
-            anyhow::bail!("byte ring cursor changed during receipt recovery");
-        }
-        drop(item);
-    }
     Ok(loss)
 }
 
@@ -2889,9 +2917,8 @@ fn start_receipts(
 ) -> std::io::Result<()> {
     let map_id = cap.byte_map_id();
     let cursor = receipts::Cursor::map(cap.bytes().as_raw_fd())?;
-    let journal = receipts::Receipts::start(path, map_id, cursor, baseline)?;
-    store.set_receipts(journal, map_id);
-    Ok(())
+    let journal = receipts::Receipts::start(path, map_id, cursor, baseline, store.journal())?;
+    store.set_receipts(journal, map_id)
 }
 
 /// Take over a complete pinned set from the same build, or replace whatever
@@ -3012,6 +3039,8 @@ fn capture(
         }
         _ => {}
     }
+    // A new ring from here: nothing of the old one's reader or replay applies to it.
+    store.reset_byte_ring();
     // From here until the new programs attach nothing is hooked, so a tty
     // object may be released and its address reused unseen.
     store.forget_all().context("forget bindings")?;

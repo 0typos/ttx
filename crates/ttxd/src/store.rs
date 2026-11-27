@@ -117,6 +117,13 @@ impl Segment {
     }
 }
 
+/// A restart's duplicates, kept for the byte ring they are of.
+struct Duplicates {
+    map: u32,
+    receipts: Vec<receipts::Receipt>,
+    positions: Vec<u64>,
+}
+
 struct Terminal {
     id: Id,
     index: i32,
@@ -200,6 +207,13 @@ pub struct Store {
     /// Recordings still owed the storage outage gap.
     interrupted: HashSet<Id>,
     receipts: Option<Receipts>,
+    /// The receipts' queue, which every terminal segment's writes to the kernel wait on.
+    journal: receipts::Journal,
+    /// The byte ring as read in place, mapped once.
+    byte_ring: Option<receipts::ByteRing>,
+    /// What a restart found on record of the ring's unacknowledged items: their receipts, for
+    /// the new receipts file, and their positions, for the reader to pass over.
+    replay: Option<Duplicates>,
     pub meta_positions: Option<receipts::RingPositions>,
     /// Producer and consumer cursors for the argument ring.
     pub args_positions: Option<receipts::RingPositions>,
@@ -324,6 +338,9 @@ impl Store {
             outage: None,
             interrupted: HashSet::new(),
             receipts: None,
+            journal: receipts::Journal::default(),
+            byte_ring: None,
+            replay: None,
             meta_positions: None,
             args_positions: None,
             out_positions: None,
@@ -398,6 +415,9 @@ impl Store {
             self.ownerless.clear();
             self.outage = Some((self.clock.current(), 0, 0));
             self.storage_boundary_written = false;
+            // Receipts the syncs above could not write: their output waited behind them.
+            let unwritten = self.journal.discard_pending();
+            self.lost_output(usize::try_from(unwritten).unwrap_or(usize::MAX));
         }
     }
 
@@ -583,9 +603,98 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_receipts(&mut self, receipts: Receipts, map_id: u32) {
+    /// The receipts' queue, for [`Receipts::start`].
+    pub fn journal(&self) -> &receipts::Journal {
+        &self.journal
+    }
+
+    /// The byte ring item at `pos` is the one being written now: its receipt's position.
+    pub fn at_ring(&mut self, pos: u64) {
+        if let Some(receipts) = self.receipts.as_mut() {
+            receipts.at(pos);
+        }
+    }
+
+    /// Write the receipts queued so far, before the ring is told their items are read.
+    pub fn flush_receipts(&mut self) -> io::Result<()> {
+        injected()?;
+        self.journal.flush()
+    }
+
+    /// Write output receipts from here, for byte ring `map_id`. A restart's duplicates of that
+    /// ring are written into them first.
+    pub fn set_receipts(&mut self, mut receipts: Receipts, map_id: u32) -> io::Result<()> {
+        if let Some(replay) = self.replay.as_mut().filter(|r| r.map == map_id) {
+            receipts.carry(&replay.receipts)?;
+            replay.receipts.clear();
+        }
         self.receipts = Some(receipts);
         self.byte_map_id = map_id;
+        Ok(())
+    }
+
+    /// Keep what a restart's recovery found on record of the ring's unacknowledged items.
+    pub fn replay(&mut self, loss: &mut receipts::Loss) {
+        let receipts = std::mem::take(&mut loss.duplicates);
+        self.replay = loss
+            .map
+            .filter(|_| !receipts.is_empty())
+            .map(|map| Duplicates {
+                map,
+                positions: receipts.iter().map(receipts::Receipt::cursor).collect(),
+                receipts,
+            });
+    }
+
+    /// The byte ring `fd` (`size` data bytes, kernel map `map_id`) as read in place: mapped
+    /// once, passing over a restart's duplicates of that ring. Handed back with
+    /// [`put_byte_ring`](Self::put_byte_ring).
+    pub fn take_byte_ring(
+        &mut self,
+        fd: std::os::fd::RawFd,
+        size: u32,
+        map_id: u32,
+    ) -> io::Result<receipts::ByteRing> {
+        if let Some(ring) = self.byte_ring.take() {
+            return Ok(ring);
+        }
+        let skip = self
+            .replay
+            .as_ref()
+            .filter(|r| r.map == map_id)
+            .map(|r| r.positions.clone())
+            .unwrap_or_default();
+        let ring = receipts::ByteRing::map(fd, size, skip)?;
+        if self.replay.as_ref().is_some_and(|r| r.map == map_id) {
+            self.replay = None;
+        }
+        Ok(ring)
+    }
+
+    pub fn put_byte_ring(&mut self, ring: receipts::ByteRing) {
+        self.byte_ring = Some(ring);
+    }
+
+    /// Forget the byte ring and anything kept for it: another is read from here.
+    pub fn reset_byte_ring(&mut self) {
+        self.byte_ring = None;
+        self.replay = None;
+    }
+
+    /// Write the queued receipts, then acknowledge what `ring` has read. A store that cannot
+    /// write them goes into an outage, which counts their output lost; a failure of another
+    /// kind acknowledges nothing.
+    pub fn settle(&mut self, ring: &mut receipts::ByteRing) -> io::Result<()> {
+        if !self.in_outage()
+            && let Err(error) = self.flush_receipts()
+        {
+            if !storage_trouble(&error) {
+                return Err(error);
+            }
+            self.enter_outage();
+        }
+        ring.publish();
+        Ok(())
     }
 
     pub fn set_legacy_metadata(&mut self, legacy: bool) {
@@ -1626,6 +1735,7 @@ impl Store {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(id);
                 let mut segment = Segment::open(&self.root.join("terminals").join(id.to_string()))?;
+                segment.inner.set_gate(self.journal.gate());
                 self.host.append(&v1::Frame {
                     time: Some(*time),
                     body: Some(Body::Terminal(v1::Terminal {
@@ -2481,6 +2591,161 @@ mod tests {
         );
     }
 
+    /// A ring of `size` data bytes in a file, laid out as the kernel maps it (consumer page,
+    /// producer page, data), holding `records` (position, length) back to back.
+    fn fake_ring(records: &[(u64, u32)]) -> (std::fs::File, u64) {
+        use std::os::unix::fs::FileExt;
+        // SAFETY: sysconf only queries the page size.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let ring = tempfile::tempfile().expect("ring");
+        ring.set_len(4 * page).expect("ring pages");
+        let mut end = 0;
+        for &(at, len) in records {
+            ring.write_all_at(&len.to_ne_bytes(), 2 * page + at)
+                .expect("record");
+            end = at + (8 + u64::from(len)).next_multiple_of(8);
+        }
+        ring.write_all_at(&(end as usize).to_ne_bytes(), page)
+            .expect("producer");
+        (ring, page)
+    }
+
+    fn consumer_of(ring: &std::fs::File) -> usize {
+        use std::os::unix::fs::FileExt;
+        let mut word = [0; 8];
+        ring.read_exact_at(&mut word, 0).expect("consumer");
+        usize::from_ne_bytes(word)
+    }
+
+    #[test]
+    fn a_pass_settles_its_receipts_before_the_ring_is_acknowledged() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let (ring_file, page) = fake_ring(&[(0, 3)]);
+        let cursor = receipts::Cursor::map(ring_file.as_raw_fd()).expect("cursor");
+        let path = root.path().join("receipts");
+        let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
+        store.set_receipts(receipts, 7).expect("receipts");
+        let mut ring = store
+            .take_byte_ring(ring_file.as_raw_fd(), page as u32, 7)
+            .expect("ring");
+        let (pos, item) = ring.next().expect("item");
+        let len = item.len();
+        store.at_ring(pos);
+        store
+            .bytes(
+                &header(0xabc, 3, PTY_TYPE_SLAVE, 1, 3),
+                b"abc",
+                &mut Written::default(),
+            )
+            .expect("output");
+        ring.consume(pos, len);
+        let empty = fs::metadata(&path).expect("receipts").len();
+        assert_eq!(consumer_of(&ring_file), 0);
+        store.settle(&mut ring).expect("settle");
+        assert_eq!(fs::metadata(&path).expect("receipts").len(), empty + 60);
+        assert_eq!(
+            consumer_of(&ring_file),
+            16,
+            "acknowledged once its receipt is written"
+        );
+    }
+
+    #[test]
+    fn a_restarts_duplicates_are_passed_over_only_on_their_own_ring() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        // A crash left the item at 0 written, and its receipt, but not acknowledged.
+        let (ring_file, page) = fake_ring(&[(0, 3), (16, 4)]);
+        let path = root.path().join("receipts");
+        let mut first = Receipts::start(
+            &path,
+            7,
+            receipts::Cursor::map(ring_file.as_raw_fd()).expect("cursor"),
+            0,
+            store.journal(),
+        )
+        .expect("receipts");
+        first.at(0);
+        store.set_receipts(first, 7).expect("receipts");
+        store
+            .bytes(
+                &header(0xabc, 3, PTY_TYPE_SLAVE, 1, 3),
+                b"abc",
+                &mut Written::default(),
+            )
+            .expect("output");
+        // Written to its file, its receipt first; a sync would end the window.
+        store.flush().expect("written");
+        let mut loss = receipts::recover(&path, root.path(), 7, 0).expect("recover");
+        assert_eq!(loss.duplicates.len(), 1);
+        store.replay(&mut loss);
+        let mut other = store
+            .take_byte_ring(ring_file.as_raw_fd(), page as u32, 8)
+            .expect("another ring");
+        assert_eq!(
+            other.next().map(|(pos, _)| pos),
+            Some(0),
+            "not this ring's to skip"
+        );
+        drop(other);
+        let mut ring = store
+            .take_byte_ring(ring_file.as_raw_fd(), page as u32, 7)
+            .expect("its ring");
+        assert_eq!(ring.next().map(|(pos, _)| pos), Some(16));
+    }
+
+    #[test]
+    fn an_output_frame_reaches_its_file_only_after_its_receipt() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let cursor_file = tempfile::tempfile().expect("cursor backing file");
+        cursor_file
+            .set_len(size_of::<usize>() as u64)
+            .expect("cursor size");
+        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let path = root.path().join("receipts");
+        let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
+        store.set_receipts(receipts, 7).expect("receipts");
+        let receipts_len = || fs::metadata(&path).expect("receipts").len();
+        let empty = receipts_len();
+        let mut w = Written::default();
+        for (pos, ts) in [(0, 1), (16, 2)] {
+            store.at_ring(pos);
+            store
+                .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, ts, 1), b"a", &mut w)
+                .expect("output");
+        }
+        assert_eq!(
+            receipts_len(),
+            empty,
+            "queued while the frames are buffered"
+        );
+        let recording = terminal_dirs(root.path()).remove(0);
+        let segment_len = || {
+            fs::read_dir(&recording)
+                .expect("recording")
+                .map(|e| e.expect("entry").path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "seg"))
+                .map(|p| fs::metadata(p).expect("segment").len())
+                .sum::<u64>()
+        };
+        assert_eq!(segment_len(), 0, "nothing of the segment written yet");
+        store.flush().expect("flush");
+        assert!(segment_len() > 0);
+        assert_eq!(
+            receipts_len(),
+            empty + 2 * 60,
+            "both receipts, before their frames"
+        );
+    }
+
     #[test]
     fn only_output_gets_a_receipt_and_its_seek_key_is_in_milliseconds() {
         use std::os::fd::AsRawFd;
@@ -2495,8 +2760,9 @@ mod tests {
             .expect("cursor size");
         let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
         let receipts =
-            Receipts::start(&root.path().join("receipts"), 7, cursor, 0).expect("receipts");
-        store.set_receipts(receipts, 7);
+            Receipts::start(&root.path().join("receipts"), 7, cursor, 0, store.journal())
+                .expect("receipts");
+        store.set_receipts(receipts, 7).expect("receipts");
         let mut written = Written::default();
         let at = 2_300_123_456;
         assert_eq!(store.time(at).unix_ns, at);
@@ -2519,6 +2785,7 @@ mod tests {
         cursor_file
             .write_all_at(&8usize.to_ne_bytes(), 0)
             .expect("advance the consumer cursor");
+        store.at_ring(8);
         assert!(!store.output_has_receipt());
         store
             .bytes(&header(1, 1, PTY_TYPE_SLAVE, at, 1), b"b", &mut written)
@@ -3620,8 +3887,9 @@ mod tests {
             .expect("cursor size");
         let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
         let receipts =
-            Receipts::start(&root.path().join("receipts"), 7, cursor, 0).expect("receipts");
-        store.set_receipts(receipts, 7);
+            Receipts::start(&root.path().join("receipts"), 7, cursor, 0, store.journal())
+                .expect("receipts");
+        store.set_receipts(receipts, 7).expect("receipts");
         let mut w = Written::default();
         store
             .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
@@ -3629,8 +3897,11 @@ mod tests {
         cursor_file
             .write_all_at(&8usize.to_ne_bytes(), 0)
             .expect("advance the consumer cursor");
+        store.at_ring(8);
         store.meta_gap(1, 4, &mut w).expect("gap");
         store.discard_uncertain_output(0xabc, 13).expect("backlog");
+        // Written before the ring is acknowledged, as a pass settles.
+        store.flush_receipts().expect("receipts");
         cursor_file
             .write_all_at(&16usize.to_ne_bytes(), 0)
             .expect("the ring item is consumed");

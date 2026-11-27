@@ -23,7 +23,9 @@ pub mod unsearchable;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 
 use ttx_id::Id;
 
@@ -54,17 +56,49 @@ pub enum ReadError {
     Oversized { offset: u64, length: u32 },
 }
 
-#[derive(Debug)]
+/// Run before any of a segment's bytes reach the kernel: a buffer spilled, a flush, a sync, a
+/// writer dropped. An error fails that write. The daemon writes the receipts of the output
+/// buffered here first.
+pub type Gate = Arc<dyn Fn() -> io::Result<()> + Send + Sync + UnwindSafe + RefUnwindSafe>;
+
+/// A segment's file, behind its [`Gate`] if it has one.
+struct Gated {
+    file: File,
+    gate: Option<Gate>,
+}
+
+impl Write for Gated {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(gate) = &self.gate {
+            gate()?;
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub struct Writer {
-    file: BufWriter<File>,
+    file: BufWriter<Gated>,
     position: u64,
+}
+
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Writer {
     /// Creates a new segment for `stream`. Fails if the file already exists,
     /// because segments are never rewritten.
     pub fn create(path: &Path, stream: Id) -> io::Result<Writer> {
-        let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut file = BufWriter::new(Gated { file, gate: None });
         file.write_all(&Self::header(stream))?;
         Ok(Writer {
             file,
@@ -78,9 +112,14 @@ impl Writer {
         let mut file = fresh_file(file)?;
         file.write_all(&Self::header(stream))?;
         Ok(Writer {
-            file: BufWriter::new(file),
+            file: BufWriter::new(Gated { file, gate: None }),
             position: HEADER_LEN,
         })
+    }
+
+    /// Put this segment's writes to the kernel behind `gate`, from its next one.
+    pub fn set_gate(&mut self, gate: Gate) {
+        self.file.get_mut().gate = Some(gate);
     }
 
     /// The header bytes shared by named and descriptor-backed segments.
@@ -116,7 +155,7 @@ impl Writer {
     /// Flushes buffered frames and asks the OS to persist them.
     pub fn sync(&mut self) -> io::Result<()> {
         self.flush()?;
-        self.file.get_ref().sync_data()
+        self.file.get_ref().file.sync_data()
     }
 
     /// Publish buffered frames to the kernel without a disk sync.
@@ -347,6 +386,44 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_gate_runs_before_any_byte_reaches_the_file_and_its_failure_fails_the_write() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("s.seg");
+        let mut writer = Writer::create(&path, Id::from_u128(1)).expect("create");
+        let (opened, len_seen) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
+        let (gate_open, gate_path, gate_len) = (opened.clone(), path.clone(), len_seen.clone());
+        writer.set_gate(Arc::new(move || {
+            // What the file held when the gate ran: nothing of this write yet.
+            gate_len.store(std::fs::metadata(&gate_path)?.len(), Ordering::SeqCst);
+            if gate_open.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(io::Error::other("closed"))
+            }
+        }));
+        writer.append(b"one").expect("append");
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").len(),
+            0,
+            "still buffered"
+        );
+        writer.flush().expect("flush");
+        assert_eq!(len_seen.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").len(),
+            writer.position()
+        );
+        opened.store(false, Ordering::SeqCst);
+        writer.append(b"two").expect("buffered");
+        assert!(writer.flush().is_err());
+        // A spill past the buffer waits on the gate too.
+        assert!(writer.append(&vec![0; 64 << 10]).is_err());
+        let held = std::fs::metadata(&path).expect("meta").len();
+        assert_eq!(held, HEADER_LEN + FRAME_PREFIX_LEN as u64 + 3);
+    }
 
     #[test]
     fn descriptor_writer_rejects_an_existing_segment_without_changing_it() {

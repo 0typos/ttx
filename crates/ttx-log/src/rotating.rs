@@ -12,11 +12,12 @@ use std::io;
 use std::ops::RangeInclusive;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ttx_id::Id;
 
 use crate::tombstone::is_tombstoned;
-use crate::{IndexWriter, Writer};
+use crate::{Gate, IndexWriter, Writer};
 
 /// The canonical ID shared by a segment and its sidecars.
 pub fn segment_id(path: &Path) -> Option<Id> {
@@ -122,6 +123,8 @@ type SyncObserver = Box<dyn FnMut(Id, u64, u64) + Send + Sync + UnwindSafe + Ref
 pub struct Rotating {
     opener: SegmentOpener,
     synced: Option<SyncObserver>,
+    /// What each segment's writes to the kernel wait on: see [`Gate`].
+    gate: Option<Gate>,
     /// `None` after a failed write or rotation: the next append starts a
     /// new segment.
     open: Option<(Writer, IndexWriter)>,
@@ -175,6 +178,7 @@ impl Rotating {
         let mut r = Rotating {
             opener: Box::new(opener),
             synced: None,
+            gate: None,
             open: None,
             last_id,
             last_checkpoint: 0,
@@ -192,6 +196,14 @@ impl Rotating {
         self.synced = Some(Box::new(synced));
     }
 
+    /// Put this stream's segment writes behind `gate`, the open one's and every later one's.
+    pub fn set_gate(&mut self, gate: Gate) {
+        if let Some((writer, _)) = self.open.as_mut() {
+            writer.set_gate(Arc::clone(&gate));
+        }
+        self.gate = Some(gate);
+    }
+
     fn start(&mut self) -> io::Result<()> {
         let now = Id::try_now()?;
         let id = match self.last_id {
@@ -205,7 +217,11 @@ impl Rotating {
             _ => now,
         };
         self.last_id = Some(id);
-        self.open = Some((self.opener)(id)?);
+        let (mut writer, index) = (self.opener)(id)?;
+        if let Some(gate) = &self.gate {
+            writer.set_gate(Arc::clone(gate));
+        }
+        self.open = Some((writer, index));
         self.last_checkpoint = 0;
         Ok(())
     }

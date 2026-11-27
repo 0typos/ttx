@@ -362,6 +362,8 @@ pub struct Capture {
     _ebpf: Option<Ebpf>,
     bytes: RingBuf<MapData>,
     byte_map_id: u32,
+    /// The byte ring's data bytes.
+    byte_ring_size: u32,
     meta: RingBuf<MapData>,
     args: Option<RingBuf<MapData>>,
     out: Option<RingBuf<MapData>>,
@@ -645,7 +647,7 @@ impl Capture {
         }
         let owner_available = owner_offsets.into_iter().all(|off| off.is_ok())
             && attach_fexit(&mut ebpf, &kbtf, pins, OWNER_HOOK).is_ok();
-        let (bytes, byte_map_id) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
+        let (bytes, byte_map_id, byte_ring_size) = byte_ring(take_map(&mut ebpf, "BYTES")?)?;
         let meta = ring(&mut ebpf, "META")?;
         let args = ring(&mut ebpf, ARGS_MAP)?;
         let out = ring(&mut ebpf, OUT_MAP)?;
@@ -667,6 +669,7 @@ impl Capture {
             _ebpf: Some(ebpf),
             bytes,
             byte_map_id,
+            byte_ring_size,
             meta,
             args: Some(args),
             out: Some(out),
@@ -779,7 +782,7 @@ impl Capture {
     /// Takes over the maps of a set pinned by [`attach`](Self::attach). The
     /// programs stay attached through their pinned links; nothing is loaded.
     pub fn open(pins: &Path) -> Result<Capture, LoadError> {
-        let (bytes, byte_map_id) = byte_ring(pinned_map(pins, "BYTES")?)?;
+        let (bytes, byte_map_id, byte_ring_size) = byte_ring(pinned_map(pins, "BYTES")?)?;
         let meta = pinned_ring(pins, "META")?;
         let stats = PerCpuArray::try_from(pinned_map(pins, "STATS")?)
             .map_err(|e| LoadError::Map("STATS", e))?;
@@ -805,6 +808,7 @@ impl Capture {
             _ebpf: None,
             bytes,
             byte_map_id,
+            byte_ring_size,
             meta,
             args: pinned_ring(pins, ARGS_MAP).ok(),
             out: pinned_ring(pins, OUT_MAP).ok(),
@@ -963,6 +967,11 @@ impl Capture {
     /// Kernel identity of this byte ring within the current boot.
     pub fn byte_map_id(&self) -> u32 {
         self.byte_map_id
+    }
+
+    /// The byte ring's data bytes, for a reader that maps it.
+    pub fn byte_ring_size(&self) -> u32 {
+        self.byte_ring_size
     }
 
     /// Kernel output loss total, if this pinned build counted it.
@@ -1254,13 +1263,14 @@ fn ring(ebpf: &mut Ebpf, name: &'static str) -> Result<RingBuf<MapData>, LoadErr
     RingBuf::try_from(take_map(ebpf, name)?).map_err(|e| LoadError::Map(name, e))
 }
 
-fn byte_ring(map: Map) -> Result<(RingBuf<MapData>, u32), LoadError> {
+/// The byte ring, its kernel id, and its data bytes.
+fn byte_ring(map: Map) -> Result<(RingBuf<MapData>, u32, u32), LoadError> {
     let Map::RingBuf(data) = map else {
         return Err(LoadError::WrongMapType("BYTES"));
     };
-    let id = data.info().map_err(|e| LoadError::Map("BYTES", e))?.id();
+    let info = data.info().map_err(|e| LoadError::Map("BYTES", e))?;
     let ring = RingBuf::try_from(Map::RingBuf(data)).map_err(|e| LoadError::Map("BYTES", e))?;
-    Ok((ring, id))
+    Ok((ring, info.id(), info.max_entries()))
 }
 
 fn pin_link(link: FdLink, path: &Path) -> Result<(), LoadError> {
