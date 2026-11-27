@@ -16,6 +16,7 @@ mod index;
 pub mod migrate;
 pub mod origin;
 pub mod piped;
+pub mod removals;
 mod rotating;
 pub mod tombstone;
 pub mod unsearchable;

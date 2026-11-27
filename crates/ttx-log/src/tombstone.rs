@@ -1,6 +1,8 @@
 //! A deleted recording (DISCOVERY, Deletion): its directory stays, holding
 //! only a `TOMBSTONE` file saying who deleted it and when, so whatever
-//! refers to it resolves to "deleted" and nothing copies it back.
+//! refers to it resolves to "deleted" and nothing copies it back. Its removal
+//! is also a line of the ledger beside it ([`crate::removals`]), which says so
+//! whether or not the directory is there.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -54,15 +56,18 @@ pub fn no_links(data: &Path, path: &Path) -> bool {
     true
 }
 
+/// Whether the recording at `dir` was deleted: by the tombstone in it, or by the ledger
+/// of removals beside it, which answers for a directory that is gone too.
 pub fn is_tombstoned(dir: &Path) -> bool {
-    dir.join(TOMBSTONE).exists()
+    dir.join(TOMBSTONE).exists() || crate::removals::removed(dir)
 }
 
 /// Tombstone `dir` with `note`, then remove everything else in it. The
 /// tombstone is on disk before the first removal, so a crash in between
 /// leaves a directory [`finish`] completes.
 pub fn bury(dir: &Path, note: &str) -> io::Result<()> {
-    if !is_tombstoned(dir) {
+    // By the file alone: a ledger's line does not make the tombstone.
+    if !dir.join(TOMBSTONE).exists() {
         let mut f = File::create(dir.join(TOMBSTONE))?;
         f.write_all(note.as_bytes())?;
         f.sync_all()?;
@@ -74,7 +79,8 @@ pub fn bury(dir: &Path, note: &str) -> io::Result<()> {
 /// Tombstone a directory without waiting for the disk: the caller makes it durable (with
 /// the whole filesystem's, say) before it removes the files or says the deletion is done.
 pub fn mark(dir: &Path, note: &str) -> io::Result<()> {
-    if !is_tombstoned(dir) {
+    // By the file alone: a ledger's line does not make the tombstone.
+    if !dir.join(TOMBSTONE).exists() {
         File::create(dir.join(TOMBSTONE))?.write_all(note.as_bytes())?;
     }
     Ok(())

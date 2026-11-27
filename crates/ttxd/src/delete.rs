@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use ttx_frame::v1::frame::Body;
 use ttx_log::Reader;
+use ttx_log::removals::{self, Removal};
 use ttx_log::tombstone;
 
 pub struct Deleter {
@@ -210,7 +211,7 @@ impl Deleter {
             finish_or_defer(dir, deferred)?;
             return Ok(Vec::new());
         }
-        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"), deferred)?;
+        self.bury(dir, (by, now_ns), "", deferred)?;
         Ok(vec![id.to_owned()])
     }
 
@@ -233,7 +234,6 @@ impl Deleter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut removed = Vec::new();
-        let note = format!("deleted by uid {by} at {now_ns}\n");
         let proxy = if tombstone::is_tombstoned(dir) {
             // Deleted before: finish it, and look again for its pty's
             // recording (it may have ended, or been recorded, since).
@@ -251,12 +251,10 @@ impl Deleter {
             }
             // The proxy goes in the tombstone, for a later look for its pty.
             let noted = match &proxy {
-                Some((boot, pid, start)) => {
-                    format!("{note}proxy {pid} boot {boot} start {start}\n")
-                }
-                None => note.clone(),
+                Some((boot, pid, start)) => format!("proxy {pid} boot {boot} start {start}\n"),
+                None => String::new(),
             };
-            self.bury(dir, &noted, deferred.as_deref_mut())?;
+            self.bury(dir, (by, now_ns), &noted, deferred.as_deref_mut())?;
             removed.push(id.to_owned());
             proxy
         };
@@ -280,7 +278,7 @@ impl Deleter {
                     && twin.is_dir()
                     && !tombstone::is_tombstoned(&twin)
                 {
-                    match self.bury(&twin, &note, deferred.as_deref_mut()) {
+                    match self.bury(&twin, (by, now_ns), "", deferred.as_deref_mut()) {
                         Ok(()) => removed.push(oid.clone()),
                         Err(e) => failed.push(e),
                     }
@@ -334,24 +332,43 @@ impl Deleter {
                 ));
             }
         }
-        self.bury(dir, &format!("deleted by uid {by} at {now_ns}\n"), deferred)?;
+        self.bury(dir, (by, now_ns), "", deferred)?;
         Ok(vec![id.to_owned()])
     }
 
-    /// Tombstone a recording directory, and remove its derived text (not
-    /// left to the indexer, which may not run; it forgets it from the root
-    /// index).
+    /// Tombstone a recording directory, deleted by `by` at `now_ns`, note its removal in
+    /// the ledger beside it, and remove its derived text (not left to the indexer, which
+    /// may not run; it forgets it from the root index). `proxy` is the tombstone's line
+    /// for a managed recording's proxy, which the ledger does not carry.
+    ///
+    /// The removal is on the disk before a file goes: at once here, or deferred, with the
+    /// batch's flush of the whole filesystem, so a batch's removals cost one flush.
     fn bury(
         &self,
         dir: &Path,
-        note: &str,
+        (by, now_ns): (u32, u64),
+        proxy: &str,
         deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(format!("{}: not a recording", dir.display()));
+        };
+        tombstone::mark(dir, &format!("deleted by uid {by} at {now_ns}\n{proxy}"))
+            .map_err(failed)?;
+        let removal = Removal::recording(name, by, now_ns);
+        removals::append(parent, &[removal], deferred.is_none()).map_err(failed)?;
         match deferred {
-            None => tombstone::bury(dir, note),
-            Some(later) => tombstone::mark(dir, note).map(|()| later.push(dir.to_owned())),
+            None => {
+                // The note itself, which the look for a proxy's pty reads back.
+                fs::File::open(dir.join(tombstone::TOMBSTONE))
+                    .and_then(|note| note.sync_all())
+                    .map_err(failed)?;
+                tombstone::finish(dir).map_err(failed)?;
+            }
+            Some(later) => later.push(dir.to_owned()),
         }
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
         let Ok(rel) = dir.strip_prefix(&self.data) else {
             return Ok(());
         };
@@ -451,6 +468,23 @@ pub(crate) fn owners_from(seg: &Path, offset: u64) -> (Vec<(String, ttx_frame::v
         }
     }
     (out, reader.offset())
+}
+
+/// The directories of `data` that hold recordings, each with a ledger of removals of its
+/// own: the daemon reads them all as it starts, as their one writer.
+pub fn ledger_parents(data: &Path) -> Vec<PathBuf> {
+    let users = |kind: &str| {
+        fs::read_dir(data.join(kind))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+    };
+    std::iter::once(data.join("terminals"))
+        .chain(users("runs"))
+        .chain(users("owned"))
+        .collect()
 }
 
 /// Finish deletions a crash interrupted.
@@ -802,6 +836,14 @@ mod tests {
             Ok(vec![theirs.clone()])
         );
         assert!(tombstone::is_tombstoned(&their_dir));
+        // The ledger beside it says so with the tombstone and the directory gone.
+        fs::remove_dir_all(&their_dir).expect("remove");
+        assert!(tombstone::is_tombstoned(&their_dir));
+        let ledger = fs::read(their_dir.with_file_name(removals::LEDGER)).expect("ledger");
+        assert_eq!(
+            removals::decode(&ledger).0,
+            [Removal::recording(&theirs, 0, 3)]
+        );
         // A crash between the tombstone and the removal is finished at the next start.
         let (_, crashed, _) = run(1000);
         fs::write(crashed.join(tombstone::TOMBSTONE), b"deleted\n").expect("tombstone");
