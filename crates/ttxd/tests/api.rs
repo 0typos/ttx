@@ -27,6 +27,10 @@ fn a_client_lists_terminals_and_exits() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // A daemon that captures nothing answers its own uid only.
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&sock.metadata().expect("socket").permissions());
+    assert_eq!(mode & 0o777, 0o600);
 
     let ttx = std::env::var_os("TTX_TEST_CLI").map_or_else(
         || Path::new(env!("CARGO_BIN_EXE_ttxd-apitest")).with_file_name("ttx"),
@@ -114,4 +118,20 @@ fn the_daemon_prints_its_configuration_without_starting() {
         "{printed}"
     );
     assert_eq!(std::fs::read_dir(store.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_view_of_a_missing_store_makes_none() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("typo");
+    let out = Command::new(env!("CARGO_BIN_EXE_ttxd"))
+        .args(["--view", "--config", "/dev/null", "--data-dir"])
+        .arg(&store)
+        .env("TTX_SOCKET", dir.path().join("view.sock"))
+        .output()
+        .expect("run ttxd");
+    assert!(!out.status.success());
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(why.contains("no store at"), "{why}");
+    assert!(!store.exists());
 }

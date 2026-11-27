@@ -102,6 +102,9 @@ fn main() -> anyhow::Result<()> {
         print!("{}", opts.print(annotated));
         return Ok(());
     }
+    if opts.view {
+        return view(opts);
+    }
     let ttx = opts.indexer.clone().or_else(indexer::default_binary);
     // A listed ttx passes any user's copy of it as a terminal (config refuses `ttx` itself).
     if let Some(name) = ttx
@@ -120,6 +123,105 @@ fn main() -> anyhow::Result<()> {
         daemon.pass()?;
     }
     daemon.stop()
+}
+
+/// `--view`: serve the store for reading only, to root, until a signal. No capture, retention,
+/// indexer, spool mirror or unclean-stop repair; grants and keys live in memory. The store is
+/// read as it is: all that is written is what a history query's SQLite keeps beside the index,
+/// and empty `index/` and `text/` where the store has none (the sandbox mounts them).
+fn view(opts: config::Options) -> anyhow::Result<()> {
+    // `prepare_store` would make a mistyped one: a view only reads a store that is there.
+    anyhow::ensure!(
+        opts.data_dir.is_dir(),
+        "no store at {}",
+        opts.data_dir.display()
+    );
+    // The directories the sandbox will walk, not the links that name them.
+    let data_dir = fs::canonicalize(&opts.data_dir)
+        .with_context(|| format!("resolve {}", opts.data_dir.display()))?;
+    prepare_store(&data_dir)?;
+    // History queries run without root's capabilities, so each directory above must let them pass.
+    for dir in data_dir.ancestors().skip(1) {
+        let meta = fs::metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+        anyhow::ensure!(
+            searchable_without_capabilities(meta.uid(), meta.gid(), meta.mode()),
+            "{} is closed to history queries, which run without root's capabilities: keep the \
+             store where only root-owned or world-searchable directories lie above it",
+            dir.display()
+        );
+    }
+    anyhow::ensure!(
+        !ttx_log::migrate::pending(&data_dir, 5).context("look for ids in the old spelling")?,
+        "{} has ids in the old spelling, and a view renames nothing (see `Upgrading to UUID ids` \
+         in docs/operator.md)",
+        data_dir.display()
+    );
+    // Never the capturing daemon's path: a client would take the view for it.
+    let socket = std::env::var_os("TTX_SOCKET")
+        .map(PathBuf::from)
+        .filter(|p| !same_place(p, Path::new(ttx_api::DEFAULT_SOCKET_PATH)))
+        .with_context(|| {
+            format!(
+                "--view needs TTX_SOCKET, naming a socket other than {}",
+                ttx_api::DEFAULT_SOCKET_PATH
+            )
+        })?;
+    // `spawn` removes what is at the path: only ever a socket, and not a running daemon's.
+    if let Ok(meta) = fs::symlink_metadata(&socket) {
+        anyhow::ensure!(
+            std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()),
+            "{} is there and is not a socket",
+            socket.display()
+        );
+    }
+    anyhow::ensure!(
+        std::os::unix::net::UnixStream::connect(&socket).is_err(),
+        "a daemon already answers at {}",
+        socket.display()
+    );
+    let binary = opts.indexer.or_else(indexer::default_binary).context(
+        "history queries run in ttx, and there is none beside ttxd: --indexer names one",
+    )?;
+    server::spawn(
+        &socket,
+        Arc::new(Mutex::new(Live::default())),
+        None,
+        Arc::new(Mutex::new(grants::Grants::default())),
+        Arc::new(Mutex::new(keys::Keys::default())),
+        Some((binary, data_dir.clone())),
+    )?;
+    install_signals();
+    eprintln!(
+        "ttxd: viewing {} on {}, capturing nothing (pid {})",
+        data_dir.display(),
+        socket.display(),
+        std::process::id()
+    );
+    while !STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+/// Whether a directory with this owner, group and mode lets uid 0 and gid 0, with no
+/// capabilities, pass through: the class that matches decides, as the kernel checks it.
+fn searchable_without_capabilities(uid: u32, gid: u32, mode: u32) -> bool {
+    let bit = match (uid, gid) {
+        (0, _) => 0o100,
+        (_, 0) => 0o010,
+        _ => 0o001,
+    };
+    mode & bit != 0
+}
+
+/// Whether two socket paths name one place: one file name in one directory, however spelled.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let dir = |p: &Path| p.parent().and_then(|d| fs::canonicalize(d).ok());
+    a.file_name() == b.file_name()
+        && match (dir(a), dir(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        }
 }
 
 /// The store's names in UUID text (DISCOVERY decision 52), once, before anything reads it.
@@ -394,6 +496,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         ))),
         // Unlike grants, keys outlive a reboot: they name sessions by id.
         Arc::new(Mutex::new(keys::Keys::load(data_dir.join("keys.pb")))),
+        None,
     )?;
     // Beside the socket, where a `ttx shell` can read it for its own terminal frame.
     if let Some(id) = machine
@@ -3422,6 +3525,30 @@ fn install_signals() {
 #[cfg(test)]
 mod tests {
     use super::{HoldStep, hold_done, hold_step};
+
+    #[test]
+    fn a_view_store_is_reached_by_the_class_that_matches() {
+        use super::searchable_without_capabilities as passes;
+        assert!(passes(0, 0, 0o700));
+        assert!(!passes(0, 0, 0o011), "root's own bit decides");
+        assert!(passes(1000, 0, 0o710));
+        assert!(!passes(1000, 0, 0o701), "the group bit decides for gid 0");
+        assert!(passes(1000, 1000, 0o711));
+        assert!(!passes(1000, 1000, 0o770));
+    }
+
+    #[test]
+    fn a_socket_path_is_the_default_however_spelled() {
+        let dir = tempfile::tempdir().expect("dir");
+        let a = dir.path().join("ttxd.sock");
+        let b = dir.path().join(".").join("ttxd.sock");
+        assert!(super::same_place(&a, &b));
+        assert!(!super::same_place(&a, &dir.path().join("view.sock")));
+        assert!(super::same_place(
+            std::path::Path::new("/nonexistent/x.sock"),
+            std::path::Path::new("/nonexistent/x.sock")
+        ));
+    }
     use std::collections::HashMap;
 
     fn waits() -> super::Waits {

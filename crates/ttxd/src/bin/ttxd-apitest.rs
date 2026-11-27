@@ -147,7 +147,7 @@ fn main() -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?;
         println!("{secret}");
     }
-    server::spawn(std::path::Path::new(&path), live, None, grants, keys)?;
+    server::spawn(std::path::Path::new(&path), live, None, grants, keys, None)?;
     loop {
         std::thread::park();
     }

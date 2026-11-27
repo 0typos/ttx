@@ -45,6 +45,9 @@ struct Cli {
     /// With --print-config: document every key, its default, what it takes and its flag
     #[arg(long, requires = "print_config")]
     annotated: bool,
+    /// Capture nothing: serve the store at --data-dir for reading only, to root, on $TTX_SOCKET
+    #[arg(long, conflicts_with = "print_config")]
+    view: bool,
 
     /// What is recorded at first: pipes, ptys or shells [default: ptys]
     #[arg(long, value_name = "LEVEL", value_parser = level, overrides_with = "record_commands",
@@ -293,6 +296,8 @@ pub struct Options {
     pub rules: Vec<Rule>,
     /// Print the configuration instead of starting: `Some(annotated)`.
     pub print_only: Option<bool>,
+    /// Capture nothing and serve the store for reading only.
+    pub view: bool,
     /// The configuration file read, if one was.
     file: Option<PathBuf>,
     /// Each file key's source, before what the store saved.
@@ -484,6 +489,7 @@ impl Options {
             retention,
             rules,
             print_only: cli.print_config.then_some(cli.annotated),
+            view: cli.view,
             file: path,
             sources: std::mem::take(s),
         })

@@ -1360,6 +1360,26 @@ mountpoint -q /sys/kernel/tracing || sudo mount -t tracefs tracefs /sys/kernel/t
 sudo "$PWD/target/release/ttxd"
 ```
 
+### View a store without capturing
+
+`ttxd --view` serves a store for reading only: one copied from an earlier
+period or from another machine. It loads no kernel programs and runs no
+retention, indexer, spool mirror or repair of an unclean stop; grants and
+keys live in memory. It needs `TTX_SOCKET`, naming a socket other than the
+capturing daemon's, and answers root only, since the store's uids may be
+another machine's.
+
+```sh
+sudo TTX_SOCKET=/run/ttx/view.sock ttxd --view --data-dir /srv/ttx-copy
+sudo TTX_SOCKET=/run/ttx/view.sock ttx search --store cargo
+```
+
+Search, history and export read the index the store holds; a store copied
+without `index/` finds nothing. Labels, deletion and anything that needs
+capture are refused. The store must be root's (mode 0700) and in UUID ids,
+and every directory above it root's or world-searchable: history queries run
+without root's capabilities, so a store under a home directory is refused.
+
 ### Review interactive fidelity
 
 Open two Kitty tabs with the same Fish configuration and working directory.

@@ -44,6 +44,12 @@ pub struct Outcome {
     pub repeated: bool,
 }
 
+/// Whether the daemon's store at `root` still has names in the old spelling, down to
+/// `max_depth`, as [`run`] would find them; it renames nothing.
+pub fn pending(root: &Path, max_depth: usize) -> io::Result<bool> {
+    leftover(root, 1, max_depth, true)
+}
+
 /// Migrate `root` down to `max_depth` (its own entries are depth 1), leaving any
 /// old-spelled directory `skip` names, or one at `max_depth` it cannot look inside, for a
 /// later run, and with `marker` keeping the marker there. A root that does not exist is

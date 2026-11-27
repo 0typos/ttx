@@ -959,6 +959,8 @@ struct Service {
     grants: Arc<Mutex<crate::grants::Grants>>,
     labels: Arc<Mutex<crate::labels::Labels>>,
     keys: Arc<Mutex<crate::keys::Keys>>,
+    /// The `ttx` binary history queries run in, and the store they read; none, no history.
+    history: Option<(PathBuf, PathBuf)>,
 }
 
 /// The grants, written out when they change once this is dropped.
@@ -1115,9 +1117,8 @@ impl Service {
 
     /// Binary and data root shared by the sandboxed history commands.
     fn history_store(&self) -> Result<(PathBuf, PathBuf), Status> {
-        self.tracking
-            .as_ref()
-            .and_then(|t| t.search.clone())
+        self.history
+            .clone()
             .ok_or_else(|| Status::unavailable("this daemon has no indexer for history"))
     }
 }
@@ -2782,6 +2783,8 @@ impl Ttxd for Service {
         request: Request<SetLabelRequest>,
     ) -> Result<Response<SetLabelReply>, Status> {
         let (uid, pid) = caller(&request)?;
+        // A label is written into the store, which a daemon that captures nothing leaves as it is.
+        self.tracking()?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let label = ttx_api::clean_label(&req.label).map_err(Status::invalid_argument)?;
@@ -3559,7 +3562,10 @@ pub fn spawn(
     tracking: Option<Tracking>,
     grants: Arc<Mutex<crate::grants::Grants>>,
     keys: Arc<Mutex<crate::keys::Keys>>,
+    // The `ttx` binary and store for history queries, when there is no `tracking` to name them.
+    history: Option<(PathBuf, PathBuf)>,
 ) -> anyhow::Result<()> {
+    let history = tracking.as_ref().and_then(|t| t.search.clone()).or(history);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
@@ -3568,10 +3574,19 @@ pub fn spawn(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("remove stale {}", path.display())),
     }
-    let std_listener = std::os::unix::net::UnixListener::bind(path)
-        .with_context(|| format!("bind {}", path.display()))?;
+    // A daemon that captures nothing serves a store whose uids may be another machine's: root
+    // only, from the bind on (the umask), not only once the mode is set.
+    let mode = if tracking.is_some() { 0o666 } else { 0o600 };
+    // SAFETY: umask has no preconditions; restored at once.
+    let umask = (mode == 0o600).then(|| unsafe { libc::umask(0o077) });
+    let bound = std::os::unix::net::UnixListener::bind(path);
+    if let Some(old) = umask {
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+    }
+    let std_listener = bound.with_context(|| format!("bind {}", path.display()))?;
     std_listener.set_nonblocking(true)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .with_context(|| format!("chmod {}", path.display()))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3612,15 +3627,15 @@ pub fn spawn(
                         live,
                         sockets: tokio::sync::Mutex::new(None),
                         labels: Arc::new(Mutex::new(
-                            tracking
+                            history
                                 .as_ref()
-                                .and_then(|t| t.search.as_ref())
                                 .map(|(_, data)| crate::labels::Labels::load(data))
                                 .unwrap_or_default(),
                         )),
                         tracking,
                         grants,
                         keys,
+                        history,
                     }))
                     .serve_with_incoming(
                         UnixListenerStream::new(listener).map(|s| s.map(ApiSocket)),
