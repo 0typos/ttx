@@ -1030,6 +1030,27 @@ mod tests {
     }
 
     #[test]
+    fn only_deleted_runs_and_observed_recordings_are_handed_to_the_sweep() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = |rel: &str| {
+            let dir = data.path().join(rel);
+            fs::create_dir_all(&dir).expect("recording");
+            dir
+        };
+        let (observed, run, managed) =
+            (dir("terminals/a"), dir("runs/1000/b"), dir("owned/1000/c"));
+        let live = dir("terminals/d");
+        for deleted in [&observed, &run, &managed] {
+            fs::write(deleted.join(tombstone::TOMBSTONE), b"deleted\n").expect("tombstone");
+        }
+        let (kept, mut deleted) = covered(data.path());
+        deleted.sort();
+        assert_eq!(kept, [live]);
+        // A managed recording's directory stays, with its tombstone.
+        assert_eq!(deleted, [run, observed]);
+    }
+
+    #[test]
     fn the_oldest_rendered_go_first_and_never_a_newest_segment() {
         let data = tempfile::tempdir().expect("tempdir");
         let a = recording(data.path(), "A", &["a1", "a2", "a3"], 100);

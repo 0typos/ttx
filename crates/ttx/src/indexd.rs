@@ -262,9 +262,14 @@ impl Watch {
                 let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
                 let made = mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0;
                 let watch = field(0) as i32;
-                // Removed watches and queue overflow (wd -1) both need a full pass.
-                if mask & libc::IN_IGNORED != 0 {
-                    self.watched.remove(&watch);
+                // Removed watches and queue overflow (wd -1) both need a full pass; but for
+                // the watch of a deleted recording whose directory went, which the pass
+                // forgets by its ledger line.
+                if mask & libc::IN_IGNORED != 0
+                    && let Some((dir, Kind::Recording)) = self.watched.remove(&watch)
+                    && ttx_log::tombstone::is_tombstoned(&dir)
+                {
+                    continue;
                 }
                 match self.watched.get(&watch) {
                     Some((dir, Kind::Recording)) => {
@@ -358,8 +363,9 @@ fn pass(
             .collect::<Vec<_>>(),
     );
     // Deleted since the last pass, whatever this one covers: nothing else names them.
-    let removed = removed(data, &mut host.removals);
-    let (host, spoken) = host.read(&data.join("host"));
+    let reader = host;
+    let removed = removed(data, &mut reader.removals);
+    let (host, spoken) = reader.read(&data.join("host"));
     let mut dirs = match only {
         Some(only) => {
             let mut dirs: Vec<PathBuf> = only.iter().cloned().collect();
@@ -374,12 +380,13 @@ fn pass(
         }
         None => recordings(data),
     };
-    dirs.extend(removed);
+    dirs.extend(removed.iter().cloned());
     let owed = db.with_extension("scrub-owed");
     if dirs.is_empty() {
         return finish_pass(open, idx, &owed, Instant::now());
     }
     let assertions = ingest::read_assertions(&ingest::assertions_dir(db));
+    let mut forgotten = true;
     for dir in dirs {
         // One terminal must not stop the rest; it is retried next pass.
         match one(data, &dir, host, &owned, &assertions, &owed, idx, open) {
@@ -387,8 +394,14 @@ fn pass(
             Err(e) => {
                 open.remove(&dir);
                 eprintln!("ttx indexd: {}: {e:#}", dir.display());
+                forgotten &= !removed.contains(&dir);
             }
         }
+    }
+    if !forgotten {
+        // No directory brings a deleted recording back to a later pass: the ledgers are
+        // read again from their start, which costs little for what is already forgotten.
+        reader.removals = ttx_log::removals::Follower::default();
     }
     finish_pass(open, idx, &owed, Instant::now())
 }
@@ -1075,6 +1088,20 @@ mod tests {
         fs::remove_dir(&recording).expect("remove recording");
         assert_eq!(watch.wait(Duration::from_secs(1)), Some(Changed::All));
         assert!(watch.watched.is_empty());
+
+        // A deleted recording's directory going asks for no full pass: its ledger line
+        // is what the next pass reads.
+        let gone = data.path().join("gone");
+        fs::create_dir(&gone).expect("recording");
+        let line = ttx_log::removals::Removal::recording("gone", 7, 9);
+        ttx_log::removals::append(data.path(), &[line], true).expect("ledger");
+        let mut watch = Watch::new().expect("inotify");
+        assert!(watch.add(data.path(), Kind::Parent) && watch.add(&gone, Kind::Recording));
+        fs::remove_dir(&gone).expect("remove recording");
+        assert_eq!(
+            watch.wait(Duration::from_secs(1)),
+            Some(Changed::Some(HashSet::new()))
+        );
     }
 
     #[test]

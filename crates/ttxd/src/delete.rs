@@ -15,7 +15,6 @@
 //! was deleted, and [`sweep`] removes, a piece at a time, the tombstoned directories an
 //! older daemon kept and whatever a crash or a late writer leaves of a deleted one.
 
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -387,20 +386,27 @@ impl Deleter {
     }
 
     /// Finish a recording deleted before, or, deferred, leave it for the batch's settle:
-    /// its removal may not be on disk yet, and its files must not go before it is.
+    /// its removal may not be on disk yet, and its files must not go before it is. One
+    /// deleted by an older daemon's tombstone alone gets its ledger line first: with its
+    /// directory gone, nothing else would say it was deleted.
     fn finish_or_defer(
         &self,
         dir: &Path,
         deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<(), String> {
+        let failed = |e: io::Error| format!("{}: {e}", dir.display());
+        if !self.keeps_directory(dir)
+            && !removals::removed(dir)
+            && let Some((parent, name)) = place(dir)
+        {
+            removals::append(parent, &[noted(dir, name)], deferred.is_none()).map_err(failed)?;
+        }
         match deferred {
             Some(later) => {
                 later.push(dir.to_owned());
                 Ok(())
             }
-            None => self
-                .finish(dir)
-                .map_err(|e| format!("{}: {e}", dir.display())),
+            None => self.finish(dir).map_err(failed),
         }
     }
 
@@ -420,8 +426,7 @@ impl Deleter {
         deferred: Option<&mut Vec<PathBuf>>,
     ) -> Result<(), String> {
         let failed = |e: io::Error| format!("{}: {e}", dir.display());
-        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
-        else {
+        let Some((parent, name)) = place(dir) else {
             return Err(format!("{}: not a recording", dir.display()));
         };
         if self.keeps_directory(dir) {
@@ -592,49 +597,58 @@ pub const SWEEP_WITHIN: Duration = Duration::from_millis(50);
 /// One piece of clean-up: remove up to `most` of `deleted`, the directories of runs and
 /// observed recordings that are deleted and still there, stopping once `within` has
 /// passed. They are what an older daemon kept for its tombstones, what a crash left of a
-/// deletion, and what a late writer made again; the latest touched go first, so a
-/// deletion cut short does not wait behind the old ones. A directory deleted by its
-/// tombstone alone gets its line in the ledger, on the disk, before it goes.
+/// deletion, and what a late writer made again. Those the ledger already names go first
+/// (a deletion cut short, which still holds bytes), told from memory: nothing is asked
+/// of the disk to choose the piece. Each ledger of the piece is on the disk before a
+/// directory it names goes, with a line added for one deleted by its tombstone alone.
 ///
-/// For the caller that holds the deleter's lock, off the capture path; how many went.
+/// For the caller that holds the deleter's lock, off the capture path. How many went;
+/// every directory of the piece is tried, and the first failure is the answer.
 pub fn sweep(deleted: &[PathBuf], most: usize, within: Duration) -> io::Result<usize> {
     let began = Instant::now();
-    let touched = |dir: &PathBuf| fs::metadata(dir).and_then(|m| m.modified()).ok();
-    let mut piece: Vec<(Option<SystemTime>, &PathBuf)> =
-        deleted.iter().map(|dir| (touched(dir), dir)).collect();
-    piece.sort_by_key(|(at, _)| Reverse(*at));
-    piece.truncate(most);
-    let mut unnoted: BTreeMap<&Path, Vec<Removal>> = BTreeMap::new();
-    for (_, dir) in &piece {
-        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
-        else {
+    let (named, tombstoned): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        deleted.iter().partition(|dir| removals::removed(dir));
+    let mut pieces: BTreeMap<&Path, (Vec<Removal>, Vec<&Path>)> = BTreeMap::new();
+    for dir in named.iter().chain(&tombstoned).take(most) {
+        // One whose name the ledger could not carry is left: never removed unnoted.
+        let Some((parent, name)) = place(dir) else {
             continue;
         };
-        let lines = unnoted.entry(parent).or_default();
+        let (lines, dirs) = pieces.entry(parent).or_default();
         if !removals::removed(dir) {
             lines.push(noted(dir, name));
         }
+        dirs.push(dir);
     }
-    for (parent, lines) in &unnoted {
-        if !lines.is_empty() {
-            removals::append(parent, lines, true)?;
+    let (mut gone, mut failure) = (0, None);
+    for (parent, (lines, dirs)) in &pieces {
+        // Flushed even with nothing to add: a batch's line may be in the ledger unflushed.
+        if let Err(e) = removals::append(parent, lines, true) {
+            failure.get_or_insert(e);
+            continue;
+        }
+        for dir in dirs {
+            // Always one, however long the ledger took: a slow disk still makes progress.
+            if gone != 0 && began.elapsed() >= within {
+                break;
+            }
+            match fs::remove_dir_all(dir) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    failure.get_or_insert(e);
+                }
+                _ => gone += 1,
+            }
+        }
+        if let Err(e) = fs::File::open(parent).and_then(|parent| parent.sync_all()) {
+            failure.get_or_insert(e);
         }
     }
-    let mut gone = 0;
-    for (_, dir) in &piece {
-        // Always one, however long the ledger took: a slow disk still makes progress.
-        if gone != 0 && began.elapsed() >= within {
-            break;
-        }
-        match fs::remove_dir_all(dir) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => gone += 1,
-        }
-    }
-    for parent in unnoted.keys() {
-        fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(gone)
+    failure.map_or(Ok(gone), Err)
+}
+
+/// The directory a recording is in, and its name there.
+fn place(dir: &Path) -> Option<(&Path, &str)> {
+    Some((dir.parent()?, dir.file_name()?.to_str()?))
 }
 
 /// The ledger's line for a directory deleted by its tombstone alone: who and when as the
@@ -986,6 +1000,15 @@ mod tests {
             removals::decode(&ledger).0,
             [Removal::recording(&theirs, 0, 3)]
         );
+        // One an older daemon tombstoned, deleted again: its directory goes, and it still
+        // reads as deleted, by the line it is given first.
+        let (legacy, old, _) = run(1000);
+        fs::write(old.join(tombstone::TOMBSTONE), "deleted by uid 1000 at 4\n").expect("note");
+        assert_eq!(
+            deleter.delete(&legacy, Some(1000), 1000, 6, &|_| false),
+            Ok(vec![])
+        );
+        assert!(!old.exists() && tombstone::is_tombstoned(&old));
         // A batch's deletions go at its settle, and a second settle of them is no failure.
         let (batched, later, _) = run(1000);
         let store = deleter.batch().expect("batch");
@@ -1028,18 +1051,19 @@ mod tests {
         removals::append(&terminals, &[Removal::recording("left", 1, 2)], true).expect("ledger");
         let live = made("live");
         let deleted = [said.clone(), unsaid.clone(), left.clone()];
-        // A piece is bounded by its count: one goes, the latest touched.
+        // A piece is bounded by its count, and what the ledger names goes first: it is
+        // what still holds bytes.
         assert_eq!(
             sweep(&deleted, 1, Duration::from_secs(60)).expect("sweep"),
             1
         );
-        assert_eq!(deleted.iter().filter(|d| d.exists()).count(), 2);
+        assert!(!left.exists() && said.exists() && unsaid.exists());
         // And by its time, which always lets one go.
-        assert_eq!(sweep(&deleted, 9, Duration::ZERO).expect("sweep"), 1);
-        assert_eq!(
-            sweep(&deleted, 9, Duration::from_secs(60)).expect("sweep"),
-            3
-        );
+        let two = [said.clone(), unsaid.clone()];
+        assert_eq!(sweep(&two, 9, Duration::ZERO).expect("sweep"), 1);
+        let last: Vec<PathBuf> = two.iter().filter(|d| d.exists()).cloned().collect();
+        assert_eq!(last.len(), 1);
+        assert_eq!(sweep(&last, 9, Duration::from_secs(60)).expect("sweep"), 1);
         assert!(
             deleted
                 .iter()
