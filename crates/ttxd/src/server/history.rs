@@ -242,7 +242,14 @@ pub(super) fn commands_child(
         if windowed {
             keys.retain(|key| started_within(key, window));
         }
-        let recordings = list_recordings(binary, data, req, (keys, every), limit as usize, labels)?;
+        let recordings = list_recordings(
+            binary,
+            data,
+            req,
+            (keys, every && !windowed),
+            limit as usize,
+            labels,
+        )?;
         return Ok(ListStoreCommandsReply {
             recordings: Some(recordings),
             filters_applied: windowed,
@@ -363,12 +370,14 @@ fn list_recordings(
             })
             .ok()
     };
-    // For a caller that may read every recording the worker counts them all in one
-    // question, with no list of the store to take in. An older worker, or a count too
-    // large to send back, leaves the listed question to ask.
+    // For a caller that may read every recording, listing them all, the worker counts
+    // them in one question with no list of the store to take in. An older worker does
+    // not know it and leaves the listed question to ask; a listing narrowed to a few asks
+    // that one outright, as does a store with no index yet.
+    let unnarrowed = every && query.is_empty() && data.join("index/index.sqlite").is_file();
     let counted = (req.facts && !keys.is_empty())
         .then(|| {
-            every
+            unnarrowed
                 .then(|| count(Vec::new(), true))
                 .flatten()
                 .filter(|reply| reply.all_applied)
@@ -517,6 +526,7 @@ pub(super) fn recording_ids(data: &Path, parent: &Path) -> Vec<Id> {
     recording_ids_where(data, parent, true)
 }
 
+/// The recording directories under `parent` by id: with `live`, only those not deleted.
 fn recording_ids_where(data: &Path, parent: &Path, live: bool) -> Vec<Id> {
     if !no_links(data, parent) {
         return Vec::new();
@@ -1025,6 +1035,9 @@ exec /bin/cat "$index/reply"
             .keys
             .is_empty()
         );
+        // Nor is it listed for one who may read them all: it gives its place to the next.
+        let left = list(HistoryScope::All, None, "", false).keys;
+        assert!(!left.contains(&own) && left.contains(&run) && left.contains(&observed));
     }
 
     #[test]
