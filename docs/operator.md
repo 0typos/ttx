@@ -1429,6 +1429,12 @@ preview does not imply the command produced no output. Use the search hit's
 replay command or export the recording to inspect its retained terminal bytes.
 Use an updated daemon for these selectors.
 
+A command with no end is still running. Once its recording is closed (a run
+sealed because its launcher left, a `ttx shell` that ended, a released
+terminal), a command whose exit was never seen is listed as ended when the
+recording closed, with no exit code: it ended no earlier than that. Existing
+recordings are corrected the first time the upgraded indexer runs.
+
 To play one command's recorded output, take its recording key and command ID
 from the command list or detail view.
 

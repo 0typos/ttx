@@ -715,6 +715,7 @@ impl Session {
             chunks,
             &facts[self.facts_fed.min(facts.len())..],
             &self.sizes,
+            None,
         ))
     }
 
@@ -735,7 +736,22 @@ impl Session {
     }
 
     /// The stream has ended; before assertions.
-    pub(crate) fn finish(mut self, facts: &[(u64, Fact)]) -> anyhow::Result<Derived> {
+    pub(crate) fn finish(self, facts: &[(u64, Fact)]) -> anyhow::Result<Derived> {
+        self.finished(facts, None)
+    }
+
+    /// The stream has ended and its recording is closed, at `closed_ns` where the store
+    /// says when: no command in it is left open.
+    pub(crate) fn finish_closed(
+        self,
+        facts: &[(u64, Fact)],
+        closed_ns: Option<u64>,
+    ) -> anyhow::Result<Derived> {
+        let last = self.last;
+        self.finished(facts, Some(closed_ns.map_or(last, |at| at.max(last))))
+    }
+
+    fn finished(mut self, facts: &[(u64, Fact)], ended_ns: Option<u64>) -> anyhow::Result<Derived> {
         self.r.finish(&mut self.texts)?;
         for t in self.texts.drain(..) {
             self.chunks.add(&t, self.last);
@@ -745,14 +761,24 @@ impl Session {
             self.chunks,
             &facts[self.facts_fed.min(facts.len())..],
             &self.sizes,
+            ended_ns,
         ))
     }
 }
 
 /// The records, with the facts not yet fed.
-fn derive(mut deriver: Deriver, chunks: Chunks, facts: &[(u64, Fact)], sizes: &Sizes) -> Derived {
+fn derive(
+    mut deriver: Deriver,
+    chunks: Chunks,
+    facts: &[(u64, Fact)],
+    sizes: &Sizes,
+    ended_ns: Option<u64>,
+) -> Derived {
     for (t, f) in facts {
         deriver.fact(*t, f.clone());
+    }
+    if let Some(at) = ended_ns {
+        deriver.ended(at);
     }
     let (submissions, mut commands) = deriver.finish();
     for c in &mut commands {

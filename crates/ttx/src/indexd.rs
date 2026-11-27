@@ -622,7 +622,13 @@ fn index_one(
     let shown = |segment: Id, offset: u64| !hidden.hides((segment, offset));
     let (mut derived, log): (Derived, &mut TextLog) = if ended {
         let o = open.remove(dir).context("open terminal")?;
-        let d = o.session.finish(facts)?;
+        // When the store closed it, by its marker; an observed terminal has none.
+        let closed_ns = [RUN_CLOSED, PRIVATE_CLOSED].iter().find_map(|marker| {
+            let at = fs::metadata(dir.join(marker)).ok()?.modified().ok()?;
+            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+            u64::try_from(since.as_nanos()).ok()
+        });
+        let d = o.session.finish_closed(facts, closed_ns)?;
         ended_log = o.log;
         // The completed log already holds the full screen and seam between
         // segments. Replaying a retained suffix cuts the same lines again.
@@ -1669,8 +1675,15 @@ mod tests {
                 .filter(|frame| matches!(frame.body, Some(Body::Command(_))))
                 .count()
         };
-        let before_expiry = logged_commands();
         fs::write(dir.join(RUN_CLOSED), b"").expect("sealed");
+        // The seal ends the command that was still open, which is logged once.
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        let before_expiry = logged_commands();
+        let sealed = rows(&idx);
+        assert!(
+            sealed[..2] == want[..2] && sealed[2].2.is_none() && sealed[2].3.is_some(),
+            "what still ran is ended by the seal, its exit unknown: {sealed:?}"
+        );
         // Its file expires while the run's raw stays, and the index is rebuilt: the logged
         // text still answers.
         let kept_bytes = fs::read(&kept_file).expect("kept");
@@ -1714,7 +1727,7 @@ mod tests {
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
         let mut idx = ingest::open(&db).expect("index");
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("rebuild");
-        assert_eq!(rows(&idx), want, "frozen from the text log");
+        assert_eq!(rows(&idx), sealed, "frozen from the text log");
         assert_eq!(piped_hit(&idx), found, "its output's text too");
         // Deleted, it is forgotten.
         ttx_log::tombstone::bury(&dir, "deleted\n").expect("bury");

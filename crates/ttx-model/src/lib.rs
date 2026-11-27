@@ -27,7 +27,7 @@ pub use osc::{Mark, Scanner};
 use ttx_id::Id;
 
 /// Bump when derivation changes what it produces from the same evidence.
-pub const RULE_VERSION: u32 = 7;
+pub const RULE_VERSION: u32 = 8;
 
 /// Foreground commands whose far side is across a network hop: a return
 /// while one holds the foreground is a remote command (DISCOVERY, Relay
@@ -655,6 +655,19 @@ impl Deriver {
         self.ran_since_b = true;
     }
 
+    /// The recording is closed, so nothing more will be read: what still ran ended unseen,
+    /// no earlier than `unix_ns`, with no exit known. Without this such a command stays
+    /// open for good (its launcher left first, say, or the exit event was lost).
+    pub fn ended(&mut self, unix_ns: u64) {
+        let open_from = self.open.as_ref().map_or(unix_ns, |c| c.start_ns);
+        self.close(unix_ns.max(open_from), None);
+        for i in std::mem::take(&mut self.running).into_values() {
+            if let Some(c) = self.launches.get_mut(i) {
+                c.end_ns = Some(unix_ns.max(c.start_ns));
+            }
+        }
+    }
+
     /// The records, a command still open last with no end.
     pub fn finish(mut self) -> (Vec<Submission>, Vec<Command>) {
         if let Some(mut c) = self.open.take() {
@@ -910,6 +923,24 @@ mod tests {
         assert_eq!((c.start_ns, c.end_ns, c.exit), (40, Some(50), Some(2)));
         assert_eq!(c.cwd.as_deref(), Some("/src"));
         assert_eq!(c.submission, Some(subs[0].id));
+    }
+
+    #[test]
+    fn a_closed_recording_leaves_no_command_open() {
+        let mut d = Deriver::new(Id::from_u128(1));
+        let argv = ["sleep".to_owned(), "30".to_owned()];
+        d.launched(at(1), 10, (7, 1), &argv, "/", (None, 0));
+        d.launched(at(2), 20, (8, 1), &argv, "/", (None, 0));
+        d.launch_exited(8, 25, 0);
+        d.mark(at(3), 30, Mark::Executed { cmdline: None });
+        d.ended(40);
+        let (_, cmds) = d.finish();
+        let ends: Vec<_> = cmds.iter().map(|c| (c.end_ns, c.exit)).collect();
+        // The shell's, then the run's two: only the exit that was seen is known.
+        assert_eq!(
+            ends,
+            [(Some(40), None), (Some(40), None), (Some(25), Some(0))]
+        );
     }
 
     #[test]
