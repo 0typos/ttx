@@ -87,7 +87,9 @@ mod tests {
         let data = tempfile::tempdir().expect("tempdir");
         let first = machine(data.path()).expect("generate");
         assert_eq!(machine(data.path()).expect("read"), first);
-        let socket = data.path().join("ttxd.sock");
+        // The socket's directory is another than the store, as `/run/ttx` is.
+        let run = tempfile::tempdir().expect("tempdir");
+        let socket = run.path().join("ttxd.sock");
         assert_eq!(published(&socket), None);
         publish(&socket, first).expect("publish");
         assert_eq!(published(&socket), Some(first));
