@@ -1336,8 +1336,11 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     stat(STAT_PTY_CALLS);
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
-    let side = pty(tty);
     let total: u64 = ctx.arg(2);
+    if total != 0 && reuse_snapshot(tty, buf, total) {
+        return 0;
+    }
+    let side = pty(tty);
     let pid_tgid = bpf_get_current_pid_tgid();
     let output = side.subtype == PTY_TYPE_SLAVE;
     let Some(meta) = write_meta(tty, total, side, pid_tgid) else {
@@ -1361,6 +1364,43 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
         _ => {}
     }
     0
+}
+
+/// How recent a task's last output write must be for the next to take its snapshot.
+const SNAPSHOT_NS: u64 = 1_000_000;
+
+/// The second piece of a line (its line end, a tab) written by the task that just wrote the
+/// first to the same tty: it takes that write's snapshot (the pair's sides, the index, the
+/// window size and line flags) with a new time and its own descriptor, instead of reading
+/// them again. Whether its bytes are kept is still the exit's decision, made against the
+/// untracked set and the private processes for every piece. A resize or `stty` landing between
+/// the two pieces of one line shows from the next. True if it was taken.
+#[inline(always)]
+fn reuse_snapshot(tty: *const u8, buf: *const u8, total: u64) -> bool {
+    let Some(slot) = (unsafe { OUTPUT_WRITE.current(false).as_mut() }) else {
+        return false;
+    };
+    let now = unsafe { bpf_ktime_get_ns() };
+    if slot.live != 0
+        || slot.tty != tty as u64
+        || slot.meta.subtype != PTY_TYPE_SLAVE
+        || now.wrapping_sub(slot.meta.ts_ns) >= SNAPSHOT_NS
+        || kread(tty, off(&OFF_TTY_INDEX), -1i32) != slot.meta.tty_index
+    {
+        return false;
+    }
+    let fd = syscall_fd(tty);
+    stat(if fd == FD_UNKNOWN {
+        STAT_FD_MISS
+    } else {
+        STAT_FD_HIT
+    });
+    slot.meta.ts_ns = now;
+    slot.meta.fd = fd;
+    slot.meta.total = total.min(u64::from(u32::MAX)) as u32;
+    slot.buf = buf as u64;
+    slot.live = 1;
+    true
 }
 
 #[fexit(function = "pty_write")]
