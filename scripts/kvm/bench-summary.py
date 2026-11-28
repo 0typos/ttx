@@ -32,6 +32,8 @@ def load(path):
             row[what + "_ns"] = int(kv["ns_per_run"])
         elif what.startswith("stat:") and what[5:] in STATS:
             row[what[5:]] = int(parts[3].lstrip("+"))
+        elif what == "disk":
+            row["disk_bytes"] = int(parts[3].lstrip("+"))
         elif what == "irq_work_interrupts":
             row["wakeups_kernel"] = int(parts[3].lstrip("+"))
         elif what == "daemon":

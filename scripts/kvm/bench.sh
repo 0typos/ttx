@@ -16,13 +16,17 @@ echo 1 >/proc/sys/kernel/bpf_stats_enabled
 # One load: `run LABEL BYTES COMMAND...`, its own wall line kept from /tmp/wall.
 run() {
     local label=$1 bytes=$2; shift 2
-    local pid=${daemon:-0}
+    local pid=${daemon:-0} disk
     bpfstat snap /tmp/snap "$pid"
+    disk=$(recorded)
     "$@"
     sleep 1.5
     printf 'TTX-BENCH %s load %s\n' "$label" "$(cat /tmp/wall)"
     bpfstat diff /tmp/snap "$pid" "$label" "$bytes"
+    printf 'TTX-BENCH %s disk +%s\n' "$label" "$(( $(recorded) - disk ))"
 }
+# Bytes of terminal recordings on disk.
+recorded() { { cat "$data"/terminals/*/*.seg 2>/dev/null || true; } | wc -c; }
 tty_lines() { script -qec "bench lines $tty_bytes 80 2>/tmp/wall" /dev/null >/dev/null; }
 tty_blocks() { script -qec "bench blocks $block_bytes 2>/tmp/wall" /dev/null >/dev/null; }
 devnull() { bench devnull $writes 2>/tmp/wall; }
