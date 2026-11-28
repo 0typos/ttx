@@ -21,7 +21,7 @@ use core::arch::asm;
 use core::ptr::read_volatile;
 
 use aya_ebpf::{
-    bindings::{BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST},
+    bindings::{BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST, BPF_RB_NO_WAKEUP},
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
@@ -342,6 +342,35 @@ static ARGS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
+
+/// Submit flags for the rings the daemon reads in its passes but never waits on (arguments,
+/// command output): a wakeup there is an interrupt that wakes nobody.
+const UNWATCHED: u64 = BPF_RB_NO_WAKEUP as u64;
+
+/// When a process event last woke the daemon. Not pinned: a new set starts by waking it.
+#[map]
+static PROCESS_WOKE: Array<u64> = Array::with_max_entries(1, 0);
+
+/// How often an exec or an exit may wake the daemon. Those between are read on its next pass,
+/// which comes within this while process events keep arriving (it polls that often then): a
+/// build's thousands of processes cost a pass every 10 ms, not one each.
+const PROCESS_WAKE_NS: u64 = 10_000_000;
+
+/// The submit flags for an exec or exit event: a wakeup if the last was [`PROCESS_WAKE_NS`]
+/// ago (the kernel then wakes the daemon only if it has read everything), else none.
+#[inline(always)]
+fn process_event_wakeup() -> u64 {
+    let now = unsafe { bpf_ktime_get_ns() };
+    match PROCESS_WOKE.get_ptr_mut(0) {
+        // SAFETY: the preallocated slot lives as long as the map. Racing CPUs at worst both wake.
+        Some(woke) if now.wrapping_sub(unsafe { *woke }) < PROCESS_WAKE_NS => UNWATCHED,
+        Some(woke) => {
+            unsafe { *woke = now };
+            0
+        }
+        None => 0,
+    }
+}
 
 /// A task's own storage (`BPF_MAP_TYPE_TASK_STORAGE`), laid out as a BTF map definition is
 /// read: each parameter is the length of the array a field points to. aya-ebpf has no type
@@ -883,7 +912,7 @@ fn emit_out<const N: usize>(out: &Out, src: *const u8, offset: u64, len: u32, us
         }
     };
     if read == 0 {
-        entry.submit(0);
+        entry.submit(UNWATCHED);
         true
     } else {
         entry.discard(0);
@@ -1196,7 +1225,7 @@ fn end_out(tgid: u32, flags: u8) {
         match OUT.reserve::<OutHeader>(0) {
             Some(mut entry) => {
                 unsafe { out_header(entry.as_mut_ptr(), &out, seen, 0, OUT_END | flags) };
-                entry.submit(0);
+                entry.submit(UNWATCHED);
             }
             None => stat(STAT_OUT_DROP),
         }
@@ -1226,7 +1255,7 @@ fn held_out(cmd: &OutCmd, tgid: u32) {
         match OUT.reserve::<OutHeader>(0) {
             Some(mut entry) => {
                 unsafe { out_header(entry.as_mut_ptr(), &out, 0, 0, OUT_HELD) };
-                entry.submit(0);
+                entry.submit(UNWATCHED);
             }
             // The daemon reads no file back after a drop it is told of.
             None => stat(STAT_OUT_DROP),
@@ -1517,7 +1546,7 @@ pub fn on_exec(_ctx: TracePointContext) -> u32 {
             (&raw mut (*slot).ret).write(i64::from(rules));
             (*slot).ts_ns
         };
-        entry.submit(0);
+        entry.submit(process_event_wakeup());
         arguments(ts_ns, &info, rules);
     }
     0
@@ -1751,7 +1780,7 @@ fn emit_args<const N: usize>(m: &ArgsMeta, src: *const u8, len: u32) -> bool {
             return false;
         }
     }
-    entry.submit(0);
+    entry.submit(UNWATCHED);
     true
 }
 
@@ -1771,7 +1800,7 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
     if let Some((entry, slot)) = meta_init!(META, KIND_EXIT) {
         // SAFETY: meta_init initialized the reserved event and the probe owns it.
         unsafe { fill_group_exit(slot, tgid, leader_exiting) };
-        entry.submit(0);
+        entry.submit(process_event_wakeup());
     }
     0
 }

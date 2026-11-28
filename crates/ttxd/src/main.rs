@@ -72,6 +72,11 @@ const PACE: Duration = Duration::from_millis(1);
 /// Below a pass's smallest budget (an observer's): a pass its budget cut short is not slowed,
 /// or a millisecond a pass would cap the drain below what a flood writes.
 const PACE_BELOW: u64 = 64;
+/// How often the daemon looks while process events keep coming: the kernel wakes it for one
+/// only every 10 ms (`PROCESS_WAKE_NS` in the programs), and those between wait for a pass.
+const PROCESS_EVERY: Duration = Duration::from_millis(10);
+/// How long after the last process event it keeps looking that often.
+const PROCESS_RECENT: Duration = Duration::from_millis(20);
 const _: () = assert!(PACE_BELOW < observed::DRAIN_BUDGET as u64);
 const STORAGE_RETELL: Duration = Duration::from_secs(600);
 /// How soon a timed pause's end is tried again when capture was too busy for it.
@@ -509,6 +514,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         last_flush,
         spoken: false,
         paced: false,
+        process_seen: Instant::now(),
         told_bytes,
         told_meta,
         storage_told: None,
@@ -739,6 +745,8 @@ struct Daemon {
     spoken: bool,
     /// The last pass left bytes unread yet wrote few: the next waits [`PACE`] first.
     paced: bool,
+    /// When a pass last read process events: see [`PROCESS_EVERY`].
+    process_seen: Instant,
     /// The byte drops the notices have told of so far.
     told_bytes: u64,
     /// The metadata drops the notices have told of so far.
@@ -769,7 +777,11 @@ impl Daemon {
         }
         self.end_timed_pauses()?;
         let before = self.run.totals.frames;
+        let meta_before = self.run.store.meta_consumer();
         let more = self.run.drain()?;
+        if self.run.store.meta_consumer() != meta_before {
+            self.process_seen = Instant::now();
+        }
         self.paced = more && self.run.totals.frames - before < PACE_BELOW;
         self.notice_privacy_stop()?;
         // Keys are typed only once everything the terminal already said is
@@ -792,11 +804,14 @@ impl Daemon {
         if self.paced {
             std::thread::sleep(PACE);
         }
-        let wait = if self.spoken {
+        let mut wait = if self.spoken {
             FLUSH_EVERY.as_millis() as i32
         } else {
             200
         };
+        if self.process_seen.elapsed() < PROCESS_RECENT {
+            wait = wait.min(PROCESS_EVERY.as_millis() as i32);
+        }
         // SAFETY: fds is a valid, initialised array for the call.
         let ready = unsafe { libc::poll(self.fds.as_mut_ptr(), 2, wait) };
         self.spoken |= ready > 0;

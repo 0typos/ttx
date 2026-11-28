@@ -627,6 +627,11 @@ impl Store {
         Ok(())
     }
 
+    /// How far the metadata ring has been read, once it is mapped.
+    pub fn meta_consumer(&self) -> Option<u64> {
+        self.meta_positions.as_ref().map(|p| p.consumer.read())
+    }
+
     /// A drain pass begins: the moment terminals written in it are seen at.
     pub fn begin_pass(&mut self) {
         self.pass_began = Instant::now();
