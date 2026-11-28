@@ -478,3 +478,278 @@ Owed, none built:
   recording, a move that failed) were not reviewed again.
 - The daemon logs nothing when the sweep succeeds (see the open risks in
   `IMPLEMENTATION.md`).
+
+## Review workflow (P30 onward)
+
+What sits on top of the marks of P18 (the storage thread's step 5): the page
+where recordings and commands are reviewed, the keys, and what an agent may
+do. The mock is
+[`docs/mocks/review-workflow.html`](mocks/review-workflow.html).
+
+Step 5 merged on 2026-11-27 (`SetMark`, `ListMarks`, `ttx
+store mark`, `crates/ttxd/src/marks.rs`), as P18 and P21 then stood: one mark
+per recording or command, `keep` or `remove`, at a ladder level without
+`context`, with a uid and a time and no reason; only the owner by hand, or
+root, may set one, and a key or token none. P30 onward is therefore a change
+to merged code, read 2026-11-28. Since then (`952ac24`) a recording's marks
+are a file in its own directory, written under the lock deletions take, and
+the daemon holds no table: P48 and P52 were written against the one table
+and were read again against that.
+
+These amend recorded positions, and the storage thread has to take them
+before it fixes a mark's shape: P21 (a set of parts, not a ladder: P31), P18
+(no keep mark, and an agent never decides: P30, P32), DISCOVERY decision 47
+(a pin outranks the caps: P34).
+
+| id | position | confidence | revisions | last challenged | evidence |
+|----|----------|------------|-----------|-----------------|----------|
+| P30 | Three things can be said of a recording or a command, each with an author, a time and a reason: remove (naming parts, P31), pin (P34), and no change (P36). There is no keep mark: what is not marked is kept as long as its kind's rule says. | firm | 2 | 2026-11-27 | #p30-to-p36-what-a-mark-is |
+| P31 | A removal names a set of parts, in any combination: `output`, `input` (what was fed to the command through ttx; the keyboard is never recorded), `context`, `command`, `all`. `command` takes `input` and `context` with it, and `all` is everything but the note. Amends P21's ladder. | leaning | 1 | 2026-11-27 | #p30-to-p36-what-a-mark-is |
+| P32 | Each of them is a suggestion or a decision. A person chooses which each time. An agent only ever suggests, and no API lets a token, a key or root decide: a decision is accepted only from the owner typing at their own `ttx shell`, or from a dashboard sign-in. Root's calls suggest; root keeps `DeleteRecording` and `PruneRecordings` as they are. Amends P18's "unless it could delete the thing". | firm | 1 | 2026-11-27 | #p32-p33-who-decides |
+| P33 | A decision made in the dashboard is the signed-in person's: it carries their uid, the daemon applies the owner test to that uid and not to root, and someone who does not own the recording can only suggest. The approver, optional and record-only today, becomes required for a decision. | leaning | 0 | 2026-11-27 | #p32-p33-who-decides |
+| P34 | A pin keeps a thing for good: no expiry, and no storage cap or clean-up touches it. What is pinned is counted in a storage category of its own, with no cap and no age. Parts of it can still be removed, short of `all`. Pinning a command pins its session for as long as the command's pin stands. Amends decision 47, where the caps win under disk pressure. | firm | 2 | 2026-11-27 | #p34-p35-pins |
+| P35 | A pin covers the whole recording, what it writes later included. Each user has a ceiling on pinned bytes, set by root: nothing pinned is ever evicted, and past the ceiling a new pin is refused, with a warning as it nears. | leaning | 0 | 2026-11-27 | #p34-p35-pins |
+| P36 | That nothing needs to change is a decision too, with a reason like the others. Agents can read it. It holds against the same suggestion from the same author, which is refused; a different suggestion, or another author's, puts the row back to be reviewed with the earlier decision beside it. Growth alone does not reopen it. | leaning | 1 | 2026-11-27 | #p30-to-p36-what-a-mark-is |
+| P37 | "To review" holds what someone has suggested something for and what a rule flags (larger than a size, about to be evicted); the rest is never queued and stays markable under all sessions. "Decided" holds what has a decision, whichever way. A row stays on screen after it is decided, until the tab is changed. The rules are not defined. | leaning | 1 | 2026-11-27 | #p37-scale |
+| P38 | A decided removal hides its parts at once, in search, listings, export and replay, for everyone but root, shown as removal pending; the bytes go at clean-up, which never acts on a decision younger than a window (a day unless root sets it), storage pressure or not. Undo works until then. Settles P18's open question of hiding at once. | leaning | 0 | 2026-11-27 | #p38-p39-what-is-removed |
+| P39 | A mark on a command records the recording and the exact byte range the command had when the mark was made, and its id for display. Clean-up cuts that range and nothing else. Where the command has been re-derived since, the page says so. | leaning | 0 | 2026-11-27 | #p38-p39-what-is-removed |
+| P40 | A decided removal or pin needs a reason, and so does every suggestion from an agent; no change and a person's own suggestion may go without. Deciding as someone suggested records "as suggested by" them and does not copy their words as the person's. A reason is one line of plain text with a length limit. | leaning | 1 | 2026-11-27 | #p40-to-p43-agents |
+| P41 | Where an agent suggests removing its own activity (input it submitted, commands it ran), the row says so and is decided one row at a time: never in decide-all, a count or a selection. | leaning | 0 | 2026-11-27 | #p40-to-p43-agents |
+| P42 | To suggest, a key may be given a scope of its own: it lists all of its user's recordings and commands with sizes, ages, kinds and exit codes, without output or command lines, and may suggest on any of them. A suggestion that depends on content comes only from where the key also reads. A new permission: past the skeptic before any code. Read there (P52): not a bit but a way in of its own, and the listing it is given leaves out labels, launchers, terminals and working directories, and other authors' reasons. | leaning | 1 | 2026-11-28 | #p40-to-p43-agents |
+| P43 | A suggester submits a list: a name, an author, a note and its suggestions in order. The page shows one list in its own order, or everything in an order the person picks, and always says who or what made the order. A row shows every suggestion on it, one line for each author. | leaning | 1 | 2026-11-27 | #p40-to-p43-agents |
+| P44 | The page is worked from the keyboard, with a button for each key. `j` `k` move. `d` then `o` `i` `x` `c` `a` suggests removing that part (`dd` is output); `p` suggests a pin; `n` decides no change. The same with Shift held decides that one mark, read from the Shift key and not from the letter's case. Enter decides whatever the row shows. `v` selects rows and a count takes that many; `.` repeats; `A` decides all, by kind, after showing what that is, and is undone in one step. `u` undoes, `i` writes the reason, `o` and `c` open and close a session's commands or a command's output. A session opens onto its commands, which are rows of the same kind. The instructions sit behind `?`. | leaning | 5 | 2026-11-27 | #p44-keys |
+| P45 | Not designed: how P42's scope is spelled on a key (a bit of its own, and a key over all of a user's recordings), and the stored form of marks and lists. The rest of what stood here is P46 to P51. | exploring | 1 | 2026-11-28 | #p45-open |
+| P46 | One command marks, for a person and an agent alike: `ttx store mark <recording> remove\|pin\|same\|clear`, with `--part` (a set of `output`, `input`, `context`, `command`) or `--all`, `--command ID`, `--reason TEXT`. Without `--decide` it is a suggestion, whoever runs it. `--decide` makes it a decision, and `--decide --as AUTHOR` decides what that author suggested. A `--decide` from a caller that may not decide (P32) is an error, never a suggestion in its place. `clear` takes the caller's own mark away and nobody else's. | leaning | 0 | 2026-11-28 | #p46-to-p51-cli-and-api |
+| P47 | One RPC, as merged: `SetMark` takes the parts, the reason, whether it is to decide, the author being accepted, and a list; a `Mark` says its author (a uid and the key or token's id; its name is for show), whether it is a suggestion or a decision, its reason, and whose suggestion a decision took. A recording or command holds one decision and one suggestion for each author. `ListMarks` narrows to what waits, what is decided, or one list. The verb `keep` and the ladder `level` of step 5 go; a `keep` on disk is read as its setter's suggestion to pin. Parts are a type of the marks' own, not the removals ledger's `Level`. | leaning | 1 | 2026-11-28 | #p46-to-p51-cli-and-api |
+| P48 | A list is sent whole, from a file named by a flag and not from a pipe: `ttx store review put NAME --note TEXT --file ROWS`, a line of JSON for each row in the order to show them. It is taken whole or refused with the first bad row named; the same name from the same author replaces it, and what was decided stays decided. `--list NAME` on a single mark adds that row at the end of the caller's list. `ttx store review` lists them, `show NAME` gives one in order, `drop NAME` takes it and its undecided suggestions away. A list is suggestions, also when a person sends it. Ceilings on rows and on lists for each author. | leaning | 0 | 2026-11-28 | #p46-to-p51-cli-and-api |
+| P49 | Deleting a pinned recording is refused, with the pin's reason shown, unless `--pinned` is given: the same for its owner and for root. `ttx store prune` passes pinned recordings by and says how many. The pin is asked after where a recording is buried and where retention evicts, not in the two calls alone (P52). | leaning | 1 | 2026-11-28 | #p46-to-p51-cli-and-api |
+| P50 | A rule is an author. `ttxd` flags nothing itself: a script on a timer, an agent, and later decision 47's rules each hold a key and send a list. To review is then what has a suggestion not yet decided. Settles the rules of P37. | leaning | 0 | 2026-11-28 | #p46-to-p51-cli-and-api |
+| P51 | `ttx store marks`, `ttx store review` and `ttx store review show` join decision 45's contract as `ttx.store.marks/1`, `ttx.store.review/1` and `ttx.store.review.show/1`; a row there and a line of P48's file are the same object. | leaning | 0 | 2026-11-28 | #p46-to-p51-cli-and-api |
+| P52 | Decisions and pins apart from suggestions, each where the recording is. A recording's decisions and pins stay in its own marks file, which gains a format number, is written only for a person's decision, and is never written over a line that could not be read. Suggestions are a second file beside it that can be thrown away, with a ceiling for each author, so an agent cannot use up the 4,096 a recording holds. A list (its name, note and order) is a file for each author. An author is an id, never a name: a name is free again once its key is revoked. Both go with the recording, as marks do. | leaning | 1 | 2026-11-28 | #p52-second-read |
+| P53 | Built first: pins, and review of whole recordings and of a run's command output, which have something to carry them out. Removal of the other parts and inside a terminal recording is marked and listed, and waits for storage steps 7 and 8. | leaning | 0 | 2026-11-28 | #p52-second-read |
+| P54 | A decision from the dashboard is taken on root's word and recorded so: "via dashboard, sign-in NAME, as root reported", against "typed by hand". P32 holds for keys and tokens; it does not hold against something given root, which can delete as it is. Amends P32 and P33. | leaning | 0 | 2026-11-28 | #p52-second-read |
+
+## P30 to P36, what a mark is
+
+Reached by the user working through the mock, 2026-11-27:
+
+- P31: "the remove items should be indepedently selectable I think?" The
+  ladder would have taken the output with a token in a command line that
+  printed nothing, and with a password an agent sent to `psql`. `command`
+  still takes `input` and `context`: the user had told the storage thread a
+  command line never goes while its directory and environment stay, and a
+  line an agent submits at a prompt is stored as input and is also the
+  command line (read from P21's notes and `proto/frames.proto`, not traced).
+- P30, keep: first a keep button, then "perhaps we don't even need a keep
+  decision because that is the default", then an extension by a month, a
+  year or for good, then: "there is only one reason I would ever want to
+  flag something like this and its to state I want it forever and it should
+  be immune to disk caps and other items. It should be a whole separate
+  category of information about storage requirements". The word pin is from
+  the pinned sessions of DISCOVERY's backlog (2026-11-25).
+- P36: "Decided can mean that we decide nothing needs to change about the
+  current storage decisions for a specific session or command."
+- A reason on every mark: "There should be a reason associated with the
+  reason it has been marked as such."
+
+## P32, P33 who decides
+
+The user, 2026-11-27: "Agents shouldn't have the ability to delete only
+suggest. So they should never have the ability by api to decide on a
+deletion."
+
+Read in the code: a destructive call from a caller that is not root must be
+typed by hand, and root's skips both that and the owner test
+(`crates/ttxd/src/server.rs`, in the handler of `DeleteRecording`: `if uid
+!= 0 { typed_by_hand(..) }`, `let owner = (uid != 0).then_some(uid)`). The
+dashboard calls as root, so without P33 a row that is not the person's to
+decide could not be refused there, and an agent given sudo could decide.
+Hence a decision needs a person, root included.
+
+## P34, P35 pins
+
+The user, 2026-11-27: "extension should outrank storage caps"; "I should
+still be able to delete specific information off the record but the normal
+expiration (if it had one) should no longer apply"; "if we pin a command
+inside a session. We automatically pin the session itself as well ( but we
+can delete context about the session if we truly desire)".
+
+The skeptic's read of the code (2026-11-27, nothing run): retention sees
+segment files and their times, so only a whole recording can be exempt;
+the one place an exemption fits is the list of recordings retention covers
+(`recordings()` in `crates/ttxd/src/retention.rs`), and the eviction of
+text, of kept output, the per-user cap on runs and the observed twin of a
+managed shell each go round it. A pinned session still running grows
+outside every cap, and a full disk stops capture for every user (decision
+9): hence the ceiling of P35.
+
+## P37 scale
+
+The storage thread measured 8,000 to 12,500 new recordings a day with a
+median near 1 KiB (its P12 to P16 notes). Every session waiting to be
+decided is then thousands of rows a day, and deciding them in bulk becomes
+a reflex, which is what P41 is there to keep an agent from using.
+
+## P38, P39 what is removed
+
+- The mock's examples are secrets. Until clean-up a decided removal would
+  leave them in search, export and replay, and in the observed twin, which
+  only a whole deletion reaches.
+- A command's id is its terminal and where it starts
+  (`crates/ttx-model/src/lib.rs`), so it survives a rebuild and the freezing
+  of an expired range, and is lost when a command is merged, split, rejected
+  or derived again under a new rule version (the skeptic's read, not
+  re-checked). A mark that followed the id could come to cover bytes nobody
+  looked at.
+- Still the storage thread's to answer: derivation runs in a sandboxed
+  child, so the range a mark carries is one root cuts without being able to
+  check it.
+
+## P40 to P43 agents
+
+- Asked whether an agent may suggest removing its own input, since decision
+  17 keeps an agent from erasing its own tracks: the user's answer is P32,
+  and then P41 for deciding in bulk.
+- A reason reaches a tombstone's note, which is read back by the start of a
+  line (`proxy_noted` in `crates/ttxd/src/delete.rs`): one line of plain
+  text, so that a reason cannot add a line of its own.
+- P42: a read grant reaches one owned recording today, and reading the
+  whole store needs a command typed by hand, or root (`docs/api.md`), so the
+  agent the mock shows, suggesting across observed terminals and runs,
+  cannot exist yet.
+- P43: "I don't want it to be specific agent's order or not. I do like the
+  idea of understanding who/what made the list order."
+
+## P44 keys
+
+The user, 2026-11-27, over six passes of the mock: `j` and `k` to move and
+"vim motion style things for marking"; "i like d and D for suggesting
+Delete and deciding Delete"; the count; `i` for the reason; `o` and `c` for
+opening and closing; `u` for undo; "n is a good key for no change"; "a
+visual highlight mode where we can do actions across blocks of cells"; "we
+should be able to jump into sessions and also have this be the case"; and
+not every key's instructions on the page. Dropped on the way: `y` for keep,
+`e` for extending, `gg`, `G`, `K`.
+
+The button says remove where the key is `d`: delete already names the
+immediate, exact one (P18).
+
+Two rules are the assistant's and were not challenged: a lower-case key on
+a decision makes it a suggestion again, and a key only adds a part where a
+click switches it.
+
+## P45 open
+
+The mock is behind these positions. It still queues every session, copies
+a suggester's reason on Enter, lets a reason be left out, shows one list
+and one suggestion a row, has no ceiling on pins, no window before
+clean-up, and nothing marked as an agent's own activity.
+
+The skeptic's alternative, not taken up: suggestions as tags of decision
+47, acted on with the delete and prune there already are. It needs no
+clean-up acting later and no new authority, and is the stronger for whole
+sessions; this page earns its place for removal inside one.
+
+Before building: P42 and the stored shape of a suggestion, a decision and a
+list are new structure, to go past the skeptic.
+
+## P46 to P51, CLI and API
+
+Asked of the user one at a time, 2026-11-28, each with the calls written
+out:
+
+- P46: a flag, over two verbs (`ttx store suggest`, `ttx store decide`) and
+  over deciding by default when typed by hand. It matches the keys: `d`
+  suggests, `D` decides.
+- P48: "I don't want it to be a pipe into I want it to be a file flag or
+  something along those lines. Also we should have both options I think",
+  of the whole list in one call and of a row added to a list by a single
+  mark. The reason for one call, read in `crates/ttxd/src/marks.rs` and the
+  handler of `SetMark`: every mark takes the lock deletions take, writes its
+  recording's marks file again and syncs it, so a list of a thousand rows
+  sent a row at a time is a thousand of those, and a list half arrived is
+  seen meanwhile. The storage thread lists that lock, unbounded for a user,
+  among what it owes.
+- P49: a flag, over clearing the pin first (root cannot clear an owner's
+  pin under P32, so root could not delete at all) and over going straight
+  through.
+- P50: over tests built into the daemon, and over waiting for decision 47.
+
+P47 and P51 are the assistant's and were not challenged. A row, as
+`ttx store marks --json` gives it and as a line of a list's file takes it
+(`author`, `standing` and `time` are the daemon's to say and are refused in
+a file):
+
+```json
+{"recording":"runs/1000/019ab3c4-d5e6-7a00-8000-00000000aa01","command":null,"verb":"remove","parts":["output"],"standing":"suggestion","author":{"uid":1000,"key":"claude-review"},"reason":"build log, 40 MB, nothing failed","list":"nov-cleanup","suggested_by":null,"time":"2026-11-28T09:12:44.000000000Z"}
+```
+
+What step 5 built and this changes: the verb `keep`, the ladder `level`,
+one mark a target, no reason, and marking by the owner or root alone (`ttx
+store mark`, `SetMark`, `Mark`, a recording's marks file of five
+tab-separated fields, whose reader drops a line it cannot make sense of).
+
+## P52 second read
+
+The skeptic's read of P30 to P51 against `origin/main`, 2026-11-28 (nothing
+run; the first three and the mute path re-read by the assistant):
+
+- A daemon put back to step 5 reads the first fields of a line and drops
+  what it cannot parse, then writes the file again on the next mark
+  (`crates/ttxd/src/marks.rs`, `line` and `write`): pins and all but one
+  mark a target would be lost without a word. Hence a format number. Still
+  so with a file in each recording.
+- A key's name is free again after it is revoked or expires
+  (`crates/ttxd/src/keys.rs`, `create`), a token's holder names its own
+  children, and an owner and a holder differ: an author told by uid and name
+  can be made up, which would undo P36, P41, P48's replacing and `--as`.
+- When read, one table: 50,000 marks in all and 1,024 a recording, none for
+  a user, each mark copying and syncing all of it, so that one agent could
+  fill it for everyone. No longer so: `952ac24` put a recording's marks in
+  its own directory, 4,096 at most, with no ceiling across the store. What
+  is left of it: an agent's suggestions could use up one recording's 4,096
+  and leave no room for its owner's decision, hence the second file of P52.
+- The ledger stops decoding at a level it does not know
+  (`crates/ttx-log/src/removals.rs`), so parts cannot be new values of
+  `Level`.
+- What `--pinned` and a prune that passes pins by would not cover: a mute
+  that deletes (`server.rs`, straight to `deleter.delete`), the observed
+  twin buried with an unpinned shell, the eviction of text and of kept
+  output (which walk the disk themselves), the cap on a user's runs, a
+  marker of expiry left by a crash, and `RemoveOutput`. One place asks for
+  all deleting: `Deleter::bury` in `crates/ttxd/src/delete.rs`.
+- A key reaches the store only through a grant bound to a running proxy, so
+  P42 is a new way in. A new bit would need a new keys format, which an
+  older daemon loads as no keys; a field that says "may suggest" fails
+  closed.
+- `--as` has to name the suggestion as it was shown (its parts and time), or
+  an agent changes it between the person's look and Enter. Inferred.
+- Not enforced: P32's "root never decides". The dashboard's sign-in reaches
+  the daemon as text from any root caller (`server.rs`). Asked of the user,
+  2026-11-28: trust root and say so in the record (P54), over a dashboard
+  that cannot decide and over the daemon checking a passkey.
+
+Read again after `952ac24` and `5d1c4e2` (2026-11-28), by the assistant and
+not by the skeptic:
+
+- P52 was two stores beside the data (one file of pins and decisions, a
+  file for each author's suggestions). The storage thread settled with the
+  user that a mark does not outlive its recording and that the daemon holds
+  no table, so P52 now keeps both where the recording is. Not challenged.
+- Pins are then found by a look into every recording's directory
+  (`marked` in `marks.rs`), which is what retention would do each pass to
+  pass them by, and what the pinned figure of P34 would be summed from.
+  Whether that is cheap enough at 25,000 recordings is the storage
+  thread's to measure.
+- P38 against "a remove mark hides nothing" in P22's notes: that line is of
+  a mark as step 5 built it, which is a suggestion here. A decision hides at
+  once (the user, 2026-11-27). The two sentences need one wording when the
+  storage thread takes P38.
+- P39 and the storage thread's owed list agree that a mark that is acted on
+  names its command by number and where it starts, not by a derived id.
+  P39 adds where it ends.
+- P34 answers P22's "Not settled: whether a keep mark outranks the caps": a
+  pin does.
+- The live daemon has taken marks since the deploy, so `keep` marks may be
+  on disk: P47's reading of them as suggestions to pin is no longer only
+  about a test store.

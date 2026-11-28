@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ttx review (mock)</title>
+<!-- A mock for the review workflow (docs/POSITIONS.md, P30 onward). Static data, no daemon. Colours are the dashboard's. -->
+<style>
+.mock {
+  --base: #090d14; --surface: #0f1620; --raised: #17212e; --ink: #e9f2fb; --muted: #93a4b8; --stroke: #243446;
+  --cyan: #63e9f0; --yellow: #ffe168; --magenta: #ff83db;
+  --mono: "JetBrainsMono Nerd Font Mono", ui-monospace, "SFMono-Regular", "JetBrains Mono", Consolas, monospace;
+  font: 0.9375rem/1.5 system-ui, sans-serif; color: var(--ink); background: var(--base);
+  padding: 16px; border-radius: var(--radius, .5rem); color-scheme: dark;
+}
+.mock * { box-sizing: border-box; }
+.mock h1, .mock h2, .mock p, .mock ol, .mock ul { margin: 0; padding: 0; }
+.mock h1 { font-size: 1.5rem; line-height: 1.2; letter-spacing: -.02em; }
+.mock p, .mock .meta { color: var(--muted); font-size: .8rem; }
+.mock code, .mock pre, .mock .mono { font-family: var(--mono); }
+.mock :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.mock button { font: 650 .8rem system-ui, sans-serif; min-height: 1.9rem; padding: .2rem .6rem; border: 1px solid var(--stroke); border-radius: .3rem; background: transparent; color: var(--ink); cursor: pointer; }
+.mock button:hover { background: var(--raised); border-color: var(--muted); }
+.mock button.primary { background: var(--cyan); color: var(--base); border-color: transparent; }
+.mock kbd { font: .72rem var(--mono); border: 1px solid var(--stroke); border-bottom-width: 2px; border-radius: .25rem; padding: 0 .3rem; }
+
+.bar { display: flex; align-items: center; gap: 1.2rem; flex-wrap: wrap; border-bottom: 1px solid var(--stroke); margin: -16px -16px 1rem; padding: 0 16px; min-height: 3rem; }
+.brand { color: var(--cyan); font: 750 1.3rem/1 var(--mono); }
+.brand::after { content: "▮"; color: var(--magenta); }
+.bar nav { display: flex; align-self: stretch; }
+.bar nav span { display: flex; align-items: center; gap: .4rem; padding-inline: .7rem; color: var(--muted); font: .86rem var(--mono); border-bottom: 2px solid transparent; }
+.bar nav span[aria-current] { color: var(--ink); border-bottom-color: var(--cyan); }
+.badge { color: var(--base); background: var(--yellow); border-radius: 1rem; padding: 0 .42rem; font-size: .72rem; font-weight: 700; }
+
+.toolbar { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-block: .9rem .6rem; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-inline-start: -1px; font: .78rem var(--mono); }
+.seg button:first-child { border-radius: .3rem 0 0 .3rem; margin: 0; }
+.seg button:last-child { border-radius: 0 .3rem .3rem 0; }
+.seg button[aria-pressed=true] { background: var(--raised); color: var(--cyan); border-color: var(--cyan); position: relative; }
+.tally { margin-inline-start: auto; font: .78rem var(--mono); color: var(--muted); }
+.tally b { color: var(--ink); }
+
+.from { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; padding: .5rem .7rem; background: var(--surface); border: 1px solid var(--stroke); }
+.from .who { font: 650 .86rem var(--mono); }
+.from button { margin-inline-start: auto; }
+
+.mock [hidden] { display: none; }
+.bulk { margin-top: .4rem; padding: .6rem .7rem; background: var(--surface); border: 1px solid var(--yellow); font-size: .82rem; }
+.bulk label { display: flex; gap: .5rem; align-items: baseline; font: .78rem var(--mono); padding-block: .1rem; cursor: pointer; }
+.bulk input { accent-color: var(--cyan); }
+.bulk [data-act=remove] { color: var(--magenta); }
+.bulk [data-act=pin] { color: var(--cyan); }
+.bulk .acts { display: flex; gap: .5rem; align-items: center; margin-top: .5rem; }
+.tiers { display: flex; flex-wrap: wrap; gap: .35rem; align-items: baseline; margin-bottom: .5rem; font: .74rem var(--mono); color: var(--muted); }
+.tier { padding: .1rem .5rem; border: 1px solid var(--stroke); border-radius: .3rem; }
+.tier b { color: var(--ink); }
+.tier.pinned { border-color: var(--cyan); margin-inline-start: auto; }
+.tier.pinned b { color: var(--cyan); }
+.rows { list-style: none; }
+.rows .row.sel { background: color-mix(in srgb, var(--yellow) 17%, transparent); border-inline-start-color: var(--yellow); }
+.rows .more { padding: .3rem .5rem .3rem 3.6rem; border-bottom: 1px solid var(--stroke); font: .74rem var(--mono); color: var(--muted); }
+.mode { color: var(--yellow) !important; }
+.keep[data-held] { cursor: default; }
+.help { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: .4rem 1.6rem; padding: .2rem .7rem .7rem; font-size: .78rem; color: var(--muted); }
+.help dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: .1rem .7rem; align-content: start; }
+.help dt { font-family: var(--mono); color: var(--ink); white-space: nowrap; }
+.help dd { margin: 0; }
+.mock #help { margin-top: .5rem; }
+.row { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) auto; gap: .15rem .7rem; padding: .55rem .5rem; border-bottom: 1px solid var(--stroke); border-inline-start: 2px solid transparent; }
+.row[aria-current=true] { background: var(--surface); border-inline-start-color: var(--cyan); }
+.row.child { grid-template-columns: 1.6rem minmax(0, 1fr) auto; padding-inline-start: 2rem; background: color-mix(in srgb, var(--surface) 50%, transparent); }
+.rank { font: .78rem var(--mono); color: var(--muted); text-align: end; padding-top: .1rem; }
+.what { min-width: 0; }
+.title { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; font: 650 .84rem var(--mono); overflow-wrap: anywhere; }
+.title button.open { min-height: 0; padding: 0 .3rem; font: .74rem var(--mono); color: var(--muted); }
+.chip { padding: 0 .45rem; border: 1px solid var(--stroke); border-radius: 1rem; font: 400 .7rem var(--mono); color: var(--muted); white-space: nowrap; }
+.chip.kind { color: var(--base); background: var(--muted); border-color: var(--muted); font-weight: 650; }
+.mark { display: flex; flex-direction: column; align-items: flex-end; gap: .25rem; }
+.mark { align-items: flex-end; }
+.ctl { display: inline-flex; gap: .35rem; align-items: center; }
+.ctl kbd { color: inherit; border-color: currentColor; opacity: .75; margin-inline-end: .3rem; font-size: .66rem; }
+.rank kbd { display: block; margin-top: .2rem; color: var(--yellow); border-color: var(--yellow); white-space: nowrap; }
+.ctl u { text-decoration-thickness: 2px; text-underline-offset: 2px; }
+.st-do { display: inline-flex; gap: .3rem; }
+.st button:disabled { opacity: .5; cursor: default; }
+.ctl .lbl { font: .72rem var(--mono); color: var(--muted); margin-inline-start: .3rem; }
+.ladder { display: inline-flex; gap: .25rem; }
+/* Taken along by another choice (command takes input and context; all takes everything): shown on, and not its own to turn off. */
+.ladder [data-held] { cursor: default; background-image: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--base) 22%, transparent) 4px 6px); }
+.ctl button, .swatch { min-height: 1.7rem; padding: 0 .5rem; font: .76rem var(--mono); color: var(--muted); border: 1px solid var(--stroke); border-radius: .3rem; display: inline-flex; align-items: center; }
+/* Cyan is keep and magenta is remove. Dashed: only suggested. Filled: marked. The lines under each row say the same in words. */
+.keep[data-sug] { border-style: dashed; color: var(--cyan); border-color: var(--cyan); }
+.remove[data-sug] { border-style: dashed; color: var(--magenta); border-color: var(--magenta); }
+.keep[data-on] { background: var(--cyan); color: var(--base); border-color: var(--cyan); font-weight: 650; }
+.remove[data-on] { background: color-mix(in srgb, var(--magenta) 82%, var(--base)); color: var(--base); border-color: var(--magenta); font-weight: 650; }
+.mock select, .mock input[type=text] { font: .74rem var(--mono); color: var(--ink); background: var(--base); border: 1px solid var(--stroke); border-radius: .3rem; min-height: 1.6rem; padding: 0 .4rem; min-width: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: .35rem 1.4rem; margin-top: .7rem; padding: .5rem .7rem; border: 1px solid var(--stroke); font-size: .76rem; color: var(--muted); }
+.legend dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0 .7rem; flex-basis: 100%; }
+.legend dt { font-family: var(--mono); color: var(--ink); }
+.legend dd { margin: 0; }
+.legend span { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+.legend span.prose { display: block; }
+.legend .swatch { min-height: 1.4rem; padding: 0 .5rem; font-size: .7rem; }
+.says { grid-column: 2 / -1; display: grid; gap: .2rem; margin-top: .3rem; }
+.st { display: grid; grid-template-columns: 4.9rem 3.4rem 10.5rem minmax(0, 1fr) auto; gap: .6rem; align-items: baseline; font-size: .78rem; }
+.st-state { font: .7rem var(--mono); color: var(--muted); }
+.st[data-state=decided] .st-state { color: var(--ink); font-weight: 650; }
+.st-who { font: 650 .76rem var(--mono); }
+.st-what { font: .76rem var(--mono); }
+.st[data-act=pin] .st-what { color: var(--cyan); }
+.st[data-act=remove] .st-what { color: var(--magenta); }
+.st-why input { width: 100%; }
+.st button { min-height: 0; padding: 0 .45rem; font-size: .72rem; }
+.st.note { display: block; color: var(--muted); font-size: .74rem; }
+.title a, .peek a { font: 400 .74rem var(--mono); color: var(--cyan); text-decoration: none; white-space: nowrap; }
+.title a:hover, .peek a:hover { text-decoration: underline; }
+.peek { grid-column: 2 / -1; margin-top: .35rem; border: 1px solid var(--stroke); background: var(--base); }
+.peek-head { display: flex; gap: .8rem; flex-wrap: wrap; align-items: baseline; padding: .25rem .6rem; border-bottom: 1px solid var(--stroke); font-size: .74rem; color: var(--muted); }
+.peek-head a { margin-inline-start: auto; }
+.mock .peek pre { padding: .4rem .6rem; max-height: 11rem; overflow: auto; }
+.inherit { font: .72rem var(--mono); color: var(--muted); }
+
+.keys { display: flex; gap: .9rem; flex-wrap: wrap; margin-top: .8rem; font-size: .76rem; color: var(--muted); }
+.mock details { margin-top: 1rem; border: 1px solid var(--stroke); background: var(--surface); }
+.mock summary { padding: .45rem .7rem; cursor: pointer; font-size: .82rem; }
+.mock pre { margin: 0; padding: .2rem .7rem .7rem; font-size: .74rem; line-height: 1.55; overflow-x: auto; color: var(--ink); }
+.mock pre i { color: var(--muted); font-style: normal; }
+@media (max-width: 640px) {
+  .row, .row.child { grid-template-columns: 1.4rem minmax(0, 1fr); }
+  .mark { grid-column: 2; align-items: flex-start; }
+  .st { grid-template-columns: auto auto 1fr; }
+  .st-why { grid-column: 1 / -1; }
+  .ctl { flex-wrap: wrap; }
+}
+</style>
+
+<div class="mock">
+  <div class="bar">
+    <span class="brand">ttx</span>
+    <nav aria-label="Dashboard"><span>Sessions</span><span>Search</span><span aria-current="page">Review <b class="badge" id="open-count"></b></span><span>Storage</span><span>Access</span></nav>
+  </div>
+
+  <h1>Review</h1>
+  <p>Mark what to remove, and pin what must stay for good. What is not marked lasts as long as its rule says. A mark removes nothing by itself: clean-up reads marks later, and a note stands where the data was. Everything waits here until it is decided, and deciding that nothing needs to change is a decision too.</p>
+  <div class="legend" aria-label="What the buttons and colours mean">
+    <span><i class="swatch keep" data-sug>pin</i><i class="swatch remove" data-sug>output</i> dashed outline: a suggestion, yours or anyone's; nothing follows from it</span>
+    <span><i class="swatch keep" data-on>pin</i><i class="swatch remove" data-on>output</i> filled: a decision, which clean-up and retention follow</span>
+  </div>
+  <details id="help">
+    <summary>What the buttons mean, and the keys <kbd>?</kbd></summary>
+    <div class="help">
+      <dl>
+        <dt>pin</dt><dd>keep it for good: no expiry, outside every cap, counted in a category of its own. Parts of it can still be removed. Pinning a command pins its session.</dd>
+        <dt>output</dt><dd>what the command printed</dd>
+        <dt>input</dt><dd>what was fed to it while it ran: a line an agent submitted, or keys sent through ttx. Your own keyboard is never recorded.</dd>
+        <dt>context</dt><dd>its environment, working directory and launcher</dd>
+        <dt>command</dt><dd>the command line itself; it takes input and context with it</dd>
+        <dt>all</dt><dd>all four, leaving only the note that it was removed</dd>
+      </dl>
+      <dl>
+        <dt>j k</dt><dd>move</dd>
+        <dt>d + o i x c a</dt><dd>suggest removing that part; <kbd>dd</kbd> is output</dd>
+        <dt>p</dt><dd>suggest a pin</dd>
+        <dt>D… P</dt><dd>the same, decided</dd>
+        <dt>Enter</dt><dd>decide what the row shows; where it shows nothing, that nothing changes</dd>
+        <dt>n</dt><dd>no change: decide it stays as it is</dd>
+        <dt>v</dt><dd>select rows, then act on them all</dd>
+        <dt>3dd</dt><dd>a count takes that many rows</dd>
+        <dt>.</dt><dd>the same again</dd>
+        <dt>A</dt><dd>decide all, after seeing what that is</dd>
+        <dt>u</dt><dd>undo yours</dd>
+        <dt>i</dt><dd>write the reason</dd>
+        <dt>o c</dt><dd>open and close: a session's commands, a command's output</dd>
+      </dl>
+    </div>
+  </details>
+
+  <div class="toolbar">
+    <span class="seg" role="group" aria-label="What to show" id="tabs">
+      <button data-tab="review"></button><button data-tab="decided"></button><button data-tab="all">All sessions</button>
+    </span>
+    <span class="seg" role="group" aria-label="Order" id="order">
+      <button aria-pressed="true" data-order="listed">as listed</button><button aria-pressed="false" data-order="size">size</button><button aria-pressed="false" data-order="oldest">oldest</button>
+    </span>
+    <span class="tally" role="status" id="tally"></span>
+  </div>
+
+  <div class="tiers" id="tiers" aria-label="What the store holds, by category"></div>
+  <div class="from">
+    <span class="who" id="order-says"></span>
+    <span class="meta">The list: 7 suggestions from <b>claude</b>, key <code>housekeeping</code> (bits <code>r</code>), today 14:02 · “runs older than a week and anything that looks like a secret”</span>
+    <button id="accept-all">Decide all… <kbd>A</kbd></button>
+  </div>
+  <div id="bulk" class="bulk" role="group" aria-label="Decide many at once" hidden></div>
+
+  <ol class="rows" id="rows"></ol>
+
+  <p class="keys"><kbd>?</kbd> keys and what the buttons mean</p>
+
+  <details>
+    <summary>The same list in a terminal (a strawman, not decided)</summary>
+<pre><i># the person: suggestions waiting, in the agent's order</i>
+$ ttx review
+ordered largest saving first, as listed by claude (key housekeeping), today 14:02
+ #  what                              size     suggested        by      why
+ 1  pts7 (observed) 11-19             1.9 GiB  remove output    claude  one command printed 1.9 GiB of "y"
+ 2  runs · claude 11-20               212 MiB  remove output    claude  1,204 runs of cargo check, 1,198 identical
+ 3  build › export GITLAB_TOKEN=…     –        remove command   claude  a token is in the command line
+ …
+$ ttx review 3                        <i># the command, and the head and tail of what it printed</i>
+$ ttx mark accept 1 2                 <i># take them as suggested, reasons and all</i>
+$ ttx mark remove --take command 3    <i># or by id; --take output,input for more than one</i>
+$ ttx mark pin release-night --why "the 0.1.0 release"
+$ ttx mark none 5 --why "still bisecting the npm problem in this one"   <i># looked at: nothing to change</i>
+$ ttx mark --suggest remove --take output 5   <i># yours, as a suggestion: to decide later, or for its owner to</i>
+$ ttx unmark 4
+
+<i># the agent: the same verb, with a token that reads. It cannot delete, so each is recorded as a suggestion.</i>
+$ TTX_TOKEN=… ttx mark remove --take output --why "one command printed 1.9 GiB of y" 019ab3c4-…aa01
+$ TTX_TOKEN=… ttx mark pin --why "the 0.1.0 release" 019ab3c4-…aa09
+</pre>
+  </details>
+</div>
+
+<script>
+const LEVELS = ["output", "input", "context", "command", "all"];
+// What d applies to: a letter of each button's name, underlined on it.
+const KEYS = { o: "output", i: "input", x: "context", c: "command", a: "all" };
+// The categories storage is counted in. A pin moves a thing out of its kind's and into one of its own, which has no cap and no age.
+const TIERS = { shells: [1073741824, "cap 4.0 GiB · 30 days", "ttx shell"], ptys: [2254857830, "no cap · 12 hours", "observed"], pipes: [325058560, "cap 1.0 GiB", "ttx exec"] };
+const label = name => { const key = Object.keys(KEYS).find(k => KEYS[k] === name); return name.replace(key, `<u>${key}</u>`); };
+// sug: what was suggested. The person's own marks are two, each a suggestion until decided: mark, a removal, and pin.
+// no: the suggestion turned down. soft: the person could not delete it, so nothing of theirs is ever decided.
+const items = [
+  { id: 1, title: "pts7", kind: "observed", facts: "11-19 · 1 command · 1.9 GiB", ends: "expires in 2 days", bytes: 2040109466, total: 2040109466,
+    sug: { act: "remove", parts: ["output"] }, why: "One command, yes | head -c 2G, printed 1.9 GiB of “y”.",
+    children: [
+      { id: 11, title: "yes | head -c 2G", facts: "11-19 08:02 · exit 0 · 1.9 GiB", bytes: 2040109466,
+        peek: ["first 3 and last 2 lines of 1.9 GiB", "y\ny\ny\n<i>… 1,073,741,819 lines …</i>\ny\ny"] },
+    ] },
+  { id: 2, title: "runs · claude (pid 4242)", kind: "ttx exec", facts: "11-20 · 1,204 commands · 212 MiB", ends: "expires in 9 days", bytes: 222298112, total: 222298112,
+    sug: { act: "remove", parts: ["output"] }, why: "1,204 runs of cargo check; 1,198 printed the same three warnings.", more: "1,201 more, 1,198 with the same output as the first",
+    children: [
+      { id: 21, title: "cargo check -p ttx-log", facts: "11-20 09:12 · exit 0 · 184 KiB", bytes: 188416 },
+      { id: 22, title: "cargo check -p ttx-log", facts: "11-20 09:12 · exit 0 · 184 KiB", bytes: 188416 },
+      { id: 23, title: "cargo check -p ttx-log", facts: "11-20 09:13 · exit 101 · 191 KiB", bytes: 195584 },
+    ] },
+  { id: 3, title: "build", kind: "ttx shell", facts: "11-25 · 96 commands · 18 MiB", ends: "expires in 28 days", bytes: 0, total: 18874368, sug: null, open: true, more: "92 more",
+    children: [
+      { id: 30, title: "cargo build --release", facts: "11-25 16:31 · exit 0 · 2.1 MiB", bytes: 2202009 },
+      { id: 31, title: "export GITLAB_TOKEN=glpat-…", facts: "11-25 16:40 · exit 0 · 0 B", bytes: 0,
+        peeked: true, sug: { act: "remove", parts: ["input", "context", "command"] }, why: "A token is in the command line itself. It printed nothing, so there is no output to take.",
+        peek: ["the command line · it printed nothing", "$ export GITLAB_TOKEN=glpat-<i>████████████████████</i>\n<i>in /home/me/work/proj · fish · exit 0</i>"] },
+      { id: 32, title: "cat ~/.aws/credentials", facts: "11-25 16:41 · exit 0 · 116 B", bytes: 116,
+        sug: { act: "remove", parts: ["output"] }, why: "The output holds an access key; the command line is harmless.",
+        peek: ["all 3 lines of 116 B", "[default]\naws_access_key_id = AKIA<i>████████████</i>\naws_secret_access_key = <i>████████████████████████</i>"] },
+      { id: 33, title: "git status", facts: "11-25 16:43 · exit 0 · 412 B", bytes: 412 },
+    ] },
+  { id: 4, title: "release-night", kind: "ttx shell", facts: "11-14 · 88 commands · 41 MiB", ends: "expires in 3 days", bytes: 0, total: 42991616,
+    sug: { act: "pin" }, why: "The 0.1.0 release, tagged release. Under the 30-day rule it is gone in 3 days.", more: "85 more",
+    children: [
+      { id: 41, title: "just release 0.1.0", facts: "11-14 21:10 · exit 0 · 3.4 MiB", bytes: 3565158 },
+      { id: 42, title: "git tag -s v0.1.0", facts: "11-14 23:48 · exit 0 · 0 B", bytes: 0 },
+      { id: 43, title: "git push origin v0.1.0", facts: "11-14 23:49 · exit 0 · 318 B", bytes: 318 },
+    ] },
+  { id: 5, title: "scratch", kind: "ttx shell", facts: "11-22 · 240 commands · 61 MiB", ends: "expires in 25 days", bytes: 50331648, total: 63963136,
+    sug: { act: "remove", parts: ["output"] }, same: { why: "still bisecting the npm problem in this one" },
+    why: "48 MiB of it is one npm install.", more: "237 more, 4.7 MiB together",
+    children: [
+      { id: 51, title: "npm install", facts: "11-22 10:04 · exit 0 · 48 MiB", bytes: 50331648 },
+      { id: 52, title: "npm run build", facts: "11-22 11:30 · exit 0 · 6.1 MiB", bytes: 6396314 },
+      { id: 53, title: "git log -p", facts: "11-22 10:01 · exit 0 · 2.2 MiB", bytes: 2306867 },
+    ] },
+  { id: 6, title: "deploy", kind: "ttx shell", facts: "11-21 · uid 1001 (ops) · 9 MiB", ends: "expires in 24 days", bytes: 9437184, total: 9437184, soft: true,
+    sug: { act: "remove", parts: ["input"] }, why: "A line an agent submitted to psql holds a database password. What psql printed is harmless.", more: "11 more",
+    children: [
+      { id: 61, title: "psql prod", facts: "11-21 13:20 · exit 0 · 1.2 MiB", bytes: 1258291 },
+    ] },
+  { id: 7, title: "notes", kind: "ttx shell", facts: "11-26 · 12 commands · 96 KiB", ends: "expires in 29 days", bytes: 0, total: 98304, sug: null, more: "10 more",
+    children: [
+      { id: 71, title: "vim TODO.md", facts: "11-26 09:02 · exit 0 · 61 KiB", bytes: 62464 },
+      { id: 72, title: "ls -la", facts: "11-26 09:10 · exit 0 · 1 KiB", bytes: 1024 },
+    ] },
+];
+// A command knows its session, and is no more the person's to decide than the session is.
+items.forEach(s => s.children.forEach(c => { c.up = s; c.soft = s.soft; }));
+const flat = () => sorted().flatMap(i => [i, ...(i.open ? i.children : [])]);
+const all = () => items.flatMap(i => [i, ...i.children]);
+let current = 1, order = "listed";
+// Keys typed so far: a count, an operator waiting for what it applies to, and the marks last made, for the dot.
+let count = "", pending = "", last = null;
+// Where a selection began: while it is set, a key acts on every row from there to the cursor.
+let anchor = null;
+const picked = list => {
+  const a = list.findIndex(i => i.id === anchor), b = list.findIndex(i => i.id === current);
+  return anchor == null || a < 0 ? null : list.slice(Math.min(a, b), Math.max(a, b) + 1);
+};
+const ORDER = {
+  listed: [(a, b) => a.id - b.id, "Largest saving first, as listed by claude; then what has no suggestion, newest first"],
+  size: [(a, b) => b.bytes - a.bytes, "Largest first, your choice here; the numbers are the list's"],
+  oldest: [(a, b) => a.facts.localeCompare(b.facts), "Oldest first, your choice here; the numbers are the list's"],
+};
+// The tabs. A tab keeps the rows it had when it was chosen, so deciding one does not take it from under the cursor.
+let tab = "review", view = [];
+const TABS = { review: i => !reviewed(i), decided: i => reviewed(i), all: () => true };
+function show(to) {
+  tab = to;
+  view = items.filter(s => [s, ...s.children.filter(c => c.sug)].some(TABS[tab]));
+  if (!flat().some(i => i.id === current)) current = flat()[0]?.id;
+  draw();
+}
+const sorted = () => view.slice().sort(ORDER[order][0]);
+
+const size = n => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + " GiB" : n >= 2 ** 20 ? Math.round(n / 2 ** 20) + " MiB" : n >= 2 ** 10 ? Math.round(n / 2 ** 10) + " KiB" : n + " B";
+const TAKES = ["What it printed", "What was fed to it while it ran", "Its environment, directory and launcher", "The command line, with input and context", "Everything but the note"];
+const PIN = { act: "pin" };
+const words = m => m.act === "pin" ? "pin · keep for good" : "remove · " + (m.parts.includes("all") ? "all" : m.parts.join(" + "));
+const same = (a, b) => a && b && String(a.parts) === String(b.parts);
+// Which of the person's two marks a suggestion is about, as pin or mark.
+const facet = it => it.sug.act === "pin" ? "pin" : "mark";
+// A row is reviewed once the person has decided something about it: a mark of their own, or that nothing needs to change.
+// What is not theirs to decide is reviewed once they have said anything. A pin a command holds is not the session's review.
+const own = it => [it.pin && !it.pin.auto && it.pin, it.mark].filter(Boolean);
+const reviewed = it => !!it.same || (it.soft ? own(it).length > 0 : own(it).some(m => m.decided));
+// What is reviewed one by one: every session, and each command something is suggested for.
+const units = () => all().filter(i => !i.up || i.sug);
+// What one choice takes with it: command takes input and context, and all takes everything.
+const held = (parts, l) => l !== "all" && parts.includes("all") || (l === "input" || l === "context") && parts.includes("command");
+function toggle(parts, l) {
+  if (held(parts, l)) return parts;
+  if (l === "all") return parts.includes("all") ? [] : [...LEVELS];
+  const s = new Set(parts);
+  s.has(l) ? s.delete(l) : s.add(l);
+  if (s.has("command")) s.add("input").add("context");
+  return LEVELS.filter(x => s.has(x));
+}
+
+// One line for each thing said about a row: who, what, and why. A suggestion decides nothing; a decision is what clean-up and retention read.
+function line(state, who, m, why, button) {
+  return `<div class="st" data-state="${state}" data-act="${m.act}"><span class="st-state">${state}</span><span class="st-who">${who}</span><span class="st-what">${words(m)}</span><span class="st-why">${why}</span>${button}</div>`;
+}
+function says(it) {
+  const out = [], input = f => `<input type="text" data-for="${f}" value="${it[f].why || ""}" placeholder="why? the reason stays with it" aria-label="Your reason">`;
+  const yours = (f, m) => it[f].auto ? line(it[f].decided ? "decided" : "suggested", "you", m, `<span class="meta">a command inside it is pinned, and that pins its session</span>`, "<span></span>")
+    : line(it[f].decided ? "decided" : "suggested", "you", m, input(f), it[f].decided
+    ? `<button data-do="undo" data-facet="${f}">Undo</button>` : `<button data-do="decide" data-facet="${f}" ${it.soft ? "disabled" : ""}>Decide ⏎</button>`);
+  if (it.sug) {
+    const mine = it[facet(it)], agree = mine && (it.sug.act === "pin" || same(mine, it.sug));
+    out.push(line("suggested", "claude", it.sug, `“${it.why}”`, agree || it.same ? "<span></span>" :
+      `<span class="st-do"><button data-do="accept" ${it.soft ? "disabled" : ""}>${mine ? "Decide this instead" : "Decide ⏎"}</button>${mine ? "" : `<button data-do="same">No change <kbd>n</kbd></button>`}</span>`));
+  }
+  if (it.pin) out.push(yours("pin", PIN));
+  if (it.mark) out.push(yours("mark", it.mark));
+  if (it.same) out.push(`<div class="st" data-state="decided"><span class="st-state">${it.soft ? "suggested" : "decided"}</span><span class="st-who">you</span><span class="st-what">no change</span><span class="st-why">${input("same")}</span><button data-do="undo" data-facet="same">Undo</button></div>`);
+  // A session nobody has suggested anything for still needs its look.
+  if (!it.up && !it.sug && !own(it).length && !it.same) out.push(`<div class="st"><span class="st-state">to review</span><span class="st-who"></span><span class="st-what">no suggestion</span><span class="st-why"></span><button data-do="same">No change <kbd>n</kbd></button></div>`);
+  if (it.soft) out.push(`<div class="st note">Only uid 1001 or root can delete this, so yours stays a suggestion to them: there is nothing here for you to decide.</div>`);
+  return out.join("");
+}
+
+function control(it) {
+  const ask = it.sug && !it.same ? it.sug : null, removal = it.mark || (ask?.act === "remove" ? ask : null), parts = removal ? removal.parts : [];
+  const on = m => m?.decided ? "data-on" : "data-sug";
+  const pin = `<button class="keep" data-do="pin" title="Keep it for good: no expiry, outside every cap" aria-pressed="${!!it.pin}" ${it.pin || ask?.act === "pin" ? on(it.pin) : ""} ${it.pin?.auto ? "data-held" : ""}><kbd>p</kbd>pin</button>`;
+  const ladder = LEVELS.map((l, n) => `<button class="remove" data-do="remove" data-level="${n}" title="${held(parts, l) ? "Goes with " + (parts.includes("all") ? "all" : "command") : TAKES[n]}" aria-pressed="${!!it.mark?.parts.includes(l)}" ${parts.includes(l) ? on(it.mark) : ""} ${held(parts, l) ? "data-held" : ""}>${label(l)}</button>`).join("");
+  return `<span class="ctl" role="group" aria-label="Your marks for ${it.title}">${pin}<span class="lbl"><kbd>d</kbd>remove</span><span class="ladder" role="group" aria-label="Remove">${ladder}</span></span>`;
+}
+
+function row(it, n, sel) {
+  const child = !!it.up, kind = it.kind ? `<span class="chip kind">${it.kind}</span>` : "";
+  const link = `<a href="#session-list" title="Open it in Sessions, at this ${child ? "command" : "recording"}">open ↗</a>`;
+  const see = child && it.peek ? `<button class="open" data-do="peek" aria-expanded="${!!it.peeked}">${it.peeked ? "▾" : "▸"} peek</button>` : "";
+  const peek = child && it.peeked && it.peek ? `<div class="peek"><div class="peek-head"><span>${it.peek[0]}</span><a href="#session-list">Open at this command in Sessions, with replay ↗</a></div><pre>${it.peek[1]}</pre></div>` : "";
+  const inside = child ? "" : it.children.filter(c => c.sug).length;
+  const open = child ? "" : `<button class="open" data-do="open" aria-expanded="${!!it.open}">${it.open ? "▾" : "▸"} ${inside ? inside + " suggested inside" : "commands"}</button>`;
+  const ends = it.ends ? `<span class="chip">${it.pin?.decided ? "pinned: never expires" : it.ends}</span>` : "";
+  return `<li class="row${child ? " child" : ""}${sel ? " sel" : ""}" data-id="${it.id}" aria-current="${it.id === current}" aria-selected="${!!sel}">
+    <span class="rank">${child ? "" : n}${it.id === current && count + pending ? `<kbd>${count}${pending}…</kbd>` : ""}</span>
+    <div class="what"><div class="title">${it.title}${kind}<span class="chip">${it.facts}</span>${ends}${open}${see}${link}</div></div>
+    <div class="mark">${control(it)}</div>
+    <div class="says">${says(it)}</div>${peek}
+  </li>`;
+}
+
+// Deciding many at once asks first, by kind, and can be put back in one step.
+let bulk = null;
+function ask() {
+  const kinds = {};
+  all().filter(i => !i.soft).forEach(i => ["pin", "mark"].forEach(f => {
+    const m = i[f] ? !i[f].decided && !i[f].auto && (f === "pin" ? PIN : i[f]) : i.sug && !i.same && facet(i) === f && i.sug;
+    if (m) (kinds[words(m)] ||= { words: words(m), act: m.act, rows: [], on: true }).rows.push([i, f]);
+  }));
+  const quiet = units().filter(i => !i.soft && !i.sug && !own(i).length && !i.same);
+  if (quiet.length) kinds.same = { words: "no change, where nothing is suggested", act: "same", rows: quiet.map(i => [i, null]), on: false };
+  bulk = { kinds: Object.values(kinds), soft: all().filter(i => i.soft && (i.sug || i.pin || i.mark)).length };
+  draw();
+}
+function decideAll() {
+  const before = JSON.stringify(all().map(i => [i.id, i.mark || null, i.pin || null, i.same || null]));
+  const rows = bulk.kinds.filter(g => g.on).flatMap(g => g.rows);
+  rows.forEach(([i, f]) => act(i, "decide", f));
+  bulk = { done: rows.length, before };
+  draw();
+}
+function undoAll() {
+  JSON.parse(bulk.before).forEach(([id, mark, pin, same]) => Object.assign(all().find(i => i.id === id), { mark, pin, same }));
+  bulk = null;
+  draw();
+}
+function drawBulk() {
+  const box = document.getElementById("bulk"), n = bulk?.kinds?.filter(g => g.on).reduce((s, g) => s + g.rows.length, 0);
+  box.hidden = !bulk;
+  if (!bulk) return;
+  if (!bulk.kinds) box.innerHTML = `Decided ${bulk.done} at once. <span class="acts"><button data-bulk="undo">Undo that</button><button data-bulk="cancel">Close</button></span>`;
+  else box.innerHTML = `<b>Decide these, as each row shows?</b> Untick a kind to leave it for a look of its own.` + bulk.kinds.map((g, at) => {
+    const frees = g.words.includes("output") || g.words.includes("all") ? g.rows.reduce((s, [i]) => s + i.bytes, 0) : 0;
+    return `<label><input type="checkbox" data-kind="${at}" ${g.on ? "checked" : ""}>${g.rows.length} × <span data-act="${g.act}">${g.words}</span>${frees ? `<span class="meta">frees ${size(frees)}</span>` : ""}</label>`;
+  }).join("") + `<p>Left as they are: ${bulk.soft} not yours to decide.</p>
+    <div class="acts"><button class="primary" data-bulk="go" ${n ? "" : "disabled"}>Decide ${n} <kbd>Enter</kbd></button><button data-bulk="cancel">Cancel <kbd>Esc</kbd></button></div>`;
+}
+
+function drawTiers() {
+  const pinned = items.filter(i => i.pin?.decided), holds = i => i.total;
+  document.getElementById("tiers").innerHTML = Object.entries(TIERS).map(([name, [bytes, rule, kind]]) =>
+    `<span class="tier"><b>${name}</b> ${size(bytes - pinned.filter(i => i.kind === kind).reduce((s, i) => s + holds(i), 0))} · ${rule}</span>`).join("") +
+    `<span class="tier pinned"><b>pinned</b> ${size(pinned.reduce((s, i) => s + holds(i), 0))} in ${pinned.length} · no cap · never expires · 120 GiB free on the disk</span>`;
+}
+
+function draw() {
+  drawBulk();
+  drawTiers();
+  document.getElementById("order-says").textContent = "Order: " + ORDER[order][1];
+  document.querySelectorAll("#order button").forEach(b => b.setAttribute("aria-pressed", b.dataset.order === order));
+  const sel = picked(flat()) || [];
+  document.getElementById("rows").innerHTML = sorted().map(i => row(i, i.sug || i.children.some(c => c.sug) ? items.indexOf(i) + 1 : "", sel.includes(i)) +
+    (i.open ? i.children.map(c => row(c, 0, sel.includes(c))).join("") + (i.more ? `<li class="more">… ${i.more}</li>` : "") : "")).join("") || `<li class="more">Nothing here.</li>`;
+  const frees = all().filter(i => i.mark?.decided && i.mark.parts.includes("output")).reduce((s, i) => s + i.bytes, 0);
+  const left = units().filter(i => !reviewed(i)).length;
+  document.getElementById("tally").innerHTML = (sel.length ? `<b class="mode">SELECTING ${sel.length}</b> · ` : "") + `clean-up would free <b>${size(frees)}</b>`;
+  document.getElementById("open-count").textContent = left || "";
+  document.querySelector("[data-tab=review]").textContent = "To review · " + left;
+  document.querySelector("[data-tab=decided]").textContent = "Decided · " + (units().length - left);
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-pressed", b.dataset.tab === tab));
+}
+
+// Choosing makes a suggestion of yours; deciding is its own step. Changing a decision makes it a suggestion again.
+// arg: the level for a removal, or which of the two marks to decide or undo. add: from a key, which sets and never takes back.
+function act(it, what, arg, add) {
+  const taken = () => ({ why: it.why, decided: !it.soft });
+  if (what === "accept" && it.sug) { if (it.sug.act === "pin") it.pin = taken(); else it.mark = { ...it.sug, ...taken() }; }
+  // One of the two marks, or with neither named whatever the row shows.
+  else if (what === "decide" && !arg && !own(it).length && (!it.sug || it.same)) it.same ||= { why: "" };   // a row showing nothing: nothing needs to change
+  else if (what === "decide") (arg ? [arg] : ["pin", "mark"]).forEach(f => {
+    if (it[f]) it[f].decided = !it.soft;
+    else if (it.sug && !it.same && facet(it) === f) act(it, "accept");
+  });
+  else if (what === "pin") it.pin = it.pin && !add ? null : { why: it.pin?.why };
+  else if (what === "remove") {
+    const mine = it.mark ? it.mark.parts : [];
+    // Everything cannot go from a session while a command inside holds its pin: refused, and nothing else changes.
+    if (LEVELS[arg] === "all" && it.pin?.auto) return false;
+    const parts = add && mine.includes(LEVELS[arg]) ? mine : toggle(mine, LEVELS[arg]);
+    it.mark = parts.length ? { act: "remove", parts, why: it.mark?.why } : null;
+  }
+  else if (what === "same") { it.pin = it.mark = null; it.same = { why: "" }; }
+  else if (what === "undo") { if (arg) it[arg] = null; else it.pin = it.mark = it.same = null; }
+  // Opening a session shows its commands, and opening a command its output. Closing a command that shows nothing closes its session.
+  else if (what === "open" && !it.up) it.open = arg ?? !it.open;
+  else if (what === "open" && (arg || it.peeked)) it.peeked = arg && !!it.peek;
+  else if (what === "open") { it.up.open = false; current = it.up.id; }
+  else if (what === "peek") it.peeked = !it.peeked;
+  tidy(it, what);
+  if (own(it).length) it.same = null;
+  if (!flat().some(i => i.id === current)) current = it.up?.id ?? it.id;
+  draw();
+}
+// A pin on a command pins its session with it, for as long as the command's pin stands; the session can still have parts removed.
+function pinSessions() {
+  items.forEach(s => {
+    const pins = s.children.filter(c => c.pin), decided = pins.some(c => c.pin.decided);
+    if (!pins.length) { if (s.pin?.auto) s.pin = null; }
+    else if (!s.pin || s.pin.auto) s.pin = { auto: true, decided };
+    else if (decided) s.pin.decided = true;
+  });
+}
+// A pin and a removal stand together, with one exception: everything but the note cannot also be kept for good.
+// The later choice wins, unless the pin is one a command inside holds.
+function tidy(it, what) {
+  pinSessions();
+  for (const x of [it, it.up].filter(Boolean)) if (x.pin && x.mark?.parts.includes("all")) {
+    if (x === it && what === "remove" && !x.pin.auto) x.pin = null; else x.mark = null;
+  }
+  pinSessions();
+}
+
+document.getElementById("rows").addEventListener("click", e => {
+  const li = e.target.closest("li"), b = e.target.closest("button");
+  if (!li || e.target.closest("input, select")) return;
+  // A click with shift held selects from the cursor to the row clicked.
+  anchor = e.shiftKey && !b ? anchor ?? current : null;
+  current = +li.dataset.id;
+  const it = all().find(i => i.id === current);
+  if (b) act(it, b.dataset.do, b.dataset.facet ?? (b.dataset.level && +b.dataset.level)); else draw();
+});
+document.getElementById("tabs").addEventListener("click", e => { if (e.target.dataset.tab) show(e.target.dataset.tab); });
+document.getElementById("order").addEventListener("click", e => { if (e.target.dataset.order) { order = e.target.dataset.order; draw(); } });
+document.getElementById("accept-all").addEventListener("click", ask);
+document.getElementById("bulk").addEventListener("click", e => { const what = e.target.closest("button")?.dataset.bulk; if (what === "go") decideAll(); else if (what === "undo") undoAll(); else if (what) { bulk = null; draw(); } });
+document.getElementById("bulk").addEventListener("change", e => { bulk.kinds[+e.target.dataset.kind].on = e.target.checked; draw(); });
+document.getElementById("rows").addEventListener("input", e => { if (e.target.dataset.for) all().find(i => i.id === +e.target.closest("li").dataset.id)[e.target.dataset.for].why = e.target.value; });
+document.addEventListener("keydown", e => {
+  if (e.target.closest("input, textarea, select") || e.metaKey || e.ctrlKey || e.altKey) { if (e.key === "Enter" || e.key === "Escape") e.target.blur(); return; }
+  if (e.target.closest("button, a, summary") && (e.key === "Enter" || e.key === " ")) return;
+  // A capital is Shift held, not the letter's case: Caps Lock must not turn a suggestion into a decision.
+  const letter = /^[a-z]$/i.test(e.key), k = letter ? (e.shiftKey ? e.key.toUpperCase() : e.key.toLowerCase()) : e.key;
+  const list = flat(), at = list.findIndex(i => i.id === current), it = list[at];
+  if (!it || k === "Shift") return;
+  // While the question about deciding many is open, it has the keyboard.
+  if (bulk?.kinds) { if (k === "Enter") decideAll(); else if (k === "Escape") { bulk = null; draw(); } return e.preventDefault(); }
+  const n = +count || 1, sel = picked(list), rows = sel || list.slice(at, at + n), op = pending;
+  const go = to => { current = list[Math.max(0, Math.min(list.length - 1, to))].id; };
+  // Lower case suggests and a capital decides that one mark; the dot repeats what this row ended up with. A selection ends once it is acted on.
+  const mark = (what, arg, f, decide) => {
+    rows.forEach(r => { if (act(r, what, arg, true) !== false && decide && r[f]) act(r, "decide", f); });
+    last = { pin: it.pin && !it.pin.auto && { ...it.pin }, mark: it.mark && { ...it.mark } };
+    anchor = null;
+  };
+  e.preventDefault();
+  if (k === "?") { const help = document.getElementById("help"); help.open = !help.open; return; }
+  if (k === "Escape") { anchor = null; count = pending = ""; return draw(); }
+  if (!op && (/^[1-9]$/.test(k) || count && k === "0")) { count += k; return draw(); }
+  if (!op && "dD".includes(k)) { pending = k; return draw(); }
+  count = pending = "";
+  if (op) { const name = k.toLowerCase() === "d" ? "output" : KEYS[k.toLowerCase()]; if (name) mark("remove", LEVELS.indexOf(name), "mark", op === "D"); }
+  else if (k === "p" || k === "P") mark("pin", null, "pin", k === "P");
+  else if (k === "v") anchor = anchor == null ? current : null;
+  else if (k === "j" || k === "ArrowDown") go(at + n);
+  else if (k === "k" || k === "ArrowUp") go(at - n);
+  else if (k === ".") { if (last) rows.forEach(r => { for (const f of ["pin", "mark"]) r[f] = last[f] ? { ...last[f], decided: last[f].decided && !r.soft } : r[f]?.auto ? r[f] : null; tidy(r, "pin"); if (own(r).length) r.same = null; }); anchor = null; }
+  // Decide what the row shows, then on to the next suggestion not yet answered; with rows selected, decide them all and stay.
+  else if (k === "Enter") { rows.slice(0, sel ? undefined : 1).forEach(r => act(r, "decide")); const next = !sel && list.slice(at + 1).find(i => (!i.up || i.sug) && !reviewed(i)); if (next) current = next.id; anchor = null; }
+  else if (k === "A") return ask();
+  else if (k === "n") { rows.forEach(r => act(r, "same")); anchor = null; }
+  else if (k === "u") { rows.forEach(r => act(r, "undo")); anchor = null; }
+  else if (k === "o" || k === "c") act(it, "open", k === "o");
+  else if (k === "i") { draw(); document.querySelector(`li[data-id="${current}"] input`)?.focus(); return; }
+  draw();
+});
+show("review");
+</script>
+</html>
