@@ -325,6 +325,8 @@ pub struct Written {
     pub terminals_resumed: u64,
     /// Ring items drained but not written (undecodable or unknown kind).
     pub skipped: u64,
+    /// Byte ring items read, joined into frames or not.
+    pub byte_items: u64,
 }
 
 impl Store {
@@ -646,6 +648,14 @@ impl Store {
     pub fn at_ring(&mut self, pos: u64) {
         if let Some(receipts) = self.receipts.as_mut() {
             receipts.at(pos);
+        }
+    }
+
+    /// The byte ring items `pieces` (position, length), adjacent pieces of one writer's
+    /// output, are written now as one frame.
+    pub fn at_ring_run(&mut self, pieces: &[(u64, usize)]) {
+        if let Some(receipts) = self.receipts.as_mut() {
+            receipts.run(pieces);
         }
     }
 
@@ -2525,7 +2535,8 @@ mod tests {
                 frames: 4,
                 terminals_seen: 1,
                 terminals_resumed: 0,
-                skipped: 0
+                skipped: 0,
+                byte_items: 0,
             }
         );
         store.sync().expect("sync");
@@ -2685,8 +2696,7 @@ mod tests {
         let mut ring = store
             .take_byte_ring(ring_file.as_raw_fd(), page as u32, 7)
             .expect("ring");
-        let (pos, item) = ring.next().expect("item");
-        let len = item.len();
+        let (pos, len) = ring.next().expect("item");
         store.at_ring(pos);
         store
             .bytes(

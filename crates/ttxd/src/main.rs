@@ -65,7 +65,7 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// How long captured frames may sit in the daemon before readers can see
 /// them. A flush is a write per terminal that spoke, and no disk sync.
 const FLUSH_EVERY: Duration = Duration::from_millis(50);
-/// How long a pass waits after one that wrote fewer than [`PACE_BELOW`] frames while bytes kept
+/// How long a pass waits after one that read fewer than [`PACE_BELOW`] byte items while bytes kept
 /// coming. A pass costs some twenty microseconds of system calls whatever it writes, and one
 /// stops at the moment it began: unpaced, a steady stream is read a few items a pass.
 const PACE: Duration = Duration::from_millis(1);
@@ -776,13 +776,14 @@ impl Daemon {
             self.groups.clear();
         }
         self.end_timed_pauses()?;
-        let before = self.run.totals.frames;
+        // Items, not frames: a writer's pieces are joined into a few.
+        let before = self.run.totals.byte_items;
         let meta_before = self.run.store.meta_consumer();
         let more = self.run.drain()?;
         if self.run.store.meta_consumer() != meta_before {
             self.process_seen = Instant::now();
         }
-        self.paced = more && self.run.totals.frames - before < PACE_BELOW;
+        self.paced = more && self.run.totals.byte_items - before < PACE_BELOW;
         self.notice_privacy_stop()?;
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
@@ -1624,7 +1625,17 @@ fn write_bytes(
 /// Items read between acknowledgements: each batch's receipts are written in one call.
 const RECEIPT_BATCH: u32 = 256;
 
+/// The most bytes one frame joins of a writer's adjacent pieces, and the piece below which a
+/// join starts: a frame's own cost is worth sharing for lines, not for chunks already this
+/// size, where the joining copy costs more than it saves.
+const JOIN_BYTES: usize = 4096;
+const JOIN_BELOW: usize = 1024;
+
 /// The loop of [`write_bytes`]. Returns whether it stopped at the frontier.
+///
+/// A line's text and its line end are two driver calls, so two ring items; pieces the ring
+/// holds side by side, of one writer on one terminal with nothing to apply between them, are
+/// written as one frame, each with its own receipt (see [`joinable`]).
 fn write_items(
     ring: &mut receipts::ByteRing,
     store: &mut Store,
@@ -1635,13 +1646,14 @@ fn write_items(
     mut budget: u32,
 ) -> anyhow::Result<bool> {
     let mut batch = 0;
+    let mut joined = Vec::new();
+    let mut pieces = Vec::new();
     while budget > 0
-        && let Some((pos, item)) = ring.next()
+        && let Some((pos, len)) = ring.next()
     {
         budget -= 1;
-        let len = item.len();
         let Some((h, data)) = header_and_payload::<ByteHeader>(
-            item,
+            ring.data(pos, len),
             EVENT_VERSION,
             |h| (h.version, h.len),
             totals,
@@ -1655,22 +1667,77 @@ fn write_items(
             // Left unread: acknowledged, it would have no log position.
             return Ok(true);
         }
-        store.at_ring(pos);
+        pieces.clear();
+        pieces.push((pos, len));
+        let mut written = h;
         if uncertain {
+            store.at_ring(pos);
             if h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE {
                 store_discard(store, h.tty_ptr, data.len(), totals)?;
             }
         } else {
-            write_byte(&h, data, store, live, totals)?;
+            joined.clear();
+            if h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE && data.len() < JOIN_BELOW {
+                // The first process event after this one must be applied before what follows.
+                let until = live
+                    .held
+                    .iter()
+                    .find(|ev| ev.ts_ns > h.ts_ns)
+                    .map_or(frontier, |ev| ev.ts_ns.min(frontier));
+                let mut at = receipts::ByteRing::after(pos, len);
+                while budget > 0
+                    && let Some(next_len) = ring.peek(at)
+                    && let Some(next) = decode::<ByteHeader>(ring.data(at, next_len))
+                    && joinable(&h, &next, until, live.uncertain_through)
+                    && let Some(more) = ring
+                        .data(at, next_len)
+                        .get(size_of::<ByteHeader>()..size_of::<ByteHeader>() + next.len as usize)
+                    && data.len() + joined.len() + more.len() <= JOIN_BYTES
+                {
+                    if joined.is_empty() {
+                        joined.extend_from_slice(data);
+                    }
+                    joined.extend_from_slice(more);
+                    written.len += next.len;
+                    written.total = written.total.saturating_add(next.total);
+                    pieces.push((at, next_len));
+                    at = receipts::ByteRing::after(at, next_len);
+                    budget -= 1;
+                }
+            }
+            if pieces.len() == 1 {
+                store.at_ring(pos);
+            } else {
+                store.at_ring_run(&pieces);
+            }
+            let bytes = if joined.is_empty() { data } else { &joined };
+            write_byte(&written, bytes, store, live, totals)?;
         }
-        ring.consume(pos, len);
-        batch += 1;
-        if batch == RECEIPT_BATCH {
+        let &(last, last_len) = pieces.last().expect("the item itself");
+        ring.consume(last, last_len);
+        totals.byte_items += pieces.len() as u64;
+        batch += pieces.len() as u32;
+        if batch >= RECEIPT_BATCH {
             store.settle(ring).context("write output receipts")?;
             batch = 0;
         }
     }
     Ok(false)
+}
+
+/// Whether output item `next` continues `first` in one frame: the same version, terminal,
+/// side, writer and state (a state change is a frame between), dated before `until` (the next
+/// process event, or the pass's frontier) and after what is uncertain.
+fn joinable(first: &ByteHeader, next: &ByteHeader, until: u64, uncertain_through: u64) -> bool {
+    next.version == EVENT_VERSION
+        && next.subtype == first.subtype
+        && next.tty_ptr == first.tty_ptr
+        && next.tty_index == first.tty_index
+        && (next.pid, next.tgid, next.fd) == (first.pid, first.tgid, first.fd)
+        && next.comm == first.comm
+        && (next.lflag, next.rows, next.cols) == (first.lflag, first.rows, first.cols)
+        && next.ts_ns < until
+        && next.ts_ns > uncertain_through
 }
 
 /// Deliver this pass's output to its observers, or cut them all if the kernel lost bytes.
@@ -3713,6 +3780,110 @@ mod tests {
 
     use ttx_bpf_event::{KIND_CTTY, KIND_EXEC, KIND_RELEASE, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
     use ttx_frame::v1::frame::Body;
+
+    /// A ring in a file as the kernel maps it (consumer page, producer page, a page of data)
+    /// holding `items`, and its data bytes.
+    fn ring_of(items: &[(ByteHeader, &[u8])]) -> (std::fs::File, u32) {
+        use std::os::unix::fs::FileExt;
+        // SAFETY: sysconf only queries the page size.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let ring = tempfile::tempfile().expect("ring");
+        ring.set_len(4 * page).expect("ring pages");
+        let mut at = 0;
+        for (h, data) in items {
+            // SAFETY: ByteHeader is plain repr(C) data with no padding.
+            let header = unsafe {
+                std::slice::from_raw_parts(
+                    (h as *const ByteHeader).cast::<u8>(),
+                    size_of::<ByteHeader>(),
+                )
+            };
+            let len = (header.len() + data.len()) as u32;
+            ring.write_all_at(&len.to_ne_bytes(), 2 * page + at)
+                .expect("record");
+            ring.write_all_at(header, 2 * page + at + 8)
+                .expect("header");
+            ring.write_all_at(data, 2 * page + at + 8 + header.len() as u64)
+                .expect("data");
+            at = receipts::ByteRing::after(at, len as usize);
+        }
+        ring.write_all_at(&(at as usize).to_ne_bytes(), page)
+            .expect("producer");
+        (ring, page as u32)
+    }
+
+    #[test]
+    fn a_writers_adjacent_pieces_are_one_frame_split_by_whatever_comes_between() {
+        use std::os::fd::AsRawFd;
+
+        let mut f = Fixture::new();
+        let piece = |ts_ns, fd| ByteHeader {
+            fd,
+            ..byte(10, 3, PTY_TYPE_SLAVE, ts_ns, 7)
+        };
+        let items: [(ByteHeader, &[u8]); 5] = [
+            (piece(1, 1), b"hello"),
+            (piece(2, 1), b"\r\n"),
+            // A process event at 3 comes between.
+            (piece(4, 1), b"world"),
+            (piece(5, 1), b"\r\n"),
+            // Another descriptor is another writer.
+            (piece(6, 2), b"err"),
+        ];
+        let items = items.map(|(h, data)| {
+            (
+                ByteHeader {
+                    len: data.len() as u32,
+                    total: data.len() as u32,
+                    ..h
+                },
+                data,
+            )
+        });
+        f.live.held.push_back(MetaEvent {
+            ts_ns: 3,
+            ..event(KIND_EXEC, 8, 1, 0, "ls")
+        });
+        let (file, size) = ring_of(&items);
+        let mut ring = receipts::ByteRing::map(file.as_raw_fd(), size, Vec::new()).expect("ring");
+        let mut bad_version = 0;
+        let deferred = write_items(
+            &mut ring,
+            &mut f.store,
+            &mut f.live,
+            &mut f.totals,
+            &mut bad_version,
+            u64::MAX,
+            DRAIN_BUDGET,
+        )
+        .expect("write");
+        assert!(!deferred);
+        assert!(ring.next().is_none(), "every item read");
+        let dir = f.root.path().join("terminals");
+        let recording = std::fs::read_dir(&dir)
+            .expect("terminals")
+            .next()
+            .expect("one")
+            .expect("entry")
+            .path();
+        let outputs: Vec<_> = f
+            .frames(&recording)
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Output(output)) => Some((output.data, output.total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                (b"hello\r\n".to_vec(), 7),
+                (b"world\r\n".to_vec(), 7),
+                (b"err".to_vec(), 3)
+            ]
+        );
+        assert!(f.live.held.is_empty(), "the process event applied between");
+    }
 
     #[test]
     fn a_write_first_applies_the_process_events_stamped_up_to_it() {

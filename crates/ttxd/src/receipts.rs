@@ -163,7 +163,7 @@ fn output_is_retained(frame: Option<Result<Vec<u8>, ReadError>>, len: u64) -> io
         _ => None,
     };
     Ok(matches!(output.and_then(|frame| frame.body),
-        Some(Body::Output(output)) if output.data.len() as u64 == len))
+        Some(Body::Output(output)) if output.data.len() as u64 >= len))
 }
 
 #[derive(Debug, Default)]
@@ -279,6 +279,9 @@ pub struct Receipts {
     cursor: Cursor,
     /// The ring position of the item being written: its receipt's cursor.
     at: u64,
+    /// The items, by position and length, of the frame being written when it is more than one
+    /// (adjacent pieces of one writer's output): each gets a receipt pointing at it.
+    pieces: Vec<(u64, u64)>,
     last_cursor: Option<u64>,
     window: Id,
     /// A restart's duplicates ([`carry`](Self::carry)), written again into each new window
@@ -323,6 +326,7 @@ impl Receipts {
         Ok(Self {
             journal: journal.clone(),
             at: cursor.read(),
+            pieces: Vec::new(),
             cursor,
             last_cursor: None,
             window,
@@ -343,26 +347,45 @@ impl Receipts {
     /// The item at ring position `at` is the one being written now.
     pub fn at(&mut self, at: u64) {
         self.at = at;
+        self.pieces.clear();
     }
 
-    /// Queue the receipt of the item being written: where its output frame starts.
+    /// The items `pieces` (position, length), in ring order, are written now as one frame.
+    pub fn run(&mut self, pieces: &[(u64, usize)]) {
+        self.pieces.clear();
+        self.pieces
+            .extend(pieces.iter().map(|&(pos, len)| (pos, len as u64)));
+        if let Some(&(last, _)) = self.pieces.last() {
+            self.at = last;
+        }
+    }
+
+    /// Queue the receipts of the item being written, or of each piece of a run (see
+    /// [`run`](Self::run)): where their output frame starts, and each one's bytes in it.
     pub fn record(&mut self, terminal: Id, segment: Id, offset: u64, len: usize) -> io::Result<()> {
-        let cursor = self.at;
-        if self.last_cursor == Some(cursor) {
+        let single = [(self.at, len as u64)];
+        let pieces = if self.pieces.is_empty() {
+            &single[..]
+        } else {
+            &self.pieces[..]
+        };
+        if self.last_cursor == Some(self.at) {
             return Err(io::Error::other(
                 "retried output that already has a receipt",
             ));
         }
         if let Some(queue) = self.journal.lock().as_mut() {
-            queue.pending.push(Receipt {
-                cursor,
-                terminal,
-                segment,
-                offset,
-                len: len as u64,
-            });
+            queue
+                .pending
+                .extend(pieces.iter().map(|&(cursor, len)| Receipt {
+                    cursor,
+                    terminal,
+                    segment,
+                    offset,
+                    len,
+                }));
         }
-        self.last_cursor = Some(cursor);
+        self.last_cursor = Some(self.at);
         Ok(())
     }
 
@@ -495,46 +518,60 @@ impl ByteRing {
         })
     }
 
-    /// The next item and its position, past discarded records and positions to skip; `None`
-    /// at the producer or at a record still being written. Read again until
+    /// The record at `pos`: its header word and length. `None` at the producer, at a record
+    /// still being written, or at one longer than the ring.
+    fn record(&self, pos: u64) -> Option<(u32, usize)> {
+        // SAFETY: the producer page opens with the kernel's aligned cursor.
+        let producer = unsafe { self.producer.cast::<AtomicUsize>().as_ref() };
+        if pos >= producer.load(Ordering::Acquire) as u64 {
+            return None;
+        }
+        let at = self.page + (pos & self.mask) as usize;
+        // SAFETY: a record header lies within the first copy of the data pages, aligned.
+        let header = unsafe { self.producer.add(at).cast::<AtomicU32>().as_ref() };
+        let word = header.load(Ordering::Acquire);
+        let len = word & !(RINGBUF_BUSY | RINGBUF_DISCARD);
+        (word & RINGBUF_BUSY == 0 && u64::from(len) <= self.mask).then_some((word, len as usize))
+    }
+
+    /// The next item's position and length, past discarded records and positions to skip;
+    /// `None` at the producer or at a record still being written. The same again until
     /// [`consume`](Self::consume)d.
-    pub fn next(&mut self) -> Option<(u64, &[u8])> {
+    pub fn next(&mut self) -> Option<(u64, usize)> {
         loop {
-            // SAFETY: the producer page opens with the kernel's aligned cursor.
-            let producer = unsafe { self.producer.cast::<AtomicUsize>().as_ref() };
-            if self.pos >= producer.load(Ordering::Acquire) as u64 {
-                return None;
-            }
-            let at = self.page + (self.pos & self.mask) as usize;
-            // SAFETY: a record header lies within the first copy of the data pages, aligned.
-            let header = unsafe { self.producer.add(at).cast::<AtomicU32>().as_ref() };
-            let word = header.load(Ordering::Acquire);
-            if word & RINGBUF_BUSY != 0 {
-                return None;
-            }
-            let len = word & !(RINGBUF_BUSY | RINGBUF_DISCARD);
-            if u64::from(len) > self.mask {
-                return None;
-            }
+            let (word, len) = self.record(self.pos)?;
             let pos = self.pos;
             if word & RINGBUF_DISCARD != 0 || self.skip.binary_search(&pos).is_ok() {
-                self.consume(pos, len as usize);
+                self.consume(pos, len);
                 continue;
             }
-            // SAFETY: the record's data follows its header, whole thanks to the second copy.
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    self.producer.add(at + RINGBUF_HEADER as usize).as_ptr(),
-                    len as usize,
-                )
-            };
-            return Some((pos, data));
+            return Some((pos, len));
         }
+    }
+
+    /// The item at `pos` after the one being read, if it is whole and one to read: not
+    /// discarded, not passed over. Its length.
+    pub fn peek(&self, pos: u64) -> Option<usize> {
+        let (word, len) = self.record(pos)?;
+        (word & RINGBUF_DISCARD == 0 && self.skip.binary_search(&pos).is_err()).then_some(len)
+    }
+
+    /// Where the record after the one at `pos` of `len` bytes starts.
+    pub fn after(pos: u64, len: usize) -> u64 {
+        pos + (RINGBUF_HEADER + len as u64).next_multiple_of(8)
+    }
+
+    /// The bytes of the item at `pos` of `len` bytes, as [`next`](Self::next) or
+    /// [`peek`](Self::peek) gave them.
+    pub fn data(&self, pos: u64, len: usize) -> &[u8] {
+        let at = self.page + (pos & self.mask) as usize + RINGBUF_HEADER as usize;
+        // SAFETY: the record's data follows its header, whole thanks to the second copy.
+        unsafe { std::slice::from_raw_parts(self.producer.add(at).as_ptr(), len) }
     }
 
     /// The item at `pos` of `len` bytes is read; the next starts after it.
     pub fn consume(&mut self, pos: u64, len: usize) {
-        self.pos = pos + (RINGBUF_HEADER + len as u64).next_multiple_of(8);
+        self.pos = Self::after(pos, len);
     }
 
     /// Tell the kernel everything read so far may be overwritten. Their receipts first.
@@ -779,6 +816,43 @@ mod tests {
     }
 
     #[test]
+    fn each_piece_of_a_joined_frame_has_a_receipt_at_that_frame() {
+        let root = tempfile::tempdir().expect("store");
+        let path = root.path().join("receipts");
+        let ring = tempfile::tempfile().expect("cursor");
+        ring.set_len(8).expect("cursor page");
+        let journal = Journal::default();
+        let mut receipts = Receipts::start(
+            &path,
+            3,
+            Cursor::map(ring.as_raw_fd()).expect("cursor"),
+            0,
+            &journal,
+        )
+        .expect("start");
+        let (terminal, segment) = (Id::from_u128(1), Id::from_u128(2));
+        receipts.run(&[(0, 77), (88, 74)]);
+        receipts.record(terminal, segment, 500, 7).expect("record");
+        assert!(
+            receipts.current_is_recorded(),
+            "the last piece is the current item"
+        );
+        assert!(
+            receipts.record(terminal, segment, 600, 7).is_err(),
+            "a retry"
+        );
+        let pending: Vec<_> = journal
+            .lock()
+            .as_ref()
+            .expect("queue")
+            .pending
+            .iter()
+            .map(|r| (r.cursor, r.offset, r.len))
+            .collect();
+        assert_eq!(pending, [(0, 500, 77), (88, 500, 74)]);
+    }
+
+    #[test]
     fn discarded_receipts_give_the_bytes_of_their_output_and_are_not_written() {
         let root = tempfile::tempdir().expect("store");
         let path = root.path().join("receipts");
@@ -829,8 +903,17 @@ mod tests {
             ring.read_exact_at(&mut word, 0).expect("consumer");
             usize::from_ne_bytes(word)
         };
-        let (pos, item) = reader.next().expect("first");
-        assert_eq!((pos, item), (0, &b"one"[..]));
+        let (pos, len) = reader.next().expect("first");
+        assert_eq!((pos, reader.data(pos, len)), (0, &b"one"[..]));
+        // What follows, without reading on: the discarded record is no item to join.
+        assert_eq!(reader.peek(ByteRing::after(0, 3)), None);
+        assert_eq!(
+            reader.peek(32),
+            None,
+            "a position to pass over is none either"
+        );
+        assert_eq!(reader.peek(48), Some(5));
+        assert_eq!(reader.peek(64), None, "a busy record is not whole");
         assert_eq!(
             reader.next().map(|(pos, _)| pos),
             Some(0),
@@ -838,8 +921,8 @@ mod tests {
         );
         reader.consume(0, 3);
         // The discarded record and the skipped position are passed over.
-        let (pos, item) = reader.next().expect("third");
-        assert_eq!((pos, item), (48, &b"three"[..]));
+        let (pos, len) = reader.next().expect("third");
+        assert_eq!((pos, reader.data(pos, len)), (48, &b"three"[..]));
         reader.consume(48, 5);
         assert!(reader.next().is_none(), "a busy record stops the read");
         assert_eq!(consumer(), 0, "nothing acknowledged yet");
