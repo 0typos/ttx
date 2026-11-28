@@ -61,6 +61,11 @@ let openRuns = new Map();
 let recordingFilter = null;
 let recordingRequest = 0;
 let recordingRefreshAt = 0;
+// When the page, already signed in, asked for the cabinet before the first report came.
+let recordingsEarly = 0;
+// Ended sessions' casts, shared by their replays and outputs: see castText.
+const casts = new Map();
+const castRoom = 16 << 20;
 let historyPage = null;
 let searchRequest = 0;
 // One replay per watched session, keyed by recording. `replay` is the one in front.
@@ -1236,14 +1241,16 @@ function markRows() {
     const id = row.dataset.recording;
     // A live shell goes by its own key and by the daemon's copy of it.
     const within = set => inSet(set, id) || [...liveTerminals.values()].some(item => item.recording === id && inSet(set, item.managed));
-    if (within("peek")) row.setAttribute("aria-current", "true");
-    else row.removeAttribute("aria-current");
+    // Run on every report over every row: only what changed is written.
+    if (!within("peek")) row.removeAttribute("aria-current");
+    else if (row.getAttribute("aria-current") !== "true") row.setAttribute("aria-current", "true");
     const followed = within("follow");
     row.toggleAttribute("data-followed", followed);
     const add = row.nextElementSibling;
-    add.textContent = followed ? "−" : "+";
-    add.setAttribute("aria-label", `${followed ? "Stop following" : "Follow"} ${row.dataset.name}`);
-    add.title = followed ? "Stop following" : "Follow";
+    const [sign, tip] = followed ? ["−", "Stop following"] : ["+", "Follow"];
+    if (add.textContent !== sign) add.textContent = sign;
+    if (add.title !== tip) add.title = tip;
+    if (add.getAttribute("aria-label") !== `${tip} ${row.dataset.name}`) add.setAttribute("aria-label", `${tip} ${row.dataset.name}`);
   }
 }
 
@@ -1366,9 +1373,30 @@ function renderRecordings() {
   byId("recording-clear").hidden = !found;
   const list = byId("recordings");
   for (const item of rows) learnLabel(item.recording, found && !item.label ? undefined : item.label);
-  const signature = JSON.stringify([sessionSort, rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording))),
-    rows.map(item => openRuns.get(item.recording)?.commands ?? null)]);
-  if (list.dataset.snapshot === signature || naming?.isConnected) return markRows();
+  // A run still going says so, with the commands of it that have not ended: one with no word
+  // beside its name has finished.
+  const going = item => {
+    const run = openRuns.get(item.recording);
+    return run ? `Running${run.commands.length ? ` · ${[...new Set(run.commands)].join(", ")}` : ""}` : "";
+  };
+  const stateOf = item => found ? (activeRecording(item.recording) ? "Live" : isRun(item) ? going(item) : "Ended") : going(item);
+  // What a run is doing changes by the second: it is written into its row, not rebuilt with the list.
+  const showRuns = () => {
+    const byKey = new Map(rows.map(item => [item.recording, item]));
+    for (const button of [...list.querySelectorAll(".session-row"), ...byId("quiet").querySelectorAll(".session-row")]) {
+      const item = byKey.get(button.dataset.recording);
+      const status = item && button.querySelector(".session-row-state");
+      if (!status) continue;
+      const state = stateOf(item);
+      if (status.textContent !== state) status.textContent = state;
+      status.toggleAttribute("data-live", openRuns.has(item.recording));
+    }
+  };
+  const signature = JSON.stringify([sessionSort, rows, rows.map(item => labelOf(item.recording)), found && rows.map(item => Boolean(activeRecording(item.recording)))]);
+  if (list.dataset.snapshot === signature || naming?.isConnected) {
+    showRuns();
+    return markRows();
+  }
   list.dataset.snapshot = signature;
   // A session with no commands has nothing to list: those wait in a fold of their own.
   // A run with no commands has nothing at all to show, not even a replay: it is left out.
@@ -1377,12 +1405,6 @@ function renderRecordings() {
   label("quiet-count", quiet.length);
   const focused = document.activeElement;
   const hour = ms => new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  // A run still going says so, with the commands of it that have not ended: one with no word
-  // beside its name has finished.
-  const going = item => {
-    const run = openRuns.get(item.recording);
-    return run ? `Running${run.commands.length ? ` · ${[...new Set(run.commands)].join(", ")}` : ""}` : "";
-  };
   const row = item => {
     const made = rowFor(item);
     if (openRuns.has(item.recording)) made.querySelector(".session-row-state").setAttribute("data-live", "");
@@ -1391,8 +1413,8 @@ function renderRecordings() {
   const rowFor = item => found
     ? sessionRow(item.recording, labelOf(item.recording) ?? "",
       [count(item.commands, "matching command"), item.hits ? count(item.hits, "output match", "es") : null, item.sample].filter(Boolean).join(" · "),
-      activeRecording(item.recording) ? "Live" : isRun(item) ? going(item) : "Ended", false, false, undefined, ran(item.last_ms))
-    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", going(item), false, false, undefined, null, [
+      stateOf(item), false, false, undefined, ran(item.last_ms))
+    : sessionRow(item.recording, labelOf(item.recording) ?? item.launcher ?? "", "", stateOf(item), false, false, undefined, null, [
       [sessionKind(item)], [dated ? hour(item.created_ms) : ran(item.created_ms)],
       [item.ended_ms > item.created_ms ? span(item.ended_ms - item.created_ms) : "—", true],
       [item.commands == null ? "—" : String(item.commands), true],
@@ -1456,6 +1478,11 @@ function refocus(list, was) {
 async function refreshRecordings(force = false) {
   // Only the open drawer shows this list, and a search costs the daemon several queries.
   if (!key || (!force && (byId("drawer").inert || Date.now() < recordingRefreshAt))) return;
+  // The first report opens the drawer, which would ask again for what is already coming.
+  if (force && recordingFilter === null && Date.now() - recordingsEarly < 5000) {
+    recordingsEarly = 0;
+    return;
+  }
   const request = ++recordingRequest;
   recordingRefreshAt = Date.now() + 15000;
   const filter = recordingFilter;
@@ -1477,6 +1504,8 @@ async function refreshRecordings(force = false) {
     renderRecordings();
   } catch (error) {
     if (request !== recordingRequest) return;
+    // A failed early ask must not swallow the drawer's own.
+    recordingsEarly = 0;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     label("recording-status", error.message);
   }
@@ -1981,10 +2010,21 @@ function updateFollowing() {
 // One session at a time: the server answers only a few history requests at once.
 async function refreshTerminal() {
   for (const terminal of [...watched]) {
-    if (!watched.includes(terminal)) continue;
+    // One without a page is still being settled, which loads its commands once it knows its recording.
+    if (!watched.includes(terminal) || !terminal.page) continue;
     const managed = liveTerminals.get(terminal.id)?.managed;
     if (!managed || terminal.recording === managed) {
-      await terminal.page?.refresh();
+      // A session seen stopped for a minute or more, whose commands then came back unchanged, has
+      // them all: asking again on every report finds nothing new. The index takes a while to learn
+      // a command's end, so the minute runs from when this page saw it stop.
+      const going = activeRecording(terminal.recording) || activeRecording(terminal.id) || openRuns.has(terminal.recording);
+      terminal.stoppedAt = going ? null : terminal.stoppedAt ?? Date.now();
+      const stopped = !going && Date.now() - terminal.stoppedAt > 60000;
+      if (terminal.settled && stopped) continue;
+      const before = JSON.stringify(terminal.page.rows());
+      // Only an answer that arrived counts: a failed or skipped ask settles nothing.
+      const answered = await terminal.page.refresh();
+      terminal.settled = stopped && answered === true && JSON.stringify(terminal.page.rows()) === before;
     } else if (watched.some(other => other.recording === managed)) {
       dropTwin(terminal);
     } else {
@@ -2044,6 +2084,7 @@ function commandPage(list, status, older, filter, follow = false, render = (rows
       page.note = reset ? "New activity moved the first page. Load older commands to review earlier entries." : "";
       if (status) label(status, page.note || (rows.length ? "" : next ? "No retained commands on this page." : "No indexed commands found."));
       render(rows, changed);
+      return true;
     } catch (error) {
       if (!current()) return;
       page.note = error.message;
@@ -2545,8 +2586,11 @@ function showFacts(panel) {
 
 // Stream a cast and keep its output events between the bounds `range` derives from the header.
 // Output before `counted` is only lead-in for finding a command, so just its tail is kept.
-async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity]) {
-  const response = await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store" });
+// With `recording`, the session's cast is read from the copy its replay keeps, when it has one.
+async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], recording = null) {
+  // A cast already here whole is read from memory; otherwise the read stops at the range's end.
+  const kept = recording && castFinal(recording) && casts.get(replayPath(recording));
+  const response = kept ? new Response(kept.text) : await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store" });
   if (!response.ok) {
     throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
   }
@@ -2691,7 +2735,7 @@ async function loadFullOutput(panel) {
           base = header.timestamp;
           const start = item.started_ms / 1000 - base;
           return [start - 60, start + .05, Infinity];
-        });
+        }, item.recording);
         if (base) panel.prompt = markedPrompt(lead.events, item.command, item.started_ms / 1000 - base);
       } catch {}
     }
@@ -2702,7 +2746,7 @@ async function loadFullOutput(panel) {
         base = header.timestamp;
         const start = item.started_ms / 1000 - base;
         return [start - 60, item.ended_ms / 1000 - base + .05, start - clockLate];
-      });
+      }, item.recording);
       if (!base) throw new Error("the recording has no start time");
       const slice = commandSlice(found.events, item.command, item.started_ms / 1000 - base, item.ended_ms / 1000 - base);
       found.raw = slice.raw;
@@ -2852,7 +2896,8 @@ function lock(message = "") {
   historyPage = null;
   searchRequest++;
   recordingRequest++;
-  recordingRefreshAt = 0;
+  recordingRefreshAt = recordingsEarly = 0;
+  casts.clear();
   recordingFilter = null;
   recordingRows = [];
   byId("recording-search").reset();
@@ -2957,6 +3002,42 @@ function connect() {
 
 function replayPath(recording) {
   return `/api/replay/${recording.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+// An ended session's cast no longer changes, so once one has arrived whole its replay and its
+// commands' outputs share it, kept through a change of view. Only a session the listing has seen
+// ended for half a minute counts: a managed session's own copy lags its terminal by seconds, and
+// a shell's managed recording is learnt late. Anything else is fetched afresh, as before.
+function castFinal(recording, now = Date.now()) {
+  const ended = recordingRows.find(row => row.recording === recording)?.ended_ms;
+  return ended != null && now - ended > 30000 && !activeRecording(recording) && !openRuns.has(recording)
+    && ![...sets.peek, ...sets.follow].some(terminal => terminal.recording === recording && liveTerminals.has(terminal.id));
+}
+
+async function castText(recording, signal) {
+  const path = replayPath(recording);
+  const kept = casts.get(path);
+  casts.delete(path);
+  if (kept && castFinal(recording)) {
+    casts.set(path, kept);
+    return kept;
+  }
+  const asked = key;
+  const response = await fetch(path, { headers: { "X-Ttx-Access": key }, signal, cache: "no-store" });
+  if (!response.ok) throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
+  const cast = { text: await response.text(), date: Date.parse(response.headers.get("Date")) };
+  // Kept by the server's clock, which stamped the end: a viewer's fast clock would keep a lagging copy.
+  if (asked !== key || !castFinal(recording, cast.date)) return cast;
+  casts.set(path, cast);
+  // The least recently wanted go first once the kept casts pass their room.
+  let total = 0;
+  for (const { text } of casts.values()) total += text.length;
+  for (const [name, { text }] of casts) {
+    if (total <= castRoom || name === path) break;
+    casts.delete(name);
+    total -= text.length;
+  }
+  return cast;
 }
 
 // Move the docked replay to a wall-clock moment, loading the session's cast when it is missing or older.
@@ -3064,6 +3145,30 @@ function haltReplay(state) {
   state.box.replaceChildren();
 }
 
+// The player and its styles come with the first replay, not with the page: most views never
+// play one. Its styles go ahead of the dashboard's, which override them.
+let playerLoad = null;
+function loadPlayer() {
+  if (playerLoad) return playerLoad;
+  const load = element => new Promise((resolve, reject) => {
+    element.onload = resolve;
+    element.onerror = () => reject(new Error("The replay player could not be loaded."));
+  });
+  const css = Object.assign(document.createElement("link"), { rel: "stylesheet", href: "/player.css" });
+  const js = Object.assign(document.createElement("script"), { src: "/player.js" });
+  document.querySelector('link[href="/dashboard.css"]').before(css);
+  document.head.append(js);
+  playerLoad = Promise.all([load(css), load(js)]).catch(error => {
+    css.remove();
+    js.remove();
+    playerLoad = null;
+    throw error;
+  });
+  // Whoever awaits it hears of a failure; one that gave up first does not leave it unhandled.
+  playerLoad.catch(() => {});
+  return playerLoad;
+}
+
 function loadReplay(recording, at, play, row) {
   const { box, tab } = replayShell(recording);
   haltReplay(replays.get(recording));
@@ -3077,17 +3182,15 @@ function loadReplay(recording, at, play, row) {
 async function fillReplay(current) {
   const { recording, box } = current;
   try {
-    const response = await fetch(replayPath(recording), {
-      headers: { "X-Ttx-Access": key }, signal: current.abort.signal, cache: "no-store",
+    const player = loadPlayer();
+    const cast = await castText(recording, current.abort.signal).catch(error => {
+      throw !error.status ? error : new Error(error.status === 429 ? "Another replay is still loading. Use Play from start to retry."
+        : `${error.message} · Large recordings can be streamed with ttx store export.`);
     });
-    if (!response.ok) {
-      throw new Error(response.status === 429 ? "Another replay is still loading. Use Play from start to retry."
-        : `${await response.text() || `HTTP ${response.status}`} · Large recordings can be streamed with ttx store export.`);
-    }
-    // Command times come from the server, so staleness is judged on its clock.
-    current.fetched = Date.parse(response.headers.get("Date")) || current.fetched;
-    const lines = (await response.text()).split(/(?<=\n)/);
     if (replays.get(recording) !== current) return;
+    // Command times come from the server, so staleness is judged on its clock.
+    current.fetched = cast.date || current.fetched;
+    const lines = cast.text.split(/(?<=\n)/);
     const header = JSON.parse(lines[0]);
     current.base = header.timestamp;
     current.env = header.env ?? lateEnvironment(lines);
@@ -3121,6 +3224,8 @@ async function fillReplay(current) {
       if (!claimed.has(time)) marks.push([time, "command", null]);
     }
     marks.sort((a, b) => a[0] - b[0]);
+    await player;
+    if (replays.get(recording) !== current) return;
     current.player = AsciinemaPlayer.create({ data: new Response(new Blob(lines)) }, box, {
       controls: true, fit: false, terminalFontSize: "1em", terminalFontFamily: termFont(), idleTimeLimit: idle, markers: marks.map(([time, name]) => [time, name]),
     });
@@ -3212,6 +3317,7 @@ function showLive(recording) {
   });
   current.ready = (async () => {
     try {
+      const player = loadPlayer();
       // The daemon writes a recording out every second: wait for what preceded the stream.
       await subscribed;
       await new Promise(resolve => setTimeout(resolve, 1200));
@@ -3233,6 +3339,8 @@ function showLive(recording) {
         if (kind === "o") past += data;
         else if (kind === "r") [cols, rows] = data.split("x").map(Number);
       }
+      await player;
+      if (replays.get(recording) !== current) return;
       current.player = AsciinemaPlayer.create(({ dispatch }) => ({
         init() {
           // What the socket already delivered may also be at the end of the retained part.
@@ -3941,6 +4049,7 @@ byId("delete-form").addEventListener("submit", async event => {
       body: JSON.stringify({ id, confirm: typed }),
     });
     closeSession(terminal);
+    casts.clear();
     label("delete-status", removed?.length ? `Deleted ${removed.join(", ")}.` : "Already deleted.");
     byId("sessions").dataset.snapshot = "";
     refreshRecordings(true);
@@ -4082,7 +4191,17 @@ window.addEventListener("pageshow", (event) => { if (event.persisted) connect();
 // The header wraps on narrow screens, and the session view and scroll offsets are sized from it.
 new ResizeObserver(([entry]) => document.documentElement.style.setProperty("--header-offset", `${entry.target.offsetHeight}px`))
   .observe(document.querySelector(".app-header"));
-if (key) connect();
+if (key) {
+  connect();
+  // The cabinet's listing is the slowest part of the first view: it is asked for with the stream,
+  // not after its first report.
+  let folded = false;
+  try { folded = localStorage.getItem("ttx-drawer") === "0"; } catch {}
+  if (!folded) {
+    refreshRecordings(true);
+    recordingsEarly = Date.now();
+  }
+}
 else {
   offerKey();
   if (linkedCode) {
