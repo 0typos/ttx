@@ -534,12 +534,14 @@ fn add_stat(index: u32, value: u64) {
 /// writev(2) or pwritev2(2) the current task is in, from its saved registers, when that
 /// descriptor is open on `tty`. Else [`FD_UNKNOWN`]: kernel echo, io_uring, a 32-bit or x32
 /// caller, or registers that name a call made for another file (an io_uring worker inherits
-/// its maker's; work run at a call's exit sees that call's). One gap is left: io_uring work run
-/// at the exit of a write to the same tty through another descriptor is given that one.
+/// its maker's; work run at a call's exit sees that call's). Two gaps are left, each needing
+/// io_uring work run at a write's exit, or a console redirect: a write to the same tty through
+/// another descriptor is given that one, and so is a descriptor closed and opened again on a
+/// file that reuses the cached one's address.
 ///
 /// Read only where a pty is written. It was once stashed at every write's entry, which put a
-/// hash insert and delete on every write on the system. Found once a call (see
-/// [`OutputWrite::fd`]).
+/// hash insert and delete on every write on the system. Kept while the descriptor leads to the
+/// file it was found through (see [`OutputWrite::fd`]).
 #[inline(always)]
 fn syscall_fd(tty: *const u8) -> u32 {
     const PF_IO_WORKER: u32 = 0x10;
