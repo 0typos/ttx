@@ -3,6 +3,8 @@
 
 // The helper uses only the server and an empty model; the rest of the
 // live module is dead code here by design.
+#[path = "../addr_map.rs"]
+mod addr_map;
 #[allow(dead_code)]
 #[path = "../delete.rs"]
 mod delete;

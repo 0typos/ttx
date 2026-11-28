@@ -31,6 +31,15 @@ pub fn encode(frame: &v1::Frame) -> Vec<u8> {
     frame.encode_to_vec()
 }
 
+/// [`encode`] into `buf`, replacing what it held: a buffer kept across frames is not allocated
+/// again for each.
+pub fn encode_into(frame: &v1::Frame, buf: &mut Vec<u8>) {
+    buf.clear();
+    frame
+        .encode(buf)
+        .expect("invariant: a Vec grows to hold any frame");
+}
+
 pub fn decode(payload: &[u8]) -> Result<v1::Frame, FrameError> {
     Ok(v1::Frame::decode(payload)?)
 }

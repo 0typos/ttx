@@ -10,6 +10,7 @@
 //! unloads the old set, and attaches its own. Stops on SIGINT or SIGTERM
 //! after flushing every open segment; the pins stay.
 
+mod addr_map;
 mod config;
 mod delete;
 mod grants;
@@ -1364,6 +1365,7 @@ fn drain(
     // A release that preceded a byte no newer than this cutoff has already
     // reserved a metadata record or incremented the loss counter.
     let frontier = monotonic_ns();
+    store.begin_pass();
     account_meta_loss(cap, store, &mut live, totals, meta_drops, untracked)?;
     store.args_lost([
         cap.stat(STAT_ARGS_DROP).context("read args drop counter")?,

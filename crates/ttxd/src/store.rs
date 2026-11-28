@@ -98,6 +98,14 @@ impl Segment {
         })
     }
 
+    /// Append a frame already encoded, dated `time`.
+    fn append_encoded(&mut self, time: v1::Time, payload: &[u8]) -> io::Result<()> {
+        injected()?;
+        self.inner.append(Some(time.unix_ns / 1_000_000), payload)?;
+        self.last = Some(time);
+        Ok(())
+    }
+
     fn append(&mut self, frame: &v1::Frame) -> io::Result<()> {
         injected()?;
         let key = frame.time.map(|t| t.unix_ns / 1_000_000);
@@ -122,6 +130,15 @@ struct Duplicates {
     map: u32,
     receipts: Vec<receipts::Receipt>,
     positions: Vec<u64>,
+}
+
+/// One output frame's storage, kept across events (see [`Store::bytes_from`]).
+#[derive(Default)]
+struct OutputScratch {
+    output: v1::Output,
+    encoded: Vec<u8>,
+    /// The kernel's name its writer's name was decoded from.
+    comm: [u8; 16],
 }
 
 struct Terminal {
@@ -170,9 +187,14 @@ pub struct Store {
     args_lost: Option<[u64; 3]>,
     /// The kernel's count, as last read, of output records its ring had no room for.
     out_lost: Option<u64>,
-    terminals: HashMap<u64, Terminal>,
+    terminals: crate::addr_map::AddrMap<Terminal>,
     observed: HashMap<Id, crate::observed::Fanout>,
     observed_drops: (u64, u64),
+    /// The output frame written last, its writer's name, bytes and encoding kept for the next:
+    /// rewritten in place, not allocated for each.
+    scratch: OutputScratch,
+    /// When the current drain pass began: what a terminal is last seen at.
+    pass_began: Instant,
     /// Live tty objects with no open segment: bound before this daemon
     /// started, or closed for idleness.
     known: HashMap<u64, Known>,
@@ -323,7 +345,7 @@ impl Store {
             boot_id,
             clock,
             host,
-            terminals: HashMap::new(),
+            terminals: Default::default(),
             pending_gap: None,
             private: HashSet::new(),
             spans: HashMap::new(),
@@ -335,6 +357,8 @@ impl Store {
             open_ids: Default::default(),
             observed: HashMap::new(),
             observed_drops: (0, 0),
+            scratch: OutputScratch::default(),
+            pass_began: Instant::now(),
             outage: None,
             interrupted: HashSet::new(),
             receipts: None,
@@ -603,6 +627,11 @@ impl Store {
         Ok(())
     }
 
+    /// A drain pass begins: the moment terminals written in it are seen at.
+    pub fn begin_pass(&mut self) {
+        self.pass_began = Instant::now();
+    }
+
     /// The receipts' queue, for [`Receipts::start`].
     pub fn journal(&self) -> &receipts::Journal {
         &self.journal
@@ -802,38 +831,49 @@ impl Store {
             return Ok(Some(id));
         }
 
-        let writer = Some(v1::Writer {
-            pid: h.pid,
-            tgid: h.tgid,
-            fd: h.fd,
-            comm: comm(&h.comm),
-        });
-        let body = if h.subtype == PTY_TYPE_SLAVE {
-            Body::Output(v1::Output {
-                writer,
-                data: data.to_vec(),
-                seq: u32::from(h.seq),
-                total: h.total,
-            })
+        if h.subtype == PTY_TYPE_SLAVE {
+            // The scratch frame's buffers keep their room from one event to the next.
+            let mut output = std::mem::take(&mut self.scratch.output);
+            let writer = output.writer.get_or_insert_with(v1::Writer::default);
+            (writer.pid, writer.tgid, writer.fd) = (h.pid, h.tgid, h.fd);
+            if self.scratch.comm != h.comm || writer.comm.is_empty() {
+                set_comm(&mut writer.comm, &h.comm);
+                self.scratch.comm = h.comm;
+            }
+            output.data.clear();
+            output.data.extend_from_slice(data);
+            (output.seq, output.total) = (u32::from(h.seq), h.total);
+            let mut frame = v1::Frame {
+                time: Some(time),
+                body: Some(Body::Output(output)),
+            };
+            ttx_frame::encode_into(&frame, &mut self.scratch.encoded);
+            if let Some(Body::Output(output)) = frame.body.take() {
+                self.scratch.output = output;
+            }
+            let encoded = &self.scratch.encoded;
+            if let Some(receipts) = self.receipts.as_mut() {
+                injected()?;
+                terminal.segment.inner.append_with(
+                    Some(time.unix_ns / 1_000_000),
+                    encoded,
+                    |segment, offset| receipts.record(id, segment, offset, data.len()),
+                )?;
+                terminal.segment.last = Some(time);
+            } else {
+                terminal.segment.append_encoded(time, encoded)?;
+            }
         } else {
-            Body::Input(input(h, data, writer, withheld))
-        };
-        let frame = v1::Frame {
-            time: Some(time),
-            body: Some(body),
-        };
-        if h.subtype == PTY_TYPE_SLAVE
-            && let Some(receipts) = self.receipts.as_mut()
-        {
-            injected()?;
-            terminal.segment.inner.append_with(
-                Some(time.unix_ns / 1_000_000),
-                &ttx_frame::encode(&frame),
-                |segment, offset| receipts.record(id, segment, offset, data.len()),
-            )?;
-            terminal.segment.last = Some(time);
-        } else {
-            terminal.segment.append(&frame)?;
+            let writer = Some(v1::Writer {
+                pid: h.pid,
+                tgid: h.tgid,
+                fd: h.fd,
+                comm: comm(&h.comm),
+            });
+            terminal.segment.append(&v1::Frame {
+                time: Some(time),
+                body: Some(Body::Input(input(h, data, writer, withheld))),
+            })?;
         }
         w.frames += 1;
         if h.subtype == PTY_TYPE_SLAVE
@@ -1710,9 +1750,10 @@ impl Store {
             }
             self.terminals.remove(&h.tty_ptr);
         }
+        let seen = self.pass_began;
         match self.terminals.entry(h.tty_ptr) {
             Entry::Occupied(entry) => {
-                entry.into_mut().last_seen = Instant::now();
+                entry.into_mut().last_seen = seen;
                 Ok(())
             }
             Entry::Vacant(entry) => {
@@ -2080,8 +2121,16 @@ fn recovery_gap(now: v1::Time, last: Option<v1::Time>, dropped: u64, reason: &st
 }
 
 fn comm(raw: &[u8; 16]) -> String {
+    let mut name = String::new();
+    set_comm(&mut name, raw);
+    name
+}
+
+/// [`comm`], into `name`: its room is kept.
+fn set_comm(name: &mut String, raw: &[u8; 16]) {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(16);
-    String::from_utf8_lossy(&raw[..end]).into_owned()
+    name.clear();
+    name.push_str(&String::from_utf8_lossy(&raw[..end]));
 }
 
 /// The pts process `tgid` has as its terminal, from `/proc/<tgid>/stat` (pty slaves are
@@ -2697,6 +2746,47 @@ mod tests {
             .take_byte_ring(ring_file.as_raw_fd(), page as u32, 7)
             .expect("its ring");
         assert_eq!(ring.next().map(|(pos, _)| pos), Some(16));
+    }
+
+    #[test]
+    fn each_output_frame_carries_only_its_own_writer_and_bytes() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let mut w = Written::default();
+        let first = header(0xabc, 3, PTY_TYPE_SLAVE, 1, 11);
+        store.bytes(&first, b"long output", &mut w).expect("first");
+        let mut second = header(0xabc, 3, PTY_TYPE_SLAVE, 2, 2);
+        (second.pid, second.fd, second.seq) = (11, 2, 1);
+        second.comm = *b"sh\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        store.bytes(&second, b"ok", &mut w).expect("second");
+        store.sync().expect("sync");
+        let outputs: Vec<_> = all_frames(&terminal_dirs(root.path())[0])
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Output(output)) => Some(output),
+                _ => None,
+            })
+            .collect();
+        let seen: Vec<_> = outputs
+            .iter()
+            .map(|o| {
+                let writer = o.writer.as_ref().expect("writer");
+                (
+                    o.data.as_slice(),
+                    writer.comm.as_str(),
+                    writer.pid,
+                    writer.fd,
+                    o.seq,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (&b"long output"[..], "cat", 10, 1, 0),
+                (&b"ok"[..], "sh", 11, 2, 1)
+            ]
+        );
     }
 
     #[test]

@@ -243,7 +243,10 @@ impl Queue {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let bytes: Vec<u8> = self.pending.iter().flat_map(|r| r.encode()).collect();
+        let mut bytes = Vec::with_capacity(self.pending.len() * RECORD);
+        for receipt in &self.pending {
+            bytes.extend_from_slice(&receipt.encode());
+        }
         let mut written = 0;
         let result = loop {
             if written == bytes.len() {

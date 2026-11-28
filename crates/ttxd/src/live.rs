@@ -79,7 +79,7 @@ pub struct Live {
     /// Bytes and process evidence no newer than this cannot be joined safely.
     pub uncertain_through: u64,
     processes: HashMap<u32, Process>,
-    terminals: HashMap<u64, Terminal>,
+    terminals: crate::addr_map::AddrMap<Terminal>,
     relay_commands: Vec<String>,
     /// tty objects released since the daemon last asked.
     released: Vec<u64>,
@@ -101,7 +101,7 @@ impl Live {
             held: std::collections::VecDeque::new(),
             uncertain_through: 0,
             processes: HashMap::new(),
-            terminals: HashMap::new(),
+            terminals: Default::default(),
             relay_commands,
             released: Vec::new(),
             wrote: HashMap::new(),
