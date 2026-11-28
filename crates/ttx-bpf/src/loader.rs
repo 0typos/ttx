@@ -256,8 +256,8 @@ const SETTINGS_MAP: &str = "SETTINGS";
 /// terminal, at every level, and sends nothing below [`Level::Ptys`]. Loaded again, a program
 /// finds its maps by the descriptors fixed when the object was loaded: every map these use
 /// must stay open in the object or in [`Capture`] (the rings, the counters, the level, the
-/// dark and untracked sets), which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need
-/// not.
+/// dark and untracked sets, the followed commands' `CMD_OF`, `OUT_BUDGET` and `OUT_LIVE`),
+/// which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need not.
 const RECORDING: [&str; 5] = [
     "on_exit",
     "on_ksys_write_ret",

@@ -524,10 +524,17 @@ static SPLICE_AT: HashMap<u64, [u32; 2]> = HashMap::with_max_entries(4096, 0);
 const SPLICE_BUFS: u32 = 16;
 
 /// Each live destination's budget, by (cid, slot). RCU keeps a value that
-/// a probe has looked up alive until that probe returns.
+/// a probe has looked up alive until that probe returns. Entered and removed only through
+/// [`add_budget`] and [`drop_budget`], which keep [`OUT_LIVE`], and reached only through a
+/// [`CMD_OF`] entry.
 #[map]
 static OUT_BUDGET: HashMap<[u64; 2], OutBudget> =
     HashMap::with_max_entries(16384, BPF_F_NO_PREALLOC);
+/// How many budgets [`OUT_BUDGET`] holds. While none, no write is a followed command's,
+/// whatever [`CMD_OF`] still holds, and the write hooks return before looking. Not pinned: it
+/// lives and ends with the budgets it counts.
+#[map]
+static OUT_LIVE: Array<u64> = Array::with_max_entries(1, 0);
 /// A single exit witness per group on kernels without the tracepoint's group-dead flag.
 #[map]
 static EXITED_GROUPS: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
@@ -724,8 +731,8 @@ struct Out {
 #[inline(always)]
 fn followed(fd: u32, ret: u64) -> Option<Out> {
     // Below `ptys` nothing is followed (programs taken over cannot be detached); between it
-    // and `pipes`, what was followed already is, to its end.
-    if level() < LEVEL_PTYS {
+    // and `pipes`, what was followed already is, to its end. With no budget live, nothing is.
+    if none_followed() || level() < LEVEL_PTYS {
         return None;
     }
     let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
@@ -806,6 +813,50 @@ fn followed_file(tgid: u32, cmd: &OutCmd, file: u64, ret: u64) -> Option<Out> {
         offset,
         n,
     })
+}
+
+/// No destination has a budget: no write is followed output. A missing slot reads as followed.
+#[inline(always)]
+fn none_followed() -> bool {
+    // SAFETY: the preallocated slot lives as long as the map.
+    OUT_LIVE
+        .get_ptr(0)
+        .is_some_and(|live| unsafe { read_volatile(live) } == 0)
+}
+
+/// Give a destination its budget, counted live first: a write that can find the budget, through
+/// the [`CMD_OF`] entry published after, finds the count above 0. A key already there (two
+/// commands started in the same nanosecond) is refused, so each budget is counted once.
+#[inline(always)]
+fn add_budget(key: &[u64; 2], budget: &OutBudget) -> bool {
+    let Some(live) = OUT_LIVE.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: the preallocated slot lives as long as the map.
+    unsafe { fetch_add(live, 1) };
+    if OUT_BUDGET
+        .insert(key, budget, u64::from(BPF_NOEXIST))
+        .is_ok()
+    {
+        return true;
+    }
+    // SAFETY: as above; adding all ones takes the one back.
+    unsafe { fetch_add(live, u64::MAX) };
+    false
+}
+
+/// Take a destination's budget away, and its count with it. False if it was gone already (an
+/// exit and a reap racing to end the command).
+#[inline(always)]
+fn drop_budget(key: &[u64; 2]) -> bool {
+    if OUT_BUDGET.remove(key).is_err() {
+        return false;
+    }
+    if let Some(live) = OUT_LIVE.get_ptr_mut(0) {
+        // SAFETY: the preallocated slot lives as long as the map.
+        unsafe { fetch_add(live, u64::MAX) };
+    }
+    true
 }
 
 /// Atomically reserve bytes on a live, aligned map value and return the old position.
@@ -997,7 +1048,7 @@ pub fn on_vfs_splice_read(ctx: FExitContext) -> u32 {
 
 #[inline(always)]
 fn splice_read_entry(pipe: *const u8) -> u32 {
-    if level() < LEVEL_PTYS {
+    if none_followed() || level() < LEVEL_PTYS {
         return 0;
     }
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -1103,7 +1154,7 @@ fn send_spliced(out: &Out, pipe: *const u8, from: u32) {
 /// flight writes, for [`on_splice_read`], when its task is a recorded command's.
 #[inline(always)]
 fn splice_to(out: u64) {
-    if level() < LEVEL_PTYS {
+    if none_followed() || level() < LEVEL_PTYS {
         return;
     }
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -1167,8 +1218,8 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2]) {
         seen: zero,
         sent: zero,
     };
-    let ok_out = out.0 != 0 && OUT_BUDGET.insert(&[cid, 0], &budget, 0).is_ok();
-    let ok_err = err.0 != 0 && OUT_BUDGET.insert(&[cid, 1], &budget, 0).is_ok();
+    let ok_out = out.0 != 0 && add_budget(&[cid, 0], &budget);
+    let ok_err = err.0 != 0 && add_budget(&[cid, 1], &budget);
     // Counted once a command, whichever of the inserts failed.
     let mut unfollowed = (out.0 != 0 && !ok_out) || (err.0 != 0 && !ok_err);
     let cmd = OutCmd {
@@ -1183,10 +1234,10 @@ fn follow(tgid: u32, cid: u64, stdio: &[u64; 2]) {
     };
     if (ok_out || ok_err) && CMD_OF.insert(&tgid, &cmd, 0).is_err() {
         if ok_out {
-            let _ = OUT_BUDGET.remove(&[cid, 0]);
+            drop_budget(&[cid, 0]);
         }
         if ok_err {
-            let _ = OUT_BUDGET.remove(&[cid, 1]);
+            drop_budget(&[cid, 1]);
         }
         unfollowed = true;
     }
@@ -1214,7 +1265,7 @@ fn end_out(tgid: u32, flags: u8) {
         let Some(budget) = OUT_BUDGET.get_ptr_mut(&key) else {
             continue;
         };
-        if OUT_BUDGET.remove(&key).is_err() || level() < LEVEL_PTYS {
+        if !drop_budget(&key) || level() < LEVEL_PTYS {
             continue;
         }
         // SAFETY: the non-preallocated map value lives for this probe.

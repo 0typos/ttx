@@ -106,6 +106,16 @@ static void stats(void) {
                 put(name, sum, 0, 0);
             }
         }
+        // The live followed-output budgets: a level, printed as it stands, not as a change.
+        if (strcmp(info.name, "OUT_LIVE") == 0 && info.type == BPF_MAP_TYPE_ARRAY) {
+            uint32_t key = 0;
+            uint64_t live = 0;
+            memset(&attr, 0, sizeof attr);
+            attr.map_fd = fd;
+            attr.key = (uint64_t)(uintptr_t)&key;
+            attr.value = (uint64_t)(uintptr_t)&live;
+            if (!bpf(BPF_MAP_LOOKUP_ELEM, &attr)) put("live:out", live, 0, 0);
+        }
         close(fd);
     }
     free(values);
@@ -202,6 +212,8 @@ int main(int argc, char **argv) {
                    k + 5, a, b / a, b / 1e6, c);
         else if (strncmp(k, "stat:", 5) == 0 && a)
             printf("TTX-BENCH %s %s +%lu\n", label, k, a);
+        else if (strncmp(k, "live:", 5) == 0)
+            printf("TTX-BENCH %s out_live %lu\n", label, now[i].a);
         else if (strncmp(k, "irq:", 4) == 0)
             printf("TTX-BENCH %s irq_work_interrupts +%lu\n", label, a);
         else if (strncmp(k, "thr:", 4) == 0) {
