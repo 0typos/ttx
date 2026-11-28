@@ -439,6 +439,10 @@ struct OutputWrite {
     fd_file: u64,
     fd: u32,
     fd_live: u32,
+    /// When `meta` was last read whole, and the written side's driver then: see
+    /// [`reuse_snapshot`].
+    snap_ns: u64,
+    driver: u64,
 }
 
 /// Each task's output write in flight. Its own storage: a write takes no shared lock and
@@ -572,7 +576,7 @@ fn add_stat(index: u32, value: u64) {
 /// hash insert and delete on every write on the system. Kept while the descriptor leads to the
 /// file it was found through (see [`OutputWrite::fd`]).
 #[inline(always)]
-fn syscall_fd(tty: *const u8) -> u32 {
+fn syscall_fd(tty: *const u8, slot: *mut OutputWrite) -> u32 {
     const PF_IO_WORKER: u32 = 0x10;
     const PF_KTHREAD: u32 = 0x0020_0000;
     let nr_at = off(&OFF_REGS_NR);
@@ -598,7 +602,8 @@ fn syscall_fd(tty: *const u8) -> u32 {
         return FD_UNKNOWN;
     }
     let file: u64 = kread(kptr(fdt, &OFF_FDT_FD), fd as usize * 8, 0u64);
-    let slot = unsafe { OUTPUT_WRITE.current(true).as_mut() };
+    // SAFETY: the task's storage, or null; no other reference to it is live here.
+    let slot = unsafe { slot.as_mut() };
     // The same descriptor, still to the same open file, of the same tty: the rest of the walk
     // would find what it found. Only a task's own storage is found here, so an io_uring
     // worker's or a kernel thread's was never filled.
@@ -1337,14 +1342,16 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
     let total: u64 = ctx.arg(2);
-    if total != 0 && reuse_snapshot(tty, buf, total) {
+    // The task's storage, looked up once for the write.
+    let slot = OUTPUT_WRITE.current(true);
+    if total != 0 && reuse_snapshot(tty, buf, total, slot) {
         return 0;
     }
     let side = pty(tty);
     let pid_tgid = bpf_get_current_pid_tgid();
     let output = side.subtype == PTY_TYPE_SLAVE;
-    let Some(meta) = write_meta(tty, total, side, pid_tgid) else {
-        if output && let Some(slot) = unsafe { OUTPUT_WRITE.current(false).as_mut() } {
+    let Some(meta) = write_meta(tty, total, side, pid_tgid, slot) else {
+        if output && let Some(slot) = unsafe { slot.as_mut() } {
             slot.live = 0;
         }
         return 0;
@@ -1352,11 +1359,13 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     match meta.subtype {
         // Snapshot the input modes before these keys wake the reader.
         PTY_TYPE_MASTER => capture_write(meta, buf, total),
-        PTY_TYPE_SLAVE => match unsafe { OUTPUT_WRITE.current(true).as_mut() } {
+        PTY_TYPE_SLAVE => match unsafe { slot.as_mut() } {
             Some(slot) => {
                 slot.meta = meta;
                 slot.tty = tty as u64;
                 slot.buf = buf as u64;
+                slot.snap_ns = meta.ts_ns;
+                slot.driver = kptr(tty, &OFF_TTY_DRIVER) as u64;
                 slot.live = 1;
             }
             None => stat(STAT_BYTE_DROP),
@@ -1369,32 +1378,43 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
 /// How recent a task's last output write must be for the next to take its snapshot.
 const SNAPSHOT_NS: u64 = 1_000_000;
 
-/// The second piece of a line (its line end, a tab) written by the task that just wrote the
-/// first to the same tty: it takes that write's snapshot (the pair's sides, the index, the
-/// window size and line flags) with a new time and its own descriptor, instead of reading
+/// The second piece of a line (its line end, a tab) written by the thread that just wrote the
+/// first to the same slave: it takes the snapshot last read whole (the pair's sides, the index,
+/// the window size and line flags) with a new time and its own descriptor, instead of reading
 /// them again. Whether its bytes are kept is still the exit's decision, made against the
-/// untracked set and the private processes for every piece. A resize or `stty` landing between
-/// the two pieces of one line shows from the next. True if it was taken.
+/// untracked set and the private processes for every piece. The snapshot is read whole again
+/// once it is [`SNAPSHOT_NS`] old, however often the thread writes: a resize or an `stty` (echo
+/// off at a password prompt) shows within that. The same address, index and driver (a slave's
+/// is not its master's) is the same side of a terminal. True if it was taken.
 #[inline(always)]
-fn reuse_snapshot(tty: *const u8, buf: *const u8, total: u64) -> bool {
-    let Some(slot) = (unsafe { OUTPUT_WRITE.current(false).as_mut() }) else {
-        return false;
-    };
+fn reuse_snapshot(tty: *const u8, buf: *const u8, total: u64, slot: *mut OutputWrite) -> bool {
     let now = unsafe { bpf_ktime_get_ns() };
-    if slot.live != 0
-        || slot.tty != tty as u64
-        || slot.meta.subtype != PTY_TYPE_SLAVE
-        || now.wrapping_sub(slot.meta.ts_ns) >= SNAPSHOT_NS
-        || kread(tty, off(&OFF_TTY_INDEX), -1i32) != slot.meta.tty_index
     {
-        return false;
+        // SAFETY: the task's storage, or null; this shared view ends before it is written.
+        let Some(last) = (unsafe { slot.as_ref() }) else {
+            return false;
+        };
+        if last.live != 0
+            || last.tty != tty as u64
+            || last.meta.subtype != PTY_TYPE_SLAVE
+            || now.wrapping_sub(last.snap_ns) >= SNAPSHOT_NS
+            || last.meta.pid_tgid != bpf_get_current_pid_tgid()
+            || kptr(tty, &OFF_TTY_DRIVER) as u64 != last.driver
+            || kread(tty, off(&OFF_TTY_INDEX), -1i32) != last.meta.tty_index
+        {
+            return false;
+        }
     }
-    let fd = syscall_fd(tty);
+    let fd = syscall_fd(tty, slot);
     stat(if fd == FD_UNKNOWN {
         STAT_FD_MISS
     } else {
         STAT_FD_HIT
     });
+    // SAFETY: as above; no other reference to it is live.
+    let Some(slot) = (unsafe { slot.as_mut() }) else {
+        return false;
+    };
     slot.meta.ts_ns = now;
     slot.meta.fd = fd;
     slot.meta.total = total.min(u64::from(u32::MAX)) as u32;
@@ -1416,21 +1436,29 @@ pub fn on_pty_output(ctx: FExitContext) -> u32 {
     }
     slot.live = 0;
     let mut meta = slot.meta;
-    if accepted > 0
-        && level() >= LEVEL_PTYS
-        && UNTRACKED.get_ptr(&meta.tty_ptr).is_none()
-        && !private_task((meta.pid_tgid >> 32) as u32)
-    {
-        // Short writes can be retried. Record only what reached the master.
-        let accepted = (accepted as u64).min(ctx.arg(2));
-        meta.total = accepted.min(u64::from(u32::MAX)) as u32;
-        capture_write(meta, buf, accepted);
+    if accepted <= 0 || level() < LEVEL_PTYS {
+        return 0;
     }
+    if UNTRACKED.get_ptr(&meta.tty_ptr).is_some() || private_task((meta.pid_tgid >> 32) as u32) {
+        // Untracked or made private since its entry (or since the snapshot it took).
+        stat(STAT_UNTRACKED);
+        return 0;
+    }
+    // Short writes can be retried. Record only what reached the master.
+    let accepted = (accepted as u64).min(ctx.arg(2));
+    meta.total = accepted.min(u64::from(u32::MAX)) as u32;
+    capture_write(meta, buf, accepted);
     0
 }
 
 #[inline(always)]
-fn write_meta(tty: *const u8, total: u64, side: Pty, pid_tgid: u64) -> Option<Meta> {
+fn write_meta(
+    tty: *const u8,
+    total: u64,
+    side: Pty,
+    pid_tgid: u64,
+    slot: *mut OutputWrite,
+) -> Option<Meta> {
     let Pty { subtype, slave } = side;
     if total == 0 || slave.is_null() {
         return None;
@@ -1446,7 +1474,7 @@ fn write_meta(tty: *const u8, total: u64, side: Pty, pid_tgid: u64) -> Option<Me
     // struct winsize opens with ws_row, ws_col (uapi, fixed).
     let winsize: [u16; 2] = kread(slave, off(&OFF_TTY_WINSIZE), [0; 2]);
 
-    let fd = syscall_fd(tty);
+    let fd = syscall_fd(tty, slot);
     stat(if fd == FD_UNKNOWN {
         STAT_FD_MISS
     } else {

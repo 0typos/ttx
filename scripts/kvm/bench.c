@@ -3,7 +3,9 @@
 //   bench blocks BYTES      newline-free 64 KiB writes to stdout
 //   bench devnull N         N one-byte writes to /dev/null: the cost every write(2) pays
 //   bench spawn N PATH      N fork+exec+wait of PATH
+//   bench winsize TTY ROWS COLS   set a terminal's window size, as an emulator's resize does
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +70,11 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "wall_ns=%lu bytes=0 calls=%lu\n", ns() - start, n);
         return 0;
+    }
+    if (argc == 5 && strcmp(argv[1], "winsize") == 0) {
+        int fd = open(argv[2], O_RDWR | O_NOCTTY);
+        struct winsize ws = {.ws_row = atoi(argv[3]), .ws_col = atoi(argv[4])};
+        return fd < 0 || ioctl(fd, TIOCSWINSZ, &ws) != 0 ? 2 : 0;
     }
     return 1;
 }

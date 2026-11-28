@@ -1,6 +1,6 @@
 # Two events per output line: design
 
-Status: proposed, for review (2026-11-27). Nothing here is built.
+Status: C and B built (2026-11-27), as amended in "As built" at the end; A not pursued.
 
 ## The problem
 
@@ -103,3 +103,27 @@ Do C, then B. Together they come close to A's total gain without its ordering ha
   - bench: `on_pty_write` per call;
   - the KVM scenarios that untrack or make a terminal private mid-output (control, rules) still
     record nothing from it.
+
+## As built
+
+What review and measurement changed from the plan above:
+
+- **C, joining:**
+  - only whole driver calls join (`seq == 0`, `len == total`);
+  - every later piece is within 1 ms of the frame's first, which dates it, so a backlog read
+    late (a restart, a slow sync) keeps its own times;
+  - a join starts only below 1 KiB, because joining 2 KiB chunks cost more than it saved;
+  - nothing joins during a storage outage, so the lost-record count stays per item.
+- **C, results:** a writer's whole run of lines joins, up to 4 KiB, not only a line with its
+  line end. In the bench, ttxd's CPU for 32 MiB of lines went from 214 to 92 ms, and the
+  recordings from 76.6 to 34.5 MB. Block output is unchanged.
+- **C, live viewers:** a viewer is given the joined frame's bytes at the first piece's time.
+  Chunks are delivered after the pass in any case.
+- **C, pacing:** the drain's pacing counts byte items read, not frames written. Joined frames
+  made every pass look small, and a watched flood then lost bytes.
+- **B, staleness:** the snapshot is read whole again once 1 ms old, counted from the last whole
+  read, so a writer that never pauses still shows a resize or an `stty` within a millisecond
+  (`scripts/kvm/bench-stale.sh`).
+- **B, safety checks:** a snapshot is taken only on the same thread, tty address, index and
+  driver, which tells a slave from a master reusing a freed address.
+- **B, results:** `on_pty_write` went from 345 to 250 ns under line output.
