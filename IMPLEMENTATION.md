@@ -97,6 +97,10 @@ explains itself without a reproduction loop.
   attached terminals dark through each client's own untrack; that, and the
   daemon admitting `ttx private` under such a proxy, have not been run as
   root against a real daemon.
+- The daemon reports clean-up of deleted recordings' directories only when
+  it fails. A deletion cut short by a crash leaves its bytes on disk until
+  the next retention pass removes them, and nothing in the journal says
+  that happened.
 
 The [discovery backlog](DISCOVERY.md#session-discovery-backlog) holds
 additional filters, directory search, launch attribution, and value ranking
