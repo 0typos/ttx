@@ -1707,8 +1707,12 @@ impl Store {
                 );
             }
         }
-        self.persist_discards()?;
-        if let Some(receipts) = self.receipts.as_mut() {
+        let discarded = self.persist_discards()?;
+        // An idle store writes nothing: a window advances only past receipts it holds, or
+        // past a discard gap, which names it as reported.
+        if let Some(receipts) = self.receipts.as_mut()
+            && (discarded || !receipts.is_settled())
+        {
             receipts.checkpoint()?;
         }
         // Terminal evidence and its replay checkpoint are durable before
@@ -1716,9 +1720,11 @@ impl Store {
         self.runs.sync()
     }
 
-    fn persist_discards(&mut self) -> io::Result<()> {
+    /// Record the output discarded since the last sync as one gap naming the receipt window,
+    /// if there was any: whether a gap was written.
+    fn persist_discards(&mut self) -> io::Result<bool> {
         if self.discarded_output == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut frame = recovery_gap(
             self.clock.current(),
@@ -1744,7 +1750,7 @@ impl Store {
         self.committed_discard = self.receipts.as_ref().map(Receipts::window);
         self.discarded_output = 0;
         self.discard_terminals.clear();
-        Ok(())
+        Ok(true)
     }
 
     fn ensure_terminal(
@@ -4023,6 +4029,80 @@ mod tests {
             })
             .collect();
         assert_eq!(lost, [13]);
+    }
+
+    #[test]
+    fn an_idle_sync_starts_no_receipt_window_and_output_after_it_does() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let cursor_file = tempfile::tempfile().expect("cursor backing file");
+        cursor_file
+            .set_len(size_of::<usize>() as u64)
+            .expect("cursor size");
+        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let path = root.path().join("receipts");
+        let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
+        store.set_receipts(receipts, 7).expect("receipts");
+        let window = || {
+            receipts::recover(&path, root.path(), 7, 0)
+                .expect("recover")
+                .window
+        };
+        store.sync().expect("sync");
+        let idle = window();
+        store.sync().expect("idle sync");
+        assert_eq!(window(), idle, "an idle sync rewrote the receipts file");
+        let mut w = Written::default();
+        store
+            .bytes(&header(0xabc, 3, PTY_TYPE_SLAVE, 1, 1), b"a", &mut w)
+            .expect("output");
+        store.flush_receipts().expect("receipts");
+        store.sync().expect("sync");
+        assert_ne!(
+            window(),
+            idle,
+            "receipts on disk did not end their window at the sync"
+        );
+    }
+
+    #[test]
+    fn a_discard_gap_never_names_the_window_later_output_is_recorded_in() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().expect("store");
+        let mut store = opened(root.path());
+        let cursor_file = tempfile::tempfile().expect("cursor backing file");
+        cursor_file
+            .set_len(size_of::<usize>() as u64)
+            .expect("cursor size");
+        let cursor = receipts::Cursor::map(cursor_file.as_raw_fd()).expect("mapped cursor");
+        let path = root.path().join("receipts");
+        let receipts = Receipts::start(&path, 7, cursor, 0, store.journal()).expect("receipts");
+        store.set_receipts(receipts, 7).expect("receipts");
+        store.discard_uncertain_output(0xabc, 13).expect("discard");
+        store.sync().expect("sync");
+        store.sync().expect("idle sync");
+        let reported: Vec<_> = host(root.path())
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Gap(gap)) if gap.reason == ttx_frame::OUTPUT_DISCARD_REASON => {
+                    Some(gap.crash_window)
+                }
+                _ => None,
+            })
+            .collect();
+        let current = receipts::recover(&path, root.path(), 7, 0)
+            .expect("recover")
+            .window
+            .expect("a window");
+        assert_eq!(reported.len(), 1, "the discard has one gap");
+        assert_ne!(
+            reported[0],
+            current.to_bytes(),
+            "loss in the current window would be taken as reported"
+        );
     }
 
     #[test]

@@ -43,6 +43,8 @@ fn check_header(header: &[u8]) -> Result<(), ReadError> {
 #[derive(Debug)]
 pub struct IndexWriter {
     file: BufWriter<File>,
+    /// Written to since the last successful [`sync`](Self::sync).
+    unsynced: bool,
 }
 
 impl IndexWriter {
@@ -50,7 +52,10 @@ impl IndexWriter {
     pub fn create(path: &Path) -> io::Result<IndexWriter> {
         let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
         file.write_all(&Self::header())?;
-        Ok(IndexWriter { file })
+        Ok(IndexWriter {
+            file,
+            unsynced: true,
+        })
     }
 
     /// Write the seek-index header to a fresh, writable regular file.
@@ -60,6 +65,7 @@ impl IndexWriter {
         file.write_all(&Self::header())?;
         Ok(IndexWriter {
             file: BufWriter::new(file),
+            unsynced: true,
         })
     }
 
@@ -75,15 +81,21 @@ impl IndexWriter {
     /// `offset` in the segment. `offset` is the writer's
     /// [`position`](crate::Writer::position) taken before that frame's append.
     pub fn push(&mut self, key: u64, offset: u64) -> io::Result<()> {
+        self.unsynced = true;
         self.file.write_all(&key.to_le_bytes())?;
         self.file.write_all(&offset.to_le_bytes())?;
         Ok(())
     }
 
-    /// Flushes buffered checkpoints and asks the OS to persist them.
+    /// Flushes buffered checkpoints and asks the OS to persist them, if any were written
+    /// since the last sync.
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        self.file.get_ref().sync_data()
+        if self.unsynced {
+            self.file.get_ref().sync_data()?;
+            self.unsynced = false;
+        }
+        Ok(())
     }
 
     /// Length of the index currently visible through its descriptor.

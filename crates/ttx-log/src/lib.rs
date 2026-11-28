@@ -83,6 +83,8 @@ impl Write for Gated {
 pub struct Writer {
     file: BufWriter<Gated>,
     position: u64,
+    /// Written to since the last successful [`sync`](Self::sync).
+    unsynced: bool,
 }
 
 impl std::fmt::Debug for Writer {
@@ -103,6 +105,7 @@ impl Writer {
         Ok(Writer {
             file,
             position: HEADER_LEN,
+            unsynced: true,
         })
     }
 
@@ -114,6 +117,7 @@ impl Writer {
         Ok(Writer {
             file: BufWriter::new(Gated { file, gate: None }),
             position: HEADER_LEN,
+            unsynced: true,
         })
     }
 
@@ -138,6 +142,7 @@ impl Writer {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "frame exceeds size limit")
             })?;
+        self.unsynced = true;
         self.file.write_all(&len.to_le_bytes())?;
         self.file.write_all(&crc32c(payload).to_le_bytes())?;
         self.file.write_all(payload)?;
@@ -152,10 +157,15 @@ impl Writer {
         self.position
     }
 
-    /// Flushes buffered frames and asks the OS to persist them.
+    /// Flushes buffered frames and asks the OS to persist them. Nothing written since the
+    /// last sync is nothing to persist: an idle segment costs no disk flush.
     pub fn sync(&mut self) -> io::Result<()> {
         self.flush()?;
-        self.file.get_ref().file.sync_data()
+        if self.unsynced {
+            self.file.get_ref().file.sync_data()?;
+            self.unsynced = false;
+        }
+        Ok(())
     }
 
     /// Publish buffered frames to the kernel without a disk sync.

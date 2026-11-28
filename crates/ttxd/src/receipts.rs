@@ -399,6 +399,23 @@ impl Receipts {
         self.window
     }
 
+    /// Nothing recorded since the window began, no carried receipt passed by the ring, and
+    /// nothing left queued or torn: a [`checkpoint`](Self::checkpoint) would write the file as
+    /// it is, under a new id only.
+    pub fn is_settled(&self) -> bool {
+        let consumer = self.cursor.read();
+        self.last_cursor.is_none()
+            && self
+                .carried
+                .iter()
+                .all(|receipt| receipt.cursor >= consumer)
+            && self
+                .journal
+                .lock()
+                .as_ref()
+                .is_none_or(|queue| !queue.torn && queue.pending.is_empty())
+    }
+
     /// Start a new window: what the file held is on disk. Receipts still queued go into it,
     /// after a restart's duplicates the ring has not passed yet. The window id is written
     /// after those: cut short, the old window holds only them, which decide what is skipped
@@ -811,6 +828,46 @@ mod tests {
         let past = recover(&path, root.path(), 3, 250).expect("recover");
         assert!(past.duplicates.is_empty());
         assert_eq!(past.bytes, 0);
+    }
+
+    #[test]
+    fn a_checkpoint_is_owed_once_a_receipt_is_recorded_or_a_carried_one_is_passed() {
+        let root = tempfile::tempdir().expect("store");
+        let ring = tempfile::tempfile().expect("cursor");
+        ring.set_len(8).expect("cursor page");
+        let journal = Journal::default();
+        let cursor = Cursor::map(ring.as_raw_fd()).expect("cursor");
+        let mut receipts =
+            Receipts::start(&root.path().join("receipts"), 3, cursor, 0, &journal).expect("start");
+        assert!(receipts.is_settled(), "a fresh window owes no checkpoint");
+        let carried = Receipt {
+            cursor: 16,
+            terminal: Id::from_u128(1),
+            segment: Id::from_u128(2),
+            offset: 0,
+            len: 4,
+        };
+        receipts.carry(&[carried]).expect("carry");
+        assert!(
+            receipts.is_settled(),
+            "a carried receipt ahead of the ring is in the file already"
+        );
+        ring.write_all_at(&32usize.to_ne_bytes(), 0)
+            .expect("consumer");
+        assert!(
+            !receipts.is_settled(),
+            "a carried receipt the ring passed is still in the file"
+        );
+        receipts.checkpoint().expect("checkpoint");
+        assert!(receipts.is_settled(), "a checkpoint settles the window");
+        receipts.at(40);
+        receipts
+            .record(Id::from_u128(1), Id::from_u128(0), 0, 9)
+            .expect("record");
+        assert!(
+            !receipts.is_settled(),
+            "a recorded receipt is owed the end of its window"
+        );
     }
 
     fn positions(loss: &Loss) -> Vec<u64> {
