@@ -1630,6 +1630,9 @@ const RECEIPT_BATCH: u32 = 256;
 /// size, where the joining copy costs more than it saves.
 const JOIN_BYTES: usize = 4096;
 const JOIN_BELOW: usize = 1024;
+/// How long after a frame's first piece a later one may join it: the frame is dated by its
+/// first, so a backlog read late (a restart, a slow sync) keeps its own times.
+const JOIN_WITHIN_NS: u64 = 1_000_000;
 
 /// The loop of [`write_bytes`]. Returns whether it stopped at the frontier.
 ///
@@ -1677,7 +1680,12 @@ fn write_items(
             }
         } else {
             joined.clear();
-            if h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE && data.len() < JOIN_BELOW {
+            // During an outage nothing is written: each item counts as one record lost.
+            if h.subtype == ttx_bpf_event::PTY_TYPE_SLAVE
+                && whole_call(&h)
+                && data.len() < JOIN_BELOW
+                && !store.in_outage()
+            {
                 // The first process event after this one must be applied before what follows.
                 let until = live
                     .held
@@ -1692,7 +1700,7 @@ fn write_items(
                     && let Some(more) = ring
                         .data(at, next_len)
                         .get(size_of::<ByteHeader>()..size_of::<ByteHeader>() + next.len as usize)
-                    && data.len() + joined.len() + more.len() <= JOIN_BYTES
+                    && written.len as usize + more.len() <= JOIN_BYTES
                 {
                     if joined.is_empty() {
                         joined.extend_from_slice(data);
@@ -1725,11 +1733,14 @@ fn write_items(
     Ok(false)
 }
 
-/// Whether output item `next` continues `first` in one frame: the same version, terminal,
-/// side, writer and state (a state change is a frame between), dated before `until` (the next
-/// process event, or the pass's frontier) and after what is uncertain.
+/// Whether output item `next` continues `first` in one frame: a whole call of the same version,
+/// terminal, side, writer and state (a state change is a frame between), within
+/// [`JOIN_WITHIN_NS`] of the first, dated before `until` (the next process event, or the pass's
+/// frontier) and after what is uncertain.
 fn joinable(first: &ByteHeader, next: &ByteHeader, until: u64, uncertain_through: u64) -> bool {
     next.version == EVENT_VERSION
+        && whole_call(next)
+        && next.ts_ns.saturating_sub(first.ts_ns) <= JOIN_WITHIN_NS
         && next.subtype == first.subtype
         && next.tty_ptr == first.tty_ptr
         && next.tty_index == first.tty_index
@@ -1738,6 +1749,12 @@ fn joinable(first: &ByteHeader, next: &ByteHeader, until: u64, uncertain_through
         && (next.lflag, next.rows, next.cols) == (first.lflag, first.rows, first.cols)
         && next.ts_ns < until
         && next.ts_ns > uncertain_through
+}
+
+/// Whether a byte item is a whole driver call: not one of the chunks a long call is cut into,
+/// whose `seq` and `total` say where they fall in it.
+fn whole_call(h: &ByteHeader) -> bool {
+    h.seq == 0 && h.len == h.total
 }
 
 /// Deliver this pass's output to its observers, or cut them all if the kernel lost bytes.
@@ -3781,14 +3798,17 @@ mod tests {
     use ttx_bpf_event::{KIND_CTTY, KIND_EXEC, KIND_RELEASE, PTY_TYPE_MASTER, PTY_TYPE_SLAVE};
     use ttx_frame::v1::frame::Body;
 
-    /// A ring in a file as the kernel maps it (consumer page, producer page, a page of data)
-    /// holding `items`, and its data bytes.
+    /// A ring in a file as the kernel maps it (consumer page, producer page, data) holding
+    /// `items`, and its data bytes.
     fn ring_of(items: &[(ByteHeader, &[u8])]) -> (std::fs::File, u32) {
         use std::os::unix::fs::FileExt;
         // SAFETY: sysconf only queries the page size.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        // Four pages of data, the file holding them twice over as the kernel maps them; the
+        // items must fit in the first copy.
+        let size = 4 * page;
         let ring = tempfile::tempfile().expect("ring");
-        ring.set_len(4 * page).expect("ring pages");
+        ring.set_len(2 * page + 2 * size).expect("ring pages");
         let mut at = 0;
         for (h, data) in items {
             // SAFETY: ByteHeader is plain repr(C) data with no padding.
@@ -3807,9 +3827,10 @@ mod tests {
                 .expect("data");
             at = receipts::ByteRing::after(at, len as usize);
         }
+        assert!(at <= size, "the items fit the ring");
         ring.write_all_at(&(at as usize).to_ne_bytes(), page)
             .expect("producer");
-        (ring, page as u32)
+        (ring, size as u32)
     }
 
     #[test]
@@ -3883,6 +3904,98 @@ mod tests {
             ]
         );
         assert!(f.live.held.is_empty(), "the process event applied between");
+    }
+
+    /// Write `items` through the drain loop with `frontier`; the output frames of terminal 10.
+    fn joined_outputs(
+        items: &[(ByteHeader, &[u8])],
+        frontier: u64,
+    ) -> (bool, Vec<Vec<u8>>, Option<(u64, usize)>) {
+        use std::os::fd::AsRawFd;
+        let mut f = Fixture::new();
+        let items: Vec<_> = items
+            .iter()
+            .map(|&(h, data)| {
+                let len = data.len() as u32;
+                (
+                    ByteHeader {
+                        len,
+                        total: len,
+                        ..h
+                    },
+                    data,
+                )
+            })
+            .collect();
+        let (file, size) = ring_of(&items);
+        let mut ring = receipts::ByteRing::map(file.as_raw_fd(), size, Vec::new()).expect("ring");
+        let deferred = write_items(
+            &mut ring,
+            &mut f.store,
+            &mut f.live,
+            &mut f.totals,
+            &mut 0,
+            frontier,
+            DRAIN_BUDGET,
+        )
+        .expect("write");
+        let left = ring.next();
+        let dir = f.root.path().join("terminals");
+        let recording = std::fs::read_dir(&dir)
+            .expect("terminals")
+            .next()
+            .expect("one")
+            .expect("entry")
+            .path();
+        let outputs = f
+            .frames(&recording)
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Output(output)) => Some(output.data),
+                _ => None,
+            })
+            .collect();
+        (deferred, outputs, left)
+    }
+
+    #[test]
+    fn a_join_stops_at_a_state_change_input_its_time_bound_its_size_and_the_frontier() {
+        let out = |ts_ns| byte(10, 3, PTY_TYPE_SLAVE, ts_ns, 7);
+        let big = vec![b'x'; 900];
+        let (_, frames, _) = joined_outputs(
+            &[
+                (out(1_000), b"a"),
+                // Another window size: a state frame between.
+                (
+                    ByteHeader {
+                        rows: 30,
+                        ..out(2_000)
+                    },
+                    b"b",
+                ),
+                // Input between.
+                (byte(10, 3, PTY_TYPE_MASTER, 3_000, 7), b"k"),
+                (out(4_000), b"c"),
+                // More than a millisecond after the frame's first piece.
+                (out(1_010_000), b"d"),
+                // Past the 4 KiB a frame joins.
+                (out(1_011_000), &big),
+                (out(1_012_000), &big),
+                (out(1_013_000), &big),
+                (out(1_014_000), &big),
+                (out(1_015_000), &big),
+            ],
+            u64::MAX,
+        );
+        let sizes: Vec<_> = frames.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [1, 1, 1, 1 + 4 * 900, 900], "{frames:?}");
+
+        // A piece at the frontier stays unread; the one before it is written alone.
+        let (deferred, frames, left) =
+            joined_outputs(&[(out(1_000), b"hello"), (out(2_000), b"\r\n")], 2_000);
+        assert!(deferred);
+        assert_eq!(frames, [b"hello".to_vec()]);
+        assert!(left.is_some(), "the line end is still in the ring");
     }
 
     #[test]

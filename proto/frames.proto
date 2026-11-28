@@ -240,7 +240,9 @@ message Writer {
 message Output {
   Writer writer = 1;
   bytes data = 2;
-  // Chunk sequence within one driver call and that call's total length.
+  // Chunk sequence within one driver call and that call's total length. A frame may hold
+  // several whole, consecutive calls of one writer (a line and its line end), written within a
+  // millisecond: seq is then 0 and total the sum.
   uint32 seq = 3;
   uint32 total = 4;
 }

@@ -369,7 +369,9 @@ impl Receipts {
         } else {
             &self.pieces[..]
         };
-        if self.last_cursor == Some(self.at) {
+        // Positions only rise: a first item at or before the last recorded is a retry, of the
+        // same run or of one rebuilt at another length.
+        if self.last_cursor.is_some_and(|last| pieces[0].0 <= last) {
             return Err(io::Error::other(
                 "retried output that already has a receipt",
             ));
@@ -850,6 +852,65 @@ mod tests {
             .map(|r| (r.cursor, r.offset, r.len))
             .collect();
         assert_eq!(pending, [(0, 500, 77), (88, 500, 74)]);
+    }
+
+    #[test]
+    fn a_joined_frame_is_recovered_whole_or_counted_lost_whole() {
+        let root = tempfile::tempdir().expect("store");
+        let (terminal, segment) = (Id::from_u128(1), Id::from_u128(2));
+        let dir = root.path().join("terminals").join(terminal.to_string());
+        std::fs::create_dir_all(&dir).expect("recording");
+        let mut writer =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("segment");
+        let joined = ttx_frame::encode(&v1::Frame {
+            body: Some(Body::Output(v1::Output {
+                data: b"hello\r\n".to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let kept = writer.position();
+        writer.append(&joined).expect("frame");
+        let missing = writer.position();
+        writer.sync().expect("sync");
+        let journal = |offset| {
+            let mut journal = MAGIC.to_vec();
+            journal.extend(3_u32.to_le_bytes());
+            journal.extend(Id::from_u128(4).to_bytes());
+            journal.extend(0_u64.to_le_bytes());
+            for (cursor, len) in [(80, 5), (168, 2)] {
+                journal.extend(
+                    Receipt {
+                        cursor,
+                        terminal,
+                        segment,
+                        offset,
+                        len,
+                    }
+                    .encode(),
+                );
+            }
+            journal
+        };
+        let read = |offset, consumer| {
+            read_loss(
+                io::Cursor::new(journal(offset)),
+                root.path(),
+                consumer,
+                Some(3),
+            )
+            .expect("receipts")
+        };
+        // On record and unacknowledged: both pieces are passed over on replay.
+        let kept_ahead = read(kept, 80);
+        assert_eq!(
+            (positions(&kept_ahead), kept_ahead.bytes),
+            (vec![80, 168], 0)
+        );
+        // Acknowledged and on record: nothing lost.
+        assert_eq!(read(kept, 200).bytes, 0);
+        // Acknowledged and missing: every piece's bytes are lost.
+        assert_eq!(read(missing, 200).bytes, 7);
     }
 
     #[test]
