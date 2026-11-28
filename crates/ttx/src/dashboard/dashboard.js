@@ -66,6 +66,9 @@ let recordingsEarly = 0;
 // Ended sessions' casts, shared by their replays and outputs: see castText.
 const casts = new Map();
 const castRoom = 16 << 20;
+// When this page last knew each session or run live, by its own clock, and since when it has heard reports.
+const liveSeen = new Map();
+let reportsSince = null;
 let historyPage = null;
 let searchRequest = 0;
 // One replay per watched session, keyed by recording. `replay` is the one in front.
@@ -320,7 +323,11 @@ function render(report) {
     renderStorage(report.storage);
     renderMeta();
   }
-  if (report.running) openRuns = new Map(report.running.map(run => [run.recording, run]));
+  if (report.running) {
+    const before = openRuns;
+    openRuns = new Map(report.running.map(run => [run.recording, run]));
+    sawLive([...before.keys(), ...openRuns.keys()]);
+  }
   if (report.sessions) renderTerminals(report.sessions);
   if (report.commands) {
     feedRows = report.commands.slice(0, feedLimit);
@@ -1016,11 +1023,19 @@ function labelOf(recording) {
   return labels.get(recording) ?? labels.get(live?.managed) ?? labels.get(live?.recording);
 }
 
+function sawLive(recordings) {
+  const now = Date.now();
+  reportsSince ??= now;
+  for (const recording of recordings) if (recording) liveSeen.set(recording, now);
+}
+
 function renderTerminals(sessions) {
   const previous = liveTerminals;
   liveTerminals = new Map(sessions.filter(item => item.recording).map(item => [
     item.recording, { ...item, managed: item.managed ?? previous.get(item.recording)?.managed },
   ]));
+  // Those that just stopped count as seen live now: a report may come only when the set changes.
+  sawLive([...previous.values(), ...liveTerminals.values()].flatMap(item => [item.recording, item.managed]));
   for (const item of liveTerminals.values()) {
     // The daemon keeps one label for a shell's recording and its own copy of it.
     learnLabel(item.recording, item.label);
@@ -1834,6 +1849,8 @@ async function resumeSet() {
   const set = watched;
   for (const terminal of [...set]) {
     if (watched !== set || !set.includes(terminal)) return;
+    // What changed while the set was out of view is asked again once.
+    terminal.settled = false;
     if (terminal.page) await startReplay(terminal);
     else await settleTerminal(terminal);
   }
@@ -2014,8 +2031,8 @@ async function refreshTerminal() {
     if (!watched.includes(terminal) || !terminal.page) continue;
     const managed = liveTerminals.get(terminal.id)?.managed;
     if (!managed || terminal.recording === managed) {
-      // A session seen stopped for a minute or more, whose commands then came back unchanged, has
-      // them all: asking again on every report finds nothing new. The index takes a while to learn
+      // A session seen stopped for a minute or more, whose commands then came back unchanged and
+      // all ended, has them all: asking again on every report finds nothing new. The index takes a while to learn
       // a command's end, so the minute runs from when this page saw it stop.
       const going = activeRecording(terminal.recording) || activeRecording(terminal.id) || openRuns.has(terminal.recording);
       terminal.stoppedAt = going ? null : terminal.stoppedAt ?? Date.now();
@@ -2024,7 +2041,8 @@ async function refreshTerminal() {
       const before = JSON.stringify(terminal.page.rows());
       // Only an answer that arrived counts: a failed or skipped ask settles nothing.
       const answered = await terminal.page.refresh();
-      terminal.settled = stopped && answered === true && JSON.stringify(terminal.page.rows()) === before;
+      terminal.settled = stopped && answered === true && JSON.stringify(terminal.page.rows()) === before
+        && terminal.page.rows().every(row => row.ended_ms != null);
     } else if (watched.some(other => other.recording === managed)) {
       dropTwin(terminal);
     } else {
@@ -2589,7 +2607,7 @@ function showFacts(panel) {
 // With `recording`, the session's cast is read from the copy its replay keeps, when it has one.
 async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], recording = null) {
   // A cast already here whole is read from memory; otherwise the read stops at the range's end.
-  const kept = recording && castFinal(recording) && casts.get(replayPath(recording));
+  const kept = recording && castKept(recording);
   const response = kept ? new Response(kept.text) : await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store" });
   if (!response.ok) {
     throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
@@ -2898,6 +2916,8 @@ function lock(message = "") {
   recordingRequest++;
   recordingRefreshAt = recordingsEarly = 0;
   casts.clear();
+  liveSeen.clear();
+  reportsSince = null;
   recordingFilter = null;
   recordingRows = [];
   byId("recording-search").reset();
@@ -2991,6 +3011,8 @@ function connect() {
   });
   connection.addEventListener("close", ({ code }) => {
     if (socket !== connection || !key) return;
+    // What started and stopped while no reports came was never seen live: nothing is kept until they have run a while again.
+    reportsSince = null;
     if (code === 1008) return lock("The session expired. Sign in again.");
     label("connection", "Reconnecting…");
     byId("connection").dataset.state = "pending";
@@ -3005,29 +3027,44 @@ function replayPath(recording) {
 }
 
 // An ended session's cast no longer changes, so once one has arrived whole its replay and its
-// commands' outputs share it, kept through a change of view. Only a session the listing has seen
-// ended for half a minute counts: a managed session's own copy lags its terminal by seconds, and
-// a shell's managed recording is learnt late. Anything else is fetched afresh, as before.
-function castFinal(recording, now = Date.now()) {
+// commands' outputs share it, kept through a change of view. It is kept only when the listing has
+// the session ended half a minute before the server answered, and this page, hearing reports for
+// longer than that, has not known it live for half a minute: a listing can be older than the
+// session's last write, and a managed session's own copy lags its terminal by seconds.
+function castLive(recording) {
+  return activeRecording(recording) || openRuns.has(recording)
+    || [...sets.peek, ...sets.follow].some(terminal => terminal.recording === recording && liveTerminals.has(terminal.id));
+}
+
+// Quiet as of when the cast was asked for: a stop learnt while it was coming is too late.
+function castFinal(recording, served, asked) {
   const ended = recordingRows.find(row => row.recording === recording)?.ended_ms;
-  return ended != null && now - ended > 30000 && !activeRecording(recording) && !openRuns.has(recording)
-    && ![...sets.peek, ...sets.follow].some(terminal => terminal.recording === recording && liveTerminals.has(terminal.id));
+  const quiet = reportsSince != null && asked - Math.max(reportsSince, liveSeen.get(recording) ?? 0) > 30000;
+  return ended != null && served - ended > 30000 && quiet && !castLive(recording);
+}
+
+// A kept cast serves while its session stays ended and listed: a recording deleted or hidden goes
+// back to the server, which decides. Timing was settled when it was kept, so no clock is read here.
+function castKept(recording) {
+  const kept = casts.get(replayPath(recording));
+  return kept && !castLive(recording) && recordingRows.some(row => row.recording === recording) ? kept : null;
 }
 
 async function castText(recording, signal) {
   const path = replayPath(recording);
-  const kept = casts.get(path);
+  const kept = castKept(recording);
   casts.delete(path);
-  if (kept && castFinal(recording)) {
+  if (kept) {
     casts.set(path, kept);
     return kept;
   }
   const asked = key;
+  const sent = Date.now();
   const response = await fetch(path, { headers: { "X-Ttx-Access": key }, signal, cache: "no-store" });
   if (!response.ok) throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
   const cast = { text: await response.text(), date: Date.parse(response.headers.get("Date")) };
   // Kept by the server's clock, which stamped the end: a viewer's fast clock would keep a lagging copy.
-  if (asked !== key || !castFinal(recording, cast.date)) return cast;
+  if (asked !== key || cast.text.length > castRoom || !castFinal(recording, cast.date, sent)) return cast;
   casts.set(path, cast);
   // The least recently wanted go first once the kept casts pass their room.
   let total = 0;
@@ -4187,7 +4224,7 @@ window.addEventListener("pagehide", () => {
   socket = null;
   connection?.close();
 });
-window.addEventListener("pageshow", (event) => { if (event.persisted) connect(); });
+window.addEventListener("pageshow", (event) => { if (event.persisted) { reportsSince = null; connect(); } });
 // The header wraps on narrow screens, and the session view and scroll offsets are sized from it.
 new ResizeObserver(([entry]) => document.documentElement.style.setProperty("--header-offset", `${entry.target.offsetHeight}px`))
   .observe(document.querySelector(".app-header"));
