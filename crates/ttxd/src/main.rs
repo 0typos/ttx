@@ -3906,25 +3906,29 @@ mod tests {
         assert!(f.live.held.is_empty(), "the process event applied between");
     }
 
-    /// Write `items` through the drain loop with `frontier`; the output frames of terminal 10.
-    fn joined_outputs(
+    /// What a drain loop gave back: whether it stopped at the frontier, the output frames of
+    /// terminal 10, and the item left unread.
+    type Drained = (bool, Vec<Vec<u8>>, Option<(u64, usize)>);
+
+    /// Write `items` through the drain loop with `frontier`.
+    /// An item's `len` is its bytes', and its `total` too unless already larger.
+    fn joined_outputs(items: &[(ByteHeader, &[u8])], frontier: u64) -> Drained {
+        joined_in(Fixture::new(), items, frontier).0
+    }
+
+    /// [`joined_outputs`], on fixture `f`, which it hands back.
+    fn joined_in(
+        mut f: Fixture,
         items: &[(ByteHeader, &[u8])],
         frontier: u64,
-    ) -> (bool, Vec<Vec<u8>>, Option<(u64, usize)>) {
+    ) -> (Drained, Fixture) {
         use std::os::fd::AsRawFd;
-        let mut f = Fixture::new();
         let items: Vec<_> = items
             .iter()
             .map(|&(h, data)| {
                 let len = data.len() as u32;
-                (
-                    ByteHeader {
-                        len,
-                        total: len,
-                        ..h
-                    },
-                    data,
-                )
+                let total = h.total.max(len);
+                (ByteHeader { len, total, ..h }, data)
             })
             .collect();
         let (file, size) = ring_of(&items);
@@ -3940,22 +3944,74 @@ mod tests {
         )
         .expect("write");
         let left = ring.next();
-        let dir = f.root.path().join("terminals");
-        let recording = std::fs::read_dir(&dir)
-            .expect("terminals")
-            .next()
-            .expect("one")
-            .expect("entry")
-            .path();
-        let outputs = f
-            .frames(&recording)
+        let recording = std::fs::read_dir(f.root.path().join("terminals"))
+            .ok()
+            .and_then(|mut dirs| dirs.next())
+            .map(|entry| entry.expect("entry").path());
+        let outputs = match recording {
+            Some(dir) => f
+                .frames(&dir)
+                .into_iter()
+                .filter_map(|frame| match frame.body {
+                    Some(Body::Output(output)) => Some(output.data),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        ((deferred, outputs, left), f)
+    }
+
+    #[test]
+    fn a_chunk_of_a_longer_call_joins_nothing_and_an_outage_joins_nothing() {
+        let out = |ts_ns| byte(10, 3, PTY_TYPE_SLAVE, ts_ns, 7);
+        // The last chunk of a call cut in two (its total is the call's), then a line end.
+        let chunk = ByteHeader {
+            seq: 1,
+            total: 4196,
+            ..out(1_000)
+        };
+        let short = ByteHeader {
+            total: 9,
+            ..out(4_000)
+        };
+        let (_, frames, _) = joined_outputs(
+            &[
+                (chunk, b"tail"),
+                (out(2_000), b"\r\n"),
+                (out(3_000), b"a"),
+                (short, b"b"),
+            ],
+            u64::MAX,
+        );
+        // The line end and the next whole call join; a chunk or a cut call joins nothing.
+        let want: [&[u8]; 3] = [b"tail", b"\r\na", b"b"];
+        assert_eq!(frames, want.map(<[u8]>::to_vec));
+
+        // In an outage nothing is written, and each item counts as one record lost.
+        let mut f = Fixture::new();
+        f.fail_storage();
+        let lines: [(ByteHeader, &[u8]); 3] = [
+            (out(1_000), b"x"),
+            (out(2_000), b"\r\n"),
+            (out(3_000), b"y"),
+        ];
+        let ((_, frames, _), mut f) = joined_in(f, &lines, u64::MAX);
+        assert!(frames.is_empty());
+        f.recover();
+        let lost: Vec<_> = f
+            .host()
             .into_iter()
             .filter_map(|frame| match frame.body {
-                Some(Body::Output(output)) => Some(output.data),
+                Some(Body::Gap(gap)) if gap.reason == "storage unavailable" => Some(gap.dropped),
                 _ => None,
             })
             .collect();
-        (deferred, outputs, left)
+        assert_eq!(
+            lost,
+            [1 + 3],
+            "the failed write and the three items read during it"
+        );
     }
 
     #[test]

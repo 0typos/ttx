@@ -1375,7 +1375,7 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     0
 }
 
-/// How recent a task's last output write must be for the next to take its snapshot.
+/// How old a thread's last whole snapshot may be for its next output piece to take it.
 const SNAPSHOT_NS: u64 = 1_000_000;
 
 /// The second piece of a line (its line end, a tab) written by the thread that just wrote the

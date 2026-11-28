@@ -843,6 +843,12 @@ mod tests {
             receipts.record(terminal, segment, 600, 7).is_err(),
             "a retry"
         );
+        // A retry rebuilt shorter, from the same first item, is one too.
+        receipts.at(0);
+        assert!(
+            receipts.record(terminal, segment, 700, 5).is_err(),
+            "a shorter retry"
+        );
         let pending: Vec<_> = journal
             .lock()
             .as_ref()
