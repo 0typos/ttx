@@ -1,8 +1,9 @@
 //! Dashboard history and replay through the daemon's scoped store APIs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -28,6 +29,89 @@ const RECORDINGS: u32 = 200;
 /// history requests take turns: one that finds both busy waits for a turn instead of failing.
 static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// The last few whole listings of recordings, each by its version, as a hash of every row: a
+/// browser that names the version it holds is sent only the rows that differ and the keys gone.
+/// Every sign-in is shown the same listing, so one set serves them all; a few are kept so that
+/// browsers asking in turn do not push each other back to whole listings.
+static LISTINGS: LazyLock<Mutex<Listings>> = LazyLock::new(|| Mutex::new(Listings::new()));
+const KEPT_LISTINGS: usize = 8;
+
+struct Listings {
+    next: u64,
+    /// Versions are this process's own and cannot be guessed: a number from before a restart,
+    /// or one never sent, names no listing, and is answered whole.
+    numbers: RandomState,
+    kept: VecDeque<(u64, HashMap<String, u64>)>,
+}
+
+impl Listings {
+    /// None kept yet, numbered from a seed of this process's own.
+    fn new() -> Self {
+        Self {
+            next: 0,
+            numbers: RandomState::new(),
+            kept: VecDeque::new(),
+        }
+    }
+
+    /// The version of a listing whose rows hash to `rows`, numbering it if it is new, and the
+    /// rows of the version a browser said it holds, while that is kept.
+    fn version(
+        &mut self,
+        rows: HashMap<String, u64>,
+        held: Option<u64>,
+    ) -> (u64, Option<HashMap<String, u64>>) {
+        let held = held
+            .and_then(|held| self.kept.iter().find(|(version, _)| *version == held))
+            .map(|(_, rows)| rows.clone());
+        let version = match self.kept.back() {
+            Some((version, last)) if *last == rows => *version,
+            _ => {
+                let version = self.numbers.hash_one(self.next);
+                self.next += 1;
+                self.kept.push_back((version, rows));
+                if self.kept.len() > KEPT_LISTINGS {
+                    self.kept.pop_front();
+                }
+                version
+            }
+        };
+        (version, held)
+    }
+}
+
+/// A listing for a browser that holds `held`: the whole of it, or with `delta` only the rows
+/// that are new or differ, and the keys no longer listed.
+fn listing(listings: &mut Listings, recordings: Vec<Value>, held: Option<u64>) -> Value {
+    let hash = |row: &Value| {
+        let mut hasher = std::hash::DefaultHasher::new();
+        row.to_string().hash(&mut hasher);
+        hasher.finish()
+    };
+    let keyed: Vec<_> = recordings
+        .iter()
+        .map(|row| {
+            (
+                row["recording"].as_str().unwrap_or_default().to_owned(),
+                hash(row),
+            )
+        })
+        .collect();
+    let rows: HashMap<_, _> = keyed.iter().cloned().collect();
+    let (version, held) = listings.version(rows.clone(), held);
+    let Some(held) = held else {
+        return json!({"recordings": recordings, "limit": RECORDINGS, "version": version.to_string()});
+    };
+    let changed: Vec<_> = recordings
+        .into_iter()
+        .zip(&keyed)
+        .filter(|(_, (key, hash))| held.get(key) != Some(hash))
+        .map(|(row, _)| row)
+        .collect();
+    let removed: Vec<_> = held.keys().filter(|key| !rows.contains_key(*key)).collect();
+    json!({"recordings": changed, "removed": removed, "limit": RECORDINGS, "version": version.to_string(), "delta": true})
+}
+
 /// A turn at the daemon's history, held until dropped.
 pub(super) async fn turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
     TURNS.acquire().await.ok()
@@ -38,6 +122,10 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
     let _turn = turn().await;
     let ns = |ms: Option<u64>| ms.map(|ms| ms.saturating_mul(1_000_000));
     let (since, before) = (ns(filter.started_since_ms), ns(filter.started_before_ms));
+    // Only the whole listing, which the open cabinet asks for again and again, is sent by what changed.
+    let whole =
+        filter.query.as_deref().is_none_or(str::is_empty) && (since, before) == (None, None);
+    let held = filter.version.filter(|_| whole);
     dashboard_call(async {
         let mut daemon = connect().await?;
         let reply = daemon
@@ -81,6 +169,10 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                 }))
             })
             .collect::<Vec<_>>();
+        if whole {
+            let mut listings = LISTINGS.lock().unwrap_or_else(PoisonError::into_inner);
+            return Ok(listing(&mut listings, recordings, held));
+        }
         Ok(json!({"recordings": recordings, "limit": RECORDINGS}))
     })
     .await
@@ -254,6 +346,8 @@ pub(super) struct History {
     /// A listing of recordings: those started in this window, in Unix milliseconds.
     started_since_ms: Option<u64>,
     started_before_ms: Option<u64>,
+    /// A listing of recordings: the version of it the browser holds.
+    version: Option<u64>,
     exit: Option<i32>,
     directory: Option<String>,
     since_ms: Option<u64>,
@@ -491,7 +585,9 @@ mod tests {
     use axum::http::Uri;
     use ttx_api::v1::CommandFilters;
 
-    use super::History;
+    use serde_json::{Value, json};
+
+    use super::{History, KEPT_LISTINGS, Listings, listing};
 
     /// What a search address asks the daemon to filter by.
     fn asked(query: &str) -> Option<CommandFilters> {
@@ -539,5 +635,68 @@ mod tests {
         let third = tokio::time::timeout(Duration::from_secs(5), super::turn()).await;
         assert!(third.is_ok_and(|turn| turn.is_some()), "a turn given back");
         drop(second);
+    }
+
+    #[test]
+    fn a_listing_is_sent_by_what_changed_since_the_version_held() {
+        let mut listings = Listings::new();
+        let row = |key: &str, bytes: u64| json!({"recording": key, "bytes": bytes});
+        let keys = |listing: &Value, field: &str| {
+            let mut keys: Vec<_> = listing[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    item.get("recording")
+                        .unwrap_or(item)
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            keys.sort();
+            keys
+        };
+        // A version is text, so a page's numbers keep every digit.
+        let version =
+            |listing: &Value| listing["version"].as_str().unwrap().parse::<u64>().unwrap();
+        let first = listing(&mut listings, vec![row("a", 1), row("b", 2)], None);
+        assert!(first["delta"].is_null());
+        assert_eq!(keys(&first, "recordings"), ["a", "b"]);
+        let v1 = version(&first);
+        // Held and unchanged: nothing to send, and the version stays.
+        let same = listing(&mut listings, vec![row("b", 2), row("a", 1)], Some(v1));
+        assert_eq!((version(&same), same["delta"].as_bool()), (v1, Some(true)));
+        assert!(keys(&same, "recordings").is_empty() && keys(&same, "removed").is_empty());
+        // A row that changed and one that is new are sent; one gone is named.
+        let moved = listing(&mut listings, vec![row("a", 5), row("c", 3)], Some(v1));
+        assert_ne!(version(&moved), v1);
+        assert_eq!(keys(&moved, "recordings"), ["a", "c"]);
+        assert_eq!(keys(&moved, "removed"), ["b"]);
+        assert!(
+            moved["recordings"]
+                .as_array()
+                .unwrap()
+                .contains(&row("a", 5))
+        );
+        // A version this process never gave, as after a restart, is answered whole: the new
+        // process has listings of its own, and none of them is that number.
+        let mut restarted = Listings::new();
+        for bytes in 0..3 {
+            listing(&mut restarted, vec![row("a", bytes)], None);
+        }
+        let after = listing(&mut restarted, vec![row("a", 5)], Some(v1));
+        assert!(after["delta"].is_null());
+        assert_ne!(version(&after), v1);
+        assert!(
+            listing(&mut listings, vec![row("a", 5)], Some(v1.wrapping_add(1)))["delta"].is_null()
+        );
+        // So is one long since dropped.
+        for bytes in 0..KEPT_LISTINGS as u64 {
+            listing(&mut listings, vec![row("a", 100 + bytes)], None);
+        }
+        let late = listing(&mut listings, vec![row("a", 7)], Some(v1));
+        assert!(late["delta"].is_null());
+        assert_eq!(keys(&late, "recordings"), ["a"]);
     }
 }

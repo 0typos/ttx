@@ -55,6 +55,10 @@ let liveTerminals = new Map();
 // The names given to sessions, by each key a session is kept under.
 const labels = new Map();
 let recordingRows = [];
+// The version of the whole listing those rows are, which the server then sends by what changed.
+let listingVersion = null;
+// The live terminals as last sent: a report leaves out a section that has not changed.
+let shownSessions = null;
 // The runs still going, by recording: commands started without a terminal, as `ttx exec` or an
 // agent starts them, whose launcher has not exited.
 let openRuns = new Map();
@@ -318,17 +322,18 @@ function setFeed(limit) {
 let feedRuns = false;
 try { feedRuns = localStorage.getItem("ttx-feed-runs") === "1"; } catch {}
 
+// A report carries only the sections that changed since the last: the rest stand as they were.
 function render(report) {
-  if (report.storage) {
-    renderStorage(report.storage);
-    renderMeta();
-  }
+  if (report.storage) renderStorage(report.storage);
+  renderMeta();
   if (report.running) {
     const before = openRuns;
     openRuns = new Map(report.running.map(run => [run.recording, run]));
     sawLive([...before.keys(), ...openRuns.keys()]);
   }
-  if (report.sessions) renderTerminals(report.sessions);
+  // Shown again even unchanged: what says how long a session has been up reads the clock.
+  shownSessions = report.sessions ?? shownSessions;
+  if (shownSessions) renderTerminals(shownSessions);
   if (report.commands) {
     feedRows = report.commands.slice(0, feedLimit);
     commandEntries("commands", feedRows);
@@ -1509,10 +1514,17 @@ async function refreshRecordings(force = false) {
     if (Number.isFinite(since)) params.set("since_ms", Math.floor(since));
     if (Number.isFinite(before)) params.set("before_ms", Math.floor(before) + 1);
   }
+  if (!filter && listingVersion !== null) params.set("version", listingVersion);
   try {
-    const data = await api(filter ? `/api/sessions?${params}` : "/api/recordings");
+    const data = await api(filter ? `/api/sessions?${params}` : `/api/recordings?${params}`);
     if (request !== recordingRequest) return;
-    recordingRows = filter ? data.sessions : data.recordings;
+    if (data.delta) {
+      const rows = new Map(recordingRows.map(item => [item.recording, item]));
+      for (const gone of data.removed) rows.delete(gone);
+      for (const item of data.recordings) rows.set(item.recording, item);
+      recordingRows = [...rows.values()];
+    } else recordingRows = filter ? data.sessions : data.recordings;
+    listingVersion = filter ? null : data.version ?? null;
     label("recording-status", !recordingRows.length ? (filter ? "No sessions match." : "No recorded sessions yet.")
       : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Add a started filter for the rest."}`
       : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Find by text for older ones.` : "");
@@ -2857,7 +2869,7 @@ function showConnection(error) {
   if (error) {
     label("report-error", error);
     byId("limit-fields").disabled = true;
-  }
+  } else byId("limit-fields").disabled = !manageRetention;
 }
 
 async function refresh() {
@@ -2868,6 +2880,8 @@ async function refresh() {
     const report = await api(`/api/status?commands=${feedLimit}&runs=${Number(feedRuns)}`);
     if (version !== mutation || !key) return;
     render(report);
+    // The stream leaves out what it has sent, which this answer may have drawn over: it sends all again.
+    if (socket?.readyState === WebSocket.OPEN) socket.send("whole");
     if (document.body.dataset.view === "access") loadAccess();
     await refreshDetails(true);
   } catch (error) {
@@ -2920,6 +2934,8 @@ function lock(message = "") {
   reportsSince = null;
   recordingFilter = null;
   recordingRows = [];
+  listingVersion = null;
+  shownSessions = null;
   byId("recording-search").reset();
   setDrawer(false, false);
   liveTerminals.clear();
@@ -2991,7 +3007,7 @@ function connect() {
     if (busy) delete report.storage;
     render(report);
     // Only history reports resolve a live terminal's managed recording.
-    if (restore && report.commands) {
+    if (restore && report.history) {
       // Earlier builds stored the sessions in view: one as plain text, then a list of them.
       let saved = restore;
       try { saved = JSON.parse(restore); } catch {}
@@ -3007,7 +3023,7 @@ function connect() {
       else remember();
       markSession();
     }
-    if (report.commands) refreshDetails();
+    if (report.history) refreshDetails();
   });
   connection.addEventListener("close", ({ code }) => {
     if (socket !== connection || !key) return;
@@ -3997,6 +4013,7 @@ document.addEventListener("keydown", event => {
 function findSessions(filter) {
   recordingFilter = filter;
   recordingRows = [];
+  listingVersion = null;
   renderRecordings();
   label("recording-status", filter ? "Finding sessions…" : "Loading recorded sessions…");
   refreshRecordings(true);

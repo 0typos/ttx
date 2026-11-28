@@ -8,6 +8,7 @@ mod passkey;
 pub use login::code_socket;
 
 use std::future::IntoFuture;
+use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,9 +18,9 @@ use std::collections::{HashMap, VecDeque};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -489,61 +490,49 @@ fn router(state: Arc<Dashboard>) -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async { Html(include_str!("dashboard/index.html")) }),
+            asset(
+                "text/html; charset=utf-8",
+                include_str!("dashboard/index.html"),
+            ),
         )
         .route(
             "/dashboard.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("dashboard/dashboard.css"),
-                )
-            }),
+            asset(
+                "text/css; charset=utf-8",
+                include_str!("dashboard/dashboard.css"),
+            ),
         )
         .route(
             "/dashboard.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("dashboard/dashboard.js"),
-                )
-            }),
+            asset(
+                "text/javascript; charset=utf-8",
+                include_str!("dashboard/dashboard.js"),
+            ),
         )
         .route(
             "/filters.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("dashboard/filters.js"),
-                )
-            }),
+            asset(
+                "text/javascript; charset=utf-8",
+                include_str!("dashboard/filters.js"),
+            ),
         )
         .route(
             "/player.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("dashboard/player/asciinema-player.min.js"),
-                )
-            }),
+            asset(
+                "text/javascript; charset=utf-8",
+                include_str!("dashboard/player/asciinema-player.min.js"),
+            ),
         )
         .route(
             "/favicon.svg",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "image/svg+xml")],
-                    include_str!("dashboard/favicon.svg"),
-                )
-            }),
+            asset("image/svg+xml", include_str!("dashboard/favicon.svg")),
         )
         .route(
             "/player.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("dashboard/player/asciinema-player.css"),
-                )
-            }),
+            asset(
+                "text/css; charset=utf-8",
+                include_str!("dashboard/player/asciinema-player.css"),
+            ),
         )
         .route("/api/status", get(status))
         .route("/api/events", get(events))
@@ -580,7 +569,10 @@ fn router(state: Arc<Dashboard>) -> Router {
                 let csp = csp.clone();
                 async move {
                     let headers = response.headers_mut();
-                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    // Only the built-in files say otherwise: they are kept, and asked after.
+                    headers
+                        .entry(header::CACHE_CONTROL)
+                        .or_insert(HeaderValue::from_static("no-store"));
                     headers.insert(
                         header::REFERRER_POLICY,
                         HeaderValue::from_static("no-referrer"),
@@ -601,6 +593,38 @@ fn router(state: Arc<Dashboard>) -> Router {
             },
         ))
         .with_state(state)
+}
+
+/// A file built into the dashboard. The browser keeps it and asks on each load whether it
+/// changed; the answer is by a hash of its text, so the same build answers the same.
+fn asset(kind: &'static str, body: &'static str) -> axum::routing::MethodRouter<Arc<Dashboard>> {
+    let mut hasher = std::hash::DefaultHasher::new();
+    body.hash(&mut hasher);
+    let tag = HeaderValue::from_str(&format!("\"{:016x}\"", hasher.finish()))
+        .expect("a quoted hex hash is a header value");
+    get(move |headers: HeaderMap| {
+        let tag = tag.clone();
+        async move {
+            let held = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|tags| {
+                    tags.split(',').map(str::trim).any(|held| {
+                        held == "*"
+                            || held.strip_prefix("W/").unwrap_or(held).as_bytes() == tag.as_bytes()
+                    })
+                });
+            let headers = [
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::ETAG, tag),
+            ];
+            if held {
+                (StatusCode::NOT_MODIFIED, headers).into_response()
+            } else {
+                (headers, [(header::CONTENT_TYPE, kind)], body).into_response()
+            }
+        }
+    })
 }
 
 async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: Next) -> Response {
@@ -939,11 +963,16 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
     // storm of commands is then sent in batches and the daemon is not hammered.
     let mut history_ready = Instant::now();
     let mut epoch = state.command_epoch.load(Ordering::Relaxed);
-    let mut last = None;
+    let mut sent = Sent::default();
     loop {
         tokio::select! {
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                // The page drew an answer of its own over what was sent: all of it goes again.
+                Some(Ok(Message::Text(text))) if text == "whole" => {
+                    sent.sections.clear();
+                    continue;
+                }
                 _ => break,
             },
             _ = ticks.tick() => {}
@@ -998,13 +1027,110 @@ async fn stream_events(state: Arc<Dashboard>, mut socket: WebSocket, commands: (
         if state.scope(secret.as_bytes()) != Some(scope) {
             continue;
         }
-        // Send history samples even if unchanged so open command details can refresh.
-        if include_history || last.as_ref() != Some(&report) {
-            if !send_event(&mut socket, Message::Text(report.to_string().into())).await {
-                break;
-            }
-            last = Some(report);
+        // A history sample goes even when nothing in it changed, marked as one, so open command
+        // details refresh.
+        if sent.leave_out(&mut report, include_history)
+            && !send_event(&mut socket, Message::Text(report.to_string().into())).await
+        {
+            break;
         }
+    }
+}
+
+/// What one events connection has sent its browser, which keeps every section of a report
+/// until another comes: a section that has not changed is left out.
+#[derive(Default)]
+struct Sent {
+    sections: HashMap<&'static str, Value>,
+    /// The rest of the last message: who the sign-in is, and what it may do.
+    rest: Option<Value>,
+    /// Each live terminal's managed recording, as the last history sample resolved it. The
+    /// samples between do not ask, and would otherwise differ from it in that alone.
+    managed: HashMap<String, Value>,
+}
+
+/// The sections of a report, each sent whole or left out: a list read with its error is one.
+const SECTIONS: [&[&str]; 5] = [
+    &["storage"],
+    &["sessions"],
+    &["running"],
+    &["notices", "health_error"],
+    &["commands", "history_error"],
+];
+
+impl Sent {
+    /// Leave out of `message` the sections this browser already has, and say whether what is
+    /// left is worth sending: a history sample always is.
+    fn leave_out(&mut self, message: &mut Value, history: bool) -> bool {
+        let rest: Value = match message.as_object() {
+            Some(fields) => fields
+                .iter()
+                .filter(|(name, _)| *name != "report")
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            None => Value::Null,
+        };
+        // A sign-in's scope decides what the page shows of a section: a change sends them all.
+        if self.rest.as_ref().map(|rest| &rest["manage"]) != Some(&rest["manage"]) {
+            self.sections.clear();
+        }
+        let mut send = self.rest.as_ref() != Some(&rest);
+        self.rest = Some(rest);
+        // A report that failed is shown as an error over what the page had: the next one is
+        // sent whole, so all of it is put back.
+        let Some(report) = message.get_mut("report").and_then(Value::as_object_mut) else {
+            self.sections.clear();
+            return send;
+        };
+        if let Some(Value::Array(sessions)) = report.get_mut("sessions") {
+            if history {
+                self.managed = sessions
+                    .iter()
+                    .filter(|session| !session["managed"].is_null())
+                    .filter_map(|session| {
+                        Some((
+                            session["recording"].as_str()?.to_owned(),
+                            session["managed"].clone(),
+                        ))
+                    })
+                    .collect();
+            } else {
+                for session in sessions
+                    .iter_mut()
+                    .filter(|session| session["managed"].is_null())
+                {
+                    if let Some(managed) = session["recording"]
+                        .as_str()
+                        .and_then(|recording| self.managed.get(recording))
+                    {
+                        session["managed"] = managed.clone();
+                    }
+                }
+            }
+        }
+        for names in SECTIONS {
+            if !report.contains_key(names[0]) {
+                continue;
+            }
+            let now = Value::Array(
+                names
+                    .iter()
+                    .map(|name| report.get(*name).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            );
+            if self.sections.get(names[0]) == Some(&now) {
+                for name in names {
+                    report.remove(*name);
+                }
+            } else {
+                self.sections.insert(names[0], now);
+                send = true;
+            }
+        }
+        if history {
+            report.insert("history".into(), Value::Bool(true));
+        }
+        send || history
     }
 }
 
@@ -2596,11 +2722,144 @@ mod tests {
             serde_json::from_str::<Value>(&first).unwrap()["manage"],
             false
         );
+        // Asking for all of it again keeps the stream open: it ends only by the sign-in below.
+        viewer
+            .send(ClientMessage::Text("whole".into()))
+            .await
+            .unwrap();
         state.logins.lock().unwrap().end(approved.as_bytes());
         assert!(
             matches!(viewer.next().await.unwrap().unwrap(), ClientMessage::Close(Some(frame))
             if frame.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy)
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_built_in_file_is_kept_and_asked_after_by_its_hash_and_an_answer_is_not() {
+        let app = router(Arc::new(Dashboard {
+            host: "127.0.0.1:3000".into(),
+            origin: "http://127.0.0.1:3000".into(),
+            logins: Arc::new(Mutex::new(login::Logins::default())),
+            keys: None,
+            command_epoch: AtomicU64::new(0),
+            requests: tokio::sync::Semaphore::new(1),
+            sockets: Arc::new(tokio::sync::Semaphore::new(1)),
+            lives: Arc::new(tokio::sync::Semaphore::new(1)),
+            replays: Arc::new(tokio::sync::Semaphore::new(1)),
+        }));
+        let ask = |uri: &str, held: Option<&str>| {
+            let mut request = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:3000");
+            if let Some(held) = held {
+                request = request.header(header::IF_NONE_MATCH, held);
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let first = ask("/dashboard.js", None).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(
+            first.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        let tag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
+        for held in [tag.clone(), format!("\"other\", W/{tag}"), "*".into()] {
+            let again = ask("/dashboard.js", Some(&held)).await.unwrap();
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED, "{held}");
+            assert!(
+                axum::body::to_bytes(again.into_body(), 64)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            ask("/dashboard.js", Some("\"other\""))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Each file has its own tag, and the page itself is kept the same way.
+        let page = ask("/", Some(&tag)).await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_ne!(page.headers()[header::ETAG], tag.as_str());
+        // What the API answers is never kept.
+        let status = ask("/api/status", None).await.unwrap();
+        assert_eq!(status.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
+    fn a_report_leaves_out_what_the_browser_already_has() {
+        let mut sent = Sent::default();
+        let message = |manage: bool, bytes: u64, managed: Option<&str>, history: bool| {
+            let mut report = json!({
+                "storage": {"raw_bytes": bytes},
+                "sessions": [{"recording": "a", "managed": managed}],
+                "running": [], "notices": [], "health_error": null,
+            });
+            if history {
+                report["commands"] = json!([{"command": "ls"}]);
+                report["history_error"] = Value::Null;
+            }
+            json!({"manage": manage, "report": report, "enrol": null})
+        };
+        let fields = |message: &Value| {
+            let mut fields: Vec<_> = message["report"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            fields.sort();
+            fields
+        };
+        // The first report is whole, and says it is a history sample.
+        let mut first = message(false, 1, Some("m"), true);
+        assert!(sent.leave_out(&mut first, true));
+        assert_eq!(
+            fields(&first),
+            [
+                "commands",
+                "health_error",
+                "history",
+                "history_error",
+                "notices",
+                "running",
+                "sessions",
+                "storage"
+            ]
+        );
+        // Between samples the managed recording is not asked: as remembered, nothing changed.
+        let mut quiet = message(false, 1, None, false);
+        assert!(!sent.leave_out(&mut quiet, false));
+        // A section that changed is sent alone.
+        let mut grown = message(false, 2, None, false);
+        assert!(sent.leave_out(&mut grown, false));
+        assert_eq!(fields(&grown), ["storage"]);
+        // A history sample with nothing new still goes, marked as one.
+        let mut sample = message(false, 2, Some("m"), true);
+        assert!(sent.leave_out(&mut sample, true));
+        assert_eq!(fields(&sample), ["history"]);
+        // A sign-in given more is sent every section again.
+        let mut managing = message(true, 2, None, false);
+        assert!(sent.leave_out(&mut managing, false));
+        assert_eq!(
+            fields(&managing),
+            ["health_error", "notices", "running", "sessions", "storage"]
+        );
+        assert_eq!(managing["report"]["sessions"][0]["managed"], "m");
+        // A report that failed is sent when it is news, and the one after it is whole.
+        let mut failed = json!({"manage": true, "error": "daemon down", "enrol": null});
+        assert!(sent.leave_out(&mut failed, false));
+        assert!(!sent.leave_out(&mut failed.clone(), false));
+        let mut back = message(true, 2, None, false);
+        assert!(sent.leave_out(&mut back, false));
+        assert_eq!(
+            fields(&back),
+            ["health_error", "notices", "running", "sessions", "storage"]
+        );
     }
 }
