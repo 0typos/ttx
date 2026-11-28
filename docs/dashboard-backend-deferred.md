@@ -30,6 +30,11 @@ listed here, with what the dashboard does in the meantime.
 | A sign-in permission for managing access alone | Extending a key needs the existing manage sign-in | A new scope in sign-in codes and passkeys |
 | Filters answered fast by the server | Each filter field says whether the server or the browser evaluates it | Index support per field; only that declaration changes |
 | An assistant that builds a search | A profile is plain JSON that can be imported | An interface for it to call (decision 45) |
+| The page's own files kept by the browser and sent compressed | Loads the replay player's script and styles only when a session is first replayed, about 240 KB off the first view; the rest, about 300 KB of page, script and styles, comes again uncompressed on every load | `Cache-Control` with a content hash or `ETag`, and gzip or brotli, on the files `dashboard.rs` serves: the dashboard's HTTP layer, outside the frontend |
+| The cabinet asking for its listing only when it changed | Asks again at most every 15 s while the drawer is open: on a busy host about 33 times and 3 MB in ten minutes, mostly unchanged | A change marker for recordings in the events report, such as a counter or the newest write, so the page asks when it moves |
+| Reports that carry only what changed | Every report carries the whole set of sessions, runs and recent commands, on each change and at least every 10 s; the page rewrites only the rows that changed, but still reads and compares all of it | Reports that leave out an unchanged section, by a version per section, or deltas |
+| Playing a running session up to now without fetching it all | Fetches the whole cast again, since it has grown; an ended session's cast is fetched once and kept for the page's life | An export from a position, a byte offset or a time, in `ttxd`, so the page asks only for what was added |
+| The cabinet's first listing shown without waiting on other history requests | Asks for the listing as soon as the page is signed in, before the first report; on a reload with sessions open, their requests share the daemon's two history requests per user with it, and once the cabinet took 19.6 s to show (cause not confirmed) | A listing outside the per-user history limit, or ahead of the queue |
 
 ## Session filters over commands
 
