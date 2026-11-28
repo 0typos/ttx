@@ -1,6 +1,6 @@
 
 # The descriptor each terminal write is recorded under, for a comparison between builds:
-# stdout and stderr writers, a line and its line end in one call, a writev, a dup.
+# stdout and stderr writers, a line and its line end in one call, a dup.
 set -e
 start --data-dir "$data" --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes
 sleep 0.5

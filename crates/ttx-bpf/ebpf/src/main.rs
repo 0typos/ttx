@@ -370,8 +370,8 @@ impl<V> TaskStorage<V> {
     }
 
     /// The current task's value, made (zeroed) if `create` and it has none; null if it has
-    /// none, or the kernel would not take the storage lock (a program on this task already
-    /// holds it).
+    /// none, or this CPU's storage lock is held by a program already running (then a creation
+    /// fails; before 6.2 a lookup too, and an output write in flight is lost uncounted).
     #[inline(always)]
     fn current(&self, create: bool) -> *mut V {
         let flags = if create {
@@ -400,13 +400,14 @@ struct OutputWrite {
     meta: Meta,
     tty: u64,
     buf: u64,
-    /// 1 while a write is in flight. A task writes one pty at a time; a second write seen
-    /// meanwhile leaves neither claimed.
+    /// 1 while a write is in flight: a task writes one pty at a time, under the port lock, so
+    /// one found at an entry is from an exit missed (the hook attached later) and is replaced.
     live: u64,
-    /// The descriptor [`syscall_fd`] found open on `fd_tty` in the line discipline's write under
-    /// way, while `fd_live`: its later pty writes (a line and its line end, each tab) take it
-    /// without walking the descriptor table again. That write's exit clears it.
+    /// The descriptor [`syscall_fd`] last found open on `fd_tty`, through the open file
+    /// `fd_file`, once `fd_live`: a later pty write through the same descriptor, while it still
+    /// leads to that file, is given it without the rest of the walk.
     fd_tty: u64,
+    fd_file: u64,
     fd: u32,
     fd_live: u32,
 }
@@ -560,49 +561,39 @@ fn syscall_fd(tty: *const u8) -> u32 {
         return FD_UNKNOWN;
     }
     let fd: u32 = kread(regs, off(&OFF_REGS_ARG0), FD_UNKNOWN);
-    let slot = unsafe { OUTPUT_WRITE.current(true).as_mut() };
-    if let Some(slot) = &slot
-        && slot.fd_live != 0
-        && slot.fd_tty == tty as u64
-        && slot.fd == fd
-    {
-        return fd;
-    }
-    // Only a task's own storage is ever found above: an io_uring worker's or a kernel
-    // thread's would have to have been filled below.
     let task = current_task();
-    if kread(task, off(&OFF_TASK_FLAGS), PF_KTHREAD) & (PF_IO_WORKER | PF_KTHREAD) != 0 {
-        return FD_UNKNOWN;
-    }
     let fdt: *const u8 = kptr(kptr(task, &OFF_TASK_FILES), &OFF_FILES_FDT);
     if fd >= kread(fdt, off(&OFF_FDT_MAX), 0u32) {
         return FD_UNKNOWN;
     }
-    let file: *const u8 =
-        kread(kptr(fdt, &OFF_FDT_FD), fd as usize * 8, 0u64) as usize as *const u8;
-    let private: *const u8 = kptr(file, &OFF_FILE_PRIVATE);
+    let file: u64 = kread(kptr(fdt, &OFF_FDT_FD), fd as usize * 8, 0u64);
+    let slot = unsafe { OUTPUT_WRITE.current(true).as_mut() };
+    // The same descriptor, still to the same open file, of the same tty: the rest of the walk
+    // would find what it found. Only a task's own storage is found here, so an io_uring
+    // worker's or a kernel thread's was never filled.
+    if let Some(slot) = &slot
+        && slot.fd_live != 0
+        && slot.fd_tty == tty as u64
+        && slot.fd == fd
+        && slot.fd_file == file
+        && file != 0
+    {
+        return fd;
+    }
+    if kread(task, off(&OFF_TASK_FLAGS), PF_KTHREAD) & (PF_IO_WORKER | PF_KTHREAD) != 0 {
+        return FD_UNKNOWN;
+    }
+    let private: *const u8 = kptr(file as usize as *const u8, &OFF_FILE_PRIVATE);
     if kread(private, off(&OFF_TFP_TTY), 0u64) != tty as u64 {
         return FD_UNKNOWN;
     }
     if let Some(slot) = slot {
         slot.fd_tty = tty as u64;
+        slot.fd_file = file;
         slot.fd = fd;
         slot.fd_live = 1;
     }
     fd
-}
-
-// ssize_t n_tty_write(struct tty_struct *tty, struct file *file, const u8 *buf, size_t nr)
-//
-// A write through the line discipline has returned: what [`syscall_fd`] found in it is not
-// for the next, nor for work run as its call exits. Only writes to a terminal run this: the
-// clearing costs other writes nothing.
-#[fexit(function = "n_tty_write")]
-pub fn on_n_tty_write_ret(_ctx: FExitContext) -> u32 {
-    if let Some(slot) = unsafe { OUTPUT_WRITE.current(false).as_mut() } {
-        slot.fd_live = 0;
-    }
-    0
 }
 
 // ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
@@ -1328,11 +1319,6 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
         // Snapshot the input modes before these keys wake the reader.
         PTY_TYPE_MASTER => capture_write(meta, buf, total),
         PTY_TYPE_SLAVE => match unsafe { OUTPUT_WRITE.current(true).as_mut() } {
-            // Neither call can claim a permit if two are in flight on the task.
-            Some(slot) if slot.live != 0 => {
-                slot.live = 0;
-                stat(STAT_BYTE_DROP);
-            }
             Some(slot) => {
                 slot.meta = meta;
                 slot.tty = tty as u64;
