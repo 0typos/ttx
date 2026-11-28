@@ -11,6 +11,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::bell::Rung;
+
+/// The drain loop's channel for markers, which rings its bell.
+pub type Recorder = Rung<std::sync::mpsc::Sender<ttx_frame::v1::Marker>>;
+
 const KEEP: usize = 256;
 const WINDOW: Duration = Duration::from_secs(60);
 /// Streams at once: in all, and per uid (the stream needs no grant).
@@ -45,10 +50,7 @@ pub struct Health {
     /// Each notice is also a `notice` marker on the host segment (DISCOVERY:
     /// "system notice marker attributed to ttx"): sent to the drain loop,
     /// held until it is listening.
-    record: Mutex<(
-        Option<std::sync::mpsc::Sender<ttx_frame::v1::Marker>>,
-        Vec<ttx_frame::v1::Marker>,
-    )>,
+    record: Mutex<(Option<Recorder>, Vec<ttx_frame::v1::Marker>)>,
 }
 
 /// A stream's place under the caps, given back when it ends.
@@ -88,7 +90,7 @@ impl Health {
     }
 
     /// Where notice markers go from now on; those held go first.
-    pub fn record_to(&self, tx: std::sync::mpsc::Sender<ttx_frame::v1::Marker>) {
+    pub fn record_to(&self, tx: Recorder) {
         let mut r = self
             .record
             .lock()
@@ -322,7 +324,7 @@ mod tests {
         let h = Health::new("run".into());
         h.emit("unclean-start", 1, "early");
         let (tx, rx) = std::sync::mpsc::channel();
-        h.record_to(tx);
+        h.record_to(Rung::new(tx, &crate::bell::Bell::new().expect("eventfd")));
         h.emit("byte-drop", 3, "3 lost");
         let got: Vec<String> = rx
             .try_iter()

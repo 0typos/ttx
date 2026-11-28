@@ -11,6 +11,7 @@
 //! after flushing every open segment; the pins stay.
 
 mod addr_map;
+mod bell;
 mod config;
 mod delete;
 mod grants;
@@ -54,6 +55,7 @@ use ttx_bpf_event::{
     STAT_LOST_OUTPUT_BYTES, STAT_META_DROP, STAT_OUT_UNFOLLOWED, STAT_PRIVATE_FULL, decode,
 };
 
+use bell::Rung;
 use live::Live;
 use server::SharedLive;
 use store::{Clock, Store, Written};
@@ -77,6 +79,12 @@ const PACE_BELOW: u64 = 64;
 const PROCESS_EVERY: Duration = Duration::from_millis(10);
 /// How long after the last process event it keeps looking that often.
 const PROCESS_RECENT: Duration = Duration::from_millis(20);
+/// How often the loop looks again while recorded commands may be writing: their output ring
+/// wakes no one, so this bounds how long their output waits unread.
+const PIPED_EVERY: Duration = Duration::from_millis(200);
+/// How long after the last command output read [`PIPED_EVERY`] still holds, for commands
+/// followed from before a level was lowered or a start took the programs over.
+const PIPED_RECENT: Duration = Duration::from_secs(5);
 const _: () = assert!(PACE_BELOW < observed::DRAIN_BUDGET as u64);
 const STORAGE_RETELL: Duration = Duration::from_secs(600);
 /// How soon a timed pause's end is tried again when capture was too busy for it.
@@ -298,6 +306,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let able = std::fs::read_to_string("/proc/self/status")
         .is_ok_and(|status| server::holds_admin(&status));
     let probe = cap.take_probe().filter(|_| able);
+    // What the server queues for the loop rings its bell, as a stop signal does.
+    let bell = bell::Bell::new().context("create the capture loop's bell")?;
+    bell.ring_on_signal()
+        .context("let a stop signal ring the capture loop's bell")?;
     let (type_tx, typings) = std::sync::mpsc::channel::<server::TypeRequest>();
     if settings.input && probe.is_none() {
         eprintln!(
@@ -319,7 +331,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     }
     let settings = Arc::new(Mutex::new(settings));
     let (level_tx, levels) = std::sync::mpsc::channel::<server::LevelRequest>();
-    let typing = probe.is_some().then_some(type_tx);
+    let typing = probe.is_some().then(|| Rung::new(type_tx, &bell));
     let mirror: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(
         untracked
             .as_ref()
@@ -338,7 +350,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
     let (observe_tx, observations) =
         std::sync::mpsc::sync_channel::<observed::Request>(server::LIVE_STREAMS);
     let (audit_tx, audits) = std::sync::mpsc::channel::<ttx_frame::v1::Marker>();
-    health.record_to(audit_tx.clone());
+    health.record_to(Rung::new(audit_tx.clone(), &bell));
     // Inherited recordings count as open from the first request.
     store.publish_open();
     let owners = cap.take_owners();
@@ -354,10 +366,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             storage: Arc::clone(&storage),
             untracked: Arc::clone(&mirror),
             owners,
-            requests: request_tx,
+            requests: Rung::new(request_tx, &bell),
             typing,
-            observe: observe_tx,
-            audit: audit_tx,
+            observe: Rung::new(observe_tx, &bell),
+            audit: Rung::new(audit_tx, &bell),
             deleter: Arc::clone(&deleter),
             pending_spools: Arc::clone(&pending_spools),
             private_watches: Arc::new(owned::PrivateWatches::new(
@@ -373,7 +385,8 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             run_members: store.runs.members(),
             open_runs: store.runs.opened(),
             settings: Arc::clone(&settings),
-            levels: level_tx,
+            levels: Rung::new(level_tx, &bell),
+            bell: bell.clone(),
         }),
         Arc::new(Mutex::new(grants::Grants::persisted(
             data_dir.join("grants.pb"),
@@ -442,6 +455,17 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: bell.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        // A change to the rules' directories; none watched, the kernel skips it.
+        libc::pollfd {
+            fd: rules_watch.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     let mut totals = Written::default();
     let bad_version = 0u64;
@@ -501,6 +525,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         health,
         _pins_lock,
         fds,
+        bell,
         privacy_stopped,
         pinned: opts.pin_dir.is_some(),
         receipt_file,
@@ -514,7 +539,10 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         last_flush,
         spoken: false,
         paced: false,
+        pending: false,
+        typed: false,
         process_seen: Instant::now(),
+        piped_seen: Instant::now(),
         told_bytes,
         told_meta,
         storage_told: None,
@@ -523,6 +551,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         rules_resolved: Instant::now(),
         rules_applied,
         rules_watch,
+        rules_changed: false,
     };
     daemon.tell_rules(rules_warnings);
     Ok(daemon)
@@ -613,6 +642,37 @@ fn changed(watch: &mut File) -> bool {
         seen = true;
     }
     seen
+}
+
+/// What the capture loop's next wait is bounded by.
+struct Waits {
+    /// Until the next sync.
+    sync: Duration,
+    /// Frames to flush, terminal work left over, or a typed request's successor may wait.
+    soon: bool,
+    /// Process events were read lately: those whose wakeup was skipped are read on a timer.
+    processes: bool,
+    /// Commands' output may be arriving, which wakes no one.
+    piped: bool,
+    /// Until the first timed pause ends.
+    timed: Option<Duration>,
+    /// Until the rules are due to be resolved.
+    rules: Duration,
+}
+
+/// How long the capture loop may sleep: until its next sync, or sooner for what wakes no one.
+fn next_wait(w: Waits) -> Duration {
+    let mut wait = w.sync.min(w.rules);
+    if w.soon {
+        wait = wait.min(FLUSH_EVERY);
+    }
+    if w.processes {
+        wait = wait.min(PROCESS_EVERY);
+    }
+    if w.piped {
+        wait = wait.min(PIPED_EVERY);
+    }
+    w.timed.map_or(wait, |timed| wait.min(timed))
 }
 
 /// Raise the soft descriptor limit to the hard one.
@@ -717,8 +777,11 @@ struct Daemon {
     health: Arc<health::Health>,
     /// The pin directory, held until the daemon is gone.
     _pins_lock: Option<PinsLock>,
-    /// The byte and metadata rings, polled for readiness.
-    fds: [libc::pollfd; 2],
+    /// The byte and metadata rings, the bell, and the rules' watch (left out while a change
+    /// waits to be resolved), polled for readiness.
+    fds: [libc::pollfd; 4],
+    /// Rung when the server queues work for the loop, or a stop signal comes.
+    bell: bell::Bell,
     /// Host capture stopped after a privacy mark failed.
     privacy_stopped: bool,
     /// Programs are pinned, so output receipts are kept.
@@ -745,8 +808,14 @@ struct Daemon {
     spoken: bool,
     /// The last pass left bytes unread yet wrote few: the next waits [`PACE`] first.
     paced: bool,
+    /// The last pass left terminal work for the next: held events or unread bytes.
+    pending: bool,
+    /// The last pass typed a request: another may be queued behind it.
+    typed: bool,
     /// When a pass last read process events: see [`PROCESS_EVERY`].
     process_seen: Instant,
+    /// When a pass last read command output, or left some unread: see [`PIPED_RECENT`].
+    piped_seen: Instant,
     /// The byte drops the notices have told of so far.
     told_bytes: u64,
     /// The metadata drops the notices have told of so far.
@@ -760,6 +829,8 @@ struct Daemon {
     rules_applied: Result<(), String>,
     /// The directories of the rules' files, watched: a change there resolves them again.
     rules_watch: Option<File>,
+    /// The watch saw a change not yet resolved.
+    rules_changed: bool,
 }
 
 impl Daemon {
@@ -779,18 +850,27 @@ impl Daemon {
         // Items, not frames: a writer's pieces are joined into a few.
         let before = self.run.totals.byte_items;
         let meta_before = self.run.store.meta_consumer();
+        let piped_before = self.run.store.piped_consumer();
         let more = self.run.drain()?;
         if self.run.store.meta_consumer() != meta_before {
             self.process_seen = Instant::now();
         }
+        if self.run.store.piped_consumer() != piped_before || self.run.store.piped_unread() {
+            self.piped_seen = Instant::now();
+        }
+        self.pending = more;
         self.paced = more && self.run.totals.byte_items - before < PACE_BELOW;
         self.notice_privacy_stop()?;
         // Keys are typed only once everything the terminal already said is
         // written, and one request a pass, so each one's echo is written
         // before the next request is recorded.
-        if let Ok(req) = self.typings.try_recv() {
-            self.type_request(req)?;
-        }
+        self.typed = match self.typings.try_recv() {
+            Ok(req) => {
+                self.type_request(req)?;
+                true
+            }
+            Err(_) => false,
+        };
         self.follow_releases()?;
         self.tell_drops()?;
         self.answer_observers()?;
@@ -800,22 +880,19 @@ impl Daemon {
         Ok(())
     }
 
-    /// Wait for either ring, briefly while frames may be waiting. Returns what poll returned.
+    /// Wait for a ring, the bell or the rules' watch, until [`wait_for`](Self::wait_for) says.
+    /// Returns what poll returned.
     fn wait(&mut self) -> anyhow::Result<i32> {
         if self.paced {
             std::thread::sleep(PACE);
         }
-        let mut wait = if self.spoken {
-            FLUSH_EVERY.as_millis() as i32
-        } else {
-            200
-        };
-        if self.process_seen.elapsed() < PROCESS_RECENT {
-            wait = wait.min(PROCESS_EVERY.as_millis() as i32);
-        }
+        let wait = i32::try_from(self.wait_for().as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
         // SAFETY: fds is a valid, initialised array for the call.
-        let ready = unsafe { libc::poll(self.fds.as_mut_ptr(), 2, wait) };
-        self.spoken |= ready > 0;
+        let ready = unsafe { libc::poll(self.fds.as_mut_ptr(), self.fds.len() as _, wait) };
+        // Before the channels are read: a send after this rings again.
+        self.bell.answer();
+        // Only a ring's readiness says frames may be waiting.
+        self.spoken |= self.fds[..2].iter().any(|fd| fd.revents != 0);
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
@@ -823,6 +900,33 @@ impl Daemon {
             }
         }
         Ok(ready)
+    }
+
+    /// How long the loop may sleep: until the next sync, or sooner while something waits that
+    /// wakes no one: frames to flush, terminal work left over, process events and command
+    /// output read on a timer, a typed request's successor, a timed pause or the rules due.
+    fn wait_for(&self) -> Duration {
+        let rules = if self.rules_changed {
+            RULES_SOONEST
+        } else {
+            RULES_EVERY
+        };
+        next_wait(Waits {
+            sync: SYNC_EVERY.saturating_sub(self.last_sync.elapsed()),
+            soon: self.spoken || self.pending || self.typed,
+            processes: self.process_seen.elapsed() < PROCESS_RECENT,
+            // shortcut: command output is looked for on a timer at pipes, as before, and for
+            // a while after any is read (a command followed from before a lower level, quiet
+            // longer than that, waits up to a second); a throttled wakeup of its ring, as
+            // process events have, would let pipes sleep too.
+            piped: self.run.store.record_commands || self.piped_seen.elapsed() < PIPED_RECENT,
+            timed: self
+                .timed
+                .iter()
+                .map(|t| t.due.saturating_duration_since(Instant::now()))
+                .min(),
+            rules: rules.saturating_sub(self.rules_resolved.elapsed()),
+        })
     }
 
     /// Record the queued audit markers.
@@ -1226,12 +1330,18 @@ impl Daemon {
         }
         // A directory changing as a package manager writes it is looked at no more than four
         // times a second.
+        // A change wakes the loop once; the watch is then left out of the poll set until the
+        // change is resolved, so a burst of them costs two passes.
+        self.rules_changed |= self.rules_watch.as_mut().is_some_and(changed);
         let due = self.rules_resolved.elapsed();
-        if due >= RULES_EVERY
-            || (due >= RULES_SOONEST && self.rules_watch.as_mut().is_some_and(changed))
-        {
+        if due >= RULES_EVERY || (due >= RULES_SOONEST && self.rules_changed) {
+            self.rules_changed = false;
             self.resolve_rules()?;
         }
+        self.fds[3].fd = match &self.rules_watch {
+            Some(watch) if !self.rules_changed => watch.as_raw_fd(),
+            _ => -1,
+        };
         Ok(())
     }
 
@@ -3294,12 +3404,17 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    // SAFETY: errno is this thread's; the interrupted code finds it as it left it.
+    let errno = unsafe { *libc::__errno_location() };
+    bell::ring_from_signal();
+    // SAFETY: as above.
+    unsafe { *libc::__errno_location() = errno };
 }
 
 fn install_signals() {
     let handler: extern "C" fn(libc::c_int) = on_stop;
     for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: on_stop only touches an atomic.
+        // SAFETY: on_stop only stores an atomic and writes to an eventfd, both async-signal-safe.
         unsafe { libc::signal(signal, handler as libc::sighandler_t) };
     }
 }
@@ -3308,6 +3423,73 @@ fn install_signals() {
 mod tests {
     use super::{HoldStep, hold_done, hold_step};
     use std::collections::HashMap;
+
+    fn waits() -> super::Waits {
+        super::Waits {
+            sync: super::SYNC_EVERY,
+            soon: false,
+            processes: false,
+            piped: false,
+            timed: None,
+            rules: super::RULES_EVERY,
+        }
+    }
+
+    #[test]
+    fn an_idle_loop_sleeps_until_its_sync_and_what_wakes_no_one_shortens_it() {
+        use super::{FLUSH_EVERY, PIPED_EVERY, PROCESS_EVERY, SYNC_EVERY, Waits, next_wait};
+        use std::time::Duration;
+        assert_eq!(
+            next_wait(waits()),
+            SYNC_EVERY,
+            "idle, the loop wakes only to sync"
+        );
+        let cases: [(&str, Waits, Duration); 5] = [
+            (
+                "frames to flush",
+                Waits {
+                    soon: true,
+                    ..waits()
+                },
+                FLUSH_EVERY,
+            ),
+            (
+                "process events",
+                Waits {
+                    processes: true,
+                    ..waits()
+                },
+                PROCESS_EVERY,
+            ),
+            (
+                "command output",
+                Waits {
+                    piped: true,
+                    ..waits()
+                },
+                PIPED_EVERY,
+            ),
+            (
+                "a timed pause ending",
+                Waits {
+                    timed: Some(Duration::from_millis(30)),
+                    ..waits()
+                },
+                Duration::from_millis(30),
+            ),
+            (
+                "rules due",
+                Waits {
+                    rules: Duration::from_millis(70),
+                    ..waits()
+                },
+                Duration::from_millis(70),
+            ),
+        ];
+        for (what, w, bound) in cases {
+            assert_eq!(next_wait(w), bound, "{what} must end the wait by then");
+        }
+    }
 
     fn me() -> (u32, u64) {
         let pid = std::process::id();

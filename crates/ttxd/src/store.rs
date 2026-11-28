@@ -634,6 +634,18 @@ impl Store {
         self.meta_positions.as_ref().map(|p| p.consumer.read())
     }
 
+    /// Where the command output ring has been read to.
+    pub fn piped_consumer(&self) -> Option<u64> {
+        self.out_positions.as_ref().map(|p| p.consumer.read())
+    }
+
+    /// The command output ring holds output not read yet.
+    pub fn piped_unread(&self) -> bool {
+        self.out_positions
+            .as_ref()
+            .is_some_and(|p| p.consumer.read() < p.producer.read())
+    }
+
     /// A drain pass begins: the moment terminals written in it are seen at.
     pub fn begin_pass(&mut self) {
         self.pass_began = Instant::now();

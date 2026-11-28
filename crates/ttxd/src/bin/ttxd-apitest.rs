@@ -6,6 +6,9 @@
 #[path = "../addr_map.rs"]
 mod addr_map;
 #[allow(dead_code)]
+#[path = "../bell.rs"]
+mod bell;
+#[allow(dead_code)]
 #[path = "../delete.rs"]
 mod delete;
 #[allow(dead_code)]

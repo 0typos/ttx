@@ -54,6 +54,7 @@ use ttx_log::tombstone::{expired_marker, is_tombstoned, no_links};
 use crate::marks::{Mark, Verb};
 use ttx_log::{parse_segment_selection, retained_segments};
 
+use crate::bell::Rung;
 use crate::delete::Deleter;
 use crate::grants::Proxy;
 use crate::live::Live;
@@ -164,12 +165,12 @@ pub struct Tracking {
     pub untracked: Arc<Mutex<std::collections::HashSet<u64>>>,
     /// Read-only creation evidence for terminal listings.
     pub owners: Option<ttx_bpf::loader::PtyOwners>,
-    pub requests: std::sync::mpsc::Sender<TrackRequest>,
+    pub requests: Rung<std::sync::mpsc::Sender<TrackRequest>>,
     /// Keys for the capture loop to type into observed terminals, where the daemon allows it.
-    pub typing: Option<std::sync::mpsc::Sender<TypeRequest>>,
-    pub observe: std::sync::mpsc::SyncSender<crate::observed::Request>,
+    pub typing: Option<Rung<std::sync::mpsc::Sender<TypeRequest>>>,
+    pub observe: Rung<std::sync::mpsc::SyncSender<crate::observed::Request>>,
     /// Grant issues and revocations, for the host segment.
-    pub audit: std::sync::mpsc::Sender<frame::Marker>,
+    pub audit: Rung<std::sync::mpsc::Sender<frame::Marker>>,
     /// Owned recordings deleted by their owners.
     pub deleter: Arc<crate::delete::Deleter>,
     /// Closed owned spools waiting for the mirror worker.
@@ -180,6 +181,8 @@ pub struct Tracking {
     pub open: Arc<Mutex<std::collections::HashSet<ttx_id::Id>>>,
     /// Launchers not to record.
     pub mutes: Arc<Mutex<crate::mute::Mutes>>,
+    /// The capture loop's bell, for work it takes from shared state rather than a channel.
+    pub bell: crate::bell::Bell,
     /// Root's rules, for listing.
     pub rules: Arc<Mutex<crate::rules::Rules>>,
     /// Each running recorded command's run, by tgid.
@@ -189,7 +192,7 @@ pub struct Tracking {
     /// The recording level and whether terminals may be typed into, as root last set them.
     pub settings: Arc<Mutex<crate::settings::Settings>>,
     /// Level changes, for the capture loop, which holds the kernel programs.
-    pub levels: std::sync::mpsc::Sender<LevelRequest>,
+    pub levels: Rung<std::sync::mpsc::Sender<LevelRequest>>,
     /// Capture-health notices.
     pub health: Arc<crate::health::Health>,
     /// The `ttx` binary searches run in, and the store; none, no search.
@@ -2760,6 +2763,8 @@ impl Ttxd for Service {
         if let Ok(reply) = &reply {
             forget_marks(&self.marks, &reply.deleted);
         }
+        // A muted command already followed is darkened by the loop's next pass.
+        tracking.bell.ring();
         match &reply {
             Ok(reply) if !reply.notes.is_empty() || !reply.deleted.is_empty() => {
                 self.audit(
@@ -3135,7 +3140,7 @@ struct InputCall {
     /// The installed ttx, which a proxy must be.
     binary: PathBuf,
     /// The audit trail, through the drain loop.
-    audit: std::sync::mpsc::Sender<frame::Marker>,
+    audit: Rung<std::sync::mpsc::Sender<frame::Marker>>,
 }
 
 impl InputCall {
@@ -3192,7 +3197,7 @@ impl InputTarget {
 fn type_unproxied(
     call: InputCall,
     target: InputTarget,
-    typing: Option<std::sync::mpsc::Sender<TypeRequest>>,
+    typing: Option<Rung<std::sync::mpsc::Sender<TypeRequest>>>,
     data: Vec<u8>,
 ) -> Result<u32, Status> {
     if target.owned {
@@ -3638,7 +3643,7 @@ impl Service {
 }
 
 /// Send one host-segment marker to the drain loop; a stopped loop drops it.
-fn mark(audit: &std::sync::mpsc::Sender<frame::Marker>, kind: &str, uid: u32, what: String) {
+fn mark(audit: &Rung<std::sync::mpsc::Sender<frame::Marker>>, kind: &str, uid: u32, what: String) {
     let _ = audit.send(frame::Marker {
         kind: kind.into(),
         tty: None,
