@@ -177,10 +177,11 @@ const FENTRIES: [(&str, &str); 3] = [
     ("on_release", "release_tty"),
     ("on_ctty", "__proc_set_tty"),
 ];
-const FEXITS: [(&str, &str); 3] = [
+const FEXITS: [(&str, &str); 4] = [
     ("on_ksys_write_ret", "ksys_write"),
     ("on_do_writev_ret", "do_writev"),
     ("on_jobctrl", "tty_jobctrl_ioctl"),
+    ("on_n_tty_write_ret", "n_tty_write"),
 ];
 const MAPS: [&str; 3] = ["BYTES", "META", "STATS"];
 /// Pins of earlier builds that no program or map here has: removed with the set, or a hook
@@ -258,10 +259,12 @@ const SETTINGS_MAP: &str = "SETTINGS";
 /// must stay open in the object or in [`Capture`] (the rings, the counters, the level, the
 /// dark and untracked sets), which `PROBE` and `PTY_OWNERS`, used only by hooks that stay, need
 /// not.
-const RECORDING: [&str; 5] = [
+const RECORDING: [&str; 6] = [
     "on_exit",
     "on_ksys_write_ret",
     "on_do_writev_ret",
+    // Ends the descriptor found for a write's pty writes: attached before them.
+    "on_n_tty_write_ret",
     "on_pty_write",
     "on_pty_output",
 ];

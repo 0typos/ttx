@@ -403,6 +403,12 @@ struct OutputWrite {
     /// 1 while a write is in flight. A task writes one pty at a time; a second write seen
     /// meanwhile leaves neither claimed.
     live: u64,
+    /// The descriptor [`syscall_fd`] found open on `fd_tty` in the line discipline's write under
+    /// way, while `fd_live`: its later pty writes (a line and its line end, each tab) take it
+    /// without walking the descriptor table again. That write's exit clears it.
+    fd_tty: u64,
+    fd: u32,
+    fd_live: u32,
 }
 
 /// Each task's output write in flight. Its own storage: a write takes no shared lock and
@@ -531,17 +537,14 @@ fn add_stat(index: u32, value: u64) {
 /// at the exit of a write to the same tty through another descriptor is given that one.
 ///
 /// Read only where a pty is written. It was once stashed at every write's entry, which put a
-/// hash insert and delete on every write on the system.
+/// hash insert and delete on every write on the system. Found once a call (see
+/// [`OutputWrite::fd`]).
 #[inline(always)]
 fn syscall_fd(tty: *const u8) -> u32 {
     const PF_IO_WORKER: u32 = 0x10;
     const PF_KTHREAD: u32 = 0x0020_0000;
     let nr_at = off(&OFF_REGS_NR);
     if nr_at == 0 {
-        return FD_UNKNOWN;
-    }
-    let task = current_task();
-    if kread(task, off(&OFF_TASK_FLAGS), PF_KTHREAD) & (PF_IO_WORKER | PF_KTHREAD) != 0 {
         return FD_UNKNOWN;
     }
     // SAFETY: helpers for tracing programs; the registers are read with the probe helper.
@@ -557,6 +560,20 @@ fn syscall_fd(tty: *const u8) -> u32 {
         return FD_UNKNOWN;
     }
     let fd: u32 = kread(regs, off(&OFF_REGS_ARG0), FD_UNKNOWN);
+    let slot = unsafe { OUTPUT_WRITE.current(true).as_mut() };
+    if let Some(slot) = &slot
+        && slot.fd_live != 0
+        && slot.fd_tty == tty as u64
+        && slot.fd == fd
+    {
+        return fd;
+    }
+    // Only a task's own storage is ever found above: an io_uring worker's or a kernel
+    // thread's would have to have been filled below.
+    let task = current_task();
+    if kread(task, off(&OFF_TASK_FLAGS), PF_KTHREAD) & (PF_IO_WORKER | PF_KTHREAD) != 0 {
+        return FD_UNKNOWN;
+    }
     let fdt: *const u8 = kptr(kptr(task, &OFF_TASK_FILES), &OFF_FILES_FDT);
     if fd >= kread(fdt, off(&OFF_FDT_MAX), 0u32) {
         return FD_UNKNOWN;
@@ -567,7 +584,25 @@ fn syscall_fd(tty: *const u8) -> u32 {
     if kread(private, off(&OFF_TFP_TTY), 0u64) != tty as u64 {
         return FD_UNKNOWN;
     }
+    if let Some(slot) = slot {
+        slot.fd_tty = tty as u64;
+        slot.fd = fd;
+        slot.fd_live = 1;
+    }
     fd
+}
+
+// ssize_t n_tty_write(struct tty_struct *tty, struct file *file, const u8 *buf, size_t nr)
+//
+// A write through the line discipline has returned: what [`syscall_fd`] found in it is not
+// for the next, nor for work run as its call exits. Only writes to a terminal run this: the
+// clearing costs other writes nothing.
+#[fexit(function = "n_tty_write")]
+pub fn on_n_tty_write_ret(_ctx: FExitContext) -> u32 {
+    if let Some(slot) = unsafe { OUTPUT_WRITE.current(false).as_mut() } {
+        slot.fd_live = 0;
+    }
+    0
 }
 
 // ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
@@ -1299,12 +1334,10 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
                 stat(STAT_BYTE_DROP);
             }
             Some(slot) => {
-                *slot = OutputWrite {
-                    meta,
-                    tty: tty as u64,
-                    buf: buf as u64,
-                    live: 1,
-                };
+                slot.meta = meta;
+                slot.tty = tty as u64;
+                slot.buf = buf as u64;
+                slot.live = 1;
             }
             None => stat(STAT_BYTE_DROP),
         },
