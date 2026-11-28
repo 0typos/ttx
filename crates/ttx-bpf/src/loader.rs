@@ -481,6 +481,8 @@ impl Capture {
         let kbtf = AyaBtf::from_sys_fs().map_err(LoadError::KernelBtf)?;
         let mut loader = EbpfLoader::new();
         loader.btf(Some(&kbtf));
+        // The programs' per-task storage, which aya creates but has no userspace type for.
+        loader.allow_unsupported_maps();
         for ((global, _, _), off) in OFFSETS.iter().zip(&offsets) {
             loader.override_global(global, off, true);
         }

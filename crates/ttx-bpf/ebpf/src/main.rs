@@ -21,7 +21,7 @@ use core::arch::asm;
 use core::ptr::read_volatile;
 
 use aya_ebpf::{
-    bindings::{BPF_F_NO_PREALLOC, BPF_NOEXIST},
+    bindings::{BPF_F_NO_PREALLOC, BPF_LOCAL_STORAGE_GET_F_CREATE, BPF_NOEXIST},
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_user, generated,
@@ -343,9 +343,73 @@ static ARGS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STAT_COUNT, 0);
 
-/// Eligibility and terminal state sampled before the write wakes the reader.
-#[map]
-static OUTPUT_WRITES: HashMap<[u64; 3], Meta> = HashMap::with_max_entries(65536, BPF_F_NO_PREALLOC);
+/// A task's own storage (`BPF_MAP_TYPE_TASK_STORAGE`), laid out as a BTF map definition is
+/// read: each parameter is the length of the array a field points to. aya-ebpf has no type
+/// for it.
+#[repr(C)]
+struct TaskStorage<V> {
+    r#type: *const [i32; 29],
+    key: *const i32,
+    value: *const V,
+    max_entries: *const [i32; 0],
+    map_flags: *const [i32; BPF_F_NO_PREALLOC as usize],
+}
+
+// SAFETY: placeholders the loader replaces; never dereferenced here.
+unsafe impl<V> Sync for TaskStorage<V> {}
+
+impl<V> TaskStorage<V> {
+    const fn new() -> Self {
+        Self {
+            r#type: core::ptr::null(),
+            key: core::ptr::null(),
+            value: core::ptr::null(),
+            max_entries: core::ptr::null(),
+            map_flags: core::ptr::null(),
+        }
+    }
+
+    /// The current task's value, made (zeroed) if `create` and it has none; null if it has
+    /// none, or the kernel would not take the storage lock (a program on this task already
+    /// holds it).
+    #[inline(always)]
+    fn current(&self, create: bool) -> *mut V {
+        let flags = if create {
+            u64::from(BPF_LOCAL_STORAGE_GET_F_CREATE)
+        } else {
+            0
+        };
+        // SAFETY: the map is this static; the task is the current one, a trusted pointer.
+        unsafe {
+            generated::bpf_task_storage_get(
+                core::ptr::from_ref(self).cast_mut().cast(),
+                generated::bpf_get_current_task_btf(),
+                core::ptr::null_mut(),
+                flags,
+            )
+        }
+        .cast()
+    }
+}
+
+/// An output write between its entry and its exit: eligibility and terminal state sampled
+/// before the write wakes the reader.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OutputWrite {
+    meta: Meta,
+    tty: u64,
+    buf: u64,
+    /// 1 while a write is in flight. A task writes one pty at a time; a second write seen
+    /// meanwhile leaves neither claimed.
+    live: u64,
+}
+
+/// Each task's output write in flight. Its own storage: a write takes no shared lock and
+/// allocates nothing, as a hash keyed by thread did.
+#[unsafe(link_section = ".maps")]
+#[unsafe(no_mangle)]
+static OUTPUT_WRITE: TaskStorage<OutputWrite> = TaskStorage::new();
 
 /// Slave tty objects whose bytes are not captured (`ttx capture untrack`); the
 /// daemon fills and empties it. Pinned, so an untrack outlives a restart.
@@ -1218,27 +1282,32 @@ pub fn on_pty_write(ctx: FEntryContext) -> u32 {
     let side = pty(tty);
     let total: u64 = ctx.arg(2);
     let pid_tgid = bpf_get_current_pid_tgid();
-    let key = [pid_tgid, tty as u64, buf as u64];
     let output = side.subtype == PTY_TYPE_SLAVE;
     let Some(meta) = write_meta(tty, total, side, pid_tgid) else {
-        if output {
-            let _ = OUTPUT_WRITES.remove(key);
+        if output && let Some(slot) = unsafe { OUTPUT_WRITE.current(false).as_mut() } {
+            slot.live = 0;
         }
         return 0;
     };
     match meta.subtype {
         // Snapshot the input modes before these keys wake the reader.
         PTY_TYPE_MASTER => capture_write(meta, buf, total),
-        PTY_TYPE_SLAVE => {
-            if OUTPUT_WRITES
-                .insert(key, meta, u64::from(BPF_NOEXIST))
-                .is_err()
-            {
-                // Neither call can claim a permit if their keys collide.
-                let _ = OUTPUT_WRITES.remove(key);
+        PTY_TYPE_SLAVE => match unsafe { OUTPUT_WRITE.current(true).as_mut() } {
+            // Neither call can claim a permit if two are in flight on the task.
+            Some(slot) if slot.live != 0 => {
+                slot.live = 0;
                 stat(STAT_BYTE_DROP);
             }
-        }
+            Some(slot) => {
+                *slot = OutputWrite {
+                    meta,
+                    tty: tty as u64,
+                    buf: buf as u64,
+                    live: 1,
+                };
+            }
+            None => stat(STAT_BYTE_DROP),
+        },
         _ => {}
     }
     0
@@ -1249,12 +1318,15 @@ pub fn on_pty_output(ctx: FExitContext) -> u32 {
     let tty: *const u8 = ctx.arg(0);
     let buf: *const u8 = ctx.arg(1);
     let accepted: i64 = ctx.arg(3);
-    let key = [bpf_get_current_pid_tgid(), tty as u64, buf as u64];
-    let Some(mut meta) = (unsafe { OUTPUT_WRITES.get(key).copied() }) else {
+    let Some(slot) = (unsafe { OUTPUT_WRITE.current(false).as_mut() }) else {
         return 0;
     };
-    if OUTPUT_WRITES.remove(key).is_ok()
-        && accepted > 0
+    if slot.live == 0 || slot.tty != tty as u64 || slot.buf != buf as u64 {
+        return 0;
+    }
+    slot.live = 0;
+    let mut meta = slot.meta;
+    if accepted > 0
         && level() >= LEVEL_PTYS
         && UNTRACKED.get_ptr(&meta.tty_ptr).is_none()
         && !private_task((meta.pid_tgid >> 32) as u32)
