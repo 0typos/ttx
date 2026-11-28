@@ -30,7 +30,7 @@ Confidence: exploring | leaning | firm
 | P21 | Removal has levels, each taking what the one before took, named on the mark: `output` (the default: what was printed, its text and its search entries; the command line stays), `input` (what was typed for it), `context` (environment, working directory, launcher; a level of its own), `command` (command line, arguments, program path), `all` (everything but the note). Below them all, what retention already does: replay gone, text kept. A ladder, not separate choices. | leaning | 0 | 2026-11-27 | #p21-levels |
 | P55 | An archive is a tar of the store's own files for a selection (recordings, cut by period, owner or kind), their `text/` records, and the slice of the removals ledger (P12) that names them, with a manifest first: format, origin machine id and host name (P20), the origin's uid to user-name map, the selection, and each file's size and checksum. No index: it is rebuilt (P17). Packing reads only sealed files and writes nothing in the store. | exploring | 0 | 2026-11-27 | #p40-archive |
 | P56 | Unpacking makes a store of its own and never enters the capturing one: a new directory named by origin machine and archive id, staged under a temporary name and renamed into place whole, so it adds files, rewrites none, and a second unpack of one archive is refused, not merged. The capturing daemon never reads it; an imported store's uids grant nothing to local users until root maps them. | exploring | 0 | 2026-11-27 | #p41-unpack |
-| P57 | Restoring to view is P56's unpack read by P58's daemon, and nothing more: no restore into the capturing store, no index built by capture. Whether the unpack builds the index, or the viewer does on request (`--reindex`), is open. | exploring | 0 | 2026-11-27 | #p42-restore-to-view |
+| P57 | Restoring to view is P56's unpack, one first pass of the existing indexer over the new store before its rename, then P58's daemon: no restore into the capturing store, no new index format, and the viewer still writes nothing. A rebuild from `text/` alone is refused: what root's rules hide is marked in the raw segments' frames, so it would make hidden text searchable. | leaning | 1 | 2026-11-27 | #p42-restore-to-view |
 | P58 | `ttxd --view` serves a store for reading only: no kernel programs, retention, indexer, spool mirror, unclean-stop repair or settings; grants and keys in memory; `TTX_SOCKET` required and never the capturing daemon's path; root only. It reads the index the store has. Built. | leaning | 1 | 2026-11-27 | #p43-view |
 
 ## P1 eye test
@@ -838,6 +838,19 @@ restored store finds nothing until an index is built. Either the unpack
 runs the sandboxed indexer over the new store before its rename, or the
 viewer takes `--reindex`. The first keeps the viewer writing nothing; the
 second keeps unpack a copy.
+
+Settled 2026-11-27, by measurement. The indexer on an empty index already is
+the rebuild of P17: it renders what raw is kept, loads from `text/` what
+expired, and honours the marks in the frames. Release build, one core,
+under `nice`, as an ordinary user: the whole 12 GiB store (all but its
+index, copied to `/var/tmp`) indexed in one first pass of 277 s. Against a
+copy of the original index, taken moments before the store: commands
+611,135 to 610,445, submissions 41,505 to 41,505, text chunks 53,601 to
+53,566, recordings 100,242 to 100,306; the store went on recording between
+the two copies, so the differences are as expected and no table came back
+short. FTS's internal segment counts differ, as merges do. Not checked:
+that each hit is the same, row by row. So no index needs to be built in
+another way, and none travels in an archive.
 
 ## P58 view
 
