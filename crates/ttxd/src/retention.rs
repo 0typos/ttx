@@ -462,7 +462,13 @@ fn evict_output(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, 
     use ttx_log::piped;
     let mut gone = 0;
     let mut held = 0;
-    for user in fs::read_dir(data.join("runs"))?.flatten() {
+    // `runs/` is made by the first command kept: a store without one holds no output.
+    let users = match fs::read_dir(data.join("runs")) {
+        Ok(users) => users,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e),
+    };
+    for user in users.flatten() {
         if !user
             .file_name()
             .to_str()
@@ -471,7 +477,11 @@ fn evict_output(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, 
             continue;
         }
         let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        for run in fs::read_dir(user.path())?.flatten() {
+        // A user's directory can go mid-pass, as a run's can.
+        let Ok(runs) = fs::read_dir(user.path()) else {
+            continue;
+        };
+        for run in runs.flatten() {
             let Ok(entries) = fs::read_dir(run.path()) else {
                 continue;
             };
@@ -1652,5 +1662,11 @@ mod tests {
         assert!(piped::path(&run, 1, 0).exists() && !piped::path(&run, 2, 0).exists());
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
         assert_eq!(held, 124 + 148);
+    }
+
+    #[test]
+    fn a_store_that_has_kept_no_output_holds_none_and_is_no_failure() {
+        let data = tempfile::tempdir().expect("tempdir");
+        assert_eq!(evict_output(data.path(), 300, 7).expect("evict"), (0, 0));
     }
 }
