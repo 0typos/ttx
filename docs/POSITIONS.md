@@ -906,13 +906,14 @@ keys), so it goes past the skeptic before any code.
 
 | id | position | confidence | revisions | last challenged | evidence |
 |----|----------|------------|-----------|-----------------|----------|
-| P59 | Five stories are first class, each one command or one click and each tested end to end: hand a session to an agent for a while; see what every key and token can do; take everything back from one holder; a standing service on a group; an agent asks for one more session. | leaning | 0 | 2026-11-29 | #p59-stories |
+| P59 | Five stories are first class, each one command or one click and each tested end to end: hand a session to another program for a while; see what every key and token can do; take everything back from one holder; a standing service on a group; a holder asks for one more session. | leaning | 0 | 2026-11-29 | #p59-stories |
 | P60 | Handing over is asking and approving, for anyone and not only a key made with `--may-request`: `ttx access request SESSION --bits BITS REASON` waits, the owner approves it by its id, and the daemon gives the secret to the waiting requester over its connection. No file, and nothing on the approver's screen. Key files stay for long-lived services. | leaning | 0 | 2026-11-29 | #p60-request-and-approve |
 | P61 | An approval is a person's when one of three things shows it: it was typed at a `ttx shell` (decision 57), it came from a dashboard sign-in holding the permission of P62, or an enrolled security key was touched for it (P63). The record says which. Root is as it was. A session's name or id is all that names the target; where the approval is typed does not matter once one of the three holds. | leaning | 0 | 2026-11-29 | #p61-proof |
 | P62 | The dashboard approves and denies requests, revokes, and shows what each key and token may do. It never makes or shows a secret. Approving is a sign-in permission of its own, beside delete and control, and is recorded as P54 has it, with the sign-in named. | leaning | 0 | 2026-11-29 | #p62-dashboard |
 | P63 | A touch in a terminal is a signature by an enrolled OpenSSH security-key key (`ed25519-sk`), asked of the SSH agent, so it works over `ssh -A` with the key plugged in where the person sits. A user enrols several. The terminal prints the request first, and the signature is over that request and no other: its id, holder, sessions, bits and expiry. Enrolled apart from the dashboard's passkeys, which are other credentials on the same device. | leaning | 0 | 2026-11-29 | #p63-touch |
 | P64 | One view and one takeback: `ttx access` lists tokens, keys and waiting requests by holder with bits, sessions, expiry and last use, as text and JSON, matching the dashboard's page; `ttx access revoke HOLDER` revokes all of a holder's at once. | leaning | 0 | 2026-11-29 | #p64-view |
 | P65 | Order: the request flow with dashboard approval first, then the touch in a terminal, then the view and takeback. | leaning | 0 | 2026-11-29 | #p65-order |
+| P67 | ttx has no concept of an agent. No command, flag, help text, message, JSON field or RPC says the word or means it: there are people, and holders of keys and tokens, whatever they are. What is `ttx shell --agent` today (a session with no shell that runs exact commands, one at a time) keeps its behaviour and gets a name that says what it does. Extends P10. | firm | 0 | 2026-11-29 | #p67-no-agents |
 | P66 | Not designed: how an enrolment is itself shown to be a person's; whether the daemon checks an SSH signature with a crate or by running `ssh-keygen -Y verify`; how the owner hears of a new request; whether a passkey without a PIN may approve; whether P60 settles P9. | exploring | 0 | 2026-11-29 | #p66-open |
 
 ## P59 stories
@@ -920,7 +921,7 @@ keys), so it goes past the skeptic before any code.
 As the user would meet them:
 
 ```sh
-# an agent, holding nothing
+# another program, holding nothing
 ttx access request testing --bits rx "run the test commands"   # waits
 
 # the owner, in any terminal
@@ -944,16 +945,25 @@ specific ttx shell I would like it to be by name or id", and then asked for a
 YubiKey-style attestation that works from an SSH session with several keys
 enrolled.
 
-What each of the three stops is a process running as the user, an agent
-among them, approving its own request. Set aside: a setting that turns the
-check off (the agent then grants itself); `sudo` (a touch on this host only,
+What each of the three stops is a process running as the user approving
+its own request. Set aside: a setting that turns the
+check off (any process of the user's then grants itself); `sudo` (a touch on this host only,
 and the record says root); a desktop prompt (nothing over SSH); codes from a
 phone (a second enrolment, weaker than a key).
 
-A touch shows a person was there, not what they agreed to: an agent can start
+A touch shows a person was there, not what they agreed to: a process can start
 an approval and wait for a touch meant for something else. Hence the request
 printed first and the signature bound to it in P63. Logging in over SSH with
 the same key shows presence at login and is not an approval.
+
+## P67 no agents
+
+Stated by the user (2026-11-29): "I don't want ttx to have any concept of
+agents so none of the commands should have that as a thing that it knows
+about." Today the word is in `ttx shell --agent` and its `--token`, in the
+help of `exec --session`, `shell list`, `token issue` and `key create`, in
+comments in `proto/api.proto`, and 34 times in `docs/operator.md`. The new
+name for the session with no shell is not chosen.
 
 ## P63 touch
 

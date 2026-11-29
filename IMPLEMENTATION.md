@@ -390,7 +390,7 @@ restart, check the receipt, and verify that rebuild does not restore content.
 ### Access workflow
 
 - Follows expanded live input. The design is positions P59 to P66 in
-  [`docs/POSITIONS.md`](docs/POSITIONS.md): an agent asks for access and a
+  [`docs/POSITIONS.md`](docs/POSITIONS.md): another program asks for access and a
   person approves from the dashboard, with a touch of an enrolled security
   key in a terminal (also over SSH), or typed at a `ttx shell`; one view of
   what every key and token may do; one command to take a holder's back.
