@@ -427,5 +427,54 @@ command; (7) `output` inside a terminal recording, after storage step 1;
 (8) `input`, `command`, `all`. After the catalogue: lookups by it, packing,
 archives and imports.
 
-Not settled: whether a keep mark outranks the caps; a budget for what
-clean-up may cost.
+Not settled: whether a keep mark outranks the caps.
+
+Steps 1 to 6 are built (2026-11-28, `410ba06` on `main`; the live daemon
+runs `eb5a9d2`, which lacks only the marks' move into their recordings).
+
+Settled while building:
+
+- P18: a mark is a tag (decision 47), and a remove mark hides nothing. A
+  mark does not outlive its recording: a recording's marks are a file in
+  its own directory, written under the lock deletions take, and the daemon
+  holds no table of them. One recording holds at most 4,096.
+- What clean-up may cost: a retention tick removes at most 2,000 deleted
+  directories or spends 50 ms, whichever comes first, and always removes
+  one. On the live store that was about 360 directories a minute, with the
+  daemon's CPU unchanged.
+- A ledger's last record that is full length and fails its checksum is cut
+  as a torn tail. Stopping the daemon for it waits for a repair command.
+
+Measured on the live store, 95 minutes after the deploy: of 10,998 output
+files written since, none was an end alone (64% were before); 34,424 of
+68,954 tombstone directories were gone; start to capturing took 2.2 s
+against 6.9 s (the earlier after a reboot); one listing of the store's
+commands took 1.4 s. Not counted: that `runs/` tombstones drain after
+`terminals/`.
+
+Owed, none built:
+
+- An output removal cut short by a crash is finished by the sweep, inside
+  its budget, and asking again is not refused for one already begun
+  (decided 2026-11-28; skeptic before code). Today its files stay on disk,
+  unserved, until someone asks again, and asking again is refused once
+  anything else of the run has expired.
+- A deleted run's derived text is removed only by the first delete; after
+  a crash it waits for the indexer.
+- The mark that says an index scrub is owed is written without a sync, so
+  a power cut can lose the one scrub a removal asks for.
+- Marking takes the deleter's lock with no bound per user: many callers at
+  once could keep it busy (suspected, not measured).
+- A command's mark names it by its derived id, which a re-derivation can
+  move. The step that first acts on marks names it as the ledger does, by
+  command number and where it starts.
+- Labels are still a table in the daemon, forgotten after a deletion by a
+  detached task: the race marks had.
+- No test covers: the mark handlers end to end (the lock, a mark refused
+  after a deletion, another user's recording), the search filter for
+  removed output (`removed_output`), the indexer's watch on a ledger, a
+  marked directory that is tombstoned.
+- The fixes to the last review's two findings on marks (an expired
+  recording, a move that failed) were not reviewed again.
+- The daemon logs nothing when the sweep succeeds (see the open risks in
+  `IMPLEMENTATION.md`).
