@@ -24,10 +24,386 @@ health.
 | 3 | Explicit activation and operator tooling | Queued | Verify preflight, install, enable, status, upgrade, rollback, and uninstall on fresh and existing installs. Show effective configuration and degraded components. Preserve recordings unless removal is requested. `just deploy` covers upgrade and rollback on one host today. `ttxd` still parses its flags by hand. |
 | 4 | Dashboard and session discovery | Queued | Verify navigation, command inspection, replay, and health with large histories, slow responses, and unavailable components. Paginate and filter by session before limiting results, and show when search is incomplete. `ttx list` and `ttx list --tree` show open runs and their writing commands; the dashboard does not yet. |
 
+### Feature rollout
+
+The following scope and rollout order are confirmed for the first release.
+
+1. **Capture, recovery, and purge.** Establish terminal latency, capture loss,
+   and query latency budgets on representative Linux hosts. Verify the capture
+   shedding order under mixed load, recovery after storage failure, and purge
+   across all three configurable retention tiers after restart and rebuild.
+2. **Find and Inspect.** Ship the failed-build workflow with equivalent CLI
+   text and JSON, output context, replay, and explicit lag and expiry. Verify
+   the query latency budget under concurrent capture.
+3. **Human-curated grouping.** Support grouping activity on one terminal and
+   named groups of related commands. Verify retraction and rebuild for both.
+4. **Expanded live input.** Develop keys and bytes for managed shells and
+   unmanaged PTYs behind explicit opt-in. Keep that opt-in until both paths
+   independently pass their acceptance gates below.
+
 Work through one component boundary at a time. Record its current behavior,
 measure a baseline, simplify or fix the highest-impact failure, and verify
 the change before moving to the next slice. Update the milestone status
 with the evidence and remaining limitations at each checkpoint.
+
+### Operator configuration follow-ups
+
+| Item | Status | Work to track |
+|---|---|---|
+| Daemon config file | Planned, milestone 3 | Read `/etc/ttx/ttxd.toml` by default, accept `--config PATH`, and move startup flags to clap. Document precedence between built-in defaults, the file, startup flags, and persisted operator settings. |
+| Config discoverability | Requested, milestone 3 | Generate a valid, commented example from the daemon's settings definitions. Show accepted values, defaults, and list replacement semantics. Consider `--print-config` to show effective values and their sources. |
+| Relay configuration | Baseline gap, milestones 2 and 3 | `--relay-commands` changes live reporting. Unmarked command indexing uses a built-in list. Support `relay_commands` in the config file and use the effective list in both paths. Define and document whether an empty list disables relay matching. |
+| Relay detection and defaults | Evaluate, milestone 2 | Live detection checks all members of the foreground process group. Indexing checks the group leader. Verify pipelines and wrappers such as `proxychains ssh` before changing the heuristic. Evaluate `tmux` and `screen`, and whether `kubectl` can be limited to interactive `exec` and `attach`. Keep current defaults pending evidence. |
+
+- Document the daemon's Unix-socket API for direct clients in milestone 3.
+  Link the protobuf schema and cover connection setup, peer credentials and
+  grants, public versus internal RPCs, error and stream-resume behavior, and
+  compatibility expectations. Include runnable read-only client examples.
+
+### Recording immutability and throughput
+
+- Preserve committed recording frames as append-only evidence. Corrections
+  append assertions. Only purge, through operator deletion or configured
+  retention, may remove recorded content. Audit recovery, mirroring, and
+  retention against that invariant in milestones 1 and 2.
+- SQLite search and history tables are rebuildable derived state and currently
+  replace rows during re-indexing. Measure sustained capture and concurrent query
+  throughput in milestone 2 before deciding whether derived-state writes need
+  to change.
+
+### Storage efficiency follow-ups
+
+- Measured 2026-11-25 ([storage design](docs/storage-design.md)): compressing
+  sealed files gives 4x; owner-scoped command deltas come within 1.2x of
+  content-defined chunking, so chunking is dropped (decision 40). Repeat with
+  repeated builds and test runs.
+- Benchmark independently compressed blocks in newly sealed segments against
+  the current format. Preserve logical frame coordinates and bounded seeks.
+  Measure capture overhead, index catch-up, and p95 time to first replay frame.
+  Keep raw content addressing deferred until measured savings justify shared
+  blob lookup and purge costs. Preserve per-recording access and verify that
+  purge removes shared content once its last retained reference expires.
+
+### Layered retention
+
+- Give raw replay the shortest retention horizon, searchable rendered text a
+  longer one, and command metadata the longest. Make the three tiers
+  configurable and report what remains available for each result.
+- A tier's configured age sets its maximum lifetime. Its storage cap can
+  expire data sooner. Show whether age or storage pressure caused expiry.
+  Test age and cap independently for each tier, including early eviction.
+- Keep command text, directory, timing, outcome, and capture coverage in the
+  metadata tier. Expire all output excerpts with searchable text, including
+  cached command previews. Test metadata-only results and verify that explicit
+  purge also removes command arguments and paths.
+- Explicit purge applies across all three tiers and all app-managed copies.
+  Test each expiry independently, interrupt purge and restart, then rebuild
+  the index and verify that purged content does not return.
+
+### Capture and query contention
+
+- On low-end hosts, measure output bytes and event rate, ring drops, disk
+  write and sync latency, memory pressure, and index lag under concurrent
+  capture, indexing, search, and replay (milestones 1 and 2).
+- Use a repeatable mixed workload on a named low-end Linux host. Compare
+  terminal latency with capture disabled and enabled. Set user-facing limits
+  and an overhead budget after measuring the baseline. Record p95 terminal
+  latency, loss by source, p95 short-query latency, and time to first replay
+  frame for release acceptance.
+- Prioritize capture and terminal responsiveness under contention. Throttle
+  index catch-up and expensive searches and replays first, while reserving
+  capacity for short indexed queries. If capture still overloads, shed pipe
+  output first, then observed PTY output, with managed shells last. Support
+  source-specific exclusions and make capture loss and index lag visible.
+- Test tiny PTY writes alongside a pipe flood and concurrent search. Measure
+  capture loss, terminal latency, p95 query latency, and time to first replay
+  frame. Verify that shedding follows the configured source policy.
+
+- Test bursts of tiny writes independently of byte throughput. Measure what
+  more ring headroom and bounded same-terminal batching each buy. Preserve
+  stream order and prompt delivery, then prefer dropping lower-priority
+  sources over filtering by write size. Keep loss visible in recordings.
+
+### Capture exclusions
+
+- Preserve the PTY capture boundary at level `pipes`: a pipeline whose
+  processes have a controlling terminal records only what reaches the PTY.
+  Add a guest regression with a binary sentinel sent from `cat` to `grep`
+  and verify only the visible result is recorded. Cover commands launched
+  without a controlling terminal separately, where pipe capture can apply.
+- Add daemon policy to exclude capture by executable name or path per source
+  (`pipes`, `ptys`, `shells`), with pipe exclusions usable independently.
+  For one-off process IDs, bind the exclusion to a process lifetime so PID
+  reuse cannot inherit it. Define whether rules match the writer or the
+  owning command, how descendants and mixed pipelines behave, and which
+  command metadata remains. Apply exclusions before retaining output, and
+  verify both copies of a managed terminal honor the configured scope.
+
+### Dashboard process boundary
+
+- Keep the dashboard optional and independently startable as
+  `ttx dashboard serve`. It serves loopback HTTP and uses the daemon's scoped
+  Unix socket APIs for history and replay. Revisit a dedicated executable if
+  packaging, independent upgrades, or a narrower privilege boundary need it.
+
+### Release acceptance gaps
+
+- Keep fast component checks on routine changes. Gate releases on real PTY,
+  crash, purge, and input scenarios in the guest suite. Use small fixtures
+  with independently specified output, exit status, and excluded bytes.
+  Check replay and search against those expectations both before and after
+  an index rebuild.
+- Show [capture coverage](GLOSSARY.md#language) for requested intervals in
+  the CLI and dashboard. Report covered only with affirmative evidence, known
+  loss when confirmed, and coverage unknown when evidence is insufficient.
+  Report replay expiry and index lag separately.
+- Exercise correction rebuilds and interrupted purges in the same recovery
+  matrix as daemon crashes, disk-full events, and power loss.
+- Verify purge across raw and derived archives, managed copies, and SQLite
+  scrub. Document what remains in tombstones, exports, and backups.
+- Measure attribution accuracy for marked and unmarked shells, pipelines,
+  remote relays, and nested terminals. Verify rollback across recording,
+  index, and pinned eBPF format changes on supported hosts.
+
+### Human-curated grouping
+
+Boundary assertions currently merge a command into its predecessor in the same
+recording. Terminal ranges and related-command groups each have an explicit
+name and type, plus a stable ID that can be queried directly. Test that lookup
+by ID survives rename and index rebuild.
+
+Allow duplicate names. Resolve names among groups the caller can see, with
+optional type narrowing. If multiple visible matches remain, return their
+names, types, and IDs and require a narrower selector. Test that a restricted
+group with the same name does not affect lookup.
+
+**Same-terminal activity**
+
+- Anchor a [terminal range](GLOSSARY.md#language) to the recording and its
+  start and end positions. Replay the full interval, including SSH or TUI
+  output with uncertain command attribution. Show recognized commands as
+  annotations. Test that changing command boundaries and rebuilding leaves
+  the replay interval unchanged.
+- Allow disjoint and fully nested ranges. Derive the hierarchy from their
+  boundaries. Refuse a partial overlap and show both conflicting intervals.
+  Test nesting, adjacent ranges, and a range that crosses another's end.
+- Restore the screen at the range start from retained evidence when possible,
+  then play the selected interval. If expiry or a gap prevents reconstruction,
+  label the starting screen incomplete and play the retained interval. Compare
+  a mid-Vim range with the same starting screen in a full replay.
+
+**Related commands**
+
+- Use retractable membership assertions for explicit named, flat groups. A
+  command may belong to multiple groups. Preserve its identity, exit code,
+  and output range. Allow commands from any recording or run in the same
+  local store. Apply each member's existing access checks. Test a group with
+  commands from a managed shell, an observed PTY, and a no-terminal run.
+- Check access to the group name separately. Filter members by the reader's
+  command permissions before computing counts, search results, or replay
+  links. Membership grants no additional recording access. Test that CLI text,
+  JSON, and the dashboard reveal neither restricted members nor their count.
+- Require group edit permission and command read permission when adding a
+  member. Record the actor in the assertion. Test that read-only callers
+  cannot add members and that restricted and nonexistent command IDs produce
+  the same response for an editor.
+- Show one labeled output section per command, ordered by command start with
+  a deterministic tie-breaker. Test overlapping commands from different
+  terminals to verify that their output stays in separate sections.
+- Summarize coverage with counts of covered commands, commands with known
+  loss, and commands with unknown coverage. Count each member command
+  once, show its status beside its output, and keep expiry and indexing lag
+  separate. Test the counts through assertion retraction and rebuild.
+- Explicit purge removes affected commands from groups and their output,
+  search results, and counts. Preserve the named group even if it is empty.
+  Raw replay expiry alone retains membership while command metadata remains.
+  Test restart and rebuild with older assertions referring to purged members.
+- If a boundary correction removes a command from the derived index, keep
+  its membership assertion inactive. Restore membership if the same command
+  returns. Test merge and retraction without transferring membership to the
+  surviving command. Purge takes precedence over restoration.
+
+The earlier single-parent, expected-parent move, and dependent-retraction
+rules are open for same-terminal activity if its design calls for them.
+
+### First-release acceptance scenarios
+
+The [approved stories](DELIVERABLES.md#2-primary-user-stories-and-operational-scenarios)
+cover history and managed agent work. The confirmed scenarios below extend
+that baseline and follow the [feature rollout](#feature-rollout). Expanded
+input stays opt-in until its target-specific gates pass.
+
+| Actor and situation | What they need to do or answer | Current path and gap |
+|---|---|---|
+| Operator returning to a failed build | Find the right invocation, inspect the error and exit status, and replay the retained interval | Store search, command lookup, and export exist. Find and Inspect brings the evidence and freshness into one result. |
+| Person and agent sharing a managed shell | Find the live terminal, follow its output, grant limited control, and hand control back | Managed grants, live follow, and submission exist. Clarify how users see who can type, how the human takes over, and what receipt shows the result of each send. |
+| Operator assisting in an unmanaged PTY | Identify the live foreground, authorize control without restarting the program, send a key or bytes, and observe the result | Host-root input can target a foreground shell today. Scoped input to an existing editor or other foreground program is planned and needs its own delivery guarantees. |
+| Tool author automating either terminal type | Resolve a stable target, tell which input is allowed, send a bounded request over the Unix socket, and follow output | Existing RPCs cover terminal listing and parts of input and follow. Document capability discovery, refusal and partial delivery, and which interface clients should use. |
+| Operator handling a sensitive or expired recording | Tell whether capture missed output, replay expired, or indexing is behind. Purge when required. | Loss and expiry are reported in some paths. Consistent coverage and three-tier purge verification are planned. |
+
+The end-to-end control scenario finds a running build, inspects the terminal's
+capabilities, grants temporary control, follows output from a send receipt,
+and takes back input while the build continues.
+
+#### Managed human-to-agent handoff
+
+As a person working in a managed shell, I want to let an agent run a build
+in that terminal, follow what it does, and take back control without losing
+the terminal or the work already done.
+
+Ship the complete workflow in the CLI first. Expose state and takeback in a
+shared daemon contract so the dashboard can use the same permissions and
+show the same result.
+
+1. Identify the live terminal by ID or visible label. Show its foreground
+   activity and the permissions the agent would receive.
+2. Default to time-limited shell submission and live follow in the selected
+   terminal. Named keys, exact bytes, and retained history require explicit
+   permission. Allow the person to limit how far back that history goes.
+   Show the permissions and expiry before issuing the grant. The agent
+   confirms the target, submits when the line is clear, and follows output.
+   Show the send result separately from the build's outcome.
+3. Let the person take control back with one action. Disable the agent's
+   input and refuse queued sends. Preserve existing read access, running work,
+   and history. Make interrupt a separate action, and require an explicit
+   regrant before the agent can send again.
+
+Use a guest test with a partially typed human command, a running agent build,
+and a queued agent send during takeback. Verify that human input is preserved,
+agent submissions and outcomes are attributable, and any rejected send has a
+visible reason. Include an agent that holds a lock when takeback occurs.
+
+Fix the retained-history cutoff when issuing the grant. A 15-minute lookback
+issued at 10:00 keeps a 09:45 cutoff until expiry. Enforce it in search,
+previews, group views, and replay. Test a command crossing the cutoff so
+earlier command text or output cannot leak through a derived view.
+Allow safely isolated output after the cutoff and label the result as clipped
+by the grant. Omit earlier command details and screen state from before the
+cutoff. Omit derived output when its sources cannot be safely separated.
+
+#### Assist in an unmanaged PTY
+
+As an operator helping in an existing terminal, I want to identify and
+briefly control the foreground application without restarting it or wrapping
+the shell. Resolve the live terminal by ID, show and authorize the foreground
+target, send a named key or bounded payload, and inspect the receipt and
+resulting output if permitted. Explain differences in input arbitration and
+delivery guarantees from the managed flow.
+
+Refuse a send when competing human input is detected. Report that unmanaged
+input can interleave even when the send is accepted. Keep delivery status
+separate from that limitation. Test pending human input at submission and
+human input arriving during delivery.
+
+#### Automate control over the Unix socket
+
+As a tool author, I want to resolve a live terminal by stable ID, inspect
+what I can do, and handle a send result in code. Use a shared daemon
+capability query for direct clients, the CLI, and the dashboard. Report the
+terminal type, permitted operations, grants needed, and current foreground
+when visible to the caller. Recheck authority and identity at delivery.
+Test a foreground change after inspection and verify that no input reaches
+the replacement target.
+
+Return a receipt with target, time, and delivery result. Include a follow
+position and a link to the resulting command when each is available and the
+caller may read it. Treat subsequent output as context unless the system can
+verify its association with the send. Test a managed command link and an
+unmanaged send followed by unrelated human or application output.
+
+Accept a caller-provided request ID and allow read-only receipt lookup under
+the same access checks. Lookup never submits input. If the receipt is
+unavailable, report uncertain delivery. Test disconnect after input is
+accepted, then reconnect and look up the receipt without another send.
+
+#### Resume work on a host
+
+As a person returning to a host, I want to find the terminal or run where
+I left off, see whether work is still active, and inspect recent output
+before deciding to follow it. Start from a project directory, terminal, or
+run. Show a stable target ID, current activity when known, the latest
+retained command and output context, and a way to follow live output.
+
+Open details for one unambiguous match. For several matches, return a short
+ranked list with stable IDs, match reasons, activity, and freshness, then let
+the caller select a target. Test an active build alongside a more recently
+noisy log tail and a finished test run.
+
+`ttx list` and its `--tree` view show live terminals and runs. History lookup and
+live follow are separate operations today. Present live observations and
+latest indexed history in distinct sections, with the observation time and
+index freshness. Show unknown when live evidence is missing. Show observed
+background work even when the shell holds the foreground. Test a running
+build while the index still reflects the previous invocation, and a shell
+prompt with a background build still writing.
+
+#### Investigate an incident across terminals
+
+As an operator starting from a known failure, I want to find nearby activity
+and collect relevant commands for later inspection. Pivot from a Find and
+Inspect result to commands and terminal ranges within an explicit time
+window and local scope. Show why each candidate matched and apply the usual
+access checks before listing it. Add related commands to a named group by
+explicit assertion. Test a relevant diagnostic on another terminal and an
+unrelated backup at nearly the same time. Proximity alone creates no group
+membership or causal claim.
+
+#### Verify a purge
+
+As an operator purging a sensitive recording, I want to verify what callers
+can still retrieve and whether cleanup finished. Return a content-free,
+queryable receipt that distinguishes removal from search, group views, and
+replay from cleanup of app-managed copies and index scrubbing. Report cleanup
+as pending, complete, or failed. Interrupt purge after the tombstone, then
+restart, check the receipt, and verify that rebuild does not restore content.
+
+### Addressable terminal input
+
+- Support both send-keys and send-bytes for managed `ttx shell` sessions and
+  unmanaged PTYs. Keep target resolution consistent and use separate delivery
+  mechanisms and documented guarantees.
+- Accept one bounded payload per send-bytes request. Use the same result
+  contract for both paths. Report refusal, a verified accepted byte count
+  (including partial acceptance), or uncertain delivery. Never retry a send
+  automatically. Acceptance by the kernel or proxy conveys no guarantee that
+  the foreground application consumed those bytes.
+- Encode mode-dependent named keys only when the terminal mode is known.
+  Identify the unsupported key on refusal. Allow callers to supply the exact
+  sequence with send-bytes under the same target authorization. Test cursor
+  keys in normal, application, and unknown modes on both target types.
+- Require daemon-wide opt-in and an explicit, short-lived operator grant for
+  unmanaged keys and bytes. Bind the grant to the live terminal identity and
+  intended foreground target. Refuse delivery if either identity changes,
+  including when a replacement terminal reuses the old PTY number.
+- Audit the actor, target, time, request length, and delivery result. Keep
+  normal terminal recording rules, including recording echoed output where
+  applicable. Test that the audit trail contains no separate payload copy.
+- Test both paths for byte and key delivery, target replacement, concurrent
+  input, and permission failures. Distinguish bytes accepted by the input path
+  from bytes consumed by the foreground application.
+- Gate expanded input with `just check`, `just root-smoke`, and dedicated guest
+  scenarios under `just kvm-acceptance`. Replace a PTY after authorization but
+  before delivery and verify zero bytes reach the replacement. Verify partial
+  delivery and concurrent human typing on the unmanaged path independently of
+  the managed path, including what the caller sees and what is audited.
+
+### Find and Inspect
+
+- Lead with inspecting the latest failed build. Return the matching command,
+  directory, exit status, and a bounded verbatim excerpt with its source and
+  replay entry point. Show matching lines and context for text searches and
+  the retained output tail for command-only queries. Provide equivalent text
+  and JSON results. Diagnosis and suggested fixes are outside this workflow.
+- Start with explicit selectors for command identity, directory or group,
+  failure, and recency. Show the selected scope and what matched. Test that
+  a newer failure in another checkout and a command that merely mentions the
+  requested invocation cannot silently replace the intended result.
+- Return immediately when the index is behind. Label a result “latest indexed
+  match,” or report “no indexed match yet” if none is available. Show the
+  indexed-through point when known and explain that newer matches may exist.
+  Test both outcomes with capture ahead of the index.
+- Keep retained text useful when raw replay has expired. Show expiry
+  explicitly and measure query latency under concurrent capture.
 
 ### Next action
 

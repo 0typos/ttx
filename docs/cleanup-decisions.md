@@ -2,6 +2,14 @@
 
 This log records decisions made on the cleanup branch and questions deferred during implementation.
 
+## Capture priority under load
+
+Give `ttx shell` the strongest capture guarantees, followed by observed PTY sessions, then piped command output. When capture reads or writes fall behind, shed piped output first to preserve PTY data. If pressure persists, favor `ttx shell` over observed PTYs. Record gaps for dropped data.
+
+Within each class, let operators raise or lower the relative priority of individual sources, including particular PTYs and piped command outputs. Prefer retaining higher-priority sources when their class has to shed data. Show operators each source's recent input, retained and dropped byte rates and resource use where attributable, so they can identify the largest contributors and limit noisy sources' capture rates without slowing the source processes.
+
+Use these priorities when reviewing shared capture paths on this branch. Under mixed load, check that pipe loss is reported and precedes terminal loss. Within a class, check whether the favored source retains more data under comparable load and whether the operator can identify and limit the loudest source.
+
 | Question | Decision |
 |---|---|
 | What happens when the saved capture settings cannot be read? | Start in shells-only mode with observed typing off and report a health notice. Only a missing settings file uses startup flags. Keep the unreadable file available for diagnosis. |
