@@ -2902,8 +2902,10 @@ impl Ttxd for Service {
                     "no such recording of yours"
                 }));
             }
-            crate::marks::set(&dir, &target.1, mark)
-                .map_err(|error| Status::internal(format!("could not save the mark: {error}")))
+            crate::marks::set(&dir, &target.1, mark).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => Status::failed_precondition(error.to_string()),
+                _ => Status::internal(format!("could not save the mark: {error}")),
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;

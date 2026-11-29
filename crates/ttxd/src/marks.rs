@@ -16,6 +16,7 @@ use ttx_log::removals::Level;
 use ttx_log::tombstone;
 
 const FILE: &str = "marks";
+const TEMP: &str = "marks.tmp";
 /// How many marks one recording and its commands may hold. A command's id is taken on
 /// the marker's word (which commands a recording holds is the index's to say, and the
 /// index is derived), so this is what keeps one file small.
@@ -82,54 +83,63 @@ pub fn set(dir: &Path, command: &str, mark: Option<Mark>) -> io::Result<bool> {
         return Ok(false);
     }
     match mark {
-        Some(mark) => {
-            if !marks.contains_key(command) && marks.len() >= MOST_OF_ONE {
-                return Err(io::Error::other("too many marks on one recording"));
-            }
-            // One that holds nothing is not a recording yet: its owner's claim of the
-            // directory takes it only while it is empty.
-            let holds = fs::read_dir(dir)?
-                .flatten()
-                .any(|e| e.path().extension().is_some_and(|x| x == "seg"));
-            if !holds {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "the recording holds nothing yet",
-                ));
-            }
-            marks.insert(command.to_owned(), mark);
-        }
-        None => {
-            marks.remove(command);
-        }
-    }
+        Some(mark) => marks.insert(command.to_owned(), mark),
+        None => marks.remove(command),
+    };
+    write(dir, &marks)?;
+    Ok(true)
+}
+
+/// Write `marks` as the whole of what the recording at `dir` holds, or with none take the
+/// file away.
+fn write(dir: &Path, marks: &BTreeMap<String, Mark>) -> io::Result<()> {
     let path = dir.join(FILE);
     if marks.is_empty() {
-        fs::remove_file(&path)?;
-    } else {
-        let temp = dir.join("marks.tmp");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        for (command, mark) in &marks {
-            writeln!(
-                file,
-                "{command}\t{}\t{}\t{}\t{}",
-                mark.verb.name(),
-                mark.level.name(),
-                mark.uid,
-                mark.at_unix_ns
-            )?;
-        }
-        file.sync_all()?;
-        fs::rename(&temp, &path)?;
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
     }
+    if marks.len() > MOST_OF_ONE {
+        return Err(io::Error::other("too many marks on one recording"));
+    }
+    // A directory with nothing in it is not a recording yet, and its owner's claim takes
+    // it only while it is empty (a crashed claim's own dot file aside). One whose bytes
+    // have all expired still holds their markers, and is marked like any other.
+    let holds = fs::read_dir(dir)?.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        !name.starts_with('.') && name != FILE && name != TEMP
+    });
+    if !holds {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the recording holds nothing yet",
+        ));
+    }
+    let temp = dir.join(TEMP);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    for (command, mark) in marks {
+        writeln!(
+            file,
+            "{command}\t{}\t{}\t{}\t{}",
+            mark.verb.name(),
+            mark.level.name(),
+            mark.uid,
+            mark.at_unix_ns
+        )?;
+    }
+    file.sync_all()?;
+    fs::rename(&temp, &path)?;
     // The rename is what a restart reads; a directory that will not sync is not undone.
     let _ = File::open(dir).and_then(|dir| dir.sync_all());
-    Ok(true)
+    Ok(())
 }
 
 /// Every marked recording in the store at `data`, by key, with its directory: what root
@@ -157,45 +167,76 @@ pub fn marked(data: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Move the marks an earlier daemon kept in one file beside the store into the
-/// recordings they are on, once, at start. A mark on a recording that has gone, or that
-/// cannot be written, is dropped: a mark does not outlive what it is on.
+/// recordings they are on, at start, each recording's written once. A mark on a recording
+/// that has gone is dropped: a mark does not outlive what it is on. One that could not be
+/// written stays in the old file, which is tried again at the next start.
 pub fn migrate(data: &Path) {
     let old = data.join(FILE);
-    let Ok(text) = fs::read_to_string(&old) else {
-        return;
+    let text = match fs::read_to_string(&old) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("ttxd: an earlier daemon's marks were not read, and are left: {e}");
+            return;
+        }
     };
+    // By directory, each with the lines of the old file that are on it.
+    let mut of: BTreeMap<PathBuf, (BTreeMap<String, Mark>, Vec<&str>)> = BTreeMap::new();
     for line in text.lines() {
         let Some((key, rest)) = line.split_once('\t') else {
             continue;
         };
-        // The file was the daemon's own, but a key is still only ever a name under the store.
-        let named = !key.is_empty()
-            && key
-                .split('/')
-                .all(|part| !part.is_empty() && part != "." && part != "..");
-        let dir = match key.split('/').count() {
-            1 => data.join("terminals").join(key),
-            _ => data.join(key),
+        // The file was the daemon's own, but a key is still only ever a recording's name
+        // under the store: an id, or `owned` or `runs`, a uid and an id.
+        let parts: Vec<&str> = key.split('/').collect();
+        let dir = match parts[..] {
+            [id] => data.join("terminals").join(id),
+            ["owned" | "runs", _, _] => data.join(key),
+            _ => continue,
         };
+        let named = parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..");
         let Some((command, mark)) = self::line(rest) else {
             continue;
         };
-        if !named
-            || !(key.split('/').count() == 1
-                || key.starts_with("owned/")
-                || key.starts_with("runs/"))
-            || !tombstone::no_links(data, &dir)
-            || !dir.is_dir()
-            || tombstone::is_tombstoned(&dir)
+        if named
+            && tombstone::no_links(data, &dir)
+            && dir.is_dir()
+            && !tombstone::is_tombstoned(&dir)
         {
-            continue;
-        }
-        if let Err(e) = set(&dir, &command, Some(mark)) {
-            eprintln!("ttxd: a mark on {key} was not moved into its recording: {e}");
+            let (marks, lines) = of.entry(dir).or_default();
+            marks.insert(command, mark);
+            lines.push(line);
         }
     }
-    if let Err(e) = fs::remove_file(&old) {
-        eprintln!("ttxd: the old marks file is still there: {e}");
+    let mut left = String::new();
+    for (dir, (mut marks, lines)) in of {
+        // What the recording already holds stands: it was set since.
+        let moved = read(&dir).and_then(|held| {
+            marks.extend(held);
+            write(&dir, &marks)
+        });
+        if let Err(e) = moved {
+            eprintln!(
+                "ttxd: marks not moved into {}, and kept for the next start: {e}",
+                dir.display()
+            );
+            for line in lines {
+                left.push_str(line);
+                left.push('\n');
+            }
+        }
+    }
+    let done = if left.is_empty() {
+        fs::remove_file(&old)
+    } else {
+        // Whole or not at all: a failed write leaves the old file as it was.
+        let temp = data.join(TEMP);
+        fs::write(&temp, left).and_then(|()| fs::rename(&temp, &old))
+    };
+    if let Err(e) = done {
+        eprintln!("ttxd: the old marks file is left as it was: {e}");
     }
 }
 
@@ -261,12 +302,19 @@ mod tests {
         // A deleted recording's marks go with its directory, and no other's.
         fs::remove_dir_all(&other).expect("deleted");
         assert!(keys(data.path()).is_empty());
-        // Nor is a directory made for a mark, or one that holds nothing marked.
+        // Nor is a directory made for a mark, or one that holds nothing marked: its
+        // owner's claim takes it only while it is empty, a crashed claim's file aside.
         assert!(set(&other, "", Some(keep)).is_err() && !other.exists());
         let empty = data.path().join("owned/1000/e");
         fs::create_dir_all(&empty).expect("claimed");
+        fs::write(empty.join(".private-owner.next"), b"").expect("crashed claim");
         assert!(set(&empty, "", Some(keep)).is_err());
-        assert_eq!(fs::read_dir(&empty).expect("list").count(), 0);
+        assert_eq!(fs::read_dir(&empty).expect("list").count(), 1);
+        // One whose bytes have all expired is still a recording, and marked.
+        let expired = data.path().join("terminals/x");
+        fs::create_dir_all(&expired).expect("recording");
+        fs::write(expired.join("a.expired"), b"when").expect("marker");
+        assert!(set(&expired, "", Some(keep)).expect("expired"));
     }
 
     #[test]
@@ -276,6 +324,7 @@ mod tests {
         let keep = "keep\tall\t7\t9\n";
         let full: String = (0..MOST_OF_ONE).map(|n| format!("{n}\t{keep}")).collect();
         fs::write(dir.join(FILE), full).expect("write");
+        assert_eq!(read(&dir).expect("read").len(), MOST_OF_ONE);
         let one = mark(Verb::Keep, Level::All);
         assert!(set(&dir, "one more", Some(one)).is_err());
         // One of the full one's is still replaced.
@@ -319,5 +368,27 @@ mod tests {
         assert_eq!(of(&observed).map(|m| m.level), Some(Level::Input));
         assert!(!outside.join(FILE).exists());
         assert_eq!(marked(data.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_mark_that_could_not_be_moved_stays_in_the_old_file_for_the_next_start() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let moved = recording(data.path(), "terminals/a");
+        let stuck = recording(data.path(), "terminals/b");
+        // What is there cannot be read, so nothing may replace it.
+        fs::write(stuck.join(FILE), [0xFF, 0xFE]).expect("write");
+        let deleted = recording(data.path(), "terminals/c");
+        fs::write(deleted.join(tombstone::TOMBSTONE), b"deleted\n").expect("tombstone");
+        let line = |key: &str| format!("{key}\t\tkeep\tall\t1000\t7\n");
+        let old = [line("a"), line("b"), line("c")].concat();
+        fs::write(data.path().join(FILE), old).expect("old file");
+        migrate(data.path());
+        assert!(of(&moved).is_some() && !deleted.join(FILE).exists());
+        let left = fs::read_to_string(data.path().join(FILE)).expect("kept");
+        assert_eq!(left, line("b"));
+        // Once it can be written, the next start moves it and the old file goes.
+        fs::remove_file(stuck.join(FILE)).expect("repaired");
+        migrate(data.path());
+        assert!(of(&stuck).is_some() && !data.path().join(FILE).exists());
     }
 }
