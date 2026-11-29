@@ -382,11 +382,20 @@ for a token that was exchanged for a service key held by another uid.
       "proxy_pid": 900,
       "expires": "2026-11-25T23:33:11.000000000Z",
       "issuer": "uid 1000 on pts3",
+      "minted_by": "admin",
+      "proof": "typed",
       "holder_uid": null
     }
   ]
 }
 ```
+
+`minted_by` is the issuer that minted the token: `admin` (the owner), `root`,
+or a key's name. `proof` is what showed its right to: `typed` (a command typed
+by hand at a `ttx shell`), `root`, or `secret` (the key's). A token narrowed
+from another has that one's. Both are null on a token minted before they were
+kept. `issuer` is text for a person: who issued it and where, or for a
+narrowed token the principal it was narrowed from.
 
 `ttx token show ID|NAME --json`: one token, with the same keys as a list
 item. NAME is the principal, or the part of it after the `/`. If several
@@ -403,6 +412,8 @@ none is, the command fails with `invalid` and lists their ids.
   "proxy_pid": 900,
   "expires": "2026-11-25T23:33:11.000000000Z",
   "issuer": "uid 1000 on pts3",
+  "minted_by": "admin",
+  "proof": "typed",
   "holder_uid": null
 }
 ```

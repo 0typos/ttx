@@ -165,6 +165,7 @@ fn token_json(grant: &Grant) -> Value {
     json!({
         "id": id_string(&grant.id), "holder": grant.principal, "may": caps::show(&grant.bits),
         "proxy_pid": grant.proxy_pid, "issuer": grant.issuer,
+        "minted_by": grant.minted_by, "proof": crate::grant::proof(grant),
         "expires_ms": grant.expires_unix_ns / 1_000_000, "revoked": grant.revoked,
     })
 }

@@ -143,6 +143,12 @@ fn exchange_or_reuse(
         .held(secret, uid, now)
         .map_err(Status::permission_denied)?;
     let (key_id, owner) = (id_of(&key.id), key.owner_uid);
+    // One made before the name was every user's own issuer's: its tokens would say admin.
+    if key.name == crate::grants::ADMIN {
+        return Err(Status::permission_denied(
+            "a key named admin is no longer exchanged: revoke it and make one under another name",
+        ));
+    }
     if keys.is_barred(key_id, session.id) {
         return Err(Status::permission_denied(crate::keys::BARRED));
     }

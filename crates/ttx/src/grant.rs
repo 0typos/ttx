@@ -253,8 +253,14 @@ pub fn show(target: &str, json: bool) -> anyhow::Result<()> {
     let holder = g
         .holder_uid
         .map_or_else(String::new, |uid| format!("\n  held by uid {uid}"));
+    let minted = proof(&g).map_or_else(String::new, |proof| {
+        format!(
+            "\n  minted by {} ({proof})",
+            crate::client::clean(&g.minted_by)
+        )
+    });
     println!(
-        "token {}\n  principal {}\n  bits {}\n  proxy {}\n  {state}{until}\n  issued by {}{holder}",
+        "token {}\n  principal {}\n  bits {}\n  proxy {}\n  {state}{until}\n  issued by {}{minted}{holder}",
         id(&g.id),
         crate::client::clean(&g.principal),
         caps::show(&g.bits),
@@ -317,6 +323,18 @@ fn grant_state(g: &Grant, now: u64) -> &'static str {
     }
 }
 
+/// What showed the right to mint `g`, as the JSON and the listings spell it; None on a
+/// token from before it was kept.
+pub(crate) fn proof(g: &Grant) -> Option<&'static str> {
+    use ttx_api::v1::Proof;
+    match g.proof() {
+        Proof::Unspecified => None,
+        Proof::Typed => Some("typed"),
+        Proof::Root => Some("root"),
+        Proof::Secret => Some("secret"),
+    }
+}
+
 /// A token for `--json`: `ttx token list`'s items and `ttx token show`'s object. Never the
 /// secret, which only its issue prints.
 fn grant_json(g: &Grant, now: u64) -> serde_json::Value {
@@ -328,6 +346,8 @@ fn grant_json(g: &Grant, now: u64) -> serde_json::Value {
         "proxy_pid": (g.proxy_pid != 0).then_some(g.proxy_pid),
         "expires": crate::json::time(g.expires_unix_ns),
         "issuer": crate::json::text(&g.issuer),
+        "minted_by": (!g.minted_by.is_empty()).then(|| crate::json::text(&g.minted_by)),
+        "proof": proof(g),
         "holder_uid": g.holder_uid,
     })
 }

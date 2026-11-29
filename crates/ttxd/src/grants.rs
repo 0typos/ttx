@@ -16,6 +16,7 @@ use std::io::Read;
 
 use tokio::sync::watch;
 use ttx_api::caps;
+use ttx_api::v1::Proof;
 use ttx_id::Id;
 
 /// Bits a grant may hold in canonical order. The proxy queue enforces
@@ -44,7 +45,10 @@ pub struct Grant {
     /// A test server's grant, good for any proxy (ttxd-apitest only).
     pub any_proxy: bool,
     pub expires_unix_ns: u64,
+    /// Who and where, as text for a person: "uid N on ptsM", "root", "key NAME".
     pub issuer: String,
+    /// The issuer that minted it, and what showed its right to (P70).
+    pub minted: Minted,
     pub revoked: bool,
     /// A lock of its was preempted: it may not lock again.
     pub no_lock: bool,
@@ -104,6 +108,34 @@ pub struct Grants {
     saved: Vec<u8>,
 }
 
+/// The issuer every user has without making it: the user (P69).
+pub const ADMIN: &str = "admin";
+
+/// The issuer that minted a grant, and what showed its right to (P70).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Minted {
+    /// [`ADMIN`], "root", or a key's name; empty on a grant from before this was kept.
+    pub by: String,
+    pub proof: Proof,
+}
+
+impl Minted {
+    /// The owner, by a command typed by hand.
+    pub fn typed() -> Minted {
+        Minted {
+            by: ADMIN.into(),
+            proof: Proof::Typed,
+        }
+    }
+
+    pub fn root() -> Minted {
+        Minted {
+            by: "root".into(),
+            proof: Proof::Root,
+        }
+    }
+}
+
 impl Grants {
     /// The grants kept at `path` for this boot, or none (another boot's
     /// name dead proxies; an unreadable file fails closed, to no grants).
@@ -132,6 +164,10 @@ impl Grants {
                         any_proxy: s.any_proxy,
                         expires_unix_ns: s.expires_unix_ns,
                         issuer: s.issuer,
+                        minted: Minted {
+                            proof: Proof::try_from(s.proof).unwrap_or_default(),
+                            by: s.minted_by,
+                        },
                         revoked: s.revoked,
                         no_lock: s.no_lock,
                         parent: id(&s.parent),
@@ -192,6 +228,8 @@ impl Grants {
                         any_proxy: g.any_proxy,
                         expires_unix_ns: g.expires_unix_ns,
                         issuer: g.issuer.clone(),
+                        minted_by: g.minted.by.clone(),
+                        proof: g.minted.proof.into(),
                         revoked: g.revoked,
                         no_lock: g.no_lock,
                         owner_uid: g.owner_uid,
@@ -268,6 +306,7 @@ impl Grants {
         ttl_secs: u32,
         proxy: Proxy,
         issuer: String,
+        minted: Minted,
         now_unix_ns: u64,
     ) -> Result<(Grant, String), String> {
         if proxy.pid == 0 {
@@ -281,6 +320,7 @@ impl Grants {
             proxy,
             false,
             issuer,
+            minted,
             now_unix_ns,
             None,
         )
@@ -307,6 +347,7 @@ impl Grants {
             any,
             true,
             "test".into(),
+            Minted::default(),
             now_unix_ns,
             None,
         )
@@ -322,6 +363,7 @@ impl Grants {
         proxy: Proxy,
         any_proxy: bool,
         issuer: String,
+        minted: Minted,
         now_unix_ns: u64,
         key: Option<KeyLink>,
     ) -> Result<(Grant, String), String> {
@@ -332,6 +374,11 @@ impl Grants {
                 .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
         if !valid_name {
             return Err("a token name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
+        }
+        if name == ADMIN {
+            return Err(format!(
+                "{ADMIN} is every user's own issuer, not a name to take"
+            ));
         }
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!(
@@ -381,6 +428,7 @@ impl Grants {
             any_proxy,
             expires_unix_ns: now_unix_ns.saturating_add(u64::from(ttl_secs) * 1_000_000_000),
             issuer,
+            minted,
             revoked: false,
             no_lock: false,
             parent: None,
@@ -461,6 +509,7 @@ impl Grants {
             parent.proxy,
             parent.any_proxy,
             parent.principal.clone(),
+            parent.minted.clone(),
             now_unix_ns,
             // Still the key's to end, and within its cap.
             parent.key,
@@ -683,6 +732,10 @@ impl Grants {
             proxy,
             false,
             format!("key {key_name}"),
+            Minted {
+                by: key_name.into(),
+                proof: Proof::Secret,
+            },
             now_unix_ns,
             Some(link),
         )?;
@@ -821,7 +874,16 @@ mod tests {
     const P: Proxy = Proxy { pid: 42, start: 7 };
 
     fn issue(g: &mut Grants, name: &str, bits: &str) -> Result<(Grant, String), String> {
-        g.issue(1000, name, bits, 60, P, "uid 1000 on pts3".into(), NOW)
+        g.issue(
+            1000,
+            name,
+            bits,
+            60,
+            P,
+            "uid 1000 on pts3".into(),
+            Minted::default(),
+            NOW,
+        )
     }
 
     #[test]
@@ -912,20 +974,50 @@ mod tests {
             "live may be granted by itself"
         );
         assert!(issue(&mut g, "a", "").is_err());
-        assert!(g.issue(1000, "a", "x", 0, P, String::new(), NOW).is_err());
         assert!(
-            g.issue(1000, "a", "x", MAX_TTL_SECS, P, String::new(), NOW)
-                .is_ok()
+            g.issue(1000, "a", "x", 0, P, String::new(), Minted::default(), NOW)
+                .is_err()
         );
         assert!(
-            g.issue(1000, "a", "x", 90_000, P, String::new(), NOW)
-                .is_err(),
+            g.issue(
+                1000,
+                "a",
+                "x",
+                MAX_TTL_SECS,
+                P,
+                String::new(),
+                Minted::default(),
+                NOW
+            )
+            .is_ok()
+        );
+        assert!(
+            g.issue(
+                1000,
+                "a",
+                "x",
+                90_000,
+                P,
+                String::new(),
+                Minted::default(),
+                NOW
+            )
+            .is_err(),
             "over a day"
         );
         let none = Proxy { pid: 0, start: 0 };
         assert!(
-            g.issue(1000, "a", "x", 60, none, String::new(), NOW)
-                .is_err(),
+            g.issue(
+                1000,
+                "a",
+                "x",
+                60,
+                none,
+                String::new(),
+                Minted::default(),
+                NOW
+            )
+            .is_err(),
             "pid 0 is a test wildcard"
         );
         let (a, ta) = issue(&mut g, "a", "x").expect("a");
@@ -938,7 +1030,7 @@ mod tests {
     fn listing_shows_a_users_own_grants_and_forgets_the_long_dead() {
         let mut g = Grants::default();
         let (own, _) = issue(&mut g, "a", "x").expect("a");
-        g.issue(1001, "b", "x", 60, P, String::new(), NOW)
+        g.issue(1001, "b", "x", 60, P, String::new(), Minted::default(), NOW)
             .expect("b");
         let forget_at = own.expires_unix_ns + 3_600_000_000_000;
         assert_eq!(g.list(1000, NOW), [own]);
@@ -955,7 +1047,8 @@ mod tests {
         }
         assert!(issue(&mut g, "one-more", "x").is_err());
         assert!(
-            g.issue(1001, "b", "x", 60, P, String::new(), NOW).is_ok(),
+            g.issue(1001, "b", "x", 60, P, String::new(), Minted::default(), NOW)
+                .is_ok(),
             "another uid's own cap"
         );
         assert!(
@@ -966,6 +1059,7 @@ mod tests {
                 60,
                 P,
                 String::new(),
+                Minted::default(),
                 NOW + 60_000_000_000
             )
             .is_ok()
@@ -973,13 +1067,28 @@ mod tests {
     }
 
     #[test]
+    fn no_token_takes_the_name_of_the_issuer_every_user_has() {
+        let mut g = Grants::default();
+        let why = g
+            .issue(1000, ADMIN, "x", 60, P, String::new(), Minted::typed(), NOW)
+            .expect_err("admin is not a token's name");
+        assert!(why.contains("every user's own issuer"), "{why}");
+        let (_, token) = issue(&mut g, "claude", "x").expect("issue");
+        assert!(g.attenuate(&token, 1000, ADMIN, "x", 30, NOW).is_err());
+    }
+
+    #[test]
     fn a_grant_root_issues_for_a_users_proxy_is_that_users() {
         let mut g = Grants::default();
         // The daemon issues it under the proxy's uid, with root as issuer.
         let (grant, token) = g
-            .issue(1000, "ops", "x", 60, P, "root".into(), NOW)
+            .issue(1000, "ops", "x", 60, P, "root".into(), Minted::root(), NOW)
             .expect("issue");
         assert_eq!(grant.principal, "uid1000/ops");
+        assert_eq!(
+            (grant.minted.by.as_str(), grant.minted.proof),
+            ("root", Proof::Root)
+        );
         assert!(g.check(&token, 'x', P, 1000, NOW).is_ok());
         assert!(g.revoke(grant.id, 1000).is_ok(), "the user may revoke it");
     }
@@ -1143,11 +1252,25 @@ mod tests {
         };
         let mut g = Grants::persisted(path.clone(), "b1".into());
         let (parent, token) = g
-            .issue(1000, "claude", "x", 60, me, "uid 1000 on pts3".into(), NOW)
+            .issue(
+                1000,
+                "claude",
+                "x",
+                60,
+                me,
+                "uid 1000 on pts3".into(),
+                Minted::typed(),
+                NOW,
+            )
             .expect("issue");
-        let (_, ct) = g
+        let (child, ct) = g
             .attenuate(&token, 1000, "tests", "x", 30, NOW)
             .expect("narrow");
+        // Narrowed, it was minted by the same issuer on the same proof.
+        assert_eq!(
+            (&parent.minted, &child.minted),
+            (&Minted::typed(), &Minted::typed())
+        );
         g.lock(&ct, 1000, 60, NOW).expect("lock");
         // One for a proxy gone by the restart: not kept.
         let (_, dead) = issue(&mut g, "gone", "x").expect("issue");
@@ -1155,12 +1278,25 @@ mod tests {
         let mut again = Grants::persisted(path.clone(), "b1".into());
         assert!(again.check(&token, 'x', me, 1000, NOW).is_ok());
         assert!(again.check(&ct, 'x', me, 1000, NOW).is_ok());
+        for kept in [&token, &ct] {
+            let kept = again.usable(kept, 1000, NOW).expect("kept");
+            assert_eq!(kept.minted, Minted::typed(), "who minted it is kept");
+        }
         assert!(
             again.check(&dead, 'x', P, 1000, NOW).is_err(),
             "its proxy ended"
         );
         let (other, _) = again
-            .issue(1000, "other", "x", 60, me, "uid 1000 on pts3".into(), NOW)
+            .issue(
+                1000,
+                "other",
+                "x",
+                60,
+                me,
+                "uid 1000 on pts3".into(),
+                Minted::default(),
+                NOW,
+            )
             .expect("issue");
         assert!(again.locked_against(&other, NOW).is_some(), "the lock too");
         // A revocation holds across a restart, the tree's with it.
@@ -1285,6 +1421,10 @@ mod tests {
         let (grant, token) = key_grant(&mut g, link, 2000).expect("issue");
         assert_eq!(grant.principal, "uid1000/key:ci");
         assert_eq!(grant.issuer, "key ci");
+        assert_eq!(
+            (grant.minted.by.as_str(), grant.minted.proof),
+            ("ci", Proof::Secret)
+        );
         assert_eq!(grant.holder_uid, Some(2000));
         assert!(g.usable(&token, 2000, NOW).is_ok(), "the holder");
         assert!(g.usable(&token, 1000, NOW).is_err(), "not the owner");

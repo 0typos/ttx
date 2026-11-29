@@ -1015,6 +1015,22 @@ message Grant {
   bool revoked = 8;
   // A key-derived grant's holder uid when it is not the owner's.
   optional uint32 holder_uid = 9;
+  // The issuer that minted it: "admin" (the owner, on a proof that a person
+  // was there), "root", or a key's name. A narrowed token has its parent's.
+  // Empty on one minted before this field.
+  string minted_by = 10;
+  Proof proof = 11;
+}
+
+// What showed the right to mint a token.
+enum Proof {
+  PROOF_UNSPECIFIED = 0;
+  // The command was typed by hand at a `ttx shell`.
+  PROOF_TYPED = 1;
+  // The caller was root.
+  PROOF_ROOT = 2;
+  // The caller held the issuer's secret.
+  PROOF_SECRET = 3;
 }
 
 message WhoHoldsRequest {
@@ -1190,6 +1206,8 @@ message StoredGrant {
   optional uint32 holder_uid = 14;
   bytes key = 15;
   bytes key_session = 16;
+  string minted_by = 17;
+  Proof proof = 18;
 }
 
 message StoredLock {

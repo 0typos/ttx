@@ -289,6 +289,10 @@ impl Keys {
         if !valid_name(&new.name) {
             return Err("a key name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
         }
+        // Tokens say which issuer minted them: these two are the user and root.
+        if new.name == crate::grants::ADMIN || new.name == "root" {
+            return Err(format!("{} is not a name a key may take", new.name));
+        }
         if new.ttl_secs == 0 || new.ttl_secs > MAX_TTL_SECS {
             return Err(format!("a key lives 1 s to {} days", MAX_TTL_SECS / 86_400));
         }
@@ -1117,6 +1121,11 @@ mod tests {
         let mut k = Keys::default();
         let s = session(false, &[]);
         assert!(k.create(new_key("a", &[(s.id, "w")], &[]), NOW).is_err());
+        // Tokens name the issuer that minted them: a key is neither the user nor root.
+        for taken in ["admin", "root"] {
+            let why = k.create(new_key(taken, &[(s.id, "x")], &[]), NOW);
+            assert!(why.is_err_and(|why| why.contains("not a name a key may take")));
+        }
         let mut plain = new_key("plain", &[(s.id, "")], &[]);
         plain.bits = "lr".into();
         let (none_given, _) = k.create(plain, NOW).expect("no bits");

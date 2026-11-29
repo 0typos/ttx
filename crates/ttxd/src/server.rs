@@ -1617,7 +1617,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         let live = Arc::clone(&self.live);
         // Deciding asks a proxy and reads /proc: off the async thread.
-        let (proxy, owner, issuer) =
+        let (proxy, owner, issuer, minted) =
             tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, &peer, req.proxy_pid))
                 .await
                 .map_err(|e| Status::internal(e.to_string()))??;
@@ -1633,6 +1633,7 @@ impl Ttxd for Service {
                 req.ttl_secs,
                 proxy,
                 issuer,
+                minted,
                 now,
             )
             .map_err(Status::invalid_argument)?;
@@ -4320,7 +4321,8 @@ fn issuer_of(
     pid: u32,
     peer: &PeerPin,
     wanted: u32,
-) -> Result<(crate::grants::Proxy, u32, String), Status> {
+) -> Result<(crate::grants::Proxy, u32, String, crate::grants::Minted), Status> {
+    use crate::grants::Minted;
     if uid == 0 {
         let own_proxy = {
             let live = live
@@ -4339,12 +4341,17 @@ fn issuer_of(
             ));
         }
         let (proxy, owner) = grant_target(Path::new("/proc"), target, None)?;
-        return Ok((proxy, owner, "root".into()));
+        return Ok((proxy, owner, "root".into(), Minted::root()));
     }
     let (own, index) = typed_by_hand(live, pid, peer, "tokens are issued")?;
     let target = if wanted != 0 { wanted } else { own };
     let (proxy, owner) = grant_target(Path::new("/proc"), target, Some(uid))?;
-    Ok((proxy, owner, format!("uid {uid} on pts{index}")))
+    Ok((
+        proxy,
+        owner,
+        format!("uid {uid} on pts{index}"),
+        Minted::typed(),
+    ))
 }
 
 /// A non-root caller's terminal proxy, and its pts, once that proxy
@@ -4467,6 +4474,8 @@ fn to_api(g: &crate::grants::Grant) -> ttx_api::v1::Grant {
         issuer: g.issuer.clone(),
         revoked: g.revoked,
         holder_uid: g.holder_uid,
+        minted_by: g.minted.by.clone(),
+        proof: g.minted.proof.into(),
     }
 }
 
@@ -4967,6 +4976,7 @@ mod tests {
                     60,
                     proxy,
                     "test".into(),
+                    crate::grants::Minted::default(),
                     now_unix_ns(),
                 )
                 .expect("grant")
