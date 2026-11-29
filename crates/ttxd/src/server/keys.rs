@@ -196,12 +196,10 @@ const RELAY_WAIT_MS: u32 = 60_000;
 
 /// Who acts on keys, and as which owner: root names the owner, or means
 /// the one uid `meant` gives (see [`one_owner`]); anyone else is the owner,
-/// from a `ttx` typed at their own `ttx shell` (a key, like a token, is never
-/// made by an agent the human started).
+/// shown to be a person (a key, like a token, is never made by an agent the
+/// human started).
 fn owner_of(
-    live: &SharedLive,
     uid: u32,
-    pid: u32,
     peer: &PeerPin,
     named: Option<u32>,
     what: &str,
@@ -219,7 +217,7 @@ fn owner_of(
             "only root acts on another user's issuers",
         ));
     }
-    Ok((uid, by_hand_or_root(live, uid, pid, peer, what)?))
+    Ok((uid, by_hand_or_root(uid, peer, what)?))
 }
 
 /// The one owner of `uids` (what root's request names: a key's name, its
@@ -289,19 +287,13 @@ fn owner_meant(
     one_owner(named, "the sessions named")
 }
 
-/// Root, or a `ttx` typed at the caller's own `ttx shell`: who, for the record.
-fn by_hand_or_root(
-    live: &SharedLive,
-    uid: u32,
-    pid: u32,
-    peer: &PeerPin,
-    what: &str,
-) -> Result<String, Status> {
+/// Root, or a user shown to be there ([`person`]): who, for the record.
+fn by_hand_or_root(uid: u32, peer: &PeerPin, what: &str) -> Result<String, Status> {
     if uid == 0 {
         return Ok("root".into());
     }
-    let (_, index) = typed_by_hand(live, pid, peer, what)?;
-    Ok(super::by_hand(uid, index))
+    person(peer, what)?;
+    Ok(super::by_sudo(uid))
 }
 
 /// Every live session of `owner` (every user's for `None`): each process
@@ -508,14 +500,13 @@ impl Service {
     /// The owner and scope of a create or add, decided off the async thread.
     async fn key_change(
         &self,
-        (uid, pid): (u32, u32),
+        (uid, _): (u32, u32),
         peer: PeerPin,
         named: Option<u32>,
         (name, mut entries, bits): (String, Vec<KeyScope>, String),
         (what, widening): (&'static str, bool),
         (members, dry_run): (Members, bool),
     ) -> Result<(u32, String, Scope), Status> {
-        let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
         let keys = Arc::clone(&self.keys);
         let slot = scan_slot(uid)?;
@@ -523,7 +514,7 @@ impl Service {
             let _slot = slot;
             // Root's view is everyone's, from which the owner may be inferred.
             let all = (uid == 0 && named.is_none()).then(|| live_sessions(None, &binary));
-            let (owner, by) = owner_of(&live, uid, pid, &peer, named, what, || {
+            let (owner, by) = owner_of(uid, &peer, named, what, || {
                 let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
                 owner_meant(
                     &keys,
@@ -685,7 +676,7 @@ impl Service {
         &self,
         request: Request<ExtendKeyRequest>,
     ) -> Result<Response<KeyInfo>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let signed = super::signed_in(
@@ -693,25 +684,16 @@ impl Service {
             req.approver_login_uid,
             uid == 0,
         )?;
-        let live = Arc::clone(&self.live);
         let keys = Arc::clone(&self.keys);
         let name = req.name.clone();
         let (owner, by) = tokio::task::spawn_blocking(move || {
-            owner_of(
-                &live,
-                uid,
-                pid,
-                &peer,
-                req.uid,
-                "issuers are extended",
-                || {
-                    let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                    one_owner(
-                        keys.owners(&name, now_unix_ns()),
-                        &format!("a live issuer named {name}"),
-                    )
-                },
-            )
+            owner_of(uid, &peer, req.uid, "issuers are extended", || {
+                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                one_owner(
+                    keys.owners(&name, now_unix_ns()),
+                    &format!("a live issuer named {name}"),
+                )
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -745,28 +727,19 @@ impl Service {
         &self,
         request: Request<RevokeKeyRequest>,
     ) -> Result<Response<KeyInfo>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
-        let live = Arc::clone(&self.live);
         let keys = Arc::clone(&self.keys);
         let name = req.name.clone();
         let (owner, by) = tokio::task::spawn_blocking(move || {
-            owner_of(
-                &live,
-                uid,
-                pid,
-                &peer,
-                req.uid,
-                "issuers are revoked",
-                || {
-                    let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                    one_owner(
-                        keys.owners(&name, now_unix_ns()),
-                        &format!("a live issuer named {name}"),
-                    )
-                },
-            )
+            owner_of(uid, &peer, req.uid, "issuers are revoked", || {
+                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                one_owner(
+                    keys.owners(&name, now_unix_ns()),
+                    &format!("a live issuer named {name}"),
+                )
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -1015,13 +988,12 @@ impl Service {
         &self,
         request: Request<DecideKeyRequestRequest>,
     ) -> Result<Response<KeyRequestInfo>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let id = id_arg(&req.id, "a request id is 16 bytes")?;
-        let live = Arc::clone(&self.live);
         let by = tokio::task::spawn_blocking(move || {
-            by_hand_or_root(&live, uid, pid, &peer, "issuer requests are decided")
+            by_hand_or_root(uid, &peer, "issuer requests are decided")
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -1048,16 +1020,15 @@ impl Service {
         &self,
         request: Request<AddSessionGroupRequest>,
     ) -> Result<Response<AddSessionGroupReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let id = id_arg(&req.session, "a session id is 16 bytes")?;
-        let live = Arc::clone(&self.live);
         let binary = self.tracking()?.proxy_binary()?;
         let slot = scan_slot(uid)?;
         let (owner, running) = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            by_hand_or_root(&live, uid, pid, &peer, "sessions join groups")?;
+            by_hand_or_root(uid, &peer, "sessions join groups")?;
             // Root's join reaches any user's session; a user's, their own.
             let all = live_sessions((uid != 0).then_some(uid), &binary);
             let owner = one_claim(&all, id)?.1;
@@ -1360,7 +1331,6 @@ mod tests {
             cred: Some(cred),
             pid: None,
             no_pidfds: true,
-            exe: None,
             asker: None,
         });
         let refused = service.extend_key_rpc(request).await.expect_err("not root");

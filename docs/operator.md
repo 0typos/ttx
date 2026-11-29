@@ -135,221 +135,49 @@ A sudoers rule that lets someone run `ttx __root-relay ttxd` as root gives
 them root's connection to the daemon, which types into any terminal: it is
 as good as full root. Grant it only to those who could have root anyway.
 
-### Commands typed by hand
+### Commands that ask for a person
 
-Being replaced (docs/POSITIONS.md, P71): a person is to be shown by a prompt,
-not by where a command was typed. The first step is built. When one of these
-commands is refused for not being typed by hand, `ttx` asks again through
-`sudo ttx __root-relay ttxd-as-user`, and sudo prompts as the host has it
-(a password, a touch). The daemon takes that connection for the user sudo
-ran it for (`SUDO_UID`), under that user's own rules and not root's, and a
-token minted so is recorded `admin`, proof `sudo`. It is as strong as the
-host's sudo: where sudo keeps a ticket or asks nothing, no person is shown.
-A sudoers rule that lets a user set the environment of what sudo runs
-(`SETENV`) lets them name another user here, as it lets them be root. Not
-under `TTX_SOCKET` or `TTX_NO_SUDO`, nor for a command that starts a
-terminal. Typed by hand, below, still passes until this is proved in its
-place.
+Some commands a user runs without a token only once a person is shown to be
+there: `ttx token issue`, `ttx issuer create`, `add`, `extend`, `revoke` and
+the decisions on issuer requests, `ttx shell group add`, `ttx store delete`
+and `prune`, `search --store`, store command listings, watches and export,
+`ttx capture mute`, labelling a recording after it started, preempting a
+lock, and `ttx send` with no token. An agent or script running as the user
+is not to do these for itself.
 
-Some commands a user runs without a token only when typed by hand at their
-own `ttx shell`: `ttx token issue` and `revoke`, `ttx issuer create`, `add`,
-`extend`, `revoke` and the decisions on issuer requests, `ttx shell group add`,
-`ttx store delete` and `prune`, `search --store`, store command listings,
-watches and export, `ttx capture mute`, labelling a recording after it
-started, and preempting a lock. The shell's proxy attests that the command
-was typed at its keyboard, as a command of the shell's own (not something an
-agent started), and in the same answer names that keyboard: itself, or the
-attach client whose return started the command in a detachable session.
-The daemon then checks where that keyboard is: whatever holds the outer
-side (the pty master) of the terminal it reads its keys from writes
-everything the proxy takes as typed. The daemon, as root, finds every
-process holding that master and accepts the command only when each is:
+A person is shown by sudo's prompt (docs/POSITIONS.md, P71). The daemon
+refuses the command, saying sudo would do; `ttx` then runs it again with its
+connection made through `sudo ttx __root-relay ttxd-as-user`, and sudo asks
+as the host has it (a password, a touch). The daemon takes that connection
+for the user sudo ran it for (`SUDO_UID`), under that user's own rules and
+not root's: their sessions, their recordings, their 64 tokens. A token
+minted so is recorded as `admin`'s, proof `sudo`. Where the daemon cannot
+tell whose such a connection is (another `ttx` than the one it is
+configured with, no `SUDO_UID`, a relay gone before it was read), every
+call on it is refused.
 
-- a program root lists in `ttxd.toml` (`[attestation] terminals`), matched
-  by the file name of the executable the kernel runs (`/proc/<pid>/exe`,
-  never the name a process gives itself), of a file that, with its
-  directory, is root's, written by no one else and on no mount marked
-  `nosuid` (as every mount a user can make is: FUSE, a user namespace's,
-  and udisks's, which mounts a user's own disk image of root-owned files)
-  nor a FUSE one; or
-- a `ttx` proxy of the same user, running the daemon's configured `ttx`
-  binary (as the command and its own proxy must: any user can run a
-  program named `ttx`), whose foreground
-  the keyboard leads and whose own input passes the same check (a nested
-  `ttx shell`, or the session a nested shell runs in). That proxy is asked
-  where its input comes from now: itself, or the attach client that typed
-  its most recent keys, whatever the foreground. An attach client that
-  takes the keys leaves nothing typed before it vouched for, and a line
-  another writer typed into is not vouched for by the next writer's
-  return. A proxy's answer is held to what the daemon can see: one that
-  reads a terminal of its own must name itself, and a detachable
-  session's proxy must name a client whose unix socket is connected to
-  it. The check follows at most eight terminals out.
+Where a command was typed shows nothing: inside a `ttx shell` is the same
+as outside. `[attestation] terminals` in `ttxd.toml` is read, so that an
+older file loads, and not used.
 
-Every process on the way (the command, its shell, each proxy and client,
-each holder) must run in the host's user and mount namespaces, where a user
-cannot mount a copy of `script` over a listed terminal's file or make a
-devpts of their own, and the keyboard's terminal must be one of the host's
-`/dev/pts`: a terminal of another devpts numbers its terminals as the
-host's does. A master is found by its `tty-index` (opened through a
-`ptmx`: a terminal whose master was opened under another name is held by
-nothing the daemon sees, and refused), and told to be of the host's devpts
-by opening its peer (`pidfd_getfd`, which the unit's `SystemCallFilter`
-lists: install the current `ttxd.service` with the binaries; a daemon
-whose filter lacks it, or under Yama `ptrace_scope` 3, cannot tell
-instances apart and refuses a terminal whose number a container's terminal
-shares. Under such a filter the daemon tries the call once in a child,
-which the filter kills without a core dump). The search reads every
-process's descriptors for masters of the terminal's number, once for each
-terminal followed, for at most two seconds (longer, and it counts as
-incomplete), so it runs once at a time on the host, and a user
-whose search just ended waits as long as it took before the next: a
-command that finds it busy is refused with "busy searching terminals, try
-again". Asking whether an attach client's socket is connected to its
-session counts as such a search: it reads at most 1,024 descriptors of
-each, asks the kernel about at most 16 of the client's sockets, one by one,
-and takes at most half a second (longer, and the client counts as not
-connected). A holder of another user is named only as "another user's
-process".
+What this does and does not stop:
 
-The default list is kitty, ghostty, foot, alacritty, wezterm-gui,
-gnome-terminal-server, kgx (GNOME Console), konsole, xterm, ptyxis and
-ptyxis-agent, tilix, urxvt and urxvtd, st, sshd and sshd-session (OpenSSH),
-and mosh-server. The multiplexers tmux, screen and zellij are not on it:
-wherever one is installed, `tmux new -d 'ttx shell --fixed'` and
-`tmux send-keys` type as naively as `script` does, so list one only by
-choice. Setting the key replaces the list:
-
-```toml
-[attestation]
-terminals = ["kitty", "sshd-session", "tmux"]
-```
-
-Terminator is a Python program: its executable is Python's, so it cannot be
-listed (listing python would admit every Python program), and commands typed
-in it are refused. So are those typed in a terminal installed in a home
-directory or run from a Flatpak or another sandbox. A listed terminal whose
-file is not root's is refused as such (root installs the terminals it lists):
-
-```text
-not typed at a listed terminal: the terminal is held by wezterm-gui (pid 812), whose program file is not root's (root installs the terminals it lists)
-```
-
-A virtual console (tty1 to tty63) counts as typed on Linux 6.7 or later:
-the kernel itself holds it. Before 6.7 any process with the console open
-may paste into its input (`TIOCLINUX`), so it does not. A serial line does
-not either: its input is whatever is on its other end. The keyboard's
-terminal must be its controlling terminal, and the keyboard must lead its
-foreground: a program reading a terminal it does not control stops nothing
-else reading it, so the keys it reads may be another program's.
-Anything else holding the terminal (`script`, `expect`, a terminal not on
-the list) is refused:
-
-```text
-not typed at a listed terminal: the terminal is held by script (pid 4242); root lists terminals in ttxd.toml [attestation] terminals (tokens are issued by `ttx` typed at the terminal)
-```
-
-A command is also refused, as "the keyboard could not be confirmed", when a
-debugger is attached (`TracerPid` in `/proc/<pid>/status`) to it, its
-shell, a proxy or client on the way, or a holder, when one of them has
-ended or runs in another namespace, when the daemon could not read every
-process's descriptors (a holder it cannot see would pass), and on a kernel that cannot pin the
-calling process (no `SO_PEERPIDFD`, before Linux 6.5), where a pid alone
-could name another process. The debugger check is of that moment: a tracer
-that attached and detached before is not seen. While
-`dev.tty.legacy_tiocsti` is 1, which lets any program push input into its
-own terminal, nothing counts as typed by hand. A `ttx shell` started before
-an upgrade of `ttx` cannot answer for a nested shell: the refusal says so,
-and a new `ttx shell` can. A command watch asks every proxy on the way
-again before each page and notice, and searches the terminals again
-whenever one names another keyboard.
-
-A session that has taken input sent to it stops counting for good, for
-everything but pausing and resuming its own recording: a line or keys from a
-token or an issuer, `ttx send` among them, or keys from a writer the proxy could
-not vouch for. What was sent may have left an alias, a function or a `PATH`
-behind, and the next line typed there would run it. Type the command at a
-`ttx shell` started outside that session.
-
-What this does not stop: it stops naive automation (`script`, `expect`, a
-pty opened by an unlisted program), not a deliberate program of the same
-uid. Each of these still looks typed:
-
-- a process that drives a real, listed terminal emulator: through its
-  remote-control socket, or through the display. Under X11 any client may
-  type into any window, so `xdotool type` or XTEST reaches every listed
-  terminal already open; a `/dev/uinput` the user may open (udev `uaccess`
-  rules, such as Steam's for controllers) types as a keyboard into
-  whatever has focus, under X11 or Wayland;
-- a listed program that runs code it is given or reads configuration the
-  user may write: `kitty +runpy` opens a pty in kitty's own executable, and
-  wezterm runs the user's Lua;
-- a pty master inherited across `exec` into a listed program that keeps
-  descriptors it was not given for (a fixed `ttx shell` closes the masters
-  it inherits);
-- `ssh -tt localhost` (the user may add their own key to
-  `authorized_keys`), or a `mosh-server` the user starts;
-- a listed multiplexer's remote control (`tmux send-keys`, `screen -X stuff`,
-  `zellij action write-chars`);
-- any dynamically linked listed terminal started with code of the user's
-  loaded into it: `LD_PRELOAD=x.so foot -e ttx shell --fixed`, or a GTK
-  module (`GTK_MODULES`) or GIO module the user points it at. The daemon
-  judges the executable file, not what the process has loaded. The same
-  holds of a `ttx` on the way: from inside a real `ttx shell`,
-  `LD_PRELOAD=x.so ttx shell` made its foreground leader fakes its own
-  keyboard input, and the outer shell, whose last line was typed, vouches
-  for it. Outside a real `ttx shell` such a proxy is refused: it may name
-  only itself, or a client connected to it;
-- under Yama `ptrace_scope` 0 (Fedora's default) or without Yama, a process
-  of the same uid may take a copy of the descriptor of a real terminal's
-  master (`pidfd_getfd`), write a command into it and close the copy before
-  the daemon looks, or keep it where the daemon's search, reading
-  `/proc/<pid>/fd`, does not see it (a thread with a descriptor table of its
-  own, a message in flight, an `io_uring` registered file). Any copy hidden
-  so works once a listed program also holds the master, and adds nothing
-  beyond the inheritance above. Nothing is traced, so no `TracerPid` shows it.
-  `kernel.yama.ptrace_scope = 1` or higher stops this for a program the
-  terminal started (it may then trace only its own descendants), but not
-  for one that started the terminal: `kitty -e ttx shell --fixed` or
-  `foot` run by an agent's program leaves that program the terminal's
-  ancestor, free to copy its master. The daemon does not refuse under 0,
-  since that would refuse every command on such a host;
-- whoever may send a line to one of the user's sessions (a token or an issuer
-  with `x`): the line can add an alias to the shell's startup file, or put a
-  program earlier in the `PATH`, and a line typed at a new `ttx shell` then
-  runs it as typed. Only that session stops counting;
-- a Nix or Guix multi-user store: the build daemon makes the user's builds
-  root-owned files in root-owned directories, so a user can build a program
-  named `kitty` that passes as root's. On such a host, a listed name proves
-  nothing about the program.
-
-Another user can make your commands refused, not pass: a process holding a
-master of the same number in a devpts of its own, whose descriptor changes
-or ends just as the daemon looks, is counted as a holder of your terminal
-(one the daemon cannot tell apart is never passed over). So can a user
-whose disk image, FUSE mount or socket keeps the daemon's copy of such a
-descriptor from closing: while such a close is outstanding the daemon
-copies none, and every terminal whose number a container's shares is
-refused until the daemon restarts or that user ends what holds the close. So can a user who holds
-more than four copies of a master of each number in devpts instances of
-their own (that process is counted as a holder, unchecked, of every
-user's terminal of those numbers: one process covers them all), holds one
-in more than 1,024 processes, or holds so many descriptors that the search
-outlasts its two seconds (the search counts as incomplete), or holds so
-many unix sockets that asking the kernel about an attach client's
-outlasts its half second (every attach client then counts as not
-connected). Each of these reaches every user on the host, not only the
-terminals of one.
-
-A program of the same uid can do anything you can; the boundary for an
-agent is another uid or a container, which reaches no `ttx shell` of yours.
-Listing a terminal tells the daemon that whatever it writes is your
-keyboard, and none on the default list is safe from the above: list only
-the terminals in use, and only programs that write only what a person
-types.
-
-`ttx private` and pausing a recording ask the proxy to attest strictly
-without this check: a `ttx shell` in `script` can stop its own recording.
+- It is as strong as the host's sudo. Where sudo keeps a ticket for the
+  terminal, or a rule asks for nothing (`NOPASSWD`), a program on that
+  terminal passes with no person there.
+- A user who may not use sudo can do none of these; an enrolled security
+  key's touch is to come (P63). Root does them with `sudo ttx ...`, as root.
+- A sudoers rule that lets a user set the environment of what sudo runs
+  (`SETENV`) lets them name another user in `SUDO_UID`, as it lets them be
+  root.
+- Where sudo has to ask, a program with no terminal for it to ask on is
+  refused, and needs a token or an issuer.
+- Not under `TTX_SOCKET` or `TTX_NO_SUDO`, where `ttx` does not use sudo and
+  the refusal stands, nor for a command that starts a terminal.
+- The whole command runs again after the refusal, so one that asks a
+  question after its first call to the daemon asks once, through sudo, and a
+  later call of it goes through sudo too: a touch for each on a host that
+  asks every time.
 
 ### Choose what is recorded
 
@@ -454,7 +282,7 @@ replay, `ttx attach` and `ttx store export` still show them. Beside the
 indexer, the daemon checks each search hit and listed command against a
 note it keeps in the recording's directory (`unsearchable`). Rules are
 root's alone for now: a rule a user sets for their own commands would need
-the same keyboard attestation a mute does.
+a person shown, as a mute does.
 
 Use `systemctl status ttxd` and `journalctl -u ttxd` for service and
 startup failures, and `sudo ttx store status` for retention status. If required
@@ -745,7 +573,7 @@ use `ttx private`. Standard input, other descriptors, terminals, and what a
 command's children write after it exits are not kept.
 
 `ttx capture mute <pid>` stops recording what a running launcher starts, for its
-life (yours, typed by hand in a `ttx shell`, or root's); `sudo ttx capture mute
+life (yours, on sudo's prompt, or root's); `sudo ttx capture mute
 --program <name or path>` does it for every process running that program,
 now and later. `--delete` also deletes the runs it already left, `ttx capture mute
 --unmute ...` takes a mute off, and `ttx capture mute --list` shows them. A mute
@@ -766,8 +594,8 @@ is switched on (off by default: an agent at work starts many a minute). Runs cou
 raw target like any recording, and a user's runs have a 2 GiB cap of their
 own: past it that user's oldest sealed runs expire first, so a storm of
 commands cannot crowd out terminal history. `ttx store delete <run id>` removes
-a run, open or sealed: as root, or as its user typed by hand in a
-`ttx shell`, as for any recording (an agent cannot delete the record of
+a run, open or sealed: as root, or as its user on sudo's prompt, as for any
+recording (an agent cannot delete the record of
 what it ran). That is how a command line that carried a secret is taken
 out, at the cost of at most that launcher's day. `ttx store prune
 --older-than AGE` deletes in bulk, under the same rules: every whole
@@ -933,14 +761,12 @@ the shell's pty and records it whether or not a terminal is attached, so:
   from an agent's terminal (`ttx shell --agent`, or a terminal one started, or
   under a proxy the registry does not know): an agent types into your session
   through the queue with a token, and its `ttx attach` only watches. What the
-  typing terminal sends counts as your keyboard, for `ttx token issue`,
-  deletion, history search and the other commands that must be typed by hand,
-  only when the proxy has checked for itself that the client is yours, is the
+  typing terminal sends counts as your keyboard, for pausing, resuming and
+  untracking the session's own recording, only when the proxy has checked for itself that the client is yours, is the
   process that connected (pinned by its pidfd, start time and executable, no
   exec since, no debugger attached), sent each read itself, runs the same `ttx`
   executable as the proxy (after an upgrade, start a new session), and is on a
-  terminal no other `ttx shell` owns; the daemon then also requires that
-  terminal to be held by one root lists (see Commands typed by hand). From a
+  terminal no other `ttx shell` owns. From a
   terminal a human's `ttx shell` owns, `ttx attach` types but not as your
   keyboard (the daemon could not ask that shell's proxy to vouch for it). What
   is typed without counting as your keyboard is counted, never kept; while the
@@ -1009,16 +835,13 @@ it loses track of process events until it is restarted.
 
 To hand a terminal to an agent or another user, make it a `ttx shell`
 issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's
-shell, and a token issued for it (`ttx token issue`, typed there before
-anything is sent to it; or
-`ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
-root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
+shell, and a token issued for it (`ttx token issue --session NAME`, on sudo's
+prompt; or by root with `--proxy`) lets its holder, with the token in `TTX_TOKEN`, type
 through the shell's own rules with `ttx send SESSION LINE` (as the
 session's owner: a holder with another uid uses an issuer), or, with the
 token's `w` bit, send keys with `ttx send --raw SESSION KEYS` (for both, the proxy caps
-`--wait` at ten minutes). The owner, typing `ttx send` by hand at one of their own
-`ttx shell`s, needs no token: the daemon issues one for that send alone, only to a
-command typed by hand (as `ttx token issue` is), and `ttx send` revokes it once the
+`--wait` at ten minutes). The owner's `ttx send` needs no token: the daemon issues one for that send
+alone, on sudo's prompt (as `ttx token issue` is), and `ttx send` revokes it once the
 send is answered. Until its wait is over it counts among your 64 live tokens, revoked
 or not, so a typed loop of many sends can briefly hold `ttx token issue` off. A script or agent of the same user is refused and carries its own token or
 issuer. `--line` is still accepted; a bare `sudo ttx send pts7 …` from before `--keys`
@@ -1618,12 +1441,12 @@ nothing by itself. Every line still goes through the token, the session's
 proxy, its line-clear check, locks, and its refusal of privacy commands
 and control characters.
 
-Put sessions in groups when you start them, then make an issuer from your own
-keyboard, typed at a `ttx shell` like `ttx token issue`:
+Put sessions in groups when you start them, then make an issuer, on sudo's
+prompt like `ttx token issue`:
 
 ```sh
 ttx shell --name build --group ci        # later sessions can join too
-ttx shell group add build deploy         # typed by hand at your ttx shell
+ttx shell group add build deploy         # sudo asks that it is you
 ttx issuer create ci-runner --session build:lrx --group ci:x --expires 30d \
     --holder-uid 980 --out /etc/ci/ttx.issuer
 ```
@@ -1641,9 +1464,9 @@ start, or `detached` for none. The start and origin are the daemon's and
 the kernel's records, not what the session says of itself. One started in
 the last 5 minutes is flagged, as is one whose start the daemon did not see
 (it ran before the daemon did). Run `ttx issuer` as a command of its own at your
-prompt, not inside `$(...)`: its confirmation is attested as typed. They then ask
+prompt, not inside `$(...)`: its confirmation is asked at your terminal. They then ask
 `Create it? [y/N]` (`Add them? [y/N]`) at your terminal; the daemon checks
-the confirming request is typed by hand like the first, and takes in exactly
+the confirming request asks for a person like the first, and takes in exactly
 the sessions shown: one that joined the group since is not taken in, and
 one that ended is skipped. There is no `--yes` for a user, and nothing is
 confirmed away from a terminal; root's `--yes` skips the question. Each is stored
@@ -1667,7 +1490,7 @@ group the issuer already names keeps its bits, and a new one gets the issuer's
 own bits (those it was made with), never more; `ttx issuer add --bits` gives
 new ones other bits. `ttx issuer extend NAME --expires 30d` moves the issuer's
 expiry to 30 days from now, earlier or later, at most 366 days, and leaves
-its scope alone. It is typed by hand, like `create`, and marked in the host
+its scope alone. It asks for a person, like `create`, and is marked in the host
 log. Brought earlier, it ends the tokens the issuer was exchanged for, so none
 outlives it; a revoked or expired issuer cannot be extended: make a new one.
 The tokens an issuer gives last an hour at most whatever its expiry.
@@ -1720,7 +1543,8 @@ at most once a minute.
 
 `ttx issuer revoke NAME` ends the issuer and every token it was exchanged for at
 once. Preempting an issuer token's lock (`ttx token unlock --proxy`), or revoking
-the token by hand or as root, bars that issuer from that session until you add
+the token as root (`sudo ttx token revoke ID`; your own `ttx token revoke` ends
+the token and says the issuer is not barred), bars that issuer from that session until you add
 the session back with `ttx issuer add NAME --session S`. The bar also reaches
 the issuer's other tokens on that session: a preemption stops all of them from
 locking, and a revocation ends all of them. A barred issuer is not exchanged
@@ -1734,7 +1558,7 @@ reason must be plain text of at most 200 characters, with no escape
 sequences or invisible characters, and at most three requests wait at a
 time. `ttx issuer requests` lists them, with each session's name and owner from
 the daemon's records rather than from the holder. `ttx issuer approve ID` or
-`ttx issuer deny ID`, typed by hand, decides one. An approval allows one
+`ttx issuer deny ID`, on sudo's prompt, decides one. An approval allows one
 exchange for that issuer and session, of those bits or some of them,
 within a day, and the token it gives serves the holder's later lines there
 for its life (an hour at most). `ttx attach --view` exchanges for
@@ -1751,7 +1575,7 @@ What this protects against, in plain words:
   hour at a time and up to eight tokens at once. It cannot use up your own
   tokens. Revoke the issuer, and every token from it ends.
 - **An agent or script running as you** cannot make, widen or approve a
-  issuer, because each of those needs a `ttx` typed at your keyboard. It also
+  issuer, because each of those needs sudo's prompt answered. It also
   cannot add a session to a followed group by starting a `ttx shell
   --group`. It can start a `ttx shell --agent --group` that a followed issuer
   then covers, but only to read what that program itself runs there.

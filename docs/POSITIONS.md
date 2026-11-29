@@ -1032,6 +1032,26 @@ Not built: the warning in `ttx status`; `root-smoke` on the new way; the
 retry inside the call instead of the whole command. Not checked: that sudo
 sets `SUDO_UID` over one the user passes.
 
+Typed by hand is gone (2026-11-29, the user: "let's assume it does and push
+and continue", the touch not yet tried by them): every check that asked it
+refuses a caller sudo did not let through, wherever typed. With it went
+`keyboard.rs` but for the program a process runs (`program.rs`), the
+proxy's `KEYBOARD` and `INPUT_FROM` questions on the daemon's side, the
+socket-connection probe, and the use of `[attestation] terminals`, which is
+still read so an older `ttxd.toml` loads. A refused command now runs again
+once, through sudo from the refused connection on, so `ttx issuer create`
+asks its question once. `root-smoke` checks the refusal and root's issue;
+it cannot reach a user's own `ttx` through sudo, which is off under
+`TTX_SOCKET`. Changed without being asked: `ttx token issue` no longer
+defaults to the terminal it is run in (`--session` names it), and a user's
+`ttx token revoke` of an issuer's token no longer bars that issuer from the
+session, nor ends its other tokens there, since nothing refuses it for sudo
+to be asked: it says so, and that `sudo ttx token revoke` does. Whether the
+owner's revoke should ask for a person, which takes telling the owner from
+the holder, is open. An owner's `ttx send` is one prompt: its token is
+asked for through sudo, the send and the revoke are not. Kept: the proxy's
+attestation for `ttx private`, pause and untrack, and the sticky taint.
+
 ## P60 skeptic
 
 Revised once, by the skeptic (2026-11-29, read in the code, nothing run).

@@ -86,7 +86,7 @@ root-smoke:
     chmod 0710 "$run"
     export TTX_SOCKET="$run/ttxd.sock"
     unset TTX_SPOOL TTX_TOKEN
-    # tmux is listed by choice (no multiplexer is by default), for the listed-terminal case.
+    # An older file's `[attestation]` still loads, and is not used.
     sudo install -d -m 0755 -o root -g root "$run/etc"
     printf '[attestation]\nterminals = ["tmux"]\n' | sudo tee "$run/etc/ttxd.toml" >/dev/null
     sudo sh -c 'echo "$$" > "$1"; shift; exec "$@"' sh "$run/ttxd.pid" \
@@ -143,39 +143,30 @@ root-smoke:
     check "indexer's / is read-only" "sudo awk '\$5==\"/\" {print \$6}' /proc/$pid/mountinfo | grep -E '(^|,)ro(,|$)'"
     check "indexer has a separate network namespace" "net=\$(sudo readlink /proc/$pid/ns/net) && [ -n \"\$net\" ] && [ \"\$net\" != \"\$(readlink /proc/self/ns/net)\" ]"
     check "ttx private refuses without a controlling tty" "! setsid --wait '$bin/ttx' private true </dev/null"
-    # A ttx shell in a pty that script holds: what is typed there is not typed by hand.
+    # A person is shown by sudo's prompt, never by where a command was typed (POSITIONS P71):
+    # in a ttx shell, with no sudo to ask, a token and an owner's send are refused, saying so.
     # To a file: a secret is never printed to a terminal, a refusal that comes before the check.
-    # A detached shell for the owner's sends below: typed by hand, a line is typed there.
-    # Its prompt carries the OSC 133 marks the proxy needs to see a clear line.
+    # A detached shell to send to. Its prompt carries the OSC 133 marks the proxy needs to
+    # see a clear line.
     PS1='\[\e]133;A\a\]$ \[\e]133;B\a\]' PS0='\e]133;C\a' \
         "$bin/ttx" shell -d --name smoke-send -- bash --norc --noprofile -i </dev/null >"$run/smoke-send.txt" 2>&1 || true
-    { sleep 2; echo "'$bin/ttx' token issue smoke-script >'$run/script-token.txt' 2>&1"; sleep 1
-      echo "'$bin/ttx' send smoke-send 'touch $run/script-sent' >'$run/script-send.txt' 2>&1"; sleep 3; echo exit; } |
+    { sleep 2; echo "TTX_NO_SUDO=1 '$bin/ttx' token issue --session smoke-send smoke-typed >'$run/typed-token.txt' 2>&1"; sleep 1
+      echo "TTX_NO_SUDO=1 '$bin/ttx' send smoke-send 'touch $run/typed-sent' >'$run/typed-send.txt' 2>&1"; sleep 3; echo exit; } |
         SHELL=/bin/sh timeout --kill-after=2s 20s script -qfc "'$bin/ttx' shell --fixed" /dev/null \
-        >"$run/script-typed.txt" 2>&1 || true
-    check "a token typed into script's terminal is refused, naming script" \
-        "grep -qF 'held by script' '$run/script-token.txt'"
-    check "a send typed into script's terminal is refused, naming script" \
-        "grep -qF 'held by script' '$run/script-send.txt' && [ ! -e '$run/script-sent' ]"
-    # The same in a listed terminal (tmux, listed above; its send-keys is the documented residual),
-    # directly and through a nested ttx shell: issued.
-    if command -v tmux >/dev/null; then
-        tm() { tmux -L "ttx-smoke-$$" "$@"; }
-        tm new-session -d -x 120 -y 30 "env SHELL=/bin/sh '$bin/ttx' shell --fixed" || true
-        typed() { tm send-keys -l "$1" || true; tm send-keys Enter || true; sleep 3; }
-        sleep 2
-        typed "'$bin/ttx' token issue smoke-tmux >'$run/tmux-token.txt' 2>&1; echo \$? >'$run/tmux-token.rc'"
-        typed "'$bin/ttx' send smoke-send 'touch $run/tmux-sent' >'$run/tmux-send.txt' 2>&1"
-        typed "'$bin/ttx' shell --fixed"
-        typed "'$bin/ttx' token issue smoke-nested >'$run/nested-token.txt' 2>&1; echo \$? >'$run/nested-token.rc'"
-        tm kill-server 2>/dev/null || true
-        check "a token typed in tmux is issued" "grep -qx 0 '$run/tmux-token.rc'"
-        check "a token typed in a nested ttx shell in tmux is issued" "grep -qx 0 '$run/nested-token.rc'"
-        check "a send typed in tmux is typed in the owner's session: $(cat "$run/tmux-send.txt" 2>/dev/null)" \
-            "[ -e '$run/tmux-sent' ]"
-    else
-        echo "SKIP tmux is not installed: no listed-terminal case"
-    fi
+        >"$run/typed.txt" 2>&1 || true
+    check "a token typed at a ttx shell is refused, naming sudo's prompt" \
+        "grep -qF \"tokens are issued on sudo's prompt\" '$run/typed-token.txt'"
+    check "a send typed at a ttx shell is refused, naming sudo's prompt" \
+        "grep -qF \"tokens are issued on sudo's prompt\" '$run/typed-send.txt' && [ ! -e '$run/typed-sent' ]"
+    # Root issues for the session, and its holder's line is typed there.
+    # Not covered: a user's own ttx through sudo (ttx __root-relay ttxd-as-user), which is
+    # off under TTX_SOCKET.
+    # By its proxy: root's ttx does not read your list of sessions.
+    send_proxy="$("$bin/ttx" shell list --json | jq -r '.items[] | select(.name == "smoke-send") | .proxy_pid' || true)"
+    check "root issues a token for the session" \
+        "sudo env TTX_SOCKET='$TTX_SOCKET' '$bin/ttx' token issue --proxy '$send_proxy' --bits x smoke-root >'$run/root-token.txt'"
+    check "a line sent with that token is typed in the session: $(TTX_TOKEN="$(cat "$run/root-token.txt" 2>/dev/null)" "$bin/ttx" send smoke-send "touch $run/token-sent" 2>&1 || true)" \
+        "sleep 3; [ -e '$run/token-sent' ]"
     "$bin/ttx" shell stop smoke-send >/dev/null 2>&1 || true
     echo "waiting 70 s for an index pass"
     sleep 70

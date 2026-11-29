@@ -127,14 +127,14 @@ service Ttxd {
   // long-lived, daemon-stored secret its holder exchanges for an ordinary
   // grant of at most an hour on one live session in the key's scope; never
   // an authority of its own. Created, widened and revoked by the sessions'
-  // owner typed by hand, or root; shown to that owner and root only.
+  // owner shown to be there (sudo's prompt), or root; shown to that owner and root only.
   rpc CreateKey(CreateKeyRequest) returns (CreateKeyReply);
   rpc AddToKey(AddToKeyRequest) returns (KeyInfo);
   rpc RevokeKey(RevokeKeyRequest) returns (KeyInfo);
   rpc ListKeys(ListKeysRequest) returns (ListKeysReply);
   // Move a live key's expiry to `ttl_secs` from now (at most 366 days),
   // earlier or later (only later with `later_only`), its scope unchanged: by
-  // its owner typed by hand, or root. Brought earlier, the tokens it was
+  // its owner shown to be there, or root. Brought earlier, the tokens it was
   // exchanged for end with it.
   rpc ExtendKey(ExtendKeyRequest) returns (KeyInfo);
   // The holder (a process of the key's holder uid): a grant on one session,
@@ -155,7 +155,7 @@ service Ttxd {
   rpc ListKeyRequests(ListKeyRequestsRequest) returns (ListKeyRequestsReply);
   rpc DecideKeyRequest(DecideKeyRequestRequest) returns (KeyRequestInfo);
   // `ttx shell group add`: a running session joins a group, by its owner
-  // typed by hand, or root; until the daemon restarts or the session ends.
+  // shown to be there, or root; until the daemon restarts or the session ends.
   rpc AddSessionGroup(AddSessionGroupRequest) returns (AddSessionGroupReply);
   // The groups running sessions joined by hand since the daemon started:
   // the caller's own sessions', every user's for root. `ttx shell stop @G`
@@ -176,7 +176,7 @@ message CreateKeyRequest {
   string name = 1;
   repeated KeyScope scope = 2;
   // Groups also cover sessions that join later: agent-owned ones, and ones
-  // whose join was typed by hand (or made by root).
+  // joined by their owner shown to be there (or by root).
   bool follow = 3;
   // Bits for scope entries that name none.
   string bits = 4;
@@ -1056,7 +1056,11 @@ message RevokeGrantRequest {
   bytes id = 1;
 }
 
-message RevokeGrantReply {}
+message RevokeGrantReply {
+  // The token was an issuer's and the caller neither root nor shown to be a
+  // person: it is revoked, and its issuer is not barred from the session.
+  bool issuer_not_barred = 1;
+}
 
 message ListGrantsRequest {}
 

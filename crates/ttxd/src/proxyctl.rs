@@ -18,17 +18,6 @@ pub fn ask(pid: u32, op: u8, arg: u32) -> Option<bool> {
     Some(answer[0] == 1)
 }
 
-/// A process the proxy `pid` names (`KEYBOARD`, `INPUT_FROM` about `arg`): its pid and
-/// start ticks, or None when the proxy gives no such answer.
-pub fn pin(pid: u32, op: u8, arg: u32) -> Option<(u32, u64)> {
-    let answer = request::<12>(pid, op, arg)?;
-    let (keys, start) = answer.split_at(4);
-    Some((
-        u32::from_le_bytes(keys.try_into().ok()?),
-        u64::from_le_bytes(start.try_into().ok()?),
-    ))
-}
-
 /// Read the recording id from the authenticated proxy.
 pub fn recording_id(pid: u32, op: u8) -> Option<ttx_id::Id> {
     request(pid, op, 0).map(ttx_id::Id::from_bytes)

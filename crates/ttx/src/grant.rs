@@ -96,8 +96,8 @@ pub struct IssueArgs {
     /// How long it lasts: 90s, 10m, 1h, or seconds.
     #[arg(long, default_value = "1h", value_parser = ttl)]
     pub ttl: u32,
-    /// The session it is for, by name, id or the start of its id (default: your own
-    /// terminal's); typed by hand at another of your `ttx shell`s.
+    /// The session it is for, by name, id or the start of its id. sudo asks that it is
+    /// you (a password or a touch, as this host has it).
     #[arg(long, value_name = "ID|NAME", conflicts_with_all = ["proxy", "from_env"])]
     pub session: Option<String>,
     /// The proxy whose terminal it is for, by pid (--session names it instead).
@@ -358,18 +358,26 @@ pub fn revoke(grant: &str) -> anyhow::Result<()> {
     let grant: Id = grant
         .parse()
         .map_err(|e| anyhow::anyhow!("{grant}: {e:?}"))?;
-    revoke_id(grant.to_bytes().to_vec())?;
+    let barred = revoke_id(grant.to_bytes().to_vec())?;
     eprintln!("ttx: token {grant} revoked");
+    if !barred {
+        eprintln!(
+            "ttx: its issuer is not barred from the session and may be exchanged for another: \
+             `sudo ttx token revoke {grant}` bars it"
+        );
+    }
     Ok(())
 }
 
-/// Revoke the token whose id is `id`.
-pub(crate) fn revoke_id(id: Vec<u8>) -> anyhow::Result<()> {
+/// Revoke the token whose id is `id`: false where it was an issuer's and the issuer was
+/// not barred from the session with it (only root's word, or a person's, does that).
+pub(crate) fn revoke_id(id: Vec<u8>) -> anyhow::Result<bool> {
     with_daemon(async move |mut c| {
-        c.revoke_grant(RevokeGrantRequest { id })
+        let reply = c
+            .revoke_grant(RevokeGrantRequest { id })
             .await
             .map_err(crate::json::status)?;
-        Ok(())
+        Ok(!reply.into_inner().issuer_not_barred)
     })
 }
 

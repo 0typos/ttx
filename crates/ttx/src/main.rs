@@ -83,12 +83,16 @@ fn main() -> anyhow::Result<()> {
     let mut result = dispatch(command);
     // Refused for want of a person: sudo's prompt shows one (P71). Not for a command
     // that starts a terminal, which has made one by the time it is refused.
-    while !internal
+    if !internal
         && !starts_terminal
         && result.as_ref().is_err_and(relay::wants_person)
         && relay::again_as_user()
     {
-        let Err(refusal) = result else { break };
+        let Err(refusal) = result else {
+            unreachable!("a refusal was just matched")
+        };
+        // Before sudo's prompt, what it is for.
+        eprintln!("ttx: {refusal:#}: asking through sudo");
         result = dispatch(Cli::parse_grouped(args.clone()).command).map_err(|again| {
             if relay::answered(&again) {
                 return again;

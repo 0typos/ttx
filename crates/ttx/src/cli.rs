@@ -330,7 +330,7 @@ pub enum Command {
         #[arg(long)]
         storage: bool,
     },
-    /// Type a line (or --raw keys) into a session: yours typed by hand, or with a token or an
+    /// Type a line (or --raw keys) into a session: yours on sudo's prompt, or with a token or an
     /// issuer; as root, --keys into a terminal.
     Send(client::SendArgs),
     /// Search rendered text across every indexed terminal.
@@ -530,7 +530,7 @@ pub enum Session {
 /// The session group commands.
 #[derive(Subcommand, Debug)]
 pub enum Group {
-    /// Have a running session of yours join a group, typed at your own `ttx shell`.
+    /// Have a running session of yours join a group; sudo asks that it is you.
     Add {
         /// The session's name or id.
         #[arg(value_name = "ID|NAME")]

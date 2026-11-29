@@ -151,7 +151,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         .expect("run ttx send");
     assert!(!untyped.status.success());
     let why = String::from_utf8_lossy(&untyped.stderr);
-    assert!(why.contains("the owner's, typed by hand"), "{why}");
+    assert!(why.contains("the owner's, on sudo's prompt"), "{why}");
 
     drop(shell.stdin.take());
     shell.wait().expect("wait");

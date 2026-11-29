@@ -110,12 +110,13 @@ There are no API keys and no network listener. The daemon reads the
 caller's uid and pid from the Unix socket and answers for that uid. A user
 sees their own terminals, and root sees everyone's.
 
-Some requests must be *typed by hand*: a non-root caller has to be the
-`ttx` binary that its terminal's `ttx shell` proxy runs, and the proxy
-confirms the command was typed at its keyboard. Issuing a token, deleting a
-recording and creating a service key work this way. An agent a person
-started cannot pass the check, even under that person's uid, so it cannot
-grant itself access.
+Some requests need a *person shown to be there*: a non-root caller is
+refused, and `ttx` asks again through sudo, whose prompt (a password, a
+touch) is the proof. The daemon takes that connection for the user sudo ran
+it for, under that user's own rules. Issuing a token, deleting a recording
+and creating an issuer work this way. An agent a person started cannot
+answer sudo's prompt, so it cannot grant itself access where sudo asks each
+time (docs/operator.md, Commands that ask for a person).
 
 ### An agent types into a managed shell
 
@@ -126,7 +127,7 @@ sequenceDiagram
     participant Proxy as ttx shell proxy
     participant Daemon as ttxd
 
-    Owner->>Daemon: ttx token issue (typed by hand)
+    Owner->>Daemon: ttx token issue (sudo's prompt)
     Daemon-->>Owner: token with bits (r, x, l, w)
     Owner->>Agent: hands over TTX_TOKEN
     Agent->>Proxy: ttx send SESSION LINE

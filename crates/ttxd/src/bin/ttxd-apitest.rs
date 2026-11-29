@@ -21,9 +21,6 @@ mod health;
 #[path = "../indexer.rs"]
 mod indexer;
 #[allow(dead_code)]
-#[path = "../keyboard.rs"]
-mod keyboard;
-#[allow(dead_code)]
 #[path = "../keys.rs"]
 mod keys;
 #[allow(dead_code)]
@@ -44,6 +41,9 @@ mod observed;
 #[allow(dead_code)]
 #[path = "../owned.rs"]
 mod owned;
+#[allow(dead_code)]
+#[path = "../program.rs"]
+mod program;
 #[allow(dead_code)]
 #[path = "../proxyctl.rs"]
 mod proxyctl;

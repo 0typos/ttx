@@ -12,7 +12,6 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
 pub struct Sockets {
@@ -62,26 +61,6 @@ impl Sockets {
         }
     }
 
-    /// Whether a unix socket `a` holds is connected to one `b` holds, as the kernel
-    /// reports it now. False when that cannot be read, when either holds more than
-    /// [`FDS`] descriptors, or past [`BUDGET`]: a user's millions of descriptors or
-    /// sockets cost the daemon no more than that. Only `a`'s first [`LOOKUPS`] sockets
-    /// are asked about, each by its inode (no dump of the host's sockets).
-    pub fn connected(a: u32, b: u32) -> bool {
-        let until = Instant::now() + BUDGET;
-        let held = |pid: u32| sockets_of(&Path::new("/proc").join(pid.to_string()), FDS, until);
-        let (Some(mine), Some(theirs)) = (held(a), held(b)) else {
-            return false;
-        };
-        let Ok(diag) = diag_socket() else {
-            return false;
-        };
-        mine.iter().take(LOOKUPS).any(|&ino| {
-            Instant::now() < until
-                && unix_peer(&diag, ino).is_ok_and(|peer| peer.is_some_and(|p| theirs.contains(&p)))
-        })
-    }
-
     pub fn add(&mut self, pid: u32, ino: u64) {
         let pids = self.holders.entry(ino).or_default();
         if !pids.contains(&pid) {
@@ -103,15 +82,6 @@ impl Sockets {
     }
 }
 
-/// Most descriptors of a process [`Sockets::connected`] reads; one holding more is not
-/// connected.
-const FDS: usize = 1024;
-/// Most of the client's sockets [`Sockets::connected`] asks the kernel about: each
-/// question walks every unix socket in the namespace, in the kernel.
-const LOOKUPS: usize = 16;
-/// Longest [`Sockets::connected`] may take; past it, not connected.
-const BUDGET: Duration = Duration::from_millis(500);
-
 /// The inode of the socket a `/proc/<pid>/fd/<n>` link names, if it names one.
 fn socket_ino(link: &Path) -> Option<u64> {
     fs::read_link(link)
@@ -121,19 +91,6 @@ fn socket_ino(link: &Path) -> Option<u64> {
         .strip_suffix(']')?
         .parse()
         .ok()
-}
-
-/// The sockets the process at `/proc` directory `dir` holds, reading at most `limit`
-/// descriptors, before `until`. None past either, or when they cannot be read.
-fn sockets_of(dir: &Path, limit: usize, until: Instant) -> Option<Vec<u64>> {
-    let mut found = Vec::new();
-    for (n, fd) in fs::read_dir(dir.join("fd")).ok()?.enumerate() {
-        if n >= limit || Instant::now() > until {
-            return None;
-        }
-        found.extend(socket_ino(&fd.ok()?.path()));
-    }
-    Some(found)
 }
 
 // linux/sock_diag.h and linux/unix_diag.h
@@ -170,23 +127,6 @@ fn unix_peers() -> io::Result<HashMap<u64, u64>> {
         if parse(&buf[..n], &mut peers)? {
             return Ok(peers);
         }
-    }
-}
-
-/// The peer of unix socket `ino`, asked of the kernel by its inode: one reply, the
-/// socket or an error. None when it has no peer or is no unix socket of this namespace.
-fn unix_peer(fd: &OwnedFd, ino: u64) -> io::Result<Option<u64>> {
-    let Ok(ino32) = u32::try_from(ino) else {
-        return Ok(None);
-    };
-    request(fd, 0, ino32)?;
-    let mut buf = vec![0u8; 8 * 1024];
-    let n = receive(fd, &mut buf)?;
-    let mut peers = HashMap::new();
-    match parse(&buf[..n], &mut peers) {
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
-        Err(e) => Err(e),
-        Ok(_) => Ok(peers.get(&ino).copied()),
     }
 }
 
@@ -359,35 +299,6 @@ mod tests {
         let peers = unix_peers().expect("sock_diag dump");
         assert_eq!(peers.get(&ino(&a)), Some(&ino(&b)));
         assert_eq!(peers.get(&ino(&b)), Some(&ino(&a)));
-    }
-
-    #[test]
-    fn connected_asks_the_kernel_by_inode_within_its_bounds() {
-        let (a, b) = UnixStream::pair().expect("socketpair");
-        let diag = diag_socket().expect("sock_diag socket");
-        assert_eq!(unix_peer(&diag, ino(&a)).expect("lookup"), Some(ino(&b)));
-        // An inode that is no unix socket: no peer, and the socket answers on.
-        let file = fs::File::open("/dev/null").expect("open");
-        let null = fs::metadata(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .expect("stat")
-            .ino();
-        assert_eq!(unix_peer(&diag, null).expect("lookup"), None);
-        assert_eq!(unix_peer(&diag, ino(&b)).expect("lookup"), Some(ino(&a)));
-        let me = std::process::id();
-        assert!(Sockets::connected(me, me));
-        // A process holding more descriptors than read, or read past the budget, holds
-        // nothing seen: not connected.
-        let dir = Path::new("/proc/self");
-        let later = Instant::now() + BUDGET;
-        assert!(
-            sockets_of(dir, FDS, later)
-                .expect("read")
-                .contains(&ino(&a))
-        );
-        assert_eq!(sockets_of(dir, 2, later), None);
-        assert_eq!(sockets_of(dir, FDS, Instant::now() - BUDGET), None);
-        // Another user's process (pid 1, unless root) or none: not connected.
-        assert!(!Sockets::connected(me, u32::MAX));
     }
 
     #[test]

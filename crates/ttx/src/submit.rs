@@ -14,7 +14,7 @@ pub(crate) struct Sent {
     /// The session, or for root's keys the terminal.
     pub target: ttx_id::Id,
     pub bytes: usize,
-    /// `token`, `issuer`, `owner` (typed by hand, decision 56) or `root`.
+    /// `token`, `issuer`, `owner` (on sudo's prompt, POSITIONS P71) or `root`.
     pub via: &'static str,
 }
 
@@ -78,8 +78,8 @@ fn submit(target: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyho
         let terminal = crate::session::id_of(target).map_err(hint)?;
         return submit_to(terminal, words, wait, raw, token, "token");
     }
-    // Typed at the owner's own `ttx shell`: the daemon issues a token for this one send
-    // only to a command typed by hand there (decision 57), so a script or agent of the
+    // The owner's own: the daemon issues a token for this one send only where sudo's
+    // prompt showed a person (POSITIONS P71), so a script or agent of the
     // same user is refused and must carry its own.
     let live = crate::session::require(target).map_err(hint)?;
     let terminal: ttx_id::Id = live
@@ -93,9 +93,11 @@ fn submit(target: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyho
     let grant = crate::grant::issue("send".into(), bits.into(), ttl, live.entry.proxy_pid)
         // As context: the refusal under it still says whether sudo would do.
         .context(
-            "send without TTX_TOKEN or an issuer is the owner's, typed by hand (an agent or \
+            "send without TTX_TOKEN or an issuer is the owner's, on sudo's prompt (an agent or \
              script needs an issuer, from `ttx issuer create`, or a token)",
         )?;
+    // The person is shown: the send, by its token, and the revoke ask sudo nothing.
+    crate::relay::shown();
     let sent = submit_to(terminal, words, wait, raw, grant.token, "owner");
     // It would lapse with the wait; revoked now so that it holds for this send only.
     if let Err(e) = crate::grant::revoke_id(grant.id) {

@@ -116,8 +116,8 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
         ));
     }
     if !root {
-        const LINE: &str = "usage: ttx send [--wait SECS] SESSION [--] LINE   (typed by hand at your own ttx shell, or with TTX_TOKEN, or an issuer's secret in TTX_ISSUER_FILE or TTX_ISSUER; after `--` the line may start with '-')";
-        const RAW: &str = "usage: ttx send --raw [--wait SECS] SESSION [--] KEYS   (typed by hand at your own ttx shell, or with a TTX_TOKEN holding w; \\r, \\n, \\t, \\e, \\\\ and \\xNN escapes; after `--` the keys may start with '-')";
+        const LINE: &str = "usage: ttx send [--wait SECS] SESSION [--] LINE   (yours on sudo's prompt, or with TTX_TOKEN, or an issuer's secret in TTX_ISSUER_FILE or TTX_ISSUER; after `--` the line may start with '-')";
+        const RAW: &str = "usage: ttx send --raw [--wait SECS] SESSION [--] KEYS   (yours on sudo's prompt, or with a TTX_TOKEN holding w; \\r, \\n, \\t, \\e, \\\\ and \\xNN escapes; after `--` the keys may start with '-')";
         let usage = if args.raw { RAW } else { LINE };
         let (target, text) = match args.words.as_slice() {
             [target, dashes, text @ ..] if dashes == "--" => (target, text),

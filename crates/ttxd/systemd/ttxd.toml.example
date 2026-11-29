@@ -55,26 +55,13 @@ relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl"]
 # Flag: --no-indexer.
 # enabled = false
 
-# What counts as typed by hand: `ttx token issue`, issuers, deletion and the other commands
-# a user may run without a token only when typed at their own `ttx shell`.
+# Once what counted as typed by hand. A person is now shown by sudo's prompt.
 [attestation]
 
-# The programs that may hold the outer side (the pty master) of the terminal a `ttx shell`
-# reads its keyboard from, by the file name of the executable the kernel runs (as
-# /proc/<pid>/exe shows it, never a process's own name), of a file that, with its directory,
-# is root's, written by no one else and on no FUSE mount, run in the host's user and mount
-# namespaces. A `ttx` proxy of the same user whose own keyboard passes counts too, for a
-# nested `ttx shell` or an attach client. A command typed at a terminal anything else holds
-# (script, expect, an unlisted emulator) is refused as not typed by hand. This stops naive
-# automation, not a deliberate program of the same uid: a listed program that runs code it
-# is given (kitty +runpy, a terminal's own scripting, a library in LD_PRELOAD), a listed
-# multiplexer's remote control, ssh to localhost, or a same-uid process that takes a copy of
-# a terminal's master where Yama's ptrace_scope is 0 still looks typed. Another uid or a
-# container is the boundary. List only programs that write only what a person types. The
-# multiplexers (tmux, screen, zellij) are not listed unless named here: their remote control
-# types as naively as script does.
+# Not used: a person is shown by sudo's prompt, not by the terminal a command was typed at.
+# Read so that an older file still loads.
 # Takes a list of executable file names.
-terminals = ["kitty", "ghostty", "foot", "alacritty", "wezterm-gui", "gnome-terminal-server", "kgx", "konsole", "xterm", "ptyxis", "ptyxis-agent", "tilix", "urxvt", "urxvtd", "st", "sshd", "sshd-session", "mosh-server"]
+# terminals = []
 
 # How much is kept. Each kind's table below gives its share of raw_cap (cap, no more than
 # raw_cap) and how long after its last write a segment of it is kept (max_age).

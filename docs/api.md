@@ -22,16 +22,19 @@ file has the details.
 |---|---|
 | Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
 | Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `Mute` (a program), and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
-| Typed by hand, or root | `IssueGrant`, `RevokeGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `AddSessionGroup` |
+| A person shown, or root | `IssueGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `AddSessionGroup` |
 | A token (`TTX_TOKEN`) with a bit | `SearchGrantedStore` (`r`), `ListStoreCommands`, `WatchCommands`, `ExportStore`, `ExportCommand` with a token (`r`), `WatchLive` (`l`), `AcquireLock`, `ReleaseLock` (`x` or `w`), `AttenuateGrant`, `WhoHolds`, `PreemptLock` (by token), `CheckGrant` (a proxy checking a holder's bit) |
 | An issuer's holder (the issuer's holder uid) | `ExchangeKey`, `RelaySubmit`, `RequestKeyAccess` |
 | Internal (a `ttx` proxy or the daemon's own children) | `QueueOwnedSpool`, `CommitPrivateSegment`, `FinishPrivateRecording`, and `SetLabel` from a `ttx shell` at launch |
 
-"Typed by hand" means that a non-root caller is the `ttx` binary its
-terminal's `ttx shell` proxy runs, and that the proxy confirms the command
-was typed at its keyboard. An agent that a person started cannot pass this
-check, even under that person's uid. This is what keeps tokens and issuers from
-being made by the agents they are for (decision 19).
+"A person shown" means that the connection is root's end of the caller's own
+`ttx` through sudo (`sudo ttx __root-relay ttxd-as-user`): the daemon takes
+it for the user in its `SUDO_UID`, under that user's own rules. Any other
+non-root caller is refused with `permission_denied` and the metadata
+`ttx-person: sudo`, on which `ttx` asks again through sudo. This is what
+keeps tokens and issuers from being made by the agents they are for
+(POSITIONS P71). `RevokeGrant` needs none for the caller's own token; shown
+a person, it also bars an issuer's token's issuer from that session.
 
 The streaming RPCs are `PruneRecordings` (one event for each recording, then
 a summary), `WatchHealth` and `WatchCommands` (a backlog first, then events as
@@ -391,9 +394,9 @@ for a token that was exchanged for an issuer held by another uid.
 ```
 
 `minted_by` is the issuer that minted the token: `admin` (the owner), `root`,
-or an issuer's name. `proof` is what showed its right to: `typed` (a command typed
-by hand at a `ttx shell`), `sudo` (the owner's `ttx`, let through by sudo's
-prompt), `root`, or `secret` (the issuer's). A token narrowed
+or an issuer's name. `proof` is what showed its right to: `sudo` (the owner's `ttx`, let through by sudo's
+prompt), `root`, or `secret` (the issuer's); `typed` (a command typed by hand
+at a `ttx shell`) on a token minted before that stopped being a proof. A token narrowed
 from another has that one's. Both are null on a token minted before they were
 kept. `issuer` is text for a person: who issued it and where, or for a
 narrowed token the principal it was narrowed from.
@@ -488,8 +491,8 @@ command fails with `invalid`, and root runs it as the owner instead.
 
 `ttx send --json`: `mode` is `line`, `raw`, or `keys` (root typing into a
 terminal through the daemon). `target` is the session's id, or for `keys`
-the terminal's. `via` is `token`, `issuer`, `owner` (typed by hand at the owner's
-own `ttx shell`, with no credential) or `root`. `bytes` is the number of
+the terminal's. `via` is `token`, `issuer`, `owner` (on sudo's prompt, with no
+credential) or `root`. `bytes` is the number of
 bytes handed over: the line without its return, or the keys after their
 escapes are read.
 

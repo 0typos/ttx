@@ -388,14 +388,10 @@ struct CommandWatchAccess {
     /// The connecting process, held for as long as the watch repeats its authorization.
     peer: PeerPin,
     start: u64,
-    live: SharedLive,
     grants: Arc<Mutex<crate::grants::Grants>>,
     binary: PathBuf,
     data: PathBuf,
     request: WatchCommandsRequest,
-    /// The hops of decision 57's last pass for this caller: each recheck asks them again,
-    /// and searches the terminals again only when one names another keyboard.
-    keyboard: crate::keyboard::Passed,
 }
 
 impl CommandWatchAccess {
@@ -409,14 +405,7 @@ impl CommandWatchAccess {
                 let (uid, id) = grant_recording(&self.grants, token, self.uid, &self.binary)?;
                 Ok(HistoryScope::OwnedRecording { uid, id })
             }
-            None => owner_history_scope(
-                &self.live,
-                self.uid,
-                self.pid,
-                &self.peer,
-                "command changes are watched",
-                &self.keyboard,
-            ),
+            None => owner_history_scope(self.uid, &self.peer, "command changes are watched"),
         }
     }
 
@@ -1032,7 +1021,6 @@ impl Service {
     async fn export_recording(
         &self,
         uid: u32,
-        pid: u32,
         peer: PeerPin,
         key: RecordingKey,
         token: Option<String>,
@@ -1041,7 +1029,6 @@ impl Service {
         let (binary, data) = self.history_store()?;
         let slot = UserSlot::history(uid)
             .ok_or_else(|| Status::resource_exhausted("too many history requests running"))?;
-        let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
         let (tx, rx) = mpsc::channel(5);
         // Keep room for the terminal error even when a reader stalls.
@@ -1070,7 +1057,7 @@ impl Service {
                     }
                     lease = Some(socket);
                 } else if uid != 0 {
-                    typed_by_hand(&live, pid, &peer, "history is exported")?;
+                    person(&peer, "history is exported")?;
                     if !key.owned_by(uid, &data) {
                         return Err(Status::permission_denied("the recording is not yours"));
                     }
@@ -1713,7 +1700,7 @@ impl Ttxd for Service {
         &self,
         request: Request<RevokeGrantRequest>,
     ) -> Result<Response<RevokeGrantReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let id = id_arg(&request.into_inner().id, "a token id is 16 bytes")?;
         let g = self
@@ -1725,21 +1712,21 @@ impl Ttxd for Service {
             uid,
             &format!("token {} revoked ({})", g.id, g.principal),
         );
-        // The owner's word, by hand, or root's, bars the key there: a key
-        // holder of the owner's uid ending its own grant is not.
+        // The owner's word, shown to be a person's, or root's, bars the key there: a
+        // key holder of the owner's uid ending its own grant is not. Nothing refuses a
+        // plain caller, so its `ttx` is told what was not done.
+        let mut issuer_not_barred = false;
         if g.key.is_some() {
-            let live = Arc::clone(&self.live);
             let by_hand = uid == 0
-                || tokio::task::spawn_blocking(move || {
-                    typed_by_hand(&live, pid, &peer, "tokens are revoked").is_ok()
-                })
-                .await
-                .unwrap_or(false);
+                || tokio::task::spawn_blocking(move || person(&peer, "tokens are revoked").is_ok())
+                    .await
+                    .unwrap_or(false);
             if by_hand {
                 self.bar_key_of(g.id, uid, true)?;
             }
+            issuer_not_barred = !by_hand;
         }
-        Ok(Response::new(RevokeGrantReply {}))
+        Ok(Response::new(RevokeGrantReply { issuer_not_barred }))
     }
 
     async fn list_grants(
@@ -1900,19 +1887,11 @@ impl Ttxd for Service {
         &self,
         request: Request<SearchStoreRequest>,
     ) -> Result<Response<SearchStoreReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
-        let live = Arc::clone(&self.live);
         self.run_history(uid, move |binary, data| {
-            let scope = owner_history_scope(
-                &live,
-                uid,
-                pid,
-                &peer,
-                "the store is searched",
-                &Default::default(),
-            )?;
+            let scope = owner_history_scope(uid, &peer, "the store is searched")?;
             search_child(
                 binary,
                 data,
@@ -1955,10 +1934,9 @@ impl Ttxd for Service {
         &self,
         request: Request<ListStoreCommandsRequest>,
     ) -> Result<Response<ListStoreCommandsReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
-        let live = Arc::clone(&self.live);
         let grants = Arc::clone(&self.grants);
         let labels = Arc::clone(&self.labels);
         self.run_history(uid, move |binary, data| {
@@ -1967,14 +1945,7 @@ impl Ttxd for Service {
                     let (uid, id) = grant_recording(&grants, token, uid, binary)?;
                     HistoryScope::OwnedRecording { uid, id }
                 }
-                None => owner_history_scope(
-                    &live,
-                    uid,
-                    pid,
-                    &peer,
-                    "store commands are listed",
-                    &Default::default(),
-                )?,
+                None => owner_history_scope(uid, &peer, "store commands are listed")?,
             };
             let mut reply = commands_child(binary, data, scope, &req, &labels)?;
             if let Some(token) = &req.token {
@@ -2032,12 +2003,10 @@ impl Ttxd for Service {
                 pid,
                 peer,
                 start,
-                live: Arc::clone(&self.live),
                 grants: Arc::clone(&self.grants),
                 binary,
                 data,
                 request,
-                keyboard: crate::keyboard::Passed::default(),
             }),
             _slot: slot,
             cursor,
@@ -2156,7 +2125,7 @@ impl Ttxd for Service {
         &self,
         request: Request<ExportStoreRequest>,
     ) -> Result<Response<Self::ExportStoreStream>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let key = RecordingKey::parse(&req.recording)
@@ -2175,7 +2144,6 @@ impl Ttxd for Service {
         let selection = segment.map(|id| (id, req.offset));
         self.export_recording(
             uid,
-            pid,
             peer,
             key,
             req.token,
@@ -2190,13 +2158,13 @@ impl Ttxd for Service {
         &self,
         request: Request<ExportCommandRequest>,
     ) -> Result<Response<Self::ExportCommandStream>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("invalid recording key"))?;
         let id = id_arg(&req.command_id, "a command id is 16 bytes")?;
-        self.export_recording(uid, pid, peer, key, req.token, ExportSelection::Command(id))
+        self.export_recording(uid, peer, key, req.token, ExportSelection::Command(id))
             .await
     }
 
@@ -2249,7 +2217,7 @@ impl Ttxd for Service {
         &self,
         request: Request<PreemptLockRequest>,
     ) -> Result<Response<LockReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         // By trust: a grant over what it narrowed, with no human needed.
@@ -2275,13 +2243,12 @@ impl Ttxd for Service {
             return Ok(Response::new(reply));
         }
         let target = req.proxy_pid;
-        let live = Arc::clone(&self.live);
         // The terminal's owner, by hand, or root.
         // The process at that pid now, by start time: a lock on an earlier
         // one is not this terminal's.
         let proxy = tokio::task::spawn_blocking(move || {
             if uid != 0 {
-                typed_by_hand(&live, pid, &peer, "locks are preempted")?;
+                person(&peer, "locks are preempted")?;
                 return grant_target(Path::new("/proc"), target, Some(uid)).map(|(proxy, _)| proxy);
             }
             Ok(crate::grants::Proxy {
@@ -2315,7 +2282,7 @@ impl Ttxd for Service {
         &self,
         request: Request<DeleteRecordingRequest>,
     ) -> Result<Response<DeleteRecordingReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let request = request.into_inner();
         let by = signed_in(
@@ -2339,13 +2306,12 @@ impl Ttxd for Service {
             .as_ref()
             .map(|t| Arc::clone(&t.open))
             .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
-        let live = Arc::clone(&self.live);
         // Irreversible: only by the owner's own hand (as a grant is
         // issued), or root.
         let asked = id.clone();
         let result = tokio::task::spawn_blocking(move || {
             if uid != 0 {
-                typed_by_hand(&live, pid, &peer, "recordings are deleted")?;
+                person(&peer, "recordings are deleted")?;
             }
             let owner = (uid != 0).then_some(uid);
             // Past the attestation: a refusal now is the owner's, worth
@@ -2389,7 +2355,7 @@ impl Ttxd for Service {
         &self,
         request: Request<RemoveOutputRequest>,
     ) -> Result<Response<RemoveOutputReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         // Canonical, so it names one directory and never a path.
@@ -2406,12 +2372,11 @@ impl Ttxd for Service {
             .as_ref()
             .map(|t| Arc::clone(&t.deleter))
             .ok_or_else(|| Status::unavailable("this daemon keeps no store"))?;
-        let live = Arc::clone(&self.live);
         let cid = req.cid;
         let result = tokio::task::spawn_blocking(move || {
             // Not undone: only by the run's user's own hand (as a grant is issued), or root.
             if uid != 0 {
-                typed_by_hand(&live, pid, &peer, "what a command wrote is removed")?;
+                person(&peer, "what a command wrote is removed")?;
             }
             // Past the attestation: a refusal now is worth recording.
             if uid != 0 && of != uid {
@@ -2444,7 +2409,7 @@ impl Ttxd for Service {
         &self,
         request: Request<PruneRecordingsRequest>,
     ) -> Result<Response<Self::PruneRecordingsStream>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let request = request.into_inner();
         let (filters, older_than_secs) = prune_filters(&request)?;
@@ -2463,7 +2428,6 @@ impl Ttxd for Service {
         let open = Arc::clone(&tracking.open);
         let audit = tracking.audit.clone();
         let labels = Arc::clone(&self.labels);
-        let live = Arc::clone(&self.live);
         let now = now_unix_ns();
         let cutoff_ms = (now / 1_000_000).saturating_sub(older_than_secs.saturating_mul(1000));
         // A little at a time: a caller that goes away is noticed before the next is deleted.
@@ -2478,7 +2442,7 @@ impl Ttxd for Service {
             let selected = (|| {
                 // Listing shows what search would: only to the owner's own hand, or root.
                 if uid != 0 {
-                    typed_by_hand(&live, pid, &peer, "recordings are listed for pruning")?;
+                    person(&peer, "recordings are listed for pruning")?;
                 }
                 let data = deleter.data_dir();
                 // One read of who owns what: the host segments only grow.
@@ -2690,7 +2654,7 @@ impl Ttxd for Service {
     }
 
     async fn mute(&self, request: Request<MuteRequest>) -> Result<Response<MuteReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         let tracking = self
@@ -2702,7 +2666,6 @@ impl Ttxd for Service {
             Arc::clone(&tracking.deleter),
             Arc::clone(&tracking.open),
         );
-        let live = Arc::clone(&self.live);
         let what = format!("{:?} {:?}", req.pid, req.program);
         let reply = tokio::task::spawn_blocking(move || {
             if req.list {
@@ -2748,7 +2711,7 @@ impl Ttxd for Service {
             // Less is recorded from here: only by the owner's own hand, or root, as a
             // deletion is. An agent is not to switch its own recording off.
             if uid != 0 {
-                typed_by_hand(&live, pid, &peer, "launchers are muted")?;
+                person(&peer, "launchers are muted")?;
             }
             // Past the attestation: a refusal now is the owner's, worth recording
             // (unattested callers could flood the log).
@@ -2793,7 +2756,6 @@ impl Ttxd for Service {
         let key = RecordingKey::parse(&req.recording)
             .ok_or_else(|| Status::invalid_argument("not a recording key"))?;
         let (binary, data) = self.history_store()?;
-        let live = Arc::clone(&self.live);
         let labels = Arc::clone(&self.labels);
         let name = req.recording.clone();
         let changed = tokio::task::spawn_blocking(move || {
@@ -2805,14 +2767,7 @@ impl Ttxd for Service {
                         .and_then(|proxy| proxy_recording(proxy, uid, &binary, RECORDING_ID).ok())
                         == Some(id));
             if uid != 0 && !at_launch {
-                let scope = owner_history_scope(
-                    &live,
-                    uid,
-                    pid,
-                    &peer,
-                    "recordings are labelled",
-                    &Default::default(),
-                )?;
+                let scope = owner_history_scope(uid, &peer, "recordings are labelled")?;
                 if !scope.keys(&data).is_some_and(|keys| keys.contains(&name)) {
                     return Err(Status::permission_denied("not a recording of yours"));
                 }
@@ -2845,7 +2800,7 @@ impl Ttxd for Service {
         &self,
         request: Request<SetMarkRequest>,
     ) -> Result<Response<SetMarkReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let req = request.into_inner();
         // Canonical, so it names one recording and never a path; and a command by its id.
@@ -2875,19 +2830,11 @@ impl Ttxd for Service {
             None => return Err(Status::invalid_argument("a mark is keep or remove")),
         };
         let (_, data) = self.history_store()?;
-        let live = Arc::clone(&self.live);
         let deleter = Arc::clone(&self.tracking()?.deleter);
         let target = (req.recording.clone(), req.command.clone());
         let changed = tokio::task::spawn_blocking(move || {
             // Whoever can read it may mark it: its owner, or root.
-            let scope = owner_history_scope(
-                &live,
-                uid,
-                pid,
-                &peer,
-                "recordings are marked",
-                &Default::default(),
-            )?;
+            let scope = owner_history_scope(uid, &peer, "recordings are marked")?;
             let readable = scope
                 .keys(&data)
                 .is_none_or(|keys| keys.contains(&target.0));
@@ -2930,19 +2877,11 @@ impl Ttxd for Service {
         &self,
         request: Request<ListMarksRequest>,
     ) -> Result<Response<ListMarksReply>, Status> {
-        let (uid, pid) = caller(&request)?;
+        let (uid, _) = caller(&request)?;
         let peer = peer_handle(&request);
         let (_, data) = self.history_store()?;
-        let live = Arc::clone(&self.live);
         let marks = tokio::task::spawn_blocking(move || {
-            let scope = owner_history_scope(
-                &live,
-                uid,
-                pid,
-                &peer,
-                "marks are listed",
-                &Default::default(),
-            )?;
+            let scope = owner_history_scope(uid, &peer, "marks are listed")?;
             // Root's are all; an owner's, those on their own recordings.
             let dirs: Vec<(String, PathBuf)> = match scope.keys(&data) {
                 None => crate::marks::marked(&data),
@@ -3720,8 +3659,6 @@ struct Peer {
     pid: Option<Arc<OwnedFd>>,
     /// The kernel knows no `SO_PEERPIDFD`: the reason `pid` is none.
     no_pidfds: bool,
-    /// The program the peer was running when its connection was taken.
-    exe: Option<(u64, u64)>,
     /// The user sudo ran the peer for, where it is root's end of that user's own
     /// `ttx` ([`asker`]): the caller is then that user, shown to be there by sudo (P71).
     asker: Option<u32>,
@@ -3776,7 +3713,7 @@ fn standing(
 /// Whether `exe` is the configured `ttx`.
 fn is_ttx(exe: Option<(u64, u64)>) -> bool {
     use std::os::unix::fs::MetadataExt;
-    crate::keyboard::ttx()
+    crate::program::ttx()
         .and_then(|ttx| std::fs::metadata(ttx).ok())
         .is_some_and(|ttx| exe == Some((ttx.dev(), ttx.ino())))
 }
@@ -3835,7 +3772,6 @@ impl Connected for ApiSocket {
             cred: cred.filter(|_| standing != Standing::Unknown),
             pid: handle,
             no_pidfds,
-            exe,
         }
     }
 }
@@ -3905,8 +3841,8 @@ fn private_producer(pid: u32) -> Result<crate::owned::PrivateOwner, Status> {
 /// process by the time it is looked at.
 #[derive(Clone)]
 pub enum PeerPin {
-    /// The handle, and the program the process was running when it connected.
-    Held(Arc<OwnedFd>, Option<(u64, u64)>),
+    /// The handle.
+    Held(Arc<OwnedFd>),
     /// The handle of root's end of a user's own `ttx`, which sudo let through ([`asker`]).
     Sudo(Arc<OwnedFd>),
     /// This kernel hands out none: the pid is all there is, as before it did.
@@ -3917,16 +3853,9 @@ pub enum PeerPin {
 
 impl PeerPin {
     /// Refuse unless the process that connected is, as far as can be told, still the caller.
-    /// Whether `pid` runs another program than the one that connected. A process that
-    /// connects, hands its socket to a child and only then becomes `ttx` would lend the
-    /// child its own standing.
-    fn changed_program(&self, pid: u32) -> bool {
-        matches!(self, PeerPin::Held(_, Some(then)) if program_of(pid) != Some(*then))
-    }
-
     pub fn require_live(&self) -> Result<(), Status> {
         match self {
-            PeerPin::Held(peer, _) | PeerPin::Sudo(peer) => require_live_peer(peer),
+            PeerPin::Held(peer) | PeerPin::Sudo(peer) => require_live_peer(peer),
             PeerPin::Unsupported => Ok(()),
             PeerPin::Failed => Err(Status::unavailable(
                 "the calling process could not be pinned: try again",
@@ -3937,7 +3866,7 @@ impl PeerPin {
 
 /// The file `pid` is running, by device and inode.
 fn program_of(pid: u32) -> Option<(u64, u64)> {
-    crate::keyboard::exe_id(pid)
+    crate::program::exe_id(pid)
 }
 
 /// How firmly the request's caller is held.
@@ -3948,11 +3877,7 @@ fn peer_handle<T>(request: &Request<T>) -> PeerPin {
             asker: Some(_),
             ..
         }) => PeerPin::Sudo(Arc::clone(pid)),
-        Some(Peer {
-            pid: Some(pid),
-            exe,
-            ..
-        }) => PeerPin::Held(Arc::clone(pid), *exe),
+        Some(Peer { pid: Some(pid), .. }) => PeerPin::Held(Arc::clone(pid)),
         Some(Peer {
             no_pidfds: true, ..
         }) => PeerPin::Unsupported,
@@ -4268,20 +4193,13 @@ fn mark_reply(recording: &str, command: &str, mark: &Mark) -> ttx_api::v1::Mark 
     }
 }
 
-/// History with no grant is available to root and an attested keyboard owner. `passed`
-/// keeps a caller asked again and again ([`typed_by_hand_checked`]).
-fn owner_history_scope(
-    live: &SharedLive,
-    uid: u32,
-    pid: u32,
-    peer: &PeerPin,
-    action: &str,
-    passed: &crate::keyboard::Passed,
-) -> Result<HistoryScope, Status> {
+/// History with no grant is available to root and to its owner shown to be there
+/// ([`person`]).
+fn owner_history_scope(uid: u32, peer: &PeerPin, action: &str) -> Result<HistoryScope, Status> {
     if uid == 0 {
         return Ok(HistoryScope::All);
     }
-    typed_by_hand_checked(live, pid, peer, action, passed)?;
+    person(peer, action)?;
     Ok(HistoryScope::Owner(uid))
 }
 
@@ -4399,11 +4317,9 @@ fn grant_target(
     Ok((crate::grants::Proxy { pid, start }, owner))
 }
 
-/// Who may issue a grant, and for which proxy. Root names any proxy. Anyone
-/// else issues only from an owned terminal whose proxy attests, strictly,
-/// that the issuing command was typed at its keyboard as a command of its
-/// own (decision 19: not an agent the human started), and only for a proxy
-/// of their own uid.
+/// Who may issue a grant, and for which proxy. Root names any proxy. Anyone else
+/// names a proxy of their own uid, and is shown to be a person ([`person`]: not an
+/// agent the human started, decision 19).
 fn issuer_of(
     live: &SharedLive,
     uid: u32,
@@ -4432,144 +4348,36 @@ fn issuer_of(
         let (proxy, owner) = grant_target(Path::new("/proc"), target, None)?;
         return Ok((proxy, owner, "root".into(), Minted::root()));
     }
-    let (own, index) = typed_by_hand(live, pid, peer, "tokens are issued")?;
-    let target = if wanted != 0 { wanted } else { own };
-    if target == 0 {
+    // Before the prompt: no one is asked for a request that names nothing.
+    if wanted == 0 {
         return Err(Status::invalid_argument("name the session (--session S)"));
     }
-    let (proxy, owner) = grant_target(Path::new("/proc"), target, Some(uid))?;
-    let minted = match peer {
-        PeerPin::Sudo(_) => Minted::sudo(),
-        _ => Minted::typed(),
-    };
-    Ok((proxy, owner, by_hand(uid, index), minted))
+    person(peer, "tokens are issued")?;
+    let (proxy, owner) = grant_target(Path::new("/proc"), wanted, Some(uid))?;
+    Ok((proxy, owner, by_sudo(uid), Minted::sudo()))
 }
 
-/// Who a command shown to be a person's was from, for the record: `index` is the pts it
-/// was typed at, or negative where sudo showed the person.
-pub(crate) fn by_hand(uid: u32, index: i32) -> String {
-    match index {
-        0.. => format!("uid {uid} on pts{index}"),
-        _ => format!("uid {uid} through sudo"),
-    }
+/// Who a command shown to be a person's ([`person`]) was from, for the record.
+pub(crate) fn by_sudo(uid: u32) -> String {
+    format!("uid {uid} through sudo")
 }
 
-/// A non-root caller's terminal proxy, and its pts, once that proxy
-/// attests strictly that the caller was typed at its keyboard as a command
-/// of the human's own (decision 19: not an agent the human started), by
-/// the same `ttx` binary the proxy runs, and that keyboard is a terminal
-/// root lists, or one reached through the user's own `ttx` proxies
-/// (decision 57, [`crate::keyboard`]).
-fn typed_by_hand(
-    live: &SharedLive,
-    pid: u32,
-    peer: &PeerPin,
-    what: &str,
-) -> Result<(u32, i32), Status> {
-    typed_by_hand_checked(live, pid, peer, what, &Default::default())
-}
-
-/// [`typed_by_hand`], for a caller asked again and again (a command watch): `passed`
-/// keeps the hops of the last pass, and while each proxy on the way names the same
-/// keyboard the terminals are not searched again ([`crate::keyboard::unchanged`]).
-fn typed_by_hand_checked(
-    live: &SharedLive,
-    pid: u32,
-    peer: &PeerPin,
-    what: &str,
-    passed: &crate::keyboard::Passed,
-) -> Result<(u32, i32), Status> {
-    // sudo's prompt showed the person (P71): no proxy and no pts of the caller's.
+/// Refuse unless a person was shown to be behind a non-root caller: sudo's prompt let the
+/// user's own `ttx` through ([`Standing::User`], P71). Where a command was typed shows
+/// nothing. The refusal tells the user's `ttx` that asking through sudo would do.
+fn person(peer: &PeerPin, what: &str) -> Result<(), Status> {
     if let PeerPin::Sudo(_) = peer {
-        peer.require_live()?;
-        return Ok((0, -1));
+        return peer.require_live();
     }
-    attested_keyboard(live, pid, peer, what, passed).map_err(|mut refusal| {
-        // Tell the user's `ttx` that asking through sudo would do.
-        if refusal.code() == tonic::Code::PermissionDenied {
-            refusal.metadata_mut().insert(
-                ttx_api::PERSON,
-                tonic::metadata::MetadataValue::from_static("sudo"),
-            );
-        }
-        refusal
-    })
-}
-
-/// [`typed_by_hand_checked`]'s older proof, kept until sudo's is proved in its place.
-fn attested_keyboard(
-    live: &SharedLive,
-    pid: u32,
-    peer: &PeerPin,
-    what: &str,
-    passed: &crate::keyboard::Passed,
-) -> Result<(u32, i32), Status> {
-    // Everything below names processes by pid: only a caller the kernel pinned is one.
-    if matches!(peer, PeerPin::Unsupported) {
-        return Err(Status::permission_denied(format!(
-            "{what} by hand only where the kernel pins the caller (SO_PEERPIDFD, Linux 6.5)"
-        )));
-    }
-    peer.require_live()?;
-    let (own, index) = {
-        let live = live
-            .lock()
-            .map_err(|_| Status::internal("live model poisoned"))?;
-        let own = live.ctty_of(pid);
-        (
-            own.and_then(|(ptr, _)| live.owner_proxy(ptr)),
-            own.map_or(-1, |(_, i)| i),
-        )
-    };
-    let own = own.ok_or_else(|| {
-        Status::permission_denied(format!(
-            "{what} from a terminal under `ttx shell`, which this is not: start one with \
-             `ttx shell`, or join a running one with `ttx attach NAME`"
-        ))
-    })?;
-    // An agent that calls the API itself is not the human's `ttx`.
-    if !same_exe(pid, own) {
-        return Err(Status::permission_denied(format!(
-            "this program is not the ttx your terminal's proxy runs ({what} by `ttx` typed at \
-             the terminal; after a ttx upgrade, start a new `ttx shell`)"
-        )));
-    }
-    if peer.changed_program(pid) {
-        return Err(Status::permission_denied(format!(
-            "this connection was opened by another program ({what} by `ttx` typed at the terminal)"
-        )));
-    }
-    // The proxy attests strictly, and names the keyboard, in the check's first question.
-    let p = crate::keyboard::Proc::default();
-    use std::os::unix::fs::MetadataExt;
-    // Every proxy on the way runs this file: any user can run a program named `ttx`.
-    let ttx = crate::keyboard::ttx()
-        .and_then(|binary| std::fs::metadata(binary).ok())
-        .map(|m| (m.dev(), m.ino()))
-        .ok_or_else(|| Status::unavailable("this daemon has no configured ttx proxy binary"))?;
-    let mut passed = passed
-        .lock()
-        .map_err(|_| Status::internal("keyboard cache poisoned"))?;
-    if !passed
-        .as_deref()
-        .is_some_and(|hops| crate::keyboard::unchanged(&p, ttx, hops, pid, own))
-    {
-        *passed = None;
-        let hops = crate::keyboard::check(&p, crate::keyboard::terminals(), ttx, pid, own)
-            .map_err(|why| {
-                Status::permission_denied(format!("{why} ({what} by `ttx` typed at the terminal)"))
-            })?;
-        *passed = Some(hops);
-    }
-    drop(passed);
-    // The proxy vouched for a pid: it is the caller's only while the caller still lives.
-    peer.require_live()?;
-    Ok((own, index))
-}
-
-/// Whether two processes run the same executable file (device and inode).
-fn same_exe(a: u32, b: u32) -> bool {
-    program_of(a).is_some_and(|x| program_of(b) == Some(x))
+    let mut refusal = Status::permission_denied(format!(
+        "{what} on sudo's prompt, which `ttx` asks for where it has a terminal to ask on; a \
+         program with none needs a token or an issuer"
+    ));
+    refusal.metadata_mut().insert(
+        ttx_api::PERSON,
+        tonic::metadata::MetadataValue::from_static("sudo"),
+    );
+    Err(refusal)
 }
 
 /// Whether both paths refer to the same device and inode.
@@ -4666,21 +4474,15 @@ mod tests {
             cred: server.peer_cred().ok(),
             pid: Some(Arc::clone(&me)),
             no_pidfds: false,
-            exe: None,
             asker: Some(4242),
         });
         // The user's own rules, not root's and not the relay's uid.
         assert_eq!(caller(&request).unwrap().0, 4242);
         let peer = peer_handle(&request);
         assert!(matches!(peer, PeerPin::Sudo(_)));
-        // No keyboard is asked after: this test's process is at no `ttx shell`.
-        let live = SharedLive::default();
-        let shown = typed_by_hand(&live, std::process::id(), &peer, "x");
-        assert_eq!(shown.unwrap(), (0, -1));
-        assert_eq!(by_hand(4242, -1), "uid 4242 through sudo");
-        // Anyone else is refused, and told sudo would do.
-        let refusal =
-            typed_by_hand(&live, std::process::id(), &PeerPin::Held(me, None), "x").unwrap_err();
+        person(&peer, "x").expect("sudo showed the person");
+        // Anyone else is refused, wherever typed, and told sudo would do.
+        let refusal = person(&PeerPin::Held(me), "x").unwrap_err();
         assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
         assert_eq!(refusal.metadata().get(ttx_api::PERSON).unwrap(), "sudo");
     }
@@ -4698,7 +4500,6 @@ mod tests {
             cred: Some(cred),
             pid: None,
             no_pidfds: false,
-            exe: None,
             asker: None,
         });
         assert!(
@@ -4709,19 +4510,9 @@ mod tests {
             cred: Some(cred),
             pid: None,
             no_pidfds: true,
-            exe: None,
             asker: None,
         });
         assert!(peer_handle(&request).require_live().is_ok());
-        // A caller that became another program after connecting is told apart.
-        let me = std::process::id();
-        let handle = Arc::new(OwnedFd::from(
-            std::fs::File::open("/proc/self").expect("handle"),
-        ));
-        let now = program_of(me).expect("own program");
-        assert!(!PeerPin::Held(Arc::clone(&handle), Some(now)).changed_program(me));
-        assert!(PeerPin::Held(Arc::clone(&handle), Some((now.0, now.1 + 1))).changed_program(me));
-        assert!(!PeerPin::Held(handle, None).changed_program(me));
         let self_pid = std::process::id();
         assert_eq!(caller(&request).unwrap(), (cred.uid(), self_pid));
         assert_eq!(
@@ -4741,7 +4532,6 @@ mod tests {
             cred: Some(cred),
             pid: Some(Arc::clone(&handle)),
             no_pidfds: false,
-            exe: None,
             asker: None,
         });
         let (uid, pid, claimed) = private_peer(&request).expect("original peer");
@@ -5164,8 +4954,6 @@ mod tests {
         let exe = std::env::current_exe().expect("test binary");
         require_configured_proxy(proxy, &exe).expect("matching binary");
         assert!(require_configured_proxy(proxy, exe.parent().expect("binary directory")).is_err());
-        assert!(same_exe(pid, pid));
-        assert!(!same_exe(pid, 0));
         let issue = |bits, proxy| {
             grants
                 .lock()

@@ -85,19 +85,67 @@ pub fn enabled() -> bool {
     THROUGH_SUDO.load(Ordering::Relaxed)
 }
 
-/// How many daemon connections this process has made, and which of them, counted from
-/// the first, go through sudo as the user ([`again_as_user`]).
-static CONNECTIONS: Mutex<(usize, Vec<usize>)> = Mutex::new((0, Vec::new()));
+/// This process's daemon connections: how many were made, and from which of them on,
+/// counted from the first, they go through sudo as the user ([`again_as_user`]).
+struct Connections {
+    made: usize,
+    as_user_from: Option<usize>,
+    /// What needed a person has been answered ([`shown`]): the rest go without sudo.
+    shown: bool,
+}
+
+impl Connections {
+    /// Count a connection being made now: whether it goes through sudo as the user.
+    fn next(&mut self) -> bool {
+        let nth = self.made;
+        self.made += 1;
+        !self.shown && self.as_user_from.is_some_and(|from| nth >= from)
+    }
+
+    /// After a refusal for want of a person on the last connection made: have it, and
+    /// those after it, go through sudo when the command runs again. Once: a command
+    /// refused again has been through sudo already. Those before it were answered
+    /// without, and stay so.
+    fn again(&mut self) -> bool {
+        if self.as_user_from.is_some() {
+            return false;
+        }
+        let Some(refused) = self.made.checked_sub(1) else {
+            return false;
+        };
+        *self = Connections {
+            made: 0,
+            as_user_from: Some(refused),
+            shown: false,
+        };
+        true
+    }
+}
+
+static CONNECTIONS: Mutex<Connections> = Mutex::new(Connections {
+    made: 0,
+    as_user_from: None,
+    shown: false,
+});
+
+/// Say that the call of this command that needed a person has been answered, so the
+/// connections after it are made without sudo: one prompt, not one for each.
+pub fn shown() {
+    if let Ok(mut connections) = CONNECTIONS.lock() {
+        connections.shown = true;
+    }
+}
 
 /// How a daemon connection being made now is to go through sudo, if it is.
 pub fn next() -> Option<Target> {
     if enabled() {
         return Some(Target::Daemon);
     }
-    let mut connections = CONNECTIONS.lock().ok()?;
-    connections.0 += 1;
-    let nth = connections.0 - 1;
-    connections.1.contains(&nth).then_some(Target::DaemonAsUser)
+    CONNECTIONS
+        .lock()
+        .ok()?
+        .next()
+        .then_some(Target::DaemonAsUser)
 }
 
 /// Whether `error` is the daemon's refusal of a command no person was shown to be
@@ -121,27 +169,15 @@ pub fn answered(error: &anyhow::Error) -> bool {
 }
 
 /// After a refusal that [`wants_person`]: whether the command is worth running again,
-/// its connection that was refused (the last made) now going through sudo. Not where
-/// that one already did, nor where [`enable`] would not.
+/// through sudo from the connection that was refused ([`Connections::again`]). Not where
+/// [`enable`] would not.
 // shortcut: the whole command runs again, on the word that it makes the same connections
 // in the same order; a command that printed before its refusal prints that twice. Carry
 // the retry in the call when one bites.
 pub fn again_as_user() -> bool {
-    if !wanted() || std::env::var_os("TTX_SOCKET").is_some() {
-        return false;
-    }
-    let Ok(mut connections) = CONNECTIONS.lock() else {
-        return false;
-    };
-    let Some(refused) = connections.0.checked_sub(1) else {
-        return false;
-    };
-    if connections.1.contains(&refused) {
-        return false;
-    }
-    connections.1.push(refused);
-    connections.0 = 0;
-    true
+    wanted()
+        && std::env::var_os("TTX_SOCKET").is_none()
+        && CONNECTIONS.lock().is_ok_and(|mut made| made.again())
 }
 
 /// What the relay writes once its connection is made: whatever sudo printed to
@@ -410,6 +446,25 @@ mod tests {
         assert!(!answered(&anyhow::anyhow!(
             "sudo exited 1: no root connection"
         )));
+    }
+
+    #[test]
+    fn a_refused_command_runs_again_through_sudo_from_the_refused_connection_once() {
+        let mut made = Connections {
+            made: 0,
+            as_user_from: None,
+            shown: false,
+        };
+        assert!(!made.again(), "nothing was refused: no connection was made");
+        // The second connection is refused: a session looked up, then a token asked for.
+        assert_eq!([made.next(), made.next()], [false, false]);
+        assert!(made.again());
+        // Run again: the lookup as before, the refused one and what follows through sudo.
+        assert_eq!([made.next(), made.next(), made.next()], [false, true, true]);
+        assert!(
+            !made.again(),
+            "refused through sudo too: not asked a third time"
+        );
     }
 
     #[test]

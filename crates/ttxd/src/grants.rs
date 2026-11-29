@@ -120,14 +120,6 @@ pub struct Minted {
 }
 
 impl Minted {
-    /// The owner, by a command typed by hand.
-    pub fn typed() -> Minted {
-        Minted {
-            by: ADMIN.into(),
-            proof: Proof::Typed,
-        }
-    }
-
     /// The owner, let through by sudo (P71).
     pub fn sudo() -> Minted {
         Minted {
@@ -1080,7 +1072,7 @@ mod tests {
     fn no_token_takes_the_name_of_the_issuer_every_user_has() {
         let mut g = Grants::default();
         let why = g
-            .issue(1000, ADMIN, "x", 60, P, String::new(), Minted::typed(), NOW)
+            .issue(1000, ADMIN, "x", 60, P, String::new(), Minted::sudo(), NOW)
             .expect_err("admin is not a token's name");
         assert!(why.contains("every user's own issuer"), "{why}");
         let (_, token) = issue(&mut g, "claude", "x").expect("issue");
@@ -1269,7 +1261,7 @@ mod tests {
                 60,
                 me,
                 "uid 1000 on pts3".into(),
-                Minted::typed(),
+                Minted::sudo(),
                 NOW,
             )
             .expect("issue");
@@ -1279,7 +1271,7 @@ mod tests {
         // Narrowed, it was minted by the same issuer on the same proof.
         assert_eq!(
             (&parent.minted, &child.minted),
-            (&Minted::typed(), &Minted::typed())
+            (&Minted::sudo(), &Minted::sudo())
         );
         g.lock(&ct, 1000, 60, NOW).expect("lock");
         // One for a proxy gone by the restart: not kept.
@@ -1290,7 +1282,7 @@ mod tests {
         assert!(again.check(&ct, 'x', me, 1000, NOW).is_ok());
         for kept in [&token, &ct] {
             let kept = again.usable(kept, 1000, NOW).expect("kept");
-            assert_eq!(kept.minted, Minted::typed(), "who minted it is kept");
+            assert_eq!(kept.minted, Minted::sudo(), "who minted it is kept");
         }
         assert!(
             again.check(&dead, 'x', P, 1000, NOW).is_err(),
