@@ -9,12 +9,14 @@ short tour. Programs use the gRPC API or the CLI's `--json`, whose contract is
 ## Build
 
 The build needs the pinned nightly toolchain with `rust-src`, `bpf-linker`
-with its matching LLVM runtime, and libghostty-vt for rendered text. Build
-Ghostty revision `0c2a290d3a3e2a599be3a43435d778a5896667ee` with
-`zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`, its `zig-out` named by
-`GHOSTTY_OUT` (default `~/work/sandbox/ghostty/zig-out`).
+with its matching LLVM runtime, and libghostty-vt for rendered text.
+`just ghostty` fetches the Ghostty revision named in
+`crates/ttx-render/ghostty.rev` and builds the library with zig 0.16 into
+`~/.cache/ttx/ghostty-<revision>`, once for every checkout and worktree. To
+use a Ghostty built elsewhere, name its `zig-out` in `GHOSTTY_OUT`.
 
 ```sh
+just ghostty        # once, and again after ghostty.rev changes
 just check          # workspace formatting, lint, tests, and eBPF formatting
 just check-spikes   # detached spike workspaces, also required by repo-guard
 ```

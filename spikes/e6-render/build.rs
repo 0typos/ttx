@@ -1,14 +1,20 @@
-//! Binds libghostty-vt from a Ghostty checkout built with
-//! `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`. Point GHOSTTY_OUT at
-//! its zig-out directory (default: ~/work/sandbox/ghostty/zig-out).
+//! Binds libghostty-vt from the Ghostty that `just ghostty` builds for
+//! ttx-render (the revision in its `ghostty.rev`). GHOSTTY_OUT names another
+//! zig-out directory.
 
 use std::{env, path::PathBuf};
 
 fn main() {
+    let rev = include_str!("../../crates/ttx-render/ghostty.rev").trim();
     let out = env::var("GHOSTTY_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            PathBuf::from(env::var("HOME").expect("HOME")).join("work/sandbox/ghostty/zig-out")
+            env::var("XDG_CACHE_HOME")
+                .ok()
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env::var("HOME").expect("HOME")).join(".cache"))
+                .join(format!("ttx/ghostty-{rev}/zig-out"))
         });
     let include = out.join("include");
     let lib = out.join("lib");

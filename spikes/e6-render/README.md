@@ -6,12 +6,8 @@ output, progress bars, and alternate-screen programs; and does Ghostty's
 core expose what the daemon needs (scrollback, OSC 133 semantics) over a
 stable C ABI from Rust?
 
-Setup (outside this repo): a Ghostty checkout built for the library only.
-
-```sh
-git clone --depth 1 https://github.com/ghostty-org/ghostty ~/work/sandbox/ghostty
-cd ~/work/sandbox/ghostty && zig build -Demit-lib-vt=true -Doptimize=ReleaseFast
-```
+Setup: `just ghostty` from the repository root fetches the pinned Ghostty
+revision and builds the library only, into the user's cache.
 
 Ghostty main (1.3.2-dev) requires zig 0.16.0; the library built in 38 s
 here. `build.rs` binds `zig-out/include/ghostty/vt.h` with bindgen and links

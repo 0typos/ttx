@@ -1,5 +1,22 @@
 default: check
 
+# Where cargo puts release binaries: not always ./target (a target-dir in cargo's config moves it).
+bin := `cargo metadata --format-version 1 --no-deps | jq -r .target_directory` / "release"
+
+# libghostty-vt for rendered text: the revision in crates/ttx-render/ghostty.rev, fetched from
+# GitHub and built once into the user's cache, where every checkout and worktree finds it.
+# Needs zig 0.16; zig fetches Ghostty's own dependencies.
+ghostty:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rev=$(cat crates/ttx-render/ghostty.rev)
+    dir="${XDG_CACHE_HOME:-$HOME/.cache}/ttx/ghostty-$rev"
+    test ! -e "$dir/zig-out/lib/libghostty-vt.a" || { echo "$dir: already built"; exit 0; }
+    git init -q "$dir"
+    git -C "$dir" fetch -q --depth 1 https://github.com/ghostty-org/ghostty "$rev"
+    git -C "$dir" checkout -q FETCH_HEAD
+    cd "$dir" && zig build -Demit-lib-vt=true -Doptimize=ReleaseFast
+
 fmt:
     cargo fmt --all
 
@@ -40,7 +57,7 @@ check-slow:
 kvm-acceptance *scenarios:
     cargo build --release --locked -p ttx
     cargo build --release --locked -p ttxd
-    scripts/kvm/run.sh {{scenarios}}
+    TTX_KVM_BIN="{{bin}}" scripts/kvm/run.sh {{scenarios}}
 
 # The root run, scripted where no keyboard is needed: a scratch ttxd (its
 # own socket and store, with no pinned hooks; a running ttxd is left alone) under
@@ -56,13 +73,13 @@ deploy:
     # One package at a time, as each is checked: built together, their features unify.
     cargo build --release --locked -p ttx
     cargo build --release --locked -p ttxd
-    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" DASHBOARD_EXTRA="${DASHBOARD_EXTRA:-}" bash scripts/deploy.sh "$PWD/target/release" "$(git rev-parse --short=12 HEAD)"
+    sudo env TTXD_EXTRA="${TTXD_EXTRA:-}" DASHBOARD_EXTRA="${DASHBOARD_EXTRA:-}" bash scripts/deploy.sh "{{bin}}" "$(git rev-parse --short=12 HEAD)"
 
 root-smoke:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release -p ttxd -p ttx
-    bin="$PWD/target/release"
+    bin="{{bin}}"
     run="$(mktemp -d /tmp/ttx-smoke.XXXXXX)"
     # The capability-free, uid-0 indexer must be able to traverse this parent.
     sudo chgrp root "$run"
@@ -171,7 +188,7 @@ root-smoke:
 # The storage rework (POSITIONS P11 to P21) against a scratch ttxd; about four minutes.
 storage-smoke:
     cargo build --release -p ttxd -p ttx
-    bash scripts/storage-smoke.sh "$PWD/target/release"
+    bash scripts/storage-smoke.sh "{{bin}}"
 
 # Rewrite the shipped ttxd.toml.example from the daemon's table of settings.
 config-example:
