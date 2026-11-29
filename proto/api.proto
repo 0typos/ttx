@@ -1031,6 +1031,8 @@ enum Proof {
   PROOF_ROOT = 2;
   // The caller held the issuer's secret.
   PROOF_SECRET = 3;
+  // sudo let the user's own `ttx` through to the daemon (P71).
+  PROOF_SUDO = 4;
 }
 
 message WhoHoldsRequest {

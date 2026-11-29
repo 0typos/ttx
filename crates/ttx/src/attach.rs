@@ -187,7 +187,7 @@ pub(crate) fn attach_granted(id: Id, token: String) -> anyhow::Result<()> {
                 token,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+            .map_err(crate::json::status)?;
         print_stream(id, response.into_inner()).await
     })
 }
@@ -199,7 +199,7 @@ fn attach_observed(id: Id) -> anyhow::Result<()> {
                 recording: id.to_bytes().to_vec(),
             })
             .await
-            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+            .map_err(crate::json::status)?;
         print_stream(id, response.into_inner()).await
     })
 }
@@ -208,11 +208,7 @@ async fn print_stream(id: Id, mut stream: tonic::Streaming<LiveOutput>) -> anyho
     eprintln!("ttx: attached to {id}, from now on (observe only; Ctrl-C leaves)");
     let out = std::io::stdout();
     let mut out = out.lock();
-    while let Some(chunk) = stream
-        .message()
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e.message()))?
-    {
+    while let Some(chunk) = stream.message().await.map_err(crate::json::status)? {
         out.write_all(&chunk.data)?;
         out.flush()?;
     }

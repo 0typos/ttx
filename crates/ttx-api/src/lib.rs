@@ -414,6 +414,14 @@ pub const MAX_GROUPS: usize = 8;
 /// scoping arrives with grants.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/ttx/ttxd.sock";
 
+/// The metadata a refusal carries where it would not have been one through sudo: the
+/// user's `ttx` then asks again that way (POSITIONS P71).
+pub const PERSON: &str = "ttx-person";
+
+/// The relay target by which a user's `ttx` asks, through sudo, as that user: the daemon
+/// reads it in the relay's command line.
+pub const AS_USER: &str = "ttxd-as-user";
+
 /// The socket path both sides use: `$TTX_SOCKET` if set, else the default.
 pub fn socket_path() -> std::path::PathBuf {
     std::env::var_os("TTX_SOCKET")

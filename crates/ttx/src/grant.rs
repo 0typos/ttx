@@ -70,7 +70,7 @@ pub fn issue(
                 proxy_pid: proxy,
             })
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            .map_err(crate::json::status)?;
         Ok(r.into_inner())
     })
 }
@@ -148,7 +148,7 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
                     proxy_pid: proxy,
                 })
                 .await
-                .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                .map_err(crate::json::status)?;
             return Ok(r.into_inner());
         };
         let mut first = None;
@@ -169,7 +169,7 @@ pub fn grant(args: IssueArgs) -> anyhow::Result<()> {
                 {
                     first = first.or(Some(s.message().to_owned()));
                 }
-                Err(s) => anyhow::bail!("{}", s.message()),
+                Err(s) => return Err(crate::json::status(s)),
             }
         }
         anyhow::bail!("{}", first.unwrap_or_default())
@@ -332,6 +332,7 @@ pub(crate) fn proof(g: &Grant) -> Option<&'static str> {
         Proof::Typed => Some("typed"),
         Proof::Root => Some("root"),
         Proof::Secret => Some("secret"),
+        Proof::Sudo => Some("sudo"),
     }
 }
 
@@ -367,7 +368,7 @@ pub(crate) fn revoke_id(id: Vec<u8>) -> anyhow::Result<()> {
     with_daemon(async move |mut c| {
         c.revoke_grant(RevokeGrantRequest { id })
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            .map_err(crate::json::status)?;
         Ok(())
     })
 }
@@ -383,7 +384,7 @@ pub fn lock(ttl: u32) -> anyhow::Result<()> {
                 ttl_secs: ttl,
             })
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            .map_err(crate::json::status)?;
         Ok(r.into_inner())
     })?;
     eprintln!(
@@ -406,7 +407,7 @@ pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
                 let r = c
                     .release_lock(ReleaseLockRequest { token })
                     .await
-                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                    .map_err(crate::json::status)?;
                 Ok(r.into_inner().released)
             })?;
             eprintln!(
@@ -426,7 +427,7 @@ pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
                         token: String::new(),
                     })
                     .await
-                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                    .map_err(crate::json::status)?;
                 Ok(r.into_inner())
             })?;
             if l.principal.is_empty() {
@@ -448,7 +449,7 @@ pub fn unlock(proxy: Option<u32>, below: bool) -> anyhow::Result<()> {
                         token,
                     })
                     .await
-                    .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                    .map_err(crate::json::status)?;
                 Ok(r.into_inner())
             })?;
             if l.principal.is_empty() {

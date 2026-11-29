@@ -696,7 +696,7 @@ fn joins() -> Vec<(u32, String, Vec<String>)> {
         let r = c
             .list_session_groups(ttx_api::v1::ListSessionGroupsRequest {})
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            .map_err(crate::json::status)?;
         Ok(r.into_inner().sessions)
     });
     match asked {

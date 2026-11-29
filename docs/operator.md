@@ -137,6 +137,20 @@ as good as full root. Grant it only to those who could have root anyway.
 
 ### Commands typed by hand
 
+Being replaced (docs/POSITIONS.md, P71): a person is to be shown by a prompt,
+not by where a command was typed. The first step is built. When one of these
+commands is refused for not being typed by hand, `ttx` asks again through
+`sudo ttx __root-relay ttxd-as-user`, and sudo prompts as the host has it
+(a password, a touch). The daemon takes that connection for the user sudo
+ran it for (`SUDO_UID`), under that user's own rules and not root's, and a
+token minted so is recorded `admin`, proof `sudo`. It is as strong as the
+host's sudo: where sudo keeps a ticket or asks nothing, no person is shown.
+A sudoers rule that lets a user set the environment of what sudo runs
+(`SETENV`) lets them name another user here, as it lets them be root. Not
+under `TTX_SOCKET` or `TTX_NO_SUDO`, nor for a command that starts a
+terminal. Typed by hand, below, still passes until this is proved in its
+place.
+
 Some commands a user runs without a token only when typed by hand at their
 own `ttx shell`: `ttx token issue` and `revoke`, `ttx issuer create`, `add`,
 `extend`, `revoke` and the decisions on issuer requests, `ttx shell group add`,

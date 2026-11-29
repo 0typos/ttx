@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
     }
     let internal = word(1).is_some_and(|w| w.starts_with("__"));
     // After parsing, so `--help`, `--version` and a usage error touch no files.
-    let command = Cli::parse_grouped(args).command;
+    let command = Cli::parse_grouped(args.clone()).command;
     // Internal commands (`__indexd`, a session's proxy) leave this to the one the user ran.
     if !internal {
         migrate_ids();
@@ -80,7 +80,23 @@ fn main() -> anyhow::Result<()> {
         relay::enable();
     }
     let json = command.json();
-    let result = dispatch(command);
+    let mut result = dispatch(command);
+    // Refused for want of a person: sudo's prompt shows one (P71). Not for a command
+    // that starts a terminal, which has made one by the time it is refused.
+    while !internal
+        && !starts_terminal
+        && result.as_ref().is_err_and(relay::wants_person)
+        && relay::again_as_user()
+    {
+        let Err(refusal) = result else { break };
+        result = dispatch(Cli::parse_grouped(args.clone()).command).map_err(|again| {
+            if relay::answered(&again) {
+                return again;
+            }
+            // sudo made no connection: the refusal stands, and why sudo did not help.
+            refusal.context(format!("asked again through sudo: {again:#}"))
+        });
+    }
     // A reader that stops early (`| head`) is not an error.
     match result {
         Err(e) if is_broken_pipe(&e) => Ok(()),

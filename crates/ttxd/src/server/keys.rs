@@ -301,7 +301,7 @@ fn by_hand_or_root(
         return Ok("root".into());
     }
     let (_, index) = typed_by_hand(live, pid, peer, what)?;
-    Ok(format!("uid {uid} on pts{index}"))
+    Ok(super::by_hand(uid, index))
 }
 
 /// Every live session of `owner` (every user's for `None`): each process
@@ -1361,6 +1361,7 @@ mod tests {
             pid: None,
             no_pidfds: true,
             exe: None,
+            asker: None,
         });
         let refused = service.extend_key_rpc(request).await.expect_err("not root");
         assert_eq!(refused.code(), tonic::Code::PermissionDenied);

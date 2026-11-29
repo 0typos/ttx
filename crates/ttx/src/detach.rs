@@ -1357,7 +1357,7 @@ impl OwnTerminal for DaemonTerminal {
                     hold: true,
                 })
                 .await
-                .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+                .map_err(crate::json::status)?;
                 Ok(())
             });
             match asked {

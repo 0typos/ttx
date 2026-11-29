@@ -23,6 +23,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 pub enum Target {
     /// ttxd's API socket.
     Daemon,
+    /// The same, with the daemon taking the caller for the user sudo ran this for,
+    /// under that user's own rules (P71).
+    DaemonAsUser,
     /// The code socket of the dashboard on this port.
     Dashboard(u16),
 }
@@ -32,6 +35,7 @@ impl Target {
     fn word(&self) -> String {
         match self {
             Target::Daemon => "ttxd".into(),
+            Target::DaemonAsUser => ttx_api::AS_USER.into(),
             Target::Dashboard(port) => format!("dashboard-{port}"),
         }
     }
@@ -39,6 +43,7 @@ impl Target {
     fn parse(word: &str) -> Option<Self> {
         match word {
             "ttxd" => Some(Target::Daemon),
+            ttx_api::AS_USER => Some(Target::DaemonAsUser),
             _ => word
                 .strip_prefix("dashboard-")?
                 .parse()
@@ -49,7 +54,7 @@ impl Target {
 
     fn path(&self) -> PathBuf {
         match self {
-            Target::Daemon => ttx_api::socket_path(),
+            Target::Daemon | Target::DaemonAsUser => ttx_api::socket_path(),
             Target::Dashboard(port) => crate::dashboard::code_socket(*port),
         }
     }
@@ -78,6 +83,65 @@ pub fn enable() {
 /// Whether [`enable`] took effect.
 pub fn enabled() -> bool {
     THROUGH_SUDO.load(Ordering::Relaxed)
+}
+
+/// How many daemon connections this process has made, and which of them, counted from
+/// the first, go through sudo as the user ([`again_as_user`]).
+static CONNECTIONS: Mutex<(usize, Vec<usize>)> = Mutex::new((0, Vec::new()));
+
+/// How a daemon connection being made now is to go through sudo, if it is.
+pub fn next() -> Option<Target> {
+    if enabled() {
+        return Some(Target::Daemon);
+    }
+    let mut connections = CONNECTIONS.lock().ok()?;
+    connections.0 += 1;
+    let nth = connections.0 - 1;
+    connections.1.contains(&nth).then_some(Target::DaemonAsUser)
+}
+
+/// Whether `error` is the daemon's refusal of a command no person was shown to be
+/// behind, which sudo's prompt would show (P71).
+pub fn wants_person(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<tonic::Status>()
+            .is_some_and(crate::json::for_want_of_a_person)
+            || cause
+                .downcast_ref::<crate::json::Refused>()
+                .is_some_and(|refused| refused.person)
+    })
+}
+
+/// Whether `error` came of the daemon's answer, not of failing to reach it.
+pub fn answered(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<tonic::Status>() || cause.is::<crate::json::Refused>())
+}
+
+/// After a refusal that [`wants_person`]: whether the command is worth running again,
+/// its connection that was refused (the last made) now going through sudo. Not where
+/// that one already did, nor where [`enable`] would not.
+// shortcut: the whole command runs again, on the word that it makes the same connections
+// in the same order; a command that printed before its refusal prints that twice. Carry
+// the retry in the call when one bites.
+pub fn again_as_user() -> bool {
+    if !wanted() || std::env::var_os("TTX_SOCKET").is_some() {
+        return false;
+    }
+    let Ok(mut connections) = CONNECTIONS.lock() else {
+        return false;
+    };
+    let Some(refused) = connections.0.checked_sub(1) else {
+        return false;
+    };
+    if connections.1.contains(&refused) {
+        return false;
+    }
+    connections.1.push(refused);
+    connections.0 = 0;
+    true
 }
 
 /// What the relay writes once its connection is made: whatever sudo printed to
@@ -228,7 +292,8 @@ pub fn child(args: &[String]) -> anyhow::Result<()> {
         [flag, word] if flag == "--ready" => (true, Target::parse(word)),
         _ => (false, None),
     };
-    let target = target.context("usage: ttx __root-relay [--ready] ttxd | dashboard-PORT")?;
+    let target =
+        target.context("usage: ttx __root-relay [--ready] ttxd | ttxd-as-user | dashboard-PORT")?;
     let path = target.path();
     let socket =
         UnixStream::connect(&path).with_context(|| format!("connect to {}", path.display()))?;
@@ -236,7 +301,7 @@ pub fn child(args: &[String]) -> anyhow::Result<()> {
     // connection is lent to ttxd's alone.
     let (uid, pid) = peer(&socket)?;
     anyhow::ensure!(
-        uid == 0 && (target != Target::Daemon || is_ttxd(pid)),
+        uid == 0 && (matches!(target, Target::Dashboard(_)) || is_ttxd(pid)),
         "{} is not root's ttx socket",
         path.display()
     );
@@ -321,6 +386,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refusal_for_want_of_a_person_is_known_however_it_is_worded() {
+        let refusal = || {
+            let mut status = tonic::Status::permission_denied("not typed by hand");
+            status.metadata_mut().insert(
+                ttx_api::PERSON,
+                tonic::metadata::MetadataValue::from_static("sudo"),
+            );
+            status
+        };
+        assert!(wants_person(
+            &anyhow::Error::new(refusal()).context("issue")
+        ));
+        let worded = crate::json::status(refusal());
+        assert_eq!(worded.to_string(), "not typed by hand");
+        assert!(answered(&worded));
+        assert!(wants_person(&worded.context("issue")));
+        // Any other refusal is final: sudo would change nothing.
+        let other = tonic::Status::permission_denied("the recording is not yours");
+        assert!(!wants_person(&anyhow::Error::new(other.clone())));
+        assert!(!wants_person(&crate::json::status(other)));
+        // sudo failing is no answer of the daemon's.
+        assert!(!answered(&anyhow::anyhow!(
+            "sudo exited 1: no root connection"
+        )));
+    }
+
+    #[test]
     fn a_relay_carries_both_ways_until_the_far_end_closes() {
         let (near, mut far) = UnixStream::pair().unwrap();
         // The far end answers once its asker has finished, as a one-request socket does.
@@ -361,7 +453,11 @@ mod tests {
             Target::parse("dashboard-18792"),
             Some(Target::Dashboard(18792))
         );
-        for target in [Target::Daemon, Target::Dashboard(3000)] {
+        for target in [
+            Target::Daemon,
+            Target::DaemonAsUser,
+            Target::Dashboard(3000),
+        ] {
             assert_eq!(Target::parse(&target.word()), Some(target));
         }
         for word in [

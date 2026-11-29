@@ -91,12 +91,11 @@ fn submit(target: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyho
     let ttl = (wait.unwrap_or(10.0).clamp(0.0, 600.0).ceil() as u32) + 10;
     let bits = if raw { "w" } else { "x" };
     let grant = crate::grant::issue("send".into(), bits.into(), ttl, live.entry.proxy_pid)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "send without TTX_TOKEN or an issuer is the owner's, typed by hand (an agent or \
-                 script needs an issuer, from `ttx issuer create`, or a token): {e:#}"
-            )
-        })?;
+        // As context: the refusal under it still says whether sudo would do.
+        .context(
+            "send without TTX_TOKEN or an issuer is the owner's, typed by hand (an agent or \
+             script needs an issuer, from `ttx issuer create`, or a token)",
+        )?;
     let sent = submit_to(terminal, words, wait, raw, grant.token, "owner");
     // It would lapse with the wait; revoked now so that it holds for this send only.
     if let Err(e) = crate::grant::revoke_id(grant.id) {

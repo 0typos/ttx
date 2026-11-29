@@ -1020,6 +1020,18 @@ asker, and runs the user's branch for both; the client relays; `root-smoke`
 passes on the new way; typed by hand becomes a refusal; `keyboard.rs` goes
 after.
 
+Built (2026-11-29), unit tests only, nothing run through a real sudo: the
+daemon takes root's `ttx __root-relay ttxd-as-user` for the user in its
+`SUDO_UID` and runs that user's branch, or refuses every call where it
+cannot tell whose it is; a refusal for not being typed by hand says sudo
+would do; `ttx` then runs the command again with that one connection through
+sudo; the proof is recorded as `sudo`. After the reviewer: an end the daemon
+cannot attribute is no one's and never root's; the refusal's mark survives
+the client's rewording; a command that starts a terminal is not run again.
+Not built: the warning in `ttx status`; `root-smoke` on the new way; the
+retry inside the call instead of the whole command. Not checked: that sudo
+sets `SUDO_UID` over one the user passes.
+
 ## P60 skeptic
 
 Revised once, by the skeptic (2026-11-29, read in the code, nothing run).

@@ -128,6 +128,14 @@ impl Minted {
         }
     }
 
+    /// The owner, let through by sudo (P71).
+    pub fn sudo() -> Minted {
+        Minted {
+            by: ADMIN.into(),
+            proof: Proof::Sudo,
+        }
+    }
+
     pub fn root() -> Minted {
         Minted {
             by: "root".into(),

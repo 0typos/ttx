@@ -3722,6 +3722,63 @@ struct Peer {
     no_pidfds: bool,
     /// The program the peer was running when its connection was taken.
     exe: Option<(u64, u64)>,
+    /// The user sudo ran the peer for, where it is root's end of that user's own
+    /// `ttx` ([`asker`]): the caller is then that user, shown to be there by sudo (P71).
+    asker: Option<u32>,
+}
+
+/// Whom a connection's peer is taken for.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// Itself, by its own uid.
+    Own,
+    /// This user: the peer is root's end of that user's own `ttx` through sudo (P71).
+    User(u32),
+    /// No one: it is, or may be, such an end, and whose could not be told. Root's own
+    /// reach is not lent to it.
+    Unknown,
+}
+
+/// The standing of a peer of `uid`: root's process run as `ttx __root-relay ...
+/// ttxd-as-user` (its `/proc` cmdline) stands for the user sudo names in `SUDO_UID` (its
+/// environ, never root), where it `is_ttx` (the configured one: any other program's word
+/// is worth nothing) and was `pinned` alive after both were read.
+fn standing(
+    uid: u32,
+    is_ttx: bool,
+    pinned: bool,
+    cmdline: Option<&[u8]>,
+    environ: Option<&[u8]>,
+) -> Standing {
+    if uid != 0 {
+        return Standing::Own;
+    }
+    // A root process gone before its command line was read may have been one.
+    let Some(cmdline) = cmdline.filter(|cmdline| !cmdline.is_empty()) else {
+        return Standing::Unknown;
+    };
+    let mut args = cmdline.split(|b| *b == 0).skip(1);
+    if args.next() != Some(b"__root-relay") || !args.any(|arg| arg == ttx_api::AS_USER.as_bytes()) {
+        return Standing::Own;
+    }
+    let asker = environ
+        .into_iter()
+        .flat_map(|environ| environ.split(|b| *b == 0))
+        .find_map(|var| var.strip_prefix(b"SUDO_UID="))
+        .and_then(|uid| std::str::from_utf8(uid).ok()?.parse().ok())
+        .filter(|uid| *uid != 0);
+    match asker {
+        Some(asker) if is_ttx && pinned => Standing::User(asker),
+        _ => Standing::Unknown,
+    }
+}
+
+/// Whether `exe` is the configured `ttx`.
+fn is_ttx(exe: Option<(u64, u64)>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    crate::keyboard::ttx()
+        .and_then(|ttx| std::fs::metadata(ttx).ok())
+        .is_some_and(|ttx| exe == Some((ttx.dev(), ttx.ino())))
 }
 
 struct ApiSocket(UnixStream);
@@ -3745,14 +3802,38 @@ impl Connected for ApiSocket {
         let no_pidfds =
             result != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOPROTOOPT);
         let cred = self.0.peer_cred().ok();
-        let exe = cred
+        let pid = cred
             .and_then(|cred| cred.pid())
-            .and_then(|pid| u32::try_from(pid).ok())
-            .and_then(program_of);
+            .and_then(|pid| u32::try_from(pid).ok());
+        let exe = pid.and_then(program_of);
+        // SAFETY: a successful SO_PEERPIDFD returns ownership to the caller.
+        let handle = (result == 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
+        // Asked of root's processes alone: no other is taken for anyone else.
+        let root = cred.is_some_and(|cred| cred.uid() == 0);
+        let read = |name: &str| {
+            let pid = pid.filter(|_| root)?;
+            std::fs::read(format!("/proc/{pid}/{name}")).ok()
+        };
+        let (cmdline, environ) = (read("cmdline"), read("environ"));
+        // Pinned after the reads: they were of this peer, not of a later holder of its pid.
+        let pinned = handle
+            .as_deref()
+            .is_some_and(|peer| require_live_peer(peer).is_ok());
+        let standing = standing(
+            cred.map_or(u32::MAX, |cred| cred.uid()),
+            is_ttx(exe),
+            pinned,
+            cmdline.as_deref(),
+            environ.as_deref(),
+        );
         Peer {
-            cred,
-            // SAFETY: a successful SO_PEERPIDFD returns ownership to the caller.
-            pid: (result == 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })),
+            asker: match standing {
+                Standing::User(asker) => Some(asker),
+                _ => None,
+            },
+            // With no credentials every call is refused.
+            cred: cred.filter(|_| standing != Standing::Unknown),
+            pid: handle,
             no_pidfds,
             exe,
         }
@@ -3826,6 +3907,8 @@ fn private_producer(pid: u32) -> Result<crate::owned::PrivateOwner, Status> {
 pub enum PeerPin {
     /// The handle, and the program the process was running when it connected.
     Held(Arc<OwnedFd>, Option<(u64, u64)>),
+    /// The handle of root's end of a user's own `ttx`, which sudo let through ([`asker`]).
+    Sudo(Arc<OwnedFd>),
     /// This kernel hands out none: the pid is all there is, as before it did.
     Unsupported,
     /// It could not be had this time (descriptors ran out, the peer is gone already).
@@ -3843,7 +3926,7 @@ impl PeerPin {
 
     pub fn require_live(&self) -> Result<(), Status> {
         match self {
-            PeerPin::Held(peer, _) => require_live_peer(peer),
+            PeerPin::Held(peer, _) | PeerPin::Sudo(peer) => require_live_peer(peer),
             PeerPin::Unsupported => Ok(()),
             PeerPin::Failed => Err(Status::unavailable(
                 "the calling process could not be pinned: try again",
@@ -3860,6 +3943,11 @@ fn program_of(pid: u32) -> Option<(u64, u64)> {
 /// How firmly the request's caller is held.
 fn peer_handle<T>(request: &Request<T>) -> PeerPin {
     match request.extensions().get::<Peer>() {
+        Some(Peer {
+            pid: Some(pid),
+            asker: Some(_),
+            ..
+        }) => PeerPin::Sudo(Arc::clone(pid)),
         Some(Peer {
             pid: Some(pid),
             exe,
@@ -3879,18 +3967,19 @@ fn id_arg(bytes: &[u8], what: &'static str) -> Result<Id, Status> {
         .map_err(|_| Status::invalid_argument(what))
 }
 
-/// The caller's uid and pid, from its socket credentials.
+/// The caller's uid and pid, from its socket credentials: for root's end of a user's
+/// own `ttx` through sudo, that user, so the user's own rules hold and not root's.
 fn caller<T>(request: &Request<T>) -> Result<(u32, u32), Status> {
-    let cred = request
-        .extensions()
-        .get::<Peer>()
+    let peer = request.extensions().get::<Peer>();
+    let asker = peer.and_then(|peer| peer.asker);
+    let cred = peer
         .and_then(|peer| peer.cred)
         .ok_or_else(|| Status::permission_denied("no peer credentials"))?;
     let pid = cred
         .pid()
         .and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| Status::permission_denied("no peer pid"))?;
-    Ok((cred.uid(), pid))
+    Ok((asker.unwrap_or(cred.uid()), pid))
 }
 
 /// Whether the store may still write recording `id`; a bad id or a poisoned set fails safe: open.
@@ -4345,13 +4434,24 @@ fn issuer_of(
     }
     let (own, index) = typed_by_hand(live, pid, peer, "tokens are issued")?;
     let target = if wanted != 0 { wanted } else { own };
+    if target == 0 {
+        return Err(Status::invalid_argument("name the session (--session S)"));
+    }
     let (proxy, owner) = grant_target(Path::new("/proc"), target, Some(uid))?;
-    Ok((
-        proxy,
-        owner,
-        format!("uid {uid} on pts{index}"),
-        Minted::typed(),
-    ))
+    let minted = match peer {
+        PeerPin::Sudo(_) => Minted::sudo(),
+        _ => Minted::typed(),
+    };
+    Ok((proxy, owner, by_hand(uid, index), minted))
+}
+
+/// Who a command shown to be a person's was from, for the record: `index` is the pts it
+/// was typed at, or negative where sudo showed the person.
+pub(crate) fn by_hand(uid: u32, index: i32) -> String {
+    match index {
+        0.. => format!("uid {uid} on pts{index}"),
+        _ => format!("uid {uid} through sudo"),
+    }
 }
 
 /// A non-root caller's terminal proxy, and its pts, once that proxy
@@ -4373,6 +4473,31 @@ fn typed_by_hand(
 /// keeps the hops of the last pass, and while each proxy on the way names the same
 /// keyboard the terminals are not searched again ([`crate::keyboard::unchanged`]).
 fn typed_by_hand_checked(
+    live: &SharedLive,
+    pid: u32,
+    peer: &PeerPin,
+    what: &str,
+    passed: &crate::keyboard::Passed,
+) -> Result<(u32, i32), Status> {
+    // sudo's prompt showed the person (P71): no proxy and no pts of the caller's.
+    if let PeerPin::Sudo(_) = peer {
+        peer.require_live()?;
+        return Ok((0, -1));
+    }
+    attested_keyboard(live, pid, peer, what, passed).map_err(|mut refusal| {
+        // Tell the user's `ttx` that asking through sudo would do.
+        if refusal.code() == tonic::Code::PermissionDenied {
+            refusal.metadata_mut().insert(
+                ttx_api::PERSON,
+                tonic::metadata::MetadataValue::from_static("sudo"),
+            );
+        }
+        refusal
+    })
+}
+
+/// [`typed_by_hand_checked`]'s older proof, kept until sudo's is proved in its place.
+fn attested_keyboard(
     live: &SharedLive,
     pid: u32,
     peer: &PeerPin,
@@ -4487,6 +4612,79 @@ fn now_unix_ns() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_sudo_running_the_relay_as_a_user_stands_for_that_user() {
+        use Standing::{Own, Unknown, User};
+        let relay: &[u8] = b"/usr/local/bin/ttx\0__root-relay\0--ready\0ttxd-as-user\0";
+        let sudo: &[u8] = b"HOME=/root\0SUDO_UID=1000\0SUDO_USER=u\0";
+        let of = |uid, is_ttx, pinned, cmdline: &[u8], environ: &[u8]| {
+            standing(uid, is_ttx, pinned, Some(cmdline), Some(environ))
+        };
+        assert_eq!(of(0, true, true, relay, sudo), User(1000));
+        // A user running the relay's command with the variable set is that user still.
+        assert_eq!(of(1001, true, true, relay, sudo), Own);
+        // Root's own relay, and any other command of root's, stay root.
+        assert_eq!(
+            of(0, true, true, b"ttx\0__root-relay\0--ready\0ttxd\0", sudo),
+            Own
+        );
+        assert_eq!(of(0, true, true, b"ttx\0search\0ttxd-as-user\0", sudo), Own);
+        // Asked as a user and not shown whose: no one, never root.
+        assert_eq!(of(0, false, true, relay, sudo), Unknown, "another program");
+        assert_eq!(of(0, true, false, relay, sudo), Unknown, "not pinned");
+        assert_eq!(
+            of(0, true, true, relay, b"HOME=/root\0"),
+            Unknown,
+            "no sudo"
+        );
+        assert_eq!(
+            of(0, true, true, relay, b"SUDO_UID=0\0"),
+            Unknown,
+            "root's sudo"
+        );
+        assert_eq!(of(0, true, true, relay, b"NOT_SUDO_UID=1000\0"), Unknown);
+        assert_eq!(standing(0, true, true, Some(relay), None), Unknown);
+        assert_eq!(standing(0, true, true, None, Some(sudo)), Unknown, "gone");
+        assert_eq!(
+            standing(0, true, true, Some(b""), Some(sudo)),
+            Unknown,
+            "gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_through_sudo_is_that_user_and_shown_to_be_there() {
+        let (server, _client) = UnixStream::pair().expect("peer socket");
+        // SAFETY: pidfd_open takes a process ID and flags, and returns a fresh descriptor.
+        let me = Arc::new(unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, std::process::id(), 0u32);
+            assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(i32::try_from(fd).unwrap())
+        });
+        let mut request = Request::new(());
+        request.extensions_mut().insert(Peer {
+            cred: server.peer_cred().ok(),
+            pid: Some(Arc::clone(&me)),
+            no_pidfds: false,
+            exe: None,
+            asker: Some(4242),
+        });
+        // The user's own rules, not root's and not the relay's uid.
+        assert_eq!(caller(&request).unwrap().0, 4242);
+        let peer = peer_handle(&request);
+        assert!(matches!(peer, PeerPin::Sudo(_)));
+        // No keyboard is asked after: this test's process is at no `ttx shell`.
+        let live = SharedLive::default();
+        let shown = typed_by_hand(&live, std::process::id(), &peer, "x");
+        assert_eq!(shown.unwrap(), (0, -1));
+        assert_eq!(by_hand(4242, -1), "uid 4242 through sudo");
+        // Anyone else is refused, and told sudo would do.
+        let refusal =
+            typed_by_hand(&live, std::process::id(), &PeerPin::Held(me, None), "x").unwrap_err();
+        assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
+        assert_eq!(refusal.metadata().get(ttx_api::PERSON).unwrap(), "sudo");
+    }
+
     #[tokio::test]
     async fn private_writes_require_credentials_and_a_live_peer_handle() {
         let mut request = Request::new(());
@@ -4501,6 +4699,7 @@ mod tests {
             pid: None,
             no_pidfds: false,
             exe: None,
+            asker: None,
         });
         assert!(
             peer_handle(&request).require_live().is_err(),
@@ -4511,6 +4710,7 @@ mod tests {
             pid: None,
             no_pidfds: true,
             exe: None,
+            asker: None,
         });
         assert!(peer_handle(&request).require_live().is_ok());
         // A caller that became another program after connecting is told apart.
@@ -4542,6 +4742,7 @@ mod tests {
             pid: Some(Arc::clone(&handle)),
             no_pidfds: false,
             exe: None,
+            asker: None,
         });
         let (uid, pid, claimed) = private_peer(&request).expect("original peer");
         assert_eq!((uid, pid), (cred.uid(), self_pid));

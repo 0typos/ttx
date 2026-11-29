@@ -33,6 +33,8 @@ pub(crate) fn print_items(schema: &str, items: Vec<Value>) -> anyhow::Result<()>
 pub(crate) struct Refused {
     pub kind: &'static str,
     pub message: String,
+    /// The daemon refused for want of a person, which sudo's prompt would show (P71).
+    pub person: bool,
 }
 
 impl std::fmt::Display for Refused {
@@ -48,13 +50,24 @@ pub(crate) fn refused(kind: &'static str, message: impl Into<String>) -> anyhow:
     Refused {
         kind,
         message: message.into(),
+        person: false,
     }
     .into()
 }
 
+/// Whether the daemon refused for want of a person, which sudo's prompt would show (P71).
+pub(crate) fn for_want_of_a_person(status: &tonic::Status) -> bool {
+    status.metadata().get(ttx_api::PERSON).is_some()
+}
+
 /// The daemon's refusal, its message as people read it and its code kept as a kind.
 pub(crate) fn status(s: tonic::Status) -> anyhow::Error {
-    refused(code_kind(s.code()), s.message())
+    Refused {
+        kind: code_kind(s.code()),
+        message: s.message().to_owned(),
+        person: for_want_of_a_person(&s),
+    }
+    .into()
 }
 
 fn code_kind(code: tonic::Code) -> &'static str {

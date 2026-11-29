@@ -709,7 +709,7 @@ fn finish_agent_grant(path: &Path, id: Vec<u8>) {
         client
             .revoke_grant(RevokeGrantRequest { id })
             .await
-            .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+            .map_err(crate::json::status)?;
         Ok(())
     });
 }

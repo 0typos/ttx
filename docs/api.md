@@ -392,7 +392,8 @@ for a token that was exchanged for an issuer held by another uid.
 
 `minted_by` is the issuer that minted the token: `admin` (the owner), `root`,
 or an issuer's name. `proof` is what showed its right to: `typed` (a command typed
-by hand at a `ttx shell`), `root`, or `secret` (the issuer's). A token narrowed
+by hand at a `ttx shell`), `sudo` (the owner's `ttx`, let through by sudo's
+prompt), `root`, or `secret` (the issuer's). A token narrowed
 from another has that one's. Both are null on a token minted before they were
 kept. `issuer` is text for a person: who issued it and where, or for a
 narrowed token the principal it was narrowed from.

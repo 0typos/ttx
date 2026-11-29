@@ -46,8 +46,7 @@ pub fn label(recording: &str, text: &[String]) -> anyhow::Result<()> {
         _ => recording.to_owned(),
     };
     let label = text.join(" ");
-    set_label(None, recording.clone(), label.clone())
-        .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    set_label(None, recording.clone(), label.clone()).map_err(crate::json::status)?;
     if label.trim().is_empty() {
         println!("{recording} has no label now");
     } else {
@@ -283,7 +282,7 @@ pub fn mark(
     daemon_call(None, async move |mut client| {
         Ok(client.set_mark(request).await.map(|_| ()))
     })?
-    .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    .map_err(crate::json::status)?;
     match verb {
         "clear" => println!("{what} has no mark now"),
         verb => {
@@ -318,7 +317,7 @@ pub fn remove(recording: String, command: &str) -> anyhow::Result<()> {
     daemon_call(None, async move |mut client| {
         Ok(client.remove_output(request).await.map(|_| ()))
     })?
-    .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    .map_err(crate::json::status)?;
     println!("what command {id} of {recording} wrote is removed");
     Ok(())
 }
@@ -331,7 +330,7 @@ pub fn marks() -> anyhow::Result<()> {
             .await
             .map(tonic::Response::into_inner))
     })?
-    .map_err(|status| anyhow::anyhow!("{}", status.message()))?;
+    .map_err(crate::json::status)?;
     if reply.marks.is_empty() {
         println!("nothing is marked");
     }
@@ -644,8 +643,8 @@ pub(crate) fn daemon_call<T>(
 pub async fn connect() -> anyhow::Result<TtxdClient<tonic::transport::Channel>> {
     // The URI is required by tonic. All connections go to the Unix socket.
     let endpoint = Endpoint::try_from("http://ttxd")?;
-    if crate::relay::enabled() {
-        match crate::relay::spawn(&crate::relay::Target::Daemon) {
+    if let Some(target) = crate::relay::next() {
+        match crate::relay::spawn(&target) {
             Ok(mut relay) => {
                 relay.ready().await?;
                 let crate::relay::Relay { io, sudo } = relay;
@@ -761,7 +760,7 @@ pub fn set_tracking(change: Change, for_secs: u32, args: &[String]) -> anyhow::R
                 hold: false,
             })
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            .map_err(crate::json::status)?;
         Ok(reply.into_inner().changed)
     })?;
     let verb = match change {
@@ -784,7 +783,7 @@ pub fn level(level: Option<String>, input: Option<bool>) -> anyhow::Result<()> {
     let reply = with_daemon(async move |mut c| {
         Ok(c.set_level(request)
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .map_err(crate::json::status)?
             .into_inner())
     })?;
     for note in &reply.notes {
@@ -812,7 +811,7 @@ pub fn rules() -> anyhow::Result<()> {
     let reply = with_daemon(async move |mut c| {
         Ok(c.list_rules(ttx_api::v1::ListRulesRequest {})
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .map_err(crate::json::status)?
             .into_inner())
     })?;
     if reply.rules.is_empty() {
@@ -865,7 +864,7 @@ pub fn mute(args: MuteArgs) -> anyhow::Result<()> {
     let reply = with_daemon(async move |mut c| {
         Ok(c.mute(request)
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .map_err(crate::json::status)?
             .into_inner())
     })?;
     for note in &reply.notes {
@@ -923,7 +922,7 @@ pub fn delete(id: &str) -> anyhow::Result<()> {
                 ..Default::default()
             })
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?;
+            .map_err(crate::json::status)?;
         Ok(r.into_inner().removed)
     })?;
     let owned = bury_spool(&id)?;
@@ -1040,14 +1039,14 @@ pub fn prune(args: PruneArgs) -> anyhow::Result<()> {
         let mut events = c
             .prune_recordings(request)
             .await
-            .map_err(|s| anyhow::anyhow!("{}", s.message()))?
+            .map_err(crate::json::status)?
             .into_inner();
         // One for the whole run, so a Ctrl-C while an event is being taken is not lost.
         let interrupt = tokio::signal::ctrl_c();
         tokio::pin!(interrupt);
         loop {
             let event = tokio::select! {
-                event = events.message() => event.map_err(|s| anyhow::anyhow!("{}", s.message()))?,
+                event = events.message() => event.map_err(crate::json::status)?,
                 // Dropping the stream stops the daemon before it marks another recording.
                 _ = &mut interrupt => {
                     report.interrupted = true;
