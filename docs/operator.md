@@ -811,7 +811,8 @@ wrote; the default to remove), `input` (and what was typed for it), `command` (a
 command line, directory and environment), `all` (the default to keep). Whoever owns a
 recording may mark it, from their keyboard, and root any (a token or a key that reads a
 session's history does not mark it yet); one mark stands per recording or command, each
-change is in the audit trail, and a mark goes with a deleted recording. The API's
+change is in the audit trail, and a mark goes with a deleted recording: marks are kept
+in the recording's own directory, so the store holds any number of them. The API's
 listing of recordings carries the marks; the dashboard and `ttx browse` do not show them
 yet.
 
