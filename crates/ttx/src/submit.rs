@@ -92,7 +92,10 @@ fn submit(target: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyho
     let bits = if raw { "w" } else { "x" };
     let grant = crate::grant::issue("send".into(), bits.into(), ttl, live.entry.proxy_pid)
         .map_err(|e| {
-            anyhow::anyhow!("send without TTX_TOKEN or a key is the owner's, typed by hand: {e:#}")
+            anyhow::anyhow!(
+                "send without TTX_TOKEN or a key is the owner's, typed by hand (an agent or \
+                 script needs a key, from `ttx key create`, or a token): {e:#}"
+            )
         })?;
     let sent = submit_to(terminal, words, wait, raw, grant.token, "owner");
     // It would lapse with the wait; revoked now so that it holds for this send only.

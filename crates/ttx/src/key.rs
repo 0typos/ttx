@@ -16,8 +16,9 @@
 //! BITS are some of `lrx` (the hidden word alias `read+read:live+run` too):
 //! `ttx attach --view` needs l, `ttx send` x.
 
+use std::fs::DirBuilder;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -382,6 +383,16 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
         req.confirmed = true;
     } else {
         refuse_yes(yes)?;
+    }
+    // A directory the secret's path names and that is not there is made, for the owner alone.
+    if let Some(dir) = out.parent().filter(|_| !to_stdout) {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| {
+                format!("make the directory {} for the key's secret", dir.display())
+            })?;
     }
     // Made before the key, so a path that cannot be written costs nothing.
     let mut file = if to_stdout {

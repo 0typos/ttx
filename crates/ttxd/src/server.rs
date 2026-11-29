@@ -4390,7 +4390,10 @@ fn typed_by_hand_checked(
         )
     };
     let own = own.ok_or_else(|| {
-        Status::permission_denied(format!("{what} from a terminal under `ttx shell`"))
+        Status::permission_denied(format!(
+            "{what} from a terminal under `ttx shell`, which this is not: start one with \
+             `ttx shell`, or join a running one with `ttx attach NAME`"
+        ))
     })?;
     // An agent that calls the API itself is not the human's `ttx`.
     if !same_exe(pid, own) {

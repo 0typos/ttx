@@ -4,6 +4,7 @@
 //! line, need a root daemon (its proxies answer only to root).
 
 use std::io::BufRead;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -153,6 +154,25 @@ fn a_new_keys_secret_never_replaces_a_file_already_there() {
     ));
     assert!(why.contains("for the key's secret"), "{why}");
     assert_eq!(std::fs::read_to_string(&out).expect("kept"), "precious");
+}
+
+#[test]
+fn a_missing_directory_for_a_keys_secret_is_made_for_the_owner_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let d = daemon(dir.path(), &[]);
+    let out = dir.path().join("made/deeper/new.key");
+    let path = out.to_str().expect("utf-8");
+    let made = ttx(
+        &d,
+        &["key", "create", "new", "--session", SESSION, "--out", path],
+    );
+    let said = String::from_utf8_lossy(&made.stderr);
+    assert!(!said.contains("for the key's secret"), "{said}");
+    let mode = std::fs::metadata(out.parent().expect("parent"))
+        .expect("made")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 #[test]
