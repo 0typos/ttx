@@ -219,7 +219,9 @@ impl Ledger {
         };
         ledger.take(&bytes);
         let rest = &bytes[ledger.valid as usize..];
-        ledger.damaged = rest.len() >= RECORD_MAX && rest.iter().any(|&b| b != 0);
+        // A torn tail is one record's worth at most, with no whole record after it.
+        ledger.damaged = rest.iter().any(|&b| b != 0)
+            && (rest.len() >= RECORD_MAX || (1..rest.len()).any(|at| decode(&rest[at..]).1 != 0));
         Ok(ledger)
     }
 
@@ -424,7 +426,7 @@ pub fn append(parent: &Path, removals: &[Removal], sync: bool) -> io::Result<()>
         ));
     }
     let (file, made) = with(parent, |ledger, path| {
-        let made = !path.exists();
+        let made = matches!(fs::metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
         // Opened to write here: what reading holds open is for reading.
         let file = create(path)?;
         let meta = file.metadata()?;
@@ -543,6 +545,17 @@ mod tests {
         assert!(append(inside.path(), &[gone("c")], true).is_err());
         assert_eq!(fs::read(inside.path().join(LEDGER)).expect("read"), bytes);
         assert!(writer([inside.path().to_owned()]).is_err());
+        // Nor is one with only a little after it: a record's bit flipped, then whole ones.
+        let short = tempfile::tempdir().expect("tempdir");
+        let mut bytes = gone("a").encode();
+        let mut bad = gone("b").encode();
+        bad[20] ^= 1;
+        bytes.extend(bad);
+        bytes.extend(gone("c").encode());
+        assert!(bytes.len() < 2 * RECORD_MAX);
+        fs::write(short.path().join(LEDGER), &bytes).expect("write");
+        assert!(append(short.path(), &[gone("d")], true).is_err());
+        assert_eq!(fs::read(short.path().join(LEDGER)).expect("read"), bytes);
     }
 
     #[test]

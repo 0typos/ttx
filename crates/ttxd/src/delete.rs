@@ -710,39 +710,54 @@ pub fn sweep(deleted: &[PathBuf], most: usize, within: Duration) -> io::Result<u
     let began = Instant::now();
     let (named, tombstoned): (Vec<&PathBuf>, Vec<&PathBuf>) =
         deleted.iter().partition(|dir| removals::removed(dir));
-    let mut pieces: BTreeMap<&Path, (Vec<Removal>, Vec<&Path>)> = BTreeMap::new();
-    for dir in named.iter().chain(&tombstoned).take(most) {
-        // One whose name the ledger could not carry is left: never removed unnoted.
-        let Some((parent, name)) = place(dir) else {
-            continue;
-        };
-        let (lines, dirs) = pieces.entry(parent).or_default();
-        if !removals::removed(dir) {
-            lines.push(noted(dir, name));
-        }
-        dirs.push(dir);
-    }
+    let chosen: Vec<&PathBuf> = named
+        .iter()
+        .chain(&tombstoned)
+        .take(most)
+        .copied()
+        .collect();
+    let (named, tombstoned) = chosen.split_at(named.len().min(chosen.len()));
     let (mut gone, mut failure) = (0, None);
-    for (parent, (lines, dirs)) in &pieces {
-        // Flushed even with nothing to add: a batch's line may be in the ledger unflushed.
-        if let Err(e) = removals::append(parent, lines, true) {
-            failure.get_or_insert(e);
-            continue;
-        }
-        for dir in dirs {
-            // Always one, however long the ledger took: a slow disk still makes progress.
-            if gone != 0 && began.elapsed() >= within {
-                break;
+    // Always one, however long the ledger took: a slow disk still makes progress.
+    let over = |gone: usize| gone != 0 && began.elapsed() >= within;
+    // The named of every parent before any other's tombstoned.
+    'pieces: for half in [named, tombstoned] {
+        let mut pieces: BTreeMap<&Path, (Vec<Removal>, Vec<&Path>)> = BTreeMap::new();
+        for dir in half {
+            // One whose name the ledger could not carry is left: never removed unnoted.
+            let Some((parent, name)) = place(dir) else {
+                continue;
+            };
+            let (lines, dirs) = pieces.entry(parent).or_default();
+            if !removals::removed(dir) {
+                lines.push(noted(dir, name));
             }
-            match fs::remove_dir_all(dir) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    failure.get_or_insert(e);
+            dirs.push(dir);
+        }
+        for (parent, (lines, dirs)) in &pieces {
+            // Time up: no other parent's ledger or directory is flushed for nothing.
+            if over(gone) {
+                break 'pieces;
+            }
+            // Flushed even with nothing to add: a batch's line may be in the ledger unflushed.
+            if let Err(e) = removals::append(parent, lines, true) {
+                failure.get_or_insert(e);
+                continue;
+            }
+            for dir in dirs {
+                if over(gone) {
+                    break;
                 }
-                _ => gone += 1,
+                match fs::remove_dir_all(dir) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        failure.get_or_insert(e);
+                    }
+                    _ => gone += 1,
+                }
             }
-        }
-        if let Err(e) = fs::File::open(parent).and_then(|parent| parent.sync_all()) {
-            failure.get_or_insert(e);
+            if let Err(e) = fs::File::open(parent).and_then(|parent| parent.sync_all()) {
+                failure.get_or_insert(e);
+            }
         }
     }
     failure.map_or(Ok(gone), Err)
@@ -1329,6 +1344,27 @@ mod tests {
         let unsaid = ledger.iter().find(|r| r.name == "unsaid").expect("noted");
         assert_eq!(unsaid.by_uid, u32::MAX, "who is not known");
         assert_eq!(ledger.iter().filter(|r| r.name == "left").count(), 1);
+    }
+
+    #[test]
+    fn what_the_ledger_names_goes_before_another_parents_tombstones_and_time_up_notes_no_more() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let made = |parent: &str, name: &str| {
+            let dir = data.path().join(parent).join(name);
+            fs::create_dir_all(&dir).expect("recording");
+            dir
+        };
+        // `runs/7` sorts before `terminals`, and holds only an older daemon's tombstone.
+        let old = made("runs/7", "old");
+        fs::write(old.join(tombstone::TOMBSTONE), "deleted\n").expect("note");
+        let left = made("terminals", "left");
+        let terminals = data.path().join("terminals");
+        removals::append(&terminals, &[Removal::recording("left", 1, 2)], true).expect("ledger");
+        let deleted = [old.clone(), left.clone()];
+        assert_eq!(sweep(&deleted, 9, Duration::ZERO).expect("sweep"), 1);
+        assert!(!left.exists() && old.exists());
+        // Its turn not come, the tombstoned one has no ledger line yet either.
+        assert!(!data.path().join("runs/7").join(removals::LEDGER).exists());
     }
 
     #[test]

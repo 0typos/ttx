@@ -582,10 +582,12 @@ fn one(
             .collect::<Vec<_>>()
             .join(",")
     );
-    if idx.ingested(&key)?.as_deref() == Some(source.as_str()) {
+    let ingested = idx.ingested(&key)?;
+    if ingested.as_deref() == Some(source.as_str()) {
         return Ok(());
     }
-    if !removed.is_empty() {
+    // Once per removal: an open run changes at every command, and a scrub is the whole index.
+    if !without.is_empty() && !ingested.is_some_and(|was| was.contains(&without)) {
         // Its text leaves the index as the run is derived again here, and the database's
         // pages only with a scrub, which no tombstone asks for.
         fs::write(owed, b"")?;
