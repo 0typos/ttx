@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 struct Daemon {
     child: std::process::Child,

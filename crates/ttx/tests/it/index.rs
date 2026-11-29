@@ -10,8 +10,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 fn frame(n: u64, body: Body) -> Vec<u8> {
     ttx_frame::encode(&v1::Frame {

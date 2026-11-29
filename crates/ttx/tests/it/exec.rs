@@ -8,8 +8,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 /// `ttx exec` with every signal it handles at its default, whatever this runner inherited,
 /// except `ignore`, ignored as `nohup` would.

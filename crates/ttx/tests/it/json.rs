@@ -7,10 +7,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
-use common::contract::assert_printed;
+use crate::common::contract::assert_printed;
 
 /// `ttx ARGS` on `socket`, never the user's own state, spool, sudo or sessions.
 fn ttx(socket: &Path, args: &[&str]) -> Output {

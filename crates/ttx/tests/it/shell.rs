@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 fn spooled(dir: &std::path::Path) -> Vec<v1::Frame> {
     let terminals: Vec<_> = std::fs::read_dir(dir).expect("spool").collect();

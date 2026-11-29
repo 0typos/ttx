@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 /// docs/api.md, whose JSON examples are the documented shapes.
-const API: &str = include_str!("../../../../docs/api.md");
+const API: &str = include_str!("../../../../../docs/api.md");
 
 /// Keys holding a wall-clock time.
 const TIMES: [&str; 9] = [

@@ -10,11 +10,7 @@ use std::time::{Duration, Instant};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
-#[expect(
-    dead_code,
-    reason = "the agent test needs the daemon, not the principal helper"
-)]
-mod common;
+use crate::common;
 
 /// A spool, runtime directory (the registry) and absent daemon of its own; whatever
 /// session is still running at the end is killed.

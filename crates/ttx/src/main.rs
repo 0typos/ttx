@@ -38,7 +38,7 @@ mod watch;
 /// The `--json` contract's checks, shared with the integration tests.
 #[cfg(test)]
 #[allow(dead_code, reason = "the unit tests use part of the shared checks")]
-#[path = "../tests/common/contract.rs"]
+#[path = "../tests/it/common/contract.rs"]
 mod contract;
 
 use std::ffi::OsString;

@@ -4,8 +4,7 @@
 
 use std::process::{Command, Stdio};
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 #[test]
 fn a_deletion_the_daemon_did_not_make_leaves_the_spool_alone() {

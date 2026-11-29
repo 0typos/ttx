@@ -5,8 +5,7 @@
 
 use std::process::{Command, Stdio};
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 fn private(socket: &std::path::Path, spool: &std::path::Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))

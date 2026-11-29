@@ -7,8 +7,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 fn frame(mono_ns: u64, body: Body) -> v1::Frame {
     v1::Frame {

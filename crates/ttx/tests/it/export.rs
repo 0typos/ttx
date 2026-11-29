@@ -9,8 +9,7 @@ use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_log::Writer;
 
-#[allow(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 fn ttx(args: &[&str], env: &[(&str, &Path)]) -> Vec<u8> {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ttx"));

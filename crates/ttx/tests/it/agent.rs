@@ -17,7 +17,7 @@ use ttx_api::v1::{Grant, ListGrantsRequest, ttxd_client::TtxdClient};
 use ttx_frame::v1::{self, frame::Body};
 use ttx_log::Reader;
 
-mod common;
+use crate::common;
 
 struct Reap(Child);
 

@@ -3,8 +3,7 @@
 
 use std::process::{Command, Output, Stdio};
 
-#[expect(dead_code, reason = "each test binary uses part of the shared helpers")]
-mod common;
+use crate::common;
 
 fn status(socket: &std::path::Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ttx"))
