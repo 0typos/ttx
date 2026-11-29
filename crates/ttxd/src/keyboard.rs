@@ -267,11 +267,18 @@ pub fn check(
         // further out, the keyboard behind the input it relays now.
         let pin = if hops.is_empty() {
             p.attested(proxy, about).ok_or(
-                "your terminal's proxy does not attest that you typed this command yourself",
+                "your terminal's proxy does not attest that you typed this command yourself; a \
+                 session that has taken input sent to it attests nothing typed in it again: \
+                 type it at a `ttx shell` started outside this one",
             )?
         } else {
-            p.input_of(proxy, about)
-                .ok_or_else(|| format!("the ttx proxy (pid {proxy}) names no keyboard"))?
+            p.input_of(proxy, about).ok_or_else(|| {
+                format!(
+                    "the ttx proxy (pid {proxy}) names no keyboard; it names none once its \
+                         session has taken input sent to it: type it at a `ttx shell` started \
+                         outside that one"
+                )
+            })?
         };
         hops.push(Hop {
             proxy: (proxy, began),
@@ -1338,8 +1345,8 @@ mod tests {
         // 20 is not 50's foreground (something 50 runs in the background reads pts2).
         t.source(50, 77, 50);
         assert_eq!(
-            t.check().unwrap_err(),
-            "the ttx proxy (pid 50) names no keyboard"
+            t.check().unwrap_err().split(';').next(),
+            Some("the ttx proxy (pid 50) names no keyboard")
         );
     }
 
@@ -1382,8 +1389,8 @@ mod tests {
         // One that has had no keyboard input since the writer changed names none.
         t.sources.insert(50, (20, None));
         assert_eq!(
-            t.check().unwrap_err(),
-            "the ttx proxy (pid 50) names no keyboard"
+            t.check().unwrap_err().split(';').next(),
+            Some("the ttx proxy (pid 50) names no keyboard")
         );
     }
 

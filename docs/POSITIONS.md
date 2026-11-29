@@ -1010,7 +1010,11 @@ Also from that read, each to be settled in step 1:
 - Not run, and older than this design: a holder of `x` on a session can
   define an alias there, and the person's next typed line then attests what
   the alias runs. With `admin` able to mint `w`, that is a way from `x` to
-  `w`. To be tried, and closed before a second proof is added.
+  `w`. Closed for that session (2026-11-29): once input is sent to a
+  session its proxy names no keyboard again. Not closed: the same line can
+  write the alias into the shell's startup file or put a program earlier in
+  the `PATH`, and the next new `ttx shell` attests it. Typing cannot close
+  that; a proof that shows the request before it is given (P63) does.
 
 ## P67 no agents
 

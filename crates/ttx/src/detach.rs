@@ -1218,7 +1218,7 @@ fn client(
     };
     if writer && !keyboard {
         say(if me == owner {
-            "your keys here do not count as typed by hand: another ttx than the session's (after an upgrade, start a new session), or a terminal that is another ttx shell's"
+            "your keys here do not count as typed by hand, and after them nothing typed in this session does: another ttx than the session's (after an upgrade, start a new session), or a terminal that is another ttx shell's"
         } else {
             "you type as root here: recorded as root's, never as the owner's keyboard"
         });

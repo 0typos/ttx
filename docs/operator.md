@@ -250,6 +250,13 @@ and a new `ttx shell` can. A command watch asks every proxy on the way
 again before each page and notice, and searches the terminals again
 whenever one names another keyboard.
 
+A session that has taken input sent to it stops counting for good, for
+everything but pausing and resuming its own recording: a line or keys from a
+token or a key, `ttx send` among them, or keys from a writer the proxy could
+not vouch for. What was sent may have left an alias, a function or a `PATH`
+behind, and the next line typed there would run it. Type the command at a
+`ttx shell` started outside that session.
+
 What this does not stop: it stops naive automation (`script`, `expect`, a
 pty opened by an unlisted program), not a deliberate program of the same
 uid. Each of these still looks typed:
@@ -293,6 +300,10 @@ uid. Each of these still looks typed:
   `foot` run by an agent's program leaves that program the terminal's
   ancestor, free to copy its master. The daemon does not refuse under 0,
   since that would refuse every command on such a host;
+- whoever may send a line to one of the user's sessions (a token or a key
+  with `x`): the line can add an alias to the shell's startup file, or put a
+  program earlier in the `PATH`, and a line typed at a new `ttx shell` then
+  runs it as typed. Only that session stops counting;
 - a Nix or Guix multi-user store: the build daemon makes the user's builds
   root-owned files in root-owned directories, so a user can build a program
   named `kitty` that passes as root's. On such a host, a listed name proves
@@ -984,7 +995,8 @@ it loses track of process events until it is restarted.
 
 To hand a terminal to an agent or another user, make it a `ttx shell`
 issue a token for it: `sudo ttx send --wrap pts7` starts one in the terminal's
-shell, and a token issued for it (`ttx token issue`, typed there; or
+shell, and a token issued for it (`ttx token issue`, typed there before
+anything is sent to it; or
 `ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
 through the shell's own rules with `ttx send SESSION LINE` (as the

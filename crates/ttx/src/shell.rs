@@ -442,6 +442,11 @@ struct Typed {
     /// than one writer did (`Some(None)`); None while nothing was typed. Kept across a
     /// change of writer: what one left on the line is not the next one's to submit.
     line: Option<Option<Pin>>,
+    /// Input came that no keyboard of the owner's typed (a token's or a key's line or
+    /// keys, a writer not vouched for). It may have left an alias, a function or a
+    /// PATH behind, so no keyboard is named for a command typed here again (P70).
+    /// Pausing and resuming the session's own recording still go by what was typed.
+    handed: bool,
 }
 
 impl Typed {
@@ -494,8 +499,20 @@ impl Typed {
         *self = Typed {
             me: self.me,
             line: self.line,
+            handed: self.handed,
             ..Typed::default()
         };
+    }
+
+    /// [`Typed::forget`], for good: input was handed in that no keyboard typed.
+    fn hand(&mut self) {
+        self.handed = true;
+        self.forget();
+    }
+
+    /// The keyboard to name to the daemon for `pin`: none once input was handed in.
+    fn named(&self, pin: Option<Pin>) -> Option<Pin> {
+        pin.filter(|_| !self.handed)
     }
 }
 
@@ -824,13 +841,15 @@ impl Relay {
             control::KEYBOARD => {
                 // SAFETY: as above.
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };
-                pin_answer(self.strict_attestation(arg, fg).flatten())
+                let pin = self.strict_attestation(arg, fg).flatten();
+                pin_answer(self.typed.named(pin))
             }
             control::INPUT_FROM => {
                 // SAFETY: as above.
                 let fg = unsafe { libc::tcgetpgrp(self.master()) };
                 let leads = i64::from(arg) == i64::from(fg) && control::in_group(arg, fg);
-                pin_answer(self.typed.last.filter(|_| leads && self.last_keyboard))
+                let pin = self.typed.last.filter(|_| leads && self.last_keyboard);
+                pin_answer(self.typed.named(pin))
             }
             control::PAUSE | control::RESUME => {
                 let pause = op == control::PAUSE;
@@ -1028,7 +1047,7 @@ impl Relay {
         let len = u32::try_from(inj.bytes.len()).unwrap_or(u32::MAX);
         self.pending.extend_from_slice(&inj.bytes);
         self.last_keyboard = false;
-        self.typed.forget();
+        self.typed.hand();
         // Raw keys can sit on the line for the human's return to submit:
         // that return attests nothing until the line has run.
         if inj.raw {
@@ -1226,7 +1245,7 @@ impl Relay {
         // SAFETY: getuid cannot fail.
         let owner = uid == unsafe { libc::getuid() };
         self.last_keyboard = false;
-        self.typed.forget();
+        self.typed.hand();
         self.raw_taint = Some(self.line.executed());
         // Typing all the same: the queue waits for it to go quiet.
         self.line.keys();
@@ -1407,6 +1426,27 @@ mod tests {
         // A line kitty's writer typed alone is its own again.
         assert!(t.keys(kitty, b"ls\r", Some(10), SHELL, true));
         assert_eq!((t.at, t.from), (Some(10), kitty));
+    }
+
+    #[test]
+    fn a_session_handed_input_vouches_for_nothing_typed_in_it_again() {
+        const SHELL: i32 = 100;
+        let mut t = Typed {
+            me: Some((1, 1)),
+            ..Typed::default()
+        };
+        assert!(t.keys(None, b"ls\r", Some(7), SHELL, true));
+        assert_eq!(t.named(t.from), Some((1, 1)));
+        // A token's line runs `alias ll='ttx token issue --bits w t; ls'`.
+        t.hand();
+        assert_eq!((t.at, t.from, t.job), (None, None, None));
+        // The owner types `ll` at their own keyboard: typed, and no keyboard is named.
+        assert!(t.keys(None, b"ll\r", Some(8), SHELL, true));
+        assert_eq!((t.from, t.named(t.from)), (Some((1, 1)), None));
+        // Another writer taking the keys does not clear it.
+        t.forget();
+        assert!(t.keys(None, b"ls\r", Some(9), SHELL, true));
+        assert_eq!(t.named(t.last), None);
     }
 
     #[test]
