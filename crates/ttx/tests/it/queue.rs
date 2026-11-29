@@ -22,7 +22,9 @@ fn submit(runtime: &std::path::Path, d: &common::Daemon, args: &[&str]) -> std::
         .env("TTX_SOCKET", &d.socket)
         .env("TTX_TOKEN", &d.token)
         .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_ISSUER_FILE")
         .env_remove("TTX_KEY")
+        .env_remove("TTX_ISSUER")
         .output()
         .expect("run ttx send --line")
 }
@@ -83,7 +85,9 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", &daemon.token)
         .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_ISSUER_FILE")
         .env_remove("TTX_KEY")
+        .env_remove("TTX_ISSUER")
         .output()
         .expect("run ttx send --line");
     assert!(
@@ -92,7 +96,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         String::from_utf8_lossy(&typed.stderr)
     );
     // What was handed over, the prefix resolved to the whole id.
-    let sent = common::contract::assert_printed(&typed.stdout, "ttx.send/1");
+    let sent = common::contract::assert_printed(&typed.stdout, "ttx.send/2");
     assert_eq!(sent["mode"], "line");
     assert_eq!(sent["target"], id.as_str());
     assert_eq!(sent["bytes"], "echo queued-$((6*7))".len());
@@ -106,7 +110,9 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", &daemon.token)
         .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_ISSUER_FILE")
         .env_remove("TTX_KEY")
+        .env_remove("TTX_ISSUER")
         .output()
         .expect("run ttx send --raw");
     assert!(
@@ -114,7 +120,7 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         "{}",
         String::from_utf8_lossy(&raw.stderr)
     );
-    let sent = common::contract::assert_printed(&raw.stdout, "ttx.send/1");
+    let sent = common::contract::assert_printed(&raw.stdout, "ttx.send/2");
     assert_eq!(sent["mode"], "raw");
     // `\r` is one key.
     assert_eq!(sent["bytes"], r"echo raw-$((2*3))\r".len() - 1);
@@ -138,7 +144,9 @@ fn a_queued_line_is_typed_at_a_clear_prompt_and_refused_over_another_program() {
         .env("TTX_SOCKET", &daemon.socket)
         .env_remove("TTX_TOKEN")
         .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_ISSUER_FILE")
         .env_remove("TTX_KEY")
+        .env_remove("TTX_ISSUER")
         .output()
         .expect("run ttx send");
     assert!(!untyped.status.success());

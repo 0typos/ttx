@@ -65,10 +65,14 @@ pub(crate) fn spool_health_text(failing: bool) -> &'static str {
 /// Build the desktop notification command without exposing a grant.
 fn notification(title: &str, text: &str) -> Command {
     let mut cmd = Command::new("notify-send");
-    cmd.env_remove("TTX_TOKEN")
-        .env_remove("TTX_GRANT")
-        .env_remove("TTX_KEY")
-        .env_remove("TTX_KEY_FILE")
-        .args(["--app-name=ttx", "--urgency=critical", title, text]);
+    for (new, old) in crate::key::SECRET_ENV {
+        cmd.env_remove(new).env_remove(old);
+    }
+    cmd.env_remove("TTX_TOKEN").env_remove("TTX_GRANT").args([
+        "--app-name=ttx",
+        "--urgency=critical",
+        title,
+        text,
+    ]);
     cmd
 }

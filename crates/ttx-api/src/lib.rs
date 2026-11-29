@@ -118,7 +118,9 @@ pub fn environment(raw: &[u8]) -> String {
 
 /// Whether a variable's or an option's name says its value is a secret.
 fn secret_name(name: &str) -> bool {
-    const SECRET: [&str; 14] = [
+    const SECRET: [&str; 15] = [
+        // `TTX_ISSUER`, whose value is an issuer's secret.
+        "ISSUER",
         "TOKEN",
         "SECRET",
         "PASS",
@@ -528,6 +530,7 @@ mod label_tests {
                 "--password",
                 "hunter2",
                 "API_KEY=x",
+                "TTX_ISSUER=ttxk_dead",
                 "--level=3"
             ]),
             [
@@ -536,6 +539,7 @@ mod label_tests {
                 "--password",
                 "(hidden)",
                 "API_KEY=(hidden)",
+                "TTX_ISSUER=(hidden)",
                 "--level=3"
             ]
         );

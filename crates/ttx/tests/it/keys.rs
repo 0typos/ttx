@@ -62,7 +62,9 @@ fn ttx(d: &Daemon, args: &[&str]) -> Output {
         .env_remove("TTX_SPOOL")
         .args(args)
         .env("TTX_SOCKET", &d.socket)
-        .env("TTX_KEY_FILE", &d.key_file)
+        .env("TTX_ISSUER_FILE", &d.key_file)
+        .env_remove("TTX_ISSUER")
+        .env_remove("TTX_KEY_FILE")
         .env_remove("TTX_KEY")
         .output()
         .expect("run ttx")
@@ -98,7 +100,7 @@ fn a_holders_request_is_plain_text_and_only_for_a_key_that_allows_requests() {
         ttx(
             &d,
             &[
-                "key",
+                "issuer",
                 "request",
                 "--session",
                 SESSION,
@@ -117,7 +119,7 @@ fn a_holders_request_is_plain_text_and_only_for_a_key_that_allows_requests() {
     let why = refused(&ttx(
         &plain,
         &[
-            "key",
+            "issuer",
             "request",
             "--session",
             SESSION,
@@ -135,10 +137,50 @@ fn a_key_is_read_from_its_file_and_a_wrong_or_missing_one_gets_nothing() {
     let d = daemon(dir.path(), &[]);
     std::fs::write(&d.key_file, "ttxk_guessed").expect("wrong secret");
     let why = refused(&ttx(&d, &["send", "--line", SESSION, "ls"]));
-    assert!(why.contains("no such key"), "{why}");
+    assert!(why.contains("no such issuer"), "{why}");
     std::fs::remove_file(&d.key_file).expect("remove");
     let why = refused(&ttx(&d, &["send", "--line", SESSION, "ls"]));
-    assert!(why.contains("TTX_KEY_FILE"), "{why}");
+    assert!(why.contains("TTX_ISSUER_FILE"), "{why}");
+}
+
+#[test]
+fn a_secret_under_its_old_name_is_refused_and_never_sent_as_the_owners() {
+    for (old, new) in [
+        ("TTX_KEY_FILE", "TTX_ISSUER_FILE"),
+        ("TTX_KEY", "TTX_ISSUER"),
+    ] {
+        for args in [
+            &["send", "--line", SESSION, "ls"][..],
+            &["attach", "--view", SESSION],
+            &[
+                "issuer",
+                "request",
+                "--session",
+                SESSION,
+                "--bits",
+                "x",
+                "why",
+            ],
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_ttx"))
+                .env("XDG_STATE_HOME", common::state_home())
+                .env("TTX_SOCKET", "/nonexistent/ttxd.sock")
+                .args(args)
+                .env_remove("TTX_TOKEN")
+                .env_remove("TTX_KEY_FILE")
+                .env_remove("TTX_KEY")
+                .env_remove("TTX_ISSUER_FILE")
+                .env_remove("TTX_ISSUER")
+                .env(old, "unused")
+                .output()
+                .expect("run ttx");
+            let why = refused(&out);
+            assert!(
+                why.contains(&format!("{old} is now {new}: set that instead")),
+                "{args:?}: {why}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -150,9 +192,17 @@ fn a_new_keys_secret_never_replaces_a_file_already_there() {
     let path = out.to_str().expect("utf-8");
     let why = refused(&ttx(
         &d,
-        &["key", "create", "new", "--session", SESSION, "--out", path],
+        &[
+            "issuer",
+            "create",
+            "new",
+            "--session",
+            SESSION,
+            "--out",
+            path,
+        ],
     ));
-    assert!(why.contains("for the key's secret"), "{why}");
+    assert!(why.contains("for the issuer's secret"), "{why}");
     assert_eq!(std::fs::read_to_string(&out).expect("kept"), "precious");
 }
 
@@ -164,10 +214,18 @@ fn a_missing_directory_for_a_keys_secret_is_made_for_the_owner_alone() {
     let path = out.to_str().expect("utf-8");
     let made = ttx(
         &d,
-        &["key", "create", "new", "--session", SESSION, "--out", path],
+        &[
+            "issuer",
+            "create",
+            "new",
+            "--session",
+            SESSION,
+            "--out",
+            path,
+        ],
     );
     let said = String::from_utf8_lossy(&made.stderr);
-    assert!(!said.contains("for the key's secret"), "{said}");
+    assert!(!said.contains("for the issuer's secret"), "{said}");
     let mode = std::fs::metadata(out.parent().expect("parent"))
         .expect("made")
         .permissions()
@@ -187,11 +245,13 @@ fn a_line_or_keys_are_refused_before_they_could_be_typed_wrong_or_without_a_cred
             .args(args)
             .env("TTX_SOCKET", "/nonexistent/ttxd.sock")
             .env_remove("TTX_KEY")
+            .env_remove("TTX_KEY_FILE")
+            .env_remove("TTX_ISSUER")
             .env_remove("TTX_TOKEN");
         if key {
-            command.env("TTX_KEY", "unused");
+            command.env("TTX_ISSUER", "unused");
         } else {
-            command.env_remove("TTX_KEY_FILE");
+            command.env_remove("TTX_ISSUER_FILE");
         }
         command.output().expect("run ttx")
     };
@@ -226,7 +286,7 @@ fn a_later_only_extension_is_refused_by_the_cli_before_a_daemon_could_ignore_it(
     let dir = tempfile::tempdir().expect("tempdir");
     let d = daemon(dir.path(), &[]);
     let expiry = || {
-        let out = ttx(&d, &["key", "show", "ci", "--json"]);
+        let out = ttx(&d, &["issuer", "show", "ci", "--json"]);
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -236,7 +296,7 @@ fn a_later_only_extension_is_refused_by_the_cli_before_a_daemon_could_ignore_it(
     // `later_only` would not.
     let why = refused(&ttx(
         &d,
-        &["key", "extend", "ci", "--expires", "60", "--later-only"],
+        &["issuer", "extend", "ci", "--expires", "60", "--later-only"],
     ));
     assert!(why.contains("already lives that long"), "{why}");
     assert_eq!(expiry(), held, "nothing moved");

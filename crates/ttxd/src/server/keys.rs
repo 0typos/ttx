@@ -60,7 +60,7 @@ impl Members {
             return Ok(Members::All);
         }
         Err(Status::failed_precondition(
-            "a group's members are confirmed before they are taken in: `ttx key` shows them \
+            "a group's members are confirmed before they are taken in: `ttx issuer` shows them \
              and asks",
         ))
     }
@@ -146,7 +146,7 @@ fn exchange_or_reuse(
     // One made before the name was every user's own issuer's: its tokens would say admin.
     if key.name == crate::grants::ADMIN {
         return Err(Status::permission_denied(
-            "a key named admin is no longer exchanged: revoke it and make one under another name",
+            "an issuer named admin is no longer exchanged: revoke it and make one under another name",
         ));
     }
     if keys.is_barred(key_id, session.id) {
@@ -169,7 +169,9 @@ fn exchange_or_reuse(
     let left = ex.expires_unix_ns.saturating_sub(now) / 1_000_000_000;
     let ttl = crate::keys::GRANT_SECS.min(u32::try_from(left).unwrap_or(u32::MAX));
     if ttl == 0 {
-        return Err(Status::permission_denied("the key ends within the second"));
+        return Err(Status::permission_denied(
+            "the issuer ends within the second",
+        ));
     }
     let link = crate::grants::KeyLink {
         key: ex.key,
@@ -214,7 +216,7 @@ fn owner_of(
     }
     if named.is_some_and(|n| n != uid) {
         return Err(Status::permission_denied(
-            "only root acts on another user's keys",
+            "only root acts on another user's issuers",
         ));
     }
     Ok((uid, by_hand_or_root(live, uid, pid, peer, what)?))
@@ -254,7 +256,10 @@ fn owner_meant(
     now: u64,
 ) -> Result<u32, Status> {
     if widening {
-        return one_owner(keys.owners(name, now), &format!("a live key named {name}"));
+        return one_owner(
+            keys.owners(name, now),
+            &format!("a live issuer named {name}"),
+        );
     }
     if entries.iter().all(|e| e.session.is_empty()) {
         let mut members: Vec<String> = live
@@ -265,7 +270,7 @@ fn owner_meant(
         members.sort_unstable();
         members.dedup();
         return Err(Status::invalid_argument(format!(
-            "a key that names only groups is made for the owner --uid names{}",
+            "an issuer that names only groups is made for the owner --uid names{}",
             if members.is_empty() {
                 String::new()
             } else {
@@ -350,7 +355,7 @@ fn one_claim(all: &[(Proxy, u32, Session)], id: Id) -> Result<&(Proxy, u32, Sess
     match (found.next(), found.next()) {
         (Some(one), None) => Ok(one),
         (None, _) => Err(Status::not_found(format!(
-            "no live session {id} of the key's owner"
+            "no live session {id} of the issuer's owner"
         ))),
         (Some(_), Some(_)) => Err(Status::failed_precondition(format!(
             "two proxies claim session {id}: refused"
@@ -570,7 +575,7 @@ impl Service {
                 peer,
                 req.uid,
                 (req.name.clone(), req.scope, bits.clone()),
-                ("keys are made", false),
+                ("issuers are made", false),
                 (members, req.dry_run),
             )
             .await?;
@@ -581,7 +586,7 @@ impl Service {
                 .contains(&owner)
             {
                 return Err(Status::invalid_argument(format!(
-                    "you have a key named {} already",
+                    "you have an issuer named {} already",
                     req.name
                 )));
             }
@@ -637,7 +642,7 @@ impl Service {
                 req.uid,
                 // No bits: what the key gives there already, else its own.
                 (req.name.clone(), req.scope, req.bits),
-                ("keys are widened", true),
+                ("issuers are widened", true),
                 (members, req.dry_run),
             )
             .await?;
@@ -649,7 +654,7 @@ impl Service {
                 .find(|k| !k.revoked && now_unix_ns() < k.expires_unix_ns)
                 .ok_or_else(|| {
                     Status::failed_precondition(format!(
-                        "uid {owner} has no live key named {}",
+                        "uid {owner} has no live issuer named {}",
                         req.name
                     ))
                 })?;
@@ -692,13 +697,21 @@ impl Service {
         let keys = Arc::clone(&self.keys);
         let name = req.name.clone();
         let (owner, by) = tokio::task::spawn_blocking(move || {
-            owner_of(&live, uid, pid, &peer, req.uid, "keys are extended", || {
-                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                one_owner(
-                    keys.owners(&name, now_unix_ns()),
-                    &format!("a live key named {name}"),
-                )
-            })
+            owner_of(
+                &live,
+                uid,
+                pid,
+                &peer,
+                req.uid,
+                "issuers are extended",
+                || {
+                    let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                    one_owner(
+                        keys.owners(&name, now_unix_ns()),
+                        &format!("a live issuer named {name}"),
+                    )
+                },
+            )
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -721,7 +734,7 @@ impl Service {
         );
         if let Some(why) = unsaved {
             return Err(Status::internal(format!(
-                "the key ends earlier now and its tokens ended, but {why}: a daemon restart \
+                "the issuer ends earlier now and its tokens ended, but {why}: a daemon restart \
                  would bring the later expiry back; extend it again once the store is writable"
             )));
         }
@@ -739,13 +752,21 @@ impl Service {
         let keys = Arc::clone(&self.keys);
         let name = req.name.clone();
         let (owner, by) = tokio::task::spawn_blocking(move || {
-            owner_of(&live, uid, pid, &peer, req.uid, "keys are revoked", || {
-                let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
-                one_owner(
-                    keys.owners(&name, now_unix_ns()),
-                    &format!("a live key named {name}"),
-                )
-            })
+            owner_of(
+                &live,
+                uid,
+                pid,
+                &peer,
+                req.uid,
+                "issuers are revoked",
+                || {
+                    let keys = keys.lock().map_err(|_| Status::internal("keys poisoned"))?;
+                    one_owner(
+                        keys.owners(&name, now_unix_ns()),
+                        &format!("a live issuer named {name}"),
+                    )
+                },
+            )
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -767,7 +788,7 @@ impl Service {
         );
         if let Some(why) = unsaved {
             return Err(Status::internal(format!(
-                "the key is revoked and its tokens ended, but {why}: a daemon restart would bring \
+                "the issuer is revoked and its tokens ended, but {why}: a daemon restart would bring \
                  it back; revoke it again once the store is writable"
             )));
         }
@@ -943,7 +964,7 @@ impl Service {
                 .map_err(Status::permission_denied)?;
             if !key.may_request {
                 return Err(Status::permission_denied(
-                    "the key was not made with --may-request",
+                    "the issuer was not made with --may-request",
                 ));
             }
             key.owner_uid
@@ -1000,7 +1021,7 @@ impl Service {
         let id = id_arg(&req.id, "a request id is 16 bytes")?;
         let live = Arc::clone(&self.live);
         let by = tokio::task::spawn_blocking(move || {
-            by_hand_or_root(&live, uid, pid, &peer, "key requests are decided")
+            by_hand_or_root(&live, uid, pid, &peer, "issuer requests are decided")
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
@@ -1124,7 +1145,7 @@ impl Service {
         );
         match unsaved {
             Some(why) => Err(Status::internal(format!(
-                "the key is barred from that session, but {why}: a daemon restart would lift \
+                "the issuer is barred from that session, but {why}: a daemon restart would lift \
                  the bar"
             ))),
             None => Ok(()),

@@ -195,9 +195,9 @@ pub fn code(args: CodeArgs) -> anyhow::Result<()> {
         "Type it into the dashboard within 5 minutes; it signs in once, as {}, for {}{}.",
         minted.record,
         if delete {
-            "monitoring, managing (retention, what is recorded, typing allowed, extending service keys) and deleting recordings"
+            "monitoring, managing (retention, what is recorded, typing allowed, extending issuers) and deleting recordings"
         } else if scope == login::Scope::Manage {
-            "monitoring and managing (retention, what is recorded, typing allowed, extending service keys)"
+            "monitoring and managing (retention, what is recorded, typing allowed, extending issuers)"
         } else {
             "read-only monitoring"
         },

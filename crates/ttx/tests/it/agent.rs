@@ -155,7 +155,9 @@ fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default()
             .env("TTX_SOCKET", &daemon.socket)
             .env("TTX_TOKEN", &daemon.token)
             .env_remove("TTX_KEY_FILE")
+            .env_remove("TTX_ISSUER_FILE")
             .env_remove("TTX_KEY")
+            .env_remove("TTX_ISSUER")
             .output()
             .expect("run ttx token issue");
         assert!(
@@ -179,7 +181,9 @@ fn a_narrowed_token_naming_nothing_takes_what_its_parent_allows_of_the_default()
         .env("TTX_SOCKET", &daemon.socket)
         .env("TTX_TOKEN", &daemon.token)
         .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_ISSUER_FILE")
         .env_remove("TTX_KEY")
+        .env_remove("TTX_ISSUER")
         .output()
         .expect("run ttx token issue");
     assert!(!out.status.success());

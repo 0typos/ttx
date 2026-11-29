@@ -380,11 +380,11 @@
       </details>
     </section>
     <section class="view" id="access" aria-labelledby="access-title" hidden>
-      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: service keys, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What a key or token may do is in letters: <code>l</code> watch live, <code>r</code> read history, <code>w</code> write, <code>x</code> run.</p></div>
+      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What an issuer or token may do is in letters: <code>l</code> watch live, <code>r</code> read history, <code>w</code> write, <code>x</code> run.</p></div>
       <p id="access-status" class="meta" role="status"></p>
       <details class="fold" open>
-        <summary>Service keys <span id="keys-count"></span> <span id="keys-soon" class="warn"></span></summary>
-        <p class="meta">A key is long-lived and is exchanged for tokens to the sessions or groups it names.</p>
+        <summary>Issuers <span id="keys-count"></span> <span id="keys-soon" class="warn"></span></summary>
+        <p class="meta">An issuer is long-lived and is exchanged for tokens to the sessions or groups it names.</p>
         <div id="keys" class="rows"></div>
       </details>
       <details class="fold">
@@ -437,12 +437,12 @@
     <label for="key-expires">Keep for</label>
     <input id="key-expires" type="text" maxlength="12" value="90d" spellcheck="false" autocomplete="off" aria-describedby="key-new-expiry">
     <span id="key-new-expiry" class="meta"></span>
-    <button id="key-extend-save" class="secondary" type="submit">Extend key</button>
+    <button id="key-extend-save" class="secondary" type="submit">Extend issuer</button>
   </form>
   <p id="key-status" class="meta" role="status"></p>
   <h3>Recent uses</h3>
   <div id="key-uses" class="rows"></div>
-  <p class="meta">The daemon keeps a key's recent uses only: past extensions and a full log of its use are not recorded.</p>
+  <p class="meta">The daemon keeps an issuer's recent uses only: past extensions and a full log of its use are not recorded.</p>
 </dialog>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>

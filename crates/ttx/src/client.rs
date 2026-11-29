@@ -117,7 +117,7 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
         ));
     }
     if !root {
-        const LINE: &str = "usage: ttx send [--wait SECS] SESSION [--] LINE   (typed by hand at your own ttx shell, or with TTX_TOKEN, or a service key in TTX_KEY_FILE or TTX_KEY; after `--` the line may start with '-')";
+        const LINE: &str = "usage: ttx send [--wait SECS] SESSION [--] LINE   (typed by hand at your own ttx shell, or with TTX_TOKEN, or an issuer's secret in TTX_ISSUER_FILE or TTX_ISSUER; after `--` the line may start with '-')";
         const RAW: &str = "usage: ttx send --raw [--wait SECS] SESSION [--] KEYS   (typed by hand at your own ttx shell, or with a TTX_TOKEN holding w; \\r, \\n, \\t, \\e, \\\\ and \\xNN escapes; after `--` the keys may start with '-')";
         let usage = if args.raw { RAW } else { LINE };
         let (target, text) = match args.words.as_slice() {
@@ -142,7 +142,7 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
         };
         if args.json {
             let mode = if args.raw { "raw" } else { "line" };
-            crate::json::print("ttx.send/1", sent.json(mode))?;
+            crate::json::print("ttx.send/2", sent.json(mode))?;
         }
         return Ok(());
     }
@@ -216,7 +216,7 @@ pub fn send(args: SendArgs) -> anyhow::Result<()> {
             bytes: sent,
             via: "root",
         };
-        return crate::json::print("ttx.send/1", sent.json("keys"));
+        return crate::json::print("ttx.send/2", sent.json("keys"));
     }
     println!("handed {sent} bytes to the terminal");
     Ok(())

@@ -157,7 +157,7 @@ only what it names:
 | code | the browser may |
 |---|---|
 | `ttx dashboard code` | read everything, and name sessions |
-| `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into, and extend any user's service key |
+| `… --manage-retention` | also change retention, the recording level and whether terminals may be typed into, and extend any user's issuer |
 | `… --delete` | also delete whole sessions and runs, each deletion on record with the sign-in |
 | `… --control pts7` | type into that one terminal for 15 minutes |
 | `… --enroll yubikey` | name the passkey it may register for later sign-ins (every code allows one, under `--origin`) |
@@ -180,11 +180,11 @@ for the keyboard to fall quiet, refuses while a password is being read, and
 records every line with who sent it. There is deliberately no token for typing
 straight into an ordinary terminal.
 
-A service that should keep working on your sessions holds a service key
-(`ttx key create`, typed at your keyboard). It exchanges the key for a token
-of at most an hour on one session in the key's scope, set in a 0600 file it
-reads as `TTX_KEY_FILE`. Sessions join groups with `ttx shell --group`. See
-[service keys](docs/operator.md#service-keys-and-session-groups).
+A service that should keep working on your sessions holds an issuer
+(`ttx issuer create`, typed at your keyboard). It exchanges the issuer's secret for a token
+of at most an hour on one session in the issuer's scope, set in a 0600 file it
+reads as `TTX_ISSUER_FILE`. Sessions join groups with `ttx shell --group`. See
+[issuers](docs/operator.md#issuers-and-session-groups).
 
 ## Honest boundaries
 
@@ -220,7 +220,7 @@ between the beta and that.
 | Ledger of removals, keep and remove marks, removing one run command's output | ✅ Done | A deleted recording keeps no directory; [positions](docs/POSITIONS.md) P11 to P21 |
 | Search, derived commands, corrections | ✅ Done | With provenance on every derived field |
 | Replay and asciicast export | ✅ Done | A whole recording, a range, or one command |
-| Agent access: tokens, locks, service keys, groups | ✅ Done | |
+| Agent access: tokens, locks, issuers, groups | ✅ Done | |
 | gRPC API and `--json` contract | ✅ Done | [docs/api.md](docs/api.md) |
 | Dashboard: sign-in, sessions, search, replay, storage, access | ✅ Done | Loopback, or behind a TLS proxy |
 | `ttx send` defaults and one client config file | 🚧 In progress | Decisions 54 to 57 |

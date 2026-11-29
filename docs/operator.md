@@ -138,8 +138,8 @@ as good as full root. Grant it only to those who could have root anyway.
 ### Commands typed by hand
 
 Some commands a user runs without a token only when typed by hand at their
-own `ttx shell`: `ttx token issue` and `revoke`, `ttx key create`, `add`,
-`extend`, `revoke` and the decisions on key requests, `ttx shell group add`,
+own `ttx shell`: `ttx token issue` and `revoke`, `ttx issuer create`, `add`,
+`extend`, `revoke` and the decisions on issuer requests, `ttx shell group add`,
 `ttx store delete` and `prune`, `search --store`, store command listings,
 watches and export, `ttx capture mute`, labelling a recording after it
 started, and preempting a lock. The shell's proxy attests that the command
@@ -252,7 +252,7 @@ whenever one names another keyboard.
 
 A session that has taken input sent to it stops counting for good, for
 everything but pausing and resuming its own recording: a line or keys from a
-token or a key, `ttx send` among them, or keys from a writer the proxy could
+token or an issuer, `ttx send` among them, or keys from a writer the proxy could
 not vouch for. What was sent may have left an alias, a function or a `PATH`
 behind, and the next line typed there would run it. Type the command at a
 `ttx shell` started outside that session.
@@ -300,7 +300,7 @@ uid. Each of these still looks typed:
   `foot` run by an agent's program leaves that program the terminal's
   ancestor, free to copy its master. The daemon does not refuse under 0,
   since that would refuse every command on such a host;
-- whoever may send a line to one of the user's sessions (a token or a key
+- whoever may send a line to one of the user's sessions (a token or an issuer
   with `x`): the line can add an alias to the shell's startup file, or put a
   program earlier in the `PATH`, and a line typed at a new `ttx shell` then
   runs it as typed. Only that session stops counting;
@@ -822,7 +822,7 @@ nothing is removed, hidden or kept longer by it yet. `ttx store marks` lists the
 listing of recordings carries each one's mark. The level says how much: `output` (what it
 wrote; the default to remove), `input` (and what was typed for it), `command` (and its
 command line, directory and environment), `all` (the default to keep). Whoever owns a
-recording may mark it, from their keyboard, and root any (a token or a key that reads a
+recording may mark it, from their keyboard, and root any (a token or an issuer that reads a
 session's history does not mark it yet); one mark stands per recording or command, each
 change is in the audit trail, and a mark goes with a deleted recording: marks are kept
 in the recording's own directory, so the store holds any number of them. The API's
@@ -863,7 +863,7 @@ counts only while its proxy runs as that owner.
 
 Every command that takes a running session (`ttx attach`, `ttx shell stop`,
 `ttx shell group add`, `ttx token issue --session`, `ttx send` and
-`--raw`, `ttx attach --view`, `ttx exec --session`, `ttx key create`, `add`
+`--raw`, `ttx attach --view`, `ttx exec --session`, `ttx issuer create`, `add`
 and `request --session`) names it
 the same way: by its name, its recording id, or the start or end of its id, six
 hex digits at least, in either case and with or without dashes, that no other
@@ -873,7 +873,7 @@ and the end (the last six digits, which the dashboard shows) tells them apart.
 A name or a whole id is matched first, so a session's name keeps working
 when another's id happens to start with it. When a name or a start matches
 more than one session (root sees every user's, so two users' `build`), the
-command is refused and lists each, with its owner; give the whole id. A key's
+command is refused and lists each, with its owner; give the whole id. An issuer's
 holder of another uid cannot see the owner's sessions and gives the whole id.
 
 `ttx shell list --group ci` shows only the sessions in group `ci` (started
@@ -1000,14 +1000,14 @@ anything is sent to it; or
 `ttx token issue --session NAME`, typed at another of your `ttx shell`s; or by
 root with `--session`) lets its holder, with the token in `TTX_TOKEN`, type
 through the shell's own rules with `ttx send SESSION LINE` (as the
-session's owner: a holder with another uid uses a service key), or, with the
+session's owner: a holder with another uid uses an issuer), or, with the
 token's `w` bit, send keys with `ttx send --raw SESSION KEYS` (for both, the proxy caps
 `--wait` at ten minutes). The owner, typing `ttx send` by hand at one of their own
 `ttx shell`s, needs no token: the daemon issues one for that send alone, only to a
 command typed by hand (as `ttx token issue` is), and `ttx send` revokes it once the
 send is answered. Until its wait is over it counts among your 64 live tokens, revoked
 or not, so a typed loop of many sends can briefly hold `ttx token issue` off. A script or agent of the same user is refused and carries its own token or
-key. `--line` is still accepted; a bare `sudo ttx send pts7 …` from before `--keys`
+issuer. `--line` is still accepted; a bare `sudo ttx send pts7 …` from before `--keys`
 is refused with the new spelling.
 
 `--bits` names what a token holds, as letters:
@@ -1023,14 +1023,14 @@ is refused with the new spelling.
 keystrokes only. Without `--bits`, a token holds `rx`; `l` and `w` are
 always named. `ttx token issue --from-env` narrows the token in
 `TTX_TOKEN` to some of its bits (when none are named, as much of `rx` as
-it holds, and never `l` or `w`). `ttx token list`, `ttx key show` and the
+it holds, and never `l` or `w`). `ttx token list`, `ttx issuer show` and the
 host log show bits in the order `lrwx`. The words `read`, `read:live`,
 `input` and `run` (joined by `,` or `+`) are accepted for `r`, `l`, `w`
 and `x` wherever bits are, as is the hidden `--allow` for `--bits`, but
 not together with it. Reads from a given time are not yet supported.
 This reports whether the proxy accepted the line and returns without waiting
 for the command to complete.
-For both `send` and `attach --view`, a configured service key takes
+For both `send` and `attach --view`, a configured issuer takes
 precedence over a session token. There is no token for typing straight into an ordinary
 terminal: that would type blind into whatever was half typed, could ride
 a recent `sudo`, and could switch recording off.
@@ -1050,7 +1050,7 @@ become root. Give it for terminals you would hand your keyboard to.
 
 The dashboard can also delete: sign in with a code from
 `ttx dashboard code --delete`, which also gives what
-`--manage-retention` does (retention, the recording level, typing allowed, extending service keys). A **Delete for
+`--manage-retention` does (retention, the recording level, typing allowed, extending issuers). A **Delete for
 good** box then shows on the open session or run; typing the last six
 characters of its id deletes it as `sudo ttx store delete <id>` would, and it
 does not come back. Each deletion is recorded with the sign-in's name and
@@ -1221,9 +1221,9 @@ The session cabinet is part of the **Sessions** page only.
 The **Access** page is a review of who can reach what. It shows no secret:
 a token's string is never listed, nor a passkey's key.
 
-- **Service keys**: name, what it may do, the sessions and groups it
+- **Issuers**: name, what it may do, the sessions and groups it
   reaches, its holder and when it expires, marked when that is within a
-  week. **History** opens the key in full: its owner, who made it and when,
+  week. **History** opens the issuer in full: its owner, who made it and when,
   whether it follows its groups, sessions it is barred from, and the recent
   uses the daemon keeps (when, holder, the program's executable, session,
   what was given).
@@ -1234,16 +1234,16 @@ a token's string is never listed, nor a passkey's key.
   keeps them on disk; `sudo ttx dashboard revoke ID` ends one.
 - **Capture rules**: root's `[[rules]]`, as `ttx capture` lists them.
 
-What a key or token may do is in the letters the CLI uses: `l` watch live,
+What an issuer or token may do is in the letters the CLI uses: `l` watch live,
 `r` read history, `w` write, `x` run.
 
 A sign-in from `ttx dashboard code --manage-retention` may also **Extend**
-a key from its History: a length of time from now such as `90d`, shown as
+an issuer from its History: a length of time from now such as `90d`, shown as
 the date it gives and confirmed before it is sent. The dashboard only moves
-an expiry later. Moving one earlier ends the tokens the key was exchanged
-for, so that, like revoking, is done with `ttx key extend` and `ttx key
+an expiry later. Moving one earlier ends the tokens the issuer was exchanged
+for, so that, like revoking, is done with `ttx issuer extend` and `ttx issuer
 revoke`. The dashboard runs as root, so a managing sign-in can extend any
-user's key; the daemon's record of it reads `extended by root`.
+user's issuer; the daemon's record of it reads `extended by root`.
 
 A running `ttx shell`'s page lists the groups it has joined since it
 started. The groups it started in are not in the daemon's list, and a
@@ -1379,7 +1379,7 @@ sudo "$PWD/target/release/ttxd"
 `ttxd --view` serves a store for reading only: one copied from an earlier
 period or from another machine. It loads no kernel programs and runs no
 retention, indexer, spool mirror or repair of an unclean stop; grants and
-keys live in memory. It needs `TTX_SOCKET`, naming a socket other than the
+issuers live in memory. It needs `TTX_SOCKET`, naming a socket other than the
 capturing daemon's, and answers root only, since the store's uids may be
 another machine's.
 
@@ -1594,31 +1594,31 @@ ttx index commands --db "$review/restored.sqlite"
 
 Record whether finding, correcting, and undoing the boundary felt natural.
 
-### Service keys and session groups
+### Issuers and session groups
 
 A token lasts at most a day and is issued for one terminal at a time. A
 service that should keep working on your sessions (a CI runner, a deploy
-bot) holds a service key instead: a long-lived secret it exchanges, one
-session at a time, for an ordinary token of at most an hour. The key gives
+bot) holds an issuer instead: a long-lived secret it exchanges, one
+session at a time, for an ordinary token of at most an hour. The issuer gives
 nothing by itself. Every line still goes through the token, the session's
 proxy, its line-clear check, locks, and its refusal of privacy commands
 and control characters.
 
-Put sessions in groups when you start them, then make a key from your own
+Put sessions in groups when you start them, then make an issuer from your own
 keyboard, typed at a `ttx shell` like `ttx token issue`:
 
 ```sh
 ttx shell --name build --group ci        # later sessions can join too
 ttx shell group add build deploy         # typed by hand at your ttx shell
-ttx key create ci-runner --session build:lrx --group ci:x --expires 30d \
-    --holder-uid 980 --out /etc/ci/ttx.key
+ttx issuer create ci-runner --session build:lrx --group ci:x --expires 30d \
+    --holder-uid 980 --out /etc/ci/ttx.issuer
 ```
 
 `--session S[:BITS]` names a running session by id or name and
 `--group G[:BITS]` takes the group's running members now, except sessions
 an agent owns (`ttx shell --agent --group G`); name one with `--session` to
 have it. Any program running as you could put a session in the group just
-before you make the key, so `ttx key create` and `ttx key add` with
+before you make the issuer, so `ttx issuer create` and `ttx issuer add` with
 `--group` first ask the daemon what the groups would take in, change
 nothing, and show each session: its name (the label it was given, which any
 program of yours could choose), id, terminal, when it started and where
@@ -1626,7 +1626,7 @@ from: the terminal it, or what started it, was on as the daemon saw it
 start, or `detached` for none. The start and origin are the daemon's and
 the kernel's records, not what the session says of itself. One started in
 the last 5 minutes is flagged, as is one whose start the daemon did not see
-(it ran before the daemon did). Run `ttx key` as a command of its own at your
+(it ran before the daemon did). Run `ttx issuer` as a command of its own at your
 prompt, not inside `$(...)`: its confirmation is attested as typed. They then ask
 `Create it? [y/N]` (`Add them? [y/N]`) at your terminal; the daemon checks
 the confirming request is typed by hand like the first, and takes in exactly
@@ -1637,7 +1637,7 @@ by its session id, so a session started later under the same name is not
 covered. Bits are `r` (history: replay and search), `l` (output as it
 arrives, which `ttx attach --view` needs) and `x` (submit lines), each
 meaning what it means on a token. Without bits, `--bits` applies (default
-`rx`), and the key keeps it as its own. A key never gives `w`. With
+`rx`), and the issuer keeps it as its own. An issuer never gives `w`. With
 `--follow`, a group also covers sessions that join it later. That covers
 only `ttx shell --agent --group G` sessions and sessions added with
 `ttx shell group add` by you or root. A plain `ttx shell --group G` started
@@ -1648,97 +1648,98 @@ group's `r` and `l` there and never its `x`, whatever bits the group has,
 and so for an agent's session you join to the group by hand. (The
 terminal's proxy would refuse a relayed line too; the daemon does not rely
 on it.)
-`ttx key add NAME --session S` widens a key. Without bits, a session or
-group the key already names keeps its bits, and a new one gets the key's
-own bits (those it was made with), never more; `ttx key add --bits` gives
-new ones other bits. `ttx key extend NAME --expires 30d` moves the key's
+`ttx issuer add NAME --session S` widens an issuer. Without bits, a session or
+group the issuer already names keeps its bits, and a new one gets the issuer's
+own bits (those it was made with), never more; `ttx issuer add --bits` gives
+new ones other bits. `ttx issuer extend NAME --expires 30d` moves the issuer's
 expiry to 30 days from now, earlier or later, at most 366 days, and leaves
 its scope alone. It is typed by hand, like `create`, and marked in the host
-log. Brought earlier, it ends the tokens the key was exchanged for, so none
-outlives it; a revoked or expired key cannot be extended: make a new one.
-The tokens a key gives last an hour at most whatever its expiry.
+log. Brought earlier, it ends the tokens the issuer was exchanged for, so none
+outlives it; a revoked or expired issuer cannot be extended: make a new one.
+The tokens an issuer gives last an hour at most whatever its expiry.
 
-Root acts on a user's keys as that user would, with `sudo`. It names the
+Root acts on a user's issuers as that user would, with `sudo`. It names the
 owner with `--uid 1000` only when the request could mean more than one
 user: `create` belongs to whoever runs the sessions it names by id or name, and `add`, `extend` and `revoke` to whoever has a
-live key of that name. When more than one user could be meant, the refusal
-lists their uids; when none is, it says so. A key that names only groups
+live issuer of that name. When more than one user could be meant, the refusal
+lists their uids; when none is, it says so. An issuer that names only groups
 always needs `--uid`: any user can start a session in any group, so the
-groups' members are no one's word for whose key it is. Root's `ttx token issue
+groups' members are no one's word for whose issuer it is. Root's `ttx token issue
 --session S` is the session's owner's token, as with `--proxy`.
 
 The secret (`ttxk_<id>_<random>`) is written once to a `0600` file,
-`./NAME.key` by default. The daemon keeps only its hash. `--out -` prints
+`./NAME.issuer` by default. The daemon keeps only its hash. `--out -` prints
 the secret to standard output, but `ttx` refuses when that is a terminal,
 because the terminal would record it. Only the uid given by `--holder-uid`
-may exchange the key. The default is your own uid, and `ttx key create`
-says so. The holder passes the key in a file, never as an argument:
+may exchange the issuer. The default is your own uid, and `ttx issuer create`
+says so. The holder passes the issuer's secret in a file, never as an argument:
 
 ```sh
-# systemd: LoadCredential=ttx.key:/etc/ci/ttx.key
-TTX_KEY_FILE=$CREDENTIALS_DIRECTORY/ttx.key ttx send SESSION_ID 'make test'
-TTX_KEY_FILE=... ttx attach --view SESSION_ID
+# systemd: LoadCredential=ttx.issuer:/etc/ci/ttx.issuer
+TTX_ISSUER_FILE=$CREDENTIALS_DIRECTORY/ttx.issuer ttx send SESSION_ID 'make test'
+TTX_ISSUER_FILE=... ttx attach --view SESSION_ID
 ```
 
-`TTX_KEY` holding the secret works too, and `ttx shell` keeps it out of the
-shell it starts. A holder of another uid cannot reach the session's queue
+`TTX_ISSUER` holding the secret works too, and `ttx shell` keeps both out of the
+shell it starts. These were `TTX_KEY_FILE` and `TTX_KEY`: one of those set
+without its new name is refused, naming both, and never ignored. A holder of another uid cannot reach the session's queue
 socket, so the daemon passes the line, with the token, to the session's
 proxy, which checks it as it would any client's. The token's secret stays in
-the daemon. A key's tokens type only lines at a session's clear prompt
+the daemon. An issuer's tokens type only lines at a session's clear prompt
 (`ttx send`): never root's raw keys (`ttx send --keys`), and
 never into observed terminals.
 
-Each line, or watch, uses the token the key last got for that session (and
-`x` or `l`) again while it has a minute left, and the key is exchanged
-anew after that, about once an hour. A key has at most eight live tokens at
+Each line, or watch, uses the token the issuer last got for that session (and
+`x` or `l`) again while it has a minute left, and the issuer is exchanged
+anew after that, about once an hour. An issuer has at most eight live tokens at
 once; one the owner revokes frees its place. At most four relayed lines
 wait for a clear prompt at once per holder uid, and 32 in all. More are
 refused at once: send them again later.
 
-`ttx key list` and `ttx key show NAME` show a key's bits, sessions (with
+`ttx issuer list` and `ttx issuer show NAME` show an issuer's bits, sessions (with
 their names), groups, expiry, holder, creator and recent uses: when, the
 holder's uid and pid, the executable it ran (from `/proc`, not the name a
-process gives itself), session and bits. Only the key's owner and root see
+process gives itself), session and bits. Only the issuer's owner and root see
 them. The host log marks every exchange, as it marks token issues. That
 mark is the audit record. The list of recent uses is a convenience, saved
 at most once a minute.
 
-`ttx key revoke NAME` ends the key and every token it was exchanged for at
-once. Preempting a key token's lock (`ttx token unlock --proxy`), or revoking
-the token by hand or as root, bars that key from that session until you add
-the session back with `ttx key add NAME --session S`. The bar also reaches
-the key's other tokens on that session: a preemption stops all of them from
-locking, and a revocation ends all of them. A barred key is not exchanged
+`ttx issuer revoke NAME` ends the issuer and every token it was exchanged for at
+once. Preempting an issuer token's lock (`ttx token unlock --proxy`), or revoking
+the token by hand or as root, bars that issuer from that session until you add
+the session back with `ttx issuer add NAME --session S`. The bar also reaches
+the issuer's other tokens on that session: a preemption stops all of them from
+locking, and a revocation ends all of them. A barred issuer is not exchanged
 there and its last token there is not used again. A holder of another uid
 cannot revoke its tokens at all. A holder of your uid can, and doing so
-does not bar the key.
+does not bar the issuer.
 
-A key made with `--may-request` lets its holder ask for one exchange
-outside its scope: `ttx key request --session S --bits x "deploy v2"`. The
+An issuer made with `--may-request` lets its holder ask for one exchange
+outside its scope: `ttx issuer request --session S --bits x "deploy v2"`. The
 reason must be plain text of at most 200 characters, with no escape
 sequences or invisible characters, and at most three requests wait at a
-time. `ttx key requests` lists them, with each session's name and owner from
-the daemon's records rather than from the holder. `ttx key approve ID` or
-`ttx key deny ID`, typed by hand, decides one. An approval allows one
-exchange for that key and session, of those bits or some of them,
+time. `ttx issuer requests` lists them, with each session's name and owner from
+the daemon's records rather than from the holder. `ttx issuer approve ID` or
+`ttx issuer deny ID`, typed by hand, decides one. An approval allows one
+exchange for that issuer and session, of those bits or some of them,
 within a day, and the token it gives serves the holder's later lines there
 for its life (an hour at most). `ttx attach --view` exchanges for
 `l` alone and `ttx send` for `x`, so ask for those; an `r`
-approved or asked for before keys carried `l` is `lr` now and still lets
+approved or asked for before issuers carried `l` is `lr` now and still lets
 a watch through.
-It never widens the key. A request for, or an approval on, a session the
-key is barred from is refused.
+It never widens the issuer. A request for, or an approval on, a session the
+issuer is barred from is refused.
 
 What this protects against, in plain words:
 
-- **A leaked key file** gives its thief nothing unless the thief runs as
-  the holder uid. Even then it reaches only the key's sessions, for an
+- **A leaked issuer's secret file** gives its thief nothing unless the thief runs as
+  the holder uid. Even then it reaches only the issuer's sessions, for an
   hour at a time and up to eight tokens at once. It cannot use up your own
-  tokens. Revoke the key, and every token from it ends.
+  tokens. Revoke the issuer, and every token from it ends.
 - **An agent or script running as you** cannot make, widen or approve a
-  key, because each of those needs a `ttx` typed at your keyboard. It also
+  issuer, because each of those needs a `ttx` typed at your keyboard. It also
   cannot add a session to a followed group by starting a `ttx shell
-  --group`. It can start a `ttx shell --agent --group` that a followed key
+  --group`. It can start a `ttx shell --agent --group` that a followed issuer
   then covers, but only to read what that program itself runs there.
 - **Another user** cannot join your session to a group: a join counts only
   for the user whose session it is.
@@ -1746,33 +1747,33 @@ What this protects against, in plain words:
   something else, and it cannot leave a request lying around: an approval
   is used once and lapses after a day.
 - **Not covered:** a root compromise; a holder's own machine account, if it
-  is compromised, getting what the key gives; anything a submitted line does
-  once the shell runs it. A key gives what a token with the same bits
+  is compromised, getting what the issuer gives; anything a submitted line does
+  once the shell runs it. An issuer gives what a token with the same bits
   gives, for longer.
 
-Keys, their revocation records and requests are kept in `keys.pb` in the
-store and survive reboots. Keys made before keys carried `l` gave it with
+Issuers, their revocation records and requests are kept in `keys.pb` in the
+store and survive reboots. Issuers made before issuers carried `l` gave it with
 every `r`; the first daemon to load such a `keys.pb` rewrites each `r` in
-it (the key's own, its sessions', groups', uses' and requests') as `lr` and
-writes it back, once, so none loses what it gave; a key's `r` made since is
+it (the issuer's own, its sessions', groups', uses' and requests') as `lr` and
+writes it back, once, so none loses what it gave; an issuer's `r` made since is
 history alone. The file records its format, but an older `ttxd` reads every
 `r` as `lr` and drops that mark when it writes the file. While an older
-`ttxd` runs, a key made since with `r` alone (without `l`) gives `lr`; after
-upgrading again, every key made with `r` alone before the downgrade holds
-`lr` and must be recreated. An older `ttxd` refuses a key's own `l` when
-`ttx key add` names no bits, so name them while it runs. Requests approved
+`ttxd` runs, an issuer made since with `r` alone (without `l`) gives `lr`; after
+upgrading again, every issuer made with `r` alone before the downgrade holds
+`lr` and must be recreated. An older `ttxd` refuses an issuer's own `l` when
+`ttx issuer add` names no bits, so name them while it runs. Requests approved
 before a downgrade cannot be used under the older daemon; ask for them
-again. In a key, `r` (`--bits r`, `--session build:r`) now means history
-alone, and `ttx attach --view` with a key needs `l`, so a client from before
+again. In an issuer, `r` (`--bits r`, `--session build:r`) now means history
+alone, and `ttx attach --view` with an issuer needs `l`, so a client from before
 this change, which asks for `r`, is refused by a newer daemon: upgrade both
 together.
 A `keys.pb` of a newer format than the daemon knows loads
-no keys and is never written over. A change that cannot be written is refused. A
+no issuers and is never written over. A change that cannot be written is refused. A
 revocation or bar that cannot be written still applies at once, and the
 command fails with a message saying so. The daemon writes it again at
-every key operation and every minute until it succeeds; a daemon restart
+every issuer operation and every minute until it succeeds; a daemon restart
 before then would undo it. A `keys.pb` that
-cannot be read loads no keys and is never written over. Groups joined with
+cannot be read loads no issuers and is never written over. Groups joined with
 `ttx shell group add` last until the daemon restarts. Groups given at start
 are kept by the session's proxy.
 

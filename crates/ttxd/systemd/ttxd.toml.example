@@ -55,8 +55,8 @@ relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl"]
 # Flag: --no-indexer.
 # enabled = false
 
-# What counts as typed by hand: `ttx token issue`, keys, deletion and the other commands a
-# user may run without a token only when typed at their own `ttx shell`.
+# What counts as typed by hand: `ttx token issue`, issuers, deletion and the other commands
+# a user may run without a token only when typed at their own `ttx shell`.
 [attestation]
 
 # The programs that may hold the outer side (the pty master) of the terminal a `ttx shell`

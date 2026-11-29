@@ -13,7 +13,7 @@ served by `ttxd` over HTTP/2 on a Unix socket: `/run/ttx/ttxd.sock`, or the
 path in `TTX_SOCKET`. There are no API keys or TLS. The daemon reads the
 caller's uid and pid from the socket (`SO_PEERCRED`, and a pidfd where it is
 available), and answers each call for that uid: a user sees their own
-terminals, runs, tokens and keys, and root sees everyone's.
+terminals, runs, tokens and issuers, and root sees everyone's.
 
 Each RPC needs one of the following. The comment on each RPC in the proto
 file has the details.
@@ -24,13 +24,13 @@ file has the details.
 | Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `Mute` (a program), and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
 | Typed by hand, or root | `IssueGrant`, `RevokeGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `AddSessionGroup` |
 | A token (`TTX_TOKEN`) with a bit | `SearchGrantedStore` (`r`), `ListStoreCommands`, `WatchCommands`, `ExportStore`, `ExportCommand` with a token (`r`), `WatchLive` (`l`), `AcquireLock`, `ReleaseLock` (`x` or `w`), `AttenuateGrant`, `WhoHolds`, `PreemptLock` (by token), `CheckGrant` (a proxy checking a holder's bit) |
-| A service key's holder (the key's holder uid) | `ExchangeKey`, `RelaySubmit`, `RequestKeyAccess` |
+| An issuer's holder (the issuer's holder uid) | `ExchangeKey`, `RelaySubmit`, `RequestKeyAccess` |
 | Internal (a `ttx` proxy or the daemon's own children) | `QueueOwnedSpool`, `CommitPrivateSegment`, `FinishPrivateRecording`, and `SetLabel` from a `ttx shell` at launch |
 
 "Typed by hand" means that a non-root caller is the `ttx` binary its
 terminal's `ttx shell` proxy runs, and that the proxy confirms the command
 was typed at its keyboard. An agent that a person started cannot pass this
-check, even under that person's uid. This is what keeps tokens and keys from
+check, even under that person's uid. This is what keeps tokens and issuers from
 being made by the agents they are for (decision 19).
 
 The streaming RPCs are `PruneRecordings` (one event for each recording, then
@@ -39,7 +39,7 @@ they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
 `WatchObservedLive` (output as it arrives), and `ExportStore` and
 `ExportCommand` (chunks of one asciicast v2 stream).
 
-### Listings, search and keys
+### Listings, search and issuers
 
 - A search hit (`StoreHit`) carries `command_id`, the id of the command
   whose output the match lies in, as `ListStoreCommands` gives it, so a
@@ -63,10 +63,10 @@ they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
   and command filters on a listing of recordings still are (`metadata
   filters require commands`).
 - `ExtendKey` takes `later_only`: the daemon refuses, changing nothing, an
-  expiry that is not later than the key's current one, checked and moved
+  expiry that is not later than the issuer's current one, checked and moved
   under one lock, so a later extension made meanwhile is never undone by a
-  shorter one. A daemon from before it ignores the field and moves the key
-  either way: `ttx key extend --later-only` reads the key's expiry first
+  shorter one. A daemon from before it ignores the field and moves the issuer
+  either way: `ttx issuer extend --later-only` reads the issuer's expiry first
   and refuses itself, and a client should do the same. Root's `ExtendKey`,
   as `DeleteRecording` and `SendInput`, takes `dashboard_login` and
   `approver_login_uid`, which go on the daemon's record of the extension
@@ -97,8 +97,8 @@ These commands are the contract. Each one takes `--json`, or `-j`:
 | `ttx search` (JSON unless `--pretty`) | `ttx.search/1` |
 | `ttx store status` | `ttx.store.status/1` |
 | `ttx token list`, `ttx token show ID\|NAME` | `ttx.token.list/1`, `ttx.token.show/1` |
-| `ttx key list`, `ttx key show NAME` | `ttx.key.list/1`, `ttx.key.show/1` |
-| `ttx send` (a line, `--raw`, `--keys`) | `ttx.send/1` |
+| `ttx issuer list`, `ttx issuer show NAME` | `ttx.issuer.list/1`, `ttx.issuer.show/1` |
+| `ttx send` (a line, `--raw`, `--keys`) | `ttx.send/2` |
 | `ttx exec`, here or `--session` | `ttx.exec/1` |
 | any of them, failing | `ttx.error/1` |
 
@@ -368,7 +368,7 @@ A `_bytes` key without a sample is `null`, and so is `sampled`.
 
 `ttx token list --json`: `state` is `live`, `expired` or `revoked`. The
 secret is never shown; only `ttx token issue` prints it. `holder_uid` is set
-for a token that was exchanged for a service key held by another uid.
+for a token that was exchanged for an issuer held by another uid.
 
 ```json
 {
@@ -391,8 +391,8 @@ for a token that was exchanged for a service key held by another uid.
 ```
 
 `minted_by` is the issuer that minted the token: `admin` (the owner), `root`,
-or a key's name. `proof` is what showed its right to: `typed` (a command typed
-by hand at a `ttx shell`), `root`, or `secret` (the key's). A token narrowed
+or an issuer's name. `proof` is what showed its right to: `typed` (a command typed
+by hand at a `ttx shell`), `root`, or `secret` (the issuer's). A token narrowed
 from another has that one's. Both are null on a token minted before they were
 kept. `issuer` is text for a person: who issued it and where, or for a
 narrowed token the principal it was narrowed from.
@@ -418,13 +418,13 @@ none is, the command fails with `invalid` and lists their ids.
 }
 ```
 
-`ttx key list --json`: `bits` is what the key gives where an entry names
+`ttx issuer list --json`: `bits` is what the issuer gives where an entry names
 none. A use whose `bits` is `null` was recorded before uses kept their bits,
-and it got everything the key gave.
+and it got everything the issuer gave.
 
 ```json
 {
-  "schema": "ttx.key.list/1",
+  "schema": "ttx.issuer.list/1",
   "items": [
     {
       "id": "019ab3c4-d5e6-7a00-8000-00000000ff06",
@@ -459,13 +459,13 @@ and it got everything the key gave.
 }
 ```
 
-`ttx key show NAME --json`: one key, with the same keys as a list item.
-Root can see keys with the same name from several owners. In that case the
+`ttx issuer show NAME --json`: one issuer, with the same keys as a list item.
+Root can see issuers with the same name from several owners. In that case the
 command fails with `invalid`, and root runs it as the owner instead.
 
 ```json
 {
-  "schema": "ttx.key.show/1",
+  "schema": "ttx.issuer.show/1",
   "id": "019ab3c4-d5e6-7a00-8000-00000000ff06",
   "name": "ci",
   "state": "live",
@@ -487,14 +487,14 @@ command fails with `invalid`, and root runs it as the owner instead.
 
 `ttx send --json`: `mode` is `line`, `raw`, or `keys` (root typing into a
 terminal through the daemon). `target` is the session's id, or for `keys`
-the terminal's. `via` is `token`, `key`, `owner` (typed by hand at the owner's
+the terminal's. `via` is `token`, `issuer`, `owner` (typed by hand at the owner's
 own `ttx shell`, with no credential) or `root`. `bytes` is the number of
 bytes handed over: the line without its return, or the keys after their
 escapes are read.
 
 ```json
 {
-  "schema": "ttx.send/1",
+  "schema": "ttx.send/2",
   "mode": "line",
   "target": "019ab3c4-d5e6-7a00-8000-00000000aa01",
   "bytes": 10,

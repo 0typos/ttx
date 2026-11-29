@@ -1036,8 +1036,9 @@ this host.
 
 Read from the code, not run; each to be checked and fixed with this work:
 
-- `ttx shell` takes `TTX_KEY` out of the shell it starts and leaves
-  `TTX_KEY_FILE`, so a send typed by hand can go through a key it inherited.
+- `ttx shell` took `TTX_KEY` out of the shell it starts and left
+  `TTX_KEY_FILE`, so a send typed by hand could go through a key it
+  inherited. Fixed with the rename: all four names are taken out.
 - The dashboard's change to a key's expiry names no sign-in.
 - `ttx key requests` has no JSON.
 - `--follow` on a group does not take in a plain session added to it later.

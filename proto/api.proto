@@ -123,7 +123,7 @@ service Ttxd {
   // kernel confirms which terminal it holds, never while a line is read
   // without echo, and recorded in that terminal's recording.
   rpc SendInput(SendInputRequest) returns (SendInputReply);
-  // Service keys (docs/operator.md, "Service keys and session groups"): a
+  // Service keys (docs/operator.md, "Issuers and session groups"): a
   // long-lived, daemon-stored secret its holder exchanges for an ordinary
   // grant of at most an hour on one live session in the key's scope; never
   // an authority of its own. Created, widened and revoked by the sessions'

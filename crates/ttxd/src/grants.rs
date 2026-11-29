@@ -407,7 +407,9 @@ impl Grants {
             if of_key.iter().filter(|g| !g.revoked).count() >= MAX_PER_KEY
                 || of_key.len() >= MAX_PER_KEY * 8
             {
-                return Err(format!("the key has {MAX_PER_KEY} live tokens out already"));
+                return Err(format!(
+                    "the issuer has {MAX_PER_KEY} live tokens out already"
+                ));
             }
         } else if live
             .filter(|g| g.owner_uid == owner_uid && g.key.is_none())

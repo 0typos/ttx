@@ -585,7 +585,7 @@ const TABLES: [(&str, &str); 7] = [
     ),
     (
         "attestation",
-        "What counts as typed by hand: `ttx token issue`, keys, deletion and the other \
+        "What counts as typed by hand: `ttx token issue`, issuers, deletion and the other \
          commands a user may run without a token only when typed at their own `ttx shell`.",
     ),
     (

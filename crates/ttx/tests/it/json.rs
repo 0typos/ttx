@@ -29,7 +29,9 @@ fn command(socket: &Path, args: &[&str]) -> Command {
         .env_remove("TTX_SPOOL")
         .env_remove("TTX_TOKEN")
         .env_remove("TTX_KEY")
+        .env_remove("TTX_ISSUER")
         .env_remove("TTX_KEY_FILE")
+        .env_remove("TTX_ISSUER_FILE")
         .env_remove("TTX_PRIVATE")
         .env_remove("TTX_TERMINAL")
         .args(args)
@@ -109,16 +111,22 @@ fn the_daemons_lists_are_wrapped_and_documented() {
         "{text:?}"
     );
 
-    let keys = printed(&ttx(socket, &["key", "list", "--json"]), "ttx.key.list/1");
+    let keys = printed(
+        &ttx(socket, &["issuer", "list", "--json"]),
+        "ttx.issuer.list/1",
+    );
     let [key] = keys["items"].as_array().expect("items").as_slice() else {
         panic!("one key: {keys}");
     };
     assert_eq!(key["name"], "ci");
     assert_eq!(key["sessions"][0]["bits"], "rx");
-    let shown = printed(&ttx(socket, &["key", "show", "ci", "-j"]), "ttx.key.show/1");
+    let shown = printed(
+        &ttx(socket, &["issuer", "show", "ci", "-j"]),
+        "ttx.issuer.show/1",
+    );
     assert_eq!(shown["id"], key["id"]);
     failed(
-        &ttx(socket, &["key", "show", "nobody", "--json"]),
+        &ttx(socket, &["issuer", "show", "nobody", "--json"]),
         "not_found",
     );
 }
@@ -144,7 +152,7 @@ fn a_refusal_or_an_absent_daemon_is_a_ttx_error() {
     for args in [
         &["list", "--json"][..],
         &["token", "list", "--json"],
-        &["key", "list", "-j"],
+        &["issuer", "list", "-j"],
     ] {
         failed(&ttx(&none, args), "unavailable");
     }

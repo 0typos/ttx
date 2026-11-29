@@ -67,7 +67,7 @@ pub(super) async fn groups() -> Reply {
 }
 
 /// Move a key's expiry later, to a time from now. It changes something, so the middleware lets
-/// only a managing sign-in reach it. `ttx key extend` can also move an expiry earlier, which ends
+/// only a managing sign-in reach it. `ttx issuer extend` can also move an expiry earlier, which ends
 /// the tokens the key was exchanged for: that is revoking by another name, and stays with the CLI.
 pub(super) async fn extend(Json(form): Json<Value>) -> Reply {
     let request = extension(&form)?;
@@ -94,12 +94,18 @@ pub(super) async fn extend(Json(form): Json<Value>) -> Reply {
                 && key.expires_unix_ns > now
                 && request.uid.is_none_or(|uid| key.owner_uid == uid)
         })
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "no live key of that name".to_owned()))?;
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "no live issuer of that name".to_owned(),
+            )
+        })?;
     let until = now.saturating_add(request.ttl_secs.saturating_mul(1_000_000_000));
     if until <= key.expires_unix_ns {
         return Err((
             StatusCode::CONFLICT,
-            "the key already lives at least that long: the dashboard only extends a key".into(),
+            "the issuer already lives at least that long: the dashboard only extends an issuer"
+                .into(),
         ));
     }
     let key = answered(wait, daemon.extend_key(request))

@@ -655,8 +655,8 @@ fn shell_options<'a>(rest: &[&'a str]) -> Vec<&'a str> {
 
 /// `ttx capture untrack`, `track`, `pause`, `resume`, `ttx private` (and its first
 /// process, `__private`), `ttx token ...` (and the older `ttx grant ...`, should an
-/// older ttx be installed), `ttx key ...`, `ttx shell group ...`, `ttx shell --agent
-/// --token` (it issues a token; the older `ttx agent shell --token`, and `--grant`,
+/// older ttx be installed), `ttx issuer ...` (and the older `ttx key ...`), `ttx shell
+/// group ...`, `ttx shell --agent --token` (it issues a token; the older `ttx agent shell --token`, and `--grant`,
 /// too), `ttx store delete` and `prune`, and their old top-level names, however the
 /// line starts the program (a path, `command`, `exec`, an env assignment).
 fn is_privacy_command(text: &str) -> bool {
@@ -667,7 +667,7 @@ fn is_privacy_command(text: &str) -> bool {
         prog == "ttx"
             && match w[1] {
                 "untrack" | "track" | "pause" | "resume" | "private" | "__private" | "token"
-                | "grant" | "revoke" | "delete" | "lock" | "unlock" | "key" => true,
+                | "grant" | "revoke" | "delete" | "lock" | "unlock" | "issuer" | "key" => true,
                 "capture" => matches!(then, Some("untrack" | "track" | "pause" | "resume")),
                 "store" => matches!(then, Some("delete" | "prune")),
                 "shell" => {
@@ -839,6 +839,8 @@ mod tests {
             "/usr/bin/ttx shell --token=ci --group prod --agent",
             "ttx shell --group prod --token ci --agent",
             "ttx key create ci --session x",
+            "ttx issuer create ci --session x",
+            "ttx issuer approve 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
             "ttx key approve 01a174cb-d9a3-7e92-8952-afbfc943d3fa",
             "ttx shell group add build deploy",
         ] {

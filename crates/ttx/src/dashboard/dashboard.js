@@ -567,7 +567,7 @@ function renderAccess() {
         acts.append(extend);
       }
       return { className: state(when), cells: [item.name, item.may, reaches.length > 3 ? `${reaches.slice(0, 2).join(", ")}, +${reaches.length - 2}` : reaches.join(", ") || "nothing yet", item.holder, when.text, acts] };
-    }), "No service keys.");
+    }), "No issuers.");
   });
   part("tokens", "tokens", "tokens-count", tokens => {
     const live = tokens.filter(item => !expiry(item.expires_ms, item.revoked).gone);
@@ -613,7 +613,7 @@ function showKey(item, extending = false) {
   byId("key-extend").hidden = Boolean(when.gone);
   for (const control of byId("key-extend").elements) control.disabled = !manageRetention;
   label("key-status", when.gone ? "" : manageRetention ? ""
-    : `This sign-in can read access. Extending needs a code from ttx dashboard code --manage-retention, or run: ttx key extend ${item.name} --expires 90d`);
+    : `This sign-in can read access. Extending needs a code from ttx dashboard code --manage-retention, or run: ttx issuer extend ${item.name} --expires 90d`);
   previewExpiry();
   if (!byId("key-dialog").open) byId("key-dialog").showModal();
   if (extending && manageRetention) byId("key-expires").select();
@@ -3811,8 +3811,8 @@ byId("key-extend").addEventListener("submit", async event => {
   const ms = previewExpiry();
   if (!item || !manageRetention || Number.isNaN(ms) || extending) return;
   // Only later: an earlier expiry ends the key's tokens, which is the CLI's to do.
-  if (Date.now() + ms <= item.expires_ms) return label("key-status", "The key already lives at least that long. Shortening one is done with ttx key extend.");
-  if (!confirm(`Extend the key “${item.name}” to live until ${dayOf(Date.now() + ms)}?`)) return;
+  if (Date.now() + ms <= item.expires_ms) return label("key-status", "The issuer already lives at least that long. Shortening one is done with ttx issuer extend.");
+  if (!confirm(`Extend the issuer “${item.name}” to live until ${dayOf(Date.now() + ms)}?`)) return;
   label("key-status", "Extending…");
   extending = true;
   try {

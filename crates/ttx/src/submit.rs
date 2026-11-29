@@ -14,12 +14,12 @@ pub(crate) struct Sent {
     /// The session, or for root's keys the terminal.
     pub target: ttx_id::Id,
     pub bytes: usize,
-    /// `token`, `key`, `owner` (typed by hand, decision 56) or `root`.
+    /// `token`, `issuer`, `owner` (typed by hand, decision 56) or `root`.
     pub via: &'static str,
 }
 
 impl Sent {
-    /// `ttx.send/1`'s fields, `mode` being `line`, `raw` or `keys`.
+    /// `ttx.send/2`'s fields, `mode` being `line`, `raw` or `keys`.
     pub(crate) fn json(&self, mode: &str) -> serde_json::Value {
         serde_json::json!({
             "mode": mode,
@@ -40,7 +40,7 @@ pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> an
         return Ok(Sent {
             target,
             bytes,
-            via: "key",
+            via: "issuer",
         });
     }
     submit(target, words, wait, false)
@@ -51,7 +51,7 @@ pub(crate) fn send_line(target: &str, words: &[String], wait: Option<f64>) -> an
 pub(crate) fn send_raw(target: &str, words: &[String], wait: Option<f64>) -> anyhow::Result<Sent> {
     anyhow::ensure!(
         !crate::key::configured(),
-        "send --raw needs a TTX_TOKEN holding w (write raw keystrokes); a service key sends lines"
+        "send --raw needs a TTX_TOKEN holding w (write raw keystrokes); an issuer sends lines"
     );
     submit(target, words, wait, true)
 }
@@ -93,8 +93,8 @@ fn submit(target: &str, words: &[String], wait: Option<f64>, raw: bool) -> anyho
     let grant = crate::grant::issue("send".into(), bits.into(), ttl, live.entry.proxy_pid)
         .map_err(|e| {
             anyhow::anyhow!(
-                "send without TTX_TOKEN or a key is the owner's, typed by hand (an agent or \
-                 script needs a key, from `ttx key create`, or a token): {e:#}"
+                "send without TTX_TOKEN or an issuer is the owner's, typed by hand (an agent or \
+                 script needs an issuer, from `ttx issuer create`, or a token): {e:#}"
             )
         })?;
     let sent = submit_to(terminal, words, wait, raw, grant.token, "owner");
@@ -341,7 +341,7 @@ mod tests {
             bytes: 10,
             via: "token",
         };
-        let json = crate::json::object("ttx.send/1", sent.json("line"));
+        let json = crate::json::object("ttx.send/2", sent.json("line"));
         crate::contract::assert_documented(&json);
         assert_eq!(json["target"], ttx_id::Id::from_u128(7).to_string());
         assert_eq!(json["bytes"], 10);

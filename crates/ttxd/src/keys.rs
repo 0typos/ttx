@@ -1,4 +1,4 @@
-//! Service keys (docs/operator.md, "Service keys and session groups"): a
+//! Service keys (docs/operator.md, "Issuers and session groups"): a
 //! long-lived secret a service holds and exchanges, one session at a time,
 //! for an ordinary grant (decision 19) of at most an hour. A key is a way to
 //! obtain grants, never an authority of its own: what a holder does goes
@@ -35,7 +35,7 @@ use ttx_id::Id;
 /// history (`r`) and execute (`x`). Never raw keystrokes (`w`).
 const BITS: &str = ttx_api::caps::KEY_ALLOWS;
 /// The refusal of anything else.
-const ONLY: &str = "a key gives some of lrx, never w (write raw keystrokes)";
+const ONLY: &str = "an issuer gives some of lrx, never w (write raw keystrokes)";
 /// [`KeysFile::format`] as written now; below it, a key's `r` meant `lr`.
 const FORMAT: u32 = 1;
 /// The longest a key lives.
@@ -142,7 +142,7 @@ impl Keys {
                 // A newer ttxd's bits may mean more than this one reads.
                 Ok(f) if f.format > FORMAT => {
                     eprintln!(
-                        "ttxd: keys in {} are format {}, newer than {FORMAT}; none load",
+                        "ttxd: issuers in {} are format {}, newer than {FORMAT}; none load",
                         path.display(),
                         f.format
                     );
@@ -160,13 +160,13 @@ impl Keys {
                     legacy = f.format < FORMAT;
                 }
                 Err(e) => {
-                    eprintln!("ttxd: keys in {}: {e}; none load", path.display());
+                    eprintln!("ttxd: issuers in {}: {e}; none load", path.display());
                     k.unread = true;
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!("ttxd: keys in {}: {e}; none load", path.display());
+                eprintln!("ttxd: issuers in {}: {e}; none load", path.display());
                 k.unread = true;
             }
         }
@@ -187,7 +187,7 @@ impl Keys {
     fn save(&mut self) -> Result<(), String> {
         if self.unread {
             return Err(
-                "the key file could not be read at startup: nothing is written over it".into(),
+                "the issuer file could not be read at startup: nothing is written over it".into(),
             );
         }
         let Some(path) = &self.path else {
@@ -208,7 +208,7 @@ impl Keys {
         if let Err(e) = write_atomically(path, &file.encode_to_vec()) {
             self.dirty = true;
             return Err(format!(
-                "keep keys in {}: {e} (written again at every key operation and every minute)",
+                "keep issuers in {}: {e} (written again at every issuer operation and every minute)",
                 path.display()
             ));
         }
@@ -287,14 +287,17 @@ impl Keys {
     /// Make a key; returns it and its secret, which is not kept.
     pub fn create(&mut self, new: NewKey, now: u64) -> Result<(KeyInfo, String), String> {
         if !valid_name(&new.name) {
-            return Err("a key name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
+            return Err("an issuer name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
         }
         // Tokens say which issuer minted them: these two are the user and root.
         if new.name == crate::grants::ADMIN || new.name == "root" {
-            return Err(format!("{} is not a name a key may take", new.name));
+            return Err(format!("{} is not a name an issuer may take", new.name));
         }
         if new.ttl_secs == 0 || new.ttl_secs > MAX_TTL_SECS {
-            return Err(format!("a key lives 1 s to {} days", MAX_TTL_SECS / 86_400));
+            return Err(format!(
+                "an issuer lives 1 s to {} days",
+                MAX_TTL_SECS / 86_400
+            ));
         }
         if new.sessions.is_empty() && new.groups.is_empty() {
             return Err("name a session or a group".into());
@@ -307,17 +310,17 @@ impl Keys {
         }
         let live = |k: &KeyInfo| k.owner_uid == new.owner && !k.revoked && now < k.expires_unix_ns;
         if self.keys.iter().any(|(_, k)| live(k) && k.name == new.name) {
-            return Err(format!("you have a key named {} already", new.name));
+            return Err(format!("you have an issuer named {} already", new.name));
         }
         if self.keys.iter().filter(|(_, k)| live(k)).count() >= MAX_LIVE {
             return Err(format!(
-                "uid {} has {MAX_LIVE} live keys already",
+                "uid {} has {MAX_LIVE} live issuers already",
                 new.owner
             ));
         }
         let mut key = KeyInfo {
             id: Id::try_now()
-                .map_err(|e| format!("no randomness for the key id: {e}"))?
+                .map_err(|e| format!("no randomness for the issuer id: {e}"))?
                 .to_bytes()
                 .to_vec(),
             name: new.name,
@@ -386,7 +389,7 @@ impl Keys {
     ) -> Result<(KeyInfo, bool, Option<String>), String> {
         if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
             return Err(format!(
-                "a key lives 1 s to {} days from now",
+                "an issuer lives 1 s to {} days from now",
                 MAX_TTL_SECS / 86_400
             ));
         }
@@ -394,7 +397,7 @@ impl Keys {
         let key = self.live_mut(owner, name, now)?;
         if later_only && until <= key.expires_unix_ns {
             return Err(format!(
-                "key {name} already lives that long or longer: only a later expiry was asked for"
+                "issuer {name} already lives that long or longer: only a later expiry was asked for"
             ));
         }
         if until >= key.expires_unix_ns {
@@ -467,15 +470,15 @@ impl Keys {
             .iter()
             .find(|(h, _)| h.as_slice() == hash.as_bytes())
             .map(|(_, k)| k)
-            .ok_or("no such key")?;
+            .ok_or("no such issuer")?;
         if key.revoked {
-            return Err("the key was revoked".into());
+            return Err("the issuer was revoked".into());
         }
         if now >= key.expires_unix_ns {
-            return Err("the key has expired".into());
+            return Err("the issuer has expired".into());
         }
         if uid != key.holder_uid {
-            return Err(format!("the key is for uid {}'s use", key.holder_uid));
+            return Err(format!("the issuer is for uid {}'s use", key.holder_uid));
         }
         Ok(key)
     }
@@ -540,11 +543,11 @@ impl Keys {
                 exchange.approval = Some(id_of(&r.id));
                 Ok(exchange)
             }
-            _ if scope.is_empty() => Err("the key does not cover that session".into()),
+            _ if scope.is_empty() => Err("the issuer does not cover that session".into()),
             _ => {
                 let missing: String = wanted.chars().filter(|b| !scope.contains(*b)).collect();
                 Err(format!(
-                    "the key gives {} on that session, not {}",
+                    "the issuer gives {} on that session, not {}",
                     ttx_api::caps::show(&scope),
                     ttx_api::caps::explain(&missing)
                 ))
@@ -611,7 +614,7 @@ impl Keys {
     ) -> Result<KeyRequestInfo, String> {
         let key = self.held(secret, uid, now)?.clone();
         if !key.may_request {
-            return Err("the key was not made with --may-request".into());
+            return Err("the issuer was not made with --may-request".into());
         }
         if barred(&key, session) {
             return Err(BARRED.into());
@@ -628,7 +631,7 @@ impl Keys {
             .count();
         if pending >= MAX_PENDING {
             return Err(format!(
-                "the key has {MAX_PENDING} requests pending already"
+                "the issuer has {MAX_PENDING} requests pending already"
             ));
         }
         let request = KeyRequestInfo {
@@ -683,7 +686,7 @@ impl Keys {
                 .iter_mut()
                 .find(|r| r.id == id.to_bytes())
                 .filter(|r| uid == 0 || r.owner_uid == uid)
-                .ok_or("no such request of your keys")?;
+                .ok_or("no such request of your issuers")?;
             if r.state != "pending" {
                 return Err(format!("the request is {} already", r.state));
             }
@@ -818,7 +821,7 @@ impl Keys {
     /// `owner`'s live key `name`.
     fn live_mut(&mut self, owner: u32, name: &str, now: u64) -> Result<&mut KeyInfo, String> {
         if self.unread {
-            return Err("the key file could not be read at startup".into());
+            return Err("the issuer file could not be read at startup".into());
         }
         self.keys
             .iter_mut()
@@ -826,7 +829,7 @@ impl Keys {
             .find(|k| {
                 k.owner_uid == owner && k.name == name && !k.revoked && now < k.expires_unix_ns
             })
-            .ok_or_else(|| format!("uid {owner} has no live key named {name}"))
+            .ok_or_else(|| format!("uid {owner} has no live issuer named {name}"))
     }
 
     /// Keep at most [`MAX_RECORDS`] of `owner`'s keys: the oldest revoked
@@ -906,7 +909,7 @@ fn widen(
     }
     if key.sessions.len() + key.groups.len() > MAX_SCOPE {
         return Err(format!(
-            "a key names at most {MAX_SCOPE} sessions and groups"
+            "an issuer names at most {MAX_SCOPE} sessions and groups"
         ));
     }
     Ok(())
@@ -945,8 +948,8 @@ fn scope_bits(key: &KeyInfo, session: &Session, joined: &[String]) -> String {
 }
 
 /// Why a barred session is refused, and how it is cleared.
-pub(crate) const BARRED: &str = "a token from this key on that session was preempted or revoked: its owner \
-                      clears that with `ttx key add NAME --session S`";
+pub(crate) const BARRED: &str = "a token from this issuer on that session was preempted or revoked: its owner \
+                      clears that with `ttx issuer add NAME --session S`";
 
 fn barred(key: &KeyInfo, session: Id) -> bool {
     key.barred
@@ -1061,7 +1064,7 @@ mod tests {
         let live = k.authorize(&secret, OWNER, &build, "l", NOW).unwrap_err();
         assert_eq!(
             live,
-            "the key gives x on that session, not l (live observation)"
+            "the issuer gives x on that session, not l (live observation)"
         );
     }
 
@@ -1124,7 +1127,7 @@ mod tests {
         // Tokens name the issuer that minted them: a key is neither the user nor root.
         for taken in ["admin", "root"] {
             let why = k.create(new_key(taken, &[(s.id, "x")], &[]), NOW);
-            assert!(why.is_err_and(|why| why.contains("not a name a key may take")));
+            assert!(why.is_err_and(|why| why.contains("not a name an issuer may take")));
         }
         let mut plain = new_key("plain", &[(s.id, "")], &[]);
         plain.bits = "lr".into();
@@ -1177,7 +1180,7 @@ mod tests {
         k.revoke(OWNER, "ci", NOW).expect("revoke");
         assert_eq!(
             k.authorize(&secret, 2000, &s, "", NOW).err(),
-            Some("the key was revoked".into())
+            Some("the issuer was revoked".into())
         );
         assert!(k.revoke(OWNER, "ci", NOW).is_err(), "once");
         // The name is free again, and the record stays.
@@ -1199,7 +1202,7 @@ mod tests {
         let err = k
             .authorize(&secret, OWNER, &s, "", NOW)
             .expect_err("barred");
-        assert!(err.contains("ttx key add"), "{err}");
+        assert!(err.contains("ttx issuer add"), "{err}");
         // Added back with no bits: what it gave before, not the key's own `l` besides.
         k.add(
             OWNER,

@@ -1,17 +1,17 @@
-//! Service keys from the command line (docs/operator.md, "Service keys and
+//! Issuers from the command line (docs/operator.md, "Issuers and
 //! session groups"): the owner makes, widens and revokes them and decides
 //! requests, typed at their own `ttx shell` (or root, naming the owner);
-//! a holder sets TTX_KEY_FILE (or TTX_KEY) and `ttx send`
+//! a holder sets TTX_ISSUER_FILE (or TTX_ISSUER) and `ttx send`
 //! and `ttx attach --view` exchange it for a token on the session they name.
 //!
-//!   ttx key create NAME [--session S[:BITS]]... [--group G[:BITS]]... [--follow]
+//!   ttx issuer create NAME [--session S[:BITS]]... [--group G[:BITS]]... [--follow]
 //!       [--bits rx] [--expires 90d] [--holder-uid U] [--may-request] [--out PATH]
-//!   ttx key add NAME [--session S[:BITS]]... [--group G[:BITS]]... [--bits r]
-//!   ttx key extend NAME --expires 90d
-//!   ttx key revoke NAME
-//!   ttx key list | ttx key show NAME
-//!   ttx key request --session S --bits x REASON   (the holder)
-//!   ttx key requests | ttx key approve ID | ttx key deny ID
+//!   ttx issuer add NAME [--session S[:BITS]]... [--group G[:BITS]]... [--bits r]
+//!   ttx issuer extend NAME --expires 90d
+//!   ttx issuer revoke NAME
+//!   ttx issuer list | ttx issuer show NAME
+//!   ttx issuer request --session S --bits x REASON   (the holder)
+//!   ttx issuer requests | ttx issuer approve ID | ttx issuer deny ID
 //!
 //! BITS are some of `lrx` (the hidden word alias `read+read:live+run` too):
 //! `ttx attach --view` needs l, `ttx send` x.
@@ -34,10 +34,10 @@ use ttx_id::Id;
 use crate::client::{clean, with_daemon};
 use crate::json::refused;
 
-/// What a key covers, as given to `create` and `add`.
+/// What an issuer covers, as given to `create` and `add`.
 #[derive(clap::Args, Debug)]
 pub struct ScopeArgs {
-    /// A running session by name, id or the start of its id, with the bits the key gives
+    /// A running session by name, id or the start of its id, with the bits the issuer gives
     /// there: some of l, r, x (as --bits).
     #[arg(long, value_name = "S[:BITS]")]
     pub session: Vec<String>,
@@ -45,33 +45,33 @@ pub struct ScopeArgs {
     /// ones); never an agent's session, which --session names.
     #[arg(long, value_name = "G[:BITS]")]
     pub group: Vec<String>,
-    /// Root: the owner whose sessions these are, when they (or the key's name) are not one user's.
+    /// Root: the owner whose sessions these are, when they (or the issuer's name) are not one user's.
     #[arg(long, value_name = "UID")]
     pub uid: Option<u32>,
 }
 
-/// `ttx key create`'s arguments.
+/// `ttx issuer create`'s arguments.
 #[derive(clap::Args, Debug)]
 pub struct CreateArgs {
-    /// The key's name, unique among your live keys.
+    /// The issuer's name, unique among your live issuers.
     pub name: String,
     #[command(flatten)]
     pub scope: ScopeArgs,
     /// Groups also cover sessions that join later: agent-owned ones, and ones joined by hand.
     #[arg(long)]
     pub follow: bool,
-    /// The bits for sessions and groups that name none (default rx), kept as the key's own
-    /// for what `ttx key add` names without bits:
+    /// The bits for sessions and groups that name none (default rx), kept as the issuer's own
+    /// for what `ttx issuer add` names without bits:
     ///   l  live observation: output as it arrives (`ttx attach --view`)
     ///   r  read: the session's history, replay and search
     ///   x  execute: a whole line at a clear prompt (`ttx send`)
-    /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
+    /// An issuer never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
     #[arg(long, value_name = "BITS", value_parser = bits, verbatim_doc_comment)]
     pub bits: Option<String>,
     /// Hidden alias of --bits, in words: read, read:live, run.
     #[arg(long, hide = true, value_parser = bits, conflicts_with = "bits")]
     pub allow: Option<String>,
-    /// How long the key lives: 90d, 12h, or seconds.
+    /// How long the issuer lives: 90d, 12h, or seconds.
     #[arg(long, default_value = "90d", value_parser = lifetime)]
     pub expires: u64,
     /// The only uid that may exchange it (default: yours, the owner's).
@@ -80,7 +80,7 @@ pub struct CreateArgs {
     /// Let the holder ask for an exchange outside the scope, for you to approve.
     #[arg(long)]
     pub may_request: bool,
-    /// Where to write the secret (mode 0600; default ./NAME.key); `-` for stdout, never a terminal.
+    /// Where to write the secret (mode 0600; default ./NAME.issuer); `-` for stdout, never a terminal.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
     /// Root: take the groups' members in without asking (an owner confirms them at a terminal).
@@ -88,22 +88,22 @@ pub struct CreateArgs {
     pub yes: bool,
 }
 
-/// The key commands.
+/// The issuer commands.
 #[derive(clap::Subcommand, Debug)]
 pub enum Key {
-    /// Make a key from your keyboard; writes its secret to a file only you read.
+    /// Make an issuer from your keyboard; writes its secret to a file only you read.
     Create(CreateArgs),
-    /// Add sessions or groups to a key; a session added again is no longer barred.
+    /// Add sessions or groups to an issuer; a session added again is no longer barred.
     Add {
-        /// The key's name.
+        /// The issuer's name.
         name: String,
         #[command(flatten)]
         scope: ScopeArgs,
-        /// The bits for new sessions and groups that name none (default: the key's own):
+        /// The bits for new sessions and groups that name none (default: the issuer's own):
         ///   l  live observation: output as it arrives
         ///   r  read: the session's history, replay and search
         ///   x  execute: a whole line at a clear prompt
-        /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
+        /// An issuer never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
         #[arg(long, value_name = "BITS", value_parser = bits, verbatim_doc_comment)]
         bits: Option<String>,
         /// Hidden alias of --bits, in words: read, read:live, run.
@@ -114,43 +114,43 @@ pub enum Key {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Move a key's expiry to a time from now, earlier or later; its scope is unchanged.
+    /// Move an issuer's expiry to a time from now, earlier or later; its scope is unchanged.
     Extend {
-        /// The key's name.
+        /// The issuer's name.
         name: String,
         /// How long from now it lives: 90d, 12h, or seconds; at most 366d.
         #[arg(long, value_parser = lifetime)]
         expires: u64,
-        /// Root: the key's owner, when more than one user has a key of that name.
+        /// Root: the issuer's owner, when more than one user has an issuer of that name.
         #[arg(long, value_name = "UID")]
         uid: Option<u32>,
-        /// Refuse, changing nothing, unless the new expiry is later than the key's.
+        /// Refuse, changing nothing, unless the new expiry is later than the issuer's.
         #[arg(long)]
         later_only: bool,
     },
-    /// Revoke a key, ending every token it was exchanged for.
+    /// Revoke an issuer, ending every token it was exchanged for.
     Revoke {
-        /// The key's name.
+        /// The issuer's name.
         name: String,
-        /// Root: the key's owner, when more than one user has a key of that name.
+        /// Root: the issuer's owner, when more than one user has an issuer of that name.
         #[arg(long, value_name = "UID")]
         uid: Option<u32>,
     },
-    /// Your keys, with their scope and state.
+    /// Your issuers, with their scope and state.
     List {
         /// One JSON object, for scripts (docs/api.md).
         #[arg(short, long)]
         json: bool,
     },
-    /// One key in full: its scope, holder, and recent uses.
+    /// One issuer in full: its scope, holder, and recent uses.
     Show {
-        /// The key's name.
+        /// The issuer's name.
         name: String,
         /// One JSON object, for scripts (docs/api.md).
         #[arg(short, long)]
         json: bool,
     },
-    /// The holder (TTX_KEY_FILE or TTX_KEY): ask the owner for one exchange outside the scope.
+    /// The holder (TTX_ISSUER_FILE or TTX_ISSUER): ask the owner for one exchange outside the scope.
     Request {
         /// The session, by id.
         #[arg(long, value_name = "ID")]
@@ -159,7 +159,7 @@ pub enum Key {
         ///   l  live observation: output as it arrives
         ///   r  read: the session's history, replay and search
         ///   x  execute: a whole line at a clear prompt
-        /// A key never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
+        /// An issuer never gives w (raw keystrokes, which do not include x); none of these bits deletes anything.
         #[arg(
             long,
             value_name = "BITS",
@@ -175,7 +175,7 @@ pub enum Key {
         #[arg(required = true, trailing_var_arg = true)]
         reason: Vec<String>,
     },
-    /// Requests made of your keys.
+    /// Requests made of your issuers.
     Requests,
     /// Approve a request from your keyboard: one exchange, within a day.
     Approve {
@@ -233,13 +233,13 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             later_only,
         } => {
             // A ttxd from before `later_only` ignores it: refuse here too, so it cannot bring
-            // the key earlier.
+            // the issuer earlier.
             let now = crate::now_unix_ns();
             let until = now.saturating_add(expires.saturating_mul(1_000_000_000));
             if later_only && lives_until(&list(name.clone())?, uid, until, now) {
                 return Err(refused(
                     "invalid",
-                    format!("key {name} already lives that long or longer"),
+                    format!("issuer {name} already lives that long or longer"),
                 ));
             }
             let key = call(async move |mut c| {
@@ -253,7 +253,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
                 .await
             })?;
             eprintln!(
-                "ttx: key {} lives until {}",
+                "ttx: issuer {} lives until {}",
                 key.name,
                 crate::time(key.expires_unix_ns)
             );
@@ -261,7 +261,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
         }
         Key::Revoke { name, uid } => {
             let key = call(async move |mut c| c.revoke_key(RevokeKeyRequest { name, uid }).await)?;
-            eprintln!("ttx: key {} revoked; its tokens ended", key.name);
+            eprintln!("ttx: issuer {} revoked; its tokens ended", key.name);
             Ok(())
         }
         Key::List { json } => {
@@ -269,7 +269,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             if json {
                 let now = crate::now_unix_ns();
                 let items = keys.iter().map(|k| key_json(k, now)).collect();
-                return crate::json::print_items("ttx.key.list/1", items);
+                return crate::json::print_items("ttx.issuer.list/1", items);
             }
             for k in keys {
                 println!("{}", line(&k));
@@ -279,7 +279,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
         Key::Show { name, json } => {
             let keys = list(name.clone())?;
             if keys.is_empty() {
-                return Err(refused("not_found", format!("no key named {name}")));
+                return Err(refused("not_found", format!("no issuer named {name}")));
             }
             if json {
                 // Root may see one of the name for each of several owners.
@@ -287,12 +287,12 @@ pub fn run(command: Key) -> anyhow::Result<()> {
                     let owners: Vec<String> =
                         keys.iter().map(|k| k.owner_uid.to_string()).collect();
                     let why = format!(
-                        "keys named {name} are uids {}'s: show one owner's as that user",
+                        "issuers named {name} are uids {}'s: show one owner's as that user",
                         owners.join(", ")
                     );
                     return Err(refused("invalid", why));
                 };
-                return crate::json::print("ttx.key.show/1", key_json(k, crate::now_unix_ns()));
+                return crate::json::print("ttx.issuer.show/1", key_json(k, crate::now_unix_ns()));
             }
             for k in keys {
                 print!("{}", show(&k, true));
@@ -306,7 +306,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
             reason,
         } => {
             let bits = caps::named(bits, allow, "");
-            let key = secret()?.context("set TTX_KEY_FILE (or TTX_KEY) to the key")?;
+            let key = secret()?.context("set TTX_ISSUER_FILE (or TTX_ISSUER) to the issuer")?;
             let session = crate::session::id_of(&session)?;
             let r = call(async move |mut c| {
                 c.request_key_access(KeyAccessRequest {
@@ -318,7 +318,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
                 .await
             })?;
             eprintln!(
-                "ttx: request {} waits for uid {} (`ttx key requests`)",
+                "ttx: request {} waits for uid {} (`ttx issuer requests`)",
                 id(&r.id),
                 r.owner_uid
             );
@@ -337,7 +337,7 @@ pub fn run(command: Key) -> anyhow::Result<()> {
     }
 }
 
-/// `ttx key create`: the key's secret goes to a 0600 file (or a stdout
+/// `ttx issuer create`: the issuer's secret goes to a 0600 file (or a stdout
 /// that is not a terminal), never the screen, where it would be recorded.
 fn create(args: CreateArgs) -> anyhow::Result<()> {
     let CreateArgs {
@@ -353,10 +353,10 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
         yes,
     } = args;
     let bits = caps::named(bits, allow, caps::KEY_DEFAULT);
-    let out = out.unwrap_or_else(|| PathBuf::from(format!("{name}.key")));
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("{name}.issuer")));
     let to_stdout = out.as_os_str() == "-";
     if to_stdout {
-        crate::grant::refuse_terminal("ttx key create --out - > FILE")?;
+        crate::grant::refuse_terminal("ttx issuer create --out - > FILE")?;
     }
     let groups = !scope.group.is_empty();
     let (entries, uid) = entries(scope)?;
@@ -391,10 +391,13 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
             .mode(0o700)
             .create(dir)
             .with_context(|| {
-                format!("make the directory {} for the key's secret", dir.display())
+                format!(
+                    "make the directory {} for the issuer's secret",
+                    dir.display()
+                )
             })?;
     }
-    // Made before the key, so a path that cannot be written costs nothing.
+    // Made before the issuer, so a path that cannot be written costs nothing.
     let mut file = if to_stdout {
         None
     } else {
@@ -404,7 +407,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&out)
-                .with_context(|| format!("create {} for the key's secret", out.display()))?,
+                .with_context(|| format!("create {} for the issuer's secret", out.display()))?,
         )
     };
     let made = call(async move |mut c| c.create_key(req).await);
@@ -436,7 +439,7 @@ fn create(args: CreateArgs) -> anyhow::Result<()> {
     }
     if !to_stdout {
         eprintln!(
-            "ttx: the secret is in {}: hand it to the holder as TTX_KEY_FILE",
+            "ttx: the secret is in {}: hand it to the holder as TTX_ISSUER_FILE",
             out.display()
         );
     }
@@ -472,9 +475,9 @@ pub fn join(session: &str, group: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The session `session` names, and a token on it for the key in TTX_KEY_FILE
-/// or TTX_KEY, with `bits` (empty: all the key gives there); `None` without a
-/// key set.
+/// The session `session` names, and a token on it for the issuer in TTX_ISSUER_FILE
+/// or TTX_ISSUER, with `bits` (empty: all the issuer gives there); `None` without a
+/// issuer set.
 pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)>> {
     let Some(key) = secret()? else {
         return Ok(None);
@@ -492,13 +495,13 @@ pub fn exchange(session: &str, bits: &str) -> anyhow::Result<Option<(Id, String)
     Ok(Some((session, g.token)))
 }
 
-/// `ttx send S`: the daemon exchanges the key (or uses
+/// `ttx send S`: the daemon exchanges the issuer (or uses
 /// again the grant it last did there) and hands the line to the session's
 /// proxy, which checks the grant and the line as from any client. No token
 /// reaches this process. The session it went to.
 pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<Id> {
-    let key =
-        secret()?.context("--session submits with a service key: set TTX_KEY_FILE (or TTX_KEY)")?;
+    let key = secret()?
+        .context("--session submits with an issuer: set TTX_ISSUER_FILE (or TTX_ISSUER)")?;
     let session = crate::session::id_of(session)?;
     let r = call(async move |mut c| {
         c.relay_submit(RelaySubmitRequest {
@@ -516,24 +519,46 @@ pub fn submit(session: &str, text: String, wait_ms: u32) -> anyhow::Result<Id> {
     Ok(session)
 }
 
-/// Whether the caller selected service-key authorization.
-pub(crate) fn configured() -> bool {
-    std::env::var_os("TTX_KEY_FILE").is_some() || std::env::var_os("TTX_KEY").is_some()
+/// The variables an issuer's secret is read from, each with the name it had before.
+pub(crate) const SECRET_ENV: [(&str, &str); 2] = [
+    ("TTX_ISSUER_FILE", "TTX_KEY_FILE"),
+    ("TTX_ISSUER", "TTX_KEY"),
+];
+
+/// Every name an issuer's secret has been set under: what `ttx shell` and a notification
+/// keep from the programs they start.
+pub(crate) fn secret_env(name: &std::ffi::OsStr) -> bool {
+    SECRET_ENV
+        .iter()
+        .any(|(new, old)| name == *new || name == *old)
 }
 
-/// The key's secret: from the file TTX_KEY_FILE names (systemd's
-/// LoadCredential puts one there), else TTX_KEY; never an argument, which
-/// any user could read.
+/// Whether the caller selected issuer authorization: under an old name too, which
+/// [`secret`] then refuses, so that a send never goes out as the owner's instead.
+pub(crate) fn configured() -> bool {
+    std::env::vars_os().any(|(k, _)| secret_env(&k))
+}
+
+/// The issuer's secret: from the file TTX_ISSUER_FILE names (systemd's
+/// LoadCredential puts one there), else TTX_ISSUER; never an argument, which
+/// any user could read. A variable set under its old name alone is refused.
 fn secret() -> anyhow::Result<Option<String>> {
-    if let Some(path) = std::env::var_os("TTX_KEY_FILE") {
+    let set = |name: &str| std::env::var_os(name).is_some();
+    for (new, old) in SECRET_ENV {
+        anyhow::ensure!(
+            set(new) || !set(old),
+            "{old} is now {new}: set that instead"
+        );
+    }
+    if let Some(path) = std::env::var_os("TTX_ISSUER_FILE") {
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("read TTX_KEY_FILE {}", PathBuf::from(&path).display()))?;
+            .with_context(|| format!("read TTX_ISSUER_FILE {}", PathBuf::from(&path).display()))?;
         return Ok(Some(text.trim().to_owned()));
     }
-    std::env::var_os("TTX_KEY")
+    std::env::var_os("TTX_ISSUER")
         .map(|k| {
             k.into_string()
-                .map_err(|_| anyhow::anyhow!("TTX_KEY is not valid UTF-8"))
+                .map_err(|_| anyhow::anyhow!("TTX_ISSUER is not valid UTF-8"))
         })
         .transpose()
 }
@@ -584,7 +609,7 @@ fn call<T>(
     })
 }
 
-/// A key's state as the listing says it: since when revoked, expired, or until when live.
+/// An issuer's state as the listing says it: since when revoked, expired, or until when live.
 fn state(k: &KeyInfo) -> String {
     match key_state(k, crate::now_unix_ns()) {
         "revoked" => format!("revoked {}", crate::time(k.revoked_unix_ns)),
@@ -593,9 +618,9 @@ fn state(k: &KeyInfo) -> String {
     }
 }
 
-/// Whether a live key among `keys` (of owner `uid`, any owner's for `None`)
+/// Whether a live issuer among `keys` (of owner `uid`, any owner's for `None`)
 /// already expires at or after `until`: a revoked or expired one of the same
-/// name, which a new key may reuse, is not the one an extension moves.
+/// name, which a new issuer may reuse, is not the one an extension moves.
 fn lives_until(keys: &[KeyInfo], uid: Option<u32>, until: u64, now: u64) -> bool {
     keys.iter()
         .filter(|k| key_state(k, now) == "live")
@@ -614,7 +639,7 @@ fn key_state(k: &KeyInfo, now: u64) -> &'static str {
     }
 }
 
-/// A key for `--json`: `ttx key list`'s items and `ttx key show`'s object.
+/// An issuer for `--json`: `ttx issuer list`'s items and `ttx issuer show`'s object.
 fn key_json(k: &KeyInfo, now: u64) -> Value {
     use crate::json::{bits as bits_json, id, text, time};
     let state = key_state(k, now);
@@ -645,7 +670,7 @@ fn key_json(k: &KeyInfo, now: u64) -> Value {
                 "pid": u.pid,
                 "exe": text(&u.exe),
                 "session": id(&u.session),
-                // Recorded before uses held the bits given: all the key gave.
+                // Recorded before uses held the bits given: all the issuer gave.
                 "bits": (!u.bits.is_empty()).then(|| caps::show(&u.bits)),
             })
         })
@@ -671,7 +696,7 @@ fn key_json(k: &KeyInfo, now: u64) -> Value {
     })
 }
 
-/// A key on one line, for `ttx key list`.
+/// An issuer on one line, for `ttx issuer list`.
 fn line(k: &KeyInfo) -> String {
     format!(
         "{:<20} uid {:<6} holder {:<6} {:>2} sessions {:>2} groups{}  {}",
@@ -685,10 +710,10 @@ fn line(k: &KeyInfo) -> String {
     )
 }
 
-/// A key in full; with `uses`, its recent uses.
+/// An issuer in full; with `uses`, its recent uses.
 fn show(k: &KeyInfo, uses: bool) -> String {
     let mut out = format!(
-        "key {} ({})\n  owner uid {}, holder uid {}\n  created {} by {}\n  {}, giving {} where \
+        "issuer {} ({})\n  owner uid {}, holder uid {}\n  created {} by {}\n  {}, giving {} where \
          nothing else is named\n",
         k.name,
         id(&k.id),
@@ -735,7 +760,7 @@ fn show(k: &KeyInfo, uses: bool) -> String {
                 u.pid,
                 clean(&u.exe),
                 id(&u.session),
-                // Recorded before uses held the bits given: all the key gave.
+                // Recorded before uses held the bits given: all the issuer gave.
                 if u.bits.is_empty() {
                     "all".into()
                 } else {
@@ -786,7 +811,7 @@ fn confirm(
     // SAFETY: geteuid cannot fail.
     anyhow::ensure!(
         yes || own_job || unsafe { libc::geteuid() } == 0,
-        "run `ttx key` as a command of its own at your shell's prompt, not inside $(...): \
+        "run `ttx issuer` as a command of its own at your shell's prompt, not inside $(...): \
          its confirmation is attested as typed by you"
     );
     let shown = dry()?;
@@ -867,7 +892,7 @@ fn captured(k: &KeyInfo, groups: bool) -> String {
 
 fn request_line(r: &KeyRequestInfo) -> String {
     format!(
-        "{}  {:<8} key {} (uid {}) by uid {}: {} on session {} {}  \"{}\"",
+        "{}  {:<8} issuer {} (uid {}) by uid {}: {} on session {} {}  \"{}\"",
         id(&r.id),
         r.state,
         r.key_name,
@@ -884,12 +909,12 @@ fn id(b: &[u8]) -> String {
     <[u8; 16]>::try_from(b).map_or_else(|_| "?".into(), |b| Id::from_bytes(b).to_string())
 }
 
-/// A key's `--bits` (or `--allow`) value: some of `lrx`, or the word alias, as letters.
+/// An issuer's `--bits` (or `--allow`) value: some of `lrx`, or the word alias, as letters.
 fn bits(s: &str) -> Result<String, String> {
     caps::parse_key(s)
 }
 
-/// A key's lifetime: 90d, 12h, 10m, or seconds.
+/// An issuer's lifetime: 90d, 12h, 10m, or seconds.
 fn lifetime(s: &str) -> Result<u64, String> {
     ttx_log::parse_age(s)
         .filter(|&s| s > 0)
@@ -989,7 +1014,7 @@ mod tests {
         assert_eq!(read("ci:read:live").unwrap(), ("ci", "l".into()));
         let w = read("ci:w").unwrap_err();
         assert!(
-            w.contains("w (write raw keystrokes)") && w.contains("a key gives"),
+            w.contains("w (write raw keystrokes)") && w.contains("an issuer gives"),
             "{w}"
         );
         assert!(read("ci:input").is_err());
@@ -1036,15 +1061,18 @@ mod tests {
             ..KeyInfo::default()
         };
         let shown = key_json(&key, 1_600_000_000_000_000_000);
-        let json = crate::json::object("ttx.key.show/1", shown.clone());
+        let json = crate::json::object("ttx.issuer.show/1", shown.clone());
         crate::contract::assert_documented(&json);
         assert_eq!(json["state"], "live");
-        assert_eq!(json["bits"], "x", "a key from before its bits were kept");
+        assert_eq!(
+            json["bits"], "x",
+            "an issuer from before its bits were kept"
+        );
         assert_eq!(json["sessions"][0]["bits"], "rx");
         assert_eq!(json["sessions"][0]["barred"], true);
         assert_eq!(json["uses"][0]["bits"], Value::Null);
         assert_eq!(json["last_used"], Value::Null);
-        let list = crate::json::object("ttx.key.list/1", json!({ "items": [shown] }));
+        let list = crate::json::object("ttx.issuer.list/1", json!({ "items": [shown] }));
         crate::contract::assert_documented(&list);
         assert_eq!(
             key_json(&key, 2_000_000_000_000_000_000)["state"],

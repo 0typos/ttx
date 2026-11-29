@@ -60,7 +60,8 @@ pub fn assert_documented(value: &Value) {
     assert_eq!(first, Some("schema"), "schema first: {value}");
     let schema = value["schema"].as_str().expect("schema");
     assert!(
-        schema.starts_with("ttx.") && schema.ends_with("/1"),
+        // A version: `/1`, and `/2` where a key's values changed (`ttx.send`'s `via`).
+        schema.starts_with("ttx.") && (schema.ends_with("/1") || schema.ends_with("/2")),
         "{schema}"
     );
     same_keys(value, &example(schema), schema);

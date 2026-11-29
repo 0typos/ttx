@@ -78,7 +78,7 @@ pub fn parse(s: &str) -> Result<String, String> {
 
 /// [`parse`] for a key, which gives only [`KEY_ALLOWS`].
 pub fn parse_key(s: &str) -> Result<String, String> {
-    parse_in(s, KEY_ALLOWS, " a key gives")
+    parse_in(s, KEY_ALLOWS, " an issuer gives")
 }
 
 /// A key's `--session S:BITS` or `--group G:BITS` suffix: [`parse_key`],
@@ -180,7 +180,7 @@ mod tests {
         assert!(parse_suffix("read:since-issue").is_err());
         let w = parse_suffix("w").unwrap_err();
         assert!(
-            w.starts_with("w (write raw keystrokes): bits a key gives are some of lrx"),
+            w.starts_with("w (write raw keystrokes): bits an issuer gives are some of lrx"),
             "{w}"
         );
         assert!(parse_suffix("input").is_err());
@@ -190,7 +190,7 @@ mod tests {
     fn a_key_gives_l_r_and_x_alone() {
         assert_eq!(parse_key("rx"), Ok("rx".into()));
         assert_eq!(parse_key("l"), Ok("l".into()));
-        assert!(parse_key("rw").unwrap_err().contains("a key gives"));
+        assert!(parse_key("rw").unwrap_err().contains("an issuer gives"));
         assert!(parse("w").is_ok());
     }
 

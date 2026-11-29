@@ -23,7 +23,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
-    ("Access", &["token", "key", "send"]),
+    ("Access", &["token", "issuer", "send"]),
     (
         "Manage",
         &["capture", "rule", "store", "index", "dashboard", "debug"],
@@ -104,8 +104,8 @@ const PROMISED: [&str; 11] = [
     "store status",
     "token list",
     "token show",
-    "key list",
-    "key show",
+    "issuer list",
+    "issuer show",
 ];
 
 /// Whether a command line asks for JSON: a promised command given `--json` or `-j` as its own
@@ -239,7 +239,7 @@ pub enum Command {
         /// Start it detached: `ttx attach` it later.
         #[arg(short, long)]
         detach: bool,
-        /// Start it in a group, for service keys (repeatable): a-z 0-9 . _ -, up to 32.
+        /// Start it in a group, for issuers (repeatable): a-z 0-9 . _ -, up to 32.
         #[arg(long, value_name = "GROUP", value_parser = group)]
         group: Vec<String>,
         /// An agent-owned terminal: no shell; `ttx exec --session` executes exact argv on it.
@@ -313,7 +313,7 @@ pub enum Command {
         /// Follow the observed recording of a terminal rather than an owned one.
         #[arg(long)]
         observed: bool,
-        /// Only watch the session; accepts a service key (TTX_KEY_FILE or TTX_KEY).
+        /// Only watch the session; accepts an issuer (TTX_ISSUER_FILE or TTX_ISSUER).
         #[arg(long, conflicts_with = "observed")]
         view: bool,
         /// The session's name, id or the start or end of its id (6 hex digits at least), or a
@@ -330,8 +330,8 @@ pub enum Command {
         #[arg(long)]
         storage: bool,
     },
-    /// Type a line (or --raw keys) into a session: yours typed by hand, or with a token or key;
-    /// as root, --keys into a terminal.
+    /// Type a line (or --raw keys) into a session: yours typed by hand, or with a token or an
+    /// issuer; as root, --keys into a terminal.
     Send(client::SendArgs),
     /// Search rendered text across every indexed terminal.
     Search(ingest::SearchArgs),
@@ -339,17 +339,18 @@ pub enum Command {
     Browse,
     /// Play a recording in this terminal at its own pace.
     Replay(replay::ReplayArgs),
-    /// Short-lived access to one session: issue, list, revoke, lock (a key gets its own).
+    /// Short-lived access to one session: issue, list, revoke, lock (an issuer mints its own).
     #[command(arg_required_else_help = true)]
     Token {
         /// The token command.
         #[command(subcommand)]
         command: Token,
     },
-    /// Service keys: a long-lived secret a service exchanges for a token on a session.
-    #[command(arg_required_else_help = true)]
+    /// Issuers: a named holder of standing access that mints its own short-lived tokens, never
+    /// wider than what you gave it.
+    #[command(name = "issuer", arg_required_else_help = true)]
     Key {
-        /// The key command.
+        /// The issuer command.
         #[command(subcommand)]
         command: key::Key,
     },
@@ -521,7 +522,7 @@ pub enum Session {
         #[arg(long, requires = "force")]
         now: bool,
     },
-    /// Session groups, for service keys.
+    /// Session groups, for issuers.
     #[command(subcommand)]
     Group(Group),
 }
@@ -829,7 +830,7 @@ mod tests {
                 "search" => &["x"],
                 "send" => &["pts1", "x"],
                 "exec" => &["true"],
-                "token show" | "key show" => &["x"],
+                "token show" | "issuer show" => &["x"],
                 _ => &[],
             };
             let line = iter::once("ttx")
@@ -926,6 +927,8 @@ mod tests {
             &["agent", "submit", "abc", "ls"],
             &["agent", "watch", "abc"],
             &["tree"],
+            // `ttx issuer` took its place: a key is a security key.
+            &["key", "list"],
         ] {
             let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
@@ -1005,7 +1008,7 @@ mod tests {
     #[test]
     fn keys_and_session_groups_parse_and_bad_group_names_do_not() {
         let cli = parse(&[
-            "key",
+            "issuer",
             "create",
             "ci",
             "--session",
@@ -1045,7 +1048,7 @@ mod tests {
             "nothing named: caps::named applies the key default, rx, when sent"
         );
         let cli = parse(&[
-            "key",
+            "issuer",
             "request",
             "--session",
             "abc",
@@ -1058,12 +1061,20 @@ mod tests {
             matches!(&cli.command, Command::Key { command: key::Key::Request { reason, .. } } if reason == &["deploy", "v2"]),
             "{cli:?}"
         );
-        let cli = parse(&["key", "extend", "ci", "--expires", "30d", "--uid", "1000"]);
+        let cli = parse(&[
+            "issuer",
+            "extend",
+            "ci",
+            "--expires",
+            "30d",
+            "--uid",
+            "1000",
+        ]);
         assert!(
             matches!(&cli.command, Command::Key { command: key::Key::Extend { name, expires, uid: Some(1000), later_only: false } } if name == "ci" && *expires == 30 * 86_400),
             "{cli:?}"
         );
-        let cli = parse(&["key", "extend", "ci", "--expires", "1d", "--later-only"]);
+        let cli = parse(&["issuer", "extend", "ci", "--expires", "1d", "--later-only"]);
         assert!(
             matches!(
                 &cli.command,
@@ -1076,7 +1087,7 @@ mod tests {
             ),
             "{cli:?}"
         );
-        let cli = parse(&["key", "add", "ci", "--session", "build"]);
+        let cli = parse(&["issuer", "add", "ci", "--session", "build"]);
         assert!(
             matches!(
                 &cli.command,
@@ -1091,14 +1102,22 @@ mod tests {
             "nothing named: the key's own: {cli:?}"
         );
         // A key gives l by name, as `ttx attach --view` needs.
-        let cli = parse(&["key", "create", "ci", "--session", "b", "--bits", "xl"]);
+        let cli = parse(&["issuer", "create", "ci", "--session", "b", "--bits", "xl"]);
         assert!(
             matches!(&cli.command, Command::Key { command: key::Key::Create(a) } if a.bits.as_deref() == Some("lx")),
             "{cli:?}"
         );
         for line in [
-            &["key", "add", "ci", "--bits", "l"][..],
-            &["key", "request", "--session", "s", "--bits", "l", "watch"],
+            &["issuer", "add", "ci", "--bits", "l"][..],
+            &[
+                "issuer",
+                "request",
+                "--session",
+                "s",
+                "--bits",
+                "l",
+                "watch",
+            ],
         ] {
             let cli = parse(line);
             let bits = match &cli.command {
@@ -1110,8 +1129,8 @@ mod tests {
             assert_eq!(bits, Some("l"), "{line:?}");
         }
         for line in [
-            &["key", "add", "ci", "--bits", "w"][..],
-            &["key", "create", "ci", "--session", "b", "--bits", "rw"],
+            &["issuer", "add", "ci", "--bits", "w"][..],
+            &["issuer", "create", "ci", "--session", "b", "--bits", "rw"],
         ] {
             let args = iter::once("ttx").chain(line.iter().copied());
             assert!(
@@ -1120,7 +1139,7 @@ mod tests {
             );
         }
         for sub in ["create", "add", "request"] {
-            let shown = help(&["key", sub, "--help"]);
+            let shown = help(&["issuer", sub, "--help"]);
             assert!(
                 shown.contains("l  live observation") && !shown.contains("--allow"),
                 "{sub}: {shown}"
@@ -1140,9 +1159,9 @@ mod tests {
             &["shell", "--group", "Prod"][..],
             &["shell", "--group", ""],
             &["shell", "--group", "a,b"],
-            &["key", "create", "ci", "--expires", "0"],
-            &["key", "extend", "ci"],
-            &["key", "extend", "ci", "--expires", "0"],
+            &["issuer", "create", "ci", "--expires", "0"],
+            &["issuer", "extend", "ci"],
+            &["issuer", "extend", "ci", "--expires", "0"],
         ] {
             let args = iter::once("ttx").chain(line.iter().copied());
             assert!(Cli::try_parse_from(args).is_err(), "{line:?}");
@@ -1311,9 +1330,9 @@ mod tests {
             &["token", "issue", "--bits", "rq", "ci"],
             &["token", "issue", "--bits", "", "ci"],
             &["token", "issue", "--bits", "read:since-issue", "ci"],
-            &["key", "request", "--session", "abc", "deploy"],
+            &["issuer", "request", "--session", "abc", "deploy"],
             &[
-                "key",
+                "issuer",
                 "create",
                 "ci",
                 "--session",
