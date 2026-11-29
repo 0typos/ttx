@@ -1314,6 +1314,7 @@ mod tests {
             grants: Arc::new(Mutex::new(Grants::default())),
             labels: Arc::new(Mutex::new(crate::labels::Labels::default())),
             keys: Arc::new(Mutex::new(Keys::default())),
+            asks: Arc::default(),
             history: None,
         };
         let (server, _client) = UnixStream::pair().expect("peer socket");

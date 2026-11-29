@@ -20,9 +20,9 @@ file has the details.
 
 | Needs | RPCs |
 |---|---|
-| Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
+| Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListAccessRequests`, `RequestAccess` (a session of the caller's own), `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
 | Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `Mute` (a program), and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
-| A person shown, or root | `IssueGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `AddSessionGroup` |
+| A person shown, or root | `IssueGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `DecideAccessRequest`, `AddSessionGroup` |
 | A token (`TTX_TOKEN`) with a bit | `SearchGrantedStore` (`r`), `ListStoreCommands`, `WatchCommands`, `ExportStore`, `ExportCommand` with a token (`r`), `WatchLive` (`l`), `AcquireLock`, `ReleaseLock` (`x` or `w`), `AttenuateGrant`, `WhoHolds`, `PreemptLock` (by token), `CheckGrant` (a proxy checking a holder's bit) |
 | An issuer's holder (the issuer's holder uid) | `ExchangeKey`, `RelaySubmit`, `RequestKeyAccess` |
 | Internal (a `ttx` proxy or the daemon's own children) | `QueueOwnedSpool`, `CommitPrivateSegment`, `FinishPrivateRecording`, and `SetLabel` from a `ttx shell` at launch |
@@ -75,6 +75,19 @@ they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
   `approver_login_uid`, which go on the daemon's record of the extension
   beside the caller.
 
+`RequestAccess` is a waiting `IssueGrant` for a program with no person at it
+(POSITIONS P60). Any process of a session's owner asks for some of `lrx` on
+it; the stream's first event carries the request's id, its last the token
+(`granted`) or why there is none (`denied`). `DecideAccessRequest`, from the
+owner shown to be there or root, mints the token as `IssueGrant` would and
+hands it to the waiting asker alone: the decider is never given the secret.
+A request lives in the daemon's memory on the asker's open stream. It ends
+when that closes, after ten minutes, or with the daemon, and eight of one
+user's wait at once. `ttx.access.requests/1` items carry `id`, `owner_uid`,
+`name`, `bits`, `ttl_secs`, `session`, `session_name`, `proxy_pid`,
+`reason`, `asker_pid`, `asker_exe` and `asked`; `reason` is the asker's own
+words.
+
 ### Compatibility
 
 - Within `ttx.api.v1`, changes are additive only: new RPCs, new fields, and
@@ -101,6 +114,7 @@ These commands are the contract. Each one takes `--json`, or `-j`:
 | `ttx store status` | `ttx.store.status/1` |
 | `ttx token list`, `ttx token show ID\|NAME` | `ttx.token.list/1`, `ttx.token.show/1` |
 | `ttx issuer list`, `ttx issuer show NAME` | `ttx.issuer.list/1`, `ttx.issuer.show/1` |
+| `ttx access requests` | `ttx.access.requests/1` |
 | `ttx send` (a line, `--raw`, `--keys`) | `ttx.send/2` |
 | `ttx exec`, here or `--session` | `ttx.exec/1` |
 | any of them, failing | `ttx.error/1` |

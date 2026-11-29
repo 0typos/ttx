@@ -1431,6 +1431,36 @@ ttx index commands --db "$review/restored.sqlite"
 
 Record whether finding, correcting, and undoing the boundary felt natural.
 
+### A program asks, you approve
+
+A program with no person at it (an agent, a script) cannot answer sudo's
+prompt, so it cannot issue itself a token. It asks, and waits:
+
+```sh
+# the program, holding nothing
+export TTX_TOKEN=$(ttx access request testing --name claude --bits rx --ttl 1h "run the tests")
+# ttx: request 019ac3... waits for you: `ttx access approve 019ac3...`
+
+# you, in any terminal
+ttx access requests            # what waits
+ttx access approve 5c52fe      # prints the request, asks y/N, then sudo asks; or: ttx access deny 5c52fe
+```
+
+`approve` takes the request's id or six or more digits from either end of it
+(the end tells requests of the same hours apart). It prints the daemon's
+record of the request: the holder's name, the bits, the session by its name
+in your own list and its id, how long, and the asking process and program.
+It then asks `Approve it? [y/N]` at your terminal, and sudo's prompt follows.
+The token is for that very session: if it has ended by then, nothing is
+minted. The quoted reason is the asker's own words and proves nothing.
+The token is minted as yours (`admin`, proof `sudo`), counts among your 64,
+and is given to the waiting program over its connection: it is not printed
+where you approve, and not written to a file. A request asks for some of
+`l`, `r` and `x`, never `w`. It waits ten minutes at most, only while the
+asking program does, and is gone if the daemon restarts; eight of yours wait
+at once. Nothing tells you that a request is waiting: the program prints its
+id, and `ttx access requests` lists them.
+
 ### Issuers and session groups
 
 A token lasts at most a day and is issued for one terminal at a time. A

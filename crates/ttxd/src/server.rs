@@ -61,6 +61,8 @@ use crate::live::Live;
 use crate::mute::{Launched, Mutes};
 use crate::sockets::Sockets;
 
+#[path = "server/access.rs"]
+mod access;
 #[path = "server/history.rs"]
 mod history;
 #[path = "server/keys.rs"]
@@ -948,6 +950,8 @@ struct Service {
     grants: Arc<Mutex<crate::grants::Grants>>,
     labels: Arc<Mutex<crate::labels::Labels>>,
     keys: Arc<Mutex<crate::keys::Keys>>,
+    /// The requests for a token waiting to be decided (P60).
+    asks: Arc<access::Asks>,
     /// The `ttx` binary history queries run in, and the store they read; none, no history.
     history: Option<(PathBuf, PathBuf)>,
 }
@@ -1588,6 +1592,29 @@ impl Ttxd for Service {
         self.decide_key_request_rpc(request).await
     }
 
+    type RequestAccessStream = ReceiverStream<Result<ttx_api::v1::AccessEvent, Status>>;
+
+    async fn request_access(
+        &self,
+        request: Request<ttx_api::v1::RequestAccessRequest>,
+    ) -> Result<Response<Self::RequestAccessStream>, Status> {
+        self.request_access_rpc(request).await
+    }
+
+    async fn list_access_requests(
+        &self,
+        request: Request<ttx_api::v1::ListAccessRequestsRequest>,
+    ) -> Result<Response<ttx_api::v1::ListAccessRequestsReply>, Status> {
+        self.list_access_requests_rpc(request).await
+    }
+
+    async fn decide_access_request(
+        &self,
+        request: Request<ttx_api::v1::DecideAccessRequestRequest>,
+    ) -> Result<Response<ttx_api::v1::DecideAccessRequestReply>, Status> {
+        self.decide_access_request_rpc(request).await
+    }
+
     async fn add_session_group(
         &self,
         request: Request<ttx_api::v1::AddSessionGroupRequest>,
@@ -1601,45 +1628,10 @@ impl Ttxd for Service {
     ) -> Result<Response<ttx_api::v1::Grant>, Status> {
         let (uid, pid) = caller(&request)?;
         let peer = peer_handle(&request);
-        let req = request.into_inner();
-        let live = Arc::clone(&self.live);
-        // Deciding asks a proxy and reads /proc: off the async thread.
-        let (proxy, owner, issuer, minted) =
-            tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, &peer, req.proxy_pid))
-                .await
-                .map_err(|e| Status::internal(e.to_string()))??;
-        let now = now_unix_ns();
-        // The grant belongs to the user whose proxy it is for (root may
-        // issue one for a user's terminal; the user checks and revokes it).
-        let (g, token) = self
-            .grants()?
-            .issue(
-                owner,
-                &req.name,
-                &req.bits,
-                req.ttl_secs,
-                proxy,
-                issuer,
-                minted,
-                now,
-            )
-            .map_err(Status::invalid_argument)?;
-        self.audit(
-            "token",
-            uid,
-            &format!(
-                "token {} issued: {} holds {} on proxy {} for {} s, by {}",
-                g.id,
-                g.principal,
-                caps::show(&g.bits),
-                g.proxy.pid,
-                req.ttl_secs,
-                g.issuer
-            ),
-        );
-        let mut reply = to_api(&g);
-        reply.token = token;
-        Ok(Response::new(reply))
+        let granted = self
+            .mint(uid, pid, peer, request.into_inner(), None)
+            .await?;
+        Ok(Response::new(granted))
     }
 
     async fn who_holds(
@@ -3408,6 +3400,63 @@ fn sender(pid: u32) -> String {
 }
 
 impl Service {
+    /// Mint a token as `uid` asks, shown to be a person or root ([`issuer_of`]): what
+    /// `IssueGrant` does, and an approved request too (P60). With `asked`, only for that
+    /// very proxy and owner: a request's pid may name another process by the time it is
+    /// approved, which no one was shown.
+    async fn mint(
+        &self,
+        uid: u32,
+        pid: u32,
+        peer: PeerPin,
+        req: IssueGrantRequest,
+        asked: Option<(crate::grants::Proxy, u32)>,
+    ) -> Result<ttx_api::v1::Grant, Status> {
+        let live = Arc::clone(&self.live);
+        // Deciding asks a proxy and reads /proc: off the async thread.
+        let (proxy, owner, issuer, minted) =
+            tokio::task::spawn_blocking(move || issuer_of(&live, uid, pid, &peer, req.proxy_pid))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))??;
+        if asked.is_some_and(|asked| asked != (proxy, owner)) {
+            return Err(Status::failed_precondition(
+                "the session it asked for has ended",
+            ));
+        }
+        let now = now_unix_ns();
+        // The grant belongs to the user whose proxy it is for (root may
+        // issue one for a user's terminal; the user checks and revokes it).
+        let (g, token) = self
+            .grants()?
+            .issue(
+                owner,
+                &req.name,
+                &req.bits,
+                req.ttl_secs,
+                proxy,
+                issuer,
+                minted,
+                now,
+            )
+            .map_err(Status::invalid_argument)?;
+        self.audit(
+            "token",
+            uid,
+            &format!(
+                "token {} issued: {} holds {} on proxy {} for {} s, by {}",
+                g.id,
+                g.principal,
+                caps::show(&g.bits),
+                g.proxy.pid,
+                req.ttl_secs,
+                g.issuer
+            ),
+        );
+        let mut reply = to_api(&g);
+        reply.token = token;
+        Ok(reply)
+    }
+
     /// Name each listed terminal's managed recording, asking its recording proxy, and
     /// keep only names the live model still bears out; a `selected` terminal that changed
     /// meanwhile fails the listing.
@@ -3575,6 +3624,7 @@ pub fn spawn(
                         tracking,
                         grants,
                         keys,
+                        asks: Arc::default(),
                         history,
                     }))
                     .serve_with_incoming(

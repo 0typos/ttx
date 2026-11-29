@@ -1066,6 +1066,17 @@ from the asker's own words. `w` by request waits for the touch. Bounded for
 each user, minutes not a day, and the session is looked up again at approval.
 How the owner hears of a request is still P66's.
 
+Built (2026-11-29, the user's choice of what came next), unit tests only:
+`RequestAccess`, a stream the request lives on; `ListAccessRequests`;
+`DecideAccessRequest`, which mints as `IssueGrant` does (one function for
+both) and hands the token to the asker; `ttx access request|requests|
+approve|deny`. The record is printed and the yes or no asked on the run
+sudo is asked on, so once. After the reviewer: the request keeps its
+session's proxy by pid and start, and an approval mints for that one or not
+at all (a pid alone could come to name another process, another user's
+under root); a token whose asker left as it was handed over is revoked.
+Not tested: an approval end to end, which takes a session's proxy and sudo.
+
 ## P61 proof
 
 Stated by the user (2026-11-29): "I would like to not have to type in the

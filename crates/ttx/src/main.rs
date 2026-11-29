@@ -8,6 +8,7 @@
 //! `cat` is the oracle check: a terminal segment's output should equal what
 //! `script(1)` recorded of the same session.
 
+mod access;
 mod agent;
 mod attach;
 mod browse;
@@ -300,6 +301,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Browse => browse::run(),
         Command::Replay(args) => replay::replay(args),
         Command::Key { command } => key::run(command),
+        Command::Access { command } => access::run(command),
         Command::Token { command } => match command {
             Token::Issue(issue) => grant::grant(issue),
             Token::List { json } => grant::grants(json),

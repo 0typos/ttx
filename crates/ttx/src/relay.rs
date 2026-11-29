@@ -128,6 +128,16 @@ static CONNECTIONS: Mutex<Connections> = Mutex::new(Connections {
     shown: false,
 });
 
+/// Whether a refusal for want of a person would have this command run again through
+/// sudo: so what is to be read before sudo's prompt is printed on that run, once.
+pub fn asks_again() -> bool {
+    wanted()
+        && std::env::var_os("TTX_SOCKET").is_none()
+        && CONNECTIONS
+            .lock()
+            .is_ok_and(|made| made.as_user_from.is_none())
+}
+
 /// Say that the call of this command that needed a person has been answered, so the
 /// connections after it are made without sudo: one prompt, not one for each.
 pub fn shown() {

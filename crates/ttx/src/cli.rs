@@ -23,7 +23,7 @@ const HEADINGS: [(&str, &[&str]); 5] = [
     ("Run", &["shell", "exec", "private"]),
     ("View", &["list", "attach", "status"]),
     ("Find", &["search", "browse", "replay"]),
-    ("Access", &["token", "issuer", "send"]),
+    ("Access", &["token", "access", "issuer", "send"]),
     (
         "Manage",
         &["capture", "rule", "store", "index", "dashboard", "debug"],
@@ -346,6 +346,14 @@ pub enum Command {
         #[command(subcommand)]
         command: Token,
     },
+    /// Ask for a token on a session and wait, or decide what waits: for a program with no
+    /// person at it.
+    #[command(arg_required_else_help = true)]
+    Access {
+        /// The access command.
+        #[command(subcommand)]
+        command: crate::access::Access,
+    },
     /// Issuers: a named holder of standing access that mints its own short-lived tokens, never
     /// wider than what you gave it.
     #[command(name = "issuer", arg_required_else_help = true)]
@@ -445,6 +453,9 @@ impl Command {
             }
             | Command::Key {
                 command: key::Key::List { json } | key::Key::Show { json, .. },
+            }
+            | Command::Access {
+                command: crate::access::Access::Requests { json },
             } => *json,
             Command::Send(args) => args.json,
             Command::Search(args) => !args.pretty,

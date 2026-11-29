@@ -154,6 +154,16 @@ service Ttxd {
   rpc RequestKeyAccess(KeyAccessRequest) returns (KeyRequestInfo);
   rpc ListKeyRequests(ListKeyRequestsRequest) returns (ListKeyRequestsReply);
   rpc DecideKeyRequest(DecideKeyRequestRequest) returns (KeyRequestInfo);
+  // Asking and approving (POSITIONS P60): a waiting form of IssueGrant, for a
+  // program with no person at it. Any process of a session's owner asks for a
+  // token on it and waits on its open stream; the owner, shown to be there, or
+  // root decides it by its id, and the token is given to the waiting asker and
+  // to no one else. A request lives in the daemon's memory, on that stream:
+  // it ends when the stream closes, after ten minutes, or with the daemon.
+  rpc RequestAccess(RequestAccessRequest) returns (stream AccessEvent);
+  // The caller's waiting requests (every user's, for root).
+  rpc ListAccessRequests(ListAccessRequestsRequest) returns (ListAccessRequestsReply);
+  rpc DecideAccessRequest(DecideAccessRequestRequest) returns (DecideAccessRequestReply);
   // `ttx shell group add`: a running session joins a group, by its owner
   // shown to be there, or root; until the daemon restarts or the session ends.
   rpc AddSessionGroup(AddSessionGroupRequest) returns (AddSessionGroupReply);
@@ -1054,6 +1064,59 @@ message AttenuateGrantRequest {
 
 message RevokeGrantRequest {
   bytes id = 1;
+}
+
+message RequestAccessRequest {
+  // What is asked for, as IssueGrant takes it: `proxy_pid` names the session
+  // and is the asker's own; `bits` are some of `lrx`.
+  IssueGrantRequest ask = 1;
+  // Why, in the asker's words, for the person deciding.
+  string reason = 2;
+}
+
+// What the asker's stream carries: first the request's id, then how it ended.
+message AccessEvent {
+  // Set on the first event: the id the owner decides it by.
+  bytes waiting = 1;
+  // Set on an approval: the token, its secret in `token`.
+  Grant granted = 2;
+  // Set on a refusal, or when the wait ran out: why.
+  string denied = 3;
+}
+
+message ListAccessRequestsRequest {}
+
+message ListAccessRequestsReply {
+  repeated AccessRequest requests = 1;
+}
+
+// A waiting request, as the daemon has it.
+message AccessRequest {
+  bytes id = 1;
+  uint32 owner_uid = 2;
+  // The holder's name, bits and time asked for; the proxy of the session.
+  string name = 3;
+  string bits = 4;
+  uint32 ttl_secs = 5;
+  uint32 proxy_pid = 6;
+  // The session's recording id, as its proxy gave it; empty where it did not.
+  bytes session = 7;
+  // The asker's own words: text for a person, never to be acted on.
+  string reason = 8;
+  // The asking process and the program it ran, read by the daemon.
+  uint32 asker_pid = 9;
+  string asker_exe = 10;
+  uint64 asked_unix_ns = 11;
+}
+
+message DecideAccessRequestRequest {
+  bytes id = 1;
+  bool approve = 2;
+}
+
+// The request as it was decided. No secret: that goes to the asker alone.
+message DecideAccessRequestReply {
+  AccessRequest request = 1;
 }
 
 message RevokeGrantReply {

@@ -136,6 +136,28 @@ impl Minted {
     }
 }
 
+/// Whether a token may bear `name` and live `ttl_secs`: asked when one is minted, and
+/// when one is asked for, so that what waits to be approved can be.
+pub fn named(name: &str, ttl_secs: u32) -> Result<(), String> {
+    let valid_name = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    if !valid_name {
+        return Err("a token name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
+    }
+    if name == ADMIN {
+        return Err(format!(
+            "{ADMIN} is every user's own issuer, not a name to take"
+        ));
+    }
+    if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
+        return Err(format!("a token lives 1 s to {MAX_TTL_SECS} s"));
+    }
+    Ok(())
+}
+
 impl Grants {
     /// The grants kept at `path` for this boot, or none (another boot's
     /// name dead proxies; an unreadable file fails closed, to no grants).
@@ -367,27 +389,12 @@ impl Grants {
         now_unix_ns: u64,
         key: Option<KeyLink>,
     ) -> Result<(Grant, String), String> {
-        let valid_name = !name.is_empty()
-            && name.len() <= 64
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-        if !valid_name {
-            return Err("a token name is 1 to 64 of A-Z a-z 0-9 . _ -".into());
-        }
-        if name == ADMIN {
-            return Err(format!(
-                "{ADMIN} is every user's own issuer, not a name to take"
-            ));
-        }
+        named(name, ttl_secs)?;
         if bits.is_empty() || !bits.chars().all(|b| BITS.contains(b)) {
             return Err(format!(
                 "a token holds some of {BITS}: {}",
                 caps::explain(BITS)
             ));
-        }
-        if ttl_secs == 0 || ttl_secs > MAX_TTL_SECS {
-            return Err(format!("a token lives 1 s to {MAX_TTL_SECS} s"));
         }
         self.prune(now_unix_ns);
         // Revoked ones too, until pruned: a holder narrowing and revoking
