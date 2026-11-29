@@ -907,16 +907,17 @@ keys), so it goes past the skeptic before any code.
 | id | position | confidence | revisions | last challenged | evidence |
 |----|----------|------------|-----------|-----------------|----------|
 | P59 | Five stories are first class, each one command or one click and each tested end to end: hand a session to another program for a while; see what every key and token can do; take everything back from one holder; a standing service on a group; a holder asks for one more session. | leaning | 0 | 2026-11-29 | #p59-stories |
-| P60 | Handing over is asking and approving, for anyone and not only a key made with `--may-request`: `ttx access request SESSION --bits BITS REASON` waits, the owner approves it by its id, and the daemon gives the secret to the waiting requester over its connection. No file, and nothing on the approver's screen. Key files stay for long-lived services. | leaning | 0 | 2026-11-29 | #p60-request-and-approve |
-| P61 | An approval is a person's when one of three things shows it: it was typed at a `ttx shell` (decision 57), it came from a dashboard sign-in holding the permission of P62, or an enrolled security key was touched for it (P63). The record says which. Root is as it was. A session's name or id is all that names the target; where the approval is typed does not matter once one of the three holds. | leaning | 0 | 2026-11-29 | #p61-proof |
+| P60 | Handing over to a program with no person at it is asking and approving: `ttx access request SESSION --name NAME --bits BITS --ttl TTL REASON` waits and prints the secret alone on a stdout that is no terminal; `ttx access approve ID` prints the daemon's record of the request, then asks yes or no, on a proof of P71. The request waits in memory on the asker's open connection and is gone when that closes or the daemon restarts. `l`, `r` and `x` only. It is a waiting form of `ttx token issue`, minted by `admin` under the name asked; an issuer's `--may-request` path is as it was. | leaning | 1 | 2026-11-29 | #p60-skeptic |
+| P61 | An approval is a person's when one of three things shows it: an enrolled security key was touched for it (P63), it came from a dashboard sign-in holding the permission of P62, or, with no key enrolled, sudo let it through (P71). Typed at a `ttx shell` shows nothing (P71, reversing the first draft). The record says which. A session's name or id is all that names the target. | leaning | 1 | 2026-11-29 | #p71-prompt |
 | P62 | The dashboard approves and denies requests, revokes, and shows what each key and token may do. It never makes or shows a secret. Approving is a sign-in permission of its own, beside delete and control, and is recorded as P54 has it, with the sign-in named. | leaning | 0 | 2026-11-29 | #p62-dashboard |
 | P63 | A touch in a terminal is a signature by an enrolled OpenSSH security-key key (`ed25519-sk`), asked of the SSH agent, so it works over `ssh -A` with the key plugged in where the person sits. A user enrols several. The terminal prints the request first, and the signature is over that request and no other: its id, holder, sessions, bits and expiry. Enrolled apart from the dashboard's passkeys, which are other credentials on the same device. | leaning | 0 | 2026-11-29 | #p63-touch |
 | P64 | One view and one takeback: `ttx access` lists tokens, keys and waiting requests by holder with bits, sessions, expiry and last use, as text and JSON, matching the dashboard's page; `ttx access revoke HOLDER` revokes all of a holder's at once. | leaning | 0 | 2026-11-29 | #p64-view |
-| P65 | Order: the rename to issuer, with the proof and the issuer on every token's record (P70) and typed at a `ttx shell` as the first proof; asking and approving; the dashboard as a proof; the touch as a proof; the view and takeback. | leaning | 2 | 2026-11-29 | #p70-skeptic |
+| P65 | Order: the rename to issuer, with the proof and the issuer on every token's record (P70), built; sudo's prompt in place of typed at a `ttx shell` for every command that asked it (P71); the touch as a proof; asking and approving; the dashboard as a proof; the view and takeback. | leaning | 3 | 2026-11-29 | #p71-prompt |
 | P67 | ttx has no concept of an agent. No command, flag, help text, message, JSON field or RPC says the word or means it: there are people, and holders of keys and tokens, whatever they are. What is `ttx shell --agent` today (a session with no shell that runs exact commands, one at a time) keeps its behaviour and gets a name that says what it does. Extends P10. | firm | 0 | 2026-11-29 | #p67-no-agents |
 | P68 | What `ttx key` makes is an issuer: a named holder of standing access that touches no session itself and mints its own tokens, each no wider than what it was given. `ttx issuer create|add|extend|revoke|list|show`, `TTX_ISSUER_FILE` and `TTX_ISSUER`. What an issuer does is mint; `issue` stays the person's word in `ttx token issue`. "Key" then means a security key only, enrolled with `ttx passkey add|list|remove`, one list for the dashboard and the terminal. A breaking rename, of the JSON contract too. | leaning | 0 | 2026-11-29 | #p68-issuers |
 | P69 | Every user has an issuer named `admin`, listed first and never made or revoked: it is the user, and may mint a token for any session of theirs with any bits, `w` among them. It has no secret, in a file or anywhere. It mints only on one of P61's proofs. Root is `admin` over every user's sessions. Every other issuer keeps to `l`, `r` and `x`. Records say which issuer minted a token. | leaning | 0 | 2026-11-29 | #p68-issuers |
-| P70 | Every token's record says which issuer minted it (`admin`, root, or a name) and on what proof, each a field of its own; a narrowed token inherits them. One function in the daemon answers "what shows a person is here" for every command that asks, minting or not, and P61's proofs are added there. The daemon's calls stay two, issue and exchange: they share one mint inside already and differ in everything a caller says. An approved request is the asking issuer minting on `admin`'s approval, so the token ends with that issuer and counts against it. Root is recorded as root, not as `admin`. `admin` is not a name an issuer or a token may take. | leaning | 1 | 2026-11-29 | #p70-skeptic |
+| P70 | Every token's record says which issuer minted it (`admin`, root, or a name) and on what proof, each a field of its own; a narrowed token inherits them. One function in the daemon answers "what shows a person is here" for every command that asks, minting or not, and P61's proofs are added there. The daemon's calls stay two, issue and exchange: they share one mint inside already and differ in everything a caller says. An issuer's approved request is that issuer minting on `admin`'s approval, so the token ends with that issuer and counts against it; anyone else's is `admin`'s mint (P60). Root is recorded as root, not as `admin`. `admin` is not a name an issuer or a token may take. | leaning | 1 | 2026-11-29 | #p70-skeptic |
+| P71 | A person is shown by a prompt, never by where a command was typed: a touch of an enrolled security key (P63), or with none enrolled sudo's own prompt, the command then going to the daemon as root. This holds for every command that asked "typed by hand": issuing and revoking tokens, changes to issuers, approving, deleting, removing output, pruning, exporting, preempting a lock, muting, and the owner's `ttx send` with no token. Inside a `ttx shell` is no different from outside. To send without a prompt each time, mint a token once. Decision 57 and the keyboard attestation behind it go. | leaning | 0 | 2026-11-29 | #p71-prompt |
 | P66 | Not designed: how an enrolment is itself shown to be a person's; whether the daemon checks an SSH signature with a crate or by running `ssh-keygen -Y verify`; how the owner hears of a new request; whether a passkey without a PIN may approve; whether P60 settles P9. | exploring | 0 | 2026-11-29 | #p66-open |
 
 ## P59 stories
@@ -940,6 +941,60 @@ Today, read from the code on 2026-11-29 and not run: a token is revoked by
 its id, one at a time; only a key made with `--may-request` may ask; the owner
 finds a request by running `ttx key requests`; the dashboard lists keys,
 tokens and their recent uses and changes nothing but a key's expiry.
+
+## P71 prompt
+
+Chosen by the user (2026-11-29), shown the skeptic's read of P60: "I would
+like to make ttx tokens and issuers seamless and make a ton of sense. If I
+don't have a registered key it should naturally ask for the password to
+interact with the daemon as root". Asked whether the prompt is a fallback
+behind typed at a `ttx shell` or replaces it, they chose "Password replaces
+ttx shell"; asked for which commands, shown that the owner's `ttx send` then
+takes a touch for each line on this host, they chose "Everything".
+
+```sh
+$ export TTX_TOKEN=$(ttx token issue --session testing --bits rx claude)
+[sudo] password for you:        # a touch, where sudo asks for one
+$ ttx send testing "cargo test" # with TTX_TOKEN: no prompt
+```
+
+Read in the code, nothing run: root may already issue for any session
+(`issue_target` in `crates/ttxd/src/server.rs`, recorded as root), and `ttx`
+already reaches the daemon through `sudo ttx __root-relay` for what root
+alone may do (`crates/ttx/src/cli.rs`). Twelve checks in the daemon ask
+`typed_by_hand`; `crates/ttxd/src/keyboard.rs` is 1,712 lines behind them.
+
+What it reverses: P61 set sudo aside as "a touch on this host only, and the
+record says root". What it closes: the alias, startup file and `PATH` ways
+from `x` to a typed command (P70 skeptic), since nothing typed is a proof.
+
+Open, not asked of the user yet:
+
+- Through sudo the record says root, not which user asked. Saying `admin`
+  and "password" takes the relay telling the daemon whose command it was.
+- A user who may not use sudo can do none of these until the touch (P63) is
+  built, so the touch comes next in P65.
+- Where sudo keeps a ticket or asks nothing, no person is shown. True of
+  `sudo ttx token issue` today.
+- Root through the relay reaches every user's sessions; the user's `ttx`
+  must still name only their own.
+- What `ttx shell` is still for once it proves nothing: a managed recording
+  and a session to send to.
+- Not gone past the skeptic.
+
+## P60 skeptic
+
+Revised once, by the skeptic (2026-11-29, read in the code, nothing run).
+The first draft let anyone use the issuers' request path. That path knows
+the asker by its secret, keeps the request in `keys.pb`, and has the issuer
+collect later by exchange (`crates/ttxd/src/keys.rs`): an asker with no
+secret has nothing to collect with, so a kept approval could be taken by any
+process of the user's. Hence memory, the open connection, and nothing minted
+when the asker has gone. The first draft's `approve` decided before printing
+(`decide` in `crates/ttx/src/key.rs`); the person then knows the request only
+from the asker's own words. `w` by request waits for the touch. Bounded for
+each user, minutes not a day, and the session is looked up again at approval.
+How the owner hears of a request is still P66's.
 
 ## P61 proof
 
