@@ -15,7 +15,7 @@ Confidence: exploring | leaning | firm
 | P6 | What `sudo ttx send pts7 KEYS` does once P1 lands: refused with the new spelling named, or kept working for a `ptsN` target for a time. | exploring | 0 | 2026-11-25 | #p6-open |
 | P7 | Where the config file lives and what it may name: `~/.config/ttx/config.toml` with a `[send]` table; whether the default target may be a group as well as a session. The key is kept in a directory of its own, apart from the config, so that a container can be given the one and not the other. | exploring | 1 | 2026-11-25 | #p7-open |
 | P8 | The threat the typed-only key answers is an overeager agent, not one turned against the user. The defence against the second is to run agents in restricted containers with shared mounts, each given its own config or a short-lived token and never the user's key. | leaning | 0 | 2026-11-25 | #p8-threat |
-| P9 | Whether a key and a token stay two things. | exploring | 0 | 2026-11-25 | #p9-open |
+| P9 | A key and a token stay two things, and the key is renamed: a token acts on a session, an issuer mints tokens (P68). | leaning | 1 | 2026-11-29 | #p68-issuers |
 | P10 | How agents are started is not ttx's or ttxd's job, and no launcher is built into either. ttx documents recipes for keeping a key from an agent and giving it its own config or token (podman, docker, bubblewrap, systemd), as a convention for systems that use ttx and ttxd as a resource. | firm | 0 | 2026-11-25 | #p10-recipes |
 | P11 | A destination a command wrote nothing to gets no file of its own: that it was followed to its end and wrote nothing is one record in a file of ends the run holds, so a reader still shows 0 bytes and tells it from "not followed". Small outputs keep their files until the cold format packs them (P15). | leaning | 2 | 2026-11-27 | #p11-eye-test |
 | P12 | One append-only ledger under the data root, written in batches off the capture path, is the record of removals: each with who, when, why, at what level, and the last summary of what was removed (who, when, kind, size, how it ended). Every guard that asks whether a directory is tombstoned asks it, and the indexer forgets by comparing its keys against it. It can be rewritten, since `all` and a private recording must leave it. A live recording's summary is read from its files, not kept twice. | leaning | 2 | 2026-11-27 | #p22-second-pass |
@@ -912,8 +912,11 @@ keys), so it goes past the skeptic before any code.
 | P62 | The dashboard approves and denies requests, revokes, and shows what each key and token may do. It never makes or shows a secret. Approving is a sign-in permission of its own, beside delete and control, and is recorded as P54 has it, with the sign-in named. | leaning | 0 | 2026-11-29 | #p62-dashboard |
 | P63 | A touch in a terminal is a signature by an enrolled OpenSSH security-key key (`ed25519-sk`), asked of the SSH agent, so it works over `ssh -A` with the key plugged in where the person sits. A user enrols several. The terminal prints the request first, and the signature is over that request and no other: its id, holder, sessions, bits and expiry. Enrolled apart from the dashboard's passkeys, which are other credentials on the same device. | leaning | 0 | 2026-11-29 | #p63-touch |
 | P64 | One view and one takeback: `ttx access` lists tokens, keys and waiting requests by holder with bits, sessions, expiry and last use, as text and JSON, matching the dashboard's page; `ttx access revoke HOLDER` revokes all of a holder's at once. | leaning | 0 | 2026-11-29 | #p64-view |
-| P65 | Order: the request flow with dashboard approval first, then the touch in a terminal, then the view and takeback. | leaning | 0 | 2026-11-29 | #p65-order |
+| P65 | Order: the rename to issuer and one mint path that takes a proof (P70), with typed at a `ttx shell` as the first proof; asking and approving; the dashboard as a proof; the touch as a proof; the view and takeback. | leaning | 1 | 2026-11-29 | #p65-order |
 | P67 | ttx has no concept of an agent. No command, flag, help text, message, JSON field or RPC says the word or means it: there are people, and holders of keys and tokens, whatever they are. What is `ttx shell --agent` today (a session with no shell that runs exact commands, one at a time) keeps its behaviour and gets a name that says what it does. Extends P10. | firm | 0 | 2026-11-29 | #p67-no-agents |
+| P68 | What `ttx key` makes is an issuer: a named holder of standing access that touches no session itself and mints its own tokens, each no wider than what it was given. `ttx issuer create|add|extend|revoke|list|show`, `TTX_ISSUER_FILE` and `TTX_ISSUER`. What an issuer does is mint; `issue` stays the person's word in `ttx token issue`. "Key" then means a security key only, enrolled with `ttx passkey add|list|remove`, one list for the dashboard and the terminal. A breaking rename, of the JSON contract too. | leaning | 0 | 2026-11-29 | #p68-issuers |
+| P69 | Every user has an issuer named `admin`, listed first and never made or revoked: it is the user, and may mint a token for any session of theirs with any bits, `w` among them. It has no secret, in a file or anywhere. It mints only on one of P61's proofs. Root is `admin` over every user's sessions. Every other issuer keeps to `l`, `r` and `x`. Records say which issuer minted a token. | leaning | 0 | 2026-11-29 | #p68-issuers |
+| P70 | There is one way a token comes to be: an issuer mints it. `ttx token issue` is `admin` minting for the person at the keyboard; approving a request (P60) is `admin` minting for whoever waits; an issuer's exchange is that issuer minting on its secret. One call in the daemon, taking the issuer, the session, the bits, the time, and what shows the right to mint. `ttx key request` is P60's request, to `admin`. | leaning | 0 | 2026-11-29 | #p68-issuers |
 | P66 | Not designed: how an enrolment is itself shown to be a person's; whether the daemon checks an SSH signature with a crate or by running `ssh-keygen -Y verify`; how the owner hears of a new request; whether a passkey without a PIN may approve; whether P60 settles P9. | exploring | 0 | 2026-11-29 | #p66-open |
 
 ## P59 stories
@@ -955,6 +958,31 @@ A touch shows a person was there, not what they agreed to: a process can start
 an approval and wait for a touch meant for something else. Hence the request
 printed first and the signature bound to it in P63. Logging in over SSH with
 the same key shows presence at login and is not an approval.
+
+## P68 issuers
+
+Chosen by the user (2026-11-29) over `service`, `delegate`, `mint` and
+`permit`: "I like issuer more i think. I think we should just have a default
+issuer and user be admin which is a special key that has the ability to mint
+any token at whatever level", and, asked whether `admin` holds no secret and
+works only on a proof, "yes I think that makes good sense".
+
+```
+admin (you: any session of yours, any bits)
+ |- token  claude  testing  rx  1h     ttx token issue ...
+ `- issuer ci      @prod    rx  90d    ttx issuer create ci ...
+     `- token ci#3 web1     rx  1h     minted by ci, never wider than ci
+```
+
+Why no secret: one that any process of the user's could read would let it
+mint itself `w` on every session, which is what decision 57 is there to stop.
+P3 leaned the same way for the user's own key.
+
+What it changes: handing over and issuing stop being two features. Making an
+issuer, widening one, enrolling a passkey and approving a request are all
+`admin` acting on a proof, so the proof is built once, first, and each of
+P61's three is added behind it. P64's view is the tree above, which `ttx
+issuer list` may be enough to show; `ttx access` is then only the takeback.
 
 ## P67 no agents
 

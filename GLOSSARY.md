@@ -33,3 +33,24 @@ cannot be attributed to individual commands.
 
 A named collection of related commands from any recording or run in one local
 store. A command can belong to more than one such group.
+
+**Token**
+
+A short-lived secret that acts on one session, with some of the bits `l`,
+`r`, `w` and `x`. Every token was minted by an issuer.
+
+**Issuer**
+
+A named holder of standing access to sessions or groups. It acts on no
+session itself: it mints tokens, each no wider than what it was given.
+Not a key.
+
+**Admin**
+
+The issuer every user has without making it: the user. It has no secret, and
+mints only when something shows a person is there.
+
+**Passkey**
+
+A security key a person has enrolled, touched to show that an approval is
+theirs. The only thing called a key.
