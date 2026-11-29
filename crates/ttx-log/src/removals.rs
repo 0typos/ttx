@@ -13,7 +13,8 @@
 //! little-endian, `len` the bytes after the checksum, which covers them. It is appended to
 //! by the daemon alone, never from the capture path, and a batch is one flush. A reader
 //! stops at the first record that is torn or does not check, and a writer cuts that tail
-//! off before it appends; more than a torn record's worth of it is damage inside the file,
+//! off before it appends; a whole record after it, or more than a torn record's worth of it,
+//! is damage inside the file,
 //! which a writer refuses rather than cut. The file may be rewritten whole ([`rewrite`]): a reader holds it
 //! open, so it tells a new file from the old by its inode and reads it afresh.
 //!
@@ -197,8 +198,8 @@ struct Ledger {
     gone: HashSet<String>,
     /// The commands of each run that something was removed from, and where each starts.
     commands: HashMap<String, HashMap<u64, ([u8; 16], u64)>>,
-    /// More follows what was read than one torn record, and it is not an unwritten
-    /// stretch of zeros: a bad record inside the file, with whole ones perhaps after it.
+    /// A whole record follows what was read, or more than one torn record that is not an
+    /// unwritten stretch of zeros: a bad record inside the file.
     damaged: bool,
 }
 

@@ -705,7 +705,8 @@ pub const SWEEP_WITHIN: Duration = Duration::from_millis(50);
 /// directory it names goes, with a line added for one deleted by its tombstone alone.
 ///
 /// For the caller that holds the deleter's lock, off the capture path. How many went;
-/// every directory of the piece is tried, and the first failure is the answer.
+/// every directory of the piece is tried until the time is up, and the first failure is
+/// the answer.
 pub fn sweep(deleted: &[PathBuf], most: usize, within: Duration) -> io::Result<usize> {
     let began = Instant::now();
     let (named, tombstoned): (Vec<&PathBuf>, Vec<&PathBuf>) =

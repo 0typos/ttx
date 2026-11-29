@@ -427,6 +427,12 @@ fn finish_pass(
 }
 
 /// Retry an interrupted privacy scrub even when no recording directories remain.
+/// Whether a run's source names removals (`without`, its `, removed [..]` part) that what
+/// was ingested of it did not: the list is whole and sorted, so one more is another text.
+fn newly_removed(ingested: Option<&str>, without: &str) -> bool {
+    !without.is_empty() && !ingested.is_some_and(|was| was.contains(without))
+}
+
 fn scrub_if_owed(idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
     // Older indexers record the obligation in this file.
     if owed.exists() {
@@ -587,7 +593,7 @@ fn one(
         return Ok(());
     }
     // Once per removal: an open run changes at every command, and a scrub is the whole index.
-    if !without.is_empty() && !ingested.is_some_and(|was| was.contains(&without)) {
+    if newly_removed(ingested.as_deref(), &without) {
         // Its text leaves the index as the run is derived again here, and the database's
         // pages only with a scrub, which no tombstone asks for.
         fs::write(owed, b"")?;
@@ -1142,6 +1148,21 @@ mod tests {
             watch.wait(Duration::from_secs(1)),
             Some(Changed::Some(HashSet::new()))
         );
+    }
+
+    #[test]
+    fn a_scrub_is_owed_once_per_removal_and_not_at_a_runs_other_changes() {
+        let was = "rules 1, output [\"5-0.out:9\"], removed [5], a.seg:10";
+        assert!(newly_removed(None, ", removed [5]"));
+        assert!(
+            !newly_removed(Some(was), ", removed [5]"),
+            "a later command"
+        );
+        assert!(
+            newly_removed(Some(was), ", removed [5, 7]"),
+            "another removal"
+        );
+        assert!(!newly_removed(Some(was), ""), "nothing removed");
     }
 
     #[test]
