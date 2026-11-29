@@ -912,11 +912,11 @@ keys), so it goes past the skeptic before any code.
 | P62 | The dashboard approves and denies requests, revokes, and shows what each key and token may do. It never makes or shows a secret. Approving is a sign-in permission of its own, beside delete and control, and is recorded as P54 has it, with the sign-in named. | leaning | 0 | 2026-11-29 | #p62-dashboard |
 | P63 | A touch in a terminal is a signature by an enrolled OpenSSH security-key key (`ed25519-sk`), asked of the SSH agent, so it works over `ssh -A` with the key plugged in where the person sits. A user enrols several. The terminal prints the request first, and the signature is over that request and no other: its id, holder, sessions, bits and expiry. Enrolled apart from the dashboard's passkeys, which are other credentials on the same device. | leaning | 0 | 2026-11-29 | #p63-touch |
 | P64 | One view and one takeback: `ttx access` lists tokens, keys and waiting requests by holder with bits, sessions, expiry and last use, as text and JSON, matching the dashboard's page; `ttx access revoke HOLDER` revokes all of a holder's at once. | leaning | 0 | 2026-11-29 | #p64-view |
-| P65 | Order: the rename to issuer and one mint path that takes a proof (P70), with typed at a `ttx shell` as the first proof; asking and approving; the dashboard as a proof; the touch as a proof; the view and takeback. | leaning | 1 | 2026-11-29 | #p65-order |
+| P65 | Order: the rename to issuer, with the proof and the issuer on every token's record (P70) and typed at a `ttx shell` as the first proof; asking and approving; the dashboard as a proof; the touch as a proof; the view and takeback. | leaning | 2 | 2026-11-29 | #p70-skeptic |
 | P67 | ttx has no concept of an agent. No command, flag, help text, message, JSON field or RPC says the word or means it: there are people, and holders of keys and tokens, whatever they are. What is `ttx shell --agent` today (a session with no shell that runs exact commands, one at a time) keeps its behaviour and gets a name that says what it does. Extends P10. | firm | 0 | 2026-11-29 | #p67-no-agents |
 | P68 | What `ttx key` makes is an issuer: a named holder of standing access that touches no session itself and mints its own tokens, each no wider than what it was given. `ttx issuer create|add|extend|revoke|list|show`, `TTX_ISSUER_FILE` and `TTX_ISSUER`. What an issuer does is mint; `issue` stays the person's word in `ttx token issue`. "Key" then means a security key only, enrolled with `ttx passkey add|list|remove`, one list for the dashboard and the terminal. A breaking rename, of the JSON contract too. | leaning | 0 | 2026-11-29 | #p68-issuers |
 | P69 | Every user has an issuer named `admin`, listed first and never made or revoked: it is the user, and may mint a token for any session of theirs with any bits, `w` among them. It has no secret, in a file or anywhere. It mints only on one of P61's proofs. Root is `admin` over every user's sessions. Every other issuer keeps to `l`, `r` and `x`. Records say which issuer minted a token. | leaning | 0 | 2026-11-29 | #p68-issuers |
-| P70 | There is one way a token comes to be: an issuer mints it. `ttx token issue` is `admin` minting for the person at the keyboard; approving a request (P60) is `admin` minting for whoever waits; an issuer's exchange is that issuer minting on its secret. One call in the daemon, taking the issuer, the session, the bits, the time, and what shows the right to mint. `ttx key request` is P60's request, to `admin`. | leaning | 0 | 2026-11-29 | #p68-issuers |
+| P70 | Every token's record says which issuer minted it (`admin`, root, or a name) and on what proof, each a field of its own; a narrowed token inherits them. One function in the daemon answers "what shows a person is here" for every command that asks, minting or not, and P61's proofs are added there. The daemon's calls stay two, issue and exchange: they share one mint inside already and differ in everything a caller says. An approved request is the asking issuer minting on `admin`'s approval, so the token ends with that issuer and counts against it. Root is recorded as root, not as `admin`. `admin` is not a name an issuer or a token may take. | leaning | 1 | 2026-11-29 | #p70-skeptic |
 | P66 | Not designed: how an enrolment is itself shown to be a person's; whether the daemon checks an SSH signature with a crate or by running `ssh-keygen -Y verify`; how the owner hears of a new request; whether a passkey without a PIN may approve; whether P60 settles P9. | exploring | 0 | 2026-11-29 | #p66-open |
 
 ## P59 stories
@@ -983,6 +983,34 @@ issuer, widening one, enrolling a passkey and approving a request are all
 `admin` acting on a proof, so the proof is built once, first, and each of
 P61's three is added behind it. P64's view is the tree above, which `ttx
 issuer list` may be enough to show; `ttx access` is then only the takeback.
+
+## P70 skeptic
+
+Revised once, by the skeptic (2026-11-29, read in the code, nothing run).
+The first draft made one call of issue and exchange. They are disjoint:
+issue names a proxy and takes up to a day, 64 to a user; exchange finds a
+session, lasts an hour, gives back the token it gave before, uses up an
+approval, and ties the token to its key (8 to a key, ended with it). And the
+proof is not the mint: export, delete, preempt, mute and changes to a key ask
+"typed by hand" too. So the proof is one function and a recorded field, and
+the calls stay.
+
+Also from that read, each to be settled in step 1:
+
+- `Grant.issuer` is already a field: free text that mixes who and how ("uid
+  N on ptsM", "root", "key NAME"), in `ttx.token.list/1` and on the
+  dashboard. It becomes the structured issuer and the proof, and the
+  contract's version goes up.
+- Recordings and the index hold the principal `uid/key:NAME`: a new spelling
+  splits history unless the old one is still read.
+- A client that no longer reads `TTX_KEY_FILE` would send as the owner
+  without saying so. The old names are refused aloud, not ignored, and `ttx
+  shell` takes all four names out of what it starts.
+- "admin" already means root with a capability in `crates/ttx/src/detach.rs`.
+- Not run, and older than this design: a holder of `x` on a session can
+  define an alias there, and the person's next typed line then attests what
+  the alias runs. With `admin` able to mint `w`, that is a way from `x` to
+  `w`. To be tried, and closed before a second proof is added.
 
 ## P67 no agents
 
