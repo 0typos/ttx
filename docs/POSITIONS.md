@@ -980,7 +980,45 @@ Open, not asked of the user yet:
   must still name only their own.
 - What `ttx shell` is still for once it proves nothing: a managed recording
   and a session to send to.
-- Not gone past the skeptic.
+- Gone past the skeptic: see below.
+
+## P71 skeptic
+
+Read by the skeptic (2026-11-29, in the code, nothing run). The position
+stands; the first step as first planned (send these commands through the
+relay, and have the daemon take root alone) does not:
+
+- The relay is a pump of bytes (`crates/ttx/src/relay.rs`): the daemon sees
+  uid 0 and no asker. Root's branch at most of these checks means every
+  user, not the owner: a prune by age prunes everyone's, history is
+  `HistoryScope::All`, delete and export skip the owner, issuing drops the
+  uid and `ttx` checks on its target, an issuer needs `--uid`, and every
+  record says uid 0. So the one function of P70 gives back who is acting
+  and on what proof: for a pinned root caller that is the configured `ttx`
+  run as `__root-relay`, the asking user is the one sudo names, and the
+  user's own branch runs. The record then says `admin` and sudo, which
+  settles the first open item above.
+- The checks are ten in the text and about twenty calls: history with no
+  token (search, commands, their watches) asks too, so under P71 a search
+  of your own history prompts. Not yet put to the user.
+- The proof is as strong as the host's sudo: where it keeps a ticket or
+  asks nothing, a program on the same terminal passes with no person, which
+  typed by hand refused. `ttx status` says so when `sudo -n true` passes.
+- A send with no token issues and revokes, each its own sudo: two prompts.
+  The relay is chosen for each call, and revoking your own token needs no
+  proof.
+- The relay is off under `TTX_SOCKET`, which every test sets, and
+  `root-smoke` types its tokens in tmux: both change with this.
+- A new `ttx` against an older daemon would get root's reach: it relays
+  only once the daemon says it knows the asker.
+- Stays: `keyboard::exe_id` (the caller's program), `ctty_of` and the
+  proxy's attestation for `ttx private`, pause and untrack. Not traced:
+  whether those read the sticky taint.
+
+Order within the step: the daemon takes typed by hand or the relay with its
+asker, and runs the user's branch for both; the client relays; `root-smoke`
+passes on the new way; typed by hand becomes a refusal; `keyboard.rs` goes
+after.
 
 ## P60 skeptic
 
