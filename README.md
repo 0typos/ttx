@@ -217,6 +217,7 @@ between the beta and that.
 | Lossless managed shells, detach and attach | ✅ Done | `ttx shell`, `ttx exec`, `ttx private` |
 | Commands started without a terminal | ✅ Done | Level `pipes`, with what they write |
 | Store, retention per kind, delete and prune | ✅ Done | Raw segments are not compressed yet |
+| Ledger of removals, keep and remove marks, removing one run command's output | ✅ Done | A deleted recording keeps no directory; [positions](docs/POSITIONS.md) P11 to P21 |
 | Search, derived commands, corrections | ✅ Done | With provenance on every derived field |
 | Replay and asciicast export | ✅ Done | A whole recording, a range, or one command |
 | Agent access: tokens, locks, service keys, groups | ✅ Done | |
@@ -228,6 +229,12 @@ between the beta and that.
 | 3. Install, upgrade, rollback and uninstall tooling | 📋 Planned | `just deploy` covers one host today |
 | 4. Dashboard with large histories | 📋 Planned | Pagination, slow or unavailable components |
 | Compressed cold storage and delta history | 📋 Planned | [Design](docs/storage-design.md) |
+| Removing a command inside a terminal recording; the `input`, `command` and `all` levels | 📋 Planned | After compressed cold storage |
+| Reviewing recordings: suggestions, keep and remove decisions | 🚧 In progress | Designed, not built |
+| Archives, restoring to view, a daemon that serves a store without capturing | 🚧 In progress | `ttxd --view` is built, not merged |
+| Filtering commands by whether they wrote anything | ⬜ Not started | Sessions only today, with `output:0` |
+| What metadata outlives content, planned clean-up, re-compaction commands | ⬜ Not started | |
+| Shell history search with hints from what was recorded | ⬜ Not started | |
 | Packages and prebuilt binaries | ⬜ Not started | Build from source today |
 | Fleet view across hosts | ⬜ Not started | After 1.0 |
 | Encryption at rest, signed tokens | ⬜ Not started | After 1.0 |
