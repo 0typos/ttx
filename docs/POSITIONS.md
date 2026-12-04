@@ -919,6 +919,10 @@ keys), so it goes past the skeptic before any code.
 | P70 | Every token's record says which issuer minted it (`admin`, root, or a name) and on what proof, each a field of its own; a narrowed token inherits them. One function in the daemon answers "what shows a person is here" for every command that asks, minting or not, and P61's proofs are added there. The daemon's calls stay two, issue and exchange: they share one mint inside already and differ in everything a caller says. An issuer's approved request is that issuer minting on `admin`'s approval, so the token ends with that issuer and counts against it; anyone else's is `admin`'s mint (P60). Root is recorded as root, not as `admin`. `admin` is not a name an issuer or a token may take. | leaning | 1 | 2026-11-29 | #p70-skeptic |
 | P71 | A person is shown by a prompt, never by where a command was typed: a touch of an enrolled security key (P63), or with none enrolled sudo's own prompt, the command then going to the daemon as root. This holds for every command that asked "typed by hand": issuing and revoking tokens, changes to issuers, approving, deleting, removing output, pruning, exporting, preempting a lock, muting, and the owner's `ttx send` with no token. Inside a `ttx shell` is no different from outside. To send without a prompt each time, mint a token once. Decision 57 and the keyboard attestation behind it go. | leaning | 0 | 2026-11-29 | #p71-prompt |
 | P66 | Not designed: how an enrolment is itself shown to be a person's; whether the daemon checks an SSH signature with a crate or by running `ssh-keygen -Y verify`; how the owner hears of a new request; whether a passkey without a PIN may approve; whether P60 settles P9. | exploring | 0 | 2026-11-29 | #p66-open |
+| P72 | What a command wrote is a loose file only while its command can still write to it. Once it has ended (an end or cut record, or a day abandoned) it is moved into a pack off the capture path and its file is taken away, so the loose files are those of running commands and of the last hour. Readers ask one function, by run, command and destination, and do not know which of the two holds it. Revises P15 (not tied to storage step 1) and answers P17's open question for outputs. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
+| P73 | The pack: open between A, one SQLite file per user per hour, written whole, then only read, a row per destination holding its records as the loose file had them; and B, one append-only `outputs` file per run in the loose file's own record format with the command and destination on each record. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
+| P74 | Expiry of kept output takes whole packs, oldest first, and leaves one marker for the pack, never one per output. A loose file is not expired; it is packed first. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
+| P75 | The indexer's word for a run's outputs is what they are (command, destination, bytes), not which files hold them, so packing changes nothing it has indexed. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
 
 ## P59 stories
 
@@ -1179,3 +1183,184 @@ Read from the code, not run; each to be checked and fixed with this work:
 - `ttx key requests` has no JSON.
 - `--follow` on a group does not take in a plain session added to it later.
 - After an upgrade a running session no longer counts as typed by hand.
+
+## P72 to P75 output packs
+
+The user, 2026-12-03 and 04: commands took minutes to reach the dashboard;
+"shouldn't this data live inside the database instead of individual files
+at a certain point in time? ... We should reap the files at some point";
+open to a second database file, to one file an hour rather than a day, and
+to "temp files being written too until they are done being written ... and
+on a regular basis getting them into sql tables/rows"; asked for the whole
+setup designed and the alternatives considered.
+
+Measured 2026-12-04 on the live store, five days after its wipe (`find`,
+names and sizes only), under `runs/`:
+
+| kind | files | apparent | allocated |
+|---|---|---|---|
+| `<cid>-<slot>.out` | 3,475,104 | 973 MiB | 14.5 GiB |
+| `ends` | 7,091 | 225 MiB | 243 MiB |
+| run segments | 5,660 | 2.05 GiB | 2.07 GiB |
+| `launcher`, `closed`, `.idx`, segment markers | 22,275 | 1 MiB | 61 MiB |
+
+7,427 runs, all but five of uid 1000, every one closed but the open few; at
+most 1,043 files in a run. 92% of the output files are 256 bytes or less
+(1,192,150 of 64 or less, which is 16 bytes of output or fewer after the two
+headers); 370 are over 64 KiB. About 29,000 are made an hour, 57,721 in the
+busiest. No output has expired yet: the apparent size is just under the
+default 1 GiB cap, and from there each expiry leaves a marker file in the
+file's place (`expire_output`), so the count would never fall. btrfs has no
+inode limit; ext4 and xfs do. The cost here is fifteen times the bytes in
+allocation, and every walk: the indexer listed all of them each pass (nine
+seconds; 7981811 stops that for settled recordings), retention lists each
+user's each minute and reads whole files to find an end record.
+
+Spiked 2026-12-04 (Python's sqlite3, 30,000 rows drawn to the measured
+sizes, 8.1 MB of records): written whole in 0.17 s to a 12.6 MB file with no
+journal, where the same as loose files took 0.80 s and 120 MB allocated;
+5,000 reads by key in 26 ms and a scan of every row in 11 ms through
+`mode=ro&immutable=1` on a file of mode 0444, with no side file made; one
+row deleted with `secure_delete` in 14 ms, its bytes gone from the file.
+
+### What stays as it is
+
+The loose file and its writer (`crates/ttxd/src/piped.rs`): head as it
+arrives, tail held, the read-back that truncates and rewrites at the end, a
+rule's `forget`. None of it can be done into a shared file as bytes arrive
+(P22's read of P11), and none of it needs to be: it all happens before the
+end record. The removals ledger is still read first. The text log still
+outlives the bytes.
+
+### The two packs
+
+A, an hour's pack in SQLite:
+
+```text
+runs/1000/packs/2026-12-04T03.sqlite      written whole, synced, renamed in
+runs/1000/packs/2026-12-01T17.expired     what retention left of one
+
+create table output(
+  run blob, cid integer, slot integer,    -- the key readers ask by
+  seen integer, ended_ns integer, kind integer,
+  records blob,                           -- the loose file's bytes, as they were
+  primary key (run, cid, slot)) without rowid;
+```
+
+A reader holds the run's id, which is a time: it opens the packs from that
+hour to two days on (a run is sealed within a day and waits a day for its
+outputs) and asks each by key; the first index column is the run, so a pack
+that has none of it answers in one probe. Removing a command's output, or a
+run, writes the pack again without those rows and renames it in, so a pack
+on disk never changes under a reader.
+
+B, a run's own pack:
+
+```text
+runs/1000/<run>/outputs                   appended as each output ends
+runs/1000/<run>/outputs.at                (cid, slot) -> offset, rebuilt by a scan
+
+record: ts_unix_ns u64 | offset u64 | len u32 | kind u8 | slot u8 | 0 0 | cid u64 | len bytes
+```
+
+A reader asks the run's directory, as now. Removing a command's output
+writes the run's file again without it; removing the run removes the
+directory, as now.
+
+| | A, hourly SQLite | B, per-run file |
+|---|---|---|
+| files for these five days | 120 | 7,427 more, one a run |
+| files a year at this rate | 8,760 | 540,000 |
+| new code | a schema, the packer, the probe by hour | a record format, its index, the packer |
+| a run deleted (71,352 of 95,000 directories were tombstones on 2026-11-27) | each pack it reached written again: up to 48, 0.2 s each by the spike | the directory goes |
+| one command's output removed | one pack written again | one run's file written again |
+| expiry | the oldest pack goes, whole | the oldest run's file goes, whole |
+| the indexer hears of it | a file made in `packs/` | a write in the run's directory, as now |
+| an archive of chosen runs (P55) | rows copied out into a pack of the archive's own | the directories, as P55 has it |
+| SQLite in the root daemon | yes, over files only it writes | no |
+| what else it could hold later | `ends` (225 MiB of 32-byte lines), a run's `launcher` and close, so a run's directory holds its segments alone | nothing more |
+| damage to one file | an hour of one user's outputs | one run's |
+
+### Others looked at
+
+- One live database the daemon writes as bytes arrive: the capture path
+  takes a transaction every 50 ms, the sandboxed readers need its side files
+  writable, damage reaches everything, and space comes back only by a
+  vacuum. The user's "temp files until they are done" is what sets it aside.
+- A day's pack: at 29,000 rows and 8 MB an hour a day is 200 MB and
+  700,000 rows; a removal writes all of it again, and expiry under a 1 GiB
+  cap would take a fifth of what is kept at once. An hour costs 24 files a
+  day and nothing else.
+- Output inline in the run's segment: rejected in decision 33, and command
+  ids and assertions are offsets into it.
+- The cold format of storage step 1 with decision 46's catalogue: the end
+  state, and far more to build. Either pack can hold its rows compressed
+  later; A's index does part of what the catalogue is for.
+- Leaving the files and reaping harder: the count is the cost, and expiry
+  as built replaces each file with another.
+
+### Not settled
+
+- Which of A and B (P73).
+- Under A, whether a removal writes the pack again (always safe, 0.2 s a
+  pack) or deletes in place (14 ms, and then readers may not open it
+  `immutable`; whether a read-only reader on a read-only mount can then
+  open it at all is not spiked).
+- What says "expired" from "never kept" once the per-output markers go: the
+  pack's marker covers an hour, not a destination.
+- Whether `ends` moves into the pack. It is one file a run, so not a count,
+  but it is a quarter of the outputs' bytes.
+- Who packs: the daemon's retention thread is assumed (it already walks
+  these each minute, off the capture path, under the deleter's lock).
+- The 3.47 million files there now: packed by the same pass, at a rate that
+  does not starve it; how long that takes is not measured.
+- A run's directory still holds five files and stays after its raw
+  expires: 2.7 million files a year at this rate, which neither pack
+  touches.
+
+### The skeptic's read, 2026-12-04
+
+Nothing run; from the code. Wrong in the draft above, for either pack:
+
+- "It all happens before the end record" is false for a rule's `forget`
+  (`runs.rs:317`): a held program's later exec drops the output of the
+  chain's first id, which ended at its own exec, perhaps hours before, on
+  the capture thread and outside the deleter's lock. A packed output must be
+  droppable the same way, by a note read first as the ledger is.
+- A second expiry path was missed: every output file is a candidate under
+  the pipes kind's cap and maximum age (`retention.rs:666`), and counts
+  toward that kind. Packed out of the run's directory, output would stop
+  counting and stop ageing out.
+- A marker for a whole pack cannot say expired from never kept, and
+  `remove_output` refuses on exactly that (`delete.rs:159`): expiry must
+  keep each output's key and size and drop its bytes.
+- Two listers do not go through the one function: `indexed_as_is` and
+  `held` (`server.rs:4119`, `:4145`), which feed pruning's size and age
+  filters. A run whose outputs were packed would read as small and old, and
+  be pruned.
+- The packer must leave out what the ledger names, or it carries a removal
+  cut short by a crash into the pack.
+- Read order is loose, then pack; neither format has the checksum the
+  storage design asks for; who packs decides the locking and is not a
+  detail.
+
+Against A as drafted: the hour of packing bounds nothing (ages are counted
+awake, an output without an end waits a further day, the files there now
+would be packed days late), so the pack is named for the hour in the run's
+id, and is then written again as outputs trail in; a run's deletion writes
+packs again under the lock every deletion takes, and a crash between the
+ledger's line and that leaves bytes no sweep finds; `runs/<uid>/packs` would
+be taken for a run; a 1 GiB cap counted in pack bytes keeps a third less.
+
+The 14.5 GiB "allocated" is likely `stat` rounding each inline file up to a
+block on btrfs; the true cost is metadata and the walks. Not measured.
+
+A third shape, which the skeptic prefers, C: no packer. At a command's end
+the capture thread appends a small output to the run's own file, as it
+already appends "wrote nothing" to `ends`, and removes by writing zeroes in
+place; the few large ones (370 over 64 KiB of 3.47 million) stay loose.
+Deletion, recovery, archives and the indexer's watch stay as they are, and
+the files there now go by expiry within days. What would turn it to A: real
+metadata use near the 14 GiB, a filesystem with an inode limit as the
+target, or a decision to empty run directories into a database soon, which
+only A can do.
