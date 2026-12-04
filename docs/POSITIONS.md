@@ -920,8 +920,8 @@ keys), so it goes past the skeptic before any code.
 | P71 | A person is shown by a prompt, never by where a command was typed: a touch of an enrolled security key (P63), or with none enrolled sudo's own prompt, the command then going to the daemon as root. This holds for every command that asked "typed by hand": issuing and revoking tokens, changes to issuers, approving, deleting, removing output, pruning, exporting, preempting a lock, muting, and the owner's `ttx send` with no token. Inside a `ttx shell` is no different from outside. To send without a prompt each time, mint a token once. Decision 57 and the keyboard attestation behind it go. | leaning | 0 | 2026-11-29 | #p71-prompt |
 | P66 | Not designed: how an enrolment is itself shown to be a person's; whether the daemon checks an SSH signature with a crate or by running `ssh-keygen -Y verify`; how the owner hears of a new request; whether a passkey without a PIN may approve; whether P60 settles P9. | exploring | 0 | 2026-11-29 | #p66-open |
 | P72 | What a command wrote is a loose file only while its command can still write to it. Once it has ended (an end or cut record, or a day abandoned) it is moved into a pack off the capture path and its file is taken away, so the loose files are those of running commands and of the last hour. Readers ask one function, by run, command and destination, and do not know which of the two holds it. Revises P15 (not tied to storage step 1) and answers P17's open question for outputs. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
-| P73 | The pack: open between A, one SQLite file per user per hour, written whole, then only read, a row per destination holding its records as the loose file had them; and B, one append-only `outputs` file per run in the loose file's own record format with the command and destination on each record. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
-| P74 | Expiry of kept output takes whole packs, oldest first, and leaves one marker for the pack, never one per output. A loose file is not expired; it is packed first. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
+| P73 | The pack is one SQLite file per user per hour, `packs/<uid>/<hour>.sqlite`, the hour being that of the run's id, so a run's outputs are in one known pack however late they end. The daemon alone writes it, in place, a transaction at a time with a rollback journal; readers open it read-only. A row is a destination: run, command, slot, what was seen, when and how it ended, its records as the loose file had them, and their checksum. The user's choice (2026-12-04, over a file per run and over no packer at all). | leaning | 1 | 2026-12-04 | #p72-to-p75-output-packs |
+| P74 | Expiry of packed output takes the oldest packs first and drops a row's bytes, never the row: its key, size and end stay, so "expired" still reads apart from "never kept", and no marker file is made. A loose file is not expired; it is packed first. Kept output counts as its records' bytes, in a pack or not, toward the user's cap and the pipes kind's cap and age. | leaning | 1 | 2026-12-04 | #p72-to-p75-output-packs |
 | P75 | The indexer's word for a run's outputs is what they are (command, destination, bytes), not which files hold them, so packing changes nothing it has indexed. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
 
 ## P59 stories
@@ -1364,3 +1364,52 @@ the files there now go by expiry within days. What would turn it to A: real
 metadata use near the 14 GiB, a filesystem with an inode limit as the
 target, or a decision to empty run directories into a database soon, which
 only A can do.
+
+### A, as it is to be built
+
+The user, 2026-12-04, shown A, B and C with the skeptic's read: chose C, then
+"Actually no - I want A".
+
+Spiked the same day (Python's sqlite3; the reader in a mount namespace with
+the pack's directory bound read-only): with `journal_mode=delete` a
+read-only reader reads while the writer holds the file open, while it is
+mid-transaction (it sees the last commit) and after; it makes no side file.
+After a writer killed mid-transaction the reader is refused ("attempt to
+write a readonly database") until a writer opens the file once, which rolls
+the journal back. So the daemon opens every pack that has a journal at
+start, and a reader that is refused says so and does not read as "none".
+
+What the skeptic's read changes:
+
+- The pack is named for the hour in the run's id (P73): one probe to read,
+  one pack to write for a run's deletion, no window to search.
+- It lies in `packs/<uid>/`, beside `runs/`, never inside it.
+- Removal is a delete in place with `secure_delete`, one transaction a
+  pack, under the deleter's lock, after the ledger's line as now. At start,
+  and after each ledger line it reads, the daemon deletes from the packs
+  what the ledger names: that is the recovery for a crash between the two,
+  and it costs nothing when there is nothing to do.
+- A rule's `forget` of an output that may be packed writes the ledger's
+  line (readers obey it at once) and leaves the row to that same pass.
+- The packer leaves out what the ledger names, checks it again after it
+  has written, and takes the loose file away only after its row is synced.
+  Loose is read before pack, so both being there is harmless.
+- `indexed_as_is`, `held`, retention's two paths and the indexer's source
+  ask one function for a run's outputs (command, slot, bytes, when ended,
+  expired or not), which reads the loose files and the pack. The source's
+  spelling of each stays `<cid>-<slot>.out:<bytes>`, so packing re-derives
+  nothing (P75).
+- The packer runs on the retention thread, under the deleter's lock, a
+  bounded piece each minute; the files there now go by the same pass.
+
+Order, each shippable alone: (1) the pack's format, the one function, and
+every reader through it, with no packer, so nothing changes on disk; (2)
+removal, `forget` and the pass that brings packs level with the ledger; (3)
+retention counting and expiring packed output; (4) the packer, and with it
+the 3.47 million files. Nothing is packed before (2) and (3) are in.
+
+Not settled: the page size (the first spike's pack was 1.55 times its
+records; the cap counts records, so this is disk, not policy); whether
+`ends`, `launcher` and `closed` follow into the pack, which is what would
+empty the run directories; an archive of chosen runs (P55) copies rows out;
+how long the first pass over the files there takes.
