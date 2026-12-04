@@ -98,19 +98,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // What the file says already, so a restart that changed nothing wakes nobody.
     let head_path = index.join("commands-head");
     let mut head = fs::read_to_string(&head_path).ok();
-    // Root's word that the watch may have missed something: SIGUSR1 has every recording's
-    // files listed again, whatever was settled. Nothing else does while the watch holds, so
-    // a write whose event was lost waits for this, or for its directory to change.
-    let doubt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGUSR1, std::sync::Arc::clone(&doubt))
-        .context("SIGUSR1")?;
     loop {
         let started = Instant::now();
-        if doubt.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("ttx indexd: SIGUSR1: listing every recording again");
-            settled.clear();
-            dirty = None;
-        }
         if dirty.is_none() {
             full = started;
         }
@@ -265,6 +254,8 @@ impl Watch {
         // The daemon rewrites its own journals in the store root every second,
         // so only segments are watched for writes.
         let mask = match kind {
+            // A recording's own stamp moved (the daemon, at `ttx index recheck`) is reported
+            // as a write to it too.
             Kind::Recording | Kind::Host => shape | libc::IN_MODIFY,
             Kind::Top | Kind::Parent => shape,
         };
@@ -1186,6 +1177,30 @@ mod tests {
             None,
             "a pass must not bring on the next"
         );
+    }
+
+    #[test]
+    fn the_daemons_two_askings_reach_a_waiting_indexer() {
+        // As `ttx index recheck` has ttxd do them (`recheck_one`, `recheck_all`).
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = data.path().join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&run).expect("run");
+        let mut watch = Watch::new().expect("inotify");
+        assert!(watch.cover(data.path()));
+        assert_eq!(watch.wait(Duration::ZERO), None);
+        // One recording: its directory's stamp moved, and nothing in it touched.
+        fs::File::open(&run)
+            .and_then(|dir| dir.set_modified(std::time::SystemTime::now()))
+            .expect("stamp");
+        assert_eq!(
+            watch.wait(Duration::from_secs(5)),
+            Some(Changed::Some(HashSet::from([run.clone()])))
+        );
+        // Every recording: a file made in the store's own directory, and taken away.
+        let asked = data.path().join("recheck");
+        fs::write(&asked, b"").expect("made");
+        fs::remove_file(&asked).expect("taken");
+        assert_eq!(watch.wait(Duration::from_secs(5)), Some(Changed::All));
     }
 
     #[test]

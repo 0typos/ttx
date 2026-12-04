@@ -351,6 +351,25 @@ pub fn marks() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Ask the daemon to have its indexer list `recording` again; every recording, with none.
+pub fn recheck(recording: Option<String>) -> anyhow::Result<()> {
+    let recording = recording.unwrap_or_default();
+    let named = recording.clone();
+    daemon_call(None, async move |mut client| {
+        Ok(client
+            .recheck_index(ttx_api::v1::RecheckIndexRequest { recording })
+            .await
+            .map(|_| ()))
+    })?
+    .map_err(crate::json::status)?;
+    if named.is_empty() {
+        println!("the indexer lists every recording again: allow one slow pass");
+    } else {
+        println!("the indexer lists {} again", clean(&named));
+    }
+    Ok(())
+}
+
 /// Ask the daemon to label a recording.
 fn set_label(
     deadline: Option<Duration>,

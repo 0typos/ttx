@@ -350,6 +350,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 reason,
             } => ingest::assert(db, &verb, &id, &reason),
             Index::Assertions { db } => ingest::assertions(db),
+            Index::Recheck { recording, .. } => client::recheck(recording),
             Index::Watch { recording, after } => watch::run(recording, after),
         },
         Command::Dashboard { command } => match command {

@@ -108,6 +108,9 @@ service Ttxd {
   // any; an owner names their own from their keyboard; a `ttx shell` names
   // its own recording once, at launch.
   rpc SetLabel(SetLabelRequest) returns (SetLabelReply);
+  // Have the indexer read a recording's files again, or with none named every recording's
+  // (root): for text that was recorded and is not found. The owner, shown to be there, or root.
+  rpc RecheckIndex(RecheckIndexRequest) returns (RecheckIndexReply);
   // Mark a recording, or one of its commands, to keep or to remove, at a level; or with
   // an empty verb take its mark away. A mark is a note and no more: it removes nothing,
   // hides nothing and changes no access. Root marks any; an owner marks their own from
@@ -663,6 +666,13 @@ message SetLabelRequest {
 }
 
 message SetLabelReply {}
+
+message RecheckIndexRequest {
+  // An observed id, owned/<uid>/<id> or runs/<uid>/<id>. Empty: every recording, root only.
+  string recording = 1;
+}
+
+message RecheckIndexReply {}
 
 message RemoveOutputRequest {
   // The run: runs/<uid>/<id>.

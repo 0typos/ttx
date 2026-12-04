@@ -726,6 +726,20 @@ pub enum Index {
         #[arg(long, value_name = "PATH")]
         db: Option<PathBuf>,
     },
+    /// Have the store's indexer list a recording's files again and index what it had
+    /// missed: yours on sudo's prompt, or as root; --all is root's.
+    Recheck {
+        /// The recording, by its key as `ttx search --store` prints it.
+        #[arg(
+            required_unless_present = "all",
+            conflicts_with = "all",
+            value_parser = clap::builder::NonEmptyStringValueParser::new()
+        )]
+        recording: Option<String>,
+        /// Root: every recording in the store, in one slow pass.
+        #[arg(long)]
+        all: bool,
+    },
     /// Follow command history changes as newline-delimited JSON.
     Watch {
         /// Only this recording's commands.

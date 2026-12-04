@@ -21,8 +21,8 @@ file has the details.
 | Needs | RPCs |
 |---|---|
 | Any caller (the answer is scoped to the caller's uid) | `ListTerminals`, `ListRuns`, `SetTracking` (a terminal the caller owns), `ListGrants`, `ListKeys`, `ListKeyRequests`, `ListAccessRequests`, `RequestAccess` (a session of the caller's own), `ListSessionGroups`, `ListRules`, `SetLevel` (reading), `Mute` (listing the caller's own mutes), `WatchHealth` |
-| Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `Mute` (a program), and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
-| A person shown, or root | `IssueGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `DecideAccessRequest`, `AddSessionGroup` |
+| Root | `GetStorage`, `SetRetention`, `SendInput`, `WatchObservedLive`, `SetLevel` (setting), `RecheckIndex` (every recording), `Mute` (a program), and the `recording_id` and `resolve_managed` selectors of `ListTerminals` |
+| A person shown, or root | `IssueGrant`, `PreemptLock` (by pid), `DeleteRecording`, `PruneRecordings`, `Mute` (a process), `SetLabel`, `RecheckIndex` (one recording), `SearchStore`, and `ListStoreCommands`, `WatchCommands`, `ExportStore` and `ExportCommand` without a token; `CreateKey`, `AddToKey`, `ExtendKey`, `RevokeKey`, `DecideKeyRequest`, `DecideAccessRequest`, `AddSessionGroup` |
 | A token (`TTX_TOKEN`) with a bit | `SearchGrantedStore` (`r`), `ListStoreCommands`, `WatchCommands`, `ExportStore`, `ExportCommand` with a token (`r`), `WatchLive` (`l`), `AcquireLock`, `ReleaseLock` (`x` or `w`), `AttenuateGrant`, `WhoHolds`, `PreemptLock` (by token), `CheckGrant` (a proxy checking a holder's bit) |
 | An issuer's holder (the issuer's holder uid) | `ExchangeKey`, `RelaySubmit`, `RequestKeyAccess` |
 | Internal (a `ttx` proxy or the daemon's own children) | `QueueOwnedSpool`, `CommitPrivateSegment`, `FinishPrivateRecording`, and `SetLabel` from a `ttx shell` at launch |

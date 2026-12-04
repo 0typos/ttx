@@ -325,10 +325,14 @@ features.
 
 The indexer reads a run or owned recording again only when the kernel reports
 a change to it. If text you know was recorded is missing from search, have it
-list every recording again (one slow pass on a large store):
+list that recording's files again, by its key as `ttx search --store` prints
+it, or as root every recording's (one slow pass on a large store). It indexes
+what it finds changed; a recording whose files are as it last saw them stays
+as it is:
 
 ```sh
-sudo pkill -USR1 -f '^/[^ ]*ttx __indexd '
+ttx index recheck runs/1000/01a23c67-6d29-7a53-8c8b-4c83aed06984
+sudo ttx index recheck --all
 ```
 
 Replace `ttx` and `ttxd` together. A newer `ttx` against an older daemon

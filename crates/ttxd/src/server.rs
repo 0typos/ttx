@@ -35,9 +35,10 @@ use ttx_api::v1::{
     ListGrantsRequest, ListMarksReply, ListMarksRequest, ListStoreCommandsReply,
     ListStoreCommandsRequest, ListTerminalsReply, ListTerminalsRequest, LiveOutput, LockReply,
     MuteReply, MuteRequest, PreemptLockRequest, QueueOwnedSpoolReply, QueueOwnedSpoolRequest,
-    ReleaseLockReply, ReleaseLockRequest, RemoveOutputReply, RemoveOutputRequest, RevokeGrantReply,
-    RevokeGrantRequest, SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest,
-    SendInputReply, SendInputRequest, SetLabelReply, SetLabelRequest, SetMarkReply, SetMarkRequest,
+    RecheckIndexReply, RecheckIndexRequest, ReleaseLockReply, ReleaseLockRequest,
+    RemoveOutputReply, RemoveOutputRequest, RevokeGrantReply, RevokeGrantRequest,
+    SearchGrantedStoreRequest, SearchStoreReply, SearchStoreRequest, SendInputReply,
+    SendInputRequest, SetLabelReply, SetLabelRequest, SetMarkReply, SetMarkRequest,
     SetTrackingReply, SetTrackingRequest, StoreHit, Terminal, WatchCommandsRequest,
     WatchHealthRequest, WatchLiveRequest,
 };
@@ -2788,6 +2789,45 @@ impl Ttxd for Service {
         Ok(Response::new(SetLabelReply {}))
     }
 
+    async fn recheck_index(
+        &self,
+        request: Request<RecheckIndexRequest>,
+    ) -> Result<Response<RecheckIndexReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        // It writes a stamp in the store, which a daemon that captures nothing leaves as it is.
+        self.tracking()?;
+        let peer = peer_handle(&request);
+        let req = request.into_inner();
+        let (_, data) = self.history_store()?;
+        let name = req.recording.clone();
+        tokio::task::spawn_blocking(move || {
+            if name.is_empty() {
+                if uid != 0 {
+                    return Err(Status::permission_denied(
+                        "every recording is read again at root's word: sudo ttx index recheck --all",
+                    ));
+                }
+                return recheck_all(&data).map_err(|e| Status::internal(e.to_string()));
+            }
+            // Canonical, so it names one recording and never a path.
+            let key = RecordingKey::parse(&name)
+                .ok_or_else(|| Status::invalid_argument("not a recording key"))?;
+            let scope = owner_history_scope(uid, &peer, "a recording is listed again")?;
+            // Root's scope names no keys: it is every recording.
+            if !scope.keys(&data).is_none_or(|keys| keys.contains(&name)) {
+                return Err(Status::permission_denied("not a recording of yours"));
+            }
+            recheck_one(&key.dir(&data)).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Status::not_found("no such recording"),
+                _ => Status::internal(e.to_string()),
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
+        self.audit("rechecked", uid, &req.recording);
+        Ok(Response::new(RecheckIndexReply {}))
+    }
+
     async fn set_mark(
         &self,
         request: Request<SetMarkRequest>,
@@ -4241,6 +4281,25 @@ fn mark_reply(recording: &str, command: &str, mark: &Mark) -> ttx_api::v1::Mark 
         uid: mark.uid,
         at_unix_ns: mark.at_unix_ns,
     }
+}
+
+/// Have the indexer list one recording's files again: its directory's stamp, moved to now,
+/// is what the indexer holds a recording settled by, and its watch reports the change.
+fn recheck_one(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?
+        .set_modified(std::time::SystemTime::now())
+}
+
+/// Have the indexer list every recording's files again: a file made in the store's own
+/// directory is a change of its shape, at which the indexer holds nothing settled.
+fn recheck_all(data: &Path) -> std::io::Result<()> {
+    let asked = data.join("recheck");
+    std::fs::write(&asked, b"")?;
+    std::fs::remove_file(asked)
 }
 
 /// History with no grant is available to root and to its owner shown to be there
