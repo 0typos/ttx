@@ -49,6 +49,24 @@ const IDLE: Duration = Duration::from_secs(600);
 /// evidence for it is in its first segment).
 use ttx_log::tombstone::{COPY_OF_OWNED as COPY, PRIVATE_CLOSED, RENDERED};
 
+/// A run or owned recording found indexed as it stands: when its directory and its text's
+/// last changed, and its corrections. A file made or taken changes the first, and bytes
+/// added to one are an event of the watch, which forgets this; so a sweep that finds the
+/// three the same need not list its files: a busy host keeps millions. An observed
+/// terminal is always read, as the host's facts speak of it and leave it no byte.
+type Settled = (
+    std::time::SystemTime,
+    Option<std::time::SystemTime>,
+    Option<String>,
+);
+
+/// How long a directory must have been still before its stamp is trusted: far longer than
+/// a filesystem's clock is coarse.
+const STILL: Duration = Duration::from_secs(2);
+/// How often every recording's files are listed whatever was settled, so an event the
+/// watch missed costs an hour at most.
+const DOUBT: Duration = Duration::from_secs(3600);
+
 struct Open {
     session: Session,
     log: TextLog,
@@ -71,6 +89,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // reclaim displaced chunks transactionally.
     idx.vacuum()?;
     let mut open: HashMap<PathBuf, Open> = HashMap::new();
+    let mut settled: HashMap<PathBuf, Settled> = HashMap::new();
     let mut host = ingest::HostReader::default();
     let mut watch = Watch::new().ok();
     let mut told = false;
@@ -82,8 +101,13 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // What the file says already, so a restart that changed nothing wakes nobody.
     let head_path = index.join("commands-head");
     let mut head = fs::read_to_string(&head_path).ok();
+    let mut doubted = Instant::now();
     loop {
         let started = Instant::now();
+        if doubted.elapsed() > DOUBT {
+            settled.clear();
+            doubted = started;
+        }
         if dirty.is_none() {
             full = started;
         }
@@ -94,12 +118,22 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         });
         if !covered {
             dirty = None;
+            // No watch to say a file changed under an unchanged directory.
+            settled.clear();
             if !std::mem::replace(&mut told, true) {
                 eprintln!("ttx indexd: the store cannot be watched; looking every second instead");
             }
         }
         let seen = (!covered).then(|| written(&data));
-        if let Err(e) = pass(&data, &db, &mut idx, &mut open, &mut host, dirty.as_ref()) {
+        if let Err(e) = pass(
+            &data,
+            &db,
+            &mut idx,
+            &mut open,
+            &mut settled,
+            &mut host,
+            dirty.as_ref(),
+        ) {
             eprintln!("ttx indexd: {e:#}");
         }
         // The daemon asks the index about commands only when this file changes,
@@ -128,15 +162,28 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 // every minute however busy the terminals are.
                 let wait = EVERY.saturating_sub(full.elapsed());
                 match watch.wait(wait) {
-                    Some(Changed::Some(dirs)) if full.elapsed() < EVERY => dirty = Some(dirs),
-                    Some(Changed::All) => {}
-                    _ => sweep = true,
+                    Some(Changed::Some(dirs)) => {
+                        // An event is a change, whatever the directory's stamp says.
+                        for dir in &dirs {
+                            settled.remove(dir);
+                        }
+                        if full.elapsed() < EVERY {
+                            dirty = Some(dirs);
+                        } else {
+                            sweep = true;
+                        }
+                    }
+                    // Events may have been lost.
+                    Some(Changed::All) => settled.clear(),
+                    None => sweep = true,
                 }
             }
             _ => {
                 while waiting.elapsed() < EVERY && Some(written(&data)) == seen {
                     std::thread::sleep(LOOK);
                 }
+                // What that pass settled had no watch behind it.
+                settled.clear();
             }
         }
     }
@@ -354,6 +401,7 @@ fn pass(
     db: &Path,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
+    settled: &mut HashMap<PathBuf, Settled>,
     host: &mut ingest::HostReader,
     only: Option<&HashSet<PathBuf>>,
 ) -> anyhow::Result<()> {
@@ -387,6 +435,10 @@ fn pass(
     // open keeps its logged text in memory, and would index it again.
     for (dir, _) in &removed {
         open.remove(dir);
+        settled.remove(dir);
+    }
+    for dir in only.into_iter().flatten() {
+        settled.remove(dir);
     }
     if dirs.is_empty() {
         return finish_pass(open, idx, &owed, Instant::now());
@@ -395,7 +447,17 @@ fn pass(
     let mut forgotten = true;
     for dir in dirs {
         // One terminal must not stop the rest; it is retried next pass.
-        match one(data, &dir, host, &owned, &assertions, &owed, idx, open) {
+        match one(
+            data,
+            &dir,
+            host,
+            &owned,
+            &assertions,
+            &owed,
+            idx,
+            open,
+            settled,
+        ) {
             Ok(()) => {}
             Err(e) => {
                 open.remove(&dir);
@@ -469,6 +531,7 @@ fn one(
     owed: &Path,
     idx: &mut Index,
     open: &mut HashMap<PathBuf, Open>,
+    settled: &mut HashMap<PathBuf, Settled>,
 ) -> anyhow::Result<()> {
     let Some(id) = dir
         .file_name()
@@ -489,6 +552,13 @@ fn one(
         _ => id.clone(),
     };
     let text = text_dir(data, dir).context("a recording outside the store")?;
+    // Read before the files are, so a change during the pass is a later stamp.
+    let changed = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let stamp = changed(dir).map(|at| (at, changed(&text), assertions.made.get(&key).cloned()));
+    if stamp.is_some() && settled.get(dir) == stamp.as_ref() {
+        return Ok(());
+    }
+    settled.remove(dir);
     if ttx_log::tombstone::is_tombstoned(dir) {
         open.remove(dir);
         if text.exists() {
@@ -590,6 +660,15 @@ fn one(
     );
     let ingested = idx.ingested(&key)?;
     if ingested.as_deref() == Some(source.as_str()) {
+        if !observed
+            && let Some(stamp) = stamp
+            && [Some(stamp.0), stamp.1]
+                .into_iter()
+                .flatten()
+                .all(|at| at.elapsed().is_ok_and(|still| still > STILL))
+        {
+            settled.insert(dir.to_owned(), stamp);
+        }
         return Ok(());
     }
     // Once per removal: an open run changes at every command, and a scrub is the whole index.
@@ -911,6 +990,7 @@ mod tests {
             db,
             idx,
             open,
+            &mut HashMap::new(),
             &mut ingest::HostReader::default(),
             None,
         )
@@ -1080,6 +1160,7 @@ mod tests {
             &db,
             &mut idx,
             &mut open,
+            &mut HashMap::new(),
             &mut host,
             Some(&only),
         )
@@ -1254,6 +1335,7 @@ mod tests {
             &db,
             &mut idx,
             &mut open,
+            &mut HashMap::new(),
             &mut ingest::HostReader::default(),
             Some(&HashSet::new()),
         )
@@ -1286,6 +1368,7 @@ mod tests {
                 &ingest::Assertions::default(),
                 &owed,
                 idx,
+                &mut HashMap::new(),
                 &mut HashMap::new(),
             )
         };
@@ -1329,6 +1412,7 @@ mod tests {
                 &db,
                 idx,
                 open,
+                &mut HashMap::new(),
                 &mut host,
                 Some(&HashSet::new()),
             )
@@ -2334,5 +2418,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_run_found_indexed_is_not_listed_again_until_its_directory_or_an_event_says_so() {
+        use ttx_log::piped::{Kind, Record};
+        const S: u64 = 1_000_000_000;
+        let data = tempfile::tempdir().expect("tempdir");
+        let dir = data.path().join("runs/1000").join(Id::now().to_string());
+        fs::create_dir_all(&dir).expect("run");
+        let segment = Id::from_u128(7);
+        let mut w =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("seg");
+        let mut starts = HashMap::new();
+        for cid in [1u32, 2] {
+            starts.insert(cid, w.position());
+            let args = v1::Args {
+                pid: cid,
+                tgid: cid,
+                cid: cid.into(),
+                argv: vec![format!("tool{cid}")],
+                stdio: vec![v1::Stdio {
+                    fd: 1,
+                    kind: v1::stdio::Kind::Pipe.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            w.append(&ttx_frame::encode(&v1::Frame {
+                time: Some(v1::Time {
+                    mono_ns: S,
+                    unix_ns: S + u64::from(cid),
+                }),
+                body: Some(Body::Args(args)),
+            }))
+            .expect("append");
+        }
+        w.sync().expect("sync");
+        let wrote = |cid: u64, word: &str| {
+            let records: Vec<u8> = [
+                Record {
+                    ts_unix_ns: 2 * S,
+                    offset: 0,
+                    kind: Kind::Data,
+                    data: format!("{word}\n").into_bytes(),
+                },
+                Record {
+                    ts_unix_ns: 3 * S,
+                    offset: word.len() as u64 + 1,
+                    kind: Kind::End,
+                    data: Vec::new(),
+                },
+            ]
+            .iter()
+            .flat_map(Record::encode)
+            .collect();
+            fs::write(ttx_log::piped::path(&dir, cid, 0), records).expect("output");
+        };
+        wrote(1, "firstword");
+        fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
+        // Still for longer than a stamp is doubted: the run and, once made, its text.
+        let still = || {
+            let text = text_dir(data.path(), &dir).expect("text");
+            for path in [&dir, &text] {
+                if let Ok(d) = fs::File::open(path) {
+                    d.set_modified(std::time::SystemTime::now() - 5 * STILL)
+                        .expect("stamp");
+                }
+            }
+        };
+        still();
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        let (mut open, mut settled) = (HashMap::new(), HashMap::new());
+        let mut sweep = |idx: &mut Index, settled: &mut HashMap<PathBuf, Settled>| {
+            let mut host = ingest::HostReader::default();
+            super::pass(data.path(), &db, idx, &mut open, settled, &mut host, None).expect("pass");
+        };
+        sweep(&mut idx, &mut settled);
+        assert!(settled.is_empty(), "indexed in this pass, not yet found so");
+        sweep(&mut idx, &mut settled);
+        assert!(settled.is_empty(), "its text was only just written");
+        still();
+        sweep(&mut idx, &mut settled);
+        assert!(settled.contains_key(&dir));
+        // A file rewritten in place moves no stamp: the sweep does not look, and the
+        // watch's event is what brings it.
+        wrote(1, "secondword!");
+        sweep(&mut idx, &mut settled);
+        assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (1, 0));
+        settled.remove(&dir);
+        sweep(&mut idx, &mut settled);
+        assert_eq!((hits(&idx, "firstword"), hits(&idx, "secondword")), (0, 1));
+        // A file made or taken moves the directory's stamp, and is seen with no event.
+        still();
+        sweep(&mut idx, &mut settled);
+        assert!(settled.contains_key(&dir));
+        wrote(2, "thirdword");
+        sweep(&mut idx, &mut settled);
+        assert_eq!(hits(&idx, "thirdword"), 1);
+        // The ledger's line is beside the run, and moves no stamp of its own: what it
+        // names leaves the index all the same.
+        still();
+        sweep(&mut idx, &mut settled);
+        assert!(settled.contains_key(&dir));
+        let name = dir.file_name().and_then(|n| n.to_str()).expect("name");
+        let removal =
+            ttx_log::removals::Removal::output(name, 2, (segment.to_bytes(), starts[&2]), 1000, 9);
+        ttx_log::removals::append(dir.parent().expect("parent"), &[removal], true).expect("ledger");
+        sweep(&mut idx, &mut settled);
+        assert_eq!(hits(&idx, "thirdword"), 0);
     }
 }
