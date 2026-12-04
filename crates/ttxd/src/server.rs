@@ -4306,7 +4306,7 @@ fn mark_reply(recording: &str, command: &str, mark: &Mark) -> ttx_api::v1::Mark 
 
 /// Have the indexer list one recording's files again: its directory's stamp, moved to now,
 /// is what the indexer holds a recording settled by, and its watch reports the change.
-fn recheck_one(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn recheck_one(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)

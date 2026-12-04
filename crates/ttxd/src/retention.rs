@@ -45,6 +45,8 @@ struct Candidate {
     kind: Kind,
     /// A run's kept output (`.out`): counted with pipes, never against the raw cap.
     output: bool,
+    /// All of a run's kept output that is in its pack: `seg` is the run's directory.
+    packed: bool,
     /// Expired by an earlier cap in this pass.
     taken: bool,
 }
@@ -60,6 +62,8 @@ struct Pass {
     held: [u64; 3],
     /// Kept output held, which pipes count and the raw cap does not.
     output: u64,
+    /// The first pack that could not be written: what it holds did not expire.
+    pack_failed: Option<String>,
     /// Directories of runs and observed recordings that are deleted and still there: the
     /// deleter's sweep takes a piece of them after the pass.
     deleted: Vec<PathBuf>,
@@ -79,6 +83,7 @@ pub fn spawn(
         .spawn(move || {
             // Every line of the ledgers at the first pass, then what is new.
             let mut removed = ttx_log::packs::Levelling::default();
+            let mut packed = Packed::default();
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 // Read before the lock, from what the last read left off: the host segments only
@@ -107,6 +112,12 @@ pub fn spawn(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     (Policy::of(&status), status.output_cap_bytes)
                 };
+                // A pack that cannot be read or written: what it holds is not counted or does
+                // not expire, the rest goes on, and the first is said once a pass.
+                let mut pack_failed: Option<String> = None;
+                if let Err(e) = packed.refresh(&data) {
+                    pack_failed.get_or_insert(format!("count: {e}"));
+                }
                 let mut raw_held = None;
                 match evict(
                     &data,
@@ -115,9 +126,11 @@ pub fn spawn(
                     &open,
                     Some(&health),
                     Some(owners.as_ref()),
+                    &packed,
                 ) {
                     Ok(pass) => {
                         notify(&health, &policy, &pass);
+                        pack_failed = pack_failed.or(pass.pack_failed);
                         raw_held = Some(pass.held);
                         // Under the lock deletions take, and never on the capture thread.
                         if let Err(e) = crate::delete::sweep(
@@ -154,16 +167,26 @@ pub fn spawn(
                         None
                     }
                 };
+                // Again: the pass above may have expired what the pipes' cap or age took.
+                if let Err(e) = packed.refresh(&data) {
+                    pack_failed.get_or_insert(format!("count: {e}"));
+                }
                 // A cap of zero: no output is kept, and none is taken.
                 let output_bytes = (output_cap > 0)
-                    .then(|| match evict_output(&data, output_cap, now) {
+                    .then(|| match evict_output(
+                        &data,
+                        output_cap,
+                        now,
+                        &packed,
+                        &mut pack_failed,
+                    ) {
                         Ok((n, held)) => {
                             if n != 0 {
                                 health.emit(
                                     "retention-output",
                                     n as u64,
                                     &format!(
-                                        "{n} commands' kept output expired past a user's output cap"
+                                        "{n} commands' or runs' kept output expired past a user's output cap"
                                     ),
                                 );
                             }
@@ -179,6 +202,13 @@ pub fn spawn(
                         }
                     })
                     .flatten();
+                if let Some(failed) = pack_failed {
+                    health.emit(
+                        "retention-pack",
+                        1,
+                        &format!("a pack of kept output could not be counted or expired: {failed}"),
+                    );
+                }
                 let filesystem = filesystem_bytes(&data);
                 let mut status = storage
                     .lock()
@@ -466,10 +496,20 @@ const RUN_CAP: u64 = 2 << 30;
 const RUN_FLOOR: u64 = 16 << 10;
 
 /// Expire the oldest kept output of each user past `cap` (decision 33): a destination's file
-/// gives way to an `.expired` marker saying when and why. Only a finished one goes: one still
+/// gives way to an `.expired` marker saying when and why, and what a run has in its pack
+/// goes together, its rows left to say so (P74). Only a finished one goes: one still
 /// being written has its daemon's descriptor, and is at most its share of the cap. Returns
-/// how many went and the bytes still held.
-fn evict_output(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, u64)> {
+/// how many went (a run's packed output as one) and the bytes still held.
+// shortcut: a destination with both a file and a row (the packer cut short between its row
+// and its unlink) is counted twice, here and in `evict`, until the packer's next pass
+// takes the file; count the row only where there is no file if that is ever long.
+fn evict_output(
+    data: &Path,
+    cap: u64,
+    now_ns: u128,
+    packed: &Packed,
+    pack_failed: &mut Option<String>,
+) -> std::io::Result<(usize, u64)> {
     use ttx_log::piped;
     let mut gone = 0;
     let mut held = 0;
@@ -487,7 +527,16 @@ fn evict_output(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, 
         {
             continue;
         }
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        // A run's directory, for what it has in its pack; else a file.
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = packed
+            .runs
+            .iter()
+            .filter(|(run, _)| run.parent() == Some(user.path().as_path()))
+            .map(|(run, &(bytes, ended_ns))| {
+                let ended = SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns);
+                (run.clone(), bytes, ended)
+            })
+            .collect();
         // A user's directory can go mid-pass, as a run's can.
         let Ok(runs) = fs::read_dir(user.path()) else {
             continue;
@@ -514,13 +563,20 @@ fn evict_output(data: &Path, cap: u64, now_ns: u128) -> std::io::Result<(usize, 
             if total <= cap {
                 break;
             }
-            if !output_done(&path) {
+            if packed.runs.contains_key(&path) {
+                if !expire_packed(&path, pack_failed) {
+                    continue;
+                }
+            } else if output_done(&path) {
+                expire_output(
+                    &path,
+                    &format!(
+                        "retention at {now_ns}: over its user's cap for output of {cap} bytes\n"
+                    ),
+                )?;
+            } else {
                 continue;
             }
-            expire_output(
-                &path,
-                &format!("retention at {now_ns}: over its user's cap for output of {cap} bytes\n"),
-            )?;
             total -= len;
             gone += 1;
         }
@@ -539,6 +595,112 @@ fn output_done(path: &Path) -> bool {
                 .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
         });
     abandoned || ttx_log::piped::read(path).is_ok_and(|p| p.end.is_some())
+}
+
+/// Expire what a run has in its pack, and stamp its directory: the indexer holds a run it
+/// found settled to its directory's stamp, and this changes what the run lists. Whether it
+/// went: a pack that cannot be written stops nothing else going, is said in `failed`, and
+/// is asked again at the next pass.
+fn expire_packed(run: &Path, failed: &mut Option<String>) -> bool {
+    if let Err(e) = ttx_log::packs::expire(run) {
+        failed.get_or_insert(format!("{}: {e}", run.display()));
+        return false;
+    }
+    match crate::server::recheck_one(run) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            failed.get_or_insert(format!("stamp {}: {e}", run.display()));
+        }
+        _ => {}
+    }
+    true
+}
+
+/// A pack is believed as it was last counted once its stamp has been still this long: a
+/// write in the same tick of the clock as the count would otherwise never be seen.
+const STILL: Duration = Duration::from_secs(2);
+
+/// A pack as it was counted.
+struct Counted {
+    /// The pack's stamp then, and when that was.
+    stamp: SystemTime,
+    read: SystemTime,
+    /// Each run's directory, the bytes of its records, and when the last of them ended.
+    runs: Vec<(PathBuf, u64, u64)>,
+}
+
+/// What each run holds in its pack and has not expired, counted again only for a pack
+/// that has changed: the packs of past hours are never read twice. Every writer of a pack
+/// holds the lock the pass does, so none changes under a count.
+#[derive(Default)]
+struct Packed {
+    packs: HashMap<PathBuf, Counted>,
+    /// By run directory: the bytes of its records and when the last of them ended.
+    runs: HashMap<PathBuf, (u64, u64)>,
+}
+
+impl Packed {
+    /// Count what has changed. A pack that cannot be read is left out, so nothing of it is
+    /// counted or expired, and the first such error is returned once the rest is counted.
+    fn refresh(&mut self, data: &Path) -> std::io::Result<()> {
+        let mut failure = None;
+        let mut packs = HashMap::new();
+        for user in subdirs(&data.join(ttx_log::packs::DIR)) {
+            let Some(runs) = user.file_name().map(|uid| data.join("runs").join(uid)) else {
+                continue;
+            };
+            let entries = match fs::read_dir(&user) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    failure.get_or_insert(e);
+                    continue;
+                }
+            };
+            for pack in entries.flatten() {
+                let pack = pack.path();
+                if pack.extension().is_none_or(|x| x != "sqlite") {
+                    continue;
+                }
+                let count = |stamp: SystemTime| {
+                    Ok::<_, std::io::Error>(Counted {
+                        stamp,
+                        read: SystemTime::now(),
+                        runs: ttx_log::packs::live(&pack)?
+                            .into_iter()
+                            .map(|(id, bytes, ended)| (runs.join(id.to_string()), bytes, ended))
+                            .collect(),
+                    })
+                };
+                let counted = fs::metadata(&pack)
+                    .and_then(|m| m.modified())
+                    .and_then(|stamp| {
+                        let held = self.packs.remove(&pack).filter(|c| {
+                            c.stamp == stamp
+                                && c.read.duration_since(stamp).is_ok_and(|d| d > STILL)
+                        });
+                        held.map_or_else(|| count(stamp), Ok)
+                    });
+                match counted {
+                    Ok(counted) => {
+                        packs.insert(pack, counted);
+                    }
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        self.packs = packs;
+        self.runs = self
+            .packs
+            .values()
+            .flat_map(|c| {
+                c.runs
+                    .iter()
+                    .map(|(run, bytes, ended)| (run.clone(), (*bytes, *ended)))
+            })
+            .collect();
+        failure.map_or(Ok(()), Err)
+    }
 }
 
 /// Give kept output's file way to an `.expired` marker saying why.
@@ -601,6 +763,7 @@ fn evict(
     open: &Mutex<HashSet<Id>>,
     health: Option<&crate::health::Health>,
     owners: Option<&crate::delete::Owners>,
+    packed: &Packed,
 ) -> std::io::Result<Pass> {
     let mut pass = Pass::default();
     let mut candidates = Vec::new();
@@ -671,6 +834,7 @@ fn evict(
                 copy: false,
                 kind,
                 output: false,
+                packed: false,
                 taken: false,
             });
         }
@@ -694,9 +858,26 @@ fn evict(
                         copy: false,
                         kind,
                         output: true,
+                        packed: false,
                         taken: false,
                     });
                 }
+            }
+            // What the run has in its pack goes together: it ended, and is logged with its run.
+            if let Some(&(bytes, ended_ns)) = packed.runs.get(&dir) {
+                pass.output += bytes;
+                candidates.push(Candidate {
+                    seg: dir.clone(),
+                    mtime: SystemTime::UNIX_EPOCH + Duration::from_nanos(ended_ns),
+                    bytes,
+                    rendered: output_logged,
+                    newest: false,
+                    copy: false,
+                    kind,
+                    output: true,
+                    packed: true,
+                    taken: false,
+                });
             }
         }
     }
@@ -711,7 +892,7 @@ fn evict(
     candidates.sort_by_key(|c| c.mtime);
     let mut kept = Vec::with_capacity(candidates.len());
     for c in candidates {
-        let dir = c.seg.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dir = c.dir().to_path_buf();
         let over = run_owner(&dir)
             .filter(|_| !c.output)
             .and_then(|uid| per_user.get_mut(&uid))
@@ -742,7 +923,7 @@ fn evict(
     // What is held twice goes before what is held once, indexed or not: the index never read it.
     let twice = owners.map_or_else(HashSet::new, |o| saved_twice(data, &terminals, open, o));
     for c in &mut candidates {
-        if c.seg.parent().is_some_and(|dir| twice.contains(dir)) {
+        if twice.contains(c.dir()) {
             (c.copy, c.rendered) = (true, true);
         }
     }
@@ -758,12 +939,15 @@ fn evict(
                     .duration_since(c.mtime)
                     .is_ok_and(|since| since.as_secs() >= age);
             // Age is never a reason to take text the index has not logged.
-            if old && c.rendered && may_go(&c, &terminals, open) {
-                let why = format!(
-                    "retention at {now_ns}: older than the {} maximum age of {age} seconds\n",
-                    c.kind.name()
-                );
-                c.expire(&why)?;
+            let why = format!(
+                "retention at {now_ns}: older than the {} maximum age of {age} seconds\n",
+                c.kind.name()
+            );
+            if old
+                && c.rendered
+                && may_go(&c, &terminals, open)
+                && c.expire(&why, &mut pass.pack_failed)?
+            {
                 pass.release(&c);
                 pass.aged += 1;
             } else {
@@ -822,12 +1006,26 @@ impl Pass {
 }
 
 impl Candidate {
-    fn expire(&self, why: &str) -> std::io::Result<()> {
+    /// The recording's directory.
+    fn dir(&self) -> &Path {
+        if self.packed {
+            &self.seg
+        } else {
+            self.seg.parent().unwrap_or(Path::new(""))
+        }
+    }
+
+    /// Whether it went: what is in a pack that cannot be written stays, said in `failed`.
+    fn expire(&self, why: &str, failed: &mut Option<String>) -> std::io::Result<bool> {
+        if self.packed {
+            return Ok(expire_packed(&self.seg, failed));
+        }
         if self.output {
             expire_output(&self.seg, why)
         } else {
             expire(&self.seg, why)
         }
+        .map(|()| true)
     }
 }
 
@@ -835,7 +1033,8 @@ impl Candidate {
 /// output still being written.
 fn may_go(c: &Candidate, terminals: &Path, open: &Mutex<HashSet<Id>>) -> bool {
     if c.output {
-        return output_done(&c.seg);
+        // Only what has ended is packed.
+        return c.packed || output_done(&c.seg);
     }
     !(c.newest
         && c.seg
@@ -887,7 +1086,9 @@ fn take(
             } else {
                 format!("retention at {now_ns}: over the hard limit, before its text was logged\n")
             };
-            c.expire(&why)?;
+            if !c.expire(&why, &mut pass.pack_failed)? {
+                continue;
+            }
             c.taken = true;
             pass.release(c);
             pass.gone.push((c.seg.clone(), c.rendered, c.kind));
@@ -1021,7 +1222,15 @@ mod tests {
             raw_cap: cap,
             ..Policy::default()
         };
-        let pass = evict(data, &policy, now_ns, open, health, owners)?;
+        let pass = evict(
+            data,
+            &policy,
+            now_ns,
+            open,
+            health,
+            owners,
+            &Packed::default(),
+        )?;
         let raw = pass.raw();
         Ok((pass.gone.into_iter().map(|(s, r, _)| (s, r)).collect(), raw))
     }
@@ -1395,7 +1604,16 @@ mod tests {
             kind_caps: [0, 150, 0],
             ..Policy::default()
         };
-        let pass = evict(root, &policy, 7, &Mutex::default(), None, None).expect("evict");
+        let pass = evict(
+            root,
+            &policy,
+            7,
+            &Mutex::default(),
+            None,
+            None,
+            &Packed::default(),
+        )
+        .expect("evict");
         // Ptys hold 300: the oldest pty goes, then the next, while the older shell stays.
         let first = root.join("terminals").join(Id::from_u128(2).to_string());
         assert_eq!(
@@ -1427,6 +1645,7 @@ mod tests {
                 &Mutex::default(),
                 None,
                 None,
+                &Packed::default(),
             )
             .expect("evict");
             let kept = dirs.map(|dir| dir.join("only.seg").is_file());
@@ -1461,7 +1680,7 @@ mod tests {
         // and its newest stays; unlogged text waits for the indexer, or the raw cap's hard
         // limit. The run and the shell, each over a cap of a byte, keep the segments still
         // being written.
-        let pass = evict(root, &policy, 7, &open, None, None).expect("evict");
+        let pass = evict(root, &policy, 7, &open, None, None, &Packed::default()).expect("evict");
         assert_eq!(pass.gone, [(open_pty.join("o1.seg"), true, Kind::Ptys)]);
         for kept in [
             open_pty.join("o2.seg"),
@@ -1507,7 +1726,8 @@ mod tests {
         };
         let open = Mutex::new(HashSet::from([live]));
         let now_ns = u128::from(now) * 1_000_000_000;
-        let pass = evict(root, &policy, now_ns, &open, None, None).expect("evict");
+        let pass =
+            evict(root, &policy, now_ns, &open, None, None, &Packed::default()).expect("evict");
         assert_eq!((pass.aged, pass.gone.len()), (2, 0));
         let why = fs::read_to_string(long.join("l1.expired")).expect("marker");
         assert!(
@@ -1580,14 +1800,32 @@ mod tests {
         // age takes it.
         logged(root, &run, "only");
         let now_ns = u128::from(now) * 1_000_000_000;
-        let pass = evict(root, &policy, now_ns, &Mutex::default(), None, None).expect("evict");
+        let pass = evict(
+            root,
+            &policy,
+            now_ns,
+            &Mutex::default(),
+            None,
+            None,
+            &Packed::default(),
+        )
+        .expect("evict");
         assert!(pass.gone.is_empty() && pass.aged == 0, "{pass:?}");
         fs::write(run.join(crate::runs::CLOSED), b"").expect("sealed");
         let policy = Policy {
             kind_max_ages: [0; 3],
             ..policy
         };
-        let pass = evict(root, &policy, 7, &Mutex::default(), None, None).expect("evict");
+        let pass = evict(
+            root,
+            &policy,
+            7,
+            &Mutex::default(),
+            None,
+            None,
+            &Packed::default(),
+        )
+        .expect("evict");
         assert_eq!(pass.gone, [(finished.clone(), true, Kind::Pipes)]);
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
         assert!(writing.is_file() && run.join("only.seg").is_file());
@@ -1668,7 +1906,8 @@ mod tests {
         file(1, false);
         file(2, true);
         file(3, true);
-        let (gone, held) = evict_output(data.path(), 300, 7).expect("evict");
+        let (gone, held) =
+            evict_output(data.path(), 300, 7, &Packed::default(), &mut None).expect("evict");
         assert_eq!(gone, 1);
         assert!(piped::path(&run, 1, 0).exists() && !piped::path(&run, 2, 0).exists());
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
@@ -1676,8 +1915,156 @@ mod tests {
     }
 
     #[test]
+    fn what_a_run_has_in_its_pack_counts_and_expires_under_both_caps() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let run = |n: u64| {
+            let dir = root
+                .join("runs/1000")
+                .join(Id::from_parts(n, n.into()).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            let (pack, id) = packs::place(&dir).expect("place");
+            let records = piped::Record {
+                ts_unix_ns: 1,
+                offset: 0,
+                kind: piped::Kind::End,
+                data: vec![b'x'; 200],
+            }
+            .encode();
+            let db = packs::writer(&pack).expect("writer");
+            packs::insert(&db, &id, 5, 0, n, &records).expect("insert");
+            fs::File::open(&dir)
+                .and_then(|d| d.set_modified(SystemTime::UNIX_EPOCH))
+                .expect("stamp");
+            (dir, records.len() as u64)
+        };
+        let ((old, bytes), (new, _)) = (run(1), run(2));
+        let mut packed = Packed::default();
+        packed.refresh(root).expect("count");
+        assert_eq!(packed.runs.get(&old), Some(&(bytes, 1)));
+
+        // A user's cap takes the run that ended first, and the indexer is told.
+        let cap = bytes + 1;
+        assert_eq!(
+            evict_output(root, cap, 7, &packed, &mut None).expect("evict"),
+            (1, bytes)
+        );
+        assert_eq!(piped::find(&old, 5, 0), piped::Found::Expired);
+        assert!(matches!(piped::find(&new, 5, 0), piped::Found::Piped(_)));
+        let stamp = |dir: &Path| fs::metadata(dir).and_then(|m| m.modified()).expect("stamp");
+        assert_ne!(stamp(&old), SystemTime::UNIX_EPOCH);
+        assert_eq!(stamp(&new), SystemTime::UNIX_EPOCH);
+        packed.refresh(root).expect("count");
+        assert_eq!(packed.runs.keys().collect::<Vec<_>>(), [&new]);
+        assert_eq!(
+            evict_output(root, cap, 7, &packed, &mut None).expect("evict"),
+            (0, bytes)
+        );
+
+        // The pipes' cap counts it, and takes it once its run is sealed and logged.
+        segments(&new, &["only"], 100, 50);
+        let policy = Policy {
+            raw_cap: 10_000,
+            kind_caps: [150, 0, 0],
+            ..Policy::default()
+        };
+        let evict = |packed: &Packed| {
+            evict(root, &policy, 7, &Mutex::default(), None, None, packed).expect("evict")
+        };
+        let pass = evict(&packed);
+        assert!(pass.gone.is_empty() && pass.output == bytes, "{pass:?}");
+        logged(root, &new, "only");
+        fs::write(new.join(crate::runs::CLOSED), b"").expect("sealed");
+        let pass = evict(&packed);
+        assert_eq!(pass.gone, [(new.clone(), true, Kind::Pipes)]);
+        assert_eq!((pass.output, pass.held), (0, [100, 0, 0]));
+        assert_eq!(piped::find(&new, 5, 0), piped::Found::Expired);
+
+        // Its kind's age takes it too, and a pack that cannot be written keeps what it has,
+        // says so, and stops nothing else.
+        let (aged, _) = run(3 * 3_600_000);
+        let (stuck, _) = run(4 * 3_600_000);
+        for dir in [&aged, &stuck] {
+            segments(dir, &["only"], 10, 50);
+            logged(root, dir, "only");
+            fs::write(dir.join(crate::runs::CLOSED), b"").expect("sealed");
+        }
+        packed.refresh(root).expect("count");
+        let (pack, _) = packs::place(&stuck).expect("place");
+        fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
+        let policy = Policy {
+            raw_cap: 10_000,
+            kind_max_ages: [1, 0, 0],
+            ..Policy::default()
+        };
+        let now_ns = 1_000_000_000_000_000_000;
+        let pass = super::evict(
+            root,
+            &policy,
+            now_ns,
+            &Mutex::default(),
+            None,
+            None,
+            &packed,
+        )
+        .expect("evict");
+        assert_eq!(piped::find(&aged, 5, 0), piped::Found::Expired);
+        assert!(
+            pass.pack_failed
+                .is_some_and(|said| said.contains("runs/1000"))
+        );
+        assert_eq!((pass.output, pass.aged), (bytes, 1 + 3), "{:?}", pass.gone);
+        // Counted again, it is left out and said; the rest is counted.
+        assert!(packed.refresh(root).is_err());
+        assert!(packed.runs.is_empty());
+    }
+
+    #[test]
+    fn a_pack_is_counted_again_only_when_its_stamp_has_moved() {
+        use ttx_log::packs;
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = data
+            .path()
+            .join("runs/1000")
+            .join(Id::from_parts(1, 1).to_string());
+        let (pack, id) = packs::place(&run).expect("place");
+        packs::insert(
+            &packs::writer(&pack).expect("writer"),
+            &id,
+            5,
+            0,
+            9,
+            b"records",
+        )
+        .expect("insert");
+        let stamp = |at: u64| {
+            fs::File::options()
+                .write(true)
+                .open(&pack)
+                .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(at)))
+                .expect("stamp");
+        };
+        stamp(100);
+        let mut packed = Packed::default();
+        packed.refresh(data.path()).expect("count");
+        assert_eq!(packed.runs.get(&run), Some(&(7, 9)));
+        // Not read: it would not be now.
+        fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
+        stamp(100);
+        packed.refresh(data.path()).expect("held");
+        assert_eq!(packed.runs.get(&run), Some(&(7, 9)));
+        stamp(200);
+        assert!(packed.refresh(data.path()).is_err());
+        assert!(packed.runs.is_empty());
+    }
+
+    #[test]
     fn a_store_that_has_kept_no_output_holds_none_and_is_no_failure() {
         let data = tempfile::tempdir().expect("tempdir");
-        assert_eq!(evict_output(data.path(), 300, 7).expect("evict"), (0, 0));
+        assert_eq!(
+            evict_output(data.path(), 300, 7, &Packed::default(), &mut None).expect("evict"),
+            (0, 0)
+        );
     }
 }

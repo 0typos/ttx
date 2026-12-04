@@ -179,8 +179,11 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
     // `extra` syncs the directory when the journal goes, so a row that was committed is
     // not rolled back after a power loss: its loose file is taken away on that word. The
     // bytes of a removed row leave the file with it.
+    // `auto_vacuum`, which only a pack not yet made takes: the pages of what expires or is
+    // removed go back to the disk, not to a list no later row of that hour will use.
     db.execute_batch(
-        "pragma journal_mode = delete; pragma synchronous = extra; pragma secure_delete = on;",
+        "pragma auto_vacuum = full; pragma journal_mode = delete; pragma synchronous = extra; \
+         pragma secure_delete = on;",
     )
     .map_err(other)?;
     let version: i64 = db
@@ -221,6 +224,61 @@ pub fn remove(run: &Path, cid: Option<u64>) -> io::Result<()> {
     }
     .map(|_| ())
     .map_err(other)
+}
+
+/// What each run holds in the pack at `pack` and has not expired: its id, the bytes of its
+/// records, and when the last of them ended. Read-only, as [`Pack::open`].
+// shortcut: reads the pack's every row, small records and all; an index over the live
+// rows if a pack that is being written to is slow to count each minute.
+pub fn live(pack: &Path) -> io::Result<Vec<(Id, u64, u64)>> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(pack, flags).map_err(other)?;
+    // One [`writer`] would refuse is not counted: nothing of it could be expired.
+    let version: i64 = db
+        .query_row("pragma user_version", [], |row| row.get(0))
+        .map_err(other)?;
+    if version != VERSION {
+        return Err(io::Error::other(format!(
+            "{}: a pack of version {version}, not {VERSION}",
+            pack.display()
+        )));
+    }
+    let mut rows = db
+        .prepare(
+            "select run, sum(bytes), max(ended_ns) from output where records is not null \
+             group by run",
+        )
+        .map_err(other)?;
+    rows.query_map([], |row| {
+        Ok((
+            Id::from_bytes(row.get(0)?),
+            row.get::<_, i64>(1)? as u64,
+            row.get::<_, i64>(2)? as u64,
+        ))
+    })
+    .map_err(other)?
+    .collect::<Result<_, _>>()
+    .map_err(other)
+}
+
+/// Expire what the run at `run` has in its pack (P74): the records go, the rows stay to say
+/// so. The daemon's alone to call, under the lock its deletions take.
+// shortcut: a transaction, and its syncs, for each run; expire a pack's runs in one if a
+// cap that takes many runs at once holds the lock too long.
+pub fn expire(run: &Path) -> io::Result<()> {
+    let Some((path, id)) = place(run) else {
+        return Ok(());
+    };
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    writer(&path)?
+        .execute(
+            "update output set records = null where run = ?1 and records is not null",
+            params![id],
+        )
+        .map(|_| ())
+        .map_err(other)
 }
 
 /// Brings the packs level with the ledgers of removals: what each line names is taken
@@ -542,6 +600,35 @@ mod tests {
         std::fs::rename(path.with_extension("aside"), &path).expect("back");
         levelling.pass(data.path()).expect("owed");
         assert_eq!((rows(&more), rows(&kept)), (0, 2));
+    }
+
+    #[test]
+    fn a_runs_packed_output_expires_to_rows_that_say_so_and_gives_its_bytes_back() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let (old, kept) = (run_at(data.path(), 3, 1), run_at(data.path(), 3, 2));
+        let (path, id) = place(&old).expect("place");
+        let db = writer(&path).expect("writer");
+        for cid in 0..50 {
+            insert(&db, &id, cid, 0, 10 + cid, &records(&"x".repeat(4000))).expect("insert");
+        }
+        let other = place(&kept).expect("place").1;
+        insert(&db, &other, 5, 0, 7, &records("kept")).expect("insert");
+        drop(db);
+        let name = |run: &Path| run.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut live = live(&path).expect("live");
+        live.sort_by_key(|(_, bytes, _)| *bytes);
+        let bytes = records(&"x".repeat(4000)).len() as u64;
+        assert_eq!(live[1], (Id::from_bytes(id), 50 * bytes, 59));
+        assert_eq!(live[0].0.to_string(), name(&kept));
+        let before = std::fs::metadata(&path).expect("pack").len();
+
+        expire(&old).expect("expire");
+        assert_eq!(piped::find(&old, 3, 0), Found::Expired);
+        assert!(matches!(piped::find(&kept, 5, 0), Found::Piped(_)));
+        let rows = packed(&old).expect("packed");
+        assert!(rows.len() == 50 && rows.iter().all(|row| row.expired && row.bytes == bytes));
+        assert_eq!(super::live(&path).expect("live").len(), 1);
+        assert!(std::fs::metadata(&path).expect("pack").len() < before / 4);
     }
 
     #[test]

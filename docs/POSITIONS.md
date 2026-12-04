@@ -1407,6 +1407,19 @@ What the skeptic's read changes:
   nothing (P75).
 - The packer runs on the retention thread, under the deleter's lock, a
   bounded piece each minute; the files there now go by the same pass.
+- Retention counts and expires what a run has in its pack as one thing:
+  the bytes of its unexpired rows, aged by the last of them to end, under
+  the user's cap and under the pipes' cap and age alike. Not the one
+  function above: that asks row by row, and retention asks every run each
+  minute, so each pack is counted once and again only when its stamp has
+  moved. No reason is kept with an expired row. A destination with a file
+  and a row both is counted twice until the packer takes the file.
+- A pack is made with `auto_vacuum = full`: what expires or is removed
+  goes back to the disk, where a free list would wait for rows an hour
+  that is over never gets.
+- A pack that cannot be read is not counted and nothing of it expires; one
+  that cannot be written keeps what it has. Either is said in a notice of
+  its own (`retention-pack`) and the rest of the pass goes on.
 
 Order, each shippable alone: (1) the pack's format, the one function, and
 every reader through it, with no packer, so nothing changes on disk; (2)
