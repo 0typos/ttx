@@ -77,6 +77,8 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("ttxd-retention".into())
         .spawn(move || {
+            // Every line of the ledgers at the first pass, then what is new.
+            let mut removed = ttx_log::packs::Levelling::default();
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(EVERY);
                 // Read before the lock, from what the last read left off: the host segments only
@@ -90,6 +92,15 @@ pub fn spawn(
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
+                // What was removed leaves the packs too: at once where the deleter did it,
+                // here where only the ledger was written, or a crash came between the two.
+                if let Err(e) = removed.pass(&data) {
+                    health.emit(
+                        "retention-failed",
+                        1,
+                        &format!("removed output could not be taken from its pack: {e}"),
+                    );
+                }
                 let (policy, output_cap) = {
                     let status = storage
                         .lock()

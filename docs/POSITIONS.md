@@ -1393,7 +1393,13 @@ What the skeptic's read changes:
   line (readers obey it at once) and leaves the row to that same pass.
 - The packer leaves out what the ledger names, checks it again after it
   has written, and takes the loose file away only after its row is synced.
-  Loose is read before pack, so both being there is harmless.
+  Loose is read before pack, so both being there is harmless. If the file
+  is gone before the packer's own unlink (a rule's `forget` on the capture
+  thread, which takes no lock), the packer takes its row back.
+- A pack that cannot be written stops no deletion: the directory, the text
+  and the ledger's line go, the error is said, and the ledger's pass asks
+  for the rows again each minute until they are taken. At start the daemon
+  opens every pack with a journal beside it before anything reads one.
 - `indexed_as_is`, `held`, retention's two paths and the indexer's source
   ask one function for a run's outputs (command, slot, bytes, when ended,
   expired or not), which reads the loose files and the pack. The source's

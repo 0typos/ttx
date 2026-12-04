@@ -313,6 +313,7 @@ impl Runs {
             self.commands
                 .insert(h.tgid, key, run_id, (h.cid, at, dir.clone()));
         // Output first: a note that cannot be written leaves nothing kept that a rule drops.
+        let mut packed = Ok(());
         if let (Some(piped), Some(Body::Args(args))) = (&mut self.piped, frame.body) {
             if no_output {
                 // Held at an exec in place: the kernel ended the command it was, with a kernel
@@ -320,6 +321,8 @@ impl Runs {
                 piped.forget(h.cid, &dir);
                 if cid != h.cid {
                     piped.forget(cid, &start_dir);
+                    // Said after the notes below are written: they must not wait on it.
+                    packed = forget_packed(&start_dir, cid, start, time.unix_ns);
                 }
             } else {
                 piped.follow(h.cid, (h.tgid, key.0), dir, &args.stdio, held);
@@ -334,6 +337,7 @@ impl Runs {
             }
             self.noted.insert(start_dir);
         }
+        packed?;
         Ok(frames + 1)
     }
 
@@ -671,6 +675,37 @@ fn stdio(h: &ArgsHeader, fresh: bool) -> Vec<v1::Stdio> {
             }
         })
         .collect()
+}
+
+/// A rule drops what command `cid` of the run at `dir` wrote, and it ended at its exec,
+/// perhaps long before: its output may be in the run's pack by now, where no unlink
+/// reaches. The ledger's line for it, which every reader obeys at once and retention's
+/// next pass takes the row by. Only where the pack has it (or cannot say): the ledger is
+/// not written for what was only ever a file. The packer may hold the file it has read and
+/// not yet written its row: it takes its own row back when it finds the file gone before
+/// it unlinks it (P72).
+fn forget_packed(
+    dir: &Path,
+    cid: u64,
+    from: ttx_log::unsearchable::At,
+    now_ns: u64,
+) -> io::Result<()> {
+    let packed = ttx_log::packs::packed(dir).map_or(true, |rows| rows.iter().any(|o| o.cid == cid));
+    let place = dir
+        .parent()
+        .zip(dir.file_name().and_then(|name| name.to_str()));
+    let (true, Some((parent, name))) = (packed, place) else {
+        return Ok(());
+    };
+    // By no one: a rule's. Not waited for on the disk, as the unlink is not.
+    let removal = ttx_log::removals::Removal::output(
+        name,
+        cid,
+        (from.0.to_bytes(), from.1),
+        u32::MAX,
+        now_ns,
+    );
+    ttx_log::removals::append(parent, &[removal], false)
 }
 
 /// Append `frame` to the run's segment. Returns where it went.
@@ -1112,6 +1147,39 @@ mod tests {
             })
             .collect();
         assert_eq!(argv, [vec!["innocent", "--secret"], vec!["aws", "s3"]]);
+    }
+
+    #[test]
+    fn a_rule_found_at_an_exec_in_place_drops_what_was_kept_from_its_runs_pack_too() {
+        use ttx_bpf_event::{RULE_NO_OUTPUT, RULE_NOT_SEARCHABLE};
+        use ttx_log::piped::{Found, find};
+
+        let root = tempfile::tempdir().expect("store");
+        let mut runs = Runs::open(root.path(), "boot".into()).expect("open");
+        runs.piped = Some(crate::piped::Piped::new(256));
+        runs.args(time(1), &piped_command(10, 89, 0), b"sh\0", false, None)
+            .expect("shell");
+        let piped = runs.piped.as_mut().expect("pipe capture");
+        piped.data(2, 89, 0, 0, b"hi\n");
+        piped.end(3, 89, 0, 3);
+        let [dir] = run_dirs(root.path(), 1000).try_into().expect("one run");
+        // Ended, and packed before the held program is exec'd in its place.
+        let loose = dir.join("89-0.out");
+        let (pack, id) = ttx_log::packs::place(&dir).expect("place");
+        let db = ttx_log::packs::writer(&pack).expect("writer");
+        ttx_log::packs::insert(&db, &id, 89, 0, 3, &fs::read(&loose).expect("loose"))
+            .expect("insert");
+        fs::remove_file(&loose).expect("unlink");
+        assert!(matches!(find(&dir, 89, 0), Found::Piped(_)));
+        let held = piped_command(10, 90, RULE_NO_OUTPUT | RULE_NOT_SEARCHABLE);
+        runs.args(time(3), &held, b"vault\0read\0x\0", false, None)
+            .expect("exec in place");
+        // No reader gives it from then, and retention's next pass takes the row.
+        assert_eq!(find(&dir, 89, 0), Found::Removed);
+        ttx_log::packs::Levelling::default()
+            .pass(root.path())
+            .expect("level");
+        assert_eq!(ttx_log::packs::packed(&dir).expect("packed"), []);
     }
 
     #[test]

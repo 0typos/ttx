@@ -166,7 +166,9 @@ impl Deleter {
                     path.extension().is_some_and(|x| x == "expired") && !own.contains(&path)
                 })
         };
-        if expired(&dir) || expired(&text) {
+        // What its pack holds of it, which no listing of the directory shows.
+        let packed = ttx_log::packs::packed(&dir).map_err(|e| format!("{id}: {e}"))?;
+        if expired(&dir) || expired(&text) || packed.iter().any(|o| o.expired && o.cid != cid) {
             return Err(format!(
                 "part of {id} has expired, and is kept only as text that one command's output \
                  cannot be cut out of yet: delete the run instead"
@@ -193,7 +195,10 @@ impl Deleter {
                 "command {cid} of {id} is still writing: remove what it wrote once it ends"
             ));
         }
-        if !begun && !outputs.iter().chain(&own).any(|path| path.exists()) {
+        if !begun
+            && !outputs.iter().chain(&own).any(|path| path.exists())
+            && !packed.iter().any(|o| o.cid == cid)
+        {
             return Err(format!("nothing command {cid} of {id} wrote is kept"));
         }
         let Some((parent, name)) = place(&dir) else {
@@ -215,6 +220,7 @@ impl Deleter {
                 _ => {}
             }
         }
+        ttx_log::packs::remove(&dir, Some(cid)).map_err(failed)?;
         fs::File::open(&dir)
             .and_then(|dir| dir.sync_all())
             .map_err(failed)
@@ -464,6 +470,12 @@ impl Deleter {
     /// one's files, its tombstone staying; a run's or an observed one's whole directory.
     /// One already gone is done.
     fn empty(&self, dir: &Path) -> io::Result<()> {
+        // A run's ended outputs are in its pack, not its directory. A pack that cannot be
+        // written stops nothing else going, and is said after: asking again, and retention's
+        // pass by the ledger, take the rows.
+        // shortcut: a transaction for each run; a batch of many runs of one hour pays a
+        // sync each. Group a batch's runs by pack if large prunes are slow.
+        let packed = ttx_log::packs::remove(dir, None);
         let emptied = if self.keeps_directory(dir) {
             tombstone::clear(dir).map(drop)
         } else {
@@ -471,7 +483,7 @@ impl Deleter {
         };
         match emptied {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+            _ => packed,
         }
     }
 
@@ -1220,6 +1232,70 @@ mod tests {
         w.sync().expect("sync");
         fs::write(text.join("a.seg"), b"derived").expect("text");
         (id, dir, text)
+    }
+
+    /// Move the ended outputs of commands 5 and 6 of the run at `dir` into its pack, as
+    /// the packer does: the row, then the file away.
+    fn pack(dir: &Path) -> std::path::PathBuf {
+        let (pack, id) = ttx_log::packs::place(dir).expect("place");
+        let db = ttx_log::packs::writer(&pack).expect("writer");
+        for cid in [5, 6] {
+            let file = piped::path(dir, cid, 0);
+            let records = fs::read(&file).expect("loose");
+            ttx_log::packs::insert(&db, &id, cid, 0, 1, &records).expect("insert");
+            fs::remove_file(file).expect("unlink");
+        }
+        pack
+    }
+
+    fn holds(pack: &Path, word: &[u8]) -> bool {
+        let bytes = fs::read(pack).expect("pack");
+        bytes.windows(word.len()).any(|w| w == word)
+    }
+
+    #[test]
+    fn what_one_command_wrote_is_removed_from_its_runs_pack_too() {
+        use ttx_log::piped::Found;
+        let data = tempfile::tempdir().expect("tempdir");
+        let deleter = Deleter::new(data.path().to_path_buf());
+        let (id, dir, _) = run_with_output(data.path());
+        let pack = pack(&dir);
+        assert!(matches!(piped::find(&dir, 5, 0), Found::Piped(_)));
+        deleter
+            .remove_output(&id, 5, 1000, 1000, 9)
+            .expect("remove what is only in the pack");
+        assert_eq!(piped::find(&dir, 5, 0), Found::Removed);
+        let left = ttx_log::packs::packed(&dir).expect("packed");
+        assert_eq!(left.iter().map(|o| o.cid).collect::<Vec<_>>(), [6]);
+        assert!(matches!(piped::find(&dir, 6, 0), Found::Piped(_)));
+        // One expired in the pack stops the next, as a marker in the directory does: the
+        // text is then its only copy.
+        let db = ttx_log::packs::writer(&pack).expect("writer");
+        db.execute("update output set records = null where cid = 6", [])
+            .expect("expire");
+        let refused = deleter.remove_output(&id, 7, 1000, 1000, 9).unwrap_err();
+        assert!(refused.contains("has expired"), "{refused}");
+    }
+
+    #[test]
+    fn a_deleted_runs_rows_leave_its_pack_with_their_bytes() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let deleter = Deleter::new(data.path().to_path_buf());
+        let (_, dir, _) = run_with_output(data.path());
+        let pack = pack(&dir);
+        assert!(holds(&pack, b"secret"));
+        // A pack that cannot be written does not keep the directory.
+        fs::rename(&pack, pack.with_extension("aside")).expect("aside");
+        fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
+        let other = run_with_output(data.path()).1;
+        if ttx_log::packs::place(&other).expect("place").0 == pack {
+            assert!(deleter.empty(&other).is_err());
+            assert!(!other.exists());
+        }
+        fs::rename(pack.with_extension("aside"), &pack).expect("back");
+        deleter.empty(&dir).expect("empty");
+        assert!(!dir.exists());
+        assert!(!holds(&pack, b"secret"));
     }
 
     #[test]

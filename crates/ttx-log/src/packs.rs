@@ -201,6 +201,121 @@ pub fn writer(path: &Path) -> io::Result<Connection> {
     Ok(db)
 }
 
+/// Take from its pack what the run at `run` has there: of its command `cid`, or all of it
+/// for none. The bytes leave the file with the rows. A run with no pack has nothing there.
+/// The daemon's alone to call, under the lock its deletions take.
+pub fn remove(run: &Path, cid: Option<u64>) -> io::Result<()> {
+    let Some((path, id)) = place(run) else {
+        return Ok(());
+    };
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let db = writer(&path)?;
+    match cid {
+        Some(cid) => db.execute(
+            "delete from output where run = ?1 and cid = ?2",
+            params![id, cid as i64],
+        ),
+        None => db.execute("delete from output where run = ?1", params![id]),
+    }
+    .map(|_| ())
+    .map_err(other)
+}
+
+/// Brings the packs level with the ledgers of removals: what each line names is taken
+/// from its pack. Every line at the first pass, so that pass finishes what a crash cut
+/// short between a ledger's line and its pack; after it, the lines that are new, which
+/// take what was removed where only the ledger was written (a rule's dropping of an output
+/// already packed, the sweep of deleted runs). Taking what is not there costs a lookup.
+#[derive(Default)]
+pub struct Levelling {
+    follower: crate::removals::Follower,
+    /// What could not be taken, to be asked again: the run and its command, if one.
+    owed: Vec<(PathBuf, Option<u64>)>,
+}
+
+impl Levelling {
+    /// One pass over the ledgers under `data`. The first error is returned once the pass
+    /// is done; what it left is asked again at the next.
+    // shortcut: a pack is opened once for each line that names a run of its hour; group
+    // the lines by pack if a start with a long ledger is slow.
+    pub fn pass(&mut self, data: &Path) -> io::Result<()> {
+        let mut failure = None;
+        let mut asked = std::mem::take(&mut self.owed);
+        match std::fs::read_dir(data.join("runs")) {
+            Ok(users) => {
+                for user in users {
+                    let user = match user {
+                        Ok(user) => user.path(),
+                        Err(e) => {
+                            failure.get_or_insert(e);
+                            continue;
+                        }
+                    };
+                    // On the disk before it is acted on: a line may be there unflushed (a
+                    // batch's, a rule's), and a row taken on a line a crash then loses
+                    // would be gone from a run that reads as never removed.
+                    match std::fs::File::open(user.join(crate::removals::LEDGER)) {
+                        Ok(ledger) => {
+                            if let Err(e) = ledger.sync_all() {
+                                failure.get_or_insert(e);
+                                continue;
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                    for removal in self.follower.news(&user) {
+                        let whole = removal.whole();
+                        if whole || removal.cid != 0 {
+                            asked.push((user.join(&removal.name), (!whole).then_some(removal.cid)));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => failure = Some(e),
+        }
+        for (run, cid) in asked {
+            if let Err(e) = remove(&run, cid) {
+                failure.get_or_insert(e);
+                self.owed.push((run, cid));
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+/// Open each pack a writer left a journal beside, which rolls it back: until then no
+/// read-only reader can read that pack. At the daemon's start, before anything reads one.
+/// Every pack is tried; the first error is returned.
+pub fn recover(data: &Path) -> io::Result<()> {
+    let Ok(users) = std::fs::read_dir(data.join(DIR)) else {
+        return Ok(());
+    };
+    let mut failure = None;
+    for user in users.flatten() {
+        let entries = match std::fs::read_dir(user.path()) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failure.get_or_insert(e);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let journal = entry.path();
+            if let Some(pack) = journal
+                .to_str()
+                .and_then(|name| name.strip_suffix("-journal"))
+                && let Err(e) = writer(Path::new(pack))
+            {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 /// Put a destination's records in its run's row of the pack `db`, over any there.
 pub fn insert(
     db: &Connection,
@@ -370,5 +485,96 @@ mod tests {
             .execute_batch("pragma user_version = 2")
             .expect("another version");
         assert!(writer(&path).is_err());
+    }
+
+    #[test]
+    fn what_the_ledger_names_leaves_the_pack_and_a_cut_short_writer_is_rolled_back() {
+        use crate::removals::{self, Removal};
+        let data = tempfile::tempdir().expect("tempdir");
+        let (whole, part, kept) = (
+            run_at(data.path(), 3, 1),
+            run_at(data.path(), 3, 2),
+            run_at(data.path(), 4, 3),
+        );
+        for run in [&whole, &part, &kept] {
+            let (path, id) = place(run).expect("place");
+            let db = writer(&path).expect("writer");
+            insert(&db, &id, 5, 0, 2, &records("secretword")).expect("insert");
+            insert(&db, &id, 6, 0, 2, &records("other")).expect("insert");
+        }
+        let name = |run: &Path| run.file_name().unwrap().to_str().unwrap().to_owned();
+        let parent = whole.parent().expect("parent");
+        let lines = [
+            Removal::recording(&name(&whole), 1000, 9),
+            Removal::output(&name(&part), 5, ([0; 16], 0), 1000, 9),
+        ];
+        removals::append(parent, &lines, true).expect("ledger");
+        let mut levelling = Levelling::default();
+        levelling.pass(data.path()).expect("level");
+        // Readers are told by the ledger; this is what the files hold.
+        let rows = |run: &Path| Pack::open(run).unwrap().unwrap().list().unwrap().len();
+        assert_eq!((rows(&whole), rows(&part), rows(&kept)), (0, 1, 2));
+        let (path, _) = place(&whole).expect("place");
+        let bytes = std::fs::read(&path).expect("pack");
+        assert!(
+            bytes.windows(10).filter(|w| w == b"secretword").count() == 0,
+            "the bytes went with the rows"
+        );
+        levelling.pass(data.path()).expect("nothing new");
+        assert_eq!(rows(&kept), 2);
+        // What could not be taken is owed, and taken once it can be.
+        let more = run_at(data.path(), 4, 4);
+        let (path, id) = place(&more).expect("place");
+        insert(
+            &writer(&path).expect("writer"),
+            &id,
+            5,
+            0,
+            2,
+            &records("later"),
+        )
+        .expect("insert");
+        removals::append(parent, &[Removal::recording(&name(&more), 1000, 9)], true)
+            .expect("ledger");
+        std::fs::rename(&path, path.with_extension("aside")).expect("aside");
+        std::fs::write(&path, b"not a database, and long enough to be read as one").expect("junk");
+        assert!(levelling.pass(data.path()).is_err());
+        std::fs::rename(path.with_extension("aside"), &path).expect("back");
+        levelling.pass(data.path()).expect("owed");
+        assert_eq!((rows(&more), rows(&kept)), (0, 2));
+    }
+
+    #[test]
+    fn a_pack_its_writer_was_cut_short_in_reads_to_no_one_until_it_is_recovered() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = run_at(data.path(), 3, 1);
+        let (path, id) = place(&run).expect("place");
+        let db = writer(&path).expect("writer");
+        insert(&db, &id, 5, 0, 2, &records("committed")).expect("insert");
+        // Mid-transaction, with pages spilled to the file: copied as it stands, the copy
+        // is what a killed writer leaves.
+        db.execute_batch("pragma cache_size = 5; begin immediate;")
+            .expect("begin");
+        for cid in 100..400 {
+            insert(&db, &id, cid, 0, 2, &records(&"x".repeat(4000))).expect("insert");
+        }
+        let crashed = tempfile::tempdir().expect("tempdir");
+        let there = crashed
+            .path()
+            .join(run.strip_prefix(data.path()).expect("under"));
+        std::fs::create_dir_all(&there).expect("run");
+        let (copy, _) = place(&there).expect("place");
+        std::fs::create_dir_all(copy.parent().expect("dir")).expect("packs");
+        let journal = |pack: &Path| {
+            let mut name = pack.to_owned().into_os_string();
+            name.push("-journal");
+            PathBuf::from(name)
+        };
+        std::fs::copy(&path, &copy).expect("pack");
+        std::fs::copy(journal(&path), journal(&copy)).expect("a journal mid-transaction");
+        assert_eq!(piped::find(&there, 5, 0), Found::Unreadable);
+        recover(crashed.path()).expect("recover");
+        assert!(matches!(piped::find(&there, 5, 0), Found::Piped(_)));
+        assert_eq!(piped::find(&there, 100, 0), Found::None);
     }
 }

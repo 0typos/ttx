@@ -312,6 +312,12 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .and_then(ttx_log::removals::writer)
         .context("read the ledgers of removals")?;
     delete::finish_all(&data_dir);
+    // Before anything reads a pack of kept output: one its writer was cut short in reads
+    // to no one until a writer has opened it. One that cannot be opened stays unreadable,
+    // which every reader says; recording does not wait on it.
+    if let Err(e) = ttx_log::packs::recover(&data_dir) {
+        eprintln!("ttxd: a pack of kept output could not be recovered: {e}");
+    }
     let deleter = Arc::new(delete::Deleter::new(data_dir.clone()));
     let mut store = Store::open(&data_dir, boot_id.clone(), clock)
         .with_context(|| format!("open store at {}", data_dir.display()))?;

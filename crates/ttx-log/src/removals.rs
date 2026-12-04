@@ -11,7 +11,8 @@
 //! ```
 //!
 //! little-endian, `len` the bytes after the checksum, which covers them. It is appended to
-//! by the daemon alone, never from the capture path, and a batch is one flush. A reader
+//! by the daemon alone, and a batch is one flush; from the capture path only for a rule's
+//! dropping of an output already in its run's pack, unflushed (`ttxd`'s `forget_packed`). A reader
 //! stops at the first record that is torn or does not check, and a writer cuts that tail
 //! off before it appends; a whole record after it, or more than a torn record's worth of it,
 //! is damage inside the file,
@@ -466,7 +467,8 @@ pub fn append(parent: &Path, removals: &[Removal], sync: bool) -> io::Result<()>
 /// Rewrite the ledger of `parent` whole, each removal as `edit` returns it. Dropping the
 /// removal of a whole recording makes its name read as never deleted: that is for a
 /// recording brought back on purpose, not for tidying. The caller holds whatever keeps
-/// appends away meanwhile (the deleter's lock): one made between the reading and the
+/// appends away meanwhile: the deleter's lock, and the capture thread stopped, which
+/// appends for a rule's drop without that lock. One made between the reading and the
 /// renaming would be lost. Only the renaming is done under the readers' lock.
 pub fn rewrite(parent: &Path, mut edit: impl FnMut(Removal) -> Option<Removal>) -> io::Result<()> {
     let path = parent.join(LEDGER);
