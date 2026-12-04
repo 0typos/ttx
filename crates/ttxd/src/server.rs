@@ -4123,25 +4123,35 @@ fn indexed_as_is(dir: &Path, source: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    entries.flatten().all(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with(".seg") || name.ends_with(".out")) {
-            return true;
-        }
-        let Ok(meta) = entry.metadata() else {
-            return false;
-        };
-        let named = format!("{name}:{}", meta.len());
+    let names = |named: String| {
         source.match_indices(&named).any(|(at, _)| {
             source[..at].ends_with([',', ' ', '"', '['])
                 && !source[at + named.len()..].starts_with(|c: char| c.is_ascii_digit())
         })
-    })
+    };
+    // What its pack holds of it counts as the files it was.
+    let Ok(packed) = ttx_log::packs::packed(dir) else {
+        return false;
+    };
+    packed
+        .iter()
+        .filter(|output| !output.expired)
+        .all(|output| names(format!("{}:{}", output.name(), output.bytes)))
+        && entries.flatten().all(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.ends_with(".seg") || name.ends_with(".out")) {
+                return true;
+            }
+            let Ok(meta) = entry.metadata() else {
+                return false;
+            };
+            names(format!("{name}:{}", meta.len()))
+        })
 }
 
 /// When a recording was last written (its segments and command output) in Unix
-/// milliseconds, and the bytes its files hold. Marker files are left out of the time:
-/// retention and sealing leave them long after.
+/// milliseconds, and the bytes its files and its rows in its pack hold. Marker files are
+/// left out of the time: retention and sealing leave them long after.
 fn held(dir: &Path) -> Option<(u64, u64)> {
     let (mut newest, mut bytes) = (None, 0u64);
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -4156,6 +4166,17 @@ fn held(dir: &Path) -> Option<(u64, u64)> {
         let name = name.to_string_lossy();
         if name.ends_with(".seg") || name.ends_with(".out") {
             newest = newest.max(meta.modified().ok());
+        }
+    }
+    // A run whose outputs were packed is no smaller and no older for it: pruning filters
+    // on these two. After the directory, so one packed meanwhile is counted twice, never
+    // not at all; and a pack that cannot be read holds an unknown amount.
+    for output in ttx_log::packs::packed(dir).ok()? {
+        if !output.expired {
+            bytes += output.bytes;
+            newest = newest.max(Some(
+                std::time::UNIX_EPOCH + Duration::from_nanos(output.ended_ns),
+            ));
         }
     }
     let since = newest?.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -5368,5 +5389,51 @@ mod tests {
             &source(r#"output ["1-0.out:3"], a.seg:10"#)
         ));
         assert_eq!(held(dir.path()).map(|(_, bytes)| bytes), Some(13));
+    }
+
+    #[test]
+    fn a_runs_packed_output_counts_as_the_file_it_was() {
+        let data = tempfile::tempdir().expect("data");
+        let hour = 3_600_000;
+        let run = data
+            .path()
+            .join("runs/1000")
+            .join(ttx_id::Id::from_parts(2 * hour, 1).to_string());
+        std::fs::create_dir_all(&run).expect("run");
+        std::fs::write(run.join("a.seg"), [0; 10]).expect("segment");
+        let source = |rest: &str| format!("rules {}, {rest}", ttx_model::RULE_VERSION);
+        let before = held(&run).expect("held");
+        let (pack, id) = ttx_log::packs::place(&run).expect("place");
+        let db = ttx_log::packs::writer(&pack).expect("writer");
+        // Ended an hour after the segment was written here.
+        let ended_ns = (before.0 + hour) * 1_000_000;
+        ttx_log::packs::insert(&db, &id, 2, 0, ended_ns, &[7; 40]).expect("insert");
+        assert!(
+            !indexed_as_is(&run, &source("x, a.seg:10")),
+            "packed output unseen"
+        );
+        assert!(indexed_as_is(
+            &run,
+            &source(r#"output ["2-0.out:40"], a.seg:10"#)
+        ));
+        // Neither smaller nor older for having been packed: pruning filters on both.
+        assert_eq!(held(&run), Some((before.0 + hour, before.1 + 40))); // An expired row holds nothing now, and need not be named.
+        ttx_log::packs::insert(&db, &id, 3, 0, ended_ns + 1, &[7; 90]).expect("insert");
+        db.execute("update output set records = null where cid = 3", [])
+            .expect("expire");
+        assert!(indexed_as_is(
+            &run,
+            &source(r#"output ["2-0.out:40"], a.seg:10"#)
+        ));
+        assert_eq!(held(&run), Some((before.0 + hour, before.1 + 40)));
+        // A pack that cannot be read: the run is not known to be indexed as it is, nor
+        // how much it holds, and so passes no filter.
+        drop(db);
+        std::fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
+        assert!(!indexed_as_is(
+            &run,
+            &source(r#"output ["2-0.out:40"], a.seg:10"#)
+        ));
+        assert_eq!(held(&run), None);
     }
 }

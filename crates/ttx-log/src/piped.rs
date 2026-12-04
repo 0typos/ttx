@@ -210,17 +210,15 @@ pub enum Found {
     Removed,
     /// Nothing was kept: not followed, or not yet written.
     None,
+    /// The run's pack could not be read, or its row fails its checksum: what it holds is
+    /// not known, and is not to be taken for nothing.
+    Unreadable,
 }
 
-/// Find a command's destination in its run: its file, or its line among the run's ends.
+/// Find a command's destination in its run: its file, its row in the run's pack
+/// ([`crate::packs`]), or its line among the run's ends.
 pub fn find(run: &Path, cid: u64, slot: u8) -> Found {
-    if crate::removals::removed_from(run, cid) {
-        return Found::Removed;
-    }
-    match find_file(run, cid, slot) {
-        Found::None => Ends::read(run).found(cid, slot),
-        found => found,
-    }
+    Ends::read(run).find(run, cid, slot)
 }
 
 /// A destination's own file, or its expiry marker.
@@ -245,6 +243,9 @@ pub struct Ends {
     ends: HashMap<(u64, u8), Record>,
     /// The run's commands whose output was removed on purpose, as the ledger had them.
     removed: HashSet<u64>,
+    /// The run's pack, where its ended destinations go from their files; or that it has
+    /// one that could not be opened.
+    pack: Option<io::Result<crate::packs::Pack>>,
 }
 
 impl Ends {
@@ -268,6 +269,7 @@ impl Ends {
         Ends {
             ends,
             removed: crate::removals::removed_commands(run).into_keys().collect(),
+            pack: crate::packs::Pack::open(run).transpose(),
         }
     }
 
@@ -301,7 +303,13 @@ impl Ends {
         if self.removed.contains(&cid) {
             return Found::Removed;
         }
-        match find_file(run, cid, slot) {
+        // The file first: a packer cut short leaves both, and they hold the same.
+        let packed = |found| match (found, &self.pack) {
+            (Found::None, Some(Ok(pack))) => pack.find(cid, slot),
+            (Found::None, Some(Err(_))) => Found::Unreadable,
+            (found, _) => found,
+        };
+        match packed(find_file(run, cid, slot)) {
             Found::None => self.found(cid, slot),
             found => found,
         }

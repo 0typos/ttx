@@ -15,6 +15,7 @@ mod crc32c;
 mod index;
 pub mod migrate;
 pub mod origin;
+pub mod packs;
 pub mod piped;
 pub mod removals;
 mod rotating;

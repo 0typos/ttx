@@ -625,7 +625,15 @@ fn one(
             })
         })
         .collect();
+    // And in the run's pack, spelt as the files they were: a destination that moves from
+    // its file to its row changes nothing here (P75).
+    if run {
+        let packed = ttx_log::packs::packed(dir)?;
+        outputs.extend(packed.iter().map(|o| format!("{}:{}", o.name(), o.bytes)));
+    }
     outputs.sort();
+    // One packed between the two listings is in both, spelt the same.
+    outputs.dedup();
     // What the ledger says was removed from the run's commands: the first word on their
     // output, whatever of it the files or the text log still hold.
     let removed = ttx_log::removals::removed_commands(dir);
@@ -2436,6 +2444,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_output_moved_to_its_runs_pack_is_indexed_the_same_and_derives_nothing_again() {
+        use ttx_log::piped::{Kind, Record};
+        const S: u64 = 1_000_000_000;
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = Id::now();
+        let dir = data.path().join("runs/1000").join(run.to_string());
+        fs::create_dir_all(&dir).expect("run");
+        let segment = Id::from_u128(7);
+        let mut w =
+            ttx_log::Writer::create(&dir.join(format!("{segment}.seg")), segment).expect("seg");
+        let args = v1::Args {
+            pid: 1,
+            tgid: 1,
+            cid: 1,
+            argv: vec!["tool".into()],
+            stdio: vec![v1::Stdio {
+                fd: 1,
+                kind: v1::stdio::Kind::Pipe.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        w.append(&ttx_frame::encode(&v1::Frame {
+            time: Some(v1::Time {
+                mono_ns: S,
+                unix_ns: S,
+            }),
+            body: Some(Body::Args(args)),
+        }))
+        .expect("append");
+        w.sync().expect("sync");
+        let records: Vec<u8> = [
+            Record {
+                ts_unix_ns: 2 * S,
+                offset: 0,
+                kind: Kind::Data,
+                data: b"packedword\n".to_vec(),
+            },
+            Record {
+                ts_unix_ns: 3 * S,
+                offset: 11,
+                kind: Kind::End,
+                data: Vec::new(),
+            },
+        ]
+        .iter()
+        .flat_map(Record::encode)
+        .collect();
+        let loose = ttx_log::piped::path(&dir, 1, 0);
+        fs::write(&loose, &records).expect("output");
+        fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
+        let db = data.path().join("index").join("index.sqlite");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert_eq!(hits(&idx, "packedword"), 1);
+        let key = format!("runs/1000/{run}");
+        let source = idx.ingested(&key).expect("ingested");
+        // As the packer does it: the row, then the file away.
+        let (pack, id) = ttx_log::packs::place(&dir).expect("place");
+        let packer = ttx_log::packs::writer(&pack).expect("writer");
+        ttx_log::packs::insert(&packer, &id, 1, 0, 3 * S, &records).expect("insert");
+        fs::remove_file(&loose).expect("unlink");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert_eq!(idx.ingested(&key).expect("ingested"), source);
+        // And an index made from nothing finds it where it now is.
+        fs::remove_dir_all(data.path().join("index")).expect("index gone");
+        fs::remove_dir_all(data.path().join("text")).expect("text gone");
+        fs::create_dir_all(data.path().join("index")).expect("mkdir");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
+        assert_eq!(hits(&idx, "packedword"), 1);
+        assert_eq!(idx.ingested(&key).expect("ingested"), source);
     }
 
     #[test]

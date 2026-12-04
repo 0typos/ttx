@@ -323,6 +323,7 @@ fn cast_piped(dir: &Path, cid: u64, out: &mut impl Write) -> anyhow::Result<()> 
                 notes.push(format!("{name} was removed on purpose"));
             }
             Found::None => {}
+            Found::Unreadable => anyhow::bail!("{name} cannot be read from its run's pack now"),
         }
     }
     anyhow::ensure!(kept, "nothing it wrote is kept");

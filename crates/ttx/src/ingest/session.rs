@@ -388,6 +388,9 @@ impl Session {
                         *bytes = bytes.filter(|_| still_waiting);
                         return still_waiting;
                     }
+                    // Its pack cannot be read now: it waits, however long it has, and is
+                    // never given up as having written nothing.
+                    Found::Unreadable => return true,
                 };
                 let Some(end) = &output.end else {
                     *bytes = bytes.filter(|_| still_waiting);

@@ -1,0 +1,374 @@
+//! Where what a command wrote lies once its command has ended (P72, P73): a row of its
+//! user's pack for the hour in its run's id, `<data>/packs/<uid>/<hours>.sqlite`, hours
+//! counted from the Unix epoch. A run's outputs are in the one pack its id names, however
+//! late they end.
+//!
+//! The daemon alone writes a pack, in place, a transaction at a time with a rollback
+//! journal; everything else opens it read-only, which makes no side file and so works where
+//! the store is mounted read-only. A writer that died mid-transaction leaves a journal a
+//! read-only reader cannot roll back: the daemon opens such a pack at start.
+//!
+//! A row is a destination. Its `records` are the bytes its loose file held
+//! ([`crate::piped`]), checked by `crc` when read. Expiry empties `records` and keeps the
+//! row (P74), so "expired" still reads apart from "never kept".
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use ttx_id::Id;
+
+use crate::piped::{self, Found};
+
+/// The directory of packs under the data root, beside `runs/`: never inside it, where every
+/// directory is a run.
+pub const DIR: &str = "packs";
+
+/// The schema's number, in the file's `user_version`: a pack of another is refused.
+const VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+create table if not exists output(
+  run blob not null,
+  cid integer not null,
+  slot integer not null,
+  -- The records' length, which stays when they expire.
+  bytes integer not null,
+  -- When it ended: its end record's time, or its file's last write if it had none.
+  ended_ns integer not null,
+  crc integer not null,
+  -- Every byte it was seen to write and how it ended (an end or a cut), from its end
+  -- record; null if it had none. They stay when the records expire.
+  seen integer,
+  kind integer,
+  -- Null once expired.
+  records blob,
+  primary key (run, cid, slot)
+) without rowid;";
+
+/// A destination of a run, as a listing has it: loose or packed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub cid: u64,
+    pub slot: u8,
+    /// The bytes of its records; of what it held, once expired.
+    pub bytes: u64,
+    /// When it ended, or was last written if it has not, in Unix nanoseconds.
+    pub ended_ns: u64,
+    pub expired: bool,
+}
+
+fn other(error: rusqlite::Error) -> io::Error {
+    io::Error::other(error)
+}
+
+/// The pack of the run at `run` (`<data>/runs/<uid>/<id>`), and the run's id as its rows
+/// have it. None for a directory that is not a run's.
+pub fn place(run: &Path) -> Option<(PathBuf, [u8; 16])> {
+    // In its one spelling: another would be another run's rows.
+    let id = Id::parse_canonical(run.file_name()?.to_str()?)?;
+    let uid = run.parent()?;
+    let runs = uid.parent()?;
+    if runs.file_name()? != "runs" {
+        return None;
+    }
+    let hours = id.unix_millis() / 3_600_000;
+    let pack = runs
+        .parent()?
+        .join(DIR)
+        .join(uid.file_name()?)
+        .join(format!("{hours:08}.sqlite"));
+    Some((pack, id.to_bytes()))
+}
+
+/// A run's pack, open for reading.
+#[derive(Debug)]
+pub struct Pack {
+    db: Connection,
+    run: [u8; 16],
+}
+
+impl Pack {
+    /// Open the pack of the run at `run`, if it has one. One that is there and cannot be
+    /// opened is an error, never "no pack": a listing that left its rows out would show
+    /// the run smaller and older than it is.
+    pub fn open(run: &Path) -> io::Result<Option<Pack>> {
+        let Some((path, run)) = place(run) else {
+            return Ok(None);
+        };
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(&path, flags).map_err(other)?;
+        Ok(Some(Pack { db, run }))
+    }
+
+    /// A destination's row: its records, or that they expired; `Found::None` for no row.
+    /// A pack that cannot be read now (its writer died mid-transaction, or it is damaged)
+    /// and records that fail their checksum are `Found::Unreadable`.
+    pub fn find(&self, cid: u64, slot: u8) -> Found {
+        let row = self
+            .db
+            .query_row(
+                "select records, crc from output where run = ?1 and cid = ?2 and slot = ?3",
+                params![self.run, cid as i64, slot],
+                |row| Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, u32>(1)?)),
+            )
+            .optional();
+        match row {
+            Ok(Some((Some(records), crc))) if crate::crc32c(&records) == crc => {
+                Found::Piped(piped::decode(&records))
+            }
+            Ok(Some((None, _))) => Found::Expired,
+            Ok(None) => Found::None,
+            Ok(Some((Some(_), _))) | Err(_) => Found::Unreadable,
+        }
+    }
+
+    /// The run's packed destinations.
+    pub fn list(&self) -> io::Result<Vec<Output>> {
+        let mut rows = self
+            .db
+            .prepare(
+                "select cid, slot, bytes, ended_ns, records is null from output where run = ?1",
+            )
+            .map_err(other)?;
+        rows.query_map(params![self.run], |row| {
+            Ok(Output {
+                cid: row.get::<_, i64>(0)? as u64,
+                slot: row.get(1)?,
+                bytes: row.get::<_, i64>(2)? as u64,
+                ended_ns: row.get::<_, i64>(3)? as u64,
+                expired: row.get(4)?,
+            })
+        })
+        .map_err(other)?
+        .collect::<Result<_, _>>()
+        .map_err(other)
+    }
+}
+
+/// The destinations of the run at `run` that are in its pack and have no file: what a
+/// listing of the run's directory no longer shows. One with a file too (the packer was cut
+/// short between the two) is left to that listing. A run with no pack has none.
+pub fn packed(run: &Path) -> io::Result<Vec<Output>> {
+    let Some(pack) = Pack::open(run)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = pack.list()?;
+    rows.retain(|row| !piped::path(run, row.cid, row.slot).exists());
+    Ok(rows)
+}
+
+impl Output {
+    /// The name its file had, or its expiry marker's: how a listing spells it.
+    pub fn name(&self) -> String {
+        let ext = if self.expired { "expired" } else { piped::EXT };
+        format!("{}-{}.{ext}", self.cid, self.slot)
+    }
+}
+
+/// Open the pack at `path` for writing, making it and its directory if need be. The
+/// daemon's alone to call. Opening rolls back what a writer cut short left.
+pub fn writer(path: &Path) -> io::Result<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let db = Connection::open(path).map_err(other)?;
+    // `extra` syncs the directory when the journal goes, so a row that was committed is
+    // not rolled back after a power loss: its loose file is taken away on that word. The
+    // bytes of a removed row leave the file with it.
+    db.execute_batch(
+        "pragma journal_mode = delete; pragma synchronous = extra; pragma secure_delete = on;",
+    )
+    .map_err(other)?;
+    let version: i64 = db
+        .query_row("pragma user_version", [], |row| row.get(0))
+        .map_err(other)?;
+    match version {
+        0 => db
+            .execute_batch(&format!("{SCHEMA} pragma user_version = {VERSION};"))
+            .map_err(other)?,
+        VERSION => {}
+        _ => {
+            return Err(io::Error::other(format!(
+                "{}: a pack of version {version}, not {VERSION}",
+                path.display()
+            )));
+        }
+    }
+    Ok(db)
+}
+
+/// Put a destination's records in its run's row of the pack `db`, over any there.
+pub fn insert(
+    db: &Connection,
+    run: &[u8; 16],
+    cid: u64,
+    slot: u8,
+    ended_ns: u64,
+    records: &[u8],
+) -> io::Result<()> {
+    let end = piped::decode(records).end;
+    db.execute(
+        "insert or replace into output (run, cid, slot, bytes, ended_ns, crc, seen, kind, records)
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            run,
+            cid as i64,
+            slot,
+            records.len() as i64,
+            ended_ns as i64,
+            crate::crc32c(records),
+            end.as_ref().map(|end| end.offset as i64),
+            end.as_ref().map(|end| end.kind as u8),
+            records
+        ],
+    )
+    .map(|_| ())
+    .map_err(other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::piped::{Kind, Record};
+
+    fn records(word: &str) -> Vec<u8> {
+        [
+            Record {
+                ts_unix_ns: 1,
+                offset: 0,
+                kind: Kind::Data,
+                data: word.as_bytes().to_vec(),
+            },
+            Record {
+                ts_unix_ns: 2,
+                offset: word.len() as u64,
+                kind: Kind::End,
+                data: Vec::new(),
+            },
+        ]
+        .iter()
+        .flat_map(Record::encode)
+        .collect()
+    }
+
+    /// A run of uid 1000, the `n`th made in the hour `hours` after the epoch.
+    fn run_at(data: &Path, hours: u64, n: u128) -> PathBuf {
+        let id = Id::from_parts(hours * 3_600_000 + 5, n);
+        let run = data.join("runs/1000").join(id.to_string());
+        std::fs::create_dir_all(&run).expect("run");
+        run
+    }
+
+    #[test]
+    fn a_runs_pack_is_named_for_its_user_and_the_hour_in_its_id() {
+        let run = Path::new("/data/runs/1000").join(Id::from_parts(7_200_000, 1).to_string());
+        let (pack, _) = place(&run).expect("a run");
+        assert_eq!(pack, Path::new("/data/packs/1000/00000002.sqlite"));
+        let observed = Path::new("/data/terminals").join(Id::from_parts(1, 1).to_string());
+        assert_eq!(place(&observed), None);
+    }
+
+    #[test]
+    fn a_packed_destination_is_found_as_its_file_was_and_a_file_stands_over_it() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = run_at(data.path(), 3, 1);
+        // No pack yet: as before there were any.
+        assert_eq!(piped::find(&run, 5, 0), Found::None);
+        let (path, id) = place(&run).expect("place");
+        let db = writer(&path).expect("writer");
+        insert(&db, &id, 5, 0, 2, &records("packed")).expect("insert");
+        // Another run of the same hour shares the pack and none of the rows.
+        let other = run_at(data.path(), 3, 2);
+        assert_ne!(other, run);
+        assert_eq!(piped::find(&other, 5, 0), Found::None);
+        // Read while the writer still holds it open.
+        let Found::Piped(found) = piped::find(&run, 5, 0) else {
+            panic!("not found");
+        };
+        assert_eq!(found, piped::decode(&records("packed")));
+        assert_eq!(
+            piped::Ends::read(&run).find(&run, 5, 0),
+            Found::Piped(found)
+        );
+        // Loose and packed both, as a packer cut short leaves them: the file is read.
+        std::fs::write(piped::path(&run, 5, 0), records("loose")).expect("loose");
+        assert_eq!(
+            piped::find(&run, 5, 0),
+            Found::Piped(piped::decode(&records("loose")))
+        );
+        assert_eq!(packed(&run).expect("packed"), []);
+        std::fs::remove_file(piped::path(&run, 5, 0)).expect("unlink");
+        let listed = packed(&run).expect("packed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name(), "5-0.out");
+        assert_eq!(listed[0].bytes, records("packed").len() as u64);
+    }
+
+    #[test]
+    fn expired_rows_and_damaged_records_are_not_given_as_output() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = run_at(data.path(), 3, 1);
+        let (path, id) = place(&run).expect("place");
+        let db = writer(&path).expect("writer");
+        insert(&db, &id, 5, 0, 2, &records("gone")).expect("insert");
+        insert(&db, &id, 6, 1, 3, &records("spoiled")).expect("insert");
+        db.execute("update output set records = null where cid = 5", [])
+            .expect("expire");
+        db.execute("update output set crc = crc + 1 where cid = 6", [])
+            .expect("damage");
+        assert_eq!(piped::find(&run, 5, 0), Found::Expired);
+        assert_eq!(piped::find(&run, 6, 1), Found::Unreadable);
+        let (seen, kind): (i64, u8) = db
+            .query_row("select seen, kind from output where cid = 5", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("what stays of an expired row");
+        assert_eq!((seen, kind), (4, Kind::End as u8));
+        let mut listed = packed(&run).expect("packed");
+        listed.sort_by_key(|o| o.cid);
+        assert_eq!(
+            listed,
+            [
+                Output {
+                    cid: 5,
+                    slot: 0,
+                    bytes: records("gone").len() as u64,
+                    ended_ns: 2,
+                    expired: true
+                },
+                Output {
+                    cid: 6,
+                    slot: 1,
+                    bytes: records("spoiled").len() as u64,
+                    ended_ns: 3,
+                    expired: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pack_that_cannot_be_read_is_not_taken_for_no_pack() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = run_at(data.path(), 3, 1);
+        let (path, _) = place(&run).expect("place");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("packs");
+        std::fs::write(&path, b"not a database, and long enough to be read as one").expect("junk");
+        assert!(packed(&run).is_err());
+        assert_eq!(piped::find(&run, 5, 0), Found::Unreadable);
+        // Its file, where it has one, is still its file.
+        std::fs::write(piped::path(&run, 5, 0), records("loose")).expect("loose");
+        assert!(matches!(piped::find(&run, 5, 0), Found::Piped(_)));
+        // And a pack of another schema is not written into.
+        std::fs::remove_file(&path).expect("junk gone");
+        writer(&path)
+            .expect("writer")
+            .execute_batch("pragma user_version = 2")
+            .expect("another version");
+        assert!(writer(&path).is_err());
+    }
+}

@@ -1982,6 +1982,7 @@ name = "ttx-log"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rusqlite",
  "tempfile",
  "thiserror",
  "ttx-id",

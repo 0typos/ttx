@@ -10,6 +10,7 @@ rust-version.workspace = true
 thiserror.workspace = true
 libc = "0.2"
 ttx-id = { path = "../ttx-id" }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"
