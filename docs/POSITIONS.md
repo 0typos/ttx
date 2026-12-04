@@ -1391,8 +1391,9 @@ What the skeptic's read changes:
   and it costs nothing when there is nothing to do.
 - A rule's `forget` of an output that may be packed writes the ledger's
   line (readers obey it at once) and leaves the row to that same pass.
-- The packer leaves out what the ledger names, checks it again after it
-  has written, and takes the loose file away only after its row is synced.
+- The packer leaves out what the ledger names and takes the loose file
+  away only after its row is synced (no second look at the ledger: see
+  "Built so" below).
   Loose is read before pack, so both being there is harmless. If the file
   is gone before the packer's own unlink (a rule's `forget` on the capture
   thread, which takes no lock), the packer takes its row back.
@@ -1407,6 +1408,19 @@ What the skeptic's read changes:
   nothing (P75).
 - The packer runs on the retention thread, under the deleter's lock, a
   bounded piece each minute; the files there now go by the same pass.
+- Built so (2026-12-04): each minute, for at most three seconds, after
+  the ledger's pass and before the caps, oldest run first within a user.
+  A file is packed only once it holds its end; one left without (a daemon
+  killed) stays a file and is retention's as before. No look at the ledger
+  after the insert: the deleter cannot come between, for the lock, and a
+  rule's `forget` is caught by the file being gone at the unlink. Not
+  closed: a daemon that dies between a row's commit and that unlink, after
+  a rule took the file and looked for the row before it was there, leaves
+  the row with no line in the ledger. A transaction is at most 1000
+  destinations or 8M. Measured on scratch (btrfs, files just written, one
+  run): 30,000 files of 200 bytes in 1.6 s. The store's 3.47 million are
+  in 7,427 runs, each with a synced commit of its own, and cold; an hour of
+  passes is the floor, and how much longer is not measured.
 - Retention counts and expires what a run has in its pack as one thing:
   the bytes of its unexpired rows, aged by the last of them to end, under
   the user's cap and under the pipes' cap and age alike. Not the one

@@ -690,7 +690,12 @@ fn forget_packed(
     from: ttx_log::unsearchable::At,
     now_ns: u64,
 ) -> io::Result<()> {
-    let packed = ttx_log::packs::packed(dir).map_or(true, |rows| rows.iter().any(|o| o.cid == cid));
+    // Its two rows asked for, not the run's every row listed: this is the capture thread.
+    let packed = ttx_log::packs::Pack::open(dir).map_or(true, |pack| {
+        pack.is_some_and(|pack| {
+            (0..2).any(|slot| pack.find(cid, slot) != ttx_log::piped::Found::None)
+        })
+    });
     let place = dir
         .parent()
         .zip(dir.file_name().and_then(|name| name.to_str()));

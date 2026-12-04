@@ -572,7 +572,12 @@ its group can outlive it.
 
 What each such command writes there is kept as well, when it is a file, a pipe or a socket: the first and last halves
 of `--output-max` bytes of each (default 256K), with a line where bytes in
-between were not kept, beside the run as `<cid>-<slot>.out`. A file on a
+between were not kept, beside the run as `<cid>-<slot>.out` while the
+command can still write there. Within a minute or so of its end that file
+moves into a row of its user's pack for the hour the run began,
+`packs/<uid>/<hours since 1970>.sqlite`, which the daemon alone writes and
+everything else reads: a store written by this version is not read whole by
+a daemon from before packs. A file on a
 local filesystem is read back at the command's end when the kernel did not
 see every write to it, if the command was still running when the daemon took
 it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there

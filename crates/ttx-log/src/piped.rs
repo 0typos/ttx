@@ -307,6 +307,12 @@ impl Ends {
         let packed = |found| match (found, &self.pack) {
             (Found::None, Some(Ok(pack))) => pack.find(cid, slot),
             (Found::None, Some(Err(_))) => Found::Unreadable,
+            // No pack when these ends were read: one made since may have taken the file.
+            (Found::None, None) => match crate::packs::Pack::open(run) {
+                Ok(Some(pack)) => pack.find(cid, slot),
+                Ok(None) => Found::None,
+                Err(_) => Found::Unreadable,
+            },
             (found, _) => found,
         };
         match packed(find_file(run, cid, slot)) {

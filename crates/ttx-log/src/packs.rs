@@ -374,6 +374,136 @@ pub fn recover(data: &Path) -> io::Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
+/// How much goes into a pack in one transaction, in destinations and in bytes: what is
+/// held in memory, and how long a reader of that pack is kept waiting at the commit.
+#[cfg(not(test))]
+const BATCH: usize = 1000;
+#[cfg(test)]
+const BATCH: usize = 2;
+const BATCH_BYTES: usize = 8 << 20;
+
+/// A destination's file by its name, `<cid>-<slot>.out`.
+fn loose(name: &std::ffi::OsStr) -> Option<(u64, u8)> {
+    let (cid, slot) = name
+        .to_str()?
+        .strip_suffix(piped::EXT)?
+        .strip_suffix('.')?
+        .split_once('-')?;
+    Some((cid.parse().ok()?, slot.parse().ok()?))
+}
+
+/// Move what the commands of the run at `run` wrote, and have ended, from their files into
+/// the run's pack (P72): a row is written and synced, and then its file taken away, so a
+/// reader finds one or both and never neither. A file with no end yet stays: its command
+/// may still write, or a daemon that stopped left it so, and it is retention's as before.
+/// Nothing of a run that was deleted, or of a command the ledger of removals names, is
+/// moved. Returns how many went, and whether it stopped at `until` with more to look at.
+/// A row that should have gone and did not (see [`take_files`]) is `owed`.
+/// The daemon's alone to call, under the lock its deletions take.
+// shortcut: a file left without an end is never packed, and is looked at each pass; give
+// it an end at its last write if daemons that are killed leave many.
+pub fn pack(
+    run: &Path,
+    until: std::time::Instant,
+    owed: &mut Levelling,
+) -> io::Result<(usize, bool)> {
+    let Some((path, id)) = place(run) else {
+        return Ok((0, false));
+    };
+    // Deleted, by its directory or by the ledger.
+    if crate::tombstone::is_tombstoned(run) {
+        return Ok((0, false));
+    }
+    let removed = crate::removals::removed_commands(run);
+    let mut files: Vec<(u64, u8)> = std::fs::read_dir(run)?
+        .flatten()
+        .filter_map(|entry| loose(&entry.file_name()))
+        .filter(|(cid, _)| !removed.contains_key(cid))
+        .collect();
+    files.sort_unstable();
+    let (mut moved, mut db) = (0, None);
+    let (mut batch, mut held) = (Vec::new(), 0);
+    let mut write = |db: &Connection, batch: &mut Vec<(u64, u8, u64, Vec<u8>)>| {
+        let rows = db.unchecked_transaction().map_err(other)?;
+        for (cid, slot, ended_ns, records) in batch.iter() {
+            insert(&rows, &id, *cid, *slot, *ended_ns, records)?;
+        }
+        rows.commit().map_err(other)?;
+        let ended: Vec<(u64, u8)> = batch.drain(..).map(|(cid, slot, ..)| (cid, slot)).collect();
+        take_files(db, &id, run, &ended, owed)
+    };
+    for (cid, slot) in files {
+        let late = std::time::Instant::now() >= until;
+        if late || batch.len() >= BATCH || held >= BATCH_BYTES {
+            if let Some(db) = &db
+                && !batch.is_empty()
+            {
+                moved += write(db, &mut batch)?;
+                held = 0;
+            }
+            if late {
+                return Ok((moved, true));
+            }
+        }
+        let file = piped::path(run, cid, slot);
+        // By its last record alone: most of what is not to be packed is never read whole.
+        if !piped::finished(&file) {
+            continue;
+        }
+        // Before any is read: a pack that cannot be written costs its run nothing more.
+        if db.is_none() {
+            db = Some(writer(&path)?);
+        }
+        // Whole, as it was read: one with its end changes no more.
+        let Ok(records) = std::fs::read(&file) else {
+            continue;
+        };
+        let Some(end) = piped::decode(&records).end else {
+            continue;
+        };
+        held += records.len();
+        batch.push((cid, slot, end.ts_unix_ns, records));
+    }
+    if let Some(db) = &db
+        && !batch.is_empty()
+    {
+        moved += write(db, &mut batch)?;
+    }
+    Ok((moved, false))
+}
+
+/// Take away the files of destinations whose rows are written. One already gone was taken
+/// by a rule on the capture thread, which holds no lock and may not have seen the row: the
+/// row goes too, now or, if it cannot, with what `owed` asks for again. (A removal by the
+/// deleter cannot come between: it takes the lock. A daemon that dies between the row and
+/// this leaves the row, with no line in the ledger if the rule looked before the row was
+/// there: not closed, and said in POSITIONS.)
+fn take_files(
+    db: &Connection,
+    id: &[u8; 16],
+    run: &Path,
+    ended: &[(u64, u8)],
+    owed: &mut Levelling,
+) -> io::Result<usize> {
+    let mut moved = 0;
+    for &(cid, slot) in ended {
+        match std::fs::remove_file(piped::path(run, cid, slot)) {
+            Ok(()) => moved += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let taken = db.execute(
+                    "delete from output where run = ?1 and cid = ?2 and slot = ?3",
+                    params![id, cid as i64, slot],
+                );
+                if taken.is_err() {
+                    owed.owed.push((run.to_owned(), Some(cid)));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(moved)
+}
+
 /// Put a destination's records in its run's row of the pack `db`, over any there.
 pub fn insert(
     db: &Connection,
@@ -600,6 +730,87 @@ mod tests {
         std::fs::rename(path.with_extension("aside"), &path).expect("back");
         levelling.pass(data.path()).expect("owed");
         assert_eq!((rows(&more), rows(&kept)), (0, 2));
+    }
+
+    #[test]
+    fn what_has_ended_moves_from_its_file_to_its_runs_pack_and_reads_the_same() {
+        use crate::removals::{self, Removal};
+        use std::time::{Duration, Instant};
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = run_at(data.path(), 3, 1);
+        let rows = |run: &Path| {
+            Pack::open(run)
+                .expect("open")
+                .expect("a pack")
+                .list()
+                .expect("list")
+                .len()
+        };
+        let soon = || Instant::now() + Duration::from_secs(60);
+        let mut owed = Levelling::default();
+        let mut pack = |run: &Path, until| pack(run, until, &mut owed);
+        assert_eq!(pack(&run, soon()).expect("nothing"), (0, false));
+        assert!(!place(&run).expect("place").0.exists());
+
+        let file = |cid: u64, slot: u8| piped::path(&run, cid, slot);
+        std::fs::write(file(1, 0), records("out")).expect("ended");
+        std::fs::write(file(1, 1), records("err")).expect("ended");
+        // More than one transaction's.
+        for cid in 10..15 {
+            std::fs::write(file(cid, 0), records("many")).expect("ended");
+        }
+        // Cut short between its row and its file's going: both there, and holding the same.
+        let (path, id) = place(&run).expect("place");
+        insert(
+            &writer(&path).expect("writer"),
+            &id,
+            1,
+            0,
+            2,
+            &records("out"),
+        )
+        .expect("row");
+        // Still written to: no end yet.
+        let writing = &records("more")[..piped::HEADER + 4];
+        std::fs::write(file(2, 0), writing).expect("writing");
+        // Removed by its owner, its file left by a crash: not carried into the pack.
+        std::fs::write(file(3, 0), records("gone")).expect("removed");
+        let name = run.file_name().unwrap().to_str().unwrap();
+        let removal = Removal::output(name, 3, ([0; 16], 0), 1000, 9);
+        removals::append(run.parent().unwrap(), &[removal], true).expect("ledger");
+        let before = piped::find(&run, 1, 0);
+        assert!(matches!(before, Found::Piped(_)));
+
+        // No time: nothing moves, and it says there is more.
+        assert_eq!(pack(&run, Instant::now()).expect("late"), (0, true));
+        assert!(file(1, 0).exists());
+        assert_eq!(pack(&run, soon()).expect("pack"), (7, false));
+        assert!(!file(1, 0).exists() && !file(1, 1).exists());
+        assert!(file(2, 0).exists() && file(3, 0).exists());
+        assert_eq!(piped::find(&run, 1, 0), before);
+        assert_eq!(rows(&run), 7);
+        assert_eq!(pack(&run, soon()).expect("again"), (0, false));
+
+        // A rule took the file after its row was written: the row goes with it.
+        std::fs::write(file(4, 0), records("held")).expect("ended");
+        let db = writer(&path).expect("writer");
+        insert(&db, &id, 4, 0, 2, &records("held")).expect("insert");
+        std::fs::remove_file(file(4, 0)).expect("forget");
+        let mut owed = Levelling::default();
+        assert_eq!(
+            take_files(&db, &id, &run, &[(4, 0)], &mut owed).expect("take"),
+            0
+        );
+        assert_eq!(piped::find(&run, 4, 0), Found::None);
+        assert!(owed.owed.is_empty());
+        drop(db);
+
+        // Nothing of a deleted run is moved.
+        std::fs::write(file(5, 0), records("late")).expect("ended");
+        let gone = Removal::recording(name, 1000, 9);
+        removals::append(run.parent().unwrap(), &[gone], true).expect("ledger");
+        assert_eq!(pack(&run, soon()).expect("deleted"), (0, false));
+        assert!(file(5, 0).exists());
     }
 
     #[test]

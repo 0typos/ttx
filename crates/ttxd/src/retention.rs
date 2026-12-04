@@ -106,15 +106,15 @@ pub fn spawn(
                         &format!("removed output could not be taken from its pack: {e}"),
                     );
                 }
+                // A pack that cannot be read or written: what it holds is not counted or does
+                // not expire, the rest goes on, and the first is said once a pass.
+                let mut pack_failed = pack_ended(&data, PACK_WITHIN, &mut removed).1;
                 let (policy, output_cap) = {
                     let status = storage
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     (Policy::of(&status), status.output_cap_bytes)
                 };
-                // A pack that cannot be read or written: what it holds is not counted or does
-                // not expire, the rest goes on, and the first is said once a pass.
-                let mut pack_failed: Option<String> = None;
                 if let Err(e) = packed.refresh(&data) {
                     pack_failed.get_or_insert(format!("count: {e}"));
                 }
@@ -206,7 +206,7 @@ pub fn spawn(
                     health.emit(
                         "retention-pack",
                         1,
-                        &format!("a pack of kept output could not be counted or expired: {failed}"),
+                        &format!("a pack of kept output could not be written, counted or expired: {failed}"),
                     );
                 }
                 let filesystem = filesystem_bytes(&data);
@@ -595,6 +595,45 @@ fn output_done(path: &Path) -> bool {
                 .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
         });
     abandoned || ttx_log::piped::read(path).is_ok_and(|p| p.end.is_some())
+}
+
+/// How long one pass may spend moving ended output into packs, deletions waiting on it.
+const PACK_WITHIN: Duration = Duration::from_secs(3);
+
+/// Move what has ended from its file into its run's pack (P72), each user's oldest runs
+/// first, for `within`: what is left is the next pass's, and so is the store's backlog.
+/// Returns how many went and the first run that failed, which stops no other.
+// shortcut: every run's directory is listed each pass, as `evict` lists it; hold the runs
+// found with nothing left by their directory's stamp if that is ever slow.
+fn pack_ended(
+    data: &Path,
+    within: Duration,
+    owed: &mut ttx_log::packs::Levelling,
+) -> (usize, Option<String>) {
+    let until = std::time::Instant::now() + within;
+    let (mut moved, mut failed) = (0, None);
+    let users = subdirs(&data.join("runs")).into_iter().filter(|user| {
+        user.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.parse::<u32>().is_ok())
+    });
+    for user in users {
+        let mut runs = subdirs(&user);
+        // A run's id begins with its time.
+        runs.sort_unstable();
+        for run in runs {
+            match ttx_log::packs::pack(&run, until, owed) {
+                Ok((n, _)) => moved += n,
+                Err(e) => {
+                    failed.get_or_insert(format!("pack {}: {e}", run.display()));
+                }
+            }
+            if std::time::Instant::now() >= until {
+                return (moved, failed);
+            }
+        }
+    }
+    (moved, failed)
 }
 
 /// Expire what a run has in its pack, and stamp its directory: the indexer holds a run it
@@ -2018,6 +2057,52 @@ mod tests {
         // Counted again, it is left out and said; the rest is counted.
         assert!(packed.refresh(root).is_err());
         assert!(packed.runs.is_empty());
+    }
+
+    #[test]
+    fn ended_output_is_packed_for_as_long_as_a_pass_may_and_a_run_that_fails_stops_no_other() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = |hours: u64| {
+            let dir = data
+                .path()
+                .join("runs/1000")
+                .join(Id::from_parts(hours * 3_600_000, 1).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            let records =
+                [(piped::Kind::Data, &b"kept"[..]), (piped::Kind::End, b"")].map(|(kind, data)| {
+                    piped::Record {
+                        ts_unix_ns: 1,
+                        offset: 0,
+                        kind,
+                        data: data.to_vec(),
+                    }
+                });
+            let bytes: Vec<u8> = records.iter().flat_map(piped::Record::encode).collect();
+            fs::write(piped::path(&dir, 5, 0), bytes).expect("output");
+            dir
+        };
+        let (stuck, old, new) = (run(1), run(2), run(3));
+        fs::create_dir_all(data.path().join("runs/packs")).expect("not a user");
+        let (pack, _) = packs::place(&stuck).expect("place");
+        fs::create_dir_all(pack.parent().expect("dir")).expect("packs");
+        fs::write(&pack, b"not a database, and long enough to be read as one").expect("junk");
+        let mut owed = packs::Levelling::default();
+        assert_eq!(
+            pack_ended(data.path(), Duration::ZERO, &mut owed),
+            (0, None)
+        );
+        let (moved, failed) = pack_ended(data.path(), Duration::from_secs(60), &mut owed);
+        assert_eq!(moved, 2);
+        assert!(failed.is_some_and(|said| said.contains("pack ")));
+        assert!(piped::path(&stuck, 5, 0).exists());
+        for dir in [&old, &new] {
+            assert!(!piped::path(dir, 5, 0).exists());
+            assert!(matches!(piped::find(dir, 5, 0), piped::Found::Piped(_)));
+        }
+        let mut packed = Packed::default();
+        assert!(packed.refresh(data.path()).is_err());
+        assert_eq!(packed.runs.len(), 2);
     }
 
     #[test]

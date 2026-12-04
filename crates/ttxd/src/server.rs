@@ -4120,7 +4120,9 @@ fn indexed_as_is(dir: &Path, source: &str) -> bool {
     if !source.starts_with(&format!("rules {}, ", ttx_model::RULE_VERSION)) {
         return false;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    // Listed before its pack is asked: an output moved between the two is in both, not neither.
+    let Ok(entries) = std::fs::read_dir(dir).map(|entries| entries.flatten().collect::<Vec<_>>())
+    else {
         return false;
     };
     let names = |named: String| {
@@ -4137,13 +4139,17 @@ fn indexed_as_is(dir: &Path, source: &str) -> bool {
         .iter()
         .filter(|output| !output.expired)
         .all(|output| names(format!("{}:{}", output.name(), output.bytes)))
-        && entries.flatten().all(|entry| {
+        && entries.iter().all(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !(name.ends_with(".seg") || name.ends_with(".out")) {
                 return true;
             }
-            let Ok(meta) = entry.metadata() else {
-                return false;
+            // Gone since it was listed: into the pack, where it was counted above.
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    return name.ends_with(".out") && e.kind() == std::io::ErrorKind::NotFound;
+                }
             };
             names(format!("{name}:{}", meta.len()))
         })
