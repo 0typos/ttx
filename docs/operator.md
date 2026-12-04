@@ -323,6 +323,14 @@ Start new managed shells with the installed `ttx`. The indexer refreshes
 existing history in place. Allow one index pass before checking new search
 features.
 
+The indexer reads a run or owned recording again only when the kernel reports
+a change to it. If text you know was recorded is missing from search, have it
+list every recording again (one slow pass on a large store):
+
+```sh
+sudo pkill -USR1 -f '^/[^ ]*ttx __indexd '
+```
+
 Replace `ttx` and `ttxd` together. A newer `ttx` against an older daemon
 silently ignores search filters the daemon does not know (`--kind`,
 `--older-than`, `--smaller-than`, `--command`): results come back wider than

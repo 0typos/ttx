@@ -63,9 +63,6 @@ type Settled = (
 /// How long a directory must have been still before its stamp is trusted: far longer than
 /// a filesystem's clock is coarse.
 const STILL: Duration = Duration::from_secs(2);
-/// How often every recording's files are listed whatever was settled, so an event the
-/// watch missed costs an hour at most.
-const DOUBT: Duration = Duration::from_secs(3600);
 
 struct Open {
     session: Session,
@@ -101,12 +98,18 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     // What the file says already, so a restart that changed nothing wakes nobody.
     let head_path = index.join("commands-head");
     let mut head = fs::read_to_string(&head_path).ok();
-    let mut doubted = Instant::now();
+    // Root's word that the watch may have missed something: SIGUSR1 has every recording's
+    // files listed again, whatever was settled. Nothing else does while the watch holds, so
+    // a write whose event was lost waits for this, or for its directory to change.
+    let doubt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGUSR1, std::sync::Arc::clone(&doubt))
+        .context("SIGUSR1")?;
     loop {
         let started = Instant::now();
-        if doubted.elapsed() > DOUBT {
+        if doubt.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("ttx indexd: SIGUSR1: listing every recording again");
             settled.clear();
-            doubted = started;
+            dirty = None;
         }
         if dirty.is_none() {
             full = started;
