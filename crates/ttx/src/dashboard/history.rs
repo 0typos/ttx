@@ -163,6 +163,7 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                     // Zero from a daemon that does not say, and never true of a recording that is listed.
                     "bytes": facts.map(|facts| facts.bytes).filter(|bytes| *bytes > 0),
                     "shell": facts.map(|facts| facts.shell.as_str()).filter(|shell| !shell.is_empty()),
+                    "keyed": facts.is_some_and(|facts| facts.keyed),
                     "typed_by": facts.map(|facts| facts.typed_by.as_str()).filter(|by| !by.is_empty()),
                     "launcher": facts.map(|facts| facts.launcher.as_str()).filter(|l| !l.is_empty()),
                     "terminal": facts.map(|facts| facts.terminal.as_str()).filter(|t| !t.is_empty()),

@@ -1355,15 +1355,15 @@ function originOf(item) {
 }
 
 // What can be recorded, the cabinet's outermost folds in this order; each folds by day within.
-// A terminal is interactive where input was written to it, by someone at an emulator or by a
-// program driving it; one a program opened only to read what was written is not.
+// A terminal is interactive where someone typed at it: its input came a key at a time. One a
+// program opened, to read from or to drive with whole lines, is not.
 const cabinetTypes = ["ttx shell / exec", "interactive terminals", "terminals", "no terminal", "no commands"];
 function typeOf(item) {
   const origin = originOf(item);
   if (origin === "no terminal") return origin;
-  // Asked before its commands are: with no input there are none to find, and every such
+  // Asked before its commands are: a program's terminal seldom has any, and every such
   // terminal would be among those with no commands.
-  if (origin === "terminals" && !item.typed_by) return "terminals";
+  if (origin === "terminals" && !item.keyed) return "terminals";
   // Typed at, with nothing to list: a shell where no command was run. It still replays.
   if (item.commands === 0 && !isRun(item)) return "no commands";
   return origin === "terminals" ? "interactive terminals" : "ttx shell / exec";

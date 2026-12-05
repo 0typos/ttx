@@ -958,10 +958,12 @@ Open it in a browser session you trust.
 has three folding sections: the sessions you are following, live terminals,
 and recorded sessions. Recorded sessions fold under shared column headings by what they are, and
 within that by the day they started: **ttx shell / exec**, **interactive
-terminals** (input was written to it: someone typed at an emulator, or a
-program drove it; the `typed` filter goes by that program's name, as in
-`typed:alacritty`), **terminals** (opened by a program only to read what
-was written; folded, and listed here whether or not commands were found), **no terminal**, which starts folded and within a
+terminals** (someone typed at it: at least eight of its early input writes
+were a key's worth, four bytes or fewer), **terminals** (opened by a
+program, to read from or to drive with whole lines, as a test or an agent
+does; folded, and listed here whether or not commands were found; the
+`typed` filter goes by the name of the program that wrote a terminal's
+input, as in `typed:tmux`), **no terminal**, which starts folded and within a
 day groups its runs under the program that launched them (`claude`, `codex`,
 `make`), each with how many times it launched and how many commands those
 ran, and **no commands**, also folded: typed at, with no command to list (a
