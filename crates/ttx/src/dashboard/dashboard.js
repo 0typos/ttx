@@ -1359,7 +1359,7 @@ function originOf(item) {
 // A terminal is interactive where the daemon traced what held it out to a program someone sits
 // at: an emulator, a multiplexer, or sshd. One a program opened for itself is not, and one
 // recorded before what held a terminal was recorded is not judged: it is with the rest.
-const cabinetTypes = ["ttx shell / exec", "interactive terminals", "terminals", "no terminal", "no commands"];
+const cabinetTypes = ["ttx shell", "ttx exec", "interactive terminals", "terminals", "no terminal", "no commands"];
 function typeOf(item) {
   const origin = originOf(item);
   if (origin === "no terminal") return origin;
@@ -1368,7 +1368,7 @@ function typeOf(item) {
   if (origin === "terminals" && !item.interactive) return "terminals";
   // Typed at, with nothing to list: a shell where no command was run. It still replays.
   if (item.commands === 0 && !isRun(item)) return "no commands";
-  return origin === "terminals" ? "interactive terminals" : "ttx shell / exec";
+  return origin === "terminals" ? "interactive terminals" : origin;
 }
 
 // Which of the cabinet's kinds, and the days within them, are folded open, as the viewer left them.

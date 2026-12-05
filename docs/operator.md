@@ -958,7 +958,8 @@ Open it in a browser session you trust.
 250, by the buttons above them) beside a cabinet on the left. The cabinet
 has three folding sections: the sessions you are following, live terminals,
 and recorded sessions. Recorded sessions fold under shared column headings by what they are, and
-within that by the day they started: **ttx shell / exec**, **interactive
+within that by the day they started: **ttx shell**, **ttx exec** (run without a terminal; at a terminal it is
+kept as a `ttx shell` session is, and listed with them), **interactive
 terminals** (what held it, traced outward, ends at a program someone sits
 at: a terminal emulator such as `kitty` or `alacritty`, a multiplexer such
 as `tmux` or `zellij`, or `sshd`, which holds a terminal only where its
