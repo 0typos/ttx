@@ -1345,16 +1345,27 @@ const cabinetFields = {
   group: { type: "text", get: () => null, missing: "the groups a session belonged to are not recorded yet" },
 };
 
-// Where a session came from: the cabinet lists each day's sessions under these, in this order.
+// Where a session came from: ttx shell, ttx exec, terminals or no terminal, which the filters go by.
 // `ttx exec` at a terminal is kept as a `ttx shell` session is, and is listed with them.
-const origins = ["ttx shell", "ttx exec", "terminals", "no terminal"];
 function originOf(item) {
   if (item.recording.startsWith("owned/")) return "ttx shell";
   if (isRun(item)) return sessionKind(item) === "ttx" ? "ttx exec" : "no terminal";
   return "terminals";
 }
 
-// Which of the cabinet's days, and the groups within them, are folded open, as the viewer left them.
+// What can be recorded, the cabinet's outermost folds in this order; each folds by day within.
+// A terminal is taken for interactive where a shell was seen writing to it or commands were found
+// in it: how it was started is not recorded.
+const cabinetTypes = ["ttx shell / exec", "interactive terminals", "terminals", "no terminal", "no commands"];
+function typeOf(item) {
+  // Nothing to list, though it still replays: a terminal a program opened for itself, or a shell nothing was typed at.
+  if (item.commands === 0 && !isRun(item)) return "no commands";
+  const origin = originOf(item);
+  if (origin !== "terminals") return origin === "no terminal" ? origin : "ttx shell / exec";
+  return item.shell || item.commands > 0 ? "interactive terminals" : "terminals";
+}
+
+// Which of the cabinet's kinds, and the days within them, are folded open, as the viewer left them.
 const dayFolds = new Map();
 function cabinetFold(className, key, open, title, note, ...body) {
   const fold = Object.assign(document.createElement("details"), { className });
@@ -1403,7 +1414,7 @@ function renderRecordings() {
   // What a run is doing changes by the second: it is written into its row, not rebuilt with the list.
   const showRuns = () => {
     const byKey = new Map(rows.map(item => [item.recording, item]));
-    for (const button of [...list.querySelectorAll(".session-row"), ...byId("quiet").querySelectorAll(".session-row")]) {
+    for (const button of list.querySelectorAll(".session-row")) {
       const item = byKey.get(button.dataset.recording);
       const status = item && button.querySelector(".session-row-state");
       if (!status) continue;
@@ -1418,11 +1429,6 @@ function renderRecordings() {
     return markRows();
   }
   list.dataset.snapshot = signature;
-  // A session with no commands has nothing to list: those wait in a fold of their own.
-  // A run with no commands has nothing at all to show, not even a replay: it is left out.
-  const quiet = found ? [] : rows.filter(item => item.commands === 0 && !isRun(item));
-  byId("quiet-box").hidden = !quiet.length;
-  label("quiet-count", quiet.length);
   const focused = document.activeElement;
   const hour = ms => new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   const row = item => {
@@ -1440,15 +1446,16 @@ function renderRecordings() {
       [item.commands == null ? "—" : String(item.commands), true],
       [item.bytes == null ? "—" : size(item.bytes), true],
     ]);
-  // Recorded sessions fold by the day they started, whatever they are ordered by: the order
-  // is within each day, and the days run newest first unless the oldest starts are asked for.
+  // Recorded sessions fold by what they are and then by the day they started, whatever they are
+  // ordered by: the order is within each day, and the days run newest first unless the oldest starts are asked for.
   const dated = !found;
   const listing = items => {
     const all = Object.assign(document.createElement("ul"), { className: "session-list" });
     all.append(...items.map(row));
     return all;
   };
-  const busy = rows.filter(item => !quiet.includes(item) && (found || !isRun(item) || item.commands !== 0));
+  // A run with no commands has nothing at all to show, not even a replay: it is left out.
+  const busy = rows.filter(item => found || !isRun(item) || item.commands !== 0);
   const hidden = item => hasTag(item.recording, HIDE);
   byId("session-cols").hidden = found || !rows.length;
   label("recorded-count", found ? "" : busy.filter(item => !hidden(item)).length);
@@ -1456,34 +1463,31 @@ function renderRecordings() {
     // What was searched for is listed whole, hidden or not.
     list.replaceChildren(listing(busy));
   } else {
-    // A fold a day, newest first unless the oldest were asked for; the first starts open. Within
-    // a day sessions are grouped by where they came from, the highlighted leading each group, and
-    // the hidden ones wait in a fold at its foot.
-    const days = Map.groupBy(busy, item => new Date(item.created_ms).toDateString());
-    const byDay = [...days].sort(([a], [b]) => (new Date(b) - new Date(a)) * (order === "started" && !down ? -1 : 1));
-    list.replaceChildren(...byDay.map(([day, items], index) => {
-      const kept = items.filter(item => !hidden(item));
-      const away = items.filter(hidden);
-      const groups = origins.flatMap(origin => {
-        const mine = kept.filter(item => originOf(item) === origin)
-          .sort((a, b) => hasTag(b.recording, HIGHLIGHT) - hasTag(a.recording, HIGHLIGHT));
-        if (!mine.length) return [];
-        if (origin !== "no terminal") return [cabinetFold("origin", `${day}|${origin}`, true, origin, mine.length, listing(mine))];
-        // Programs can start commands by the hundred: those wait folded, each program's runs
-        // together under its name (claude, codex, make, systemd), so one source can be read alone.
-        const programs = [...Map.groupBy(mine, sessionKind)].map(([program, runs]) => cabinetFold("program", `${day}|${origin}|${program}`, true, program,
-          `${count(runs.length, "launch", "es")} · ${count(runs.reduce((sum, run) => sum + (run.commands ?? 0), 0), "command")}`, listing(runs)));
-        return [cabinetFold("origin", `${day}|${origin}`, false, origin, mine.length, ...programs)];
-      });
-      return cabinetFold("day", day, index === 0,
-        new Date(day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" }),
-        count(kept.length, "session"), ...groups,
-        ...(away.length ? [cabinetFold("hidden-fold", `${day}|hidden`, false, `${away.length} hidden`, "", listing(away))] : []));
+    // A fold a kind, and in it a fold a day, the first open. Within a day the highlighted lead,
+    // and the hidden ones wait in a fold at its foot.
+    const way = order === "started" && !down ? -1 : 1;
+    list.replaceChildren(...cabinetTypes.flatMap(type => {
+      const mine = busy.filter(item => typeOf(item) === type);
+      if (!mine.length) return [];
+      const days = [...Map.groupBy(mine, item => new Date(item.created_ms).toDateString())].sort(([a], [b]) => (new Date(b) - new Date(a)) * way);
+      // Programs can start commands by the hundred, and what has no commands is seldom wanted: those wait folded.
+      const folded = type === "no terminal" || type === "no commands";
+      return [cabinetFold(type === "no commands" ? "origin quiet" : "origin", type, !folded, type, mine.filter(item => !hidden(item)).length, ...days.map(([day, items], index) => {
+        const kept = items.filter(item => !hidden(item)).sort((a, b) => hasTag(b.recording, HIGHLIGHT) - hasTag(a.recording, HIGHLIGHT));
+        const away = items.filter(hidden);
+        // With no terminal, each program's runs are together under its name (claude, codex, make,
+        // systemd), so one source can be read alone.
+        const body = !kept.length ? [] : type !== "no terminal" ? [listing(kept)]
+          : [...Map.groupBy(kept, sessionKind)].map(([program, runs]) => cabinetFold("program", `${type}|${day}|${program}`, true, program,
+            `${count(runs.length, "launch", "es")} · ${count(runs.reduce((sum, run) => sum + (run.commands ?? 0), 0), "command")}`, listing(runs)));
+        return cabinetFold("day", `${type}|${day}`, index === 0,
+          new Date(day).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" }),
+          count(kept.length, "session"), ...body,
+          ...(away.length ? [cabinetFold("hidden-fold", `${type}|${day}|hidden`, false, `${away.length} hidden`, "", listing(away))] : []));
+      }))];
     }));
   }
-  byId("quiet").replaceChildren(...quiet.map(row));
   refocus(list, focused);
-  refocus(byId("quiet"), focused);
   markRows();
 }
 
@@ -3901,7 +3905,7 @@ function focusPane(pane) {
 let stepping = null;
 // The cabinet's sessions in the order listed, those in view only; and where among them the
 // keyboard is: on a row or one of its buttons, else at the session selected.
-const stepRows = () => [...document.querySelectorAll("#sessions .session-row, #recordings .session-row, #quiet .session-row")].filter(row => row.checkVisibility());
+const stepRows = () => [...document.querySelectorAll("#sessions .session-row, #recordings .session-row")].filter(row => row.checkVisibility());
 function stepAt(rows) {
   const focused = rows.indexOf(document.activeElement.closest?.("#drawer li")?.querySelector(".session-row"));
   return focused >= 0 ? focused : rows.findIndex(row => row.hasAttribute("aria-current"));

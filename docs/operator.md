@@ -956,12 +956,15 @@ Open it in a browser session you trust.
 **Sessions** opens with the latest 25 system commands (or 50, 100, 175 or
 250, by the buttons above them) beside a cabinet on the left. The cabinet
 has three folding sections: the sessions you are following, live terminals,
-and recorded sessions. Recorded sessions fold by day under shared column
-headings, and within a day by where they came from: **ttx shell**, **ttx exec**
-(run without a terminal; at a terminal it is kept as a `ttx shell` session is),
-**terminals**, and **no terminal**, which starts folded and groups its runs
-under the program that launched them (`claude`, `codex`, `make`), each with
-how many times it launched and how many commands those ran; a click on a heading orders the sessions within each day by that
+and recorded sessions. Recorded sessions fold under shared column headings by what they are, and
+within that by the day they started: **ttx shell / exec**, **interactive
+terminals** (a shell was seen writing to it, or commands were found in it),
+**terminals** (the rest), **no terminal**, which starts folded and within a
+day groups its runs under the program that launched them (`claude`, `codex`,
+`make`), each with how many times it launched and how many commands those
+ran, and **no commands**, also folded: captured, with no command to list (a
+terminal a program opened for itself, or a shell nothing was typed at), and
+each still replays. A kind with nothing in it is not listed; a click on a heading orders the sessions within each day by that
 column, and a second click turns the order round. The headings are: name or short id, kind, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from

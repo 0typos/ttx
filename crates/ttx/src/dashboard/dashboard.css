@@ -121,11 +121,9 @@ body:not([data-view=session-list]) :is(.drawer-clip, #drawer-toggle) { display: 
 .rail-heading { font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-block: .5rem .35rem; }
 .rail-heading span { color: var(--cyan); }
 .rail-heading #recordings-title { color: inherit; }
-details#quiet-box { margin: .5rem 0 0; padding: 0; border: 0; color: inherit; }
-#quiet-box summary { cursor: pointer; }
-#quiet-box .session-row { opacity: .75; }
+details.quiet .session-row { opacity: .75; }
 #following-box { padding-block-end: .3rem; border-block-end: 1px solid var(--stroke); }
-/* Each of the cabinet's sections folds, and so does each day of what was recorded. */
+/* Each of the cabinet's sections folds, and so does each kind of what was recorded, and each day in it. */
 /* How many of the latest commands to show: a row of sizes, one pressed. */
 .feed-size { display: inline-flex; align-items: center; gap: .2rem; font-size: .78rem; color: var(--muted); }
 .feed-size button { min-height: 1.7rem; padding: .1rem .45rem; font: .74rem var(--mono); }
@@ -137,7 +135,7 @@ details#quiet-box { margin: .5rem 0 0; padding: 0; border: 0; color: inherit; }
 .help-keys { display: grid; grid-template-columns: max-content 1fr; gap: .35rem .9rem; margin: 0 0 .7rem; }
 .help-keys dt, .help-keys dd { margin: 0; }
 details.bucket, details.day { margin: 0; padding: 0; border: 0; color: inherit; background: none; }
-details.day > summary { padding: .2rem .1rem; font: 650 .78rem var(--mono); color: var(--ink); border-block-start: 1px solid var(--stroke); }
+details.origin > summary { padding: .2rem .1rem; font: 650 .78rem var(--mono); color: var(--cyan); border-block-start: 1px solid var(--stroke); }
 /* A command sits in from the one that started it, a step a level. */
 .command-entry[data-depth="1"] .command-name { padding-inline-start: 1.1rem; }
 .command-entry[data-depth="2"] .command-name { padding-inline-start: 2.2rem; }
@@ -146,7 +144,7 @@ details.day > summary { padding: .2rem .1rem; font: 650 .78rem var(--mono); colo
 .command-entry[data-depth="5"] .command-name { padding-inline-start: 5.5rem; }
 .command-entry[data-depth="6"] .command-name { padding-inline-start: 6.6rem; }
 .command-entry[data-depth] .command-name::before { content: "↳ "; color: var(--muted); }
-details.day > summary .meta { font-weight: 400; font-size: .72rem; }
+details.origin > summary .meta, details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 .session-list { margin: 0 0 .3rem; padding: 0; list-style: none; }
 /* In a window too narrow for the columns, the recorded table scrolls sideways within the cabinet. */
 #recorded-box { overflow-x: auto; }
@@ -174,8 +172,8 @@ details.day > summary .meta { font-weight: 400; font-size: .72rem; }
 details.origin, details.hidden-fold, details.program { margin: 0; padding: 0; border: 0; color: inherit; }
 /* Under "no terminal", each launching program's runs are a fold of their own, a step in. */
 details.program { margin-inline-start: .7rem; }
-details.program > summary { padding: .2rem .5rem .05rem; font: 650 .72rem var(--mono); color: var(--ink); }
-details.origin > summary { padding: .25rem .5rem .05rem; font: 650 .7rem var(--mono); color: var(--cyan); }
+details.program > summary { padding: .2rem .5rem .05rem; font: 650 .7rem var(--mono); color: var(--muted); }
+details.day > summary { padding: .25rem .5rem .05rem; font: 650 .72rem var(--mono); color: var(--ink); }
 details.hidden-fold > summary { padding: .1rem .5rem .25rem; font: .72rem var(--mono); color: var(--muted); }
 details.hidden-fold .session-row { opacity: .62; }
 /* A row's actions, in the top layer under the button that opened them. */
