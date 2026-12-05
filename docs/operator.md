@@ -425,6 +425,7 @@ value.
 | `--pin-dir DIR` / `--no-pin` | `pin_dir` / `pin = false` | `/sys/fs/bpf/ttx` | Kernel capture continuity across daemon restarts |
 | `--indexer TTX` / `--no-indexer` | `indexer.path` / `indexer.enabled = false` | `ttx` beside `ttxd` when available | Derived history, search, and retained text |
 | `--relay-commands A,B` | `relay_commands = ["a", "b"]` | Built-in remote-client list | Commands considered possible relays to another terminal |
+| `--interactive-programs A,B` | `interactive_programs = ["a", "b"]` | Built-in list of emulators, multiplexers and sshd | Programs someone sits at: a terminal held in the end by one is listed as interactive. Names as the kernel has them (15 bytes); the list given replaces the built-in one, and what is already recorded is judged by it after a restart |
 
 Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes; in the file,
 a size or age is a string (`"20G"`, `"30d"`) or a whole number of bytes or
@@ -961,7 +962,7 @@ within that by the day they started: **ttx shell / exec**, **interactive
 terminals** (what held it, traced outward, ends at a program someone sits
 at: a terminal emulator such as `kitty` or `alacritty`, a multiplexer such
 as `tmux` or `zellij`, or `sshd`, which holds a terminal only where its
-client asked for one; so a terminal `script` opened inside `kitty` is
+client asked for one; the list is `interactive_programs` in `ttxd.toml`; so a terminal `script` opened inside `kitty` is
 interactive, by `script < kitty`), **terminals** (held in the end by
 anything else, as a test's or an agent's are; where the trace stopped
 short; and every terminal recorded before the daemon recorded this, which

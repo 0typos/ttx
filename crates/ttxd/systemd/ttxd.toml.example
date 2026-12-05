@@ -41,6 +41,11 @@ allow_input = false
 # Flag: --relay-commands.
 relay_commands = ["ssh", "mosh-client", "telnet", "et", "kubectl"]
 
+# Programs someone sits at: a terminal held in the end by one is listed as interactive.
+# Takes a list of program names, as the kernel has them (15 bytes).
+# Flag: --interactive-programs.
+interactive_programs = ["kitty", "alacritty", "foot", "ghostty", "wezterm-gui", "konsole", "xterm", "urxvt", "st", "gnome-terminal-", "kgx", "ptyxis", "ptyxis-agent", "xfce4-terminal", "terminator", "tilix", "cosmic-term", "rio", "contour", "tmux", "tmux: server", "zellij", "screen", "sshd-session", "sshd", "mosh-server"]
+
 # The indexer derives text and commands from the store and answers searches.
 [indexer]
 

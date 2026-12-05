@@ -948,8 +948,9 @@ pts50 < node                             whole, node           not interactive
   and one released in an outage would have none (skeptic, 2026-12-05). Like the state, it
   heads each later segment, so it outlasts the expiry of the first.
 - **Names, and the verdict where the list is.** The frame holds the programs' names, so a
-  list that was wrong reclassifies what is already recorded; the list (`live::INTERACTIVE`)
-  is the daemon's, beside `SHELLS`, and the listing serves the names with the verdict.
+  list that was wrong reclassifies what is already recorded; the list is the daemon's,
+  `interactive_programs` in `ttxd.toml` (the user, 2026-12-05; default `live::INTERACTIVE`),
+  read at start like `relay_commands`, and the listing serves the names with the verdict.
 - **When.** Asked as input reaches the terminal: only a write to the master shows who holds
   it. A terminal never written to has no frame and is not judged. A walk that reached the
   end is not replaced by a later one that did not (the holder may exit first).

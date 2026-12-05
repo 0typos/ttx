@@ -360,6 +360,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         )?;
     }
     program::set_ttx(opts.indexer.clone().or_else(indexer::default_binary));
+    live::set_interactive(opts.interactive_programs);
     let live: SharedLive = Arc::new(Mutex::new(Live::new(opts.relay_commands)));
     lock(&live)?.census(Path::new("/proc"));
     // Root's rules are in the kernel's table before freshly loaded programs attach.

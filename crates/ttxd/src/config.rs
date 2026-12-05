@@ -67,6 +67,9 @@ struct Cli {
     /// Commands taken as relays to another terminal [default: built-in list]
     #[arg(long, value_name = "A,B", help_heading = "Capture")]
     relay_commands: Option<String>,
+    /// Programs a terminal held by is interactive [default: built-in list]
+    #[arg(long, value_name = "A,B", help_heading = "Capture")]
+    interactive_programs: Option<String>,
 
     /// Recorded terminal bytes kept [default: 20G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
@@ -162,6 +165,7 @@ struct File {
     level: Option<Level>,
     allow_input: Option<bool>,
     relay_commands: Option<Vec<String>>,
+    interactive_programs: Option<Vec<String>>,
     #[serde(default)]
     indexer: IndexerFile,
     #[serde(default)]
@@ -282,6 +286,8 @@ pub struct Options {
     pub data_dir: PathBuf,
     pub pin_dir: Option<PathBuf>,
     pub relay_commands: Vec<String>,
+    /// Programs someone sits at: a terminal held in the end by one is interactive (P76).
+    pub interactive_programs: Vec<String>,
     /// The `ttx` binary whose `__indexd` indexes the store, if any.
     pub indexer: Option<PathBuf>,
     /// Retention's limits before a saved policy.
@@ -405,12 +411,14 @@ impl Options {
             retention.kind_max_ages[k] =
                 pick(s, KIND_AGE_KEYS[k], 0, kinds[k].max_age, flag_ages[k]);
         }
-        let relay_commands = cli.relay_commands.map(|list| {
+        let listed = |list: String| {
             list.split(',')
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned)
                 .collect()
-        });
+        };
+        let relay_commands = cli.relay_commands.map(listed);
+        let interactive_programs = cli.interactive_programs.map(listed);
         Ok(Options {
             data_dir: pick(
                 s,
@@ -446,6 +454,13 @@ impl Options {
                 live::RELAY_COMMANDS.iter().map(|&c| c.to_owned()).collect(),
                 file.relay_commands,
                 relay_commands,
+            ),
+            interactive_programs: pick(
+                s,
+                "interactive_programs",
+                live::INTERACTIVE.iter().map(|&c| c.to_owned()).collect(),
+                file.interactive_programs,
+                interactive_programs,
             ),
             indexer: pick(
                 s,
@@ -630,6 +645,13 @@ pub(crate) const SETTINGS: &[Setting] = &[
         takes: "a list of command names",
         flag: "--relay-commands",
         doc: "Commands taken as relays to another terminal.",
+        example: None,
+    },
+    Setting {
+        key: "interactive_programs",
+        takes: "a list of program names, as the kernel has them (15 bytes)",
+        flag: "--interactive-programs",
+        doc: "Programs someone sits at: a terminal held in the end by one is listed as interactive.",
         example: None,
     },
     Setting {
@@ -932,6 +954,11 @@ impl Options {
             "relay_commands",
             "relay_commands",
             self.relay_commands.clone().into(),
+        );
+        row(
+            "interactive_programs",
+            "interactive_programs",
+            self.interactive_programs.clone().into(),
         );
         match &self.indexer {
             Some(binary) => row("indexer.path", "indexer", path(binary)),
@@ -1250,6 +1277,7 @@ mod tests {
             )
         );
         assert_eq!(example.relay_commands, defaults.relay_commands);
+        assert_eq!(example.interactive_programs, defaults.interactive_programs);
         assert_eq!(
             (example.output_cap, example.output_max),
             (defaults.output_cap, defaults.output_max)
@@ -1314,6 +1342,7 @@ mod tests {
                 ("level", _) => "\"pipes\"",
                 ("allow_input", _) => "true",
                 ("relay_commands", _) => "[\"tmux\"]",
+                ("interactive_programs", _) => "[\"kitty\"]",
                 ("attestation.terminals", _) => "[\"kitty\"]",
                 ("retention.output_max", _) => "\"4K\"",
                 _ => "\"/srv/x\"",

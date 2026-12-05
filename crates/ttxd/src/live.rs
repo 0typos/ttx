@@ -31,7 +31,7 @@ use ttx_id::Id;
 
 use crate::sockets::Sockets;
 
-/// Programs someone sits at, by the names the kernel has for them (15 bytes, as at exec or
+/// The default of `interactive_programs`: programs someone sits at, by the names the kernel has for them (15 bytes, as at exec or
 /// as they have since called themselves): a terminal held in the end by one of these is
 /// interactive. Emulators, multiplexers, and sshd, which holds a terminal only where its
 /// client asked for one.
@@ -65,14 +65,23 @@ pub const INTERACTIVE: &[&str] = &[
     "mosh-server",
 ];
 
-/// Whether what held a terminal ends at a program someone sits at ([`INTERACTIVE`]). One
-/// whose walk did not reach the end is not judged.
+/// The configured list in place of [`INTERACTIVE`] (`interactive_programs`), set once at
+/// start.
+static INTERACTIVE_SET: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Take the configured programs someone sits at. Once: a second call changes nothing.
+pub fn set_interactive(programs: Vec<String>) {
+    let _ = INTERACTIVE_SET.set(programs);
+}
+
+/// Whether what held a terminal ends at a program someone sits at: one of the configured
+/// list, else of [`INTERACTIVE`]. One whose walk did not reach the end is not judged.
 pub fn interactive(held: &ttx_frame::v1::Held) -> bool {
-    held.whole
-        && held
-            .by
-            .last()
-            .is_some_and(|root| INTERACTIVE.contains(&root.as_str()))
+    let sat_at = |root: &String| match INTERACTIVE_SET.get() {
+        Some(set) => set.contains(root),
+        None => INTERACTIVE.contains(&root.as_str()),
+    };
+    held.whole && held.by.last().is_some_and(sat_at)
 }
 
 /// Rule 3's default list, shared with command derivation.
