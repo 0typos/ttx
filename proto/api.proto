@@ -640,6 +640,10 @@ message RecordingFacts {
   string launcher = 6;
   // For a run: the recording of the terminal its launcher was on, where it was on one.
   string terminal = 7;
+  // The program first seen writing input to its terminal (`alacritty`, `tmux: server`, `sshd`),
+  // or empty where none was among its early frames: a terminal a program opened only to read
+  // from is written no input. What the daemon typed for an administrator does not count.
+  string typed_by = 8;
 }
 
 // For the command worker's `matches`: what the index holds of each key it has taken in.

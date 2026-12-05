@@ -1335,6 +1335,7 @@ const cabinetFields = {
   origin: { type: "text", get: item => originOf(item) },
   kind: { type: "text", get: item => sessionKind(item) },
   by: { type: "text", get: item => item.by ?? "" },
+  typed: { type: "text", get: item => item.typed_by ?? "" },
   // What a find lists has no start, only when its newest match was.
   started: { type: "time", get: item => item.created_ms ?? item.last_ms },
   ended: { type: "time", get: item => item.ended_ms },
@@ -1354,15 +1355,15 @@ function originOf(item) {
 }
 
 // What can be recorded, the cabinet's outermost folds in this order; each folds by day within.
-// A terminal is taken for interactive where a shell was seen writing to it or commands were found
-// in it: how it was started is not recorded.
+// A terminal is interactive where input was written to it, by someone at an emulator or by a
+// program driving it; one a program opened only to read what was written is not.
 const cabinetTypes = ["ttx shell / exec", "interactive terminals", "terminals", "no terminal", "no commands"];
 function typeOf(item) {
   // Nothing to list, though it still replays: a terminal a program opened for itself, or a shell nothing was typed at.
   if (item.commands === 0 && !isRun(item)) return "no commands";
   const origin = originOf(item);
   if (origin !== "terminals") return origin === "no terminal" ? origin : "ttx shell / exec";
-  return item.shell || item.commands > 0 ? "interactive terminals" : "terminals";
+  return item.typed_by ? "interactive terminals" : "terminals";
 }
 
 // Which of the cabinet's kinds, and the days within them, are folded open, as the viewer left them.

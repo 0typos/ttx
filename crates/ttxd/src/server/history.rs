@@ -478,6 +478,13 @@ fn list_recordings(
                         .then_some(first)
                 }),
             };
+            // Only the daemon's own recordings: a spool's frames are its user's to shape.
+            let seen = match &parsed {
+                Some(observed @ RecordingKey::Observed(_)) => {
+                    terminal_seen(key, &observed.dir(data), written_ms)
+                }
+                _ => Seen::default(),
+            };
             let facts = ttx_api::v1::RecordingFacts {
                 commands: counted.as_ref().map(|counted| {
                     counted
@@ -488,14 +495,8 @@ fn list_recordings(
                 written_ms,
                 bytes,
                 uid,
-                // Only the daemon's own recordings: a spool's frames are its user's to shape.
-                shell: match &parsed {
-                    Some(observed @ RecordingKey::Observed(_)) => {
-                        shell_seen(key, &observed.dir(data), written_ms)
-                    }
-                    _ => None,
-                }
-                .unwrap_or_default(),
+                shell: seen.shell.unwrap_or_default(),
+                typed_by: seen.typed_by.unwrap_or_default(),
                 launcher,
                 terminal,
             };
@@ -682,36 +683,73 @@ fn run_seen(key: &str, dir: &Path) -> Option<(String, String)> {
     Some(found)
 }
 
-/// The shell that wrote to a recording's terminal: the first of its early output frames a
-/// known shell wrote. A terminal a program opened for itself has none. Remembered once the
-/// answer is settled: found, looked for through every early frame, or not found in a
-/// recording an hour quiet.
+/// What the early frames of a recording's terminal say of how it was used.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Seen {
+    /// The first known shell that wrote output to it. A terminal a program opened for itself
+    /// has none.
+    pub shell: Option<String>,
+    /// The first program that wrote input to it, the daemon aside: the emulator someone typed
+    /// at, or a program driving it. A terminal opened only to be read from has none.
+    pub typed_by: Option<String>,
+}
+
+/// The shell that wrote to a recording's terminal: [`Seen::shell`] of [`terminal_seen`].
+#[cfg(test)]
 pub(super) fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<String> {
+    terminal_seen(key, dir, written_ms).shell
+}
+
+/// What a recording's early frames say of its terminal. What was found is remembered, and
+/// not looked for again once the answer is settled: both found, every early frame looked
+/// through, or the recording an hour quiet.
+// shortcut: only the first 400 frames are read, so input that first comes after them is not seen; keep a note at the first input if that is found to matter.
+pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
     use ttx_frame::v1::frame::Body;
     const FRAMES: usize = 400;
-    static SEEN: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
-    if let Some(known) = SEEN
+    static SEEN: Mutex<Option<HashMap<String, (Seen, bool)>>> = Mutex::new(None);
+    let (known, settled) = SEEN
         .lock()
         .ok()
         .and_then(|seen| seen.as_ref()?.get(key).cloned())
-    {
+        .unwrap_or_default();
+    if settled {
         return known;
     }
-    let mut read = 0;
-    let found = ttx_log::Reader::open(&earliest_segment(dir)?)
-        .ok()?
+    let (mut read, mut found) = (0, known);
+    let frames = earliest_segment(dir).and_then(|segment| ttx_log::Reader::open(&segment).ok());
+    for payload in frames
+        .into_iter()
+        .flatten()
         .take(FRAMES)
         .map_while(Result::ok)
-        .inspect(|_| read += 1)
-        .find_map(|payload| match ttx_frame::decode(&payload).ok()?.body? {
-            Body::Output(output) => {
-                let comm = output.writer?.comm;
-                crate::live::SHELLS.contains(&comm.as_str()).then_some(comm)
+    {
+        read += 1;
+        match ttx_frame::decode(&payload)
+            .ok()
+            .and_then(|frame| frame.body)
+        {
+            Some(Body::Output(output)) if found.shell.is_none() => {
+                found.shell = output
+                    .writer
+                    .map(|writer| writer.comm)
+                    .filter(|comm| crate::live::SHELLS.contains(&comm.as_str()));
             }
-            _ => None,
-        });
-    let quiet = recording_is_quiet(SystemTime::now(), written_ms);
-    if (found.is_some() || read == FRAMES || quiet)
+            Some(Body::Input(input))
+                if found.typed_by.is_none() && input.source() != ttx_frame::v1::Source::Api =>
+            {
+                found.typed_by = input.writer.map(|writer| writer.comm);
+            }
+            _ => {}
+        }
+        if found.shell.is_some() && found.typed_by.is_some() {
+            break;
+        }
+    }
+    let settled = (found.shell.is_some() && found.typed_by.is_some())
+        || read == FRAMES
+        || recording_is_quiet(SystemTime::now(), written_ms);
+    if (settled || found != Seen::default())
         && let Ok(mut seen) = SEEN.lock()
     {
         let seen = seen.get_or_insert_with(HashMap::new);
@@ -719,7 +757,7 @@ pub(super) fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<Strin
         if seen.len() >= 20_000 {
             seen.clear();
         }
-        seen.insert(key.to_owned(), found.clone());
+        seen.insert(key.to_owned(), (found.clone(), settled));
     }
     found
 }
@@ -1671,6 +1709,63 @@ exec /bin/cat "$index/reply"
                 later
             );
         }
+    }
+
+    #[test]
+    fn who_typed_at_a_terminal_is_the_first_to_write_it_input_and_never_the_daemon() {
+        let input = |comm: &str, source: v1::Source| {
+            Body::Input(v1::Input {
+                writer: Some(v1::Writer {
+                    comm: comm.into(),
+                    ..Default::default()
+                }),
+                source: source.into(),
+                ..Default::default()
+            })
+        };
+        let recording = tempfile::tempdir().expect("recording");
+        let segment = Id::from_u128(1);
+        let mut writer =
+            ttx_log::Writer::create(&recording.path().join(format!("{segment}.seg")), segment)
+                .expect("segment");
+        for body in [
+            input("ttxd", v1::Source::Api),
+            Body::Output(v1::Output {
+                writer: Some(v1::Writer {
+                    comm: "fish".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            input("alacritty", v1::Source::Unknown),
+            input("tmux: server", v1::Source::Unknown),
+        ] {
+            writer
+                .append(&ttx_frame::encode(&v1::Frame {
+                    time: None,
+                    body: Some(body),
+                }))
+                .expect("frame");
+        }
+        writer.flush().expect("publish frames");
+        assert_eq!(
+            terminal_seen(&Id::now().to_string(), recording.path(), u64::MAX),
+            Seen {
+                shell: Some("fish".into()),
+                typed_by: Some("alacritty".into()),
+            }
+        );
+        // One a program only read from: output, and no input but the daemon's.
+        let read = tempfile::tempdir().expect("recording");
+        write_segment(
+            read.path(),
+            Id::from_u128(1),
+            input("ttxd", v1::Source::Api),
+        );
+        assert_eq!(
+            terminal_seen(&Id::now().to_string(), read.path(), u64::MAX).typed_by,
+            None
+        );
     }
 
     #[test]
