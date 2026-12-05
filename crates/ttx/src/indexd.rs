@@ -2497,6 +2497,9 @@ mod tests {
         .collect();
         let loose = ttx_log::piped::path(&dir, 1, 0);
         fs::write(&loose, &records).expect("output");
+        // And one that expired as a file.
+        let marker = dir.join("2-0.expired");
+        fs::write(&marker, "retention: over the cap\n").expect("marker");
         fs::write(dir.join(RUN_CLOSED), b"").expect("closed");
         let db = data.path().join("index").join("index.sqlite");
         fs::create_dir_all(data.path().join("index")).expect("mkdir");
@@ -2505,11 +2508,15 @@ mod tests {
         assert_eq!(hits(&idx, "packedword"), 1);
         let key = format!("runs/1000/{run}");
         let source = idx.ingested(&key).expect("ingested");
-        // As the packer does it: the row, then the file away.
-        let (pack, id) = ttx_log::packs::place(&dir).expect("place");
-        let packer = ttx_log::packs::writer(&pack).expect("writer");
-        ttx_log::packs::insert(&packer, &id, 1, 0, 3 * S, &records).expect("insert");
-        fs::remove_file(&loose).expect("unlink");
+        assert!(
+            source
+                .as_ref()
+                .is_some_and(|s| s.contains("2-0.expired:24") && s.contains("1-0.out:"))
+        );
+        let soon = std::time::Instant::now() + Duration::from_secs(60);
+        let moved = ttx_log::packs::pack(&dir, soon, &mut Default::default()).expect("pack");
+        assert_eq!(moved, (2, false));
+        assert!(!loose.exists() && !marker.exists());
         pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("pass");
         assert_eq!(idx.ingested(&key).expect("ingested"), source);
         // And an index made from nothing finds it where it now is.

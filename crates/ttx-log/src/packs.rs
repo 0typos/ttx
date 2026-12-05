@@ -32,9 +32,11 @@ create table if not exists output(
   run blob not null,
   cid integer not null,
   slot integer not null,
-  -- The records' length, which stays when they expire.
+  -- The records' length, which stays when they expire. Of one that expired as a file, its
+  -- marker's length: how a listing of the run spelt it, and still does (P75).
   bytes integer not null,
-  -- When it ended: its end record's time, or its file's last write if it had none.
+  -- When it ended: its end record's time, or its file's last write if it had none. Of
+  -- one that expired as a file, when it expired.
   ended_ns integer not null,
   crc integer not null,
   -- Every byte it was seen to write and how it ended (an end or a cut), from its end
@@ -51,7 +53,8 @@ create table if not exists output(
 pub struct Output {
     pub cid: u64,
     pub slot: u8,
-    /// The bytes of its records; of what it held, once expired.
+    /// The bytes of its records; of what it held, once expired; of its marker, if it
+    /// expired as a file.
     pub bytes: u64,
     /// When it ended, or was last written if it has not, in Unix nanoseconds.
     pub ended_ns: u64,
@@ -382,21 +385,26 @@ const BATCH: usize = 1000;
 const BATCH: usize = 2;
 const BATCH_BYTES: usize = 8 << 20;
 
-/// A destination's file by its name, `<cid>-<slot>.out`.
-fn loose(name: &std::ffi::OsStr) -> Option<(u64, u8)> {
-    let (cid, slot) = name
-        .to_str()?
-        .strip_suffix(piped::EXT)?
-        .strip_suffix('.')?
-        .split_once('-')?;
-    Some((cid.parse().ok()?, slot.parse().ok()?))
+/// A destination by the name of its file, `<cid>-<slot>.out`, or of the marker left where
+/// that expired, `<cid>-<slot>.expired` (a segment's marker has its id for a name, and is
+/// none): the destination, and whether it is the marker.
+fn loose(name: &std::ffi::OsStr) -> Option<(u64, u8, bool)> {
+    let (stem, ext) = name.to_str()?.rsplit_once('.')?;
+    let marker = match ext {
+        "expired" => true,
+        piped::EXT => false,
+        _ => return None,
+    };
+    let (cid, slot) = stem.split_once('-')?;
+    Some((cid.parse().ok()?, slot.parse().ok()?, marker))
 }
 
 /// Move what the commands of the run at `run` wrote, and have ended, from their files into
 /// the run's pack (P72): a row is written and synced, and then its file taken away, so a
 /// reader finds one or both and never neither. A file with no end yet stays: its command
 /// may still write, or a daemon that stopped left it so, and it is retention's as before.
-/// Nothing of a run that was deleted, or of a command the ledger of removals names, is
+/// The marker of one that expired as a file goes the same way, to a row with no records,
+/// which says what the marker said (P74). Nothing of a run that was deleted, or of a command the ledger of removals names, is
 /// moved. Returns how many went, and whether it stopped at `until` with more to look at.
 /// A row that should have gone and did not (see [`take_files`]) is `owed`.
 /// The daemon's alone to call, under the lock its deletions take.
@@ -415,12 +423,13 @@ pub fn pack(
         return Ok((0, false));
     }
     let removed = crate::removals::removed_commands(run);
-    let mut files: Vec<(u64, u8)> = std::fs::read_dir(run)?
+    let (mut markers, mut files): (Vec<_>, Vec<_>) = std::fs::read_dir(run)?
         .flatten()
         .filter_map(|entry| loose(&entry.file_name()))
-        .filter(|(cid, _)| !removed.contains_key(cid))
-        .collect();
+        .filter(|(cid, ..)| !removed.contains_key(cid))
+        .partition(|&(.., marker)| marker);
     files.sort_unstable();
+    markers.sort_unstable();
     let (mut moved, mut db) = (0, None);
     let (mut batch, mut held) = (Vec::new(), 0);
     let mut write = |db: &Connection, batch: &mut Vec<(u64, u8, u64, Vec<u8>)>| {
@@ -432,7 +441,7 @@ pub fn pack(
         let ended: Vec<(u64, u8)> = batch.drain(..).map(|(cid, slot, ..)| (cid, slot)).collect();
         take_files(db, &id, run, &ended, owed)
     };
-    for (cid, slot) in files {
+    for (cid, slot, _) in files {
         let late = std::time::Instant::now() >= until;
         if late || batch.len() >= BATCH || held >= BATCH_BYTES {
             if let Some(db) = &db
@@ -469,7 +478,72 @@ pub fn pack(
     {
         moved += write(db, &mut batch)?;
     }
+    for batch in markers.chunks(BATCH) {
+        if std::time::Instant::now() >= until {
+            return Ok((moved, true));
+        }
+        // Those to go, with their lengths and when they expired.
+        let expired: Vec<_> = batch
+            .iter()
+            .filter_map(|&(cid, slot, _)| {
+                let file = piped::path(run, cid, slot);
+                let marker = crate::tombstone::expired_marker(&file);
+                let meta = std::fs::symlink_metadata(&marker).ok()?;
+                // One whose file is still there (retention was cut short between the
+                // two) waits for the file.
+                (meta.is_file() && !file.exists()).then_some((cid, slot, marker, meta))
+            })
+            .collect();
+        if expired.is_empty() {
+            continue;
+        }
+        let db = match &db {
+            Some(db) => db,
+            None => db.insert(writer(&path)?),
+        };
+        moved += take_markers(db, &id, &expired)?;
+    }
     Ok((moved, false))
+}
+
+/// Give the markers of `expired` destinations way to rows that say the same, each written
+/// and synced before its marker goes. A row already there, of a destination packed before
+/// it expired as a file, keeps its length and loses its records.
+fn take_markers(
+    db: &Connection,
+    id: &[u8; 16],
+    expired: &[(u64, u8, PathBuf, std::fs::Metadata)],
+) -> io::Result<usize> {
+    use std::time::UNIX_EPOCH;
+    let rows = db.unchecked_transaction().map_err(other)?;
+    for (cid, slot, _, meta) in expired {
+        // When it expired: when it ended is not kept.
+        let at = meta
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        rows.execute(
+            "insert into output (run, cid, slot, bytes, ended_ns, crc, records)
+             values (?1, ?2, ?3, ?4, ?5, 0, null)
+             on conflict (run, cid, slot) do update set records = null",
+            params![
+                id,
+                *cid as i64,
+                slot,
+                meta.len() as i64,
+                at.map_or(0, |at| at.as_nanos() as i64)
+            ],
+        )
+        .map_err(other)?;
+    }
+    rows.commit().map_err(other)?;
+    for (_, _, marker, _) in expired {
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(expired.len())
 }
 
 /// Take away the files of destinations whose rows are written. One already gone was taken
@@ -804,6 +878,34 @@ mod tests {
         assert_eq!(piped::find(&run, 4, 0), Found::None);
         assert!(owed.owed.is_empty());
         drop(db);
+
+        // What expired as a file: its marker gives way to a row that says so, listed as
+        // the marker was. A segment's marker is not an output's.
+        let marker = |cid: u64| crate::tombstone::expired_marker(&file(cid, 0));
+        std::fs::write(marker(6), "retention: over the cap\n").expect("marker");
+        std::fs::write(marker(1), "it expired as a file after it was packed\n").expect("marker");
+        let segment = run.join(format!("{}.expired", Id::from_parts(9, 9)));
+        std::fs::write(&segment, "raw").expect("segment's");
+        // One whose file is still there waits for it, and one of a command the ledger
+        // names is not moved.
+        std::fs::write(marker(2), "cut short\n").expect("marker");
+        std::fs::write(marker(3), "removed\n").expect("marker");
+        assert_eq!(pack(&run, Instant::now()).expect("late"), (0, true));
+        assert_eq!(pack(&run, soon()).expect("markers"), (2, false));
+        assert!(marker(2).exists() && marker(3).exists());
+        assert!(!marker(6).exists() && !marker(1).exists() && segment.exists());
+        assert_eq!(piped::find(&run, 6, 0), Found::Expired);
+        assert_eq!(piped::find(&run, 1, 0), Found::Expired);
+        let listed = packed(&run).expect("packed");
+        let spelt = |cid| {
+            let row = listed
+                .iter()
+                .find(|o| o.cid == cid && o.slot == 0)
+                .expect("row");
+            format!("{}:{}", row.name(), row.bytes)
+        };
+        assert_eq!(spelt(6), "6-0.expired:24");
+        assert_eq!(spelt(1), format!("1-0.expired:{}", records("out").len()));
 
         // Nothing of a deleted run is moved.
         std::fs::write(file(5, 0), records("late")).expect("ended");

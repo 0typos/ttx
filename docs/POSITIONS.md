@@ -1421,6 +1421,18 @@ What the skeptic's read changes:
   run): 30,000 files of 200 bytes in 1.6 s. The store's 3.47 million are
   in 7,427 runs, each with a synced commit of its own, and cold; an hour of
   passes is the floor, and how much longer is not measured.
+- The marker of an output that expired as a file (`<cid>-<slot>.expired`,
+  112,004 of them on 2026-12-04) goes into the pack too, as a row with no
+  records, and the file is taken away (the user's choice over deleting
+  them outright, which would have read as never kept, and over leaving
+  them). The row's length is the marker's, so the run lists as it did and
+  nothing is derived again (but for a destination that had a row already,
+  which lists by that row's length and is derived once more, to the same);
+  the marker's reason, which nothing read, is not kept. What changes with
+  it, each to what an output expired in its pack already does: a run with
+  such markers exports whole where `*.expired` refused it; `held` no
+  longer counts the markers' lengths; a rule's drop of such a command
+  writes its line, and the destination reads removed, not expired.
 - Retention counts and expires what a run has in its pack as one thing:
   the bytes of its unexpired rows, aged by the last of them to end, under
   the user's cap and under the pipes' cap and age alike. Not the one
