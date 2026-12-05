@@ -1359,11 +1359,14 @@ function originOf(item) {
 // program driving it; one a program opened only to read what was written is not.
 const cabinetTypes = ["ttx shell / exec", "interactive terminals", "terminals", "no terminal", "no commands"];
 function typeOf(item) {
-  // Nothing to list, though it still replays: a terminal a program opened for itself, or a shell nothing was typed at.
-  if (item.commands === 0 && !isRun(item)) return "no commands";
   const origin = originOf(item);
-  if (origin !== "terminals") return origin === "no terminal" ? origin : "ttx shell / exec";
-  return item.typed_by ? "interactive terminals" : "terminals";
+  if (origin === "no terminal") return origin;
+  // Asked before its commands are: with no input there are none to find, and every such
+  // terminal would be among those with no commands.
+  if (origin === "terminals" && !item.typed_by) return "terminals";
+  // Typed at, with nothing to list: a shell where no command was run. It still replays.
+  if (item.commands === 0 && !isRun(item)) return "no commands";
+  return origin === "terminals" ? "interactive terminals" : "ttx shell / exec";
 }
 
 // Which of the cabinet's kinds, and the days within them, are folded open, as the viewer left them.
@@ -1471,8 +1474,8 @@ function renderRecordings() {
       const mine = busy.filter(item => typeOf(item) === type);
       if (!mine.length) return [];
       const days = [...Map.groupBy(mine, item => new Date(item.created_ms).toDateString())].sort(([a], [b]) => (new Date(b) - new Date(a)) * way);
-      // Programs can start commands by the hundred, and what has no commands is seldom wanted: those wait folded.
-      const folded = type === "no terminal" || type === "no commands";
+      // Programs can start commands, and open terminals, by the hundred, and what has no commands is seldom wanted: those wait folded.
+      const folded = type === "terminals" || type === "no terminal" || type === "no commands";
       return [cabinetFold(type === "no commands" ? "origin quiet" : "origin", type, !folded, type, mine.filter(item => !hidden(item)).length, ...days.map(([day, items], index) => {
         const kept = items.filter(item => !hidden(item)).sort((a, b) => hasTag(b.recording, HIGHLIGHT) - hasTag(a.recording, HIGHLIGHT));
         const away = items.filter(hidden);

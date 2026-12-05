@@ -961,12 +961,11 @@ within that by the day they started: **ttx shell / exec**, **interactive
 terminals** (input was written to it: someone typed at an emulator, or a
 program drove it; the `typed` filter goes by that program's name, as in
 `typed:alacritty`), **terminals** (opened by a program only to read what
-was written), **no terminal**, which starts folded and within a
+was written; folded, and listed here whether or not commands were found), **no terminal**, which starts folded and within a
 day groups its runs under the program that launched them (`claude`, `codex`,
 `make`), each with how many times it launched and how many commands those
-ran, and **no commands**, also folded: captured, with no command to list (a
-terminal a program opened for itself, or a shell nothing was typed at), and
-each still replays. A kind with nothing in it is not listed; a click on a heading orders the sessions within each day by that
+ran, and **no commands**, also folded: typed at, with no command to list (a
+shell where nothing was run), and each still replays. A kind with nothing in it is not listed; a click on a heading orders the sessions within each day by that
 column, and a second click turns the order round. The headings are: name or short id, kind, start, duration, commands, and the
 raw output still held. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
