@@ -59,19 +59,50 @@
           <span id="tag-status" role="status"></span></p>
         <details id="clear-box" class="bucket" hidden>
           <summary class="rail-heading">Delete recordings</summary>
-          <p class="meta">For good, and for everyone. Sessions still being written are left.</p>
-          <form id="clear-day-form" class="label-form">
-            <label for="clear-day">Every session that started on</label>
-            <input id="clear-day" type="date" required>
-            <label for="clear-day-confirm">Type that date to confirm</label>
-            <input id="clear-day-confirm" type="text" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button class="secondary" type="submit">Delete the day</button>
-          </form>
-          <form id="clear-all-form" class="label-form">
-            <label for="clear-all-confirm">Every recorded session: type <code>delete everything</code></label>
-            <input id="clear-all-confirm" type="text" maxlength="17" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button class="secondary" type="submit">Delete everything</button>
-          </form>
+          <p class="meta">Three ways, least to most. None can be undone, and what goes is gone for everyone who reads this store.</p>
+          <section class="clear-option">
+            <h3>Delete one day</h3>
+            <dl class="facts">
+              <dt>Deletes</dt><dd>Every session that started on the date picked, midnight to midnight by this browser's clock, of every kind: ttx shell, ttx exec, terminals and what ran on no terminal. Each goes with its output, its commands, its place in search and its label.</dd>
+              <dt>Keeps</dt><dd>Sessions that started on any other day. A session from that day still being written: it is counted below, and can be deleted once it ends. The host's log, which records this deletion and who asked. Keys, grants, settings and retention.</dd>
+              <dt>Capture</dt><dd>Goes on. Nothing restarts.</dd>
+            </dl>
+            <form id="clear-day-form" class="label-form">
+              <label for="clear-day">Day</label>
+              <input id="clear-day" type="date" required>
+              <label for="clear-day-confirm">Type that date to confirm</label>
+              <input id="clear-day-confirm" type="text" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button class="secondary" type="submit">Delete the day</button>
+            </form>
+          </section>
+          <section class="clear-option">
+            <h3>Delete everything recorded</h3>
+            <dl class="facts">
+              <dt>Deletes</dt><dd>Every session recorded up to now, of every kind and every day, each with its output, its commands, its place in search and its label.</dd>
+              <dt>Keeps</dt><dd>Sessions still being written: they are counted below and go on recording. The host's log, which records each deletion and who asked. Keys, grants, settings and retention.</dd>
+              <dt>Capture</dt><dd>Goes on. Nothing restarts. A large store can take minutes.</dd>
+            </dl>
+            <form id="clear-all-form" class="label-form">
+              <label for="clear-all-confirm">Type <code>delete everything</code> to confirm</label>
+              <input id="clear-all-confirm" type="text" maxlength="17" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button class="secondary" type="submit">Delete everything</button>
+            </form>
+          </section>
+          <section class="clear-option">
+            <h3>Reset the store</h3>
+            <dl class="facts">
+              <dt>Deletes</dt><dd>Every session of every kind and every day, those still being written too. With them the search index, the host's log with its record of who was granted access and who deleted what, every label, and the store's record of what was deleted or expired before.</dd>
+              <dt>Keeps</dt><dd>Keys, grants, the machine's id, settings, the retention policy and mutes: who may do what, and how the daemon was told to run. Nothing recorded.</dd>
+              <dt>Capture</dt><dd>Stops for a few seconds: the daemon stops and starts itself again, empty. A terminal still open is recorded again from then on, as a new session.</dd>
+              <dt>Comes back</dt><dd>A ttx shell still running is copied in again whole from its user's spool. Where that spool is kept on disk, older sessions still in it come back too, those deleted before among them.</dd>
+              <dt>On record</dt><dd>Only in the daemon's journal (<code>journalctl -u ttxd</code>): the store's own record goes with the store.</dd>
+            </dl>
+            <form id="reset-form" class="label-form">
+              <label for="reset-confirm">Type <code>reset the store</code> to confirm</label>
+              <input id="reset-confirm" type="text" maxlength="15" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button class="secondary" type="submit">Reset the store</button>
+            </form>
+          </section>
           <p id="clear-status" class="meta" role="status"></p>
         </details>
       </div>

@@ -48,6 +48,9 @@ mod program;
 #[path = "../proxyctl.rs"]
 mod proxyctl;
 #[allow(dead_code)]
+#[path = "../reset.rs"]
+mod reset;
+#[allow(dead_code)]
 #[path = "../retention_policy.rs"]
 mod retention_policy;
 #[allow(dead_code)]

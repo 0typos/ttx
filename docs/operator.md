@@ -923,6 +923,24 @@ until it is done: a page closed meanwhile, or a proxy in front that cuts a
 request idle for a minute, stops it where it is, and what was deleted stays
 deleted. Run it again for the rest.
 
+**Reset the store**, in the same fold, once `reset the store` is typed, is the
+blunt one: the daemon stops as it does on a signal, starts itself again, and
+before it opens the store removes everything in its data directory but
+`keys.pb`, `grants.pb`, `machine-id`, `settings`, `retention-policy`, `muted`
+and `ids-uuid`. Recordings (those being written too), packs, the index, the
+host's own log with its record of who was granted and who deleted what, and
+labels are gone at once; who may do what, and how the daemon was told to run,
+stay. Nothing is captured for the few seconds between. A `ttx shell` still
+running is copied in again whole from its user's spool, so it comes back with
+all it had, and where that user's spool is kept on disk (`TTX_SPOOL`) every
+session still in it comes back with it, those deleted or expired before too:
+the store's record that they were is gone. A terminal still open is recorded
+again from then on, as a new session. The daemon starts again by its
+configuration as it is then: one that no longer reads stops it. An entry
+that cannot be removed is named in the journal and left, and the daemon
+starts all the same. That a reset was asked, and by whom, is in the daemon's journal
+(`journalctl -u ttxd`), since the store's own record goes with the store.
+
 A dashboard served under one public name (`--origin`) can be signed in to
 with a security key, and keeps its sessions across a restart. A browser
 signed in by code may register one key in its first five minutes, with the

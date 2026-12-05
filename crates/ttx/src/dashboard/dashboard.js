@@ -4127,18 +4127,18 @@ byId("delete-form").addEventListener("submit", async event => {
 });
 // Delete every session that started on a day, or every one there is. The daemon does it, a
 // batch at a time, and leaves those still being written; the page waits and says what went.
-async function clearRecordings(form, body) {
+async function clearRecordings(form, body, path = "/api/prune") {
   // One at a time: the day and everything share what is said of them.
   const buttons = byId("clear-box").querySelectorAll("button");
   for (const button of buttons) button.disabled = true;
-  label("clear-status", "Deleting…");
+  label("clear-status", path === "/api/reset" ? "Resetting…" : "Deleting…");
   try {
-    const { deleted, refused, still_written } = await api("/api/prune", {
+    const { deleted, refused, still_written, reset } = await api(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    label("clear-status", [`Deleted ${count(deleted, "session")}.`,
+    label("clear-status", reset ? "The store is being reset: the daemon is starting again, empty." : [`Deleted ${count(deleted, "session")}.`,
       still_written ? `${count(still_written, "session")} still being written left.` : "",
       refused ? `${refused} refused.` : ""].filter(Boolean).join(" "));
     form.reset();
@@ -4169,6 +4169,12 @@ byId("clear-all-form").addEventListener("submit", event => {
   const confirm = byId("clear-all-confirm").value.trim();
   if (confirm !== "delete everything") return label("clear-status", "Type delete everything to delete every session.");
   clearRecordings(event.target, { all: true, confirm });
+});
+byId("reset-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const confirm = byId("reset-confirm").value.trim();
+  if (confirm !== "reset the store") return label("clear-status", "Type reset the store to reset it.");
+  clearRecordings(event.target, { confirm }, "/api/reset");
 });
 // Swap a session's label between the text it is shown as and the field it is changed in.
 function editLabel(on) {

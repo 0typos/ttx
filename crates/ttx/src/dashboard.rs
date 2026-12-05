@@ -28,9 +28,9 @@ use tonic::transport::Channel;
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
     DeleteRecordingRequest, GetStorageRequest, ListRunsRequest, ListStoreCommandsRequest,
-    ListTerminalsRequest, PruneRecordingsRequest, SendInputRequest, SetLabelRequest,
-    SetLevelRequest, SetRetentionRequest, StoreCommand, WatchCommandsRequest, WatchHealthRequest,
-    WatchObservedLiveRequest, prune_event,
+    ListTerminalsRequest, PruneRecordingsRequest, ResetStoreRequest, SendInputRequest,
+    SetLabelRequest, SetLevelRequest, SetRetentionRequest, StoreCommand, WatchCommandsRequest,
+    WatchHealthRequest, WatchObservedLiveRequest, prune_event,
 };
 use ttx_id::Id;
 
@@ -560,6 +560,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/send", post(send))
         .route("/api/delete", post(delete))
         .route("/api/prune", post(prune))
+        .route("/api/reset", post(reset))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -671,7 +672,7 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
         };
     }
     // So does deleting: the dashboard is root, and what it deletes does not come back.
-    if scope.is_some() && matches!(path, "/api/delete" | "/api/prune") {
+    if scope.is_some() && matches!(path, "/api/delete" | "/api/prune" | "/api/reset") {
         return match state.deleting(access(headers)) {
             Some(_) => next.run(request).await,
             None => StatusCode::FORBIDDEN.into_response(),
@@ -1841,6 +1842,47 @@ async fn delete(
     Ok(Json(json!({ "removed": reply.into_inner().removed })))
 }
 
+/// Reset the daemon's store, once `reset the store` is typed: everything recorded goes and
+/// the daemon starts itself again. It answers before it stops.
+async fn reset(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
+    if form["confirm"].as_str() != Some("reset the store") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "type `reset the store` to confirm".to_owned(),
+        ));
+    }
+    let (login, approver) = state.deleting(access(&headers)).ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "leave to delete has ended".to_owned(),
+        )
+    })?;
+    let request = ResetStoreRequest {
+        dashboard_login: Some(login),
+        approver_login_uid: approver,
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        crate::client::connect()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+            .reset_store(request)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.message().to_owned()))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "ttxd has not answered: refresh to see whether the store was reset".to_owned(),
+        )
+    })??;
+    Ok(Json(json!({ "reset": true })))
+}
+
 /// The longest a day is, with the hour a clock going back adds, in milliseconds.
 const DAY_MS: u64 = 25 * 3_600_000;
 
@@ -2355,6 +2397,21 @@ mod tests {
             (
                 "127.0.0.1:3000",
                 "/api/delete",
+                &deleter,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            // And resetting the store.
+            (
+                "127.0.0.1:3000",
+                "/api/reset",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/reset",
                 &deleter,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

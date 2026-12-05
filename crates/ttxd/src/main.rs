@@ -28,6 +28,7 @@ mod piped;
 mod program;
 mod proxyctl;
 mod receipts;
+mod reset;
 mod retention;
 mod retention_policy;
 mod rules;
@@ -106,10 +107,34 @@ fn main() -> anyhow::Result<()> {
         return view(opts);
     }
     let mut daemon = start(opts)?;
-    while !STOP.load(Ordering::SeqCst) {
+    while !STOP.load(Ordering::SeqCst) && !reset::ASKED.load(Ordering::SeqCst) {
         daemon.pass()?;
     }
-    daemon.stop()
+    let stopped = daemon.stop();
+    // Told to stop as well, the daemon stops: a reset that was asked waits for the next start.
+    if !reset::ASKED.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
+        return stopped;
+    }
+    // A reset was asked: the daemon starts again as it was started, in this process (a unit
+    // that does not restart what exits would leave nothing capturing). The start finds the
+    // marker and empties the store before it opens anything, so a stop that failed is told
+    // and not waited on: what it could not put away is about to be removed.
+    if let Err(e) = stopped {
+        eprintln!("ttxd: stopping for the store's reset: {e:#}");
+    }
+    use std::os::unix::process::CommandExt;
+    let mut args = std::env::args_os();
+    let name = args.next().unwrap_or_else(|| "ttxd".into());
+    // By its own path, so it keeps its name; by the image it runs where that path is gone.
+    let image = std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| "/proc/self/exe".into());
+    let failed = std::process::Command::new(image)
+        .arg0(name)
+        .args(args)
+        .exec();
+    Err(failed).context("start again for the store's reset: it is done at the next start")
 }
 
 /// `--view`: serve the store for reading only, to root, until a signal. No capture, retention,
@@ -238,8 +263,6 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         .trim()
         .to_owned();
     let clock = Clock::now();
-    // A store from an earlier run: its absence of a clean stop is news.
-    let had_store = data_dir.join("host").exists();
     // A second daemon must not touch the store before it owns the pins.
     let _pins_lock = match opts.pin_dir.as_deref() {
         Some(dir) => {
@@ -247,6 +270,17 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         }
         None => None,
     };
+    // A reset that was asked (P77), before anything in the store is opened or read.
+    if reset::due(&data_dir) {
+        let (gone, left) = reset::wipe(&data_dir).context("reset the store")?;
+        eprintln!("ttxd: the store was reset as asked: {gone} entries removed");
+        // Said, and gone on from: a daemon that would not start captures nothing.
+        for (name, why) in left {
+            eprintln!("ttxd: the reset could not remove {}: {why}", name.display());
+        }
+    }
+    // A store from an earlier run: its absence of a clean stop is news.
+    let had_store = data_dir.join("host").exists();
     let ids = migrate_ids(&data_dir)?;
     if ids.renamed + ids.rewritten > 0 {
         eprintln!(

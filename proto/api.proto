@@ -54,6 +54,11 @@ service Ttxd {
   // together, each recording streamed back once it is; the summary comes last.
   // A caller that goes away stops it before the next recording is marked.
   rpc PruneRecordings(PruneRecordingsRequest) returns (stream PruneEvent);
+  // Reset the store (P77): everything recorded goes at once, with the index, the host's
+  // own log and the labels; keys, grants, the machine's id and the daemon's settings stay.
+  // The daemon stops as on a signal and starts itself again, emptying the store before it
+  // opens it: nothing is captured meanwhile, and the answer is sent as it stops. Root alone.
+  rpc ResetStore(ResetStoreRequest) returns (ResetStoreReply);
   // Mute a launcher (decision 33): what it starts without a terminal, and what that starts,
   // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
   // program by root alone. With `delete`, what its runs hold goes too.
@@ -1025,6 +1030,14 @@ message MuteReply {
   // What was said of it: what was muted, what could not be deleted.
   repeated string notes = 3;
 }
+
+message ResetStoreRequest {
+  // From the dashboard only, as in DeleteRecordingRequest: on the journal beside the caller.
+  optional string dashboard_login = 1;
+  optional uint32 approver_login_uid = 2;
+}
+
+message ResetStoreReply {}
 
 message DeleteRecordingReply {
   // Every recording id removed: the owned one first.

@@ -383,6 +383,11 @@ summary { cursor: pointer; }
 
 .label-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
 .label-form input { flex: 0 1 18rem; min-width: 8rem; }
+/* Each way of deleting says what goes and what stays, above the field that confirms it. */
+.clear-option { margin-block-start: .8rem; padding-block-start: .6rem; border-block-start: 1px solid var(--stroke); }
+.clear-option h3 { margin: 0; font-size: .9rem; }
+.clear-option .facts { max-block-size: none; gap: .3rem .8rem; font: .8rem/1.4 system-ui, sans-serif; }
+.clear-option .facts dd { white-space: normal; }
 .send-enter { display: inline-flex; align-items: center; gap: .35rem; }
 /* Rules for the list: small, on one line where there is room, each rule a chip that removes itself. */
 .tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }

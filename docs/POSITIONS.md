@@ -924,6 +924,43 @@ keys), so it goes past the skeptic before any code.
 | P74 | Expiry of packed output takes the oldest packs first and drops a row's bytes, never the row: its key, size and end stay, so "expired" still reads apart from "never kept", and no marker file is made. A loose file is not expired; it is packed first. Kept output counts as its records' bytes, in a pack or not, toward the user's cap and the pipes kind's cap and age. | leaning | 1 | 2026-12-04 | #p72-to-p75-output-packs |
 | P75 | The indexer's word for a run's outputs is what they are (command, destination, bytes), not which files hold them, so packing changes nothing it has indexed. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
 | P76 | A terminal is interactive by what held it, never by what was written to it: the daemon follows who writes its master outward (the writer, then who writes the master of the terminal the writer is on) to a program on no terminal, records that as a `Held` frame on the terminal's own segment (when first known, when it changes, at the head of each later segment), and it is interactive where the last of them is a program someone sits at: a terminal emulator, a multiplexer, or sshd. A walk that stops short is recorded as such and not judged; a recording from before is not judged. | leaning | 2 | 2026-12-05 | #p76-what-held-a-terminal |
+| P77 | The dashboard clears the store three ways, all under the leave to delete and each by typed words: a day (recordings that started in it) and everything, both by the daemon's prune, which deletes as any deletion does and leaves what is being written; and a reset, which removes everything in the data directory but a short named list (keys, grants, machine id, settings, retention policy, mutes) at the daemon's next start, the daemon stopping and starting itself again for it. | leaning | 0 | 2026-12-05 | #p77-clearing-the-store |
+
+## P77 clearing the store
+
+The user asked (2026-12-05) to clear a day from the dashboard and for "a button for wiping
+the whole data set and starting fresh"; offered deletion of every recording or a reset of the
+store, chose both, and for the reset chose to keep access state over removing everything (as
+the wipe by hand of 2026-11-28 did).
+
+- **A day, and everything, are a prune.** `started_since_ms` and `started_before_ms` on the
+  prune request choose recordings by the time in their ids, in place of an age; everything is
+  every recording that started before now. Nothing new deletes: tombstones, packs, the index
+  and labels follow as for any deletion, and what is still written is left and counted.
+- **A reset is done at the start, not in the running daemon.** Nothing in the store is open
+  then, so nothing holds what is removed: a marker (`reset`) is written and synced, the
+  daemon stops as on a signal, and the start removes every entry not on the kept list, whole
+  and by name, then the marker. Cut short, the next start does it over.
+- **The daemon starts itself again** (exec of its own image with its own arguments), since
+  the unit it runs in here does not restart what exits (`Restart=no`, a transient unit):
+  exiting would leave nothing capturing.
+- **A kept list, not a removed list.** A name the list does not know goes: fresh means
+  nothing recorded is left, and a new kind of recorded data is not kept by oversight. The
+  cost is the other oversight, a new file of access state removed until it is added.
+- **What says where capture left off goes too** (`clean-stop`, `pinned-object-id`,
+  `drop-checkpoint`, the receipts): they are about recordings that are gone, and without them
+  the start replaces the pinned set after draining it, as after an unclean stop.
+- **It never keeps the daemon from capturing** (reviewer, 2026-12-05): a stop that fails is
+  told and the daemon starts again all the same; an entry that will not go is told and left,
+  and the marker goes either way, so a reset is done once and never over what is recorded
+  after it; a marker that could not be made durable is taken back.
+- **Known, and left.** A running `ttx shell` is mirrored again whole from its spool, and
+  with a spool kept on disk every session still in it, deleted or expired before or not (the
+  tombstones are gone); keys name sessions that are gone; the record of who asked is the
+  journal's alone; the configuration is read again at the start, so one broken since stops
+  the daemon.
+- **Not verified here.** The stop, exec and start against real capture needs root: unit
+  tests cover what is removed and kept, and who may ask.
 
 ## P76 what held a terminal
 

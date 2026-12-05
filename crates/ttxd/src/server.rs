@@ -2560,6 +2560,28 @@ impl Ttxd for Service {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
+    async fn reset_store(
+        &self,
+        request: Request<ttx_api::v1::ResetStoreRequest>,
+    ) -> Result<Response<ttx_api::v1::ResetStoreReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        require_root(uid, "only root resets the store")?;
+        let request = request.into_inner();
+        let by = signed_in(
+            request.dashboard_login.as_deref(),
+            request.approver_login_uid,
+            true,
+        )?;
+        let tracking = self.tracking()?;
+        crate::reset::ask(tracking.deleter.data_dir())
+            .map_err(|e| Status::internal(format!("ask for the reset: {e}")))?;
+        // On the journal: the store's own record of who asked goes with the store.
+        eprintln!("ttxd: a reset of the store was asked by uid {uid}{by}");
+        // The capture loop stops at its next look, and the daemon starts again.
+        tracking.bell.ring();
+        Ok(Response::new(ttx_api::v1::ResetStoreReply {}))
+    }
+
     async fn list_rules(
         &self,
         request: Request<ttx_api::v1::ListRulesRequest>,
