@@ -579,6 +579,11 @@ fn describe(frame: &v1::Frame) -> String {
         }
         Some(Body::Release(r)) => tty(r.tty.as_ref()),
         Some(Body::State(s)) => format!("lflag {:#o} {}x{}", s.lflag, s.cols, s.rows),
+        Some(Body::Held(h)) => format!(
+            "by {}{}",
+            h.by.join(" < "),
+            if h.whole { "" } else { " < ?" }
+        ),
         Some(Body::Ctty(c)) => format!("{} {}", process(c.process.as_ref()), tty(c.tty.as_ref())),
         Some(Body::Marker(m)) if m.kind == ttx_api::ENVIRONMENT => {
             format!("environment: {} variables", m.reason.lines().count())

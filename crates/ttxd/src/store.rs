@@ -149,6 +149,8 @@ struct Terminal {
     /// The slave's line flags and window size as last recorded in the
     /// segment; `None` until its first state frame.
     state: Option<v1::State>,
+    /// What was last recorded as holding it ([`Store::held`]).
+    held: Option<v1::Held>,
     /// A password is being read and its marker frame is already written.
     withholding: bool,
     /// Looks still to be taken for the environment its shell started in: none once it is
@@ -846,12 +848,21 @@ impl Store {
         };
         // Every segment opens with the state, so one read from a rotated
         // segment, or after older ones are pruned, still has it.
-        if terminal.state != Some(state) || terminal.segment.is_fresh() {
+        let fresh = terminal.segment.is_fresh();
+        if terminal.state != Some(state) || fresh {
             terminal.segment.append(&v1::Frame {
                 time: Some(time),
                 body: Some(Body::State(state)),
             })?;
             terminal.state = Some(state);
+            w.frames += 1;
+        }
+        // And with what held the terminal, for the same reason.
+        if fresh && let Some(held) = &terminal.held {
+            terminal.segment.append(&v1::Frame {
+                time: Some(time),
+                body: Some(Body::Held(held.clone())),
+            })?;
             w.frames += 1;
         }
         if repeat {
@@ -1009,6 +1020,30 @@ impl Store {
         self.terminals.get(&tty).is_some_and(|terminal| {
             terminal.environment_looks > 0 && terminal.environment_due <= Instant::now()
         })
+    }
+
+    /// What the live model found holding the terminal `h` names, recorded where it differs
+    /// from what was last recorded. A walk that reached the end is not given up for one that
+    /// did not: the holder may be gone before the terminal is.
+    pub fn held(&mut self, h: &ByteHeader, held: v1::Held, w: &mut Written) -> io::Result<()> {
+        let time = self.clock.time(h.ts_ns);
+        let Some(terminal) = self.terminals.get_mut(&h.tty_ptr) else {
+            return Ok(());
+        };
+        let known = terminal.held.as_ref();
+        if known == Some(&held) || (!held.whole && known.is_some_and(|known| known.whole)) {
+            return Ok(());
+        }
+        // A segment begins with its head state: left for the write that starts one.
+        if !terminal.segment.is_fresh() {
+            terminal.segment.append(&v1::Frame {
+                time: Some(time),
+                body: Some(Body::Held(held.clone())),
+            })?;
+            w.frames += 1;
+        }
+        terminal.held = Some(held);
+        Ok(())
     }
 
     /// What a look found for the recording open on the terminal `h` names: its shell's
@@ -1854,6 +1889,7 @@ impl Store {
                     segment,
                     last_seen: Instant::now(),
                     state: None,
+                    held: None,
                     withholding: false,
                     environment_looks: if resumed || environment.is_some() {
                         0
@@ -2558,6 +2594,46 @@ mod tests {
             }
         );
         store.sync().expect("sync");
+    }
+
+    #[test]
+    fn what_held_a_terminal_is_recorded_once_and_a_whole_walk_is_not_given_up_for_a_part() {
+        let root = tempfile::tempdir().expect("store");
+        let mut store = Store::open(root.path(), "boot".into(), Clock::now()).expect("open");
+        let mut w = Written::default();
+        let h = header(0xabc, 3, PTY_TYPE_MASTER, 1, 1);
+        let held = |by: &[&str], whole| v1::Held {
+            by: by.iter().map(|&name| name.to_owned()).collect(),
+            whole,
+        };
+        store.bytes(&h, b"a", &mut w).expect("input");
+        for (by, whole) in [
+            (&["script"][..], false),
+            (&["script"], false),
+            (&["script", "kitty"], true),
+            (&["script"], false),
+            (&["script", "kitty"], true),
+        ] {
+            store.held(&h, held(by, whole), &mut w).expect("held");
+        }
+        // A terminal with no recording open is nothing to write on.
+        let other = header(0xdef, 4, PTY_TYPE_MASTER, 1, 1);
+        store
+            .held(&other, held(&["kitty"], true), &mut w)
+            .expect("no recording");
+        store.sync().expect("sync");
+
+        let got: Vec<_> = all_frames(&terminal_dirs(root.path())[0])
+            .into_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::Held(held)) => Some((held.by.join(" < "), held.whole)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [("script".into(), false), ("script < kitty".into(), true)]
+        );
     }
 
     #[test]

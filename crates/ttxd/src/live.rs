@@ -31,6 +31,50 @@ use ttx_id::Id;
 
 use crate::sockets::Sockets;
 
+/// Programs someone sits at, by the names the kernel has for them (15 bytes, as at exec or
+/// as they have since called themselves): a terminal held in the end by one of these is
+/// interactive. Emulators, multiplexers, and sshd, which holds a terminal only where its
+/// client asked for one.
+// shortcut: a multiplexer counts whether or not a client is attached to it; follow its socket to the client's terminal if panes a script drives are found to matter.
+pub const INTERACTIVE: &[&str] = &[
+    "kitty",
+    "alacritty",
+    "foot",
+    "ghostty",
+    "wezterm-gui",
+    "konsole",
+    "xterm",
+    "urxvt",
+    "st",
+    "gnome-terminal-",
+    "kgx",
+    "ptyxis",
+    "ptyxis-agent",
+    "xfce4-terminal",
+    "terminator",
+    "tilix",
+    "cosmic-term",
+    "rio",
+    "contour",
+    "tmux",
+    "tmux: server",
+    "zellij",
+    "screen",
+    "sshd-session",
+    "sshd",
+    "mosh-server",
+];
+
+/// Whether what held a terminal ends at a program someone sits at ([`INTERACTIVE`]). One
+/// whose walk did not reach the end is not judged.
+pub fn interactive(held: &ttx_frame::v1::Held) -> bool {
+    held.whole
+        && held
+            .by
+            .last()
+            .is_some_and(|root| INTERACTIVE.contains(&root.as_str()))
+}
+
 /// Rule 3's default list, shared with command derivation.
 pub use ttx_model::RELAY_COMMANDS;
 
@@ -592,6 +636,56 @@ impl Live {
             }
         }
         None
+    }
+
+    /// What holds the terminal: the program seen writing its master, then, while that one is
+    /// itself on a terminal, the program writing that terminal's master, and outward. Whole
+    /// where it ends at a program on no terminal; not where it ends at a terminal nothing was
+    /// seen writing to. `None` while nothing has written this one's master.
+    pub fn held_by(&self, tty_ptr: u64) -> Option<ttx_frame::v1::Held> {
+        // Bounded: a terminal is not nested deep, and what was seen can disagree into a loop.
+        const HOPS: usize = 8;
+        let mut held = ttx_frame::v1::Held::default();
+        let (mut at, mut been) = (tty_ptr, Vec::new());
+        while held.by.len() < HOPS && !been.contains(&at) {
+            let Some(holder) = self.terminals.get(&at).and_then(|t| {
+                let mut writers = t.master_writers.iter();
+                writers.find_map(|pid| self.processes.get(pid))
+            }) else {
+                break;
+            };
+            held.by.push(holder.comm.clone());
+            if holder.tty_ptr == 0 && holder.tty_index < 0 {
+                held.whole = true;
+                break;
+            }
+            // One known only from /proc is on a terminal by its number: followed where one
+            // terminal alone has it, else the walk ends here, short.
+            let outer = match holder.tty_ptr {
+                0 => self.unique(holder.tty_index),
+                ptr => Some(ptr),
+            };
+            let Some(outer) = outer else {
+                break;
+            };
+            been.push(at);
+            at = outer;
+        }
+        (!held.by.is_empty()).then_some(held)
+    }
+
+    /// Whether the model has `pid`: one that forked after the daemon started and has not
+    /// exec'd since (sshd's child for a login, a multiplexer's server) it does not.
+    pub fn knows(&self, pid: u32) -> bool {
+        self.processes.contains_key(&pid)
+    }
+
+    /// Take `pid` from its `/proc/<pid>/stat` line, as the census does, where the model has
+    /// not seen it: what holds a terminal is asked of it ([`Live::held_by`]).
+    pub fn learn(&mut self, pid: u32, stat: &str) {
+        if let Some(process) = parse_stat(pid, stat) {
+            self.processes.entry(pid).or_insert(process);
+        }
     }
 
     /// Where `pid` was started from (see [`Process::started_from`]).
@@ -1476,6 +1570,81 @@ mod tests {
         }
         assert!(!live.shown_on(0xa, 0xb), "a relay does not run inward");
         assert!(!live.shown_on(0xb, 0xe));
+    }
+
+    #[test]
+    fn what_holds_a_terminal_is_followed_out_to_a_program_on_no_terminal() {
+        let named = |mut ev: MetaEvent, comm: &str| {
+            ev.comm = [0; 16];
+            ev.comm[..comm.len()].copy_from_slice(comm.as_bytes());
+            ev
+        };
+        let mut live = Live::default();
+        // kitty 200, on no terminal, writes pts11's master; script 300 on pts11 writes
+        // pts16's; a test 400 on pts30, which nothing was seen writing to, writes pts31's.
+        live.meta(&named(meta(KIND_EXEC, 200, 1, 200, 200, 0, -1), "kitty"));
+        live.meta(&named(
+            meta(KIND_EXEC, 300, 100, 300, 100, 0xa, 11),
+            "script",
+        ));
+        live.meta(&named(
+            meta(KIND_EXEC, 400, 100, 400, 100, 0xc, 30),
+            "harness",
+        ));
+        live.bytes(&bytes(0xa, 11, PTY_TYPE_MASTER, 200), 1, None);
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 300), 1, None);
+        live.bytes(&bytes(0xd, 31, PTY_TYPE_MASTER, 400), 1, None);
+        live.bytes(&bytes(0xe, 40, PTY_TYPE_SLAVE, 500), 1, None);
+        // And node 600, on no terminal and nothing someone sits at, writes pts50's.
+        live.meta(&named(meta(KIND_EXEC, 600, 1, 600, 600, 0, -1), "node"));
+        live.bytes(&bytes(0xf, 50, PTY_TYPE_MASTER, 600), 1, None);
+        let held = |tty| {
+            live.held_by(tty)
+                .map(|held| (held.by.join(" < "), held.whole))
+        };
+        assert_eq!(held(0xa), Some(("kitty".into(), true)));
+        assert_eq!(held(0xb), Some(("script < kitty".into(), true)));
+        assert_eq!(
+            held(0xd),
+            Some(("harness".into(), false)),
+            "what holds the terminal the harness is on was never seen"
+        );
+        assert_eq!(held(0xe), None, "nothing wrote its master");
+        assert!(interactive(&live.held_by(0xb).expect("held")));
+        assert!(
+            !interactive(&live.held_by(0xd).expect("held")),
+            "a walk that did not reach the end is not judged"
+        );
+        assert_eq!(held(0xf), Some(("node".into(), true)));
+        assert!(!interactive(&live.held_by(0xf).expect("held")));
+    }
+
+    #[test]
+    fn a_holder_that_never_execd_is_taken_from_proc_and_one_on_a_numbered_terminal_followed() {
+        let mut live = Live::default();
+        // sshd's child for a login forked and never exec'd: no event named it.
+        live.bytes(&bytes(0xa, 3, PTY_TYPE_MASTER, 700), 1, None);
+        assert!(!live.knows(700));
+        assert_eq!(live.held_by(0xa), None);
+        live.learn(700, "700 (sshd-session) S 600 600 600 0 -1");
+        let held = live.held_by(0xa).expect("held");
+        assert_eq!(
+            (held.by.join(" < "), held.whole),
+            ("sshd-session".into(), true)
+        );
+        assert!(interactive(&held));
+        // script, known from /proc alone as on pts3 (34819), writes pts16's master.
+        live.bytes(&bytes(0xb, 16, PTY_TYPE_MASTER, 800), 1, None);
+        live.learn(800, "800 (script) S 750 800 750 34819 800");
+        let held = live.held_by(0xb).expect("held");
+        assert_eq!(
+            (held.by.join(" < "), held.whole),
+            ("script < sshd-session".into(), true)
+        );
+        // Two terminals numbered 3 (one gone, its number given again): which is not known.
+        live.bytes(&bytes(0xc, 3, PTY_TYPE_SLAVE, 900), 1, None);
+        let held = live.held_by(0xb).expect("held");
+        assert_eq!((held.by.join(" < "), held.whole), ("script".into(), false));
     }
 
     #[test]

@@ -2177,6 +2177,20 @@ fn write_byte(
     if id.is_some() || (store.in_outage() && pty) {
         live.bytes(h, unix_ns, id);
     }
+    // What holds the terminal, asked as input reaches it: only then is its holder seen, and
+    // a holder further out may have been seen since.
+    if id.is_some() && !store.in_outage() && h.subtype == ttx_bpf_event::PTY_TYPE_MASTER {
+        // A holder that forked and never exec'd (sshd's child for a login, a multiplexer's
+        // server) raised no event: taken from /proc, as those the daemon found running were.
+        if !live.knows(h.tgid)
+            && let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", h.tgid))
+        {
+            live.learn(h.tgid, &stat);
+        }
+        if let Some(held) = live.held_by(h.tty_ptr) {
+            stored(store, |s| s.held(h, held, totals)).context("write held frame")?;
+        }
+    }
     // A new terminal's proxy, while it lives: its start pins which process
     // it was, for `ttx store delete` to match its spool by.
     for ptr in store.take_fresh() {

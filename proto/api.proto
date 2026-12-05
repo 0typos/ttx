@@ -644,11 +644,15 @@ message RecordingFacts {
   // or empty where none was among its early frames: a terminal a program opened only to read
   // from is written no input. What the daemon typed for an administrator does not count.
   string typed_by = 8;
-  // Someone typed at it: at least eight of its early input writes were a key's worth, four
-  // bytes or fewer. A program driving a terminal writes it whole lines; of 3,807 terminals on
-  // the host this was first tried on (2026-12-05), none a program drove had more than four
-  // such writes and the one typed at over ssh had over twenty.
-  bool keyed = 9;
+  // Was `keyed`, a guess from the size of input writes; never served.
+  reserved 9;
+  // What held its terminal, nearest first, where the daemon recorded it whole (`Held` in
+  // frames.proto): `script`, `kitty`. Empty for a recording from before that was recorded
+  // and where the walk did not reach a program on no terminal.
+  repeated string held_by = 10;
+  // The last of `held_by` is a program someone sits at: a terminal emulator, a multiplexer,
+  // or sshd holding a terminal its client asked for.
+  bool interactive = 11;
 }
 
 // For the command worker's `matches`: what the index holds of each key it has taken in.

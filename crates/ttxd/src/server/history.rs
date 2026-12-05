@@ -497,7 +497,12 @@ fn list_recordings(
                 uid,
                 shell: seen.shell.unwrap_or_default(),
                 typed_by: seen.typed_by.unwrap_or_default(),
-                keyed: seen.keyed,
+                interactive: seen.held.as_ref().is_some_and(crate::live::interactive),
+                held_by: seen
+                    .held
+                    .filter(|held| held.whole)
+                    .map(|held| held.by)
+                    .unwrap_or_default(),
                 launcher,
                 terminal,
             };
@@ -693,15 +698,10 @@ pub(super) struct Seen {
     /// The first program that wrote input to it, the daemon aside: the emulator someone typed
     /// at, or a program driving it. A terminal opened only to be read from has none.
     pub typed_by: Option<String>,
-    /// Someone typed at it: [`KEYS`] of its input writes were a key's worth. A program
-    /// driving a terminal writes whole lines.
-    pub keyed: bool,
+    /// What held it, as the daemon recorded it: the first walk that reached the end, else
+    /// the last that did not. None in a recording from before this was recorded.
+    pub held: Option<ttx_frame::v1::Held>,
 }
-
-/// How many input writes of a key's worth, [`KEY`] bytes or fewer, say someone typed.
-const KEYS: usize = 8;
-/// The longest input write taken for one key: a UTF-8 character, or an arrow's escape.
-const KEY: u32 = 4;
 
 /// The shell that wrote to a recording's terminal: [`Seen::shell`] of [`terminal_seen`].
 #[cfg(test)]
@@ -712,7 +712,7 @@ pub(super) fn shell_seen(key: &str, dir: &Path, written_ms: u64) -> Option<Strin
 /// What a recording's early frames say of its terminal. What was found is remembered, and
 /// not looked for again once the answer is settled: all found, every early frame looked
 /// through, or the recording an hour quiet.
-// shortcut: only the first 400 frames are read, so input that first comes after them is not seen; keep a note at the first input if that is found to matter.
+// shortcut: only the first 400 frames of the earliest segment are read, so what is first recorded after them is not seen; read further if that is found to matter.
 pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
     use ttx_frame::v1::frame::Body;
     const FRAMES: usize = 400;
@@ -725,8 +725,12 @@ pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
     if settled {
         return known;
     }
-    let (mut read, mut keys, mut found) = (0, 0, known);
-    let all = |found: &Seen| found.shell.is_some() && found.typed_by.is_some() && found.keyed;
+    let (mut read, mut found) = (0, known);
+    let all = |found: &Seen| {
+        found.shell.is_some()
+            && found.typed_by.is_some()
+            && found.held.as_ref().is_some_and(|held| held.whole)
+    };
     let frames = earliest_segment(dir).and_then(|segment| ttx_log::Reader::open(&segment).ok());
     for payload in frames
         .into_iter()
@@ -745,12 +749,13 @@ pub(super) fn terminal_seen(key: &str, dir: &Path, written_ms: u64) -> Seen {
                     .map(|writer| writer.comm)
                     .filter(|comm| crate::live::SHELLS.contains(&comm.as_str()));
             }
-            Some(Body::Input(input)) if input.source() != ttx_frame::v1::Source::Api => {
-                keys += usize::from(input.len <= KEY);
-                found.keyed |= keys >= KEYS;
-                if found.typed_by.is_none() {
-                    found.typed_by = input.writer.map(|writer| writer.comm);
-                }
+            Some(Body::Input(input))
+                if found.typed_by.is_none() && input.source() != ttx_frame::v1::Source::Api =>
+            {
+                found.typed_by = input.writer.map(|writer| writer.comm);
+            }
+            Some(Body::Held(held)) if found.held.as_ref().is_none_or(|known| !known.whole) => {
+                found.held = Some(held);
             }
             _ => {}
         }
@@ -1731,7 +1736,6 @@ exec /bin/cat "$index/reply"
                     ..Default::default()
                 }),
                 source: source.into(),
-                len: 12,
                 ..Default::default()
             })
         };
@@ -1765,9 +1769,8 @@ exec /bin/cat "$index/reply"
             Seen {
                 shell: Some("fish".into()),
                 typed_by: Some("alacritty".into()),
-                keyed: false,
-            },
-            "lines written whole are a program's, not keys"
+                held: None,
+            }
         );
         // One a program only read from: output, and no input but the daemon's.
         let read = tempfile::tempdir().expect("recording");
@@ -1783,37 +1786,59 @@ exec /bin/cat "$index/reply"
     }
 
     #[test]
-    fn a_terminal_is_typed_at_once_eight_of_its_input_writes_were_a_keys_worth() {
-        let keyed = |writes: &[(u32, v1::Source)]| {
+    fn what_held_a_terminal_is_the_first_whole_walk_recorded_else_the_last_part() {
+        let held = |by: &[&str], whole| {
+            Body::Held(v1::Held {
+                by: by.iter().map(|&name| name.to_owned()).collect(),
+                whole,
+            })
+        };
+        let seen = |frames: Vec<Body>| {
             let recording = tempfile::tempdir().expect("recording");
             let segment = Id::from_u128(1);
             let mut writer =
                 ttx_log::Writer::create(&recording.path().join(format!("{segment}.seg")), segment)
                     .expect("segment");
-            for &(len, source) in writes {
+            for body in frames {
                 writer
                     .append(&ttx_frame::encode(&v1::Frame {
                         time: None,
-                        body: Some(Body::Input(v1::Input {
-                            len,
-                            source: source.into(),
-                            ..Default::default()
-                        })),
+                        body: Some(body),
                     }))
                     .expect("frame");
             }
             writer.flush().expect("publish frames");
-            terminal_seen(&Id::now().to_string(), recording.path(), u64::MAX).keyed
+            terminal_seen(&Id::now().to_string(), recording.path(), u64::MAX).held
         };
-        let key = (1, v1::Source::Unknown);
-        let arrow = (3, v1::Source::Unknown);
-        let line = (5, v1::Source::Unknown);
-        assert!(keyed(&[key, key, arrow, key, line, key, key, key, key]));
-        assert!(!keyed(&[key; 7]), "seven keys are not yet someone typing");
-        assert!(!keyed(&[line; 40]), "a program's lines are never keys");
-        assert!(
-            !keyed(&[(1, v1::Source::Api); 20]),
-            "what the daemon typed for an administrator is not the terminal's own"
+        assert_eq!(seen(Vec::new()), None, "recorded before this was");
+        let by = |frames| seen(frames).map(|held| (held.by.join(" < "), held.whole));
+        assert_eq!(
+            by(vec![
+                held(&["script"], false),
+                held(&["script", "kitty"], true)
+            ]),
+            Some(("script < kitty".into(), true))
+        );
+        assert_eq!(
+            by(vec![
+                held(&["ttx", "sshd-session"], true),
+                held(&["ttx"], false)
+            ]),
+            Some(("ttx < sshd-session".into(), true)),
+            "a later walk that stopped short says less"
+        );
+        assert_eq!(
+            by(vec![
+                held(&["a"], false),
+                held(&["b"], false),
+                held(&["c"], true),
+                held(&["d"], true)
+            ]),
+            Some(("c".into(), true))
+        );
+        assert_eq!(
+            by(vec![held(&["a"], false), held(&["b"], false)]),
+            Some(("b".into(), false))
         );
     }
 

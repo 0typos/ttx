@@ -923,6 +923,48 @@ keys), so it goes past the skeptic before any code.
 | P73 | The pack is one SQLite file per user per hour, `packs/<uid>/<hour>.sqlite`, the hour being that of the run's id, so a run's outputs are in one known pack however late they end. The daemon alone writes it, in place, a transaction at a time with a rollback journal; readers open it read-only. A row is a destination: run, command, slot, what was seen, when and how it ended, its records as the loose file had them, and their checksum. The user's choice (2026-12-04, over a file per run and over no packer at all). | leaning | 1 | 2026-12-04 | #p72-to-p75-output-packs |
 | P74 | Expiry of packed output takes the oldest packs first and drops a row's bytes, never the row: its key, size and end stay, so "expired" still reads apart from "never kept", and no marker file is made. A loose file is not expired; it is packed first. Kept output counts as its records' bytes, in a pack or not, toward the user's cap and the pipes kind's cap and age. | leaning | 1 | 2026-12-04 | #p72-to-p75-output-packs |
 | P75 | The indexer's word for a run's outputs is what they are (command, destination, bytes), not which files hold them, so packing changes nothing it has indexed. | exploring | 0 | 2026-12-04 | #p72-to-p75-output-packs |
+| P76 | A terminal is interactive by what held it, never by what was written to it: the daemon follows who writes its master outward (the writer, then who writes the master of the terminal the writer is on) to a program on no terminal, records that as a `Held` frame on the terminal's own segment (when first known, when it changes, at the head of each later segment), and it is interactive where the last of them is a program someone sits at: a terminal emulator, a multiplexer, or sshd. A walk that stops short is recorded as such and not judged; a recording from before is not judged. | leaning | 2 | 2026-12-05 | #p76-what-held-a-terminal |
+
+## P76 what held a terminal
+
+Chosen by the user (2026-12-05) over two guesses from input, both built and both wrong on
+the live store: "input was written to it" (of 3,807 observed terminals 2,611 had input, all
+but one from a test thread, the `ttx` proxy or a test's tmux) and "eight writes of a key's
+worth" (right on that store, 1 of 3,807, but a rule about typing, not about what the
+terminal is; the user: "trace the TTY's ownership to interactive applications such as
+terminal multiplexers, ssh with interactive shells requested, terminals like kitty,
+alacritty").
+
+```
+pts16 < script (on pts11) < kitty        whole, kitty          interactive
+pts9  < sshd-session                     whole, sshd-session   interactive
+pts22 < harness (on pts30) < ?           not whole             not judged
+pts50 < node                             whole, node           not interactive
+```
+
+- **Where it is kept.** A frame on the terminal's own segment, not a field of `Owner` in
+  the host log: `Owner` is written only at release and only where every leader was seen
+  taking the terminal, so a terminal that outlives a restart of the daemon, one still open,
+  and one released in an outage would have none (skeptic, 2026-12-05). Like the state, it
+  heads each later segment, so it outlasts the expiry of the first.
+- **Names, and the verdict where the list is.** The frame holds the programs' names, so a
+  list that was wrong reclassifies what is already recorded; the list (`live::INTERACTIVE`)
+  is the daemon's, beside `SHELLS`, and the listing serves the names with the verdict.
+- **When.** Asked as input reaches the terminal: only a write to the master shows who holds
+  it. A terminal never written to has no frame and is not judged. A walk that reached the
+  end is not replaced by a later one that did not (the holder may exit first).
+- **A holder no event named.** sshd's child for a login and a multiplexer's server fork and
+  never exec, so the model has not seen them: the writer of a master the model does not know
+  is read once from `/proc`, as the processes found running at start were (reviewer,
+  2026-12-05). The reader takes the first walk recorded whole, else the last that was not.
+- **Not built: the multiplexer's client.** A multiplexer server is on no terminal, so the
+  walk ends at it and its panes are interactive whether or not anyone is attached; a test
+  that drives tmux reads as interactive (78 such panes on the live store). Following the
+  server's socket to an attached client's terminal needs the socket scan (`Sockets`, a walk
+  of every process) off the byte path, and `tmux send-keys` typed at a real terminal would
+  still read as attached. Revisit if those panes are found to matter.
+- **Not separable by name.** A terminal in an editor or a browser is held by `node` or
+  `code`, as a test harness's is.
 
 ## P59 stories
 

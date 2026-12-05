@@ -51,6 +51,7 @@ message Frame {
     Owner owner = 17;
     Args args = 18;
     Run run = 19;
+    Held held = 20;
   }
 }
 
@@ -355,6 +356,19 @@ message Handoff {
   TtyRef tty = 2;
   int32 target_pgrp = 3;
   int64 ret = 4;
+}
+
+// What held an observed terminal (P76): the programs from the one holding its master
+// outward, as the daemon knew them when input reached it. On the terminal's own segment:
+// when first known, when it changes, and again at the head of each later segment.
+message Held {
+  // Nearest first: the program that writes its master (`script`), then the one that writes
+  // the master of the terminal that program is on (`kitty`), and so on.
+  repeated string by = 1;
+  // The walk ended at a program on no terminal: `by` ends at what the terminal belongs to.
+  // False where it stopped at a terminal nothing was seen writing to (private, paused, or
+  // held since before the daemon), which says nothing of what is beyond.
+  bool whole = 2;
 }
 
 // A session leader acquired a controlling terminal.

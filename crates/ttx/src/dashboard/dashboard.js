@@ -1336,6 +1336,7 @@ const cabinetFields = {
   kind: { type: "text", get: item => sessionKind(item) },
   by: { type: "text", get: item => item.by ?? "" },
   typed: { type: "text", get: item => item.typed_by ?? "" },
+  held: { type: "text", many: true, get: item => item.held_by ?? [] },
   // What a find lists has no start, only when its newest match was.
   started: { type: "time", get: item => item.created_ms ?? item.last_ms },
   ended: { type: "time", get: item => item.ended_ms },
@@ -1355,15 +1356,16 @@ function originOf(item) {
 }
 
 // What can be recorded, the cabinet's outermost folds in this order; each folds by day within.
-// A terminal is interactive where someone typed at it: its input came a key at a time. One a
-// program opened, to read from or to drive with whole lines, is not.
+// A terminal is interactive where the daemon traced what held it out to a program someone sits
+// at: an emulator, a multiplexer, or sshd. One a program opened for itself is not, and one
+// recorded before what held a terminal was recorded is not judged: it is with the rest.
 const cabinetTypes = ["ttx shell / exec", "interactive terminals", "terminals", "no terminal", "no commands"];
 function typeOf(item) {
   const origin = originOf(item);
   if (origin === "no terminal") return origin;
   // Asked before its commands are: a program's terminal seldom has any, and every such
   // terminal would be among those with no commands.
-  if (origin === "terminals" && !item.keyed) return "terminals";
+  if (origin === "terminals" && !item.interactive) return "terminals";
   // Typed at, with nothing to list: a shell where no command was run. It still replays.
   if (item.commands === 0 && !isRun(item)) return "no commands";
   return origin === "terminals" ? "interactive terminals" : "ttx shell / exec";
