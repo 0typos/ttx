@@ -57,6 +57,23 @@
           <button id="tags-import" class="secondary" type="button">Import</button>
           <input id="tags-file" type="file" accept="application/json" hidden>
           <span id="tag-status" role="status"></span></p>
+        <details id="clear-box" class="bucket" hidden>
+          <summary class="rail-heading">Delete recordings</summary>
+          <p class="meta">For good, and for everyone. Sessions still being written are left.</p>
+          <form id="clear-day-form" class="label-form">
+            <label for="clear-day">Every session that started on</label>
+            <input id="clear-day" type="date" required>
+            <label for="clear-day-confirm">Type that date to confirm</label>
+            <input id="clear-day-confirm" type="text" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="secondary" type="submit">Delete the day</button>
+          </form>
+          <form id="clear-all-form" class="label-form">
+            <label for="clear-all-confirm">Every recorded session: type <code>delete everything</code></label>
+            <input id="clear-all-confirm" type="text" maxlength="17" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="secondary" type="submit">Delete everything</button>
+          </form>
+          <p id="clear-status" class="meta" role="status"></p>
+        </details>
       </div>
     </div>
   </aside>

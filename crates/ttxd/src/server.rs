@@ -71,7 +71,7 @@ mod key_rpc;
 
 use history::{
     HistoryScope, commands_child, live_recording_keys, recording_available, recording_ids,
-    restrict_recording, search_child,
+    restrict_recording, search_child, started_within,
 };
 use ttx_api::v1::{PruneEvent, PruneRecordingsRequest, PruneSummary, PrunedRecording, prune_event};
 
@@ -2406,6 +2406,17 @@ impl Ttxd for Service {
         let peer = peer_handle(&request);
         let request = request.into_inner();
         let (filters, older_than_secs) = prune_filters(&request)?;
+        let by = signed_in(
+            request.dashboard_login.as_deref(),
+            request.approver_login_uid,
+            uid == 0,
+        )?;
+        // When a recording started, as its id has it, to the nanosecond the ids are compared in.
+        let ns = |ms: u64| ms.saturating_mul(1_000_000);
+        let started = (
+            request.started_since_ms.map(ns),
+            request.started_before_ms.map(ns),
+        );
         let tracking = self.tracking()?;
         let asks_index = filters.on_commands() || request.no_commands;
         let binary = match (asks_index, &tracking.search) {
@@ -2422,7 +2433,10 @@ impl Ttxd for Service {
         let audit = tracking.audit.clone();
         let labels = Arc::clone(&self.labels);
         let now = now_unix_ns();
-        let cutoff_ms = (now / 1_000_000).saturating_sub(older_than_secs.saturating_mul(1000));
+        // With no age asked (chosen by when they started), whatever was last written to.
+        let cutoff_ms = filters.older_than_secs.map_or(u64::MAX, |_| {
+            (now / 1_000_000).saturating_sub(older_than_secs.saturating_mul(1000))
+        });
         // A little at a time: a caller that goes away is noticed before the next is deleted.
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         // Everything is done in the task, audit and labels too. A caller that goes away
@@ -2440,11 +2454,14 @@ impl Ttxd for Service {
                 let data = deleter.data_dir();
                 // One read of who owns what: the host segments only grow.
                 let records = owners_cached(data);
-                let keys = if uid == 0 {
+                let mut keys = if uid == 0 {
                     live_recording_keys(data)
                 } else {
                     allowed_keys(data, uid, &records)
                 };
+                if started != (None, None) {
+                    keys.retain(|key| started_within(key, started));
+                }
                 let (old, still_written) = prune_candidates(
                     data,
                     keys,
@@ -2504,7 +2521,7 @@ impl Ttxd for Service {
                                 &audit,
                                 "deleted",
                                 uid,
-                                format!("{} (pruned)", recording.removed.join(" ")),
+                                format!("{} (pruned){by}", recording.removed.join(" ")),
                             );
                             if let Ok(mut labels) = labels.lock()
                                 && let Err(e) = labels.forget(&recording.removed)
@@ -2516,7 +2533,7 @@ impl Ttxd for Service {
                                 &audit,
                                 "refused",
                                 uid,
-                                format!("prune {}: {}", recording.key, recording.refused),
+                                format!("prune {}{by}: {}", recording.key, recording.refused),
                             );
                         }
                         marked += 1;
@@ -4088,7 +4105,8 @@ fn by_commands(
     Ok((taken, not_indexed))
 }
 
-/// A prune request's filters, valid, and its age. An older client's request carries its
+/// A prune request's filters, valid, and its age, none where it goes by when recordings
+/// started. An older client's request carries its
 /// filters in fields now reserved, and none here: refused rather than read as none.
 fn prune_filters(
     request: &PruneRecordingsRequest,
@@ -4099,7 +4117,9 @@ fn prune_filters(
         ));
     };
     filters.validate().map_err(Status::invalid_argument)?;
-    let Some(older_than_secs) = filters.older_than_secs else {
+    // Recordings chosen by when they started need no age: whatever was last written to.
+    let started = request.started_since_ms.is_some() || request.started_before_ms.is_some();
+    let Some(older_than_secs) = filters.older_than_secs.or(started.then_some(0)) else {
         return Err(Status::invalid_argument("an age of more than none"));
     };
     Ok((filters, older_than_secs))
@@ -4251,8 +4271,12 @@ fn prune_candidates(
             continue;
         };
         let dir = parsed.dir(data);
+        // With no age, kind or size asked, one with nothing left to date or weigh it by (its
+        // segments all expired) is taken too: it is still listed, and still holds its text.
+        let any = cutoff_ms == u64::MAX && kinds.is_empty() && smaller_than.is_none();
         let Some((last_write_unix_ms, bytes)) =
             of_kind_age_size(data, &dir, kinds, cutoff_ms, smaller_than, owners)
+                .or(any.then_some((0, 0)))
         else {
             continue;
         };
@@ -5281,6 +5305,43 @@ mod tests {
         let pipes: Vec<_> = pipes.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(pipes, [keys[0].as_str()]);
         assert_eq!(still, [keys[1].clone()]);
+        // With no age asked, one written this instant goes, and so does one whose segments
+        // have all expired: nothing dates it, and it is still listed.
+        let expired = format!("runs/1000/{}", id(6));
+        std::fs::create_dir_all(data.path().join(&expired)).expect("dir");
+        std::fs::write(data.path().join(&expired).join("a.expired"), b"").expect("marker");
+        std::fs::write(
+            data.path()
+                .join(&expired)
+                .join(ttx_log::tombstone::RUN_CLOSED),
+            b"",
+        )
+        .expect("closed");
+        let all = [keys.clone(), vec![expired.clone()]].concat();
+        let (found, _) = prune_candidates(
+            data.path(),
+            all.clone(),
+            u64::MAX,
+            &[],
+            None,
+            &is_open,
+            &owners,
+        );
+        let found: Vec<_> = found.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            found,
+            [
+                keys[0].as_str(),
+                keys[2].as_str(),
+                keys[4].as_str(),
+                expired.as_str()
+            ]
+        );
+        let (aged, _) = prune_candidates(data.path(), all, cutoff, &[], None, &is_open, &owners);
+        assert!(
+            aged.iter().all(|r| r.key != expired),
+            "an age asked is not met by one nothing dates"
+        );
         for (kind, want) in [("shells", vec![keys[2].as_str()]), ("ptys", vec![])] {
             let (found, _) = prune_candidates(
                 data.path(),
@@ -5352,6 +5413,13 @@ mod tests {
             ..old
         };
         assert_eq!(prune_filters(&aged).expect("valid").1, 60);
+        // Chosen by when they started, recordings need no age: any last write will do.
+        let day = PruneRecordingsRequest {
+            filters: Some(Default::default()),
+            started_before_ms: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(prune_filters(&day).expect("by start").1, 0);
     }
 
     #[test]

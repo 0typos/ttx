@@ -939,10 +939,17 @@ message PruneRecordingsRequest {
   bool delete = 3;
   // With command filters, also recordings with no commands; alone, only those.
   bool no_commands = 6;
-  // An age is required. With command filters, only recordings that hold a command and
-  // whose every command passes them, as the index found them; a recording the index has
-  // not taken in as it is now is left.
+  // An age is required, unless a start is given below. With command filters, only
+  // recordings that hold a command and whose every command passes them, as the index found
+  // them; a recording the index has not taken in as it is now is left.
   CommandFilters filters = 7;
+  // Only recordings that started (the time in their ids) at or after this, and before
+  // this, in Unix milliseconds: a day of them, or with only the second every one there is.
+  optional uint64 started_since_ms = 8;
+  optional uint64 started_before_ms = 9;
+  // From the dashboard only, as in DeleteRecordingRequest: on record beside the caller.
+  optional string dashboard_login = 10;
+  optional uint32 approver_login_uid = 11;
 }
 
 message PrunedRecording {

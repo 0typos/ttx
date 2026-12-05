@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::collections::{HashMap, VecDeque};
 
@@ -28,8 +28,9 @@ use tonic::transport::Channel;
 use ttx_api::v1::ttxd_client::TtxdClient;
 use ttx_api::v1::{
     DeleteRecordingRequest, GetStorageRequest, ListRunsRequest, ListStoreCommandsRequest,
-    ListTerminalsRequest, SendInputRequest, SetLabelRequest, SetLevelRequest, SetRetentionRequest,
-    StoreCommand, WatchCommandsRequest, WatchHealthRequest, WatchObservedLiveRequest,
+    ListTerminalsRequest, PruneRecordingsRequest, SendInputRequest, SetLabelRequest,
+    SetLevelRequest, SetRetentionRequest, StoreCommand, WatchCommandsRequest, WatchHealthRequest,
+    WatchObservedLiveRequest, prune_event,
 };
 use ttx_id::Id;
 
@@ -558,6 +559,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/label", post(label))
         .route("/api/send", post(send))
         .route("/api/delete", post(delete))
+        .route("/api/prune", post(prune))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -669,7 +671,7 @@ async fn authorize(State(state): State<Arc<Dashboard>>, request: Request, next: 
         };
     }
     // So does deleting: the dashboard is root, and what it deletes does not come back.
-    if scope.is_some() && path == "/api/delete" {
+    if scope.is_some() && matches!(path, "/api/delete" | "/api/prune") {
         return match state.deleting(access(headers)) {
             Some(_) => next.run(request).await,
             None => StatusCode::FORBIDDEN.into_response(),
@@ -1839,6 +1841,91 @@ async fn delete(
     Ok(Json(json!({ "removed": reply.into_inner().removed })))
 }
 
+/// The longest a day is, with the hour a clock going back adds, in milliseconds.
+const DAY_MS: u64 = 25 * 3_600_000;
+
+/// When the recordings a prune form asks to delete started, since and before, in Unix
+/// milliseconds: every one before `now_ms` where it says `all` and was confirmed by the words
+/// `delete everything`, else those of the day it names, confirmed by typing that day. The
+/// day's ends are the browser's, whose midnight it is. None where it was not confirmed or
+/// asks for more than a day.
+fn prune_window(form: &Value, now_ms: u64) -> Option<(Option<u64>, u64)> {
+    let confirm = form["confirm"].as_str()?;
+    if form["all"].as_bool() == Some(true) {
+        return (confirm == "delete everything").then_some((None, now_ms));
+    }
+    let (since, before) = (form["since_ms"].as_u64()?, form["before_ms"].as_u64()?);
+    let day = form["day"].as_str().filter(|day| !day.is_empty())?;
+    (confirm == day && since < before && before - since <= DAY_MS).then_some((Some(since), before))
+}
+
+/// Delete every recording that started on a day, or every one there is, as the daemon's
+/// prune does: those still being written are left, and counted.
+async fn prune(
+    State(state): State<Arc<Dashboard>>,
+    headers: axum::http::HeaderMap,
+    Json(form): Json<Value>,
+) -> Reply {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX));
+    let (since, before) = prune_window(&form, now_ms).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "type the day, or `delete everything`, to confirm".to_owned(),
+        )
+    })?;
+    let (login, approver) = state.deleting(access(&headers)).ok_or_else(|| {
+        (
+            StatusCode::FORBIDDEN,
+            "leave to delete has ended".to_owned(),
+        )
+    })?;
+    let request = PruneRecordingsRequest {
+        delete: true,
+        filters: Some(Default::default()),
+        started_since_ms: since,
+        started_before_ms: Some(before),
+        dashboard_login: Some(login),
+        approver_login_uid: approver,
+        ..Default::default()
+    };
+    let gateway = |e: tonic::Status| (StatusCode::BAD_GATEWAY, e.message().to_owned());
+    // Long: a store's every recording is deleted a batch at a time. A page that gives up
+    // stops it; what was deleted by then stays deleted.
+    tokio::time::timeout(Duration::from_secs(600), async {
+        let mut events = crate::client::connect()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+            .prune_recordings(request)
+            .await
+            .map_err(gateway)?
+            .into_inner();
+        let (mut deleted, mut refused, mut still_written) = (0u64, 0u64, 0usize);
+        while let Some(event) = events.message().await.map_err(gateway)? {
+            match event.event {
+                Some(prune_event::Event::Recording(r)) if r.refused.is_empty() => deleted += 1,
+                Some(prune_event::Event::Recording(_)) => refused += 1,
+                Some(prune_event::Event::Summary(summary)) => {
+                    still_written = summary.still_written.len();
+                }
+                _ => {}
+            }
+        }
+        Ok(Json(json!({
+            "deleted": deleted, "refused": refused, "still_written": still_written,
+        })))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "stopped after ten minutes: what was deleted by then is gone; run it again for the rest"
+                .to_owned(),
+        )
+    })?
+}
+
 /// Whether `confirm` is the last six bytes of an id longer than six.
 fn confirmed(id: &str, confirm: Option<&str>) -> bool {
     id.len() > 6
@@ -1896,6 +1983,36 @@ mod tests {
         assert!(page.exists());
         // Nothing that would need escaping is written into a page.
         assert!(redirect_page(&directory, "https://a\"><script>").is_err());
+    }
+
+    #[test]
+    fn a_day_or_everything_is_deleted_only_when_typed_and_never_more_than_a_day_by_its_name() {
+        let day = |confirm: &str, since: u64, before: u64| json!({"day": "2026-12-05", "confirm": confirm, "since_ms": since, "before_ms": before});
+        let hour = 3_600_000;
+        assert_eq!(
+            prune_window(&day("2026-12-05", 1000, 1000 + 24 * hour), 9),
+            Some((Some(1000), 1000 + 24 * hour))
+        );
+        assert_eq!(prune_window(&day("2026-12-04", 1000, 2000), 9), None);
+        assert_eq!(prune_window(&day("", 1000, 2000), 9), None);
+        assert_eq!(
+            prune_window(&day("2026-12-05", 1000, 1000 + 26 * hour), 9),
+            None,
+            "a day's name does not delete two days"
+        );
+        assert_eq!(prune_window(&day("2026-12-05", 2000, 1000), 9), None);
+        let all = |confirm: &str| json!({"all": true, "confirm": confirm});
+        assert_eq!(prune_window(&all("delete everything"), 9), Some((None, 9)));
+        assert_eq!(prune_window(&all("everything"), 9), None);
+        assert_eq!(prune_window(&json!({"all": true}), 9), None);
+        // Everything is never asked for by a day's form.
+        assert_eq!(
+            prune_window(
+                &json!({"day": "delete everything", "confirm": "delete everything"}),
+                9
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2238,6 +2355,21 @@ mod tests {
             (
                 "127.0.0.1:3000",
                 "/api/delete",
+                &deleter,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            // So does deleting a day's recordings, or every one.
+            (
+                "127.0.0.1:3000",
+                "/api/prune",
+                &manage,
+                Some("http://127.0.0.1:3000"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "127.0.0.1:3000",
+                "/api/prune",
                 &deleter,
                 Some("http://127.0.0.1:3000"),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

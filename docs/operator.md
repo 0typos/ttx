@@ -912,6 +912,17 @@ does not come back. Each deletion is recorded with the sign-in's name and
 the login user who ran `ttx dashboard code`. The leave lasts as long as the sign-in,
 ends with a restart of the dashboard, and is never given by a key.
 
+With the same leave the cabinet has a **Delete recordings** fold at its foot.
+**Delete the day** deletes every session, of every kind, that started on the
+date picked (midnight to midnight by the browser's clock), once that date is
+typed; **Delete everything** deletes every recorded session, once `delete
+everything` is typed. Both go as `ttx store prune --yes` does: a session still
+being written is left and counted, capture goes on, and labels of what went
+are forgotten. A whole store can take minutes, and the page hears nothing
+until it is done: a page closed meanwhile, or a proxy in front that cuts a
+request idle for a minute, stops it where it is, and what was deleted stays
+deleted. Run it again for the rest.
+
 A dashboard served under one public name (`--origin`) can be signed in to
 with a security key, and keeps its sessions across a restart. A browser
 signed in by code may register one key in its first five minutes, with the

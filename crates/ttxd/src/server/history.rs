@@ -525,7 +525,7 @@ fn count_failure_message(status: &Status) -> Option<&str> {
 
 /// Whether recording `key` started (the time in its id) at or after `since` and before
 /// `before`, to the millisecond its id keeps; one whose id says no time is not.
-fn started_within(key: &str, (since, before): (Option<u64>, Option<u64>)) -> bool {
+pub(super) fn started_within(key: &str, (since, before): (Option<u64>, Option<u64>)) -> bool {
     let Some(id) = key.rsplit('/').next().and_then(Id::parse_canonical) else {
         return false;
     };

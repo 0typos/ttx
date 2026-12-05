@@ -436,6 +436,7 @@ const deletionId = recording => recording?.split("/").pop() ?? "";
 
 // Deleting shows on one session at a time, for a sign-in approved to delete.
 function showDelete() {
+  byId("clear-box").hidden = !mayDelete;
   const form = byId("delete-form");
   const id = watched.length === 1 ? deletionId(watched[0].recording) : "";
   const shown = mayDelete && id.length > 6;
@@ -4123,6 +4124,51 @@ byId("delete-form").addEventListener("submit", async event => {
   } finally {
     button.disabled = false;
   }
+});
+// Delete every session that started on a day, or every one there is. The daemon does it, a
+// batch at a time, and leaves those still being written; the page waits and says what went.
+async function clearRecordings(form, body) {
+  // One at a time: the day and everything share what is said of them.
+  const buttons = byId("clear-box").querySelectorAll("button");
+  for (const button of buttons) button.disabled = true;
+  label("clear-status", "Deleting…");
+  try {
+    const { deleted, refused, still_written } = await api("/api/prune", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    label("clear-status", [`Deleted ${count(deleted, "session")}.`,
+      still_written ? `${count(still_written, "session")} still being written left.` : "",
+      refused ? `${refused} refused.` : ""].filter(Boolean).join(" "));
+    form.reset();
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("clear-status", error.message);
+  } finally {
+    for (const button of buttons) button.disabled = false;
+    // Whatever was said, some may be gone: the lists are asked for again.
+    closeSessions();
+    casts.clear();
+    byId("sessions").dataset.snapshot = "";
+    refreshRecordings(true);
+  }
+}
+byId("clear-day-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const day = byId("clear-day").value;
+  const confirm = byId("clear-day-confirm").value.trim();
+  if (!day || confirm !== day) return label("clear-status", `Type ${day || "the date"} to delete that day.`);
+  // The day as this browser's clock has it, midnight to midnight.
+  const [year, month, date] = day.split("-").map(Number);
+  clearRecordings(event.target, { day, confirm,
+    since_ms: new Date(year, month - 1, date).getTime(), before_ms: new Date(year, month - 1, date + 1).getTime() });
+});
+byId("clear-all-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const confirm = byId("clear-all-confirm").value.trim();
+  if (confirm !== "delete everything") return label("clear-status", "Type delete everything to delete every session.");
+  clearRecordings(event.target, { all: true, confirm });
 });
 // Swap a session's label between the text it is shown as and the field it is changed in.
 function editLabel(on) {

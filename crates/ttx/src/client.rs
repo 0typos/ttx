@@ -1052,6 +1052,7 @@ pub fn prune(args: PruneArgs) -> anyhow::Result<()> {
         delete: args.yes,
         no_commands: args.no_commands,
         filters: args.filters.active()?,
+        ..Default::default()
     };
     let mut report = Pruning::new(args.yes);
     let streamed = with_daemon(async |mut c| {
