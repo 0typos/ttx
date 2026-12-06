@@ -37,28 +37,9 @@
       </form>
       <div id="cabinet-filters"></div>
       <div class="drawer-lists">
-        <details id="following-box" class="bucket" open hidden>
-          <summary class="rail-heading">Following <span id="following-count"></span></summary>
-          <ul id="following"></ul>
-        </details>
-        <details id="live-box" class="bucket" open>
-          <summary class="rail-heading" id="live-title">Live <span id="session-count"></span></summary>
-          <p id="session-empty" class="meta"></p>
-          <ul id="sessions"></ul>
-        </details>
-        <details id="recorded-box" class="bucket" open>
-          <summary class="rail-heading"><span id="recordings-title">Recorded</span> <span id="recorded-count"></span></summary>
-          <p id="recording-status" class="meta" role="status"></p>
-          <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num">Output</button></div>
-          <div id="recordings"></div>
-        </details>
-        <p id="tag-tools" class="meta">Marks, tags and filter profiles are kept in this browser.
-          <button id="tags-export" class="secondary" type="button">Export</button>
-          <button id="tags-import" class="secondary" type="button">Import</button>
-          <input id="tags-file" type="file" accept="application/json" hidden>
-          <span id="tag-status" role="status"></span></p>
-        <details id="clear-box" class="bucket" hidden>
+        <details id="clear-box" class="bucket">
           <summary class="rail-heading">Delete recordings</summary>
+          <p id="clear-locked" class="meta">This sign-in may not delete. Run <code>ttx dashboard code --delete</code> on the host and sign in with that code; the fields below then open.</p>
           <p class="meta">Three ways, least to most. None can be undone, and what goes is gone for everyone who reads this store.</p>
           <section class="clear-option">
             <h3>Delete one day</h3>
@@ -105,6 +86,26 @@
           </section>
           <p id="clear-status" class="meta" role="status"></p>
         </details>
+        <details id="following-box" class="bucket" open hidden>
+          <summary class="rail-heading">Following <span id="following-count"></span></summary>
+          <ul id="following"></ul>
+        </details>
+        <details id="live-box" class="bucket" open>
+          <summary class="rail-heading" id="live-title">Live <span id="session-count"></span></summary>
+          <p id="session-empty" class="meta"></p>
+          <ul id="sessions"></ul>
+        </details>
+        <details id="recorded-box" class="bucket" open>
+          <summary class="rail-heading"><span id="recordings-title">Recorded</span> <span id="recorded-count"></span></summary>
+          <p id="recording-status" class="meta" role="status"></p>
+          <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num">Output</button></div>
+          <div id="recordings"></div>
+        </details>
+        <p id="tag-tools" class="meta">Marks, tags and filter profiles are kept in this browser.
+          <button id="tags-export" class="secondary" type="button">Export</button>
+          <button id="tags-import" class="secondary" type="button">Import</button>
+          <input id="tags-file" type="file" accept="application/json" hidden>
+          <span id="tag-status" role="status"></span></p>
       </div>
     </div>
   </aside>

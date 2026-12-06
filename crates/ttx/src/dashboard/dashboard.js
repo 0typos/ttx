@@ -436,7 +436,9 @@ const deletionId = recording => recording?.split("/").pop() ?? "";
 
 // Deleting shows on one session at a time, for a sign-in approved to delete.
 function showDelete() {
-  byId("clear-box").hidden = !mayDelete;
+  // The fold always shows, so it can be found; without the leave it says how to get it.
+  byId("clear-locked").hidden = mayDelete;
+  for (const field of byId("clear-box").querySelectorAll("input, button")) field.disabled = !mayDelete;
   const form = byId("delete-form");
   const id = watched.length === 1 ? deletionId(watched[0].recording) : "";
   const shown = mayDelete && id.length > 6;
