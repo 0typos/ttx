@@ -560,6 +560,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         Arc::clone(&health),
         store.open_ids(),
         &STOP,
+        opts.output_max_age,
     )
     .context("start retention")?;
     eprintln!(

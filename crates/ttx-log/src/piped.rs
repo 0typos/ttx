@@ -14,7 +14,7 @@
 //! whose `offset` is every byte the command was seen to write. A file read before its end
 //! record is still being written, or its writer stopped (a torn record ends it).
 //!
-//! When retention takes a file past its user's cap, an `.expired` marker replaces it. When
+//! When retention takes a file, past its age or its user's cap, an `.expired` marker replaces it. When
 //! its owner removes what one command wrote, the ledger of removals beside the run says so
 //! ([`crate::removals`]), and that is read first: nothing found of it afterwards is given.
 //!
@@ -204,7 +204,7 @@ pub fn path(run: &Path, cid: u64, slot: u8) -> PathBuf {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Found {
     Piped(Piped),
-    /// Retention took it, past its user's cap.
+    /// Retention took it, past its age or its user's cap.
     Expired,
     /// Removed on purpose, with what else its command wrote.
     Removed,

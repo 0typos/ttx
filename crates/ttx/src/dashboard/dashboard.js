@@ -354,7 +354,10 @@ try { noticesCleared = Number(localStorage.getItem("ttx-notices-cleared")) || 0;
 const noticeKinds = {
   "retention-output": { routine: true, title: "Old command output removed",
     means: "A user's kept command output (what commands started without a terminal wrote) reached its cap, so the oldest was removed. The commands are still listed; their output says it expired.",
-    act: "Nothing, if the cap suits you. To keep more, raise retention.output_cap in /etc/ttx/ttxd.toml (1G by default) and restart the daemon." },
+    act: "Nothing, if the cap suits you. To keep more, raise retention.output_cap on the Configuration page (4G by default) and restart the daemon." },
+  "retention-output-age": { routine: true, title: "Command output past its age removed",
+    means: "Kept command output (what commands started without a terminal wrote) older than the output age was removed, whatever room the cap had left. The commands are still listed; their output says it expired.",
+    act: "Nothing, if the age suits you. To keep it longer, raise retention.output_max_age on the Configuration page (7d by default) and restart the daemon." },
   "retention-text": { routine: true, title: "Old searchable text removed",
     means: "Searchable text reached its limit, so the oldest was removed. Commands that old no longer turn up in search.",
     act: "Nothing, or raise the Searchable text limit above." },

@@ -85,12 +85,19 @@ raw_cap = "20G"
 # Kept output one user's runs may hold.
 # Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
 # Flag: --output-cap.
-output_cap = "1G"
+output_cap = "4G"
+
+# How long after it ended a run's kept output is kept, whatever room the cap has left: the
+# two are checked apart, and either takes it.
+# Takes an age: a string with a unit ("30d", "12h", "90m", "45s") or whole seconds; zero is
+# no limit.
+# Flag: --output-max-age.
+output_max_age = "7d"
 
 # Output kept per destination of a run, half its start and half its end.
 # Takes a size of at least 2 bytes.
 # Flag: --output-max.
-output_max = "256K"
+output_max = "5M"
 
 # Runs: commands started without a terminal, with their kept output.
 [retention.pipes]

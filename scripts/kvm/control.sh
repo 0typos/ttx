@@ -4,7 +4,7 @@
 start --data-dir $data --pin-dir /sys/fs/bpf/ttx --no-indexer --level pipes --allow-input --relay-commands tmux,,screen
 storage=$(ttx store status --json | tr -d ' \n')
 for field in '"data_dir":"/var/lib/ttx"' '"raw_cap_bytes":21474836480' '"text_cap_bytes":85899345920' \
-    '"output_max_bytes":262144' '"output_cap_bytes":1073741824' '"pin_dir":"/sys/fs/bpf/ttx"' \
+    '"output_max_bytes":5242880' '"output_cap_bytes":4294967296' '"pin_dir":"/sys/fs/bpf/ttx"' \
     '"indexer":null' '"relay_commands":["tmux","screen"]' '"level":"pipes"' '"input":true'; do
     [[ "$storage" == *"$field"* ]] || fail "storage lacks $field: $storage"
 done

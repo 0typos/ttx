@@ -527,7 +527,7 @@ a terminal (so `--pty` is refused). Its stdout and stderr are read
 separately, up to 1 MiB of each. Past the cap the output is lost to the
 JSON, and `stdout_truncated` or `stderr_truncated` is `true`. The recording
 does not hold the rest either: it keeps what level `pipes` keeps, the first
-and last halves of `--output-max` bytes of each destination (default 256K;
+and last halves of `--output-max` bytes of each destination (default 5M;
 see [operator.md](operator.md)), so with the defaults the JSON holds more
 than the recording. A stream that could not be read to its end is also
 `truncated`; one whose reader failed outright is `null` in all three keys.

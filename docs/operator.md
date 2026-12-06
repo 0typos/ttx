@@ -438,7 +438,8 @@ start** like any other. The level, typing and the retention limits the Storage p
 are under a fold at the foot, **Set on the Storage page**, which says where each is
 changed. **Capture rules in force** lists root's `[[rules]]` as the running daemon
 holds them, as `ttx capture` does, with the paths that match nothing now. A sign-in that may manage can change
-four of them there: `relay_commands`, `interactive_programs`, `retention.output_cap` and
+five of them there: `relay_commands`, `interactive_programs`, `retention.output_cap`,
+`retention.output_max_age` and
 `retention.output_max`. They are saved in the store (`start-config.toml` in the data
 directory, kept through a reset) and, like the level and the retention limits saved there,
 win over the file and the flags at a start; **Unset** leaves a key to the file and the
@@ -453,8 +454,8 @@ kept command output past it at the first retention pass after the restart.
 
 Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes; in the file,
 a size or age is a string (`"20G"`, `"30d"`) or a whole number of bytes or
-seconds. `--output-max` and `--output-cap` (below) are `retention.output_max`
-and `retention.output_cap`. With both
+seconds. `--output-max`, `--output-cap` and `--output-max-age` (below) are
+`retention.output_max`, `retention.output_cap` and `retention.output_max_age`. With both
 defaults, plan for 100 GiB of retention targets plus headroom. Active
 segments, the SQLite index, host process logs, and recent writes can make
 actual disk usage higher. Above 125% of the raw target, the daemon can
@@ -479,7 +480,7 @@ last write, so a terminal left open for weeks sheds its old segments while
 it runs. An age never takes text the indexer has not logged, the newest
 segment of a recording that may still grow, a run still being written, or
 output not yet finished or indexed. Kept output counts against the pipes
-cap and age, beside its own `--output-cap`; it does not count against the
+cap and age, beside its own `--output-cap` and `--output-max-age`; it does not count against the
 raw cap, so `pipes_bytes` in `ttx store status --json` is the runs' share of
 `raw_bytes`, and the pipes cap is measured against that plus
 `output_bytes`. Without an indexer (`--no-indexer`) no text is logged and
@@ -596,7 +597,7 @@ killed outright takes the command with it, but what the command started in
 its group can outlive it.
 
 What each such command writes there is kept as well, when it is a file, a pipe or a socket: the first and last halves
-of `--output-max` bytes of each (default 256K), with a line where bytes in
+of `--output-max` bytes of each (default 5M), with a line where bytes in
 between were not kept, beside the run as `<cid>-<slot>.out` while the
 command can still write there. Within a minute or so of its end that file
 moves into a row of its user's pack for the hour the run began,
@@ -606,8 +607,12 @@ a daemon from before packs. A file on a
 local filesystem is read back at the command's end when the kernel did not
 see every write to it, if the command was still running when the daemon took
 it up. Bytes a command `splice`s, `sendfile`s or `copy_file_range`s there
-(GNU `cat` 9.x does) are kept too, on x86-64. Each user's kept output is capped by `--output-cap`
-(default 1G): past it the oldest goes first, and the command says so. Its
+(GNU `cat` 9.x does) are kept too, on x86-64. Kept output expires by two checks, each on its own: what ended longer ago than
+`--output-max-age` (default 7d), whatever room is left, and each user's oldest past
+`--output-cap` (default 4G, about a week of a busy host's output with room to spare).
+Either takes it, and the command says it expired. A run's packed output goes together,
+by when the last of it ended, so the age can run up to a day over, never under. The
+first pass after an age is set or shortened takes everything past it at once. Its
 text is searchable and names the command that wrote it; the dashboard shows
 it in the command's fold, and `ttx store export --store <run> --command <id>`
 gives it as a cast. It is kept as written, secrets included: mute what should not be, or

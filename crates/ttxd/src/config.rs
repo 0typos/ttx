@@ -96,10 +96,13 @@ struct Cli {
     /// How long after its last write a run's segment is kept [default: none]
     #[arg(long, value_name = "AGE", value_parser = age, help_heading = "Storage and retention")]
     pipes_max_age: Option<u64>,
-    /// Kept output one user's runs may hold [default: 1G]
+    /// Kept output one user's runs may hold [default: 4G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     output_cap: Option<u64>,
-    /// Output kept per destination of a run, half its start and half its end [default: 256K]
+    /// How long after it ended a run's kept output is kept [default: 7d]
+    #[arg(long, value_name = "AGE", value_parser = age, help_heading = "Storage and retention")]
+    output_max_age: Option<u64>,
+    /// Output kept per destination of a run, half its start and half its end [default: 5M]
     #[arg(long, value_name = "SIZE", value_parser = output_max,
           help_heading = "Storage and retention")]
     output_max: Option<u64>,
@@ -208,6 +211,8 @@ struct RetentionFile {
     output_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
     output_max: Option<u64>,
+    #[serde(default, deserialize_with = "age_key")]
+    output_max_age: Option<u64>,
     #[serde(default)]
     pipes: KindFile,
     #[serde(default)]
@@ -301,6 +306,8 @@ pub struct Options {
     pub output_max: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
+    /// Seconds after it ended that kept output is kept; zero is no limit.
+    pub output_max_age: u64,
     /// Root's rules, from the file alone.
     pub rules: Vec<Rule>,
     /// Print the configuration instead of starting: `Some(annotated)`.
@@ -383,6 +390,10 @@ impl Options {
         if let Some(max) = saved.retention.output_max {
             self.output_max = max;
             took("retention.output_max");
+        }
+        if let Some(age) = saved.retention.output_max_age {
+            self.output_max_age = age;
+            took("retention.output_max_age");
         }
         Ok(())
     }
@@ -623,14 +634,21 @@ impl Options {
             output_cap: pick(
                 s,
                 "retention.output_cap",
-                1 << 30,
+                4 << 30,
                 r.output_cap,
                 cli.output_cap,
+            ),
+            output_max_age: pick(
+                s,
+                "retention.output_max_age",
+                7 * 86400,
+                r.output_max_age,
+                cli.output_max_age,
             ),
             output_max: pick(
                 s,
                 "retention.output_max",
-                256 << 10,
+                5 << 20,
                 r.output_max,
                 cli.output_max,
             ),
@@ -658,11 +676,12 @@ impl Options {
 /// path is among them: what names a program root runs or a directory root writes is the
 /// file's alone (P79).
 pub const SAVED_FILE: &str = "start-config.toml";
-pub const SETTABLE: [&str; 4] = [
+pub const SETTABLE: [&str; 5] = [
     "relay_commands",
     "interactive_programs",
     "retention.output_cap",
     "retention.output_max",
+    "retention.output_max_age",
 ];
 
 /// One setting as it is listed: its key, its value as a line of text, where that came
@@ -972,6 +991,14 @@ pub(crate) const SETTINGS: &[Setting] = &[
         example: None,
     },
     Setting {
+        key: "retention.output_max_age",
+        takes: AGE,
+        flag: "--output-max-age",
+        doc: "How long after it ended a run's kept output is kept, whatever room the cap has \
+              left: the two are checked apart, and either takes it.",
+        example: None,
+    },
+    Setting {
         key: "retention.output_max",
         takes: "a size of at least 2 bytes",
         flag: "--output-max",
@@ -1239,12 +1266,21 @@ impl Options {
         }
         row(RAW_CAP_KEY, RAW_CAP_KEY, show_size(policy.raw_cap));
         row(TEXT_CAP_KEY, TEXT_CAP_KEY, show_size(policy.text_cap));
-        for (key, n) in [
-            ("retention.output_cap", self.output_cap),
-            ("retention.output_max", self.output_max),
-        ] {
-            row(key, key, show_size(n));
-        }
+        row(
+            "retention.output_cap",
+            "retention.output_cap",
+            show_size(self.output_cap),
+        );
+        row(
+            "retention.output_max_age",
+            "retention.output_max_age",
+            show_age(self.output_max_age),
+        );
+        row(
+            "retention.output_max",
+            "retention.output_max",
+            show_size(self.output_max),
+        );
         for kind in Kind::ALL {
             let k = kind as usize;
             row(
@@ -1552,8 +1588,16 @@ mod tests {
         assert_eq!(example.relay_commands, defaults.relay_commands);
         assert_eq!(example.interactive_programs, defaults.interactive_programs);
         assert_eq!(
-            (example.output_cap, example.output_max),
-            (defaults.output_cap, defaults.output_max)
+            (
+                example.output_cap,
+                example.output_max,
+                example.output_max_age
+            ),
+            (
+                defaults.output_cap,
+                defaults.output_max,
+                defaults.output_max_age
+            )
         );
         for setting in SETTINGS {
             let (table, name) = split(setting.key);
@@ -1822,6 +1866,8 @@ mod tests {
         assert!(!data.path().join(SAVED_FILE).exists());
         set("interactive_programs", Some("kitty, tmux: server")).expect("save");
         set("retention.output_cap", Some("2G")).expect("save");
+        assert!(set("retention.output_max_age", Some("soon")).is_err());
+        set("retention.output_max_age", Some("3d")).expect("save an age");
         let started = || {
             let mut options = parse(
                 &["--interactive-programs", "foot"],
@@ -1834,6 +1880,7 @@ mod tests {
         let options = started().expect("saved settings read");
         assert_eq!(options.interactive_programs, ["kitty", "tmux: server"]);
         assert_eq!(options.output_cap, 2 << 30);
+        assert_eq!(options.output_max_age, 3 * 86400);
         assert_eq!(options.relay_commands, ["ssh"]);
         assert_eq!(options.source("interactive_programs"), Source::Saved);
         assert_eq!(options.source("relay_commands"), Source::File);

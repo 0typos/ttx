@@ -19,7 +19,8 @@ use ttx_log::piped::{self, Kind, Record};
 use ttx_log::tombstone;
 
 /// Tail bytes held in memory for every command at once: past it a tail keeps no more, and
-/// says where it lost bytes.
+/// says where it lost bytes. At the default 5M a destination, that is some 25 full tails
+/// written at once; raise it with the default if that many is ever usual.
 const TAIL_HELD: u64 = 64 << 20;
 /// Commands followed at once: past it, a new one's output is not kept.
 const FOLLOWED: usize = 4096;

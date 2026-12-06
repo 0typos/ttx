@@ -76,6 +76,7 @@ pub fn spawn(
     health: Arc<crate::health::Health>,
     open: Arc<Mutex<HashSet<Id>>>,
     stop: &'static AtomicBool,
+    output_max_age: u64,
 ) -> std::io::Result<()> {
     finish(&data);
     std::thread::Builder::new()
@@ -171,16 +172,27 @@ pub fn spawn(
                 if let Err(e) = packed.refresh(&data) {
                     pack_failed.get_or_insert(format!("count: {e}"));
                 }
-                // A cap of zero: no output is kept, and none is taken.
-                let output_bytes = (output_cap > 0)
-                    .then(|| match evict_output(
+                // A cap of zero: no output is kept, and none is taken by it; an age still
+                // takes what was kept before.
+                let output_bytes = (output_cap > 0 || output_max_age > 0)
+                    .then(|| match expire_kept_output(
                         &data,
                         output_cap,
+                        output_max_age,
                         now,
                         &packed,
                         &mut pack_failed,
                     ) {
-                        Ok((n, held)) => {
+                        Ok((aged, n, held)) => {
+                            if aged != 0 {
+                                health.emit(
+                                    "retention-output-age",
+                                    aged as u64,
+                                    &format!(
+                                        "{aged} commands' or runs' kept output expired past the output age"
+                                    ),
+                                );
+                            }
                             if n != 0 {
                                 health.emit(
                                     "retention-output",
@@ -495,28 +507,37 @@ const RUN_CAP: u64 = 2 << 30;
 /// bytes still costs a directory, a segment block, an index block and a marker on the disk.
 const RUN_FLOOR: u64 = 16 << 10;
 
-/// Expire the oldest kept output of each user past `cap` (decision 33): a destination's file
-/// gives way to an `.expired` marker saying when and why, and what a run has in its pack
+/// Expire kept output by two checks, each on its own: what ended more than `max_age` seconds
+/// ago (zero: no age), then the oldest of each user past `cap` (decision 33). A destination's
+/// file gives way to an `.expired` marker saying when and why, and what a run has in its pack
 /// goes together, its rows left to say so (P74). Only a finished one goes: one still
 /// being written has its daemon's descriptor, and is at most its share of the cap. Returns
-/// how many went (a run's packed output as one) and the bytes still held.
+/// how many went by age and how many by the cap (a run's packed output as one), and the
+/// bytes still held.
 // shortcut: a destination with both a file and a row (the packer cut short between its row
 // and its unlink) is counted twice, here and in `evict`, until the packer's next pass
 // takes the file; count the row only where there is no file if that is ever long.
-fn evict_output(
+fn expire_kept_output(
     data: &Path,
     cap: u64,
+    max_age: u64,
     now_ns: u128,
     packed: &Packed,
     pack_failed: &mut Option<String>,
-) -> std::io::Result<(usize, u64)> {
+) -> std::io::Result<(usize, usize, u64)> {
     use ttx_log::piped;
+    let mut aged = 0;
     let mut gone = 0;
     let mut held = 0;
+    let now =
+        SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(now_ns).unwrap_or(u64::MAX));
+    let oldest = (max_age > 0)
+        .then(|| now.checked_sub(Duration::from_secs(max_age)))
+        .flatten();
     // `runs/` is made by the first command kept: a store without one holds no output.
     let users = match fs::read_dir(data.join("runs")) {
         Ok(users) => users,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0, 0)),
         Err(e) => return Err(e),
     };
     for user in users.flatten() {
@@ -559,8 +580,11 @@ fn evict_output(
         }
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
         files.sort_by_key(|(_, _, mtime)| *mtime);
-        for (path, len, _) in files {
-            if total <= cap {
+        for (path, len, mtime) in files {
+            // Oldest first: past the first that is neither too old nor over the cap, none is.
+            let old = oldest.is_some_and(|oldest| mtime < oldest);
+            // A cap of zero is no cap here: the caller keeps no output then, and only the age asks.
+            if !old && (cap == 0 || total <= cap) {
                 break;
             }
             if packed.runs.contains_key(&path) {
@@ -568,21 +592,27 @@ fn evict_output(
                     continue;
                 }
             } else if output_done(&path) {
-                expire_output(
-                    &path,
-                    &format!(
+                let why = if old {
+                    format!("retention at {now_ns}: past the output age of {max_age} seconds\n")
+                } else {
+                    format!(
                         "retention at {now_ns}: over its user's cap for output of {cap} bytes\n"
-                    ),
-                )?;
+                    )
+                };
+                expire_output(&path, &why)?;
             } else {
                 continue;
             }
             total -= len;
-            gone += 1;
+            if old {
+                aged += 1;
+            } else {
+                gone += 1;
+            }
         }
         held += total;
     }
-    Ok((gone, held))
+    Ok((aged, gone, held))
 }
 
 /// Whether kept output is finished with: its end recorded, or left without one by a daemon
@@ -1945,12 +1975,111 @@ mod tests {
         file(1, false);
         file(2, true);
         file(3, true);
-        let (gone, held) =
-            evict_output(data.path(), 300, 7, &Packed::default(), &mut None).expect("evict");
+        let (_, gone, held) =
+            expire_kept_output(data.path(), 300, 0, 7, &Packed::default(), &mut None)
+                .expect("evict");
         assert_eq!(gone, 1);
         assert!(piped::path(&run, 1, 0).exists() && !piped::path(&run, 2, 0).exists());
         assert_eq!(piped::find(&run, 2, 0), piped::Found::Expired);
         assert_eq!(held, 124 + 148);
+    }
+
+    #[test]
+    fn kept_output_past_its_age_goes_whatever_room_the_cap_has() {
+        use ttx_log::piped::{self, Kind, Record};
+        let data = tempfile::tempdir().expect("tempdir");
+        let run = data.path().join("runs/1000/01JRUN0000000000000000000A");
+        fs::create_dir_all(&run).expect("run");
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock");
+        let file = |cid: u64, ago: u64| {
+            let mut bytes = Record {
+                ts_unix_ns: 1,
+                offset: 0,
+                kind: Kind::Data,
+                data: vec![b'x'; 100],
+            }
+            .encode();
+            bytes.extend(
+                Record {
+                    ts_unix_ns: 2,
+                    offset: 100,
+                    kind: Kind::End,
+                    data: Vec::new(),
+                }
+                .encode(),
+            );
+            let path = piped::path(&run, cid, 0);
+            fs::write(&path, bytes).expect("write");
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open")
+                .set_modified(SystemTime::UNIX_EPOCH + now - Duration::from_secs(ago))
+                .expect("mtime");
+        };
+        file(1, 3 * 3600);
+        file(2, 60);
+        let pass = |age| {
+            expire_kept_output(
+                data.path(),
+                1 << 30,
+                age,
+                now.as_nanos(),
+                &Packed::default(),
+                &mut None,
+            )
+            .expect("expire")
+        };
+        // No age: nothing goes under the cap.
+        assert_eq!((pass(0).0, pass(0).1), (0, 0));
+        // Two hours: the older goes by age, not by the cap, and the newer stays.
+        let (aged, capped, held) = pass(2 * 3600);
+        assert_eq!((aged, capped), (1, 0));
+        assert_eq!(piped::find(&run, 1, 0), piped::Found::Expired);
+        assert!(piped::path(&run, 2, 0).exists());
+        assert_eq!(held, 148);
+    }
+
+    #[test]
+    fn a_runs_packed_output_past_its_age_goes_and_a_cap_of_zero_takes_none() {
+        use ttx_log::{packs, piped};
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = data.path();
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let run = |n: u64, ended_ns: u64| {
+            let dir = root
+                .join("runs/1000")
+                .join(Id::from_parts(n, n.into()).to_string());
+            fs::create_dir_all(&dir).expect("run");
+            let (pack, id) = packs::place(&dir).expect("place");
+            let records = piped::Record {
+                ts_unix_ns: 1,
+                offset: 0,
+                kind: piped::Kind::End,
+                data: vec![b'x'; 200],
+            }
+            .encode();
+            let db = packs::writer(&pack).expect("writer");
+            packs::insert(&db, &id, 5, 0, ended_ns, &records).expect("insert");
+            (dir, records.len() as u64)
+        };
+        let hour = 3_600_000_000_000;
+        let (old, _) = run(1, u64::try_from(now).expect("ns") - 3 * hour);
+        let (new, bytes) = run(2, u64::try_from(now).expect("ns") - hour / 60);
+        let mut packed = Packed::default();
+        packed.refresh(root).expect("count");
+        // With no cap at all, the age alone asks: the older run's output goes, the newer stays.
+        assert_eq!(
+            expire_kept_output(root, 0, 7200, now, &packed, &mut None).expect("expire"),
+            (1, 0, bytes)
+        );
+        assert_eq!(piped::find(&old, 5, 0), piped::Found::Expired);
+        assert!(matches!(piped::find(&new, 5, 0), piped::Found::Piped(_)));
     }
 
     #[test]
@@ -1986,8 +2115,8 @@ mod tests {
         // A user's cap takes the run that ended first, and the indexer is told.
         let cap = bytes + 1;
         assert_eq!(
-            evict_output(root, cap, 7, &packed, &mut None).expect("evict"),
-            (1, bytes)
+            expire_kept_output(root, cap, 0, 7, &packed, &mut None).expect("evict"),
+            (0, 1, bytes)
         );
         assert_eq!(piped::find(&old, 5, 0), piped::Found::Expired);
         assert!(matches!(piped::find(&new, 5, 0), piped::Found::Piped(_)));
@@ -1997,8 +2126,8 @@ mod tests {
         packed.refresh(root).expect("count");
         assert_eq!(packed.runs.keys().collect::<Vec<_>>(), [&new]);
         assert_eq!(
-            evict_output(root, cap, 7, &packed, &mut None).expect("evict"),
-            (0, bytes)
+            expire_kept_output(root, cap, 0, 7, &packed, &mut None).expect("evict"),
+            (0, 0, bytes)
         );
 
         // The pipes' cap counts it, and takes it once its run is sealed and logged.
@@ -2148,8 +2277,9 @@ mod tests {
     fn a_store_that_has_kept_no_output_holds_none_and_is_no_failure() {
         let data = tempfile::tempdir().expect("tempdir");
         assert_eq!(
-            evict_output(data.path(), 300, 7, &Packed::default(), &mut None).expect("evict"),
-            (0, 0)
+            expire_kept_output(data.path(), 300, 0, 7, &Packed::default(), &mut None)
+                .expect("evict"),
+            (0, 0, 0)
         );
     }
 }
