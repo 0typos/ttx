@@ -556,6 +556,7 @@ details.fold details.fold { margin-inline-start: .9rem; }
 .rows .acts { display: flex; gap: .3rem; justify-content: end; }
 .rows button { min-height: 1.5rem; padding: .05rem .45rem; font-size: .74rem; }
 #access details.fold > :not(summary) { margin-block: .4rem; }
+.config-rules { margin: 1.4rem 0 .2rem; font-size: .95rem; }
 .capture-rules { padding: 0; list-style: none; font: .8rem var(--mono); }
 .capture-rules li { padding: .2rem; }
 #key-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }

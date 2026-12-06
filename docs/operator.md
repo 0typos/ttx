@@ -436,7 +436,8 @@ cannot change included. A list (`relay_commands`, `interactive_programs`, a rule
 has **Add one…** and a × beside each item, and the change waits for **Save for the next
 start** like any other. The level, typing and the retention limits the Storage page sets
 are under a fold at the foot, **Set on the Storage page**, which says where each is
-changed. A sign-in that may manage can change
+changed. **Capture rules in force** lists root's `[[rules]]` as the running daemon
+holds them, as `ttx capture` does, with the paths that match nothing now. A sign-in that may manage can change
 four of them there: `relay_commands`, `interactive_programs`, `retention.output_cap` and
 `retention.output_max`. They are saved in the store (`start-config.toml` in the data
 directory, kept through a reset) and, like the level and the retention limits saved there,
@@ -1166,7 +1167,6 @@ a token's string is never listed, nor a passkey's key.
 - **Dashboard sign-ins and passkeys**: how each sign-in was made, what it
   may do, and when it was last used. They are listed where the dashboard
   keeps them on disk; `sudo ttx dashboard revoke ID` ends one.
-- **Capture rules**: root's `[[rules]]`, as `ttx capture` lists them.
 
 What an issuer or token may do is in the letters the CLI uses: `l` watch live,
 `r` read history, `w` write, `x` run.

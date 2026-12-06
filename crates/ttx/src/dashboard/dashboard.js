@@ -640,6 +640,8 @@ async function loadConfig() {
   try {
     const { rows, error } = await api("/api/config");
     configRows = rows;
+    // The rules in force come with the access listing.
+    loadAccess();
     byId("config-error").hidden = !error;
     label("config-error", error ? `The configuration does not read as it is now, so the daemon would not start by it and a restart is refused: ${error}` : "");
     showConfig();

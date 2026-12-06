@@ -431,7 +431,7 @@
       </div>
     </section>
     <section class="view" id="access" aria-labelledby="access-title" hidden>
-      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What an issuer or token may do is in the words the CLI takes: <code>read:live</code> watch a terminal as it runs, <code>read</code> read history, <code>input</code> type into it, <code>run</code> run commands.</p></div>
+      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens and sign-ins to this dashboard. Nothing here shows a secret. What an issuer or token may do is in the words the CLI takes: <code>read:live</code> watch a terminal as it runs, <code>read</code> read history, <code>input</code> type into it, <code>run</code> run commands.</p></div>
       <p id="access-status" class="meta" role="status"></p>
       <details class="fold" open>
         <summary>Issuers <span id="keys-count"></span> <span id="keys-soon" class="warn"></span></summary>
@@ -449,17 +449,15 @@
         <div id="signins" class="rows"></div>
         <div id="passkeys" class="rows"></div>
       </details>
-      <details class="fold">
-        <summary>Capture rules <span id="rules-count"></span></summary>
-        <p class="meta">Programs root has told ttx to record less of. Rules only take away, and never apply to a <code>ttx shell</code>.</p>
-        <ul id="capture-rules" class="capture-rules"></ul>
-      </details>
     </section>
     <section class="view" id="config" aria-labelledby="config-title" hidden>
       <div class="page-heading"><h1 id="config-title" tabindex="-1">Configuration</h1><p>What the daemon starts with: its built-in defaults, then <code>/etc/ttx/ttxd.toml</code>, then its flags, then what is saved in the store. It reads them only when it starts, so a change takes effect at the next restart. Every setting is listed under the table the file has it in: Current is what the daemon is running with, Configured is what it would start with now. Four can be changed here, and are saved in the store. The rest are shown as they are: those that name programs root runs and directories root writes are changed in the file on the host, and those the Storage page sets are in the fold at the foot.</p></div>
       <p id="config-error" class="error" role="alert" hidden></p>
       <form id="config-form">
         <div id="config-rows" class="rows"></div>
+        <h2 class="config-rules">Capture rules in force <span id="rules-count" class="meta"></span></h2>
+        <p class="meta">Programs root has told ttx to record less of, as the running daemon holds them, and which paths match nothing now. Rules only take away, and never apply to a <code>ttx shell</code>. They are the <code>[[rules]]</code> tables above, read from the file when the daemon starts.</p>
+        <ul id="capture-rules" class="capture-rules"></ul>
         <details id="config-storage" class="fold" hidden>
           <summary>Set on the Storage page <span id="config-storage-count"></span></summary>
           <p class="meta">These are changed on the Storage page, take effect there without a restart, and are saved in the store: the level and typing under <a href="#storage" data-pane="recorded">Storage › What is recorded</a>, the limits and ages under <a href="#storage" data-pane="usage">Storage › Usage and limits</a>. They are listed here as the daemon would start with them.</p>
