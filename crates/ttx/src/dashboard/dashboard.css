@@ -401,6 +401,9 @@ summary { cursor: pointer; }
 button.danger { white-space: nowrap; color: var(--red); background: transparent; border-color: var(--red); font-weight: 700; }
 button.danger:hover:not(:disabled), button.danger:focus-visible { color: var(--base); background: var(--red); }
 button.danger:disabled { opacity: .45; }
+#config-rows > .group { padding-block: 1rem .25rem; border-block-end-color: var(--stroke); }
+#config-rows > .group > span { grid-column: 1 / -1; }
+#config-rows > .group h2 { margin: 0; font: 700 .86rem var(--mono); color: var(--ink); }
 #config-rows input { inline-size: min(100%, 26rem); }
 #config-rows .pending { display: block; color: var(--yellow); }
 #config .toolbar { margin-block: .8rem .3rem; }

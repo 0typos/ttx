@@ -394,7 +394,15 @@ impl Options {
         let mut policy = self.retention;
         let saved = retention_policy::load(&self.data_dir, &mut policy)
             .unwrap_or(retention_policy::Saved::Nothing);
-        self.rows(&policy, capture, &saved)
+        let doc = |key: &str| {
+            SETTINGS
+                .iter()
+                .find(|setting| setting.key == key)
+                .map_or("", |setting| setting.doc)
+                .to_owned()
+        };
+        let mut listed: Vec<Listed> = self
+            .rows(&policy, capture, &saved)
             .into_iter()
             .map(|row| {
                 let value = match row.value {
@@ -406,18 +414,66 @@ impl Options {
                     toml::Value::String(text) => text,
                     other => other.to_string(),
                 };
-                let doc = SETTINGS
-                    .iter()
-                    .find(|setting| setting.key == row.key)
-                    .map_or("", |setting| setting.doc);
                 Listed {
                     key: row.key.to_owned(),
                     value,
                     source: row.note,
-                    doc: doc.to_owned(),
+                    doc: doc(row.key),
                 }
             })
-            .collect()
+            .collect();
+        // `rows` has one key of each pair, as the file would be written; the page shows both.
+        for (on, path) in [("pin", "pin_dir"), ("indexer.enabled", "indexer.path")] {
+            let has = listed
+                .iter()
+                .position(|row| row.key == on || row.key == path)
+                .expect("rows has one of each pair");
+            let source = listed[has].source.clone();
+            let (key, value, at) = if listed[has].key == on {
+                (path, "", has + 1)
+            } else {
+                (on, "true", has)
+            };
+            listed.insert(
+                at,
+                Listed {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                    source,
+                    doc: doc(key),
+                },
+            );
+        }
+        // Root's rules are the file's alone: `rules.<n>.<key>`, counted from one.
+        let mut rule = |n: usize, key: &str, value: String| {
+            listed.push(Listed {
+                key: format!("rules.{n}.{key}"),
+                value,
+                source: Source::File.name().to_owned(),
+                doc: doc(&format!("rules.{key}")),
+            });
+        };
+        for (i, held) in self.rules.iter().enumerate() {
+            let programs: Vec<_> = held
+                .program
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            rule(i + 1, "on", held.on.name().to_owned());
+            rule(i + 1, "program", programs.join(","));
+            rule(i + 1, "descendants", held.descendants.to_string());
+            rule(i + 1, "no_output", held.no_output.to_string());
+            rule(i + 1, "not_searchable", held.not_searchable.to_string());
+        }
+        if self.rules.is_empty() {
+            listed.push(Listed {
+                key: "rules".to_owned(),
+                value: String::new(),
+                source: Source::Default.name().to_owned(),
+                doc: RULES_DOC.to_owned(),
+            });
+        }
+        listed
     }
 
     /// Options from `cli` and the file it names, else `default_file` if that exists. `strict`
@@ -1577,6 +1633,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_listing_has_every_key_and_each_rule() {
+        let keys = |opts: &Options| -> Vec<String> {
+            opts.listing().into_iter().map(|row| row.key).collect()
+        };
+        let none = keys(&parse(&[], "pin = false\n").expect("no rules"));
+        for setting in SETTINGS {
+            let key = setting.key;
+            if split(key).0 != "rules" && key != "attestation.terminals" {
+                assert!(none.iter().any(|k| k == key), "{key} is not listed");
+            }
+        }
+        assert_eq!(none.last().map(String::as_str), Some("rules"));
+        let opts = parse(
+            &[],
+            "[[rules]]\non = \"run\"\nprogram = [\"/usr/bin/true\"]\nno_output = true\n",
+        )
+        .expect("a rule");
+        let listed = opts.listing();
+        let program = listed
+            .iter()
+            .find(|row| row.key == "rules.1.program")
+            .expect("the rule's program");
+        assert_eq!(
+            (program.value.as_str(), program.source.as_str()),
+            ("/usr/bin/true", "file")
+        );
+        assert!(!program.doc.is_empty());
+        assert!(
+            listed
+                .iter()
+                .any(|row| row.key == "pin" && row.value == "true")
+        );
     }
 
     #[test]

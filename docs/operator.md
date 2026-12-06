@@ -429,7 +429,8 @@ value.
 
 The dashboard's **Configuration** page lists every setting as the daemon would start with
 it now, where each came from (default, file, flag, or saved in store), what it is for, and
-what the daemon is running with where that differs. A sign-in that may manage can change
+what the daemon is running with where that differs, under the heading of the table the
+file has it in (`[retention.pipes]`, each `[[rules]]`), those it cannot change included. A sign-in that may manage can change
 four of them there: `relay_commands`, `interactive_programs`, `retention.output_cap` and
 `retention.output_max`. They are saved in the store (`start-config.toml` in the data
 directory, kept through a reset) and, like the level and the retention limits saved there,
