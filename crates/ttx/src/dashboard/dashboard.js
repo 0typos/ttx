@@ -4280,7 +4280,7 @@ byId("delete-form").addEventListener("submit", async event => {
 });
 // Delete every session that started on a day, or every one there is. The daemon does it, a
 // batch at a time, and leaves those still being written; the page waits and says what went.
-async function clearRecordings(form, body, path = "/api/prune") {
+async function clearRecordings(body, path = "/api/prune") {
   // One at a time: the day and everything share what is said of them.
   const buttons = byId("clear-box").querySelectorAll("button");
   for (const button of buttons) button.disabled = true;
@@ -4294,12 +4294,11 @@ async function clearRecordings(form, body, path = "/api/prune") {
     label("clear-status", reset ? "The store is being reset: the daemon is starting again, empty." : [`Deleted ${count(deleted, "session")}.`,
       still_written ? `${count(still_written, "session")} still being written left.` : "",
       refused ? `${refused} refused.` : ""].filter(Boolean).join(" "));
-    form.reset();
   } catch (error) {
     if (error.status === 401) return lock("The session expired. Sign in again.");
     label("clear-status", error.message);
   } finally {
-    for (const button of buttons) button.disabled = false;
+    for (const button of buttons) button.disabled = !mayDelete;
     // Whatever was said, some may be gone: the lists are asked for again.
     closeSessions();
     casts.clear();
@@ -4321,27 +4320,81 @@ try {
 byId("clear-link").addEventListener("click", () => storagePane("delete"));
 // The count beside Storage is of notices: it leads to them.
 byId("notice-count").parentElement.addEventListener("click", () => { if (!byId("notice-count").hidden) storagePane("health"); });
-byId("clear-day-form").addEventListener("submit", event => {
-  event.preventDefault();
+// The three ways to delete, as the box that confirms one tells them: what goes, what stays,
+// and the words that must be typed. The lists say the same as the table on the page.
+const stays = ["Issuers, grants, settings, retention limits and mutes", "Passkeys and dashboard sign-ins"];
+const record = ["The host log: who was granted access and who deleted what", "The store's record of what was deleted or expired before"];
+const clearWays = {
+  day: {
+    title: day => `Delete every session that started on ${day}?`, phrase: day => day, go: "Delete the day",
+    gone: ["Every session that started on that day, of every kind", "Their output, commands, labels and search entries"],
+    kept: ["Sessions that started on any other day", "Sessions still being written, even from that day", ...record, ...stays],
+    note: "Capture goes on; nothing restarts. The day is midnight to midnight by this browser's clock.",
+  },
+  all: {
+    title: () => "Delete every recorded session?", phrase: () => "delete everything", go: "Delete everything",
+    gone: ["Every session recorded up to now, of every kind and every day", "Their output, commands, labels and search entries"],
+    kept: ["Sessions still being written: they go on recording", ...record, ...stays],
+    note: "Capture goes on; nothing restarts. A large store can take minutes.",
+  },
+  reset: {
+    title: () => "Reset the store?", phrase: () => "reset the store", go: "Reset the store",
+    gone: ["Every session of every kind and every day, those still being written too", "The whole search index and every label", ...record],
+    kept: [...stays, "Nothing that was recorded"],
+    note: "Capture stops for a few seconds while the daemon restarts, empty. A ttx shell still running is copied in again whole from its user's spool, and where that spool is kept on disk older sessions in it come back too. That a reset was asked is only in the daemon's journal.",
+  },
+};
+// What is asked once the words are typed.
+let clearing = null;
+async function askClear(way) {
   const day = byId("clear-day").value;
-  const confirm = byId("clear-day-confirm").value.trim();
-  if (!day || confirm !== day) return label("clear-status", `Type ${day || "the date"} to delete that day.`);
+  if (way === "day" && !day) {
+    byId("clear-day").focus();
+    return label("clear-status", "Pick the day to delete first.");
+  }
+  const said = clearWays[way];
   // The day as this browser's clock has it, midnight to midnight.
   const [year, month, date] = day.split("-").map(Number);
-  clearRecordings(event.target, { day, confirm,
-    since_ms: new Date(year, month - 1, date).getTime(), before_ms: new Date(year, month - 1, date + 1).getTime() });
-});
-byId("clear-all-form").addEventListener("submit", event => {
-  event.preventDefault();
-  const confirm = byId("clear-all-confirm").value.trim();
-  if (confirm !== "delete everything") return label("clear-status", "Type delete everything to delete every session.");
-  clearRecordings(event.target, { all: true, confirm });
-});
-byId("reset-form").addEventListener("submit", event => {
-  event.preventDefault();
-  const confirm = byId("reset-confirm").value.trim();
-  if (confirm !== "reset the store") return label("clear-status", "Type reset the store to reset it.");
-  clearRecordings(event.target, { confirm }, "/api/reset");
+  const body = way === "day" ? { day, since_ms: new Date(year, month - 1, date).getTime(), before_ms: new Date(year, month - 1, date + 1).getTime() }
+    : way === "all" ? { all: true } : {};
+  clearing = { way, body, phrase: said.phrase(day) };
+  label("clear-title", said.title(day));
+  label("clear-phrase", clearing.phrase);
+  label("clear-go", said.go);
+  label("clear-note", said.note);
+  const list = (id, lines) => byId(id).replaceChildren(...lines.map(line => Object.assign(document.createElement("li"), { textContent: line })));
+  list("clear-gone", said.gone);
+  list("clear-kept", said.kept);
+  byId("clear-confirm").value = "";
+  byId("clear-go").disabled = true;
+  label("clear-count", "Counting what this would delete…");
+  // What an earlier close said must not stand for this one: Escape leaves it as it is.
+  byId("clear-dialog").returnValue = "";
+  byId("clear-dialog").showModal();
+  // The daemon lists what the same choosing would take, deleting nothing.
+  try {
+    const found = await api("/api/prune", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...(way === "reset" ? { all: true } : body), preview: true }) });
+    if (clearing?.way !== way) return;
+    const kinds = [[found.shells, "ttx shell"], [found.terminals, "terminal"], [found.runs, "without a terminal"]]
+      .filter(([n]) => n).map(([n, name]) => `${n} ${name}`).join(", ");
+    const open = found.still_written;
+    label("clear-count", way === "reset"
+      ? `This deletes ${count(found.deleted + open, "session")}: ${count(found.deleted, "recorded session")} (${size(found.bytes)}${kinds ? `: ${kinds}` : ""}) and ${open} still being written.`
+      : found.deleted ? `This deletes ${count(found.deleted, "session")}, ${size(found.bytes)}${kinds ? `: ${kinds}` : ""}. ${open ? `${count(open, "session")} still being written ${open === 1 ? "is" : "are"} left.` : "None is still being written."}`
+        : `Nothing to delete: no finished session matches.${open ? ` ${count(open, "session")} still being written would be left.` : ""}`);
+  } catch (error) {
+    if (error.status === 401) { byId("clear-dialog").close(); return lock("The session expired. Sign in again."); }
+    if (clearing?.way === way) label("clear-count", `What this would delete could not be counted: ${error.message}`);
+  }
+}
+for (const button of document.querySelectorAll("[data-clear]")) button.addEventListener("click", () => askClear(button.dataset.clear));
+byId("clear-confirm").addEventListener("input", event => { byId("clear-go").disabled = event.target.value.trim() !== clearing?.phrase; });
+byId("clear-dialog").addEventListener("close", event => {
+  const asked = clearing;
+  clearing = null;
+  if (event.target.returnValue !== "go" || !asked || byId("clear-confirm").value.trim() !== asked.phrase) return;
+  clearRecordings({ ...asked.body, confirm: asked.phrase }, asked.way === "reset" ? "/api/reset" : "/api/prune");
 });
 // Swap a session's label between the text it is shown as and the field it is changed in.
 function editLabel(on) {

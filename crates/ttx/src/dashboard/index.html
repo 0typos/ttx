@@ -392,50 +392,27 @@
       <div id="clear-box" class="pane" data-pane="delete" role="tabpanel" hidden>
         <h2 class="storage-h">Delete recordings</h2>
         <p id="clear-locked" class="meta">This sign-in may not delete. Sign in with a passkey that was registered to delete, using its PIN or fingerprint, or with a code from <code>ttx dashboard code --delete</code>; the fields below then open.</p>
-        <p class="meta">Three ways, least to most. None can be undone, and what goes is gone for everyone who reads this store.</p>
-        <section class="clear-option">
-          <h3>Delete one day</h3>
-          <dl class="facts">
-            <dt>Deletes</dt><dd>Every session that started on the date picked, midnight to midnight by this browser's clock, of every kind: ttx shell, ttx exec, terminals and what ran on no terminal. Each goes with its output, its commands, its place in search and its label.</dd>
-            <dt>Keeps</dt><dd>Sessions that started on any other day. A session from that day still being written: it is counted below, and can be deleted once it ends. The host's log, which records this deletion and who asked. Keys, grants, settings and retention.</dd>
-            <dt>Capture</dt><dd>Goes on. Nothing restarts.</dd>
-          </dl>
-          <form id="clear-day-form" class="label-form">
-            <label for="clear-day">Day</label>
-            <input id="clear-day" type="date" required>
-            <label for="clear-day-confirm">Type that date to confirm</label>
-            <input id="clear-day-confirm" type="text" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button class="secondary" type="submit">Delete the day</button>
-          </form>
-        </section>
-        <section class="clear-option">
-          <h3>Delete everything recorded</h3>
-          <dl class="facts">
-            <dt>Deletes</dt><dd>Every session recorded up to now, of every kind and every day, each with its output, its commands, its place in search and its label.</dd>
-            <dt>Keeps</dt><dd>Sessions still being written: they are counted below and go on recording. The host's log, which records each deletion and who asked. Keys, grants, settings and retention.</dd>
-            <dt>Capture</dt><dd>Goes on. Nothing restarts. A large store can take minutes.</dd>
-          </dl>
-          <form id="clear-all-form" class="label-form">
-            <label for="clear-all-confirm">Type <code>delete everything</code> to confirm</label>
-            <input id="clear-all-confirm" type="text" maxlength="17" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button class="secondary" type="submit">Delete everything</button>
-          </form>
-        </section>
-        <section class="clear-option">
-          <h3>Reset the store</h3>
-          <dl class="facts">
-            <dt>Deletes</dt><dd>Every session of every kind and every day, those still being written too. With them the search index, the host's log with its record of who was granted access and who deleted what, every label, and the store's record of what was deleted or expired before.</dd>
-            <dt>Keeps</dt><dd>Keys, grants, the machine's id, settings, the retention policy and mutes: who may do what, and how the daemon was told to run. Nothing recorded.</dd>
-            <dt>Capture</dt><dd>Stops for a few seconds: the daemon stops and starts itself again, empty. A terminal still open is recorded again from then on, as a new session.</dd>
-            <dt>Comes back</dt><dd>A ttx shell still running is copied in again whole from its user's spool. Where that spool is kept on disk, older sessions still in it come back too, those deleted before among them.</dd>
-            <dt>On record</dt><dd>Only in the daemon's journal (<code>journalctl -u ttxd</code>): the store's own record goes with the store.</dd>
-          </dl>
-          <form id="reset-form" class="label-form">
-            <label for="reset-confirm">Type <code>reset the store</code> to confirm</label>
-            <input id="reset-confirm" type="text" maxlength="15" autocomplete="off" autocapitalize="off" spellcheck="false">
-            <button class="secondary" type="submit">Reset the store</button>
-          </form>
-        </section>
+        <p class="meta">Three ways, least to most. What goes is gone for everyone who reads this store. Each button opens a box that says what it is about to delete, with counts, before anything happens.</p>
+        <table class="compare">
+          <thead><tr><th scope="col">What happens to</th><th scope="col">Delete one day</th><th scope="col">Delete everything</th><th scope="col">Reset the store</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Sessions that started on the day you pick</th><td class="gone">Deleted</td><td class="gone">Deleted</td><td class="gone">Deleted</td></tr>
+            <tr><th scope="row">Sessions from every other day</th><td class="kept">Kept</td><td class="gone">Deleted</td><td class="gone">Deleted</td></tr>
+            <tr><th scope="row">Sessions still being written now</th><td class="kept">Kept</td><td class="kept">Kept</td><td class="gone">Deleted</td></tr>
+            <tr><th scope="row">Output, commands and labels of the sessions deleted</th><td class="gone">Deleted</td><td class="gone">Deleted</td><td class="gone">Deleted</td></tr>
+            <tr><th scope="row">Search index</th><td class="gone">Those sessions' entries</td><td class="gone">Those sessions' entries</td><td class="gone">All of it</td></tr>
+            <tr><th scope="row">Host log: who was granted access, who deleted what</th><td class="kept">Kept</td><td class="kept">Kept</td><td class="gone">Deleted</td></tr>
+            <tr><th scope="row">The store's record of what was deleted or expired before</th><td class="kept">Kept</td><td class="kept">Kept</td><td class="gone">Deleted</td></tr>
+            <tr><th scope="row">Issuers, grants, settings, retention limits, mutes</th><td class="kept">Kept</td><td class="kept">Kept</td><td class="kept">Kept</td></tr>
+            <tr><th scope="row">Passkeys and dashboard sign-ins</th><td class="kept">Kept</td><td class="kept">Kept</td><td class="kept">Kept</td></tr>
+            <tr><th scope="row">Capture while it happens</th><td class="kept">Goes on</td><td class="kept">Goes on</td><td class="gone">Stops a few seconds: the daemon restarts</td></tr>
+            <tr><th scope="row">Can be undone</th><td class="gone">No</td><td class="gone">No</td><td class="gone">No</td></tr>
+          </tbody>
+          <tfoot><tr><th scope="row"><label for="clear-day">Day to delete</label> <input id="clear-day" type="date"></th>
+            <td><button class="danger" type="button" data-clear="day">Delete this day…</button></td>
+            <td><button class="danger" type="button" data-clear="all">Delete everything…</button></td>
+            <td><button class="danger" type="button" data-clear="reset">Reset the store…</button></td></tr></tfoot>
+        </table>
         <p id="clear-status" class="meta" role="status"></p>
       </div>
       <div class="pane" data-pane="health" role="tabpanel" hidden>
@@ -516,6 +493,23 @@
   <h3>Recent uses</h3>
   <div id="key-uses" class="rows"></div>
   <p class="meta">The daemon keeps an issuer's recent uses only: past extensions and a full log of its use are not recorded.</p>
+</dialog>
+<dialog id="clear-dialog" aria-labelledby="clear-title">
+  <h2 id="clear-title"></h2>
+  <p id="clear-count" class="clear-count" role="status"></p>
+  <div class="clear-lists">
+    <section><h3 class="gone">Will be deleted</h3><ul id="clear-gone"></ul></section>
+    <section><h3 class="kept">Will be kept</h3><ul id="clear-kept"></ul></section>
+  </div>
+  <p id="clear-note" class="meta"></p>
+  <form id="clear-form" method="dialog">
+    <label for="clear-confirm">This cannot be undone. Type <code id="clear-phrase"></code> to go ahead</label>
+    <input id="clear-confirm" type="text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="toolbar">
+      <button id="clear-go" class="danger" type="submit" value="go" disabled></button>
+      <button class="secondary" type="submit" value="cancel" formnovalidate>Cancel</button>
+    </div>
+  </form>
 </dialog>
 <dialog id="help" aria-labelledby="help-title">
   <h2 id="help-title">Keys</h2>

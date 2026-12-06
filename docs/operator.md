@@ -917,11 +917,14 @@ the dashboard's port and the first twelve characters of the session's id, as
 `sudo ttx dashboard sessions` lists it; the dashboard's journal names the key when it
 signs in so. `sudo ttx dashboard passkeys remove NAME` ends the sessions the key began.
 
-The Storage page has a **Delete recordings** tab, its fields shut for a sign-in without the leave.
-**Delete the day** deletes every session, of every kind, that started on the
-date picked (midnight to midnight by the browser's clock), once that date is
-typed; **Delete everything** deletes every recorded session, once `delete
-everything` is typed. Both go as `ttx store prune --yes` does: a session still
+The Storage page has a **Delete recordings** tab, its buttons shut for a sign-in without the leave.
+A table sets the three ways side by side, a row for each thing and whether it is deleted or
+kept. Each button opens a box that names what will be deleted and kept, with what the daemon
+counts it would take (sessions, their size, how many of each kind, how many still being
+written are left), and acts only once its words are typed there. **Delete this day** deletes
+every session, of every kind, that started on the date picked (midnight to midnight by the
+browser's clock), the words being that date; **Delete everything** deletes every recorded
+session, the words being `delete everything`. Both go as `ttx store prune --yes` does: a session still
 being written is left and counted, capture goes on, and labels of what went
 are forgotten. A whole store can take minutes, and the page hears nothing
 until it is done: a page closed meanwhile, or a proxy in front that cuts a

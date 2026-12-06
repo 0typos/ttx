@@ -9,6 +9,8 @@
   --cyan: #63e9f0;
   --yellow: #ffe168;
   --magenta: #ff83db;
+  --red: #ff6b81;
+  --green: #7ee787;
   --header-offset: 3.6rem;
   /* The session cabinet's width, and the columns its recorded sessions share with their headings. */
   --cabinet: 36rem;
@@ -386,11 +388,29 @@ summary { cursor: pointer; }
 
 .label-form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block-start: .5rem; }
 .label-form input { flex: 0 1 18rem; min-width: 8rem; }
-/* Each way of deleting says what goes and what stays, above the field that confirms it. */
-.clear-option { margin-block-start: .8rem; padding-block-start: .6rem; border-block-start: 1px solid var(--stroke); }
-.clear-option h3 { margin: 0; font-size: .9rem; }
-.clear-option .facts { max-block-size: none; gap: .3rem .8rem; font: .8rem/1.4 system-ui, sans-serif; }
-.clear-option .facts dd { white-space: normal; }
+/* The three ways of deleting, side by side: what each takes is red, what it leaves is green. */
+.compare { inline-size: 100%; border-collapse: collapse; font-size: .86rem; }
+.compare th, .compare td { padding: .4rem .6rem; text-align: start; vertical-align: top; border-block-end: 1px solid var(--stroke); }
+.compare thead th { font: 700 .9rem system-ui, sans-serif; }
+.compare tbody th { font-weight: 400; color: var(--muted); }
+.compare tfoot th { font-weight: 400; }
+.compare tfoot :is(th, td) { padding-block: .8rem; border: 0; }
+.gone { color: var(--red); }
+.kept { color: var(--green); }
+.compare td.gone, .compare td.kept { font-weight: 700; }
+button.danger { white-space: nowrap; color: var(--red); background: transparent; border-color: var(--red); font-weight: 700; }
+button.danger:hover:not(:disabled), button.danger:focus-visible { color: var(--base); background: var(--red); }
+button.danger:disabled { opacity: .45; }
+#clear-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--red); border-radius: .4rem; }
+#clear-dialog::backdrop { background: rgb(0 0 0 / .6); }
+#clear-dialog h2 { margin: 0 0 .5rem; }
+.clear-count { margin: 0 0 .8rem; padding: .5rem .7rem; border: 1px solid var(--red); border-radius: .3rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.clear-lists { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 1.5rem; }
+.clear-lists h3 { margin: 0; font: 700 .72rem var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+.clear-lists ul { margin: .2rem 0 .8rem; padding-inline-start: 1.1rem; list-style: disc; font-size: .86rem; }
+.clear-lists li { padding: .1rem 0; border: 0; }
+#clear-form { display: grid; gap: .5rem; margin-block-start: .6rem; }
+#clear-form input { max-inline-size: 18rem; }
 .send-enter { display: inline-flex; align-items: center; gap: .35rem; }
 /* Rules for the list: small, on one line where there is room, each rule a chip that removes itself. */
 .tape-tools { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }

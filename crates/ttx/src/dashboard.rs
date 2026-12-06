@@ -1915,13 +1915,16 @@ const DAY_MS: u64 = 25 * 3_600_000;
 /// day's ends are the browser's, whose midnight it is. None where it was not confirmed or
 /// asks for more than a day.
 fn prune_window(form: &Value, now_ms: u64) -> Option<(Option<u64>, u64)> {
-    let confirm = form["confirm"].as_str()?;
+    // Asking what would go deletes nothing, so nothing is typed for it.
+    let preview = form["preview"].as_bool() == Some(true);
+    let confirm = form["confirm"].as_str().unwrap_or_default();
     if form["all"].as_bool() == Some(true) {
-        return (confirm == "delete everything").then_some((None, now_ms));
+        return (preview || confirm == "delete everything").then_some((None, now_ms));
     }
     let (since, before) = (form["since_ms"].as_u64()?, form["before_ms"].as_u64()?);
     let day = form["day"].as_str().filter(|day| !day.is_empty())?;
-    (confirm == day && since < before && before - since <= DAY_MS).then_some((Some(since), before))
+    ((preview || confirm == day) && since < before && before - since <= DAY_MS)
+        .then_some((Some(since), before))
 }
 
 /// Delete every recording that started on a day, or every one there is, as the daemon's
@@ -1946,8 +1949,10 @@ async fn prune(
             "leave to delete has ended".to_owned(),
         )
     })?;
+    // A preview lists what would go, by the same choosing, and deletes nothing.
+    let preview = form["preview"].as_bool() == Some(true);
     let request = PruneRecordingsRequest {
-        delete: true,
+        delete: !preview,
         filters: Some(Default::default()),
         started_since_ms: since,
         started_before_ms: Some(before),
@@ -1967,9 +1972,16 @@ async fn prune(
             .map_err(gateway)?
             .into_inner();
         let (mut deleted, mut refused, mut still_written) = (0u64, 0u64, 0usize);
+        // Of what went or would go: its size, and how many of each kind by where it is kept.
+        let (mut bytes, mut shells, mut runs) = (0u64, 0u64, 0u64);
         while let Some(event) = events.message().await.map_err(gateway)? {
             match event.event {
-                Some(prune_event::Event::Recording(r)) if r.refused.is_empty() => deleted += 1,
+                Some(prune_event::Event::Recording(r)) if r.refused.is_empty() => {
+                    deleted += 1;
+                    bytes += r.bytes;
+                    shells += u64::from(r.key.starts_with("owned/"));
+                    runs += u64::from(r.key.starts_with("runs/"));
+                }
                 Some(prune_event::Event::Recording(_)) => refused += 1,
                 Some(prune_event::Event::Summary(summary)) => {
                     still_written = summary.still_written.len();
@@ -1979,6 +1991,8 @@ async fn prune(
         }
         Ok(Json(json!({
             "deleted": deleted, "refused": refused, "still_written": still_written,
+            "preview": preview, "bytes": bytes.to_string(), "shells": shells, "runs": runs,
+            "terminals": deleted - shells - runs,
         })))
     })
     .await
@@ -2070,6 +2084,25 @@ mod tests {
         assert_eq!(prune_window(&all("delete everything"), 9), Some((None, 9)));
         assert_eq!(prune_window(&all("everything"), 9), None);
         assert_eq!(prune_window(&json!({"all": true}), 9), None);
+        // What would go is asked without the words; the day's bounds are held to all the same.
+        assert_eq!(
+            prune_window(&json!({"all": true, "preview": true}), 9),
+            Some((None, 9))
+        );
+        assert_eq!(
+            prune_window(
+                &json!({"day": "2026-12-05", "since_ms": 1000, "before_ms": 2000, "preview": true}),
+                9
+            ),
+            Some((Some(1000), 2000))
+        );
+        assert_eq!(
+            prune_window(
+                &json!({"day": "2026-12-05", "since_ms": 2000, "before_ms": 1000, "preview": true}),
+                9
+            ),
+            None
+        );
         // Everything is never asked for by a day's form.
         assert_eq!(
             prune_window(
