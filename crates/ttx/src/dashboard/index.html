@@ -322,6 +322,13 @@
         <div><h1 id="storage-title" tabindex="-1">Storage</h1><p id="store-path" class="meta"></p></div>
         <span id="sample-time" class="meta"></span>
       </div>
+      <div id="storage-tabs" class="tabs" role="tablist" aria-label="Storage">
+        <button type="button" role="tab" data-pane="usage" aria-selected="true">Usage and limits</button>
+        <button type="button" role="tab" data-pane="recorded" aria-selected="false">What is recorded</button>
+        <button type="button" role="tab" data-pane="delete" aria-selected="false">Delete recordings</button>
+        <button type="button" role="tab" data-pane="health" aria-selected="false">Health <span id="health-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></button>
+      </div>
+      <div class="pane" data-pane="usage" role="tabpanel">
       <div id="disk" class="disk" role="img" hidden></div>
       <p id="disk-legend" class="disk-legend"></p>
       <form id="retention">
@@ -358,15 +365,18 @@
         <p id="retention-scope" class="meta" hidden>This sign-in can read storage. Changing limits needs a code from <code>ttx dashboard code --manage-retention</code>.</p>
         <p id="save-result" role="status"></p>
       </form>
-      <h2 class="storage-h">When the store fills</h2>
-      <ol class="fill-order">
-        <li>Commands without a terminal are removed first, oldest first.</li>
-        <li>Then other terminals.</li>
-        <li>Then <code>ttx shell</code> sessions.</li>
-        <li>At 125% of the limit for all recordings, removal no longer waits for the next sweep.</li>
-      </ol>
       <details class="fold">
-        <summary>What is recorded <span id="level-summary"></span></summary>
+        <summary>When the store fills</summary>
+        <ul class="fill-order">
+          <li>Commands without a terminal are removed first, oldest first.</li>
+          <li>Then other terminals.</li>
+          <li>Then <code>ttx shell</code> sessions.</li>
+          <li>At 125% of the limit for all recordings, removal no longer waits for the next sweep.</li>
+        </ul>
+      </details>
+      </div>
+      <div class="pane" data-pane="recorded" role="tabpanel" hidden>
+        <h2 class="storage-h">What is recorded <span id="level-summary" class="meta"></span></h2>
         <form id="level-form">
           <p id="level-scope" hidden>This session can monitor. Changing what is recorded requires a code from <code>ttx dashboard code --manage-retention</code>.</p>
           <fieldset id="level-fields" disabled>
@@ -378,9 +388,9 @@
           </fieldset>
           <p id="level-result" role="status"></p>
         </form>
-      </details>
-      <details id="clear-box" class="fold">
-        <summary>Delete recordings</summary>
+      </div>
+      <div id="clear-box" class="pane" data-pane="delete" role="tabpanel" hidden>
+        <h2 class="storage-h">Delete recordings</h2>
         <p id="clear-locked" class="meta">This sign-in may not delete. Sign in with a passkey that was registered to delete, using its PIN or fingerprint, or with a code from <code>ttx dashboard code --delete</code>; the fields below then open.</p>
         <p class="meta">Three ways, least to most. None can be undone, and what goes is gone for everyone who reads this store.</p>
         <section class="clear-option">
@@ -427,10 +437,10 @@
           </form>
         </section>
         <p id="clear-status" class="meta" role="status"></p>
-      </details>
-      <details id="health-fold" class="fold">
-        <summary>Capture health <span id="health-summary"></span></summary>
-        <section class="health-section" aria-labelledby="health-title"><h2 id="health-title" class="visually-hidden">Capture notices</h2><p id="health-empty"></p><ul id="notices" class="notices"></ul>
+      </div>
+      <div class="pane" data-pane="health" role="tabpanel" hidden>
+        <h2 class="storage-h">Capture health <span id="health-summary" class="meta"></span></h2>
+        <section class="health-section" aria-labelledby="health-title"><h3 id="health-title" class="visually-hidden">Capture notices</h3><p id="health-empty"></p><ul id="notices" class="notices"></ul>
           <details id="routine-fold" class="fold" hidden><summary>Routine <span id="routine-count"></span></summary><p class="meta">Retention doing what its limits say. Nothing is wrong; they are listed so that what went is on show.</p><ul id="routine-notices" class="notices"></ul></details>
           <p><button id="notices-clear" class="secondary" type="button" hidden>Clear notices</button> <button id="notices-restore" class="secondary" type="button" hidden></button></p></section>
         <p class="meta">Set when the daemon starts:</p>
@@ -440,7 +450,7 @@
           <dt>Relay commands <code>--relay-commands</code></dt><dd id="relay-commands"></dd>
           <dt>Interactive programs <code>--interactive-programs</code></dt><dd id="interactive-programs"></dd>
         </dl>
-      </details>
+      </div>
     </section>
     <section class="view" id="access" aria-labelledby="access-title" hidden>
       <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What an issuer or token may do is in the words the CLI takes: <code>read:live</code> watch a terminal as it runs, <code>read</code> read history, <code>input</code> type into it, <code>run</code> run commands.</p></div>

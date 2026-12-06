@@ -917,7 +917,7 @@ the dashboard's port and the first twelve characters of the session's id, as
 `sudo ttx dashboard sessions` lists it; the dashboard's journal names the key when it
 signs in so. `sudo ttx dashboard passkeys remove NAME` ends the sessions the key began.
 
-The Storage page has a **Delete recordings** fold, shut for a sign-in without the leave.
+The Storage page has a **Delete recordings** tab, its fields shut for a sign-in without the leave.
 **Delete the day** deletes every session, of every kind, that started on the
 date picked (midnight to midnight by the browser's clock), once that date is
 typed; **Delete everything** deletes every recorded session, once `delete
@@ -1231,13 +1231,14 @@ space) and one table that is both what each kind uses and its retention
 limits: shells, terminals (ptys), commands without a terminal (pipes), the
 searchable text, and all recordings together. **Change limits** turns the
 limits and ages into fields in place, for a sign-in that may change them, and
-asks for confirmation before lowering any. Below it are the order in which
-recordings go when the store fills, and three folds: what is recorded, deleting
-recordings, and capture health, with the daemon's notices and startup options.
+asks for confirmation before lowering any. The page has four tabs, and the browser
+remembers the one last open: **Usage and limits** (with the order in which recordings go
+when the store fills, in a fold), **What is recorded**, **Delete recordings**, and
+**Health**, with the daemon's notices and startup options.
 Notices are listed one entry a kind, with how often and when last, what the
 daemon last said, what it means and what to do. Retention keeping to its limits
 (old output, text or aged recordings removed) is listed apart as routine. The tab shows
-a count of the others while there are any you have not cleared, and the fold opens on them. **Clear notices** hides
+a count of the others while there are any you have not cleared, as does the Health tab; the count leads there. **Clear notices** hides
 those listed and takes them out of the count, in this browser; later ones
 show again, and **Show the cleared** brings the old ones back while the
 dashboard still holds them.

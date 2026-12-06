@@ -482,7 +482,13 @@ details.fold details.fold { margin-inline-start: .9rem; }
 /* The limits are read as text until they are being changed. */
 #retention:not([data-editing]) :is(.keep input, .editing) { display: none; }
 #retention[data-editing] :is(.shown, #limits-edit) { display: none; }
-.fill-order { margin: .2rem 0 1rem; padding-inline-start: 1.4rem; font-size: .86rem; }
+.fill-order { margin: .2rem 0 1rem; padding-inline-start: 1.4rem; font-size: .86rem; list-style: disc; }
+/* The Storage page's parts as tabs: the one in view joins the page below it. */
+.tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin-block: .6rem .9rem; border-block-end: 1px solid var(--stroke); }
+.tabs button { min-height: 2rem; padding: .25rem .8rem; margin-block-end: -1px; color: var(--muted); background: transparent; border: 1px solid transparent; border-block-end: 0; border-radius: .4rem .4rem 0 0; font: .86rem system-ui, sans-serif; white-space: nowrap; }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-selected=true] { color: var(--ink); font-weight: 700; background: var(--base); border-color: var(--stroke); }
+.pane > .storage-h:first-child { margin-block-start: .2rem; }
 .fill-order li { padding: .05rem 0; border: 0; }
 #storage details.fold > :not(summary) { margin-block: .4rem; }
 

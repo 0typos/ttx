@@ -447,10 +447,11 @@ function renderNotices(listed = notices, error = null) {
   byId("routine-fold").hidden = !routine.length;
   label("routine-count", `· ${count(routine.reduce((sum, seen) => sum + seen.times, 0), "notice")}`);
   label("health-empty", error ?? (real.length ? "" : fresh.length ? "Nothing needs you: only routine notices." : cleared ? "No capture notices since you cleared them." : "No capture notices in this daemon run."));
-  // The tab counts what asks for someone, and the fold opens on it once.
+  // The Storage tab counts what asks for someone, and so does the Health tab within it.
   byId("notice-count").firstElementChild.textContent = asking;
   byId("notice-count").hidden = !asking;
-  if (asking && !byId("health-fold").dataset.opened) byId("health-fold").open = byId("health-fold").dataset.opened = true;
+  byId("health-count").firstElementChild.textContent = asking;
+  byId("health-count").hidden = !asking;
   label("health-summary", asking ? `· ${count(asking, "notice")} to look at` : fresh.length ? "· routine only" : "· no notices");
   byId("notices-clear").hidden = !fresh.length;
   byId("notices-restore").hidden = !cleared;
@@ -4306,7 +4307,20 @@ async function clearRecordings(form, body, path = "/api/prune") {
     refreshRecordings(true);
   }
 }
-byId("clear-link").addEventListener("click", () => { byId("clear-box").open = true; });
+// The Storage page's parts, one in view at a time: the one last looked at, kept in this browser.
+function storagePane(name) {
+  for (const tab of byId("storage-tabs").children) tab.setAttribute("aria-selected", String(tab.dataset.pane === name));
+  for (const pane of byId("storage").querySelectorAll(".pane")) pane.hidden = pane.dataset.pane !== name;
+  try { localStorage.setItem("ttx-storage-pane", name); } catch {}
+}
+for (const tab of byId("storage-tabs").children) tab.addEventListener("click", () => storagePane(tab.dataset.pane));
+try {
+  const kept = localStorage.getItem("ttx-storage-pane");
+  if ([...byId("storage-tabs").children].some(tab => tab.dataset.pane === kept)) storagePane(kept);
+} catch {}
+byId("clear-link").addEventListener("click", () => storagePane("delete"));
+// The count beside Storage is of notices: it leads to them.
+byId("notice-count").parentElement.addEventListener("click", () => { if (!byId("notice-count").hidden) storagePane("health"); });
 byId("clear-day-form").addEventListener("submit", event => {
   event.preventDefault();
   const day = byId("clear-day").value;
