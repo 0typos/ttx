@@ -1998,7 +1998,7 @@ function heading() {
   showDelete();
   // Commands without a terminal have no output to follow and no prompt to show.
   const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
-  for (const dead of document.querySelectorAll(".tape-tools:not(:has(.feed-runs)) :is(.follow, .prompts)")) dead.hidden = bare;
+  for (const dead of document.querySelectorAll(".tape-tools:not(:has(.feed-runs)) :is(.follow, .prompts, #replay-open)")) dead.hidden = bare;
   // Any signed-in viewer may name a session. Its label is plain text until the pencil is pressed,
   // and a field opened for one session does not stay open on the next.
   const form = byId("label-form");
@@ -2127,7 +2127,7 @@ function renderTape() {
       : loaded ? "No loaded command passes the filters. Load older commands, or change the filters."
         : watched.every(terminal => terminal.recording?.startsWith("runs/")) ? "No indexed commands found."
         // A terminal no shell prompt was seen in still has all it showed: the replay plays it.
-        : "No commands were recognised in this terminal, so there is nothing to list. Everything it showed is in the replay: press \\ or the arrow at the right edge, then Play from start."));
+        : "No commands were recognised in this terminal, so there is nothing to list. Everything it showed is in the replay: press Replay output above."));
 }
 
 function updateFollowing() {
@@ -4162,6 +4162,11 @@ tapeFilters = filterPanel({
 });
 byId("replay-pin").addEventListener("click", () => setReplay({ pinned: !replayDock.pinned, open: true }));
 byId("replay-hide").addEventListener("click", () => setReplay({ open: false }));
+// The replay by name, where the slim handle at the page's edge is not found: open, and play.
+byId("replay-open").addEventListener("click", () => {
+  setReplay({ open: true });
+  byId("terminal-replay").click();
+});
 byId("replay-toggle").addEventListener("click", () => {
   setReplay({ open: true });
   byId("replay-hide").focus({ preventScroll: true });
