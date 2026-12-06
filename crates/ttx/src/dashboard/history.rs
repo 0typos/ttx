@@ -165,7 +165,6 @@ pub(super) async fn recordings(Query(filter): Query<History>) -> Reply {
                     "shell": facts.map(|facts| facts.shell.as_str()).filter(|shell| !shell.is_empty()),
                     "interactive": facts.is_some_and(|facts| facts.interactive),
                     "held_by": facts.map(|facts| facts.held_by.as_slice()).filter(|by| !by.is_empty()),
-                    "typed_by": facts.map(|facts| facts.typed_by.as_str()).filter(|by| !by.is_empty()),
                     "launcher": facts.map(|facts| facts.launcher.as_str()).filter(|l| !l.is_empty()),
                     "terminal": facts.map(|facts| facts.terminal.as_str()).filter(|t| !t.is_empty()),
                     "by": facts.and_then(|facts| facts.uid).map(|uid| user(&users, uid)),

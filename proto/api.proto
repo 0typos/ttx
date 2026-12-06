@@ -458,6 +458,8 @@ message StorageStatus {
   optional string pin_dir = 9;
   optional string indexer = 10;
   repeated string relay_commands = 11;
+  // The programs a terminal held by is interactive (`interactive_programs`).
+  repeated string interactive_programs = 26;
   // What recorded commands wrote: bytes kept of each destination (half its start, half its
   // end), and what one user's runs may hold of it before the oldest goes. Zero when it is
   // not kept.

@@ -37,6 +37,8 @@ use ttx_id::Id;
 type Reply = Result<Json<Value>, (StatusCode, String)>;
 
 struct Dashboard {
+    /// The loopback port, which sign-ins are recorded under.
+    port: u16,
     host: String,
     origin: String,
     logins: Arc<Mutex<login::Logins>>,
@@ -99,7 +101,7 @@ pub enum Kept {
 /// `ttx dashboard passkeys`'s one action.
 #[derive(clap::Subcommand, Debug)]
 pub enum Passkeys {
-    /// Remove a security key; sessions it began last until they end or are revoked.
+    /// Remove a security key, and end the sessions it began.
     Remove {
         /// The key's name.
         name: String,
@@ -341,7 +343,6 @@ pub fn kept(kept: Kept) -> anyhow::Result<()> {
         "usage: sudo ttx dashboard sessions | revoke <id | all> | passkeys [remove NAME]"
     );
     let stores = passkey::Store::all(std::path::Path::new(passkey::STATE));
-    let scope = login::Scope::as_str;
     let ago = |then: u64| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -357,9 +358,9 @@ pub fn kept(kept: Kept) -> anyhow::Result<()> {
             for (host, store) in &stores {
                 for session in store.sessions_now() {
                     println!(
-                        "{host}  {}  {:<7}  used {:<10}  begun {:<10}  {}",
+                        "{host}  {}  {:<14}  used {:<10}  begun {:<10}  {}",
                         session.id,
-                        scope(session.scope),
+                        passkey::may(session.scope, session.delete),
                         ago(session.last_seen),
                         ago(session.created),
                         session.how
@@ -376,9 +377,9 @@ pub fn kept(kept: Kept) -> anyhow::Result<()> {
             for (host, store) in &stores {
                 for key in store.list() {
                     println!(
-                        "{host}  {:<32}  {:<7}  registered {}",
+                        "{host}  {:<32}  {:<14}  registered {}",
                         key.name,
-                        scope(key.scope),
+                        passkey::may(key.scope, key.delete),
                         ago(key.created)
                     );
                 }
@@ -392,7 +393,7 @@ pub fn kept(kept: Kept) -> anyhow::Result<()> {
                 .filter(|(_, store)| store.remove(&name).is_ok())
                 .count();
             anyhow::ensure!(removed > 0, "no security key {name}");
-            println!("removed {name}; sessions it began last until they end or are revoked");
+            println!("removed {name}, and ended the sessions it began");
         }
     }
     Ok(())
@@ -451,6 +452,7 @@ pub fn run(args: ServeArgs) -> anyhow::Result<()> {
             }
         });
         let state = Arc::new(Dashboard {
+            port,
             host,
             origin,
             logins,
@@ -819,12 +821,22 @@ async fn passkey_finish(State(state): State<Arc<Dashboard>>, Json(form): Json<Va
         };
         let secret = passkey::hex(&site.random::<32>()?);
         store
-            .begin(
+            .begin_with(
                 secret.as_bytes(),
                 scope,
-                &format!("security key {}", key.name),
+                verified && key.delete,
+                &passkey::how(&key.name),
             )
             .ok()?;
+        // The daemon records a deletion by the session alone: the journal says whose it is.
+        if verified && key.delete {
+            eprintln!(
+                "ttx: security key {} signed in with leave to delete, as {}-{}",
+                key.name,
+                state.port,
+                &store.id_of(secret.as_bytes())[..12]
+            );
+        }
         Some(json!({ "secret": secret, "manage": scope == login::Scope::Manage }))
     };
     signed_in().map(Json).ok_or_else(refused)
@@ -871,11 +883,14 @@ async fn enrol_finish(
         StatusCode::FORBIDDEN,
         "no leave to register a key".to_owned(),
     ))?;
+    // A key registered by a sign-in that may delete may delete too, once it verifies its user.
+    let delete = logins.deleting(secret, Instant::now()).is_some();
     let name = key_name(store, name);
     let part = |name: &str| form[name].as_str().and_then(passkey::decode);
     let key = part("client")
         .zip(part("authenticator"))
         .and_then(|(client, authenticator)| site.enrolled(&name, scope, &client, &authenticator))
+        .map(|key| passkey::Passkey { delete, ..key })
         .ok_or_else(|| {
             refused(
                 "that credential was not accepted: it must be eligible for use on one device only",
@@ -911,7 +926,15 @@ impl Dashboard {
 
     /// The sign-in's record name and approver, if this session may delete recordings now.
     fn deleting(&self, secret: &[u8]) -> Option<(String, Option<u32>)> {
-        self.logins.lock().ok()?.deleting(secret, Instant::now())
+        // The lock is let go before the kept session is read.
+        let by_code = self.logins.lock().ok()?.deleting(secret, Instant::now());
+        by_code.or_else(|| {
+            // A security key registered to delete, that verified its user: on record by the
+            // head of its session's id, in the shape a code's record name has.
+            let (_, store) = self.keys.as_ref()?;
+            let id = store.deleting(secret)?;
+            Some((format!("{}-{}", self.port, id.get(..12)?), None))
+        })
     }
 
     /// The name this session may register a security key under now, if any:
@@ -2239,6 +2262,7 @@ mod tests {
             now,
         );
         let app = router(Arc::new(Dashboard {
+            port: 8080,
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
             logins: Arc::new(Mutex::new(logins)),
@@ -2533,6 +2557,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let state = Arc::new(Dashboard {
+            port: 8080,
             host: "ttx.example.net".into(),
             origin: ORIGIN.into(),
             logins: Arc::new(Mutex::new(logins)),
@@ -2599,13 +2624,16 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(store.list().len(), 1);
-        // The key was registered by a monitoring code: make it one that may manage.
+        // A key has leave to delete only where the sign-in that registered it had.
+        assert!(!store.list()[0].delete);
+        // The key was registered by a monitoring code: make it one that may manage and delete.
         store.remove("passkey").unwrap();
         let mut managing = passkey::Passkey {
             name: "yubikey".into(),
             id: key.id.clone(),
             key: key.point().to_vec(),
             scope: login::Scope::Manage,
+            delete: true,
             created: 1,
         };
         store.enrol(&managing).unwrap();
@@ -2651,6 +2679,17 @@ mod tests {
         );
         let verified = verified["secret"].as_str().unwrap().to_owned();
         assert_eq!(may_change(verified.clone()).await, StatusCode::BAD_REQUEST);
+        // The key was registered to delete too, and verified its user: it may, on record
+        // by the head of its session's id. The touch alone may not.
+        assert_eq!(state.deleting(touched.as_bytes()), None);
+        let (record, approver) = state.deleting(verified.as_bytes()).expect("may delete");
+        let session = store
+            .sessions_now()
+            .into_iter()
+            .find(|session| session.delete)
+            .expect("one session may delete");
+        assert_eq!(record, format!("8080-{}", &session.id[..12]));
+        assert_eq!(approver, None);
         // No user present, and a key nobody registered, are refused the same way.
         assert_eq!(sign_in(0).await.0.0, StatusCode::UNAUTHORIZED);
         let bad = json!({"id": passkey::encode(b"unknown"), "client": "", "authenticator": "", "signature": ""});
@@ -2672,6 +2711,45 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(may_change(by_code).await, StatusCode::UNAUTHORIZED);
+
+        // A key registered by a sign-in that may delete is kept as one that may.
+        store.remove("yubikey").unwrap();
+        let grant = login::Grant {
+            scope: login::Scope::Manage,
+            delete: true,
+            enrol: Some("deleter".into()),
+            ..Default::default()
+        };
+        let (code, _) = state
+            .logins
+            .lock()
+            .unwrap()
+            .mint(8080, grant, Instant::now())
+            .unwrap()
+            .unwrap();
+        let typed = post(&app, "/api/login", "", json!({ "code": code }))
+            .await
+            .1;
+        let deleter = typed["secret"].as_str().unwrap().to_owned();
+        let begin = post(&app, "/api/passkey/enrol/begin", &deleter, json!({}))
+            .await
+            .1;
+        let said = client(
+            "webauthn.create",
+            begin["challenge"].as_str().unwrap(),
+            ORIGIN,
+        );
+        let made = json!({
+            "client": passkey::encode(&said),
+            "authenticator": passkey::encode(&key.created("ttx.example.net", UP | AT)),
+        });
+        assert_eq!(
+            post(&app, "/api/passkey/enrol", &deleter, made).await.0,
+            StatusCode::OK
+        );
+        let kept = store.list();
+        let kept = kept.iter().find(|key| key.name == "deleter").unwrap();
+        assert!(kept.delete && kept.scope == login::Scope::Manage);
     }
 
     #[tokio::test]
@@ -2691,6 +2769,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let state = Arc::new(Dashboard {
+            port: 8080,
             host: "ttx.example.net".into(),
             origin: "https://ttx.example.net".into(),
             logins: Arc::new(Mutex::new(logins)),
@@ -2746,6 +2825,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let app = router(Arc::new(Dashboard {
+            port: 8080,
             host: "ttx.example.net".into(),
             origin: ORIGIN.into(),
             logins: Arc::new(Mutex::new(logins)),
@@ -2817,6 +2897,7 @@ mod tests {
                 id: vec![id],
                 key: vec![4; 65],
                 scope: login::Scope::Monitor,
+                delete: false,
                 created: 1,
             };
             store.enrol(&key).unwrap();
@@ -2839,6 +2920,7 @@ mod tests {
         let pending = "0".repeat(64);
         let (_, approved) = logins.signed_in(login::Grant::default(), now);
         let state = Arc::new(Dashboard {
+            port: 8080,
             host: addr.to_string(),
             origin: format!("http://{addr}"),
             logins: Arc::new(Mutex::new(logins)),
@@ -2927,6 +3009,7 @@ mod tests {
     #[tokio::test]
     async fn a_built_in_file_is_kept_and_asked_after_by_its_hash_and_an_answer_is_not() {
         let app = router(Arc::new(Dashboard {
+            port: 8080,
             host: "127.0.0.1:3000".into(),
             origin: "http://127.0.0.1:3000".into(),
             logins: Arc::new(Mutex::new(login::Logins::default())),

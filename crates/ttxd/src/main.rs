@@ -300,6 +300,7 @@ fn start(opts: config::Options) -> anyhow::Result<Daemon> {
         pin_dir: opts.pin_dir.as_ref().map(|path| path.display().to_string()),
         indexer: opts.indexer.as_ref().map(|path| path.display().to_string()),
         relay_commands: opts.relay_commands.clone(),
+        interactive_programs: opts.interactive_programs.clone(),
         output_max_bytes: opts.output_max,
         output_cap_bytes: opts.output_cap,
         ..Default::default()

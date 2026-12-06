@@ -215,7 +215,7 @@ fn groups_json(session: &SessionGroups) -> Value {
 /// A dashboard sign-in as it is kept: how it was made and what it may do, not its secret.
 fn session_json(session: &Session) -> Value {
     json!({
-        "id": session.id, "may": session.scope.as_str(), "how": session.how,
+        "id": session.id, "may": super::passkey::may(session.scope, session.delete), "how": session.how,
         "created_ms": session.created.saturating_mul(1000),
         "last_seen_ms": session.last_seen.saturating_mul(1000),
     })
@@ -224,7 +224,7 @@ fn session_json(session: &Session) -> Value {
 /// A registered passkey: its name and what signing in with it allows, not its key.
 fn passkey_json(passkey: &Passkey) -> Value {
     json!({
-        "name": passkey.name, "may": passkey.scope.as_str(),
+        "name": passkey.name, "may": super::passkey::may(passkey.scope, passkey.delete),
         "created_ms": passkey.created.saturating_mul(1000),
     })
 }

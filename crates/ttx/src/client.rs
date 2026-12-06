@@ -538,6 +538,7 @@ pub(crate) fn storage_fields(s: Option<&ttx_api::v1::StorageStatus>) -> serde_js
         "indexer": s.and_then(|s| s.indexer.clone()),
         "pin_dir": s.and_then(|s| s.pin_dir.clone()),
         "relay_commands": s.map(|s| s.relay_commands.clone()),
+        "interactive_programs": s.map(|s| s.interactive_programs.clone()),
         "raw_bytes": o(|s| s.raw_bytes),
         "raw_cap_bytes": n(|s| s.raw_cap_bytes),
         "text_bytes": o(|s| s.text_bytes),
@@ -586,6 +587,7 @@ pub fn storage_json(storage: ttx_api::v1::StorageStatus) -> serde_json::Value {
         "pin_dir": storage.pin_dir,
         "indexer": storage.indexer,
         "relay_commands": storage.relay_commands,
+        "interactive_programs": storage.interactive_programs,
         "level": storage.level,
         "input": storage.input,
     })

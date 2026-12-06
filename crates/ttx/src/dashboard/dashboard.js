@@ -313,7 +313,7 @@ try { feedLimit = feedSizes.find(n => n === Number(localStorage.getItem("ttx-fee
 function setFeed(limit) {
   feedLimit = limit;
   try { localStorage.setItem("ttx-feed", limit); } catch {}
-  for (const button of document.querySelectorAll(".feed-size button")) button.setAttribute("aria-pressed", String(Number(button.dataset.feed) === limit));
+  byId("feed-size").value = limit;
 }
 
 // Whether that feed includes commands that had no terminal (an agent's). Left out unless the
@@ -348,15 +348,110 @@ function render(report) {
 let notices = [];
 let noticesCleared = 0;
 try { noticesCleared = Number(localStorage.getItem("ttx-notices-cleared")) || 0; } catch {}
+// What each kind of notice means and what to do about it. A kind marked routine is retention
+// keeping to its limits: listed apart, and not counted on the Storage tab. A kind not here is
+// shown as the daemon worded it, and counted.
+const noticeKinds = {
+  "retention-output": { routine: true, title: "Old command output removed",
+    means: "A user's kept command output (what commands started without a terminal wrote) reached its cap, so the oldest was removed. The commands are still listed; their output says it expired.",
+    act: "Nothing, if the cap suits you. To keep more, raise retention.output_cap in /etc/ttx/ttxd.toml (1G by default) and restart the daemon." },
+  "retention-text": { routine: true, title: "Old searchable text removed",
+    means: "Searchable text reached its limit, so the oldest was removed. Commands that old no longer turn up in search.",
+    act: "Nothing, or raise the Searchable text limit above." },
+  "retention-age": { routine: true, title: "Recordings past their maximum age removed",
+    means: "Parts of recordings older than their kind's Max age were removed, as that age asks.",
+    act: "Nothing, or raise the Max age above." },
+  "storage-recovered": { title: "The store can write again",
+    means: "A full or failing disk has room again and recording goes on. What could not be written meanwhile is a gap.",
+    act: "Nothing now. See the storage notice before it for why." },
+  "retention-unindexed": { title: "Recordings removed before they could be searched",
+    means: "The store passed 125% of its limit, so recordings were removed before the indexer had read their text. They were never searchable.",
+    act: "Check that the history indexer below is not Disabled and is keeping up, or raise the limit for All recordings." },
+  "retention-over-limit": { title: "The store is over its limit and nothing more may be removed",
+    means: "What is left is still being written or not yet indexed, so retention cannot bring the store back under its hard limit.",
+    act: "Check free disk space above. Raise the limit, or end long-running sessions so their recordings can go." },
+  "retention-failed": { title: "Retention failed",
+    means: "Part of retention hit an error: a sweep, or the removal of what was already deleted or expired. Until it succeeds the store can grow past its limits.",
+    act: "Read the error here and in journalctl -u ttxd. It is usually the disk or a permission." },
+  "retention-pack": { title: "Kept output could not be packed",
+    means: "An hourly pack of kept command output could not be written, counted or expired.",
+    act: "Check free disk space, then journalctl -u ttxd." },
+  "retention-age-unindexed": { title: "Maximum ages are set but there is no indexer",
+    means: "Ages only remove what the indexer has read. With none running, almost nothing ages out.",
+    act: "Start the daemon with an indexer, or clear the Max ages." },
+  "byte-drop": { title: "Terminal output was missed",
+    means: "Terminals wrote faster than the daemon could take it from the kernel, so some writes are missing: a gap in those recordings.",
+    act: "A few under a burst of output are expected. If it keeps happening the host is overloaded or the daemon is starved of CPU." },
+  "meta-drop": { title: "Process events were missed",
+    means: "The kernel dropped events about processes starting or ending. Some terminals may show as opening and ending at once, or commands may be missing.",
+    act: "As for missed output: occasional under load, a problem if it is constant." },
+  "unclean-start": { title: "The daemon did not stop cleanly last time",
+    means: "It was killed, crashed, or the host went down. Whatever happened between then and this start was not recorded and shows as gaps.",
+    act: "If you did not do it, journalctl -u ttxd from before this start says why it stopped." },
+  "indexer": { title: "The search indexer stopped",
+    means: "It exited or could not start. The daemon starts it again by itself, after ten seconds to five minutes; meanwhile new commands are recorded but search lags behind.",
+    act: "Nothing if it happens once. If it repeats, check the indexer path below and journalctl -u ttxd." },
+  "storage-failing": { title: "Nothing is being recorded: the disk is full or failing",
+    means: "The store cannot be written. Everything that happens until it can is lost.",
+    act: "Free space on the store's disk now. Lowering the limits may not work while it is full: saving them needs room too." },
+  "capture-settings": { title: "Saved capture settings could not be read",
+    means: "The daemon started with host capture and typing off, because what was saved is unusable.",
+    act: "Set What is recorded above again." },
+  "privacy-stop": { title: "Capture and typing stopped to protect a private mark",
+    means: "The kernel could not be told of something marked private, so the daemon stopped recording the host and typing into terminals instead of recording what should be hidden.",
+    act: "Set What is recorded above again. If it recurs, journalctl -u ttxd." },
+  "proxy-interrupted": { title: "A ttx shell ended without confirming its recording",
+    means: "The last part of that session may be missing.",
+    act: "Nothing, unless it keeps happening: then look at how those shells end." },
+  "pty-owner": { title: "A kernel hook is unavailable",
+    means: "The hook that says who owns a terminal could not be attached on this kernel.",
+    act: "Nothing here can fix it: the daemon does not record why. It usually means this kernel lacks the hook." },
+  "rules": { title: "A capture rule has a problem",
+    means: "One of root's rules for recording less could not be applied as written; the notice names it.",
+    act: "Fix or remove the rule it names." },
+  "ids-migrated": { title: "Old-style names in the store were renamed",
+    means: "An older ttxd or ttx wrote to this store.",
+    act: "Make sure no older binary is still running against it." },
+};
 function renderNotices(listed = notices, error = null) {
   notices = listed;
   const fresh = notices.filter(item => item.time_ms > noticesCleared);
   const cleared = notices.length - fresh.length;
-  entries("notices", fresh, (item) => [item.message, `${item.kind} · ${new Date(item.time_ms).toLocaleString()}`]);
-  label("health-empty", error ?? (fresh.length ? "" : cleared ? "No capture notices since you cleared them." : "No capture notices in this daemon run."));
-  byId("notice-count").firstElementChild.textContent = fresh.length;
-  byId("notice-count").hidden = !fresh.length;
-  label("health-summary", fresh.length ? `· ${count(fresh.length, "notice")}` : "· no notices");
+  // One entry a kind: how often, when last, and what it last said.
+  const kinds = new Map();
+  for (const item of fresh) {
+    const seen = kinds.get(item.kind) ?? { kind: item.kind, times: 0, last: item };
+    // The daemon tells a kind once a minute, then how many more it held back: those count,
+    // and are not what the kind said.
+    const more = /^(\d+) more of the above in the last minute$/.exec(item.message);
+    seen.times += more ? Number(more[1]) : 1;
+    if (item.time_ms >= seen.last.time_ms) seen.last = item;
+    if (!more && item.time_ms >= (seen.said?.time_ms ?? 0)) seen.said = item;
+    kinds.set(item.kind, seen);
+  }
+  const entry = ({ kind, times, last, said = last }) => {
+    const known = noticeKinds[kind];
+    const line = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
+    const item = document.createElement("li");
+    item.append(line("notice-title", known?.title ?? said.message),
+      line("meta", `${times > 1 ? `${times} times, last ` : ""}${new Date(last.time_ms).toLocaleString()} · ${kind}`));
+    if (known) item.append(line("meta", `Last said: ${said.message}`), line("", `What it means: ${known.means}`), line("", `What to do: ${known.act}`));
+    return item;
+  };
+  const sorted = [...kinds.values()].sort((a, b) => b.last.time_ms - a.last.time_ms);
+  const routine = sorted.filter(seen => noticeKinds[seen.kind]?.routine);
+  const real = sorted.filter(seen => !noticeKinds[seen.kind]?.routine);
+  const asking = real.reduce((sum, seen) => sum + seen.times, 0);
+  byId("notices").replaceChildren(...real.map(entry));
+  byId("routine-notices").replaceChildren(...routine.map(entry));
+  byId("routine-fold").hidden = !routine.length;
+  label("routine-count", `· ${count(routine.reduce((sum, seen) => sum + seen.times, 0), "notice")}`);
+  label("health-empty", error ?? (real.length ? "" : fresh.length ? "Nothing needs you: only routine notices." : cleared ? "No capture notices since you cleared them." : "No capture notices in this daemon run."));
+  // The tab counts what asks for someone, and the fold opens on it once.
+  byId("notice-count").firstElementChild.textContent = asking;
+  byId("notice-count").hidden = !asking;
+  if (asking && !byId("health-fold").dataset.opened) byId("health-fold").open = byId("health-fold").dataset.opened = true;
+  label("health-summary", asking ? `· ${count(asking, "notice")} to look at` : fresh.length ? "· routine only" : "· no notices");
   byId("notices-clear").hidden = !fresh.length;
   byId("notices-restore").hidden = !cleared;
   label("notices-restore", `Show the ${cleared} cleared`);
@@ -413,6 +508,7 @@ function renderStorage(storage) {
   label("pin-dir", latest.pin_dir ?? "Disabled");
   label("indexer", latest.indexer ?? "Disabled");
   label("relay-commands", latest.relay_commands?.join(", ") || "None");
+  label("interactive-programs", latest.interactive_programs?.join(", ") || "None");
   if (!dirty && !busy) fill();
   byId("limit-fields").disabled = !manageRetention;
   byId("retention-scope").hidden = manageRetention;
@@ -513,6 +609,10 @@ function expiry(ms, revoked = false, revokedMs = 0) {
 }
 
 // Rows in shared columns under a heading row. A cell is text or a node; a row may carry a class.
+// What an issuer or token may do, in the words the CLI takes for its letters. Anything else
+// is shown as it is.
+const mayWords = { l: "read:live", r: "read", w: "input", x: "run" };
+const may = letters => /^[lrwx]+$/.test(letters ?? "") ? [...letters].map(letter => mayWords[letter]).join(", ") : letters;
 function rowTable(host, columns, heads, rows, none) {
   host.style.gridTemplateColumns = columns;
   const line = (cells, className = "") => {
@@ -557,7 +657,7 @@ function renderAccess() {
     const soon = keys.filter(item => expiry(item.expires_ms, item.revoked).soon).length;
     label("keys-count", `· ${keys.length}`);
     label("keys-soon", soon ? `· ${soon} ${soon === 1 ? "expires" : "expire"} within a week` : "");
-    rowTable(byId("keys"), "minmax(0, 1fr) 3.5rem minmax(0, 1.2fr) minmax(0, .8fr) 10rem auto", ["Name", "May", "Reaches", "Holder", "Expires", ""], keys.map(item => {
+    rowTable(byId("keys"), "minmax(0, 1fr) minmax(4rem, .7fr) minmax(0, 1.2fr) minmax(0, .8fr) 10rem auto", ["Name", "May", "Reaches", "Holder", "Expires", ""], keys.map(item => {
       const when = expiry(item.expires_ms, item.revoked, item.revoked_ms);
       const reaches = [...item.sessions.map(session => session.name || session.id?.slice(-7).toLowerCase() || "a session"), ...item.groups.map(scope => `@${scope.group}`)];
       const acts = Object.assign(document.createElement("span"), { className: "acts" });
@@ -569,17 +669,17 @@ function renderAccess() {
         extend.setAttribute("aria-label", `Extend ${item.name}`);
         acts.append(extend);
       }
-      return { className: state(when), cells: [item.name, item.may, reaches.length > 3 ? `${reaches.slice(0, 2).join(", ")}, +${reaches.length - 2}` : reaches.join(", ") || "nothing yet", item.holder, when.text, acts] };
+      return { className: state(when), cells: [item.name, may(item.may), reaches.length > 3 ? `${reaches.slice(0, 2).join(", ")}, +${reaches.length - 2}` : reaches.join(", ") || "nothing yet", item.holder, when.text, acts] };
     }), "No issuers.");
   });
   part("tokens", "tokens", "tokens-count", tokens => {
     const live = tokens.filter(item => !expiry(item.expires_ms, item.revoked).gone);
     const next = Math.min(...live.map(item => item.expires_ms));
     label("tokens-count", `· ${live.length} active${tokens.length > live.length ? ` · ${tokens.length - live.length} ended` : ""}${live.length ? ` · next expires in ${span(next - Date.now())}` : ""}`);
-    rowTable(byId("tokens"), "minmax(0, 1.2fr) 3.5rem 6rem minmax(0, 1fr) 10rem 6rem", ["Holder", "May", "Terminal", "Issued by", "Expires", "Id"], tokens.map(item => {
+    rowTable(byId("tokens"), "minmax(0, 1.2fr) minmax(4rem, .7fr) 6rem minmax(0, 1fr) 10rem 6rem", ["Holder", "May", "Terminal", "Issued by", "Expires", "Id"], tokens.map(item => {
       const when = expiry(item.expires_ms, item.revoked);
       // A token is short-lived by design: that it lapses soon is not a warning.
-      return { className: when.gone ? "gone" : "", cells: [item.holder, item.may, item.proxy_pid ? `proxy ${item.proxy_pid}` : "its own", item.issuer, when.text, item.id?.slice(-7).toLowerCase()] };
+      return { className: when.gone ? "gone" : "", cells: [item.holder, may(item.may), item.proxy_pid ? `proxy ${item.proxy_pid}` : "its own", item.issuer, when.text, item.id?.slice(-7).toLowerCase()] };
     }), "No tokens.");
   });
   part("rules", "capture-rules", "rules-count", rules => {
@@ -601,9 +701,9 @@ function showKey(item, extending = false) {
   openedKey = item;
   label("key-title", item.name);
   const when = expiry(item.expires_ms, item.revoked, item.revoked_ms);
-  const reach = [...item.sessions.map(session => `${session.name || session.id?.slice(-7).toLowerCase()} (${session.may})`), ...item.groups.map(scope => `@${scope.group} (${scope.may})`)];
+  const reach = [...item.sessions.map(session => `${session.name || session.id?.slice(-7).toLowerCase()} (${may(session.may)})`), ...item.groups.map(scope => `@${scope.group} (${may(scope.may)})`)];
   byId("key-facts").replaceChildren(...[
-    ["May", item.may], ["Reaches", reach.join(", ") || "Nothing yet."], ["Holder", item.holder], ["Owner", item.owner],
+    ["May", may(item.may)], ["Reaches", reach.join(", ") || "Nothing yet."], ["Holder", item.holder], ["Owner", item.owner],
     ["Created", `${dayOf(item.created_ms)}${item.created_by ? ` by ${item.created_by}` : ""}`],
     ["Last used", item.last_used_ms ? clock(item.last_used_ms) : "Never."], ["Expires", when.text],
     ["Follows", item.follow ? "Sessions that join its groups." : null],
@@ -612,7 +712,7 @@ function showKey(item, extending = false) {
   ].filter(([, said]) => said).flatMap(([name, said]) => [Object.assign(document.createElement("dt"), { textContent: name }), Object.assign(document.createElement("dd"), { textContent: said })]));
   rowTable(byId("key-uses"), "9rem 6rem minmax(0, 1.4fr) minmax(0, 1fr) 3rem", ["When", "Holder", "Program", "Session", "Gave"],
     item.uses.toSorted((a, b) => b.at_ms - a.at_ms).map(used => ({ cells: [clock(used.at_ms), used.holder, used.exe || `pid ${used.pid}`,
-      item.sessions.find(session => session.id === used.session)?.name || used.session?.slice(-7).toLowerCase(), used.may] })), "No use of it is on record.");
+      item.sessions.find(session => session.id === used.session)?.name || used.session?.slice(-7).toLowerCase(), may(used.may)] })), "No use of it is on record.");
   byId("key-extend").hidden = Boolean(when.gone);
   for (const control of byId("key-extend").elements) control.disabled = !manageRetention;
   label("key-status", when.gone ? "" : manageRetention ? ""
@@ -1338,7 +1438,6 @@ const cabinetFields = {
   origin: { type: "text", get: item => originOf(item) },
   kind: { type: "text", get: item => sessionKind(item) },
   by: { type: "text", get: item => item.by ?? "" },
-  typed: { type: "text", get: item => item.typed_by ?? "" },
   held: { type: "text", many: true, get: item => item.held_by ?? [] },
   // What a find lists has no start, only when its newest match was.
   started: { type: "time", get: item => item.created_ms ?? item.last_ms },
@@ -1761,15 +1860,6 @@ function openSession(recording, show = true, at = null, add = false) {
   return openTerminal(live?.recording ?? recording, live ? `pts${live.tty}` : launcher ?? `Recorded …${recording.slice(-6)}`, Boolean(live), show, at, add);
 }
 
-function entries(id, records, describe) {
-  byId(id).replaceChildren(...records.map((record) => {
-    const item = document.createElement("li");
-    for (const [index, value] of describe(record).entries()) {
-      item.append(Object.assign(document.createElement("span"), { className: index ? "meta" : "", textContent: value }));
-    }
-    return item;
-  }));
-}
 
 // A session as one of the cabinet's sets holds it: `page` is its loaded commands, once asked for.
 const terminalFor = (id, title, live, at = null) => ({ id, recording: id, title, at, page: null, live });
@@ -2876,7 +2966,7 @@ function showView(focus = false) {
 }
 
 function showConnection(error) {
-  label("connection", error ? "Daemon unavailable" : manageRetention ? "Live · Manage retention" : "Live · Monitor");
+  label("connection", error ? "Daemon unavailable" : `Live · may ${mayDelete ? "manage and delete" : manageRetention ? "manage" : "read"}`);
   byId("connection").dataset.state = error ? "error" : "live";
   byId("report-error").hidden = !error;
   if (error) {
@@ -4079,8 +4169,6 @@ byId("recording-clear").addEventListener("click", () => {
   findSessions(null);
 });
 byId("replay-share").addEventListener("input", event => replayView(event.target.value));
-byId("zoom-in").addEventListener("click", () => replayView(replayView() + 13));
-byId("zoom-out").addEventListener("click", () => replayView(replayView() - 13));
 byId("zoom-fit").addEventListener("click", () => replayView(45));
 replayView();
 byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
@@ -4156,6 +4244,7 @@ async function clearRecordings(form, body, path = "/api/prune") {
     refreshRecordings(true);
   }
 }
+byId("clear-link").addEventListener("click", () => { byId("clear-box").open = true; });
 byId("clear-day-form").addEventListener("submit", event => {
   event.preventDefault();
   const day = byId("clear-day").value;
@@ -4241,10 +4330,8 @@ for (const toggle of document.querySelectorAll(".feed-runs")) {
     refresh();
   });
 }
-for (const button of document.querySelectorAll(".feed-size button")) {
-  // The server sends that many from now on, over a new connection, and at once.
-  button.addEventListener("click", () => { setFeed(Number(button.dataset.feed)); connect(); refresh(); });
-}
+// The server sends that many from now on, over a new connection, and at once.
+byId("feed-size").addEventListener("change", event => { setFeed(Number(event.target.value)); connect(); refresh(); });
 for (const toggle of document.querySelectorAll(".prompts")) {
   toggle.setAttribute("aria-pressed", String(showPrompt));
   toggle.addEventListener("click", () => setPrompts(!showPrompt));

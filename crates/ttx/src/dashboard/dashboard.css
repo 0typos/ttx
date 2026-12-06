@@ -124,10 +124,7 @@ body:not([data-view=session-list]) :is(.drawer-clip, #drawer-toggle) { display: 
 details.quiet .session-row { opacity: .75; }
 #following-box { padding-block-end: .3rem; border-block-end: 1px solid var(--stroke); }
 /* Each of the cabinet's sections folds, and so does each kind of what was recorded, and each day in it. */
-/* How many of the latest commands to show: a row of sizes, one pressed. */
-.feed-size { display: inline-flex; align-items: center; gap: .2rem; font-size: .78rem; color: var(--muted); }
-.feed-size button { min-height: 1.7rem; padding: .1rem .45rem; font: .74rem var(--mono); }
-.feed-size button[aria-pressed=true], .feed-runs[aria-pressed=true] { color: var(--cyan); border-color: var(--cyan); }
+.feed-runs[aria-pressed=true] { color: var(--cyan); border-color: var(--cyan); }
 /* The keys, on `?`. */
 #help { max-inline-size: min(30rem, 92vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
 #help::backdrop { background: rgb(0 0 0 / .55); }
@@ -361,6 +358,10 @@ summary { cursor: pointer; }
 .options { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .4rem .9rem; }
 .options dd { margin: 0; }
 .health-section { margin-top: .4rem; }
+/* A notice: what it is, when, then what it means and what to do, each on its own line. */
+.notices { list-style: none; margin: 0; padding: 0; }
+.notices li { display: grid; gap: .15rem; padding-block: .5rem; border-block-start: 1px solid var(--stroke); font-size: .85rem; }
+.notices .notice-title { font-weight: 700; }
 
 @media (prefers-reduced-motion: reduce) {
   .brand::after, .connection::before, .session-row-state::before { animation: none !important; }

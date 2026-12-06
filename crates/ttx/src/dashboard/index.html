@@ -16,7 +16,7 @@
     <a class="brand" href="#session-list" aria-label="ttx sessions" title="Show or hide the session list (`)">ttx</a>
     <nav id="dashboard-nav" aria-label="Dashboard" hidden>
       <a href="#session-list" aria-current="page">Sessions</a>
-      <a href="#history" id="history-link">Search</a>
+      <a href="#history" id="history-link">Search commands</a>
       <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></a>
       <a href="#access">Access</a>
     </nav>
@@ -30,61 +30,20 @@
   <aside id="drawer" class="session-browser" aria-label="Session browser" inert>
     <div class="shell">
       <form id="recording-search" role="search" aria-label="Find sessions">
-        <input id="recording-query" type="text" aria-label="Find sessions containing a command, output or name" placeholder="Find: a command, output or name" maxlength="1000">
+        <input id="recording-query" type="text" aria-label="Find sessions containing a command, output or name" placeholder="Find sessions: by a command, output or name" maxlength="1000">
         <button type="submit">Find</button>
         <button id="recording-clear" class="secondary" type="button" hidden>Clear</button>
         <button id="drawer-close" class="secondary" type="button" aria-label="Collapse the session list">« Collapse</button>
       </form>
       <div id="cabinet-filters"></div>
       <div class="drawer-lists">
-        <details id="clear-box" class="bucket">
-          <summary class="rail-heading">Delete recordings</summary>
-          <p id="clear-locked" class="meta">This sign-in may not delete. Run <code>ttx dashboard code --delete</code> on the host and sign in with that code; the fields below then open.</p>
-          <p class="meta">Three ways, least to most. None can be undone, and what goes is gone for everyone who reads this store.</p>
-          <section class="clear-option">
-            <h3>Delete one day</h3>
-            <dl class="facts">
-              <dt>Deletes</dt><dd>Every session that started on the date picked, midnight to midnight by this browser's clock, of every kind: ttx shell, ttx exec, terminals and what ran on no terminal. Each goes with its output, its commands, its place in search and its label.</dd>
-              <dt>Keeps</dt><dd>Sessions that started on any other day. A session from that day still being written: it is counted below, and can be deleted once it ends. The host's log, which records this deletion and who asked. Keys, grants, settings and retention.</dd>
-              <dt>Capture</dt><dd>Goes on. Nothing restarts.</dd>
-            </dl>
-            <form id="clear-day-form" class="label-form">
-              <label for="clear-day">Day</label>
-              <input id="clear-day" type="date" required>
-              <label for="clear-day-confirm">Type that date to confirm</label>
-              <input id="clear-day-confirm" type="text" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" autocapitalize="off" spellcheck="false">
-              <button class="secondary" type="submit">Delete the day</button>
-            </form>
-          </section>
-          <section class="clear-option">
-            <h3>Delete everything recorded</h3>
-            <dl class="facts">
-              <dt>Deletes</dt><dd>Every session recorded up to now, of every kind and every day, each with its output, its commands, its place in search and its label.</dd>
-              <dt>Keeps</dt><dd>Sessions still being written: they are counted below and go on recording. The host's log, which records each deletion and who asked. Keys, grants, settings and retention.</dd>
-              <dt>Capture</dt><dd>Goes on. Nothing restarts. A large store can take minutes.</dd>
-            </dl>
-            <form id="clear-all-form" class="label-form">
-              <label for="clear-all-confirm">Type <code>delete everything</code> to confirm</label>
-              <input id="clear-all-confirm" type="text" maxlength="17" autocomplete="off" autocapitalize="off" spellcheck="false">
-              <button class="secondary" type="submit">Delete everything</button>
-            </form>
-          </section>
-          <section class="clear-option">
-            <h3>Reset the store</h3>
-            <dl class="facts">
-              <dt>Deletes</dt><dd>Every session of every kind and every day, those still being written too. With them the search index, the host's log with its record of who was granted access and who deleted what, every label, and the store's record of what was deleted or expired before.</dd>
-              <dt>Keeps</dt><dd>Keys, grants, the machine's id, settings, the retention policy and mutes: who may do what, and how the daemon was told to run. Nothing recorded.</dd>
-              <dt>Capture</dt><dd>Stops for a few seconds: the daemon stops and starts itself again, empty. A terminal still open is recorded again from then on, as a new session.</dd>
-              <dt>Comes back</dt><dd>A ttx shell still running is copied in again whole from its user's spool. Where that spool is kept on disk, older sessions still in it come back too, those deleted before among them.</dd>
-              <dt>On record</dt><dd>Only in the daemon's journal (<code>journalctl -u ttxd</code>): the store's own record goes with the store.</dd>
-            </dl>
-            <form id="reset-form" class="label-form">
-              <label for="reset-confirm">Type <code>reset the store</code> to confirm</label>
-              <input id="reset-confirm" type="text" maxlength="15" autocomplete="off" autocapitalize="off" spellcheck="false">
-              <button class="secondary" type="submit">Reset the store</button>
-            </form>
-          </section>
-          <p id="clear-status" class="meta" role="status"></p>
+        <details class="bucket">
+          <summary class="rail-heading">Marks and tags</summary>
+          <p id="tag-tools" class="meta">Marks, tags and filter profiles are kept in this browser.
+            <button id="tags-export" class="secondary" type="button">Export</button>
+            <button id="tags-import" class="secondary" type="button">Import</button>
+            <input id="tags-file" type="file" accept="application/json" hidden>
+            <span id="tag-status" role="status"></span></p>
         </details>
         <details id="following-box" class="bucket" open hidden>
           <summary class="rail-heading">Following <span id="following-count"></span></summary>
@@ -101,11 +60,7 @@
           <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num">Output</button></div>
           <div id="recordings"></div>
         </details>
-        <p id="tag-tools" class="meta">Marks, tags and filter profiles are kept in this browser.
-          <button id="tags-export" class="secondary" type="button">Export</button>
-          <button id="tags-import" class="secondary" type="button">Import</button>
-          <input id="tags-file" type="file" accept="application/json" hidden>
-          <span id="tag-status" role="status"></span></p>
+        <p class="meta"><a id="clear-link" href="#storage">Delete recordings</a> is under Storage.</p>
       </div>
     </div>
   </aside>
@@ -118,6 +73,7 @@
       <div id="passkey-path" class="unlock-path">
         <h2>Sign in with a passkey</h2>
         <p id="passkey-note" class="meta">Use the passkey you saved for this dashboard.</p>
+        <p class="meta">A touch alone reads. With its PIN or fingerprint a passkey does what the code it was registered from allowed: managing, and deleting. Typing into a terminal always takes a code.</p>
         <button id="key-sign-in" type="button">Sign in with passkey</button>
       </div>
       <div id="code-path" class="unlock-path">
@@ -129,7 +85,7 @@
           <label><input type="checkbox" id="opt-delete"> Delete recordings (includes the above)</label>
           <label><input type="checkbox" id="opt-control"> Type into one terminal for 15 minutes:
             <input type="text" id="opt-control-tty" placeholder="pts3" size="10" spellcheck="false" aria-label="Terminal, as ptsN or its id"></label>
-          <label><input type="checkbox" id="opt-enroll"> Name the passkey it may save:
+          <label><input type="checkbox" id="opt-enroll"> Name the passkey it may save, which keeps the leave ticked above except typing:
             <input type="text" id="opt-enroll-name" placeholder="passkey" size="14" spellcheck="false" aria-label="Passkey name"></label>
           <label><input type="checkbox" id="opt-no-open" checked> Print the code here rather than open another tab</label>
           <div class="copy-field">
@@ -152,7 +108,7 @@
   <div id="dashboard" hidden>
     <p id="report-error" class="error" role="alert" hidden></p>
     <p id="passkey-offer" hidden>
-      Save a passkey for next time? <span id="offer-where">Use a security key.</span>
+      Save a passkey for next time? It keeps what this sign-in may do, deleting included, but not typing. <span id="offer-where">Use a security key.</span>
       <button id="offer-save" type="button">Save passkey</button>
       <button id="offer-skip" class="secondary" type="button">Not now</button>
     </p>
@@ -185,7 +141,7 @@
                     </select></label>
                     <button class="follow secondary" type="button" aria-pressed="false">Follow live</button>
                     <button class="prompts secondary" type="button" aria-pressed="false" title="Show the shell's prompt in command outputs">Prompt</button>
-                    <span class="feed-size" role="group" aria-label="How many of the latest commands to show">Show <button class="secondary" type="button" data-feed="25" aria-pressed="false">25</button><button class="secondary" type="button" data-feed="50" aria-pressed="false">50</button><button class="secondary" type="button" data-feed="100" aria-pressed="false">100</button><button class="secondary" type="button" data-feed="175" aria-pressed="false">175</button><button class="secondary" type="button" data-feed="250" aria-pressed="false">250</button></span>
+                    <label>Show <select id="feed-size" aria-label="How many of the latest commands to show"><option>25</option><option>50</option><option>100</option><option>175</option><option>250</option></select></label>
                     <button class="feed-runs secondary" type="button" aria-pressed="false" title="Include commands that had no terminal, as a coding agent's">No terminal</button>
                   </div>
             <p id="command-empty" class="meta"></p>
@@ -256,13 +212,13 @@
                     <p class="meta">What the shell was started with. Values whose names look like secrets are hidden; what it exported later is not here.</p>
                     <dl id="environment-list" class="facts"></dl>
                   </details>
+                  <form id="delete-form" class="label-form" hidden>
+                    <label for="delete-confirm">Delete for good: type <code id="delete-end"></code></label>
+                    <input id="delete-confirm" type="text" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false">
+                    <button id="delete-button" class="secondary" type="submit">Delete</button>
+                    <span id="delete-status" class="meta" role="status"></span>
+                  </form>
                 </details>
-                <form id="delete-form" class="label-form" hidden>
-                  <label for="delete-confirm">Delete for good: type <code id="delete-end"></code></label>
-                  <input id="delete-confirm" type="text" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false">
-                  <button id="delete-button" class="secondary" type="submit">Delete</button>
-                  <span id="delete-status" class="meta" role="status"></span>
-                </form>
                 <form id="send-form" class="label-form" hidden>
                   <label for="send-keys">Type into this terminal</label>
                   <input id="send-keys" type="text" maxlength="1000" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -315,9 +271,7 @@
                     <button id="replay-hide" class="secondary" type="button" aria-label="Hide the replay" title="Hide the replay (\)">»</button>
                     <button id="replay-pin" class="secondary" type="button" aria-pressed="false" title="Keep the replay beside the commands instead of over them">Pin</button>
                     <label class="meta replay-size">Size <input id="replay-share" type="range" min="15" max="85" value="45"></label>
-                    <button id="zoom-out" class="secondary replay-size" type="button" aria-label="Make the replay smaller">−</button>
                     <button id="zoom-fit" class="secondary replay-size" type="button" aria-label="Return the replay to its usual size">Fit</button>
-                    <button id="zoom-in" class="secondary replay-size" type="button" aria-label="Make the replay larger">+</button>
                     <button id="replay-live" class="secondary" type="button" aria-pressed="false">Live</button>
                     <button id="terminal-replay" class="secondary" type="button">Play from start</button>
                     <button id="stream-play" class="secondary" type="button">Play commands</button>
@@ -330,7 +284,8 @@
         </div>
     </section>
     <section class="view" aria-labelledby="history-title" id="history" hidden>
-      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search history</h1><p>Find commands by their text or by what they printed, across retained sessions. What you type is looked for as whole words: <code>ps</code> finds <code>sudo ps aux</code>, not <code>git push upstream</code>. Each is listed as on a session's page, with the line that matched under it. Filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></div>
+      <div class="page-heading"><h1 id="history-title" tabindex="-1">Search commands</h1><p>Every command that matches, from every retained session, in one list. To find the sessions that hold a match instead, use Find in the session list.</p>
+        <details class="fold"><summary>How it matches</summary><p class="meta">Commands are found by their text or by what they printed. What you type is looked for as whole words: <code>ps</code> finds <code>sudo ps aux</code>, not <code>git push upstream</code>. Each is listed as on a session's page, with the line that matched under it. Filters narrow by exit code, directory, time, duration and where a session came from, and then by anything else known of what was found.</p></details></div>
       <form id="search" class="copy-field" role="search">
         <input id="search-query" type="text" aria-label="Search commands and output" placeholder="Search commands and output" maxlength="1000">
         <button type="submit">Search</button>
@@ -411,20 +366,71 @@
           <p id="level-result" role="status"></p>
         </form>
       </details>
-      <details class="fold">
+      <details id="clear-box" class="fold">
+        <summary>Delete recordings</summary>
+        <p id="clear-locked" class="meta">This sign-in may not delete. Sign in with a passkey that was registered to delete, using its PIN or fingerprint, or with a code from <code>ttx dashboard code --delete</code>; the fields below then open.</p>
+        <p class="meta">Three ways, least to most. None can be undone, and what goes is gone for everyone who reads this store.</p>
+        <section class="clear-option">
+          <h3>Delete one day</h3>
+          <dl class="facts">
+            <dt>Deletes</dt><dd>Every session that started on the date picked, midnight to midnight by this browser's clock, of every kind: ttx shell, ttx exec, terminals and what ran on no terminal. Each goes with its output, its commands, its place in search and its label.</dd>
+            <dt>Keeps</dt><dd>Sessions that started on any other day. A session from that day still being written: it is counted below, and can be deleted once it ends. The host's log, which records this deletion and who asked. Keys, grants, settings and retention.</dd>
+            <dt>Capture</dt><dd>Goes on. Nothing restarts.</dd>
+          </dl>
+          <form id="clear-day-form" class="label-form">
+            <label for="clear-day">Day</label>
+            <input id="clear-day" type="date" required>
+            <label for="clear-day-confirm">Type that date to confirm</label>
+            <input id="clear-day-confirm" type="text" maxlength="10" placeholder="YYYY-MM-DD" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="secondary" type="submit">Delete the day</button>
+          </form>
+        </section>
+        <section class="clear-option">
+          <h3>Delete everything recorded</h3>
+          <dl class="facts">
+            <dt>Deletes</dt><dd>Every session recorded up to now, of every kind and every day, each with its output, its commands, its place in search and its label.</dd>
+            <dt>Keeps</dt><dd>Sessions still being written: they are counted below and go on recording. The host's log, which records each deletion and who asked. Keys, grants, settings and retention.</dd>
+            <dt>Capture</dt><dd>Goes on. Nothing restarts. A large store can take minutes.</dd>
+          </dl>
+          <form id="clear-all-form" class="label-form">
+            <label for="clear-all-confirm">Type <code>delete everything</code> to confirm</label>
+            <input id="clear-all-confirm" type="text" maxlength="17" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="secondary" type="submit">Delete everything</button>
+          </form>
+        </section>
+        <section class="clear-option">
+          <h3>Reset the store</h3>
+          <dl class="facts">
+            <dt>Deletes</dt><dd>Every session of every kind and every day, those still being written too. With them the search index, the host's log with its record of who was granted access and who deleted what, every label, and the store's record of what was deleted or expired before.</dd>
+            <dt>Keeps</dt><dd>Keys, grants, the machine's id, settings, the retention policy and mutes: who may do what, and how the daemon was told to run. Nothing recorded.</dd>
+            <dt>Capture</dt><dd>Stops for a few seconds: the daemon stops and starts itself again, empty. A terminal still open is recorded again from then on, as a new session.</dd>
+            <dt>Comes back</dt><dd>A ttx shell still running is copied in again whole from its user's spool. Where that spool is kept on disk, older sessions still in it come back too, those deleted before among them.</dd>
+            <dt>On record</dt><dd>Only in the daemon's journal (<code>journalctl -u ttxd</code>): the store's own record goes with the store.</dd>
+          </dl>
+          <form id="reset-form" class="label-form">
+            <label for="reset-confirm">Type <code>reset the store</code> to confirm</label>
+            <input id="reset-confirm" type="text" maxlength="15" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button class="secondary" type="submit">Reset the store</button>
+          </form>
+        </section>
+        <p id="clear-status" class="meta" role="status"></p>
+      </details>
+      <details id="health-fold" class="fold">
         <summary>Capture health <span id="health-summary"></span></summary>
-        <section class="health-section" aria-labelledby="health-title"><h2 id="health-title" class="visually-hidden">Capture notices</h2><p id="health-empty"></p><ul id="notices"></ul>
+        <section class="health-section" aria-labelledby="health-title"><h2 id="health-title" class="visually-hidden">Capture notices</h2><p id="health-empty"></p><ul id="notices" class="notices"></ul>
+          <details id="routine-fold" class="fold" hidden><summary>Routine <span id="routine-count"></span></summary><p class="meta">Retention doing what its limits say. Nothing is wrong; they are listed so that what went is on show.</p><ul id="routine-notices" class="notices"></ul></details>
           <p><button id="notices-clear" class="secondary" type="button" hidden>Clear notices</button> <button id="notices-restore" class="secondary" type="button" hidden></button></p></section>
         <p class="meta">Set when the daemon starts:</p>
         <dl class="options">
           <dt>Capture pins <code>--pin-dir</code></dt><dd id="pin-dir"></dd>
           <dt>History indexer <code>--indexer</code></dt><dd id="indexer"></dd>
           <dt>Relay commands <code>--relay-commands</code></dt><dd id="relay-commands"></dd>
+          <dt>Interactive programs <code>--interactive-programs</code></dt><dd id="interactive-programs"></dd>
         </dl>
       </details>
     </section>
     <section class="view" id="access" aria-labelledby="access-title" hidden>
-      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What an issuer or token may do is in letters: <code>l</code> watch live, <code>r</code> read history, <code>w</code> write, <code>x</code> run.</p></div>
+      <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens, sign-ins to this dashboard, and what root has told ttx to record less of. Nothing here shows a secret. What an issuer or token may do is in the words the CLI takes: <code>read:live</code> watch a terminal as it runs, <code>read</code> read history, <code>input</code> type into it, <code>run</code> run commands.</p></div>
       <p id="access-status" class="meta" role="status"></p>
       <details class="fold" open>
         <summary>Issuers <span id="keys-count"></span> <span id="keys-soon" class="warn"></span></summary>

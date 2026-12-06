@@ -906,13 +906,18 @@ become root. Give it for terminals you would hand your keyboard to.
 The dashboard can also delete: sign in with a code from
 `ttx dashboard code --delete`, which also gives what
 `--manage-retention` does (retention, the recording level, typing allowed, extending issuers). A **Delete for
-good** box then shows on the open session or run; typing the last six
+good** field then shows in the **About this session** fold of the open session or run; typing the last six
 characters of its id deletes it as `sudo ttx store delete <id>` would, and it
 does not come back. Each deletion is recorded with the sign-in's name and
-the login user who ran `ttx dashboard code`. The leave lasts as long as the sign-in,
-ends with a restart of the dashboard, and is never given by a key.
+the login user who ran `ttx dashboard code`. A code's leave lasts as long as the sign-in
+and ends with a restart of the dashboard. A security key registered by a sign-in that had
+the leave has it too, whenever it signs in with its PIN or fingerprint (below), for as long
+as that session is kept: up to seven days, a day idle. What it deletes is recorded under
+the dashboard's port and the first twelve characters of the session's id, as
+`sudo ttx dashboard sessions` lists it; the dashboard's journal names the key when it
+signs in so. `sudo ttx dashboard passkeys remove NAME` ends the sessions the key began.
 
-With the same leave the cabinet has a **Delete recordings** fold at its foot.
+The Storage page has a **Delete recordings** fold, shut for a sign-in without the leave.
 **Delete the day** deletes every session, of every kind, that started on the
 date picked (midnight to midnight by the browser's clock), once that date is
 typed; **Delete everything** deletes every recorded session, once `delete
@@ -944,7 +949,7 @@ starts all the same. That a reset was asked, and by whom, is in the daemon's jou
 A dashboard served under one public name (`--origin`) can be signed in to
 with a security key, and keeps its sessions across a restart. A browser
 signed in by code may register one key in its first five minutes, with the
-code's scope (so add `--manage-retention` for a key that may also manage):
+code's scope (so add `--manage-retention` for a key that may also manage, or `--delete` for one that may also delete):
 while the dashboard has no key, the page offers to save one at once, and
 otherwise **Register a passkey** does it. The key is named by `--enroll
 NAME`, or else the first free of `passkey`, `passkey-2`, and so on. After that **Sign in with security key** is a
@@ -998,7 +1003,7 @@ anything else, as a test's or an agent's are; where the trace stopped
 short; and every terminal recorded before the daemon recorded this, which
 is not judged; folded, and listed here whether or not commands were
 found; the `held` filter goes by any program in that trace, as in
-`held:kitty`, and `typed` by the one that wrote the terminal's input), **no terminal**, which starts folded and within a
+`held:kitty`), **no terminal**, which starts folded and within a
 day groups its runs under the program that launched them (`claude`, `codex`,
 `make`), each with how many times it launched and how many commands those
 ran, and **no commands**, also folded: typed at, with no command to list (a
@@ -1048,7 +1053,7 @@ starred session carries a star and leads its group; a hidden one waits in
 a fold at the foot of its day. The two marks are the tags
 `ttx_tagged_highlight` and `ttx_tagged_hide`. Tags are kept in the browser,
 not by ttx: another browser, the CLI and retention do not see them, and
-**Export** and **Import** at the foot of the cabinet carry them between
+**Export** and **Import** in the cabinet's **Marks and tags** fold carry them between
 browsers (`docs/dashboard-backend-deferred.md`).
 
 #### Filters
@@ -1227,15 +1232,18 @@ limits: shells, terminals (ptys), commands without a terminal (pipes), the
 searchable text, and all recordings together. **Change limits** turns the
 limits and ages into fields in place, for a sign-in that may change them, and
 asks for confirmation before lowering any. Below it are the order in which
-recordings go when the store fills, and two folds: what is recorded, and
-capture health, with the daemon's notices and startup options. The tab shows
-a count while there are notices you have not cleared. **Clear notices** hides
+recordings go when the store fills, and three folds: what is recorded, deleting
+recordings, and capture health, with the daemon's notices and startup options.
+Notices are listed one entry a kind, with how often and when last, what the
+daemon last said, what it means and what to do. Retention keeping to its limits
+(old output, text or aged recordings removed) is listed apart as routine. The tab shows
+a count of the others while there are any you have not cleared, and the fold opens on them. **Clear notices** hides
 those listed and takes them out of the count, in this browser; later ones
 show again, and **Show the cleared** brings the old ones back while the
 dashboard still holds them.
 
 The replay takes the right third of an open session. Its **Size**
-slider and the − and + buttons give it more or less of the window, and the
+slider gives it more or less of the window, **Fit** puts it back, and the
 browser remembers the size. The whole terminal stays in view at any size. Expanding a command
 shows its output beneath it and moves the replay to just before that
 command ran, so the prompt and what came before stay in view. **Replay

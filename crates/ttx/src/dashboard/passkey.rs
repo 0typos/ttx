@@ -85,6 +85,8 @@ pub struct Passkey {
     pub key: Vec<u8>,
     /// What a sign-in that also verified its user (a PIN or fingerprint) may do.
     pub scope: Scope,
+    /// Whether such a sign-in may also delete recordings: only with managing.
+    pub delete: bool,
     pub created: u64,
 }
 
@@ -259,6 +261,7 @@ impl Verifier {
             id: id.to_vec(),
             key: [&[4][..], &key[10..42], &key[45..77]].concat(),
             scope,
+            delete: false,
             created: self::now(),
         })
     }
@@ -319,12 +322,35 @@ impl Verifier {
     }
 }
 
+/// The line a key's or session's file has when it may delete: none when it may not, so a
+/// file from before reads as it did. Placed before a line the holder words (`how`), so the
+/// first `delete ` line is this one.
+fn leave(delete: bool) -> &'static str {
+    if delete { "delete yes\n" } else { "" }
+}
+
+/// How a session begun by the key `name` says it began.
+pub fn how(name: &str) -> String {
+    format!("security key {name}")
+}
+
+/// What a key or session may do, as it is listed.
+pub fn may(scope: Scope, delete: bool) -> &'static str {
+    if delete && scope == Scope::Manage {
+        "manage, delete"
+    } else {
+        scope.as_str()
+    }
+}
+
 /// A session as it is kept and listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     /// The start of the secret's hash: what the file is called and what revokes it.
     pub id: String,
     pub scope: Scope,
+    /// Leave to delete recordings, for as long as the session lasts: only with managing.
+    pub delete: bool,
     /// The passkey's name, or who approved a code.
     pub how: String,
     pub created: u64,
@@ -407,10 +433,11 @@ impl Store {
             return Err(io::Error::other("that key is already registered"));
         }
         let scope = passkey.scope.as_str();
+        let delete = leave(passkey.delete && passkey.scope == Scope::Manage);
         Self::create(
             &self.passkeys().join(&passkey.name),
             &format!(
-                "id {}\nkey {}\nscope {scope}\ncreated {}\n",
+                "id {}\nkey {}\nscope {scope}\n{delete}created {}\n",
                 hex(&passkey.id),
                 hex(&passkey.key),
                 passkey.created
@@ -436,6 +463,7 @@ impl Store {
                     id: unhex(field("id ")?)?,
                     key: unhex(field("key ")?).filter(|key| key.len() == 65)?,
                     scope: Scope::named(field("scope ")?),
+                    delete: field("delete ") == Some("yes"),
                     created: field("created ")?.parse().ok()?,
                 })
             })
@@ -444,12 +472,20 @@ impl Store {
         keys
     }
 
-    /// Forget a passkey. Sessions it made end by their own clock, or by `revoke`.
+    /// Forget a passkey, and end the sessions it began: what it was registered for goes
+    /// with it.
     pub fn remove(&self, name: &str) -> io::Result<()> {
         if !named(name) {
             return Err(io::Error::other("no such passkey"));
         }
-        fs::remove_file(self.passkeys().join(name))
+        fs::remove_file(self.passkeys().join(name))?;
+        let how = how(name);
+        for session in self.sessions_now() {
+            if session.how == how {
+                let _ = fs::remove_file(self.sessions().join(&session.id));
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, secret: &[u8]) -> (PathBuf, String) {
@@ -457,14 +493,34 @@ impl Store {
         (self.sessions().join(&hash[..32]), hash)
     }
 
+    /// The id the session of the browser that holds `secret` is listed and revoked by.
+    pub fn id_of(&self, secret: &[u8]) -> String {
+        self.file(secret).1[..32].to_owned()
+    }
+
     /// Begin a session for the browser that holds `secret`.
     pub fn begin(&self, secret: &[u8], scope: Scope, how: &str) -> io::Result<()> {
+        self.begin_with(secret, scope, false, how)
+    }
+
+    /// Begin a session that may also delete recordings where `delete` and it manages.
+    pub fn begin_with(
+        &self,
+        secret: &[u8],
+        scope: Scope,
+        delete: bool,
+        how: &str,
+    ) -> io::Result<()> {
         let (path, hash) = self.file(secret);
+        let delete = leave(delete && scope == Scope::Manage);
         let scope = scope.as_str();
         let how: String = how.chars().filter(|c| !c.is_control()).take(80).collect();
         match Self::create(
             &path,
-            &format!("hash {hash}\nscope {scope}\nhow {how}\ncreated {}\n", now()),
+            &format!(
+                "hash {hash}\nscope {scope}\n{delete}how {how}\ncreated {}\n",
+                now()
+            ),
         ) {
             // The same browser, told twice.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -492,6 +548,7 @@ impl Store {
         let session = Session {
             id: path.file_name()?.to_str()?.to_owned(),
             scope: Scope::named(field("scope ")?),
+            delete: field("delete ") == Some("yes"),
             how: field("how ").unwrap_or_default().to_owned(),
             created,
             last_seen,
@@ -503,6 +560,17 @@ impl Store {
     /// session keeps it from going idle; the note of that is made at most
     /// once a minute.
     pub fn scope(&self, secret: &[u8]) -> Option<Scope> {
+        Some(self.session(secret)?.scope)
+    }
+
+    /// The id of the session of the browser that holds `secret`, if it stands and may
+    /// delete recordings.
+    pub fn deleting(&self, secret: &[u8]) -> Option<String> {
+        let session = self.session(secret)?;
+        (session.delete && session.scope == Scope::Manage).then_some(session.id)
+    }
+
+    fn session(&self, secret: &[u8]) -> Option<Session> {
         let (path, hash) = self.file(secret);
         let now = now();
         let (session, kept) = Self::read(&path, now)?;
@@ -515,7 +583,7 @@ impl Store {
         {
             let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(now));
         }
-        Some(session.scope)
+        Some(session)
     }
 
     /// End the session of the browser that holds `secret`.
@@ -802,6 +870,7 @@ mod tests {
             id: key.id.clone(),
             key: key.point().to_vec(),
             scope: Scope::Monitor,
+            delete: false,
             created: 0,
         };
         let sign_at = |at| {
@@ -901,6 +970,39 @@ mod tests {
     }
 
     #[test]
+    fn only_a_managing_session_begun_with_the_leave_may_delete_and_it_ends_with_its_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path(), "ttx.example.net").expect("open");
+        store
+            .begin(b"plain", Scope::Manage, &how("a"))
+            .expect("begin");
+        store
+            .begin_with(b"reads", Scope::Monitor, true, &how("a"))
+            .expect("begin");
+        store
+            .begin_with(b"deletes", Scope::Manage, true, &how("b"))
+            .expect("begin");
+        assert_eq!(store.deleting(b"plain"), None);
+        assert_eq!(store.deleting(b"reads"), None);
+        assert_eq!(store.deleting(b"deletes"), Some(store.id_of(b"deletes")));
+        // A key that is removed takes the sessions it began with it, and no others.
+        let key = |name: &str, id: u8| Passkey {
+            name: name.into(),
+            id: vec![id],
+            key: vec![4; 65],
+            scope: Scope::Manage,
+            delete: true,
+            created: 1,
+        };
+        store.enrol(&key("a", 1)).expect("enrol");
+        store.enrol(&key("b", 2)).expect("enrol");
+        assert!(store.list().iter().all(|key| key.delete));
+        store.remove("b").expect("remove");
+        assert_eq!(store.deleting(b"deletes"), None);
+        assert_eq!(store.scope(b"plain"), Some(Scope::Manage));
+    }
+
+    #[test]
     fn session_use_updates_last_seen_after_a_minute() {
         let state = tempfile::tempdir().expect("state");
         let store = Store::open(state.path(), "site").expect("store");
@@ -941,6 +1043,7 @@ mod tests {
             id: vec![1, 2, 3],
             key: vec![4; 65],
             scope: Scope::Manage,
+            delete: false,
             created: 5,
         };
         store.enrol(&passkey).expect("enrol");
