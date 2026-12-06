@@ -24,6 +24,21 @@ const hide = (field, op, value) => ({ hide: true, field, op, value });
 const run = (...conditions) => resolve(conditions, fields, NOW);
 const lost = result => result.dropped.map(({ at, by, reason }) => [at, by, reason.split(/[ :,.]/)[0]]);
 
+test("an or starts an alternative, and an item passes if any alternative does", () => {
+  const or = { or: true };
+  const result = run(show("origin", "is", "ttx shell"), show("cmds", "over", "100"), or, show("origin", "is", "ttx exec"), hide("label", "contains", "scratch"));
+  assert.equal(result.alternatives, 2);
+  assert.deepEqual(lost(result), [], "two pins of one field in different alternatives both stand");
+  assert.equal(result.pass({ ...shell, cmds: 200 }), true, "the first alternative");
+  assert.equal(result.pass(shell), false, "half of the first, none of the second");
+  assert.equal(result.pass({ ...exec, label: "nightly" }), true, "the second alternative");
+  assert.equal(result.pass(exec), false, "the second alternative's hide");
+  const idle = run(or, show("origin", "is", "ttx shell"), or, or, show("env", "is", "x"));
+  assert.equal(idle.alternatives, 1, "an alternative with nothing in effect is none");
+  assert.equal(idle.pass(exec), false);
+  assert.deepEqual(parse("origin:ttx-shell OR cmds:>5", fields).conditions.map(cond => format(cond, fields)), ["origin:ttx-shell", "or", "cmds:>5"]);
+});
+
 test("an item passes only when every show matches and no hide does", () => {
   const { pass } = run(show("origin", "is", "ttx shell"), show("tag", "is", "release"), hide("label", "contains", "scratch"));
   assert.equal(pass(shell), true, "matches both shows and no hide");

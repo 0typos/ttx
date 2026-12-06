@@ -978,7 +978,7 @@ function rowMenu(anchor, items) {
 // ttx stores them (docs/dashboard-backend-deferred.md). The rules themselves are in filters.js.
 const profileKey = "ttx-profiles";
 const filterKey = "ttx-filters";
-const plain = ({ hide, field, op, value }) => ({ hide: Boolean(hide), field: String(field), op: String(op), value: String(value) });
+const plain = ({ or, hide, field, op, value }) => or === true ? { or } : { hide: Boolean(hide), field: String(field), op: String(op), value: String(value) });
 // What was read from storage or a file is taken for what it should be, or left out.
 const cleanConditions = read => (Array.isArray(read) ? read : []).filter(cond => cond && typeof cond === "object").map(plain);
 const cleanProfiles = read => (Array.isArray(read) ? read : [])
@@ -1035,7 +1035,7 @@ function filterPanel({ key, host, fields, changed }) {
     return result;
   };
   let noted = "";
-  const words = cond => `${cond.hide ? "Hide" : "Show"} ${cond.field} ${cond.op} ${cond.op === "matches" ? `/${cond.value}/` : cond.value}`;
+  const words = cond => cond.or ? "or" : `${cond.hide ? "Hide" : "Show"} ${cond.field} ${cond.op} ${cond.op === "matches" ? `/${cond.value}/` : cond.value}`;
 
   const profileCount = el("span");
   const profileList = el("ul", { className: "profile-list" });
@@ -1051,8 +1051,8 @@ function filterPanel({ key, host, fields, changed }) {
   const droppedList = el("ul", { className: "dropped-list" });
   const droppedFold = el("details", { className: "fold", open: true }, el("summary", {}, "Not applied ", droppedCount), droppedList);
 
-  const mode = el("select", {}, el("option", { value: "show", textContent: "Show only" }), el("option", { value: "hide", textContent: "Hide" }), el("option", { value: "profile", textContent: "Add profile" }));
-  mode.setAttribute("aria-label", "Show only, hide, or add a saved profile");
+  const mode = el("select", {}, el("option", { value: "show", textContent: "Show only" }), el("option", { value: "hide", textContent: "Hide" }), el("option", { value: "or", textContent: "Or: start an alternative" }), el("option", { value: "profile", textContent: "Add profile" }));
+  mode.setAttribute("aria-label", "Show only, hide, start an alternative, or add a saved profile");
   const field = el("select");
   const op = el("select");
   op.setAttribute("aria-label", "How the value is compared");
@@ -1076,8 +1076,10 @@ function filterPanel({ key, host, fields, changed }) {
     const type = fields[field.value]?.type;
     options(op, adding || !type ? [] : Filters.OPS[type], op.value);
     value.placeholder = hints[type] ?? "";
-    for (const part of [mode, field]) part.hidden = filterMode !== "builder";
-    for (const part of [op, value]) part.hidden = filterMode !== "builder" || adding;
+    const or = mode.value === "or";
+    mode.hidden = filterMode !== "builder";
+    field.hidden = filterMode !== "builder" || or;
+    for (const part of [op, value]) part.hidden = filterMode !== "builder" || adding || or;
     line.hidden = filterMode === "builder";
     byBuilder.setAttribute("aria-pressed", String(filterMode === "builder"));
     byLine.setAttribute("aria-pressed", String(filterMode !== "builder"));
@@ -1110,6 +1112,10 @@ function filterPanel({ key, host, fields, changed }) {
     if (filterMode === "builder") {
       const profile = mode.value === "profile" ? profiles.find(other => other.name === field.value) : null;
       if (profile) return set([...list, ...copies(profile)]);
+      if (mode.value === "or") {
+        mode.value = "show";
+        return set([...list, { or: true, from: "builder" }]);
+      }
       if (mode.value === "profile" || !value.value.trim()) return;
       set([...list, { hide: mode.value === "hide", field: field.value, op: op.value, value: value.value.trim(), from: "builder" }]);
       value.value = "";
@@ -1138,9 +1144,11 @@ function filterPanel({ key, host, fields, changed }) {
   save.onsubmit = event => {
     event.preventDefault();
     const called = name.value.trim();
-    const kept = current().kept.map(({ cond }) => plain(cond));
+    const { kept: held, alternatives } = current();
+    // With its alternatives where it has more than one, else an `or` would stand for nothing.
+    const kept = list.filter(cond => alternatives > 1 && cond.or || held.some(row => row.cond === cond)).map(plain);
     if (!called) return void (status.textContent = "Give the profile a name.");
-    if (!kept.length) return void (status.textContent = "Nothing is in effect to save.");
+    if (!held.length) return void (status.textContent = "Nothing is in effect to save.");
     if (profiles.some(profile => profile.name === called) && !confirm(`Replace the profile “${called}”?`)) return;
     profiles = [...profiles.filter(profile => profile.name !== called), { name: called, conditions: kept }];
     name.value = "";
@@ -1180,7 +1188,8 @@ function filterPanel({ key, host, fields, changed }) {
       return el("li", {}, el("span", {}, profile.name, el("span", { className: "meta", textContent: ` · ${count(profile.conditions.length, "condition")}` })), adding, more);
     }));
     const lost = new Map(dropped.map(drop => [drop.at, drop]));
-    counted.textContent = list.length ? `· ${kept.length} in effect${noted ? ` · ${noted}` : ""}` : "";
+    const { alternatives } = current();
+    counted.textContent = list.length ? `· ${kept.length} in effect${alternatives > 1 ? ` in ${alternatives} alternatives` : ""}${noted ? ` · ${noted}` : ""}` : "";
     warned.textContent = dropped.length ? `· ${dropped.length} not applied` : "";
     rows.hidden = save.hidden = !list.length;
     rows.replaceChildren(el("div", { className: "head" }, ...["#", "Does", "Field", "Is", "Value", "From", ""].map(text => el("span", { textContent: text }))),
@@ -1191,6 +1200,7 @@ function filterPanel({ key, host, fields, changed }) {
           (rows.querySelectorAll("button")[Math.min(at, list.length - 1)] ?? (filterMode === "builder" ? value : line)).focus();
         });
         remove.setAttribute("aria-label", `Remove condition ${at + 1}: ${words(cond)}`);
+        if (cond.or) return el("div", { className: "or" }, el("span", { textContent: at + 1 }), el("span", { textContent: "or" }), el("span", { className: "from", textContent: "any of what is above, or all of what follows" }), remove);
         const does = el("span", { textContent: cond.hide ? "Hide" : "Show" });
         does.dataset.does = cond.hide ? "hide" : "show";
         return el("div", { className: drop ? "off" : "" }, el("span", { textContent: at + 1 }), does, el("span", { textContent: cond.field }), el("span", { textContent: cond.op }),
@@ -1209,9 +1219,11 @@ function filterPanel({ key, host, fields, changed }) {
     pass: (item, applies) => current().pass(item, applies),
     active: () => current().kept.length,
     conditions: () => current().kept.map(({ cond }) => cond),
+    // More than one: no single condition narrows the whole list, so none can be asked of the server alone.
+    alternatives: () => current().alternatives,
     // The first and last moment the conditions in effect allow a time field, or nothing where none pins it.
     span(name) {
-      const cond = current().kept.findLast(({ cond }) => cond.field === name && !cond.hide)?.cond;
+      const cond = current().alternatives > 1 ? null : current().kept.findLast(({ cond }) => cond.field === name && !cond.hide)?.cond;
       return cond ? Filters.range(cond.op, cond.value, Date.now()) : null;
     },
     // What the place says of its own count, shown beside how many conditions are in effect.
@@ -2433,7 +2445,8 @@ function searchNarrow() {
   // can only bring back more than wanted; "terminals" has no kind that is sure to hold them all.
   const kinds = { "ttx shell": "shells", "no terminal": "pipes", "ttx exec": "pipes" };
   const sane = n => Number.isFinite(n) && n >= 0 && n < 1e15;
-  const conditions = searchFilters?.conditions() ?? [];
+  // With alternatives, what one condition leaves out another may let in: the page checks them all.
+  const conditions = searchFilters?.alternatives() > 1 ? [] : searchFilters?.conditions() ?? [];
   for (const cond of conditions) {
     const text = cond.value.trim();
     const took = cond.field === "took" && cond.op === "over" ? Math.floor(Filters.span(text)) : NaN;

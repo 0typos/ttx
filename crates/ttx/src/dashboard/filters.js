@@ -10,6 +10,8 @@
 //   - where an item has one value for a field, a later "show" that pins it (is, within,
 //     between) replaces an earlier one, since both could never hold;
 //   - anything else adds up: every "show" must match and no "hide" may.
+// An entry { or: true } starts an alternative: the conditions between two of them hold
+// together as above, each alternative on its own, and an item passes if any alternative does.
 // What loses, and what could not be read at all, is reported with the reason.
 //
 // A place that filters describes its fields as { name: { type, get, many, loose, missing } }:
@@ -94,10 +96,12 @@ const Filters = (() => {
   // `pass` says whether an item gets through what is kept; given `applies`, only through the
   // conditions it accepts, for an item that something else has already answered the rest for.
   function resolve(conditions, fields, now = Date.now()) {
-    const kept = [];
+    const sets = [[]];
     const dropped = [];
     conditions.forEach((cond, index) => {
       const at = index + 1;
+      if (cond.or) return void sets.push([]);
+      const kept = sets.at(-1);
       const field = Object.hasOwn(fields, cond.field) ? fields[cond.field] : null;
       const unread = reason => dropped.push({ at, cond, reason: `Not interpreted: ${reason}.`, by: null });
       if (!field) return unread(`there is no "${cond.field}" to filter by here`);
@@ -117,20 +121,25 @@ const Filters = (() => {
       kept.push({ at, cond, test });
     });
     dropped.sort((a, b) => a.at - b.at);
-    const pass = (item, applies = () => true) => kept.every(({ cond, test }) => !applies(cond) || test(item) !== Boolean(cond.hide));
-    return { kept, dropped, pass };
+    // An alternative with nothing in effect is no alternative: it would let everything through.
+    const held = sets.filter(set => set.length);
+    const pass = (item, applies = () => true) => !held.length
+      || held.some(set => set.every(({ cond, test }) => !applies(cond) || test(item) !== Boolean(cond.hide)));
+    return { kept: held.flat(), dropped, pass, alternatives: held.length };
   }
 
   // A typed line: `field:value` words, a leading `-` to hide. `/…/` matches, `"…"` holds spaces,
   // `>n` and `<n` are over and under, `a..b` is a range, `=` and `~` force "is" and "contains".
   // `profile:name` asks for a saved profile by name, and is handed back as { profile } in its
-  // place among the conditions, since order decides what wins. What is not such a word is `stray`.
+  // place among the conditions, since order decides what wins. The word `or` starts an alternative.
+// What is not such a word is `stray`.
   // Only a single `/…/` is an expression, so a path such as /usr/bin is read as the text it is.
   const WORD = /(-?)([A-Za-z_]+):([=~<>]?)(?:"([^"]*)"|\/((?:\\.|[^/\\])+)\/(?=\s|$)|(\S+))|(\S+)/g;
   function parse(line, fields) {
     const out = { conditions: [], stray: [] };
     for (const [, minus, name, mark, quoted, pattern, bare, other] of line.matchAll(WORD)) {
-      if (other !== undefined) out.stray.push(other);
+      if (other?.toLowerCase() === "or") out.conditions.push({ or: true });
+      else if (other !== undefined) out.stray.push(other);
       else if (name === "profile" && !minus) out.conditions.push({ profile: quoted ?? bare ?? pattern });
       else out.conditions.push({ hide: minus === "-", field: name, ...typed(Object.hasOwn(fields, name) ? fields[name] : null, mark, quoted ?? bare, pattern) });
     }
@@ -148,7 +157,8 @@ const Filters = (() => {
 
   // A condition as it would be typed: what `parse` reads back as the same condition.
   // shortcut: a value holding a double quote cannot be typed, add an escape when one is wanted.
-  function format({ hide, field, op, value }, fields) {
+  function format({ or, hide, field, op, value }, fields) {
+    if (or) return "or";
     const known = Object.hasOwn(fields, field) ? fields[field] : null;
     const text = !value || /^[=~<>/]|\s/.test(value) ? `"${value}"` : value;
     const usual = (known?.type ?? "text") !== "text" || op === (known?.loose ? "contains" : "is");

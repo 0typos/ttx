@@ -480,6 +480,9 @@ details.fold details.fold { margin-inline-start: .9rem; }
 .cond-rows [data-does=show] { color: var(--cyan); }
 .cond-rows [data-does=hide] { color: var(--magenta); }
 .cond-rows .from { color: var(--muted); }
+.cond-rows > .or { border-block: 1px solid var(--stroke); }
+.cond-rows > .or > :nth-child(2) { font-weight: 700; text-transform: uppercase; color: var(--yellow); }
+.cond-rows > .or > .from { grid-column: 3 / 7; }
 /* A condition that lost to a later one, or could not be read, stays in its place, struck through. */
 .cond-rows > .off > :nth-child(n+2):nth-child(-n+5) { text-decoration: line-through; color: var(--muted); }
 .cond-rows > .off > .from { color: var(--yellow); }

@@ -1099,6 +1099,14 @@ has one origin, but may have many tags). What lost, and what could not be
 read, stays in its row struck through and is listed with the reason under
 **Not applied**.
 
+Conditions hold together (and). To have either of two sets hold, add an **Or**
+between them: the builder's **Or: start an alternative**, or the word `or` on
+the typed line (`exit:1 directory:/src or took:>5m`). Each alternative is read
+on its own by the rules above, and what passes any of them is listed. With
+more than one alternative the page checks every condition itself on what it
+has loaded: none is sent to the server, so **Load older** is what reaches
+further back.
+
 **Save as profile** at the foot of Filters keeps the conditions in effect
 under a name, and nothing else: a profile does not depend on the profiles it
 was built from. **Add** beside a profile, the builder's **Add profile**, or
