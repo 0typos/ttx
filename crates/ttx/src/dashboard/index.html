@@ -19,6 +19,7 @@
       <a href="#history" id="history-link">Search commands</a>
       <a href="#storage">Storage <span id="notice-count" class="badge" hidden><b></b><span class="visually-hidden"> capture notices</span></span></a>
       <a href="#access">Access</a>
+      <a href="#config">Configuration</a>
     </nav>
     <div class="account">
       <span id="connection" class="connection" role="status" data-state="locked">Locked</span>
@@ -454,6 +455,20 @@
         <ul id="capture-rules" class="capture-rules"></ul>
       </details>
     </section>
+    <section class="view" id="config" aria-labelledby="config-title" hidden>
+      <div class="page-heading"><h1 id="config-title" tabindex="-1">Configuration</h1><p>What the daemon starts with: its built-in defaults, then <code>/etc/ttx/ttxd.toml</code>, then its flags, then what is saved in the store. It reads them only when it starts, so a change takes effect at the next restart. Four settings can be changed here, and are saved in the store. The rest name programs root runs and directories root writes, and are changed in the file on the host.</p></div>
+      <p id="config-error" class="error" role="alert" hidden></p>
+      <form id="config-form">
+        <div id="config-rows" class="rows"></div>
+        <p id="config-scope" class="meta" hidden>This sign-in can read the configuration. Changing it, and restarting the daemon, needs a sign-in that may manage.</p>
+        <p id="config-pending" class="meta"></p>
+        <div class="toolbar">
+          <button id="config-save" type="submit" disabled>Save for the next start</button>
+          <button id="config-restart" class="danger" type="button" disabled>Restart the daemon…</button>
+        </div>
+        <p id="config-status" class="meta" role="status"></p>
+      </form>
+    </section>
     <template id="output-template">
       <div class="command-body">
         <details class="command-facts">
@@ -507,6 +522,26 @@
     <input id="clear-confirm" type="text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="toolbar">
       <button id="clear-go" class="danger" type="submit" value="go" disabled></button>
+      <button class="secondary" type="submit" value="cancel" formnovalidate>Cancel</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="config-dialog" aria-labelledby="config-ask">
+  <h2 id="config-ask">Restart the daemon?</h2>
+  <div class="clear-lists">
+    <section><h3>Changes it starts with</h3><ul id="config-changes"></ul></section>
+    <section><h3>What happens</h3><ul>
+      <li>Nothing is captured for about two seconds.</li>
+      <li>Terminals still open are recorded again from then on.</li>
+      <li>No session is deleted. A lower <code>retention.output_cap</code> expires each user's oldest kept command output past the new cap, soon after the start.</li>
+      <li>A configuration that does not read is refused, and the daemon is left running.</li>
+    </ul></section>
+  </div>
+  <form id="config-confirm-form" method="dialog">
+    <label for="config-confirm">Type <code>restart</code> to go ahead</label>
+    <input id="config-confirm" type="text" maxlength="7" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="toolbar">
+      <button id="config-go" class="danger" type="submit" value="go" disabled>Restart the daemon</button>
       <button class="secondary" type="submit" value="cancel" formnovalidate>Cancel</button>
     </div>
   </form>

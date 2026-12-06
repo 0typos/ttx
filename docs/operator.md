@@ -427,6 +427,22 @@ value.
 | `--relay-commands A,B` | `relay_commands = ["a", "b"]` | Built-in remote-client list | Commands considered possible relays to another terminal |
 | `--interactive-programs A,B` | `interactive_programs = ["a", "b"]` | Built-in list of emulators, multiplexers and sshd | Programs someone sits at: a terminal held in the end by one is listed as interactive. Names as the kernel has them (15 bytes); the list given replaces the built-in one, and what is already recorded is judged by it after a restart |
 
+The dashboard's **Configuration** page lists every setting as the daemon would start with
+it now, where each came from (default, file, flag, or saved in store), what it is for, and
+what the daemon is running with where that differs. A sign-in that may manage can change
+four of them there: `relay_commands`, `interactive_programs`, `retention.output_cap` and
+`retention.output_max`. They are saved in the store (`start-config.toml` in the data
+directory, kept through a reset) and, like the level and the retention limits saved there,
+win over the file and the flags at a start; **Unset** leaves a key to the file and the
+flags again. No setting that names a program root runs or a directory root writes can be
+set from the page: those are the file's. Nothing takes effect before a restart, and
+**Restart the daemon**, once `restart` is typed, stops the daemon as on a signal and starts
+it again in place by the same flags (about two seconds without capture). A configuration
+that would not read is refused before anything is saved or stopped, and the daemon is left
+running. That settings were saved and a restart asked is in the daemon's journal, as root's:
+which sign-in asked is not recorded. A lower `retention.output_cap` expires each user's oldest
+kept command output past it at the first retention pass after the restart.
+
 Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes; in the file,
 a size or age is a string (`"20G"`, `"30d"`) or a whole number of bytes or
 seconds. `--output-max` and `--output-cap` (below) are `retention.output_max`

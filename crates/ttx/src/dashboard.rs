@@ -563,6 +563,7 @@ fn router(state: Arc<Dashboard>) -> Router {
         .route("/api/delete", post(delete))
         .route("/api/prune", post(prune))
         .route("/api/reset", post(reset))
+        .route("/api/config", get(config).post(apply_config))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -1863,6 +1864,86 @@ async fn delete(
         )
     })??;
     Ok(Json(json!({ "removed": reply.into_inner().removed })))
+}
+
+/// The daemon's configuration as it would start with now, beside what it runs with.
+async fn config() -> Reply {
+    dashboard_call(async {
+        let reply = crate::client::connect()
+            .await?
+            .get_config(ttx_api::v1::GetConfigRequest {})
+            .await?
+            .into_inner();
+        let rows: Vec<Value> = reply
+            .rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "key": row.key, "value": row.value, "source": row.source, "doc": row.doc,
+                    "settable": row.settable, "running": row.running,
+                })
+            })
+            .collect();
+        Ok(json!({ "rows": rows, "error": reply.error }))
+    })
+    .await
+}
+
+/// Save the settings the page may set, for a managing sign-in, and with `restart` (and the
+/// word typed) start the daemon again by them. `set` is an object of key to a line of text,
+/// or null to leave the key to the file and the flags.
+async fn apply_config(Json(form): Json<Value>) -> Reply {
+    let restart = form["restart"].as_bool() == Some(true);
+    if restart && form["confirm"].as_str() != Some("restart") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "type `restart` to confirm".to_owned(),
+        ));
+    }
+    let set = form["set"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| match value {
+            Value::Null => Some(ttx_api::v1::ConfigSet {
+                key: key.clone(),
+                value: None,
+            }),
+            Value::String(text) if text.len() <= 4096 => Some(ttx_api::v1::ConfigSet {
+                key: key.clone(),
+                value: Some(text.clone()),
+            }),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "a setting is a line of text, or null".to_owned(),
+            )
+        })?;
+    let request = ttx_api::v1::ApplyConfigRequest { set, restart };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        crate::client::connect()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+            .apply_config(request)
+            .await
+            .map_err(|e| match e.code() {
+                tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => {
+                    (StatusCode::BAD_REQUEST, e.message().to_owned())
+                }
+                _ => (StatusCode::BAD_GATEWAY, e.message().to_owned()),
+            })
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "ttxd has not answered: refresh to see what it runs with".to_owned(),
+        )
+    })??;
+    Ok(Json(json!({ "restart": restart })))
 }
 
 /// Reset the daemon's store, once `reset the store` is typed: everything recorded goes and

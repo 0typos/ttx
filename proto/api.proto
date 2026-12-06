@@ -59,6 +59,13 @@ service Ttxd {
   // The daemon stops as on a signal and starts itself again, emptying the store before it
   // opens it: nothing is captured meanwhile, and the answer is sent as it stops. Root alone.
   rpc ResetStore(ResetStoreRequest) returns (ResetStoreReply);
+  // The settings the daemon would start with now, each with where it came from, beside
+  // what it is running with. Root alone: they name paths.
+  rpc GetConfig(GetConfigRequest) returns (GetConfigReply);
+  // Save settings in the store for the next start (only those marked settable: no path),
+  // and with `restart` stop as on a signal and start again by them. Nothing is saved or
+  // stopped where the configuration would not then read. Root alone.
+  rpc ApplyConfig(ApplyConfigRequest) returns (ApplyConfigReply);
   // Mute a launcher (decision 33): what it starts without a terminal, and what that starts,
   // is not recorded. A process by its owner's own hand, as a deletion is, or root; a
   // program by root alone. With `delete`, what its runs hold goes too.
@@ -1040,6 +1047,41 @@ message ResetStoreRequest {
 }
 
 message ResetStoreReply {}
+
+message GetConfigRequest {}
+
+message ConfigRow {
+  // The key as ttxd.toml has it: `retention.output_cap`.
+  string key = 1;
+  // As a line of text: a list's names joined by commas, a size with its unit.
+  string value = 2;
+  // default, file, flag or saved in store.
+  string source = 3;
+  string doc = 4;
+  // Whether ApplyConfig takes it.
+  bool settable = 5;
+  // What the daemon runs with now; it differs from `value` until a restart.
+  string running = 6;
+}
+
+message GetConfigReply {
+  repeated ConfigRow rows = 1;
+  // Why the configuration does not read as it is now, when it does not: a restart is refused.
+  string error = 2;
+}
+
+message ConfigSet {
+  string key = 1;
+  // Absent: leave the key to the file and the flags again.
+  optional string value = 2;
+}
+
+message ApplyConfigRequest {
+  repeated ConfigSet set = 1;
+  bool restart = 2;
+}
+
+message ApplyConfigReply {}
 
 message DeleteRecordingReply {
   // Every recording id removed: the owned one first.

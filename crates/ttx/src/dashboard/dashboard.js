@@ -632,6 +632,93 @@ function rowTable(host, columns, heads, rows, none) {
     : [Object.assign(document.createElement("p"), { className: "meta", textContent: none })]));
 }
 
+// The daemon's configuration as it would start with now, each setting beside where it came
+// from. Those the page may set are fields for a sign-in that may manage; what the daemon is
+// running with is said where it differs, since nothing takes effect before a restart.
+let configRows = [];
+async function loadConfig() {
+  try {
+    const { rows, error } = await api("/api/config");
+    configRows = rows;
+    byId("config-error").hidden = !error;
+    label("config-error", error ? `The configuration does not read as it is now, so the daemon would not start by it and a restart is refused: ${error}` : "");
+    showConfig();
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    byId("config-error").hidden = false;
+    label("config-error", error.message);
+  }
+}
+// What the fields hold that the daemon would not start with yet.
+const configEdits = () => Object.fromEntries([...byId("config-rows").querySelectorAll("input[data-key]")]
+  .filter(field => field.value.trim() !== configRows.find(row => row.key === field.dataset.key)?.value)
+  .map(field => [field.dataset.key, field.value.trim()]));
+function showConfig() {
+  const span = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
+  rowTable(byId("config-rows"), "minmax(9rem, 1fr) minmax(0, 1.7fr) 7.5rem minmax(0, 2fr)", ["Setting", "At the next start", "From", "What it is for"],
+    configRows.map(row => {
+      const value = document.createElement("span");
+      if (row.settable && manageRetention) {
+        const field = Object.assign(document.createElement("input"), { type: "text", value: row.value, maxLength: 4096, spellcheck: false, autocomplete: "off" });
+        field.dataset.key = row.key;
+        field.setAttribute("aria-label", row.key);
+        value.append(field);
+        if (row.source === "saved in store") {
+          const unset = button("Unset", () => saveConfig({ [row.key]: null }));
+          unset.title = "Leave this to the file and the flags again";
+          value.append(" ", unset);
+        }
+      } else {
+        value.textContent = row.value || "(none)";
+      }
+      if (row.running !== row.value) value.append(span("meta pending", `Running with: ${row.running || "(none)"}. Changes at the next restart.`));
+      return { cells: [row.key, value, row.source, row.doc] };
+    }), "The daemon did not say what it is configured with.");
+  const waiting = configRows.filter(row => row.running !== row.value).length;
+  label("config-pending", waiting ? `${count(waiting, "setting")} saved ${waiting === 1 ? "differs" : "differ"} from what the daemon is running with. Restart it to apply.` : "The daemon is running with what is shown.");
+  byId("config-scope").hidden = manageRetention;
+  byId("config-save").disabled = true;
+  byId("config-restart").disabled = !manageRetention || !byId("config-error").hidden;
+}
+async function saveConfig(set, restart = false) {
+  label("config-status", restart ? "Restarting…" : "Saving…");
+  try {
+    await api("/api/config", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ set, restart, confirm: restart ? "restart" : undefined }) });
+    label("config-status", restart ? "The daemon is restarting. This page reads its configuration again in a few seconds." : "Saved for the next start. Restart the daemon to apply it.");
+    // A restarting daemon answers again within seconds.
+    if (restart) for (const wait of [4000, 10000]) setTimeout(loadConfig, wait);
+    else await loadConfig();
+  } catch (error) {
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("config-status", error.message);
+  }
+}
+byId("config-rows").addEventListener("input", () => { byId("config-save").disabled = !Object.keys(configEdits()).length; });
+byId("config-form").addEventListener("submit", event => {
+  event.preventDefault();
+  saveConfig(configEdits());
+});
+// What the fields held when the restart was asked: what the box listed is what is saved.
+let configAsked = {};
+byId("config-restart").addEventListener("click", () => {
+  const edits = configAsked = configEdits();
+  const lines = [
+    ...Object.entries(edits).map(([key, value]) => `${key}: ${value || "(none)"} (not saved yet: saved first)`),
+    ...configRows.filter(row => row.running !== row.value && !(row.key in edits)).map(row => `${row.key}: ${row.running || "(none)"} becomes ${row.value || "(none)"}`),
+  ];
+  byId("config-changes").replaceChildren(...(lines.length ? lines : ["None: it starts with what it is running with now."])
+    .map(line => Object.assign(document.createElement("li"), { textContent: line })));
+  byId("config-confirm").value = "";
+  byId("config-go").disabled = true;
+  byId("config-dialog").returnValue = "";
+  byId("config-dialog").showModal();
+});
+byId("config-confirm").addEventListener("input", event => { byId("config-go").disabled = event.target.value.trim() !== "restart"; });
+byId("config-dialog").addEventListener("close", event => {
+  if (event.target.returnValue === "go" && byId("config-confirm").value.trim() === "restart") saveConfig(configAsked, true);
+});
+
 async function loadAccess() {
   if (!accessData) label("access-status", "Loading…");
   try {
@@ -3005,9 +3092,10 @@ async function refreshOutputs(force) {
 
 function showView(focus = false) {
   const requested = location.hash.slice(1);
-  const view = ["history", "storage", "access"].includes(requested) ? requested : "session-list";
-  for (const id of ["session-list", "history", "storage", "access"]) byId(id).hidden = id !== view;
+  const view = ["history", "storage", "access", "config"].includes(requested) ? requested : "session-list";
+  for (const id of ["session-list", "history", "storage", "access", "config"]) byId(id).hidden = id !== view;
   if (view === "access" && key) loadAccess();
+  if (view === "config" && key) loadConfig();
   // The search page's filters are asked of the daemon when the page is come to, not before.
   if (view === "history" && key && !historyPage && searchFilters?.active()) searchHistory(byId("search-query").value.trim());
   // The session cabinet belongs to the sessions it opens: every other page has the window to itself.

@@ -9,6 +9,9 @@ mod addr_map;
 #[path = "../bell.rs"]
 mod bell;
 #[allow(dead_code)]
+#[path = "../config.rs"]
+mod config;
+#[allow(dead_code)]
 #[path = "../delete.rs"]
 mod delete;
 #[allow(dead_code)]

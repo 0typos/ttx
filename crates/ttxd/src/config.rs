@@ -1,7 +1,8 @@
 //! ttxd's settings: built-in defaults, then the configuration file (`/etc/ttx/ttxd.toml`, or
 //! `--config`), then flags. What root saves in the store (`ttx capture level`, the dashboard's
-//! retention limits) wins over all three when the daemon starts; `--print-config` shows each
-//! value with where it came from.
+//! retention limits, and the four settings its Configuration page may set, in
+//! `start-config.toml`) wins over all three when the daemon starts; `--print-config` shows
+//! each value with where it came from.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -308,8 +309,12 @@ pub struct Options {
     pub view: bool,
     /// The configuration file read, if one was.
     file: Option<PathBuf>,
-    /// Each file key's source, before what the store saved.
+    /// Each file key's source, before the level and limits the store saved; the settings
+    /// saved in [`SAVED_FILE`] are marked here.
     sources: Vec<(&'static str, Source)>,
+    /// What to tell whoever starts the daemon: said once at a start, not each time the
+    /// running daemon reads its configuration again.
+    pub notes: Vec<String>,
 }
 
 impl Options {
@@ -324,7 +329,95 @@ impl Options {
         {
             *word = "--help".into();
         }
-        Options::new(Cli::parse_from(args), Path::new(DEFAULT_FILE), root)
+        let mut options = Options::new(Cli::parse_from(args), Path::new(DEFAULT_FILE), root)?;
+        // What was set from the dashboard is the store's, and wins as its other settings do.
+        // One that cannot be read is told and left out: the daemon starts by the rest.
+        if let Err(e) = options.apply_saved() {
+            options.notes.push(format!(
+                "settings saved in {} are not used: {e:#}",
+                options.data_dir.join(SAVED_FILE).display()
+            ));
+        }
+        Ok(options)
+    }
+
+    /// Whether a start would get past what it reads before it stops anything: the limits,
+    /// with any the store saved. Asked before the daemon is stopped to start again.
+    pub fn check_start(&self) -> anyhow::Result<()> {
+        let mut policy = self.retention;
+        retention_policy::load(&self.data_dir, &mut policy)
+            .context("read saved retention policy")?;
+        policy
+            .check()
+            .map_err(anyhow::Error::msg)
+            .context("retention limits, from the configuration, flags and any saved policy")
+    }
+
+    /// Take the settings saved in the store ([`SAVED_FILE`]) over the file's and the flags'.
+    fn apply_saved(&mut self) -> anyhow::Result<()> {
+        let text = match fs::read_to_string(self.data_dir.join(SAVED_FILE)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let saved = saved_file(&text)?;
+        let mut took = |key: &'static str| {
+            for (held, source) in &mut self.sources {
+                if *held == key {
+                    *source = Source::Saved;
+                }
+            }
+        };
+        if let Some(list) = saved.relay_commands {
+            self.relay_commands = list;
+            took("relay_commands");
+        }
+        if let Some(list) = saved.interactive_programs {
+            self.interactive_programs = list;
+            took("interactive_programs");
+        }
+        if let Some(cap) = saved.retention.output_cap {
+            self.output_cap = cap;
+            took("retention.output_cap");
+        }
+        if let Some(max) = saved.retention.output_max {
+            self.output_max = max;
+            took("retention.output_max");
+        }
+        Ok(())
+    }
+
+    /// Each setting the daemon would start with now: its key, its value as a line of text (a
+    /// list joined by commas), where that came from, and what it is for.
+    pub fn listing(&self) -> Vec<Listed> {
+        let capture = settings::Settings::saved(&self.data_dir).ok().flatten();
+        let mut policy = self.retention;
+        let saved = retention_policy::load(&self.data_dir, &mut policy)
+            .unwrap_or(retention_policy::Saved::Nothing);
+        self.rows(&policy, capture, &saved)
+            .into_iter()
+            .map(|row| {
+                let value = match row.value {
+                    toml::Value::Array(list) => list
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    toml::Value::String(text) => text,
+                    other => other.to_string(),
+                };
+                let doc = SETTINGS
+                    .iter()
+                    .find(|setting| setting.key == row.key)
+                    .map_or("", |setting| setting.doc);
+                Listed {
+                    key: row.key.to_owned(),
+                    value,
+                    source: row.note,
+                    doc: doc.to_owned(),
+                }
+            })
+            .collect()
     }
 
     /// Options from `cli` and the file it names, else `default_file` if that exists. `strict`
@@ -380,10 +473,12 @@ impl Options {
             })?)),
             (None, None) => None,
         };
+        let mut notes = Vec::new();
         if cli.record_commands {
-            eprintln!(
-                "ttxd: --record-commands and --record-command-output mean --level pipes, which \
-                 keeps commands' output too"
+            notes.push(
+                "--record-commands and --record-command-output mean --level pipes, which keeps \
+                 commands' output too"
+                    .to_owned(),
             );
         }
 
@@ -489,6 +584,7 @@ impl Options {
             view: cli.view,
             file: path,
             sources: std::mem::take(s),
+            notes,
         })
     }
 
@@ -499,6 +595,127 @@ impl Options {
             .find(|(k, _)| *k == key)
             .map_or(Source::Default, |&(_, source)| source)
     }
+}
+
+/// The settings the dashboard may set, kept in the store beside what else root saves there
+/// (the level, the retention limits) and winning over the file and the flags at a start. No
+/// path is among them: what names a program root runs or a directory root writes is the
+/// file's alone (P79).
+pub const SAVED_FILE: &str = "start-config.toml";
+pub const SETTABLE: [&str; 4] = [
+    "relay_commands",
+    "interactive_programs",
+    "retention.output_cap",
+    "retention.output_max",
+];
+
+/// One setting as it is listed: its key, its value as a line of text, where that came
+/// from, and what it is for.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub key: String,
+    pub value: String,
+    pub source: String,
+    pub doc: String,
+}
+
+/// What this process started with, as [`Options::listing`] had it then.
+static RUNNING: std::sync::OnceLock<Vec<Listed>> = std::sync::OnceLock::new();
+
+/// Note what the daemon starts with, once.
+pub fn started(options: &Options) {
+    let _ = RUNNING.set(options.listing());
+}
+
+/// What the daemon started with; nothing where it was not noted.
+pub fn running() -> Vec<Listed> {
+    RUNNING.get().cloned().unwrap_or_default()
+}
+
+/// The saved settings in `text`, which may hold only [`SETTABLE`] keys.
+fn saved_file(text: &str) -> anyhow::Result<File> {
+    let table: toml::Table = toml::from_str(text)?;
+    for (key, value) in &table {
+        let keys: Vec<String> = match value {
+            toml::Value::Table(inner) => inner.keys().map(|k| format!("{key}.{k}")).collect(),
+            _ => vec![key.clone()],
+        };
+        if let Some(other) = keys.iter().find(|key| !SETTABLE.contains(&key.as_str())) {
+            anyhow::bail!("{other} is not a setting saved in the store");
+        }
+    }
+    let file: File = toml::from_str(text)?;
+    if file.retention.output_max.is_some_and(|max| max < 2) {
+        anyhow::bail!("retention.output_max: expected a size of at least 2 bytes");
+    }
+    Ok(file)
+}
+
+/// Save settings in the store at `data` for the next start: each of `set` is a [`SETTABLE`]
+/// key and its value as a line of text (a list's names joined by commas, a size as the file
+/// takes one), or `None` to leave it to the file and the flags again. All are checked before
+/// any is kept, and the file is replaced whole.
+pub fn save(data: &Path, set: &[(String, Option<String>)]) -> anyhow::Result<()> {
+    let path = data.join(SAVED_FILE);
+    let before = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("read the saved settings"),
+    };
+    // What was saved and no longer reads is replaced, not built on.
+    let mut table: toml::Table = before
+        .as_deref()
+        .filter(|text| saved_file(text).is_ok())
+        .and_then(|text| toml::from_str(text).ok())
+        .unwrap_or_default();
+    for (key, value) in set {
+        anyhow::ensure!(
+            SETTABLE.contains(&key.as_str()),
+            "{key} is not set from the dashboard"
+        );
+        let (group, name) = match key.split_once('.') {
+            Some((group, name)) => (Some(group), name),
+            None => (None, key.as_str()),
+        };
+        let into = match group {
+            Some(group) => table
+                .entry(group)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .context("a saved table is not a table")?,
+            None => &mut table,
+        };
+        match value {
+            None => {
+                into.remove(name);
+            }
+            Some(text) if group.is_none() => {
+                let names: Vec<toml::Value> = text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| name.to_owned().into())
+                    .collect();
+                into.insert(name.to_owned(), names.into());
+            }
+            Some(text) => {
+                into.insert(name.to_owned(), text.trim().to_owned().into());
+            }
+        }
+    }
+    table.retain(|_, value| value.as_table().is_none_or(|inner| !inner.is_empty()));
+    let text = toml::to_string(&table).context("write the saved settings")?;
+    saved_file(&text)?;
+    // Whole or not at all: written beside, made durable, then put in place.
+    let beside = data.join(format!("{SAVED_FILE}.new"));
+    let kept = fs::write(&beside, &text)
+        .and_then(|()| fs::File::open(&beside)?.sync_all())
+        .and_then(|()| fs::rename(&beside, &path))
+        .and_then(|()| fs::File::open(data)?.sync_all());
+    if kept.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    kept.context("keep the saved settings")
 }
 
 /// The text of the configuration file at `path`, read from one descriptor. `strict` refuses
@@ -1498,6 +1715,60 @@ mod tests {
                 "{error:#}"
             );
         }
+    }
+
+    #[test]
+    fn what_the_store_saved_wins_and_only_what_the_dashboard_may_set_is_saved() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let set = |key: &str, value: Option<&str>| {
+            save(data.path(), &[(key.to_owned(), value.map(str::to_owned))])
+        };
+        // No path, and nothing that does not read, is kept.
+        assert!(set("indexer.path", Some("/bin/sh")).is_err());
+        assert!(set("data_dir", Some("/tmp")).is_err());
+        assert!(set("retention.output_cap", Some("lots")).is_err());
+        assert!(set("retention.output_max", Some("1")).is_err());
+        assert!(!data.path().join(SAVED_FILE).exists());
+        set("interactive_programs", Some("kitty, tmux: server")).expect("save");
+        set("retention.output_cap", Some("2G")).expect("save");
+        let started = || {
+            let mut options = parse(
+                &["--interactive-programs", "foot"],
+                "relay_commands = [\"ssh\"]",
+            )
+            .expect("parse");
+            options.data_dir = data.path().to_owned();
+            options.apply_saved().map(|()| options)
+        };
+        let options = started().expect("saved settings read");
+        assert_eq!(options.interactive_programs, ["kitty", "tmux: server"]);
+        assert_eq!(options.output_cap, 2 << 30);
+        assert_eq!(options.relay_commands, ["ssh"]);
+        assert_eq!(options.source("interactive_programs"), Source::Saved);
+        assert_eq!(options.source("relay_commands"), Source::File);
+        // Unset, a key is the flag's again.
+        set("interactive_programs", None).expect("unset");
+        assert_eq!(started().expect("read").interactive_programs, ["foot"]);
+        assert!(!data.path().join(format!("{SAVED_FILE}.new")).exists());
+        // A saved file written by hand that names anything else is not used at all: no path
+        // reaches a start from the store, however it is spelt.
+        for other in [
+            "data_dir = \"/elsewhere\"\n",
+            "[indexer]\npath = \"/bin/sh\"\n",
+            "indexer.path = \"/bin/sh\"\n",
+            "indexer = { path = \"/bin/sh\" }\n",
+            "\"retention.output_cap\" = \"2G\"\n",
+            "[[rules]]\nprogram = \"/bin/sh\"\n",
+            "[retention]\nraw_cap = \"1G\"\n",
+            "[retention.pipes]\ncap = \"1G\"\n",
+            "pin_dir = \"/elsewhere\"\n",
+        ] {
+            fs::write(data.path().join(SAVED_FILE), other).expect("write");
+            assert!(started().is_err(), "{other}");
+        }
+        // And saving over it replaces it.
+        set("relay_commands", Some("")).expect("save");
+        assert!(started().expect("read").relay_commands.is_empty());
     }
 
     #[test]

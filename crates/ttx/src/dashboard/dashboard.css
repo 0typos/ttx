@@ -401,6 +401,15 @@ summary { cursor: pointer; }
 button.danger { white-space: nowrap; color: var(--red); background: transparent; border-color: var(--red); font-weight: 700; }
 button.danger:hover:not(:disabled), button.danger:focus-visible { color: var(--base); background: var(--red); }
 button.danger:disabled { opacity: .45; }
+#config-rows input { inline-size: min(100%, 26rem); }
+#config-rows .pending { display: block; color: var(--yellow); }
+#config .toolbar { margin-block: .8rem .3rem; }
+#config-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--red); border-radius: .4rem; }
+#config-dialog::backdrop { background: rgb(0 0 0 / .6); }
+#config-dialog h2 { margin: 0 0 .6rem; }
+#config-dialog h3 { color: var(--muted); }
+#config-confirm-form { display: grid; gap: .5rem; margin-block-start: .6rem; }
+#config-confirm-form input { max-inline-size: 18rem; }
 #clear-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--red); border-radius: .4rem; }
 #clear-dialog::backdrop { background: rgb(0 0 0 / .6); }
 #clear-dialog h2 { margin: 0 0 .5rem; }

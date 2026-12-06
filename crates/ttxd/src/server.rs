@@ -2582,6 +2582,82 @@ impl Ttxd for Service {
         Ok(Response::new(ttx_api::v1::ResetStoreReply {}))
     }
 
+    async fn get_config(
+        &self,
+        request: Request<ttx_api::v1::GetConfigRequest>,
+    ) -> Result<Response<ttx_api::v1::GetConfigReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        require_root(uid, "only root reads the daemon's configuration")?;
+        let running = crate::config::running();
+        let was = |key: &str| {
+            running
+                .iter()
+                .find(|row| row.key == key)
+                .map_or_else(String::new, |row| row.value.clone())
+        };
+        // As a start would read it now: the file, the flags, and what the store saved.
+        let (rows, error) = match crate::config::Options::from_env() {
+            Ok(options) => (options.listing(), String::new()),
+            Err(e) => (running.clone(), format!("{e:#}")),
+        };
+        let rows = rows
+            .into_iter()
+            .map(|row| ttx_api::v1::ConfigRow {
+                running: was(&row.key),
+                settable: crate::config::SETTABLE.contains(&row.key.as_str()),
+                key: row.key,
+                value: row.value,
+                source: row.source,
+                doc: row.doc,
+            })
+            .collect();
+        Ok(Response::new(ttx_api::v1::GetConfigReply { rows, error }))
+    }
+
+    async fn apply_config(
+        &self,
+        request: Request<ttx_api::v1::ApplyConfigRequest>,
+    ) -> Result<Response<ttx_api::v1::ApplyConfigReply>, Status> {
+        let (uid, _) = caller(&request)?;
+        require_root(uid, "only root changes the daemon's configuration")?;
+        let request = request.into_inner();
+        let tracking = self.tracking()?;
+        let data = tracking.deleter.data_dir();
+        let set: Vec<(String, Option<String>)> = request
+            .set
+            .into_iter()
+            .map(|set| (set.key, set.value))
+            .collect();
+        // A daemon that would not start is not stopped: the file may have been changed by
+        // hand since the last start, or the limits saved since. What is saved here is
+        // checked as it is saved, and one that does not read is left out at a start.
+        if request.restart {
+            crate::config::Options::from_env()
+                .and_then(|options| options.check_start())
+                .map_err(|e| {
+                    Status::failed_precondition(format!(
+                        "the daemon would not start by its configuration as it is: {e:#}"
+                    ))
+                })?;
+        }
+        crate::config::save(data, &set).map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
+        let keys: Vec<&str> = set.iter().map(|(key, _)| key.as_str()).collect();
+        eprintln!(
+            "ttxd: configuration saved for the next start ({}){} by uid {uid}",
+            keys.join(", "),
+            if request.restart {
+                ", and a restart asked,"
+            } else {
+                ""
+            }
+        );
+        if request.restart {
+            crate::reset::restart();
+            tracking.bell.ring();
+        }
+        Ok(Response::new(ttx_api::v1::ApplyConfigReply {}))
+    }
+
     async fn list_rules(
         &self,
         request: Request<ttx_api::v1::ListRulesRequest>,

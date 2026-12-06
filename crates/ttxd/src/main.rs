@@ -99,6 +99,10 @@ const RULES_SOONEST: Duration = Duration::from_millis(250);
 
 fn main() -> anyhow::Result<()> {
     let opts = config::Options::from_env()?;
+    for note in &opts.notes {
+        eprintln!("ttxd: {note}");
+    }
+    config::started(&opts);
     if let Some(annotated) = opts.print_only {
         print!("{}", opts.print(annotated));
         return Ok(());
@@ -115,12 +119,12 @@ fn main() -> anyhow::Result<()> {
     if !reset::ASKED.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
         return stopped;
     }
-    // A reset was asked: the daemon starts again as it was started, in this process (a unit
-    // that does not restart what exits would leave nothing capturing). The start finds the
-    // marker and empties the store before it opens anything, so a stop that failed is told
-    // and not waited on: what it could not put away is about to be removed.
+    // A reset or a restart was asked: the daemon starts again as it was started, in this
+    // process (a unit that does not restart what exits would leave nothing capturing). A stop
+    // that failed is told and not waited on: it wrote no clean stop, so the start repairs as
+    // after a crash, and for a reset finds the marker and empties the store first.
     if let Err(e) = stopped {
-        eprintln!("ttxd: stopping for the store's reset: {e:#}");
+        eprintln!("ttxd: stopping to start again: {e:#}");
     }
     use std::os::unix::process::CommandExt;
     let mut args = std::env::args_os();
@@ -134,7 +138,7 @@ fn main() -> anyhow::Result<()> {
         .arg0(name)
         .args(args)
         .exec();
-    Err(failed).context("start again for the store's reset: it is done at the next start")
+    Err(failed).context("start again: a reset that was asked is done at the next start")
 }
 
 /// `--view`: serve the store for reading only, to root, until a signal. No capture, retention,

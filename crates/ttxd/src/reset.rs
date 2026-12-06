@@ -16,6 +16,7 @@ const MARKER: &str = "reset";
 /// no migration. Everything else in the data directory is recorded, or derived from it, or
 /// says where capture left off in it, and goes: a name unknown here goes too.
 const KEPT: &[&str] = &[
+    crate::config::SAVED_FILE,
     "keys.pb",
     "grants.pb",
     "machine-id",
@@ -42,6 +43,12 @@ pub fn ask(data: &Path) -> io::Result<()> {
     }
     ASKED.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+/// Ask this process to stop and start itself again as it was started, with nothing removed:
+/// a start reads the configuration anew.
+pub fn restart() {
+    ASKED.store(true, Ordering::SeqCst);
 }
 
 /// Whether a reset was asked for the store at `data` and has not been finished.
