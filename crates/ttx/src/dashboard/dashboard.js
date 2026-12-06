@@ -2124,7 +2124,10 @@ function renderTape() {
   tapeFilters?.note(tapeFilters.active() ? `${rows.length} of ${count(loaded, "loaded command")}` : "");
   label("terminal-history-status", watched.map(({ page }) => page?.note).find(Boolean)
     ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? ""
-      : loaded ? "No loaded command passes the filters. Load older commands, or change the filters." : "No indexed commands found."));
+      : loaded ? "No loaded command passes the filters. Load older commands, or change the filters."
+        : watched.every(terminal => terminal.recording?.startsWith("runs/")) ? "No indexed commands found."
+        // A terminal no shell prompt was seen in still has all it showed: the replay plays it.
+        : "No commands were recognised in this terminal, so there is nothing to list. Everything it showed is in the replay: press \\ or the arrow at the right edge, then Play from start."));
 }
 
 function updateFollowing() {
