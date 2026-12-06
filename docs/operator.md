@@ -428,9 +428,10 @@ value.
 | `--interactive-programs A,B` | `interactive_programs = ["a", "b"]` | Built-in list of emulators, multiplexers and sshd | Programs someone sits at: a terminal held in the end by one is listed as interactive. Names as the kernel has them (15 bytes); the list given replaces the built-in one, and what is already recorded is judged by it after a restart |
 
 The dashboard's **Configuration** page lists every setting as the daemon would start with
-it now, where each came from (default, file, flag, or saved in store), what it is for, and
-what the daemon is running with where that differs, under the heading of the table the
-file has it in (`[retention.pipes]`, each `[[rules]]`), those it cannot change included. A sign-in that may manage can change
+it now, where each came from (default, file, flag, or saved in store), and what it is for,
+beside what the daemon is running with (the Configured and Current columns), under the
+heading of the table the file has it in (`[retention.pipes]`, each `[[rules]]`), those it
+cannot change included. A sign-in that may manage can change
 four of them there: `relay_commands`, `interactive_programs`, `retention.output_cap` and
 `retention.output_max`. They are saved in the store (`start-config.toml` in the data
 directory, kept through a reset) and, like the level and the retention limits saved there,

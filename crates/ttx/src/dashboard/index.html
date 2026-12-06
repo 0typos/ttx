@@ -456,7 +456,7 @@
       </details>
     </section>
     <section class="view" id="config" aria-labelledby="config-title" hidden>
-      <div class="page-heading"><h1 id="config-title" tabindex="-1">Configuration</h1><p>What the daemon starts with: its built-in defaults, then <code>/etc/ttx/ttxd.toml</code>, then its flags, then what is saved in the store. It reads them only when it starts, so a change takes effect at the next restart. Every setting is listed under the table the file has it in. Four can be changed here, and are saved in the store. The rest are shown as they are and changed in the file on the host: they name programs root runs and directories root writes, or are set on the Storage page.</p></div>
+      <div class="page-heading"><h1 id="config-title" tabindex="-1">Configuration</h1><p>What the daemon starts with: its built-in defaults, then <code>/etc/ttx/ttxd.toml</code>, then its flags, then what is saved in the store. It reads them only when it starts, so a change takes effect at the next restart. Every setting is listed under the table the file has it in: Current is what the daemon is running with, Configured is what it would start with now. Four can be changed here, and are saved in the store. The rest are shown as they are and changed in the file on the host: they name programs root runs and directories root writes, or are set on the Storage page.</p></div>
       <p id="config-error" class="error" role="alert" hidden></p>
       <form id="config-form">
         <div id="config-rows" class="rows"></div>

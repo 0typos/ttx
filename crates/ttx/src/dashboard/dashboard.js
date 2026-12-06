@@ -667,12 +667,12 @@ function configHeading(table) {
 }
 function showConfig() {
   const span = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
-  rowTable(byId("config-rows"), "minmax(9rem, 1fr) minmax(0, 1.7fr) 7.5rem minmax(0, 2fr)", ["Setting", "At the next start", "From", "What it is for"],
+  rowTable(byId("config-rows"), "minmax(8rem, 1fr) minmax(0, 1.2fr) minmax(0, 1.5fr) 7.5rem minmax(0, 2fr)", ["Setting", "Current", "Configured", "From", "What it is for"],
     configRows.flatMap((row, at) => {
       // Rows under the heading of the table the file would have them in.
       const [table, name] = configTable(row.key);
       const heading = at && configTable(configRows[at - 1].key)[0] === table ? [] : [{ cells: [configHeading(table)], className: "group" }];
-      if (row.key === "rules") return [...heading, { cells: ["", "(none)", row.source, row.doc] }];
+      if (row.key === "rules") return [...heading, { cells: ["", "(none)", "(none)", row.source, row.doc] }];
       const value = document.createElement("span");
       if (row.settable && manageRetention) {
         const field = Object.assign(document.createElement("input"), { type: "text", value: row.value, maxLength: 4096, spellcheck: false, autocomplete: "off" });
@@ -687,10 +687,11 @@ function showConfig() {
       } else {
         value.textContent = row.value || "(none)";
       }
-      if (row.running !== row.value) value.append(span("meta pending", `Running with: ${row.running || "(none)"}. Changes at the next restart.`));
+      const differs = row.running !== row.value;
+      if (differs) value.append(span("meta pending", "Applies at the next restart."));
       const key = span("", name);
       key.title = row.key;
-      return [...heading, { cells: [key, value, row.source, row.doc] }];
+      return [...heading, { cells: [key, row.running || "(none)", value, row.source, row.doc], className: differs ? "differs" : "" }];
     }), "The daemon did not say what it is configured with.");
   const waiting = configRows.filter(row => row.running !== row.value).length;
   label("config-pending", waiting ? `${count(waiting, "setting")} saved ${waiting === 1 ? "differs" : "differ"} from what the daemon is running with. Restart it to apply.` : "The daemon is running with what is shown.");
