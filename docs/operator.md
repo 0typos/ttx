@@ -1155,6 +1155,13 @@ The session cabinet is part of the **Sessions** page only.
 
 The **Access** page is a review of who can reach what. It shows no secret:
 a token's string is never listed, nor a passkey's key.
+It is five tabs, the one last open kept in the browser. **Overview** counts
+the active issuers, those expiring within a week, the active tokens and the
+sign-ins (each count leads to its tab), lists what needs attention (an issuer
+about to expire, with **Extend**; a list the daemon would not give), and
+shows the five most recent of each list. The other tabs are the lists in
+full; Issuers and Tokens show what is active, with **Show ended** for the
+rest.
 
 - **Issuers**: name, what it may do, the sessions and groups it
   reaches, its holder and when it expires, marked when that is within a
@@ -1164,7 +1171,7 @@ a token's string is never listed, nor a passkey's key.
   what was given).
 - **Tokens**: holder, what it may do, the proxy whose terminal it is for,
   who issued it, and when it lapses. `ttx token revoke ID` ends one.
-- **Dashboard sign-ins and passkeys**: how each sign-in was made, what it
+- **Sign-ins** and **Passkeys**: how each sign-in was made, what it
   may do, and when it was last used. They are listed where the dashboard
   keeps them on disk; `sudo ttx dashboard revoke ID` ends one.
 

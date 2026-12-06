@@ -433,22 +433,38 @@
     <section class="view" id="access" aria-labelledby="access-title" hidden>
       <div class="page-heading"><h1 id="access-title" tabindex="-1">Access</h1><p>Who can reach what: issuers, tokens and sign-ins to this dashboard. Nothing here shows a secret. What an issuer or token may do is in the words the CLI takes: <code>read:live</code> watch a terminal as it runs, <code>read</code> read history, <code>input</code> type into it, <code>run</code> run commands.</p></div>
       <p id="access-status" class="meta" role="status"></p>
-      <details class="fold" open>
-        <summary>Issuers <span id="keys-count"></span> <span id="keys-soon" class="warn"></span></summary>
+      <div id="access-tabs" class="tabs" role="tablist" aria-label="Access">
+        <button type="button" role="tab" data-pane="overview" aria-selected="true">Overview</button>
+        <button type="button" role="tab" data-pane="issuers" aria-selected="false">Issuers <span id="keys-count" class="tab-count"></span> <span id="keys-soon" class="badge" hidden></span></button>
+        <button type="button" role="tab" data-pane="tokens" aria-selected="false">Tokens <span id="tokens-count" class="tab-count"></span></button>
+        <button type="button" role="tab" data-pane="signins" aria-selected="false">Sign-ins <span id="signins-count" class="tab-count"></span></button>
+        <button type="button" role="tab" data-pane="passkeys" aria-selected="false">Passkeys <span id="passkeys-count" class="tab-count"></span></button>
+      </div>
+      <div class="pane" data-pane="overview" role="tabpanel">
+        <div id="access-tiles" class="tiles"></div>
+        <h2 class="storage-h">Needs attention</h2>
+        <div id="access-attention" class="rows"></div>
+        <h2 class="storage-h">Most recent <span class="meta">five of each</span></h2>
+        <div id="access-recent"></div>
+      </div>
+      <div class="pane" data-pane="issuers" role="tabpanel" hidden>
         <p class="meta">An issuer is long-lived and is exchanged for tokens to the sessions or groups it names.</p>
         <div id="keys" class="rows"></div>
-      </details>
-      <details class="fold">
-        <summary>Tokens <span id="tokens-count"></span></summary>
-        <p class="meta">A token lets one holder reach one terminal for a limited time. <code>ttx token revoke ID</code> ends one.</p>
+        <button id="keys-ended" class="secondary" type="button" hidden></button>
+      </div>
+      <div class="pane" data-pane="tokens" role="tabpanel" hidden>
+        <p class="meta">A token lets one holder reach one terminal for a limited time. <code>ttx token revoke ID</code> ends one. <span id="tokens-note"></span></p>
         <div id="tokens" class="rows"></div>
-      </details>
-      <details class="fold">
-        <summary>Dashboard sign-ins and passkeys <span id="signins-count"></span></summary>
-        <p class="meta">Who can open this dashboard, and what each sign-in may change. Root ends one with <code>sudo ttx dashboard revoke ID</code>.</p>
+        <button id="tokens-ended" class="secondary" type="button" hidden></button>
+      </div>
+      <div class="pane" data-pane="signins" role="tabpanel" hidden>
+        <p class="meta">Who is signed in to this dashboard now, and what each sign-in may change. Root ends one with <code>sudo ttx dashboard revoke ID</code>.</p>
         <div id="signins" class="rows"></div>
+      </div>
+      <div class="pane" data-pane="passkeys" role="tabpanel" hidden>
+        <p class="meta">The security keys that can sign in to this dashboard. Root removes one with <code>sudo ttx dashboard passkeys remove NAME</code>.</p>
         <div id="passkeys" class="rows"></div>
-      </details>
+      </div>
     </section>
     <section class="view" id="config" aria-labelledby="config-title" hidden>
       <div class="page-heading"><h1 id="config-title" tabindex="-1">Configuration</h1><p>What the daemon starts with: its built-in defaults, then <code>/etc/ttx/ttxd.toml</code>, then its flags, then what is saved in the store. It reads them only when it starts, so a change takes effect at the next restart. Every setting is listed under the table the file has it in: Current is what the daemon is running with, Configured is what it would start with now. Four can be changed here, and are saved in the store. The rest are shown as they are: those that name programs root runs and directories root writes are changed in the file on the host, and those the Storage page sets are in the fold at the foot.</p></div>

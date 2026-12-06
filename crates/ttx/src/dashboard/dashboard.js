@@ -814,15 +814,20 @@ function renderAccess() {
     const listed = accessData[name];
     if (Array.isArray(listed)) return draw(listed);
     label(counted, "");
-    if (name === "keys") label("keys-soon", "");
+    if (name === "keys") byId("keys-soon").hidden = true;
+    if (byId(`${name}-ended`)) byId(`${name}-ended`).hidden = true;
     byId(host).replaceChildren(Object.assign(document.createElement(byId(host).tagName === "UL" ? "li" : "p"), { className: "error", textContent: listed?.error ?? "Not listed." }));
   };
   const state = when => when.gone ? "gone" : when.soon ? "soon" : "";
   part("keys", "keys", "keys-count", keys => {
     const soon = keys.filter(item => expiry(item.expires_ms, item.revoked).soon).length;
-    label("keys-count", `· ${keys.length}`);
-    label("keys-soon", soon ? `· ${soon} ${soon === 1 ? "expires" : "expire"} within a week` : "");
-    rowTable(byId("keys"), "minmax(0, 1fr) minmax(4rem, .7fr) minmax(0, 1.2fr) minmax(0, .8fr) 10rem auto", ["Name", "May", "Reaches", "Holder", "Expires", ""], keys.map(item => {
+    const ended = keys.filter(item => expiry(item.expires_ms, item.revoked).gone).length;
+    label("keys-count", keys.length - ended);
+    label("keys-soon", soon || "");
+    byId("keys-soon").hidden = !soon;
+    byId("keys-soon").title = soon ? `${soon} ${soon === 1 ? "expires" : "expire"} within a week` : "";
+    endedToggle("keys", ended);
+    rowTable(byId("keys"), "minmax(0, 1fr) minmax(4rem, .7fr) minmax(0, 1.2fr) minmax(0, .8fr) 10rem auto", ["Name", "May", "Reaches", "Holder", "Expires", ""], keys.filter(item => accessEnded.keys || !expiry(item.expires_ms, item.revoked).gone).map(item => {
       const when = expiry(item.expires_ms, item.revoked, item.revoked_ms);
       const reaches = [...item.sessions.map(session => session.name || session.id?.slice(-7).toLowerCase() || "a session"), ...item.groups.map(scope => `@${scope.group}`)];
       const acts = Object.assign(document.createElement("span"), { className: "acts" });
@@ -835,29 +840,87 @@ function renderAccess() {
         acts.append(extend);
       }
       return { className: state(when), cells: [item.name, may(item.may), reaches.length > 3 ? `${reaches.slice(0, 2).join(", ")}, +${reaches.length - 2}` : reaches.join(", ") || "nothing yet", item.holder, when.text, acts] };
-    }), "No issuers.");
+    }), ended ? "No active issuers." : "No issuers.");
   });
   part("tokens", "tokens", "tokens-count", tokens => {
     const live = tokens.filter(item => !expiry(item.expires_ms, item.revoked).gone);
     const next = Math.min(...live.map(item => item.expires_ms));
-    label("tokens-count", `· ${live.length} active${tokens.length > live.length ? ` · ${tokens.length - live.length} ended` : ""}${live.length ? ` · next expires in ${span(next - Date.now())}` : ""}`);
-    rowTable(byId("tokens"), "minmax(0, 1.2fr) minmax(4rem, .7fr) 6rem minmax(0, 1fr) 10rem 6rem", ["Holder", "May", "Terminal", "Issued by", "Expires", "Id"], tokens.map(item => {
+    label("tokens-count", live.length);
+    label("tokens-note", live.length ? `The next expires in ${span(next - Date.now())}.` : "");
+    endedToggle("tokens", tokens.length - live.length);
+    rowTable(byId("tokens"), "minmax(0, 1.2fr) minmax(4rem, .7fr) 6rem minmax(0, 1fr) 10rem 6rem", ["Holder", "May", "Terminal", "Issued by", "Expires", "Id"], (accessEnded.tokens ? tokens : live).map(item => {
       const when = expiry(item.expires_ms, item.revoked);
       // A token is short-lived by design: that it lapses soon is not a warning.
       return { className: when.gone ? "gone" : "", cells: [item.holder, may(item.may), item.proxy_pid ? `proxy ${item.proxy_pid}` : "its own", item.issuer, when.text, item.id?.slice(-7).toLowerCase()] };
-    }), "No tokens.");
+    }), tokens.length ? "No active tokens." : "No tokens.");
   });
   part("rules", "capture-rules", "rules-count", rules => {
     label("rules-count", rules.length ? `· ${rules.length}, set by root` : "· none");
     byId("capture-rules").replaceChildren(...rules.map(rule => Object.assign(document.createElement("li"), { textContent: rule })));
   });
   const signins = accessData.signins;
-  label("signins-count", signins ? `· ${signins.sessions.length} signed in · ${count(signins.passkeys.length, "passkey")}` : "");
+  label("signins-count", signins ? signins.sessions.length : "");
+  label("passkeys-count", signins ? signins.passkeys.length : "");
   rowTable(byId("signins"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem 8rem 6rem", ["How", "May", "Since", "Last seen", "Id"],
     (signins?.sessions ?? []).map(item => ({ cells: [item.how, item.may, clock(item.created_ms), clock(item.last_seen_ms), item.id] })),
     signins ? "Nobody is signed in." : "This dashboard keeps its sign-ins in memory only, and does not list them.");
   rowTable(byId("passkeys"), "minmax(0, 1.4fr) minmax(0, 1fr) 8rem", ["Passkey", "May", "Registered"],
-    (signins?.passkeys ?? []).map(item => ({ cells: [item.name, item.may, dayOf(item.created_ms)] })), signins ? "No passkeys registered." : "");
+    (signins?.passkeys ?? []).map(item => ({ cells: [item.name, item.may, dayOf(item.created_ms)] })), signins ? "No passkeys registered." : "This dashboard does not list its passkeys.");
+  accessOverview();
+}
+
+// Whether the ended rows of a list are shown: off until asked for, since what is live is what is looked for.
+const accessEnded = { keys: false, tokens: false };
+function endedToggle(name, ended) {
+  const toggle = byId(`${name}-ended`);
+  toggle.hidden = !ended;
+  toggle.textContent = accessEnded[name] ? "Hide ended" : `Show ended (${ended})`;
+  toggle.onclick = () => {
+    accessEnded[name] = !accessEnded[name];
+    renderAccess();
+  };
+}
+// The Access page's first tab: how many of each, what wants doing, and the five most recent of each list.
+function accessOverview() {
+  const el = (tag, props = {}, ...kids) => { const node = Object.assign(document.createElement(tag), props); node.append(...kids); return node; };
+  const listed = name => Array.isArray(accessData[name]) ? accessData[name] : [];
+  const live = items => items.filter(item => !expiry(item.expires_ms, item.revoked).gone);
+  const [keys, tokens] = [live(listed("keys")), live(listed("tokens"))];
+  const soon = keys.filter(item => expiry(item.expires_ms, item.revoked).soon);
+  const { sessions = [], passkeys = [] } = accessData.signins ?? {};
+  const tile = (pane, n, text, warn = false) => {
+    const one = el("button", { type: "button", className: warn ? "warn" : "" }, el("b", { textContent: n }), el("span", { textContent: text }));
+    one.onclick = () => accessPane(pane);
+    return one;
+  };
+  byId("access-tiles").replaceChildren(tile("issuers", keys.length, keys.length === 1 ? "issuer" : "issuers"),
+    tile("issuers", soon.length, `${soon.length === 1 ? "expires" : "expire"} within a week`, soon.length > 0),
+    tile("tokens", tokens.length, `active ${tokens.length === 1 ? "token" : "tokens"}`),
+    tile("signins", sessions.length, `signed in · ${count(passkeys.length, "passkey")}`));
+  // What could not be listed wants looking at as much as what is about to lapse.
+  const unlisted = [["keys", "Issuers"], ["tokens", "Tokens"]].filter(([name]) => !Array.isArray(accessData[name]));
+  rowTable(byId("access-attention"), "minmax(0, 1fr) 6rem minmax(0, 1.4fr) auto", ["What", "Kind", "Why", ""], [
+    ...soon.map(item => {
+      const extend = button("Extend", () => showKey(item, true));
+      extend.setAttribute("aria-label", `Extend ${item.name}`);
+      return { className: "soon-row", cells: [item.name, "issuer", `expires ${expiry(item.expires_ms).text}`, extend] };
+    }),
+    ...unlisted.map(([name, title]) => ({ cells: [title, "list", accessData[name]?.error ?? "Not listed.", ""] })),
+  ], "Nothing needs attention.");
+  const recent = (title, pane, total, columns, heads, rows, none) => {
+    const all = button(`All ${total}`, () => accessPane(pane));
+    const host = el("div", { className: "rows" });
+    rowTable(host, columns, heads, rows.slice(0, 5), none);
+    return [el("h3", { className: "recent-h" }, title, " ", all), host];
+  };
+  byId("access-recent").replaceChildren(
+    ...recent("Issuers, by last use", "issuers", keys.length, "minmax(0, 1fr) minmax(0, 1fr) 9rem 10rem", ["Name", "May", "Last used", "Expires"],
+      keys.toSorted((a, b) => (b.last_used_ms || b.created_ms) - (a.last_used_ms || a.created_ms))
+        .map(item => ({ className: expiry(item.expires_ms).soon ? "soon-row" : "", cells: [item.name, may(item.may), item.last_used_ms ? clock(item.last_used_ms) : "never", expiry(item.expires_ms).text] })), "No active issuers."),
+    ...recent("Tokens, soonest to expire", "tokens", tokens.length, "minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) 10rem", ["Holder", "May", "Issued by", "Expires"],
+      tokens.toSorted((a, b) => a.expires_ms - b.expires_ms).map(item => ({ cells: [item.holder, may(item.may), item.issuer, expiry(item.expires_ms).text] })), "No active tokens."),
+    ...recent("Sign-ins, by last seen", "signins", sessions.length, "minmax(0, 1fr) minmax(0, 1fr) 9rem", ["How", "May", "Last seen"],
+      sessions.toSorted((a, b) => b.last_seen_ms - a.last_seen_ms).map(item => ({ cells: [item.how, item.may, clock(item.last_seen_ms)] })), accessData.signins ? "Nobody is signed in." : "Not listed."));
 }
 
 // One key in full: what the daemon keeps of it, its recent uses, and the field that extends it.
@@ -4485,15 +4548,22 @@ async function clearRecordings(body, path = "/api/prune") {
   }
 }
 // The Storage page's parts, one in view at a time: the one last looked at, kept in this browser.
-function storagePane(name) {
-  for (const tab of byId("storage-tabs").children) tab.setAttribute("aria-selected", String(tab.dataset.pane === name));
-  for (const pane of byId("storage").querySelectorAll(".pane")) pane.hidden = pane.dataset.pane !== name;
-  try { localStorage.setItem("ttx-storage-pane", name); } catch {}
+// The Access page's are the same.
+function viewPane(view, name) {
+  for (const tab of byId(`${view}-tabs`).children) tab.setAttribute("aria-selected", String(tab.dataset.pane === name));
+  for (const pane of byId(view).querySelectorAll(".pane")) pane.hidden = pane.dataset.pane !== name;
+  try { localStorage.setItem(`ttx-${view}-pane`, name); } catch {}
 }
-for (const tab of byId("storage-tabs").children) tab.addEventListener("click", () => storagePane(tab.dataset.pane));
+function storagePane(name) { viewPane("storage", name); }
+function accessPane(name) { viewPane("access", name); }
+for (const view of ["storage", "access"]) {
+  for (const tab of byId(`${view}-tabs`).children) tab.addEventListener("click", () => viewPane(view, tab.dataset.pane));
+  try {
+    const kept = localStorage.getItem(`ttx-${view}-pane`);
+    if ([...byId(`${view}-tabs`).children].some(tab => tab.dataset.pane === kept)) viewPane(view, kept);
+  } catch {}
+}
 try {
-  const kept = localStorage.getItem("ttx-storage-pane");
-  if ([...byId("storage-tabs").children].some(tab => tab.dataset.pane === kept)) storagePane(kept);
 } catch {}
 byId("clear-link").addEventListener("click", () => storagePane("delete"));
 // The count beside Storage is of notices: it leads to them.

@@ -539,6 +539,16 @@ details.fold details.fold { margin-inline-start: .9rem; }
 .tabs button { min-height: 2rem; padding: .25rem .8rem; margin-block-end: -1px; color: var(--muted); background: transparent; border: 1px solid transparent; border-block-end: 0; border-radius: .4rem .4rem 0 0; font: .86rem system-ui, sans-serif; white-space: nowrap; }
 .tabs button:hover { color: var(--ink); }
 .tabs button[aria-selected=true] { color: var(--ink); font-weight: 700; background: var(--base); border-color: var(--stroke); }
+.tab-count { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .5rem; margin-block-end: .4rem; }
+.tiles button { display: block; padding: .5rem .7rem; text-align: start; font-weight: 400; color: var(--muted); background: var(--surface); border: 1px solid var(--stroke); border-radius: .4rem; }
+.tiles button:hover:not(:disabled) { filter: none; border-color: var(--muted); }
+.tiles b { display: block; font-size: 1.35rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.tiles .warn b { color: var(--yellow); }
+#access-attention > .soon-row > :nth-child(3), #access-recent .rows > .soon-row > :last-child { color: var(--yellow); }
+.recent-h { display: flex; align-items: center; gap: .6rem; margin: 1rem 0 .2rem; font-size: .86rem; }
+.recent-h button { min-height: 1.5rem; padding: .05rem .5rem; font-size: .74rem; }
+:is(#keys-ended, #tokens-ended) { margin-block-start: .6rem; min-height: 1.7rem; font-size: .78rem; }
 .pane > .storage-h:first-child { margin-block-start: .2rem; }
 .fill-order li { padding: .05rem 0; border: 0; }
 #storage details.fold > :not(summary) { margin-block: .4rem; }
