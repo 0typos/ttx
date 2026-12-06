@@ -257,6 +257,18 @@
                 </div>
                 <div id="tape-filters"></div>
                 <div class="tape-scroll">
+                  <details id="whole-output" class="fold" hidden>
+                    <summary>All output as text <span id="whole-size"></span></summary>
+                    <p id="whole-status" class="meta" role="status"></p>
+                    <div class="command-screen">
+                      <div class="screen-tools">
+                        <button class="icon text-toggle" type="button" data-whole="styled" aria-pressed="false" aria-label="Show as displayed, with colours">ansi</button>
+                        <button class="icon text-toggle" type="button" data-whole="raw" aria-pressed="false" aria-label="Show the bytes as captured">raw</button>
+                        <button id="whole-copy" class="icon text-toggle" type="button" aria-label="Copy what is shown">copy</button>
+                      </div>
+                      <pre id="whole-text" class="command-output"></pre>
+                    </div>
+                  </details>
                   <p id="terminal-history-status" class="meta" role="status"></p>
                   <ul id="terminal-commands" class="tape" data-filter="all"></ul>
                   <button id="older-terminal" class="secondary" type="button" hidden>Load older commands</button>

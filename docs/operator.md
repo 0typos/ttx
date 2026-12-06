@@ -1242,6 +1242,12 @@ those listed and takes them out of the count, in this browser; later ones
 show again, and **Show the cleared** brings the old ones back while the
 dashboard still holds them.
 
+Above an open terminal's commands, **All output as text** shows everything it wrote, read
+from its recording when the fold is opened: as plain text, as displayed with colours (`ansi`),
+or as the bytes captured (`raw`), the first 4 MiB of it. It opens by itself for a terminal
+no commands were found in. A full-screen program's screens do not read as lines; the replay
+shows those. **Replay output** beside the sort opens the replay and plays from the start.
+
 The replay takes the right third of an open session. Its **Size**
 slider gives it more or less of the window, **Fit** puts it back, and the
 browser remembers the size. The whole terminal stays in view at any size. Expanding a command

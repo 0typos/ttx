@@ -281,6 +281,8 @@ details.command-facts { margin: 0; padding: 0; border: 0; color: inherit; }
 /* The output is a terminal block, with what can be done to it in its corner. */
 .command-screen { position: relative; margin-block: .4rem .2rem; background: var(--surface); border: 1px solid var(--stroke); }
 .command-output { margin: 0; padding: .6rem .8rem; min-block-size: 2.7rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26rem; overflow: auto; font-size: .85rem; }
+/* A whole terminal's output has more to read than one command's. */
+#whole-text { max-height: 70vh; }
 .screen-tools { position: absolute; inset-block-start: .3rem; inset-inline-end: 1rem; display: flex; gap: .2rem; opacity: .6; }
 .command-screen:hover .screen-tools, .screen-tools:focus-within { opacity: 1; }
 /* A command with nothing recorded of what it printed keeps its tools, in line. */

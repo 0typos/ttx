@@ -2108,7 +2108,61 @@ function tapeRows(all = false) {
 // The sessions whose first command has been opened for the viewer: done once each time they
 // come into view, so a command the viewer then closes stays closed.
 let openedFor = "";
+// Everything one terminal showed, as text on the page: for a terminal no commands were found
+// in, and for reading without the replay. Asked for when its fold is opened, and again when
+// the session in view changes under an open fold. A run has no terminal to show.
+const whole = { recording: null, raw: "", view: "text" };
+function showWhole() {
+  const fold = byId("whole-output");
+  const recording = watched.length === 1 && !watched[0].recording?.startsWith("runs/") ? watched[0].recording : null;
+  fold.hidden = !recording;
+  if (recording === whole.recording) return;
+  Object.assign(whole, { recording, raw: "" });
+  byId("whole-text").textContent = "";
+  label("whole-size", "");
+  label("whole-status", "");
+  // With no commands to list, the text is what there is to read: the fold opens by itself,
+  // and its opening asks for the text. One left open asks here.
+  const was = fold.open;
+  fold.open = was || recordingRows.find(row => row.recording === recording)?.commands === 0;
+  if (recording && was) loadWhole();
+}
+function drawWhole() {
+  for (const toggle of document.querySelectorAll("[data-whole]")) toggle.setAttribute("aria-pressed", String(toggle.dataset.whole === whole.view));
+  const output = byId("whole-text");
+  if (whole.view === "styled") output.replaceChildren(styledText(whole.raw));
+  else output.textContent = whole.view === "raw" ? pictured(whole.raw) : plainText(whole.raw);
+}
+async function loadWhole() {
+  const recording = whole.recording;
+  if (!recording) return;
+  label("whole-status", "Loading…");
+  try {
+    const { events, cut } = await castEvents(replayPath(recording), undefined, recording);
+    if (recording !== whole.recording) return;
+    whole.raw = events.map(event => event[2]).join("").slice(0, outputLimit);
+    label("whole-size", `· ${size(whole.raw.length)}`);
+    label("whole-status", [
+      whole.raw ? "" : "This terminal showed nothing.",
+      cut ? `The first ${size(outputLimit)} is shown. Use the replay or ttx store export for the rest.` : "",
+      whole.raw.includes("\x1b[?1049h") ? "A full-screen program drew here: its screens do not read as lines. Use the replay for those." : "",
+    ].filter(Boolean).join(" "));
+    drawWhole();
+  } catch (error) {
+    if (recording !== whole.recording) return;
+    if (error.status === 401) return lock("The session expired. Sign in again.");
+    label("whole-status", error.status === 429 ? "The server is busy with other replays. Close and open this to try again." : error.message);
+  }
+}
+byId("whole-output").addEventListener("toggle", event => { if (event.target.open) loadWhole(); });
+for (const toggle of document.querySelectorAll("[data-whole]")) toggle.addEventListener("click", () => {
+  whole.view = whole.view === toggle.dataset.whole ? "text" : toggle.dataset.whole;
+  drawWhole();
+});
+byId("whole-copy").addEventListener("click", event => copy(event.currentTarget, byId("whole-text").textContent));
+
 function renderTape() {
+  showWhole();
   const rows = tapeRows();
   const snapshot = JSON.stringify([rows, watched.map(terminal => terminal.title)]);
   if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
@@ -2127,7 +2181,7 @@ function renderTape() {
       : loaded ? "No loaded command passes the filters. Load older commands, or change the filters."
         : watched.every(terminal => terminal.recording?.startsWith("runs/")) ? "No indexed commands found."
         // A terminal no shell prompt was seen in still has all it showed: the replay plays it.
-        : "No commands were recognised in this terminal, so there is nothing to list. Everything it showed is in the replay: press Replay output above."));
+        : "No commands were recognised in this terminal, so there is nothing to list. Everything it showed is under All output as text above, or press Replay output to watch it."));
 }
 
 function updateFollowing() {
