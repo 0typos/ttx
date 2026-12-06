@@ -431,7 +431,12 @@ The dashboard's **Configuration** page lists every setting as the daemon would s
 it now, where each came from (default, file, flag, or saved in store), and what it is for,
 beside what the daemon is running with (the Configured and Current columns), under the
 heading of the table the file has it in (`[retention.pipes]`, each `[[rules]]`), those it
-cannot change included. A sign-in that may manage can change
+cannot change included. A list (`relay_commands`, `interactive_programs`, a rule's
+`program`) is one item to a line under a count that folds it away; one the page can change
+has **Add one…** and a × beside each item, and the change waits for **Save for the next
+start** like any other. The level, typing and the retention limits the Storage page sets
+are under a fold at the foot, **Set on the Storage page**, which says where each is
+changed. A sign-in that may manage can change
 four of them there: `relay_commands`, `interactive_programs`, `retention.output_cap` and
 `retention.output_max`. They are saved in the store (`start-config.toml` in the data
 directory, kept through a reset) and, like the level and the retention limits saved there,

@@ -665,40 +665,96 @@ function configHeading(table) {
   const head = Object.assign(document.createElement("h2"), { textContent: !table ? "Top level" : rule ? `[[rules]] ${rule[1]}` : table === "rules" ? "[[rules]]" : `[${table}]` });
   return head;
 }
+// The settings the Storage page sets: listed here under a fold that says so.
+const configOnStorage = key => key === "level" || key === "allow_input" || /^retention\.(raw_cap|text_cap|(pipes|ptys|shells)\.)/.test(key);
+// The settings that are lists: one item to a line, and added to one at a time.
+const configIsList = key => key === "relay_commands" || key === "interactive_programs" || key.endsWith(".program");
+// Which lists are open, kept across a redraw.
+const configOpen = new Set();
+// A list's items one to a line under a count that folds them away. Given `field`, the hidden
+// input a save reads, each item can be removed and one added: the change waits there for Save.
+function configList(key, text, field) {
+  const el = (tag, props = {}, ...kids) => { const node = Object.assign(document.createElement(tag), props); node.append(...kids); return node; };
+  const items = text.split(",").map(item => item.trim()).filter(Boolean);
+  if (!items.length && !field) return "(none)";
+  const fold = el("details", { className: "config-list", open: configOpen.has(key) || items.length <= 4 });
+  fold.addEventListener("toggle", () => { if (fold.open) configOpen.add(key); else configOpen.delete(key); });
+  const put = next => {
+    field.value = next.join(",");
+    configOpen.add(key);
+    fold.replaceWith(configList(key, field.value, field));
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const list = el("ul", {}, ...items.map(item => {
+    const line = el("li", {}, el("span", { textContent: item }));
+    if (field) {
+      const remove = button("×", () => put(items.filter(other => other !== item)));
+      remove.setAttribute("aria-label", `Remove ${item} from ${key}`);
+      line.append(remove);
+    }
+    return line;
+  }));
+  fold.append(el("summary", { textContent: count(items.length, "item") }), list);
+  if (field) {
+    const one = el("input", { type: "text", maxLength: 255, spellcheck: false, autocomplete: "off", placeholder: "Add one…" });
+    one.setAttribute("aria-label", `Add one to ${key}`);
+    const add = () => {
+      const item = one.value.trim();
+      if (!item || item.includes(",") || items.includes(item)) return one.focus();
+      put([...items, item]);
+      byId("config-rows").querySelector(`input[data-key="${CSS.escape(key)}"]`)?.parentElement.querySelector(".config-add input")?.focus();
+    };
+    // Enter adds the item; it does not save the form.
+    one.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); add(); } });
+    // Typing an item is not yet a change to save.
+    one.addEventListener("input", event => event.stopPropagation());
+    fold.append(el("span", { className: "config-add" }, one, button("Add", add)));
+  }
+  return fold;
+}
 function showConfig() {
   const span = (className, text) => Object.assign(document.createElement("span"), { className, textContent: text });
-  rowTable(byId("config-rows"), "minmax(8rem, 1fr) minmax(0, 1.2fr) minmax(0, 1.5fr) 7.5rem minmax(0, 2fr)", ["Setting", "Current", "Configured", "From", "What it is for"],
-    configRows.flatMap((row, at) => {
+  const draw = (host, listed, none) => rowTable(host, "minmax(0, 2.2fr) minmax(0, 1.2fr) minmax(0, 1.6fr) 7rem", ["Setting", "Current", "Configured", "From"],
+    listed.flatMap((row, at) => {
       // Rows under the heading of the table the file would have them in.
       const [table, name] = configTable(row.key);
-      const heading = at && configTable(configRows[at - 1].key)[0] === table ? [] : [{ cells: [configHeading(table)], className: "group" }];
-      if (row.key === "rules") return [...heading, { cells: ["", "(none)", "(none)", row.source, row.doc] }];
+      const heading = at && configTable(listed[at - 1].key)[0] === table ? [] : [{ cells: [configHeading(table)], className: "group" }];
+      const key = span("", "");
+      key.append(Object.assign(document.createElement("b"), { textContent: name || "(none)", title: row.key }), span("doc", row.doc));
+      if (row.key === "rules") return [...heading, { cells: [key, "", "", row.source] }];
+      const list = configIsList(row.key);
       const value = document.createElement("span");
       if (row.settable && manageRetention) {
-        const field = Object.assign(document.createElement("input"), { type: "text", value: row.value, maxLength: 4096, spellcheck: false, autocomplete: "off" });
+        const field = Object.assign(document.createElement("input"), { type: list ? "hidden" : "text", value: row.value, maxLength: 4096, spellcheck: false, autocomplete: "off" });
         field.dataset.key = row.key;
         field.setAttribute("aria-label", row.key);
         value.append(field);
+        if (list) value.append(configList(row.key, row.value, field));
         if (row.source === "saved in store") {
           const unset = button("Unset", () => saveConfig({ [row.key]: null }));
           unset.title = "Leave this to the file and the flags again";
           value.append(" ", unset);
         }
       } else {
-        value.textContent = row.value || "(none)";
+        value.append(list ? configList(row.key, row.value) : row.value || "(none)");
       }
       const differs = row.running !== row.value;
       if (differs) value.append(span("meta pending", "Applies at the next restart."));
-      const key = span("", name);
-      key.title = row.key;
-      return [...heading, { cells: [key, row.running || "(none)", value, row.source, row.doc], className: differs ? "differs" : "" }];
-    }), "The daemon did not say what it is configured with.");
+      const running = list ? configList(`${row.key} now`, row.running) : row.running || "(none)";
+      return [...heading, { cells: [key, running, value, row.source], className: differs ? "differs" : "" }];
+    }), none);
+  const elsewhere = configRows.filter(row => configOnStorage(row.key));
+  draw(byId("config-rows"), configRows.filter(row => !configOnStorage(row.key)), "The daemon did not say what it is configured with.");
+  draw(byId("config-storage-rows"), elsewhere, "");
+  byId("config-storage").hidden = !elsewhere.length;
+  label("config-storage-count", `· ${count(elsewhere.length, "setting")}`);
   const waiting = configRows.filter(row => row.running !== row.value).length;
   label("config-pending", waiting ? `${count(waiting, "setting")} saved ${waiting === 1 ? "differs" : "differ"} from what the daemon is running with. Restart it to apply.` : "The daemon is running with what is shown.");
   byId("config-scope").hidden = manageRetention;
   byId("config-save").disabled = true;
   byId("config-restart").disabled = !manageRetention || !byId("config-error").hidden;
 }
+for (const link of byId("config-storage").querySelectorAll("a[data-pane]")) link.addEventListener("click", () => storagePane(link.dataset.pane));
 async function saveConfig(set, restart = false) {
   label("config-status", restart ? "Restarting…" : "Saving…");
   try {
@@ -978,7 +1034,7 @@ function rowMenu(anchor, items) {
 // ttx stores them (docs/dashboard-backend-deferred.md). The rules themselves are in filters.js.
 const profileKey = "ttx-profiles";
 const filterKey = "ttx-filters";
-const plain = ({ or, hide, field, op, value }) => or === true ? { or } : { hide: Boolean(hide), field: String(field), op: String(op), value: String(value) });
+const plain = ({ or, hide, field, op, value }) => or === true ? { or } : { hide: Boolean(hide), field: String(field), op: String(op), value: String(value) };
 // What was read from storage or a file is taken for what it should be, or left out.
 const cleanConditions = read => (Array.isArray(read) ? read : []).filter(cond => cond && typeof cond === "object").map(plain);
 const cleanProfiles = read => (Array.isArray(read) ? read : [])

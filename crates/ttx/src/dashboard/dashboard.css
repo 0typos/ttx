@@ -401,12 +401,27 @@ summary { cursor: pointer; }
 button.danger { white-space: nowrap; color: var(--red); background: transparent; border-color: var(--red); font-weight: 700; }
 button.danger:hover:not(:disabled), button.danger:focus-visible { color: var(--base); background: var(--red); }
 button.danger:disabled { opacity: .45; }
-#config-rows > .group { padding-block: 1rem .25rem; border-block-end-color: var(--stroke); }
-#config-rows > .group > span { grid-column: 1 / -1; }
-#config-rows > .group h2 { margin: 0; font: 700 .86rem var(--mono); color: var(--ink); }
-#config-rows > .differs > :nth-child(2) { color: var(--yellow); }
-#config-rows input { inline-size: min(100%, 26rem); }
-#config-rows .pending { display: block; color: var(--yellow); }
+#config .rows { gap: 0 1.2rem; font-size: .84rem; }
+#config .rows > div { padding: .55rem .3rem; }
+#config .rows > .head { padding-block: .2rem; }
+#config .rows > .group { margin-block-start: 1.1rem; padding: .35rem .5rem; background: var(--raised); border: 0; border-radius: .3rem; }
+#config .rows > .group > span { grid-column: 1 / -1; }
+#config .rows > .group h2 { margin: 0; font: 700 .86rem var(--mono); color: var(--cyan); }
+#config .rows b { display: block; color: var(--ink); }
+#config .rows .doc { display: block; max-inline-size: 62ch; margin-block-start: .2rem; font: .78rem/1.45 var(--sans, system-ui, sans-serif); color: var(--muted); }
+#config .rows > div > :nth-child(4) { color: var(--muted); }
+#config .rows > .differs > :nth-child(2) { color: var(--yellow); }
+#config .rows input[type=text] { inline-size: min(100%, 26rem); }
+#config .rows .pending { display: block; color: var(--yellow); }
+details.config-list { margin: 0; padding: 0; border: 0; }
+.config-list > summary { color: var(--cyan); cursor: pointer; }
+.config-list ul { margin: .25rem 0 0; padding: 0; list-style: none; }
+.config-list li { display: flex; justify-content: space-between; gap: .5rem; max-inline-size: 22rem; padding: .1rem .3rem; border-block-end: 1px solid color-mix(in srgb, var(--stroke) 55%, transparent); }
+.config-list li button { min-height: 0; padding: 0 .3rem; color: var(--muted); background: none; border: 0; font: 1rem var(--mono); }
+.config-list li button:hover { color: var(--red); }
+.config-add { display: flex; gap: .3rem; max-inline-size: 22rem; margin-block-start: .35rem; }
+#config .rows .config-add input { flex: 1; min-inline-size: 0; min-height: 1.7rem; }
+#config-storage { margin-block-start: 1.2rem; }
 #config .toolbar { margin-block: .8rem .3rem; }
 #config-dialog { inline-size: min(46rem, 94vw); padding: 1rem 1.2rem; color: var(--ink); background: var(--surface); border: 1px solid var(--red); border-radius: .4rem; }
 #config-dialog::backdrop { background: rgb(0 0 0 / .6); }
