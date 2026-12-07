@@ -39,6 +39,8 @@ pub enum Error {
     NewerSchema { found: i64, supported: i64 },
     #[error("the live recording's indexed prefix changed")]
     LivePrefixChanged,
+    #[error("a command id is already held by another recording")]
+    CommandIdHeld,
 }
 
 // 8: ids are UUID text (decision 52); keys and command ids are derived again.
@@ -318,6 +320,22 @@ fn check_schema_version(version: i64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Remove a recording's references from `first` on, noting their chunks for
+/// `reclaim_displaced`. None is nothing to remove.
+fn drop_refs_from(tx: &Transaction<'_>, terminal: &str, first: Option<i64>) -> Result<(), Error> {
+    let Some(first) = first else { return Ok(()) };
+    tx.execute(
+        "INSERT OR IGNORE INTO temp.displaced_chunks
+         SELECT chunk FROM chunk_refs WHERE terminal = ?1 AND rowid >= ?2",
+        params![terminal, first],
+    )?;
+    tx.execute(
+        "DELETE FROM chunk_refs WHERE terminal = ?1 AND rowid >= ?2",
+        params![terminal, first],
+    )?;
+    Ok(())
+}
+
 /// Remove only the chunks displaced by this transaction that lost their last reference.
 fn reclaim_displaced(tx: &Transaction<'_>) -> Result<(), Error> {
     const ORPHANS: &str = "SELECT chunk FROM temp.displaced_chunks AS displaced
@@ -336,6 +354,59 @@ fn reclaim_displaced(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute("DELETE FROM temp.displaced_chunks", [])?;
     Ok(())
 }
+
+/// A text reference as its row holds it, less the recording: what a pass
+/// compares to leave an unchanged row unwritten.
+type RefRow = (
+    i64,
+    String,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+    Option<i64>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
+/// Write a command only where it is new or a column differs; an unchanged row
+/// costs no page. A row of another recording is never taken over.
+const UPSERT_COMMAND: &str = "
+    INSERT INTO commands(id, terminal, start_segment, start_offset,
+        start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
+        rule_version, principal, pid, ppid, stdio, cid, output_bytes)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+    ON CONFLICT(id) DO UPDATE SET
+        start_segment = excluded.start_segment, start_offset = excluded.start_offset,
+        start_byte = excluded.start_byte, start_ns = excluded.start_ns,
+        end_ns = excluded.end_ns, text = excluded.text, exit = excluded.exit,
+        cwd = excluded.cwd, method = excluded.method, submission = excluded.submission,
+        rule_version = excluded.rule_version, principal = excluded.principal,
+        pid = excluded.pid, ppid = excluded.ppid, stdio = excluded.stdio,
+        cid = excluded.cid, output_bytes = excluded.output_bytes
+    WHERE terminal = excluded.terminal AND (
+        start_segment IS NOT excluded.start_segment OR start_offset IS NOT excluded.start_offset
+        OR start_byte IS NOT excluded.start_byte OR start_ns IS NOT excluded.start_ns
+        OR end_ns IS NOT excluded.end_ns OR text IS NOT excluded.text
+        OR exit IS NOT excluded.exit OR cwd IS NOT excluded.cwd
+        OR method IS NOT excluded.method OR submission IS NOT excluded.submission
+        OR rule_version IS NOT excluded.rule_version OR principal IS NOT excluded.principal
+        OR pid IS NOT excluded.pid OR ppid IS NOT excluded.ppid
+        OR stdio IS NOT excluded.stdio OR cid IS NOT excluded.cid
+        OR output_bytes IS NOT excluded.output_bytes)";
+
+/// The same for a command's output bounds.
+const UPSERT_BOUNDS: &str = "
+    INSERT INTO command_output_bounds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    ON CONFLICT(id) DO UPDATE SET
+        from_segment = excluded.from_segment, from_offset = excluded.from_offset,
+        from_byte = excluded.from_byte, to_segment = excluded.to_segment,
+        to_offset = excluded.to_offset, to_byte = excluded.to_byte,
+        first_witness = excluded.first_witness, last_witness = excluded.last_witness
+    WHERE from_segment IS NOT excluded.from_segment OR from_offset IS NOT excluded.from_offset
+        OR from_byte IS NOT excluded.from_byte OR to_segment IS NOT excluded.to_segment
+        OR to_offset IS NOT excluded.to_offset OR to_byte IS NOT excluded.to_byte
+        OR first_witness IS NOT excluded.first_witness
+        OR last_witness IS NOT excluded.last_witness";
 
 /// A committed text prefix from an earlier live index snapshot.
 pub struct LivePrefix {
@@ -384,7 +455,10 @@ impl Index {
         }
         tx.execute_batch(SCHEMA)?;
         journal::open(&tx)?;
-        tx.execute_batch("CREATE TEMP TABLE displaced_chunks (chunk INTEGER PRIMARY KEY)")?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE displaced_chunks (chunk INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE derived_commands (id BLOB PRIMARY KEY)",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Index {
@@ -519,63 +593,69 @@ impl Index {
         }
         let last_ref = prefix.map_or(0, |prefix| prefix.last_ref);
         journal::before_replace(&tx, terminal, source == DELETED)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO temp.displaced_chunks
-             SELECT chunk FROM chunk_refs WHERE terminal = ?1 AND rowid > ?2",
-            params![terminal, last_ref],
+
+        // A repeated id within the recording fails here, as it did on insert.
+        for c in &d.commands {
+            tx.prepare_cached("INSERT INTO temp.derived_commands VALUES (?1)")?
+                .execute([c.id.to_bytes().as_slice()])?;
+        }
+        let held: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands WHERE terminal != ?1
+                AND id IN (SELECT id FROM temp.derived_commands))",
+            [terminal],
+            |row| row.get(0),
         )?;
+        if held {
+            return Err(Error::CommandIdHeld);
+        }
         tx.execute(
-            "DELETE FROM chunk_refs WHERE terminal = ?1 AND rowid > ?2",
-            params![terminal, last_ref],
+            "DELETE FROM commands WHERE terminal = ?1
+                AND id NOT IN (SELECT id FROM temp.derived_commands)",
+            [terminal],
         )?;
-        tx.execute("DELETE FROM commands WHERE terminal = ?1", [terminal])?;
+        tx.execute("DELETE FROM temp.derived_commands", [])?;
         tx.execute("DELETE FROM submissions WHERE terminal = ?1", [terminal])?;
         for c in &d.commands {
-            tx.execute(
-                "INSERT INTO commands(id, terminal, start_segment, start_offset,
-                    start_byte, start_ns, end_ns, text, exit, cwd, method, submission,
-                    rule_version, principal, pid, ppid, stdio, cid, output_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                    ?19)",
-                params![
-                    c.id.to_bytes().as_slice(),
-                    terminal,
-                    c.start.segment.to_bytes().as_slice(),
-                    sql_u64(c.start.offset),
-                    c.start.byte,
-                    sql_u64(c.start_ns),
-                    c.end_ns.map(sql_u64),
-                    c.text,
-                    c.exit,
-                    c.cwd,
-                    c.method.name(),
-                    c.submission.map(|s| s.to_bytes().to_vec()),
-                    RULE_VERSION,
-                    c.principal,
-                    c.pid,
-                    c.ppid,
-                    c.stdio,
-                    // A kernel time in nanoseconds: well inside a signed 64-bit integer.
-                    c.cid.map(|cid| cid as i64),
-                    c.output_bytes.map(sql_u64),
-                ],
-            )?;
-            if let Some(bounds) = c.output {
-                tx.execute(
-                    "INSERT INTO command_output_bounds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        c.id.to_bytes().as_slice(),
-                        bounds.from.segment.to_bytes().as_slice(),
-                        sql_u64(bounds.from.offset),
-                        bounds.from.byte,
-                        bounds.to.segment.to_bytes().as_slice(),
-                        sql_u64(bounds.to.offset),
-                        bounds.to.byte,
-                        bounds.first_witness.to_bytes().as_slice(),
-                        bounds.last_witness.to_bytes().as_slice(),
-                    ],
-                )?;
-            }
+            tx.prepare_cached(UPSERT_COMMAND)?.execute(params![
+                c.id.to_bytes().as_slice(),
+                terminal,
+                c.start.segment.to_bytes().as_slice(),
+                sql_u64(c.start.offset),
+                c.start.byte,
+                sql_u64(c.start_ns),
+                c.end_ns.map(sql_u64),
+                c.text,
+                c.exit,
+                c.cwd,
+                c.method.name(),
+                c.submission.map(|s| s.to_bytes().to_vec()),
+                RULE_VERSION,
+                c.principal,
+                c.pid,
+                c.ppid,
+                c.stdio,
+                // A kernel time in nanoseconds: well inside a signed 64-bit integer.
+                c.cid.map(|cid| cid as i64),
+                c.output_bytes.map(sql_u64),
+            ])?;
+
+            // The insert trigger clears a new command's bounds; a kept row's are compared here.
+            let Some(bounds) = c.output else {
+                tx.prepare_cached("DELETE FROM command_output_bounds WHERE id = ?1")?
+                    .execute([c.id.to_bytes().as_slice()])?;
+                continue;
+            };
+            tx.prepare_cached(UPSERT_BOUNDS)?.execute(params![
+                c.id.to_bytes().as_slice(),
+                bounds.from.segment.to_bytes().as_slice(),
+                sql_u64(bounds.from.offset),
+                bounds.from.byte,
+                bounds.to.segment.to_bytes().as_slice(),
+                sql_u64(bounds.to.offset),
+                bounds.to.byte,
+                bounds.first_witness.to_bytes().as_slice(),
+                bounds.last_witness.to_bytes().as_slice(),
+            ])?;
         }
         for s in &d.submissions {
             tx.execute(
@@ -591,6 +671,34 @@ impl Index {
                 ],
             )?;
         }
+
+        // References after the prefix, oldest first: those the derived ones
+        // repeat in order from the front are left as they are, so a recording
+        // that only grew writes only its new rows.
+        let mut kept = {
+            let mut rows = tx.prepare_cached(
+                "SELECT rowid, chunk, kind, first_unix_ns, last_unix_ns,
+                        from_segment, from_offset, range_start, range_end
+                 FROM chunk_refs WHERE terminal = ?1 AND rowid > ?2 ORDER BY rowid",
+            )?;
+            rows.query_map(params![terminal, last_ref], |r| {
+                let row: RefRow = (
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                );
+                Ok((r.get::<_, i64>(0)?, row))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .peekable()
+        };
+        let mut matching = true;
         let mut last_ref = last_ref;
         for (position, (seen, text)) in d.chunks.iter().enumerate() {
             let hash = blake3::hash(text.as_bytes());
@@ -616,31 +724,47 @@ impl Index {
                 }
             };
             let range = seen.replay_range();
-            tx.execute(
-                "INSERT INTO chunk_refs(chunk, terminal, kind, first_unix_ns, last_unix_ns,
-                    from_segment, from_offset, range_start, range_end)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    id,
-                    terminal,
-                    seen.kind,
-                    sql_u64(seen.first_unix_ns),
-                    sql_u64(seen.last_unix_ns),
-                    seen.from
-                        .filter(|_| range.is_none())
-                        .map(|(s, _)| s.to_vec()),
-                    seen.from.map(|(_, o)| sql_u64(o)),
-                    range.map(|(start, _)| start.to_vec()),
-                    range.map(|(_, end)| end.to_vec()),
-                ],
-            )?;
+            let row: RefRow = (
+                id,
+                seen.kind.clone(),
+                sql_u64(seen.first_unix_ns),
+                sql_u64(seen.last_unix_ns),
+                seen.from
+                    .filter(|_| range.is_none())
+                    .map(|(s, _)| s.to_vec()),
+                seen.from.map(|(_, o)| sql_u64(o)),
+                range.map(|(start, _)| start.to_vec()),
+                range.map(|(_, end)| end.to_vec()),
+            );
+            let rowid = match kept.next_if(|(_, held)| matching && *held == row) {
+                Some((rowid, _)) => rowid,
+                None => {
+                    if matching {
+                        matching = false;
+                        drop_refs_from(&tx, terminal, kept.peek().map(|(rowid, _)| *rowid))?;
+                    }
+                    tx.prepare_cached(
+                        "INSERT INTO chunk_refs(chunk, terminal, kind, first_unix_ns, last_unix_ns,
+                            from_segment, from_offset, range_start, range_end)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )?
+                    .execute(params![
+                        row.0, terminal, row.1, row.2, row.3, row.4, row.5, row.6, row.7
+                    ])?;
+                    tx.last_insert_rowid()
+                }
+            };
             if position < new_committed {
-                last_ref = tx.last_insert_rowid();
+                last_ref = rowid;
             }
+        }
+        if matching {
+            drop_refs_from(&tx, terminal, kept.peek().map(|(rowid, _)| *rowid))?;
         }
         tx.execute(
             "INSERT INTO ingested(terminal, source) VALUES (?1, ?2)
-             ON CONFLICT(terminal) DO UPDATE SET source = excluded.source",
+             ON CONFLICT(terminal) DO UPDATE SET source = excluded.source
+             WHERE source IS NOT excluded.source",
             [terminal, source],
         )?;
         journal::after_replace(&tx, terminal, source == DELETED)?;
@@ -1171,7 +1295,9 @@ impl Index {
                     SELECT cm.id FROM commands cm
                      WHERE cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
                         AND (cm.end_ns IS NULL OR cm.end_ns >= r.first_unix_ns)
-                     ORDER BY cm.start_ns DESC LIMIT 1)
+                     -- At one instant the later in the recording, whenever it was written.
+                     ORDER BY cm.start_ns DESC, cm.start_segment DESC,
+                              cm.start_offset DESC, cm.start_byte DESC LIMIT 1)
                 END
              WHERE text_fts MATCH :query {filter}
                AND (NOT :exact OR r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')) {COMMAND_FILTERS}
@@ -1929,6 +2055,44 @@ mod tests {
             Some("expired")
         );
         assert_eq!(upgraded.search("archived", 1).expect("search").len(), 1);
+    }
+
+    #[test]
+    fn a_tail_row_committed_unchanged_stays_when_the_next_tail_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut live = Index::open(&dir.path().join("live.sqlite")).expect("live index");
+        let first = live
+            .replace_live(
+                "a",
+                "first",
+                &chunks(&[(seen("a", 1), "alpha one"), (seen("a", 2), "alpha two")]),
+                None,
+                1,
+            )
+            .expect("first snapshot");
+        // The provisional second chunk is confirmed as it stood.
+        let second = live
+            .replace_live(
+                "a",
+                "second",
+                &chunks(&[(seen("a", 2), "alpha two"), (seen("a", 3), "alpha three")]),
+                Some(&first),
+                1,
+            )
+            .expect("second snapshot");
+        live.replace_live(
+            "a",
+            "third",
+            &chunks(&[(seen("a", 4), "alpha four")]),
+            Some(&second),
+            0,
+        )
+        .expect("third snapshot");
+        let found = |query| live.search(query, 10).expect("search").len();
+        assert_eq!(found("one"), 1, "the first committed chunk was dropped");
+        assert_eq!(found("two"), 1, "the chunk committed unchanged was dropped");
+        assert_eq!(found("three"), 0, "a replaced tail chunk was kept");
+        assert_eq!(found("four"), 1);
     }
 
     #[test]

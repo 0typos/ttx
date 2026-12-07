@@ -207,10 +207,14 @@ pub(super) fn after_replace(
     )?;
     tx.execute_batch("DELETE FROM temp.previous_commands;")?;
     tx.execute(
+        // Written only where it differs: a pass that changed nothing writes nothing.
         "UPDATE command_journal
          SET dirty = 0, floor = max(floor, coalesce((
              SELECT seq FROM command_events ORDER BY seq DESC LIMIT 1 OFFSET ?1
-         ), 0))",
+         ), 0))
+         WHERE dirty OR floor < coalesce((
+             SELECT seq FROM command_events ORDER BY seq DESC LIMIT 1 OFFSET ?1
+         ), 0)",
         [KEEP],
     )?;
     tx.execute(
@@ -392,9 +396,9 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Derived;
+    use crate::{Derived, Seen};
     use rusqlite::Connection;
-    use ttx_model::{Command, Coord, Method};
+    use ttx_model::{Command, Coord, Method, OutputBounds};
 
     fn command(id: u64, start_ns: u64, text: &str) -> Command {
         Command {
@@ -629,6 +633,117 @@ mod tests {
             index.command_changes(None, None, 1),
             Err(Error::CommandJournalUnavailable)
         ));
+    }
+
+    fn text(terminal: &str, at: u64, text: &str) -> (Seen, String) {
+        let seen = Seen {
+            terminal: terminal.into(),
+            kind: "piped".into(),
+            first_unix_ns: at,
+            last_unix_ns: at,
+            from: None,
+            to: None,
+        };
+        (seen, text.into())
+    }
+
+    #[test]
+    fn a_pass_that_derives_what_is_held_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("i.sqlite");
+        let mut index = Index::open(&path).expect("index");
+        let reader = Connection::open(&path).expect("reader");
+        // It moves when another connection commits a change to the file.
+        let version = || {
+            reader
+                .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                .expect("data version")
+        };
+        // Every optional column set, so one that always compared unequal would show.
+        let full = Command {
+            end_ns: Some(15),
+            output: OutputBounds::new(
+                Coord {
+                    segment: Id::from_u128(1),
+                    offset: 40,
+                    byte: 1,
+                },
+                Coord {
+                    segment: Id::from_u128(2),
+                    offset: 80,
+                    byte: 4,
+                },
+                Id::from_u128(1),
+                Id::from_u128(2),
+            ),
+            exit: Some(1),
+            cwd: Some("/srv".into()),
+            submission: Some(Id::from_u128(9)),
+            principal: Some("uid 1000".into()),
+            pid: Some(7),
+            ppid: Some(1),
+            stdio: Some("pipe".into()),
+            cid: Some(77),
+            output_bytes: Some(12),
+            ..command(1, 10, "first")
+        };
+        assert!(full.output.is_some(), "the fixture's bounds are ordered");
+        let mut derived = Derived {
+            commands: vec![full, command(2, 20, "second")],
+            chunks: vec![text("a", 10, "out one"), text("a", 20, "out two")],
+            ..Default::default()
+        };
+        index.replace("a", "fixture", &derived).expect("first pass");
+        let written = version();
+        index.replace("a", "fixture", &derived).expect("same pass");
+        assert_eq!(
+            version(),
+            written,
+            "an unchanged recording was written again"
+        );
+        derived.commands[1].exit = Some(0);
+        index
+            .replace("a", "fixture", &derived)
+            .expect("changed pass");
+        assert_ne!(version(), written, "a changed command was not written");
+    }
+
+    #[test]
+    fn a_recording_that_grew_keeps_the_rows_it_had() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        let rows = |index: &Index| -> Vec<i64> {
+            let mut rows = index
+                .conn
+                .prepare("SELECT rowid FROM chunk_refs ORDER BY rowid")
+                .expect("statement");
+            rows.query_map([], |row| row.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("row ids")
+        };
+        let mut derived = Derived {
+            chunks: vec![text("a", 10, "out one"), text("a", 20, "out two")],
+            ..Default::default()
+        };
+        index.replace("a", "one", &derived).expect("first pass");
+        let held = rows(&index);
+        derived.chunks.push(text("a", 30, "out three"));
+        index.replace("a", "two", &derived).expect("grown");
+        let grown = rows(&index);
+        assert_eq!(grown[..2], held[..], "earlier references were rewritten");
+        assert_eq!(grown.len(), 3);
+        // A changed row is replaced with all that follow it.
+        derived.chunks[1] = text("a", 21, "out two again");
+        index.replace("a", "three", &derived).expect("changed");
+        assert_eq!(index.search("out", 10).expect("search").len(), 3);
+        assert_eq!(rows(&index)[0], held[0]);
+        assert!(
+            index
+                .search("\"out two\" NOT again", 10)
+                .expect("old text")
+                .is_empty()
+        );
     }
 
     #[test]
