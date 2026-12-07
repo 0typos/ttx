@@ -82,6 +82,13 @@ raw_cap = "20G"
 # Flag: --text-cap.
 # text_cap = "80G"
 
+# Run records (what ran, and what it read and wrote) one user's runs may hold, each run
+# charged at least 16K; kept output is apart, under output_cap. Past it that user's oldest
+# ended runs expire; zero is no cap.
+# Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
+# Flag: --runs-cap.
+runs_cap = "8G"
+
 # Kept output one user's runs may hold.
 # Takes a size: a string with a binary unit ("20G", "512M", "4K") or whole bytes.
 # Flag: --output-cap.

@@ -552,7 +552,7 @@
     <section><h3>What happens</h3><ul>
       <li>Nothing is captured for about two seconds.</li>
       <li>Terminals still open are recorded again from then on.</li>
-      <li>No session is deleted. A lower <code>retention.output_cap</code> expires each user's oldest kept command output past the new cap, soon after the start.</li>
+      <li>No session is deleted. A lower <code>retention.output_cap</code> expires each user's oldest kept command output past the new cap, soon after the start. A lower <code>retention.runs_cap</code> does the same to each user's oldest ended runs.</li>
       <li>A configuration that does not read is refused, and the daemon is left running.</li>
     </ul></section>
   </div>

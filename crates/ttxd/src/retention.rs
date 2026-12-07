@@ -69,6 +69,14 @@ struct Pass {
     deleted: Vec<PathBuf>,
 }
 
+/// The limits only a start sets.
+pub struct AtStart {
+    /// Seconds after it ended that kept output is kept; zero is no limit.
+    pub output_max_age: u64,
+    /// Bytes one user's run records may hold; zero is no cap.
+    pub runs_cap: u64,
+}
+
 pub fn spawn(
     data: PathBuf,
     storage: Arc<Mutex<StorageStatus>>,
@@ -76,8 +84,12 @@ pub fn spawn(
     health: Arc<crate::health::Health>,
     open: Arc<Mutex<HashSet<Id>>>,
     stop: &'static AtomicBool,
-    output_max_age: u64,
+    at_start: AtStart,
 ) -> std::io::Result<()> {
+    let AtStart {
+        output_max_age,
+        runs_cap,
+    } = at_start;
     finish(&data);
     std::thread::Builder::new()
         .name("ttxd-retention".into())
@@ -114,7 +126,13 @@ pub fn spawn(
                     let status = storage
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    (Policy::of(&status), status.output_cap_bytes)
+                    (
+                        Policy {
+                            runs_cap,
+                            ..Policy::of(&status)
+                        },
+                        status.output_cap_bytes,
+                    )
                 };
                 if let Err(e) = packed.refresh(&data) {
                     pack_failed.get_or_insert(format!("count: {e}"));
@@ -500,10 +518,7 @@ fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
     std::fs::File::from(dir_fd).sync_all()
 }
 
-/// What one login user's runs may hold, whatever else the store does: sealed runs past it
-/// expire oldest first, before their text is logged if need be.
-const RUN_CAP: u64 = 2 << 30;
-/// What a run segment is charged against that cap besides its bytes: a run of a few hundred
+/// What a run segment is charged against its user's cap for runs besides its bytes: a run of a few hundred
 /// bytes still costs a directory, a segment block, an index block and a marker on the disk.
 const RUN_FLOOR: u64 = 16 << 10;
 
@@ -965,11 +980,12 @@ fn evict(
         let over = run_owner(&dir)
             .filter(|_| !c.output)
             .and_then(|uid| per_user.get_mut(&uid))
-            .filter(|bytes| **bytes > RUN_CAP);
+            .filter(|bytes| policy.runs_cap != 0 && **bytes > policy.runs_cap);
         match over {
             Some(bytes) if !(c.newest && protect_newest(&dir, &terminals, open)) => {
                 let why = format!(
-                    "retention at {now_ns}: over a user's cap for runs of {RUN_CAP} bytes\n"
+                    "retention at {now_ns}: over a user's cap for runs of {} bytes\n",
+                    policy.runs_cap
                 );
                 expire(&c.seg, &why)?;
                 *bytes = bytes.saturating_sub(c.bytes + RUN_FLOOR);
@@ -1277,6 +1293,9 @@ fn finish(data: &Path) {
 mod tests {
     use super::*;
 
+    /// The cap for a user's runs that `evict_raw` passes.
+    const RUN_CAP: u64 = 2 << 30;
+
     /// [`evict`] with only a raw cap, in the shape it had before kinds: what went, and the
     /// raw bytes held.
     fn evict_raw(
@@ -1289,6 +1308,7 @@ mod tests {
     ) -> std::io::Result<(Vec<(PathBuf, bool)>, u64)> {
         let policy = Policy {
             raw_cap: cap,
+            runs_cap: RUN_CAP,
             ..Policy::default()
         };
         let pass = evict(
@@ -1544,6 +1564,22 @@ mod tests {
             (run(1000, 1, true), run(1000, 2, true), run(1000, 3, false));
         let other = run(1001, 0, true);
         let before: u64 = 4 * (RUN_CAP / 3 + 1);
+        // A cap of zero is none.
+        let free = Policy {
+            raw_cap: u64::MAX,
+            ..Policy::default()
+        };
+        evict(
+            root,
+            &free,
+            7,
+            &Mutex::default(),
+            None,
+            None,
+            &Packed::default(),
+        )
+        .expect("evict");
+        assert!(oldest.join("only.seg").is_file());
         let (gone, held) =
             evict_raw(root, u64::MAX, 7, &Mutex::default(), None, None).expect("evict");
         // Not counted as taken by the raw cap, which the store is nowhere near.

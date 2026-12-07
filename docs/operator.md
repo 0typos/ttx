@@ -438,8 +438,8 @@ start** like any other. The level, typing and the retention limits the Storage p
 are under a fold at the foot, **Set on the Storage page**, which says where each is
 changed. **Capture rules in force** lists root's `[[rules]]` as the running daemon
 holds them, as `ttx capture` does, with the paths that match nothing now. A sign-in that may manage can change
-five of them there: `relay_commands`, `interactive_programs`, `retention.output_cap`,
-`retention.output_max_age` and
+six of them there: `relay_commands`, `interactive_programs`, `retention.runs_cap`,
+`retention.output_cap`, `retention.output_max_age` and
 `retention.output_max`. They are saved in the store (`start-config.toml` in the data
 directory, kept through a reset) and, like the level and the retention limits saved there,
 win over the file and the flags at a start; **Unset** leaves a key to the file and the
@@ -450,7 +450,8 @@ it again in place by the same flags (about two seconds without capture). A confi
 that would not read is refused before anything is saved or stopped, and the daemon is left
 running. That settings were saved and a restart asked is in the daemon's journal, as root's:
 which sign-in asked is not recorded. A lower `retention.output_cap` expires each user's oldest
-kept command output past it at the first retention pass after the restart.
+kept command output past it at the first retention pass after the restart, and a lower
+`retention.runs_cap` each user's oldest ended runs.
 
 Sizes accept bytes or binary `K`, `M`, `G`, and `T` suffixes; in the file,
 a size or age is a string (`"20G"`, `"30d"`) or a whole number of bytes or
@@ -497,7 +498,7 @@ observed copy to the hard limit. A shell that dropped output under load
 marks the gap in its recording; the observed copy is not kept to fill it.
 
 If your disk can spare about 30 GiB plus headroom, one starting point is
-`--raw-cap 10G --text-cap 20G`. Measure usage after normal work before
+`--raw-cap 10G --text-cap 20G --runs-cap 2G`. Measure usage after normal work before
 increasing either target. Larger raw limits retain more asciinema replay.
 Larger text limits retain more searchable history after raw data expires.
 
@@ -638,9 +639,11 @@ commands (`claude`, `codex`, `make`) as its kind; a run `ttx exec` launched is u
 tree they were started in (**By process** in Sort: a command sits under the
 one that started it, by process id). Its commands join the latest-commands feed when **No terminal** there
 is switched on (off by default: an agent at work starts many a minute). Runs count against the
-raw target like any recording, and a user's runs have a 2 GiB cap of their
-own: past it that user's oldest sealed runs expire first, so a storm of
-commands cannot crowd out terminal history. `ttx store delete <run id>` removes
+raw target like any recording, and a user's runs have a cap of their
+own (`--runs-cap`, `retention.runs_cap`, default 8G, each run charged at least 16K; zero
+is no cap): past it that user's oldest sealed runs expire first, so a storm of
+commands cannot crowd out terminal history, as long as the users' caps together stay
+well under the raw target. Kept output is not counted in it. `ttx store delete <run id>` removes
 a run, open or sealed: as root, or as its user on sudo's prompt, as for any
 recording (an agent cannot delete the record of
 what it ran). That is how a command line that carried a secret is taken

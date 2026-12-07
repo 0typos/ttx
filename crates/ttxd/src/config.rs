@@ -1,6 +1,6 @@
 //! ttxd's settings: built-in defaults, then the configuration file (`/etc/ttx/ttxd.toml`, or
 //! `--config`), then flags. What root saves in the store (`ttx capture level`, the dashboard's
-//! retention limits, and the four settings its Configuration page may set, in
+//! retention limits, and the settings its Configuration page may set, in
 //! `start-config.toml`) wins over all three when the daemon starts; `--print-config` shows
 //! each value with where it came from.
 
@@ -96,6 +96,9 @@ struct Cli {
     /// How long after its last write a run's segment is kept [default: none]
     #[arg(long, value_name = "AGE", value_parser = age, help_heading = "Storage and retention")]
     pipes_max_age: Option<u64>,
+    /// Run records one user's runs may hold, kept output apart [default: 8G]
+    #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
+    runs_cap: Option<u64>,
     /// Kept output one user's runs may hold [default: 4G]
     #[arg(long, value_name = "SIZE", value_parser = size, help_heading = "Storage and retention")]
     output_cap: Option<u64>,
@@ -208,6 +211,8 @@ struct RetentionFile {
     #[serde(default, deserialize_with = "size_key")]
     text_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
+    runs_cap: Option<u64>,
+    #[serde(default, deserialize_with = "size_key")]
     output_cap: Option<u64>,
     #[serde(default, deserialize_with = "size_key")]
     output_max: Option<u64>,
@@ -304,6 +309,8 @@ pub struct Options {
     pub level: Level,
     /// Bytes kept of each destination's output: half its start, half its end.
     pub output_max: u64,
+    /// Bytes one user's run records may hold, each charged a floor; zero is no cap.
+    pub runs_cap: u64,
     /// Bytes of kept output one user's runs may hold.
     pub output_cap: u64,
     /// Seconds after it ended that kept output is kept; zero is no limit.
@@ -382,6 +389,10 @@ impl Options {
         if let Some(list) = saved.interactive_programs {
             self.interactive_programs = list;
             took("interactive_programs");
+        }
+        if let Some(cap) = saved.retention.runs_cap {
+            self.runs_cap = cap;
+            took("retention.runs_cap");
         }
         if let Some(cap) = saved.retention.output_cap {
             self.output_cap = cap;
@@ -631,6 +642,7 @@ impl Options {
                 file_indexer,
                 cli.no_indexer.then_some(None).or(cli.indexer.map(Some)),
             ),
+            runs_cap: pick(s, "retention.runs_cap", 8 << 30, r.runs_cap, cli.runs_cap),
             output_cap: pick(
                 s,
                 "retention.output_cap",
@@ -676,9 +688,10 @@ impl Options {
 /// path is among them: what names a program root runs or a directory root writes is the
 /// file's alone (P79).
 pub const SAVED_FILE: &str = "start-config.toml";
-pub const SETTABLE: [&str; 5] = [
+pub const SETTABLE: [&str; 6] = [
     "relay_commands",
     "interactive_programs",
+    "retention.runs_cap",
     "retention.output_cap",
     "retention.output_max",
     "retention.output_max_age",
@@ -984,6 +997,15 @@ pub(crate) const SETTINGS: &[Setting] = &[
         example: Some("\"80G\""),
     },
     Setting {
+        key: "retention.runs_cap",
+        takes: SIZE,
+        flag: "--runs-cap",
+        doc: "Run records (what ran, and what it read and wrote) one user's runs may hold, \
+              each run charged at least 16K; kept output is apart, under output_cap. Past \
+              it that user's oldest ended runs expire; zero is no cap.",
+        example: None,
+    },
+    Setting {
         key: "retention.output_cap",
         takes: SIZE,
         flag: "--output-cap",
@@ -1267,6 +1289,11 @@ impl Options {
         row(RAW_CAP_KEY, RAW_CAP_KEY, show_size(policy.raw_cap));
         row(TEXT_CAP_KEY, TEXT_CAP_KEY, show_size(policy.text_cap));
         row(
+            "retention.runs_cap",
+            "retention.runs_cap",
+            show_size(self.runs_cap),
+        );
+        row(
             "retention.output_cap",
             "retention.output_cap",
             show_size(self.output_cap),
@@ -1540,6 +1567,7 @@ mod tests {
                 text_cap: 1000,
                 kind_caps: [0, 2 << 30, 6 << 30],
                 kind_max_ages: [90 * 60, 3600, 30 * 86400],
+                runs_cap: 0,
             }
         );
         assert!(opts.sources.iter().all(|&(_, s)| s != Source::Flag));
@@ -1589,11 +1617,13 @@ mod tests {
         assert_eq!(example.interactive_programs, defaults.interactive_programs);
         assert_eq!(
             (
+                example.runs_cap,
                 example.output_cap,
                 example.output_max,
                 example.output_max_age
             ),
             (
+                defaults.runs_cap,
                 defaults.output_cap,
                 defaults.output_max,
                 defaults.output_max_age
@@ -1868,6 +1898,7 @@ mod tests {
         set("retention.output_cap", Some("2G")).expect("save");
         assert!(set("retention.output_max_age", Some("soon")).is_err());
         set("retention.output_max_age", Some("3d")).expect("save an age");
+        set("retention.runs_cap", Some("3G")).expect("save a cap for runs");
         let started = || {
             let mut options = parse(
                 &["--interactive-programs", "foot"],
@@ -1881,6 +1912,7 @@ mod tests {
         assert_eq!(options.interactive_programs, ["kitty", "tmux: server"]);
         assert_eq!(options.output_cap, 2 << 30);
         assert_eq!(options.output_max_age, 3 * 86400);
+        assert_eq!(options.runs_cap, 3 << 30);
         assert_eq!(options.relay_commands, ["ssh"]);
         assert_eq!(options.source("interactive_programs"), Source::Saved);
         assert_eq!(options.source("relay_commands"), Source::File);
@@ -2064,6 +2096,7 @@ mod tests {
                 text_cap: 40 << 30,
                 kind_caps: [0, 0, 6 << 30],
                 kind_max_ages: [90 * 60, 30 * 86400, 0],
+                runs_cap: 0,
             }
         );
         assert_eq!(
