@@ -1560,61 +1560,8 @@ impl Index {
         // inferred command cannot satisfy an exact metadata predicate.
         let exact = *metadata != CommandFilters::default();
 
-        // Without such a predicate no hit is dropped for its command, so the
-        // newest are picked first and only theirs are looked up: a word in a
-        // million references is otherwise a million walks of a recording.
-        //
-        // With one, the matching references are numbered newest first and their
-        // commands looked up in that order, which stops at the limit: every one
-        // was looked up before the newest were chosen.
-        let _snapshot = self.conn.unchecked_transaction()?;
-        let (newest, source) = if exact {
-            self.conn.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS hits(n INTEGER PRIMARY KEY, ref INTEGER NOT NULL);
-                 DELETE FROM temp.hits;",
-            )?;
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO temp.hits(ref)
-                     SELECT r.rowid FROM text_fts JOIN chunk_refs r ON r.chunk = text_fts.rowid
-                      WHERE text_fts MATCH ?1 {filter}
-                        AND r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')
-                      ORDER BY r.last_unix_ns DESC"
-                ),
-                [query],
-            )?;
-            (
-                String::new(),
-                "temp.hits h
-                 CROSS JOIN chunk_refs r ON r.rowid = h.ref
-                 CROSS JOIN text_chunks c ON c.id = r.chunk
-                 CROSS JOIN text_fts ON text_fts.rowid = c.id",
-            )
-        } else {
-            (
-                format!(
-                    "WITH newest AS MATERIALIZED (
-                        SELECT r.rowid AS ref FROM text_fts
-                          JOIN chunk_refs r ON r.chunk = text_fts.rowid
-                         WHERE text_fts MATCH :query {filter}
-                         ORDER BY r.last_unix_ns DESC LIMIT :limit)"
-                ),
-                "newest
-                 CROSS JOIN chunk_refs r ON r.rowid = newest.ref
-                 CROSS JOIN text_chunks c ON c.id = r.chunk
-                 CROSS JOIN text_fts ON text_fts.rowid = c.id",
-            )
-        };
-        let order = if exact { "h.n" } else { "r.last_unix_ns DESC" };
-        let sql = format!(
-            "{newest}
-             SELECT p.key, r.kind, r.first_unix_ns, r.last_unix_ns,
-                    snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
-                    coalesce(r.from_segment, r.range_start), r.from_offset,
-                    cl.text, cd.path, cmd.method, r.range_end, cmd.id
-             FROM {source}
-             JOIN places p ON p.id = r.place
-             LEFT JOIN executions cmd ON cmd.id = CASE r.kind
+        let command_of = format!(
+            "CASE r.kind
                 WHEN '{COMMAND_SCREEN}' THEN ({SCREEN_COMMAND})
                 -- A command's output is seen first when the command starts, so it
                 -- is found by that instant; the walk of the recording is for the
@@ -1635,17 +1582,76 @@ impl Index {
                      -- At one instant the later in the recording, whenever it was written.
                      ORDER BY cm.start_ns DESC, cm.start_segment DESC,
                               cm.start_offset DESC, cm.start_byte DESC LIMIT 1)
-                END
+                END"
+        );
+
+        // The newest hits are picked first and only theirs are given a snippet: a
+        // word in a million references is otherwise a million of each. Without a
+        // predicate no hit is dropped for its command, so the newest are the first
+        // by time. With one, the references are set down newest first with what
+        // finds a command, and the commands looked up in that order to the limit.
+        let _snapshot = self.conn.unchecked_transaction()?;
+        let newest = if exact {
+            self.conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS hits(
+                    n INTEGER PRIMARY KEY, ref, place, kind, first_unix_ns, last_unix_ns,
+                    from_segment, range_start, from_offset);
+                 DELETE FROM temp.hits;",
+            )?;
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO temp.hits(ref, place, kind, first_unix_ns, last_unix_ns,
+                                           from_segment, range_start, from_offset)
+                     SELECT r.rowid, r.place, r.kind, r.first_unix_ns, r.last_unix_ns,
+                            r.from_segment, r.range_start, r.from_offset
+                       FROM text_fts JOIN chunk_refs r ON r.chunk = text_fts.rowid
+                      WHERE text_fts MATCH ?1 {filter}
+                        AND r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')
+                      ORDER BY r.last_unix_ns DESC"
+                ),
+                [query],
+            )?;
+            format!(
+                "SELECT r.ref FROM temp.hits r
+                   LEFT JOIN executions cmd ON cmd.id = {command_of}
+                   {COMMAND_PARTS}
+                  WHERE TRUE {COMMAND_FILTERS}
+                  ORDER BY r.n LIMIT :limit"
+            )
+        } else {
+            format!(
+                "SELECT r.rowid AS ref FROM text_fts
+                   JOIN chunk_refs r ON r.chunk = text_fts.rowid
+                  WHERE text_fts MATCH :query {filter}
+                  ORDER BY r.last_unix_ns DESC LIMIT :limit"
+            )
+        };
+        let sql = format!(
+            "WITH newest AS MATERIALIZED ({newest})
+             SELECT p.key, r.kind, r.first_unix_ns, r.last_unix_ns,
+                    snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
+                    coalesce(r.from_segment, r.range_start), r.from_offset,
+                    cl.text, cd.path, cmd.method, r.range_end, cmd.id
+             FROM newest
+             CROSS JOIN chunk_refs r ON r.rowid = newest.ref
+             CROSS JOIN text_chunks c ON c.id = r.chunk
+             CROSS JOIN text_fts ON text_fts.rowid = c.id
+             JOIN places p ON p.id = r.place
+             LEFT JOIN executions cmd ON cmd.id = {command_of}
              {COMMAND_PARTS}
-             WHERE text_fts MATCH :query {filter}
-               {COMMAND_FILTERS}
-             ORDER BY {order}
+             WHERE text_fts MATCH :query
+             ORDER BY r.last_unix_ns DESC
              LIMIT :limit"
         );
         self.set_patterns(metadata.commands)?;
         let mut stmt = self.conn.prepare(&sql)?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut params = metadata.params().to_vec();
+        // Only the pick by command reads the predicate's parameters.
+        let mut params = if exact {
+            metadata.params().to_vec()
+        } else {
+            Vec::new()
+        };
         params.extend_from_slice(named_params! { ":query": query, ":limit": limit });
         let rows = stmt.query_map(params.as_slice(), |r| {
             let hash: Vec<u8> = r.get(5)?;
@@ -1677,7 +1683,12 @@ impl Index {
                     .and_then(|bytes| bytes.try_into().ok()),
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let hits = rows.collect::<Result<_, _>>()?;
+        drop(stmt);
+        if exact {
+            self.conn.execute_batch("DELETE FROM temp.hits")?;
+        }
+        Ok(hits)
     }
 }
 
