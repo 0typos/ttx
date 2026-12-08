@@ -1276,14 +1276,39 @@ impl Index {
         // Committed text is timestamped when lines scroll away. Its
         // inferred command cannot satisfy an exact metadata predicate.
         let exact = *metadata != CommandFilters::default();
+
+        // Without such a predicate no hit is dropped for its command, so the
+        // newest are picked first and only theirs are looked up: a word in a
+        // million references is otherwise a million walks of a recording.
+        let (newest, source) = if exact {
+            (
+                String::new(),
+                "text_fts
+                 JOIN text_chunks c ON c.id = text_fts.rowid
+                 JOIN chunk_refs r ON r.chunk = c.id",
+            )
+        } else {
+            (
+                format!(
+                    "WITH newest AS MATERIALIZED (
+                        SELECT r.rowid AS ref FROM text_fts
+                          JOIN chunk_refs r ON r.chunk = text_fts.rowid
+                         WHERE text_fts MATCH :query {filter}
+                         ORDER BY r.last_unix_ns DESC LIMIT :limit)"
+                ),
+                "newest
+                 CROSS JOIN chunk_refs r ON r.rowid = newest.ref
+                 CROSS JOIN text_chunks c ON c.id = r.chunk
+                 CROSS JOIN text_fts ON text_fts.rowid = c.id",
+            )
+        };
         let sql = format!(
-            "SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
+            "{newest}
+             SELECT r.terminal, r.kind, r.first_unix_ns, r.last_unix_ns,
                     snippet(text_fts, 0, '[', ']', '…', 16), c.hash,
                     coalesce(r.from_segment, r.range_start), r.from_offset,
                     cmd.text, cmd.cwd, cmd.method, r.range_end, cmd.id
-             FROM text_fts
-             JOIN text_chunks c ON c.id = text_fts.rowid
-             JOIN chunk_refs r ON r.chunk = c.id
+             FROM {source}
              LEFT JOIN commands cmd ON cmd.id = CASE r.kind
                 WHEN '{COMMAND_SCREEN}' THEN ({SCREEN_COMMAND})
                 WHEN '{PIPED}' THEN (
