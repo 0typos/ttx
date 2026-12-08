@@ -424,23 +424,33 @@ const COMMAND_PARTS: &str = "
     LEFT JOIN command_lines cl ON cl.id = cmd.line
     LEFT JOIN dirs cd ON cd.id = cmd.dir";
 
+/// The pattern test on a command line `cl`: `temp.patterns` is empty or one matches.
+macro_rules! line_patterns {
+    () => {
+        "
+    AND (NOT EXISTS (SELECT 1 FROM temp.patterns) OR
+         (EXISTS (SELECT 1 FROM temp.patterns
+                   WHERE trim(cl.text, ' ' || char(9)) GLOB pattern)
+          AND NOT (cl.text GLOB '*[;&|`<>]*' OR instr(cl.text, '$(') > 0
+                   OR instr(cl.text, char(10)) > 0)))"
+    };
+}
+
 /// Shared predicates for command rows and hits attributed to a command: an execution
 /// `cmd` with its `COMMAND_PARTS`. A field it lacks (NULL) never passes. Text that
 /// strings commands together or redirects matches no pattern: `ls*` must not take
 /// `ls; rm -rf x`.
-const COMMAND_FILTERS: &str = "
+const COMMAND_FILTERS: &str = concat!(
+    "
     AND (:exit IS NULL OR cmd.exit = :exit)
     AND (:directory IS NULL OR cd.path = :directory)
     AND (:principal IS NULL OR cmd.principal = :principal)
     AND (:since IS NULL OR cmd.start_ns >= :since)
     AND (:before IS NULL OR cmd.start_ns < :before)
     AND (:min_duration IS NULL OR
-         (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))
-    AND (NOT EXISTS (SELECT 1 FROM temp.patterns) OR
-         (EXISTS (SELECT 1 FROM temp.patterns
-                   WHERE trim(cl.text, ' ' || char(9)) GLOB pattern)
-          AND NOT (cl.text GLOB '*[;&|`<>]*' OR instr(cl.text, '$(') > 0
-                   OR instr(cl.text, char(10)) > 0)))";
+         (cmd.end_ns >= cmd.start_ns AND cmd.end_ns - cmd.start_ns >= :min_duration))",
+    line_patterns!()
+);
 
 /// Under this many executions naming the matching command lines, the text test reads
 /// them by line; over it, by time. Measured on 11 million rows: by line costs what it
@@ -1294,7 +1304,8 @@ impl Index {
 
         // One snapshot for the lines collected and the executions read by them.
         let _snapshot = self.conn.unchecked_transaction()?;
-        let Some(by_text) = self.text_test(text)? else {
+        self.set_patterns(metadata.commands)?;
+        let Some(by_text) = self.text_test(text, !metadata.commands.is_empty())? else {
             return Ok(Vec::new());
         };
         let sql = format!(
@@ -1311,7 +1322,6 @@ impl Index {
                {without_runs}
              ORDER BY cmd.start_ns DESC, cmd.id DESC LIMIT :limit"
         );
-        self.set_patterns(metadata.commands)?;
         let mut stmt = self.conn.prepare(&sql)?;
         let (limit, page_ns, page_id) = (
             i64::try_from(limit).unwrap_or(i64::MAX),
@@ -1348,11 +1358,12 @@ impl Index {
     }
 
     /// The predicate that holds a listing to the commands whose text contains `text`,
-    /// any case: empty for no text, and none where no command line contains it. The
+    /// any case, and matches `temp.patterns` where `patterns` says it holds any: empty
+    /// for neither, and none where no command line passes. The
     /// matching lines are collected first, being few beside their executions; how many
     /// executions name them chooses whether those are read by line or by time.
-    fn text_test(&self, text: &str) -> Result<Option<&'static str>, Error> {
-        if text.is_empty() {
+    fn text_test(&self, text: &str, patterns: bool) -> Result<Option<&'static str>, Error> {
+        if text.is_empty() && !patterns {
             return Ok(Some(""));
         }
         self.conn.execute_batch(
@@ -1360,8 +1371,12 @@ impl Index {
              DELETE FROM temp.lines_hit;",
         )?;
         let lines = self.conn.execute(
-            "INSERT INTO temp.lines_hit
-             SELECT id FROM command_lines WHERE instr(lower(text), lower(?1)) > 0",
+            concat!(
+                "INSERT INTO temp.lines_hit
+                 SELECT cl.id FROM command_lines cl
+                  WHERE (?1 = '' OR instr(lower(cl.text), lower(?1)) > 0)",
+                line_patterns!()
+            ),
             [text],
         )?;
         if lines == 0 {
@@ -1548,12 +1563,32 @@ impl Index {
         // Without such a predicate no hit is dropped for its command, so the
         // newest are picked first and only theirs are looked up: a word in a
         // million references is otherwise a million walks of a recording.
+        //
+        // With one, the matching references are numbered newest first and their
+        // commands looked up in that order, which stops at the limit: every one
+        // was looked up before the newest were chosen.
+        let _snapshot = self.conn.unchecked_transaction()?;
         let (newest, source) = if exact {
+            self.conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS hits(n INTEGER PRIMARY KEY, ref INTEGER NOT NULL);
+                 DELETE FROM temp.hits;",
+            )?;
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO temp.hits(ref)
+                     SELECT r.rowid FROM text_fts JOIN chunk_refs r ON r.chunk = text_fts.rowid
+                      WHERE text_fts MATCH ?1 {filter}
+                        AND r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')
+                      ORDER BY r.last_unix_ns DESC"
+                ),
+                [query],
+            )?;
             (
                 String::new(),
-                "text_fts
-                 JOIN text_chunks c ON c.id = text_fts.rowid
-                 JOIN chunk_refs r ON r.chunk = c.id",
+                "temp.hits h
+                 CROSS JOIN chunk_refs r ON r.rowid = h.ref
+                 CROSS JOIN text_chunks c ON c.id = r.chunk
+                 CROSS JOIN text_fts ON text_fts.rowid = c.id",
             )
         } else {
             (
@@ -1570,6 +1605,7 @@ impl Index {
                  CROSS JOIN text_fts ON text_fts.rowid = c.id",
             )
         };
+        let order = if exact { "h.n" } else { "r.last_unix_ns DESC" };
         let sql = format!(
             "{newest}
              SELECT p.key, r.kind, r.first_unix_ns, r.last_unix_ns,
@@ -1602,16 +1638,15 @@ impl Index {
                 END
              {COMMAND_PARTS}
              WHERE text_fts MATCH :query {filter}
-               AND (NOT :exact OR r.kind IN ('{COMMAND_SCREEN}', '{PIPED}')) {COMMAND_FILTERS}
-             ORDER BY r.last_unix_ns DESC
+               {COMMAND_FILTERS}
+             ORDER BY {order}
              LIMIT :limit"
         );
         self.set_patterns(metadata.commands)?;
         let mut stmt = self.conn.prepare(&sql)?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut params = metadata.params().to_vec();
-        params
-            .extend_from_slice(named_params! { ":query": query, ":limit": limit, ":exact": exact });
+        params.extend_from_slice(named_params! { ":query": query, ":limit": limit });
         let rows = stmt.query_map(params.as_slice(), |r| {
             let hash: Vec<u8> = r.get(5)?;
             Ok(Hit {
