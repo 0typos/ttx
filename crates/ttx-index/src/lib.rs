@@ -1311,11 +1311,18 @@ impl Index {
              FROM {source}
              LEFT JOIN commands cmd ON cmd.id = CASE r.kind
                 WHEN '{COMMAND_SCREEN}' THEN ({SCREEN_COMMAND})
-                WHEN '{PIPED}' THEN (
+                -- A command's output is seen first when the command starts, so it
+                -- is found by that instant; the walk of the recording is for the
+                -- few written otherwise.
+                WHEN '{PIPED}' THEN coalesce((
+                    SELECT cm.id FROM commands cm
+                     WHERE cm.terminal = r.terminal AND cm.start_ns = r.first_unix_ns
+                       AND cm.start_segment = coalesce(r.from_segment, r.range_start)
+                       AND cm.start_offset = r.from_offset), (
                     SELECT cm.id FROM commands cm
                      WHERE cm.terminal = r.terminal
                        AND cm.start_segment = coalesce(r.from_segment, r.range_start)
-                       AND cm.start_offset = r.from_offset)
+                       AND cm.start_offset = r.from_offset))
                 WHEN 'committed' THEN (
                     SELECT cm.id FROM commands cm
                      WHERE cm.terminal = r.terminal AND cm.start_ns <= r.first_unix_ns
