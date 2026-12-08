@@ -36,15 +36,15 @@ const SCHEMA: &str = "
     );
     CREATE TABLE IF NOT EXISTS command_cursor_key (one INTEGER PRIMARY KEY CHECK (one = 1), secret BLOB NOT NULL);
     INSERT OR IGNORE INTO command_journal VALUES (1, randomblob(16), 0, 0);
-    CREATE TRIGGER IF NOT EXISTS journal_dirty_insert AFTER INSERT ON commands
+    CREATE TRIGGER IF NOT EXISTS journal_dirty_insert AFTER INSERT ON executions
     BEGIN
         UPDATE command_journal SET dirty = 1 WHERE dirty = 0;
     END;
-    CREATE TRIGGER IF NOT EXISTS journal_dirty_delete AFTER DELETE ON commands
+    CREATE TRIGGER IF NOT EXISTS journal_dirty_delete AFTER DELETE ON executions
     BEGIN
         UPDATE command_journal SET dirty = 1 WHERE dirty = 0;
     END;
-    CREATE TRIGGER IF NOT EXISTS journal_dirty_update AFTER UPDATE ON commands
+    CREATE TRIGGER IF NOT EXISTS journal_dirty_update AFTER UPDATE ON executions
     BEGIN
         UPDATE command_journal SET dirty = 1 WHERE dirty = 0;
     END;
@@ -573,7 +573,10 @@ mod tests {
         replace(&mut index, "a", vec![command(1, 10, "mine")]);
         let legacy = Connection::open(&path).expect("legacy connection");
         legacy
-            .execute("UPDATE commands SET text = 'changed by legacy writer'", [])
+            .execute(
+                "UPDATE executions SET principal = 'changed by legacy writer'",
+                [],
+            )
             .expect("legacy rewrite");
         assert!(matches!(
             index.command_changes(Some(initial), None, 1),
@@ -706,6 +709,70 @@ mod tests {
             .replace("a", "fixture", &derived)
             .expect("changed pass");
         assert_ne!(version(), written, "a changed command was not written");
+    }
+
+    #[test]
+    fn a_removed_commands_text_goes_unless_another_execution_names_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        replace(
+            &mut index,
+            "a",
+            vec![command(1, 10, "shared"), command(2, 20, "only here")],
+        );
+        replace(&mut index, "b", vec![command(3, 30, "shared")]);
+        let lines = |index: &Index| -> Vec<String> {
+            let mut rows = index
+                .conn
+                .prepare("SELECT text FROM command_lines ORDER BY text")
+                .expect("statement");
+            rows.query_map([], |row| row.get(0))
+                .expect("rows")
+                .collect::<Result<_, _>>()
+                .expect("lines")
+        };
+        assert_eq!(lines(&index), ["only here", "shared"]);
+
+        // A corrected command leaves its old text; a forgotten recording leaves what was its alone.
+        replace(
+            &mut index,
+            "a",
+            vec![command(1, 10, "shared"), command(2, 20, "corrected")],
+        );
+        assert_eq!(lines(&index), ["corrected", "shared"]);
+        index.forget("a").expect("forget");
+        assert_eq!(
+            lines(&index),
+            ["shared"],
+            "text of a forgotten recording was kept"
+        );
+        assert_eq!(index.commands(10).expect("commands").len(), 1);
+    }
+
+    #[test]
+    fn two_commands_of_one_text_are_corrected_in_one_pass() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut index = Index::open(&dir.path().join("i.sqlite")).expect("index");
+        replace(
+            &mut index,
+            "a",
+            vec![command(1, 10, "make"), command(2, 20, "make")],
+        );
+        replace(
+            &mut index,
+            "a",
+            vec![command(1, 10, "make all"), command(2, 20, "make test")],
+        );
+        let texts: Vec<_> = index
+            .commands(10)
+            .expect("commands")
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [Some("make test".to_owned()), Some("make all".to_owned())]
+        );
     }
 
     #[test]
