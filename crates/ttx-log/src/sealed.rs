@@ -328,7 +328,10 @@ impl Sealing {
         };
         let c = |bytes: &[u8]| std::ffi::CString::new(bytes).map_err(io::Error::other);
         let (name, temp) = (c(name.as_bytes())?, c(self.temp.as_os_str().as_bytes())?);
-        let dir = crate::tombstone::open_unfollowed(dir)?;
+        let dir = match crate::tombstone::open_unfollowed(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            dir => dir?,
+        };
         // SAFETY: openat on our directory descriptor with a plain name.
         let fd = unsafe {
             libc::openat(

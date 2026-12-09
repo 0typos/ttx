@@ -177,8 +177,14 @@ fn recording_dirs(data: &Path) -> Vec<PathBuf> {
 /// starts a new segment. None of a deleted recording, and none that has expired.
 fn finished(dir: &Path, data: &Path, open: &Mutex<HashSet<Id>>) -> Vec<PathBuf> {
     // The indexer can write the text log's directories: no link is followed out of them.
+    // A tombstone and its ledger are the recording's, beside the raw: under `text/` the
+    // ledger's name is the indexer's to make, and is not read.
     let text = dir.starts_with(data.join("text"));
-    if tombstone::is_tombstoned(dir) || (text && !tombstone::no_links(data, dir)) {
+    let left = match text {
+        true => !tombstone::no_links(data, dir),
+        false => tombstone::is_tombstoned(dir),
+    };
+    if left {
         return Vec::new();
     }
     let mut segments: Vec<PathBuf> = fs::read_dir(dir)
@@ -364,6 +370,12 @@ mod tests {
             compressor.commit(prepared, data.path(), &open);
             segments.iter().map(sealed).collect::<Vec<_>>()
         };
+
+        // A pipe where a ledger of removals would be read: never opened.
+        let pipe = data.path().join("text/runs/1000/removals");
+        let name = std::ffi::CString::new(pipe.to_str().expect("utf-8")).expect("name");
+        // SAFETY: mkfifo with a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
 
         let writer = fs::File::options()
             .append(true)
