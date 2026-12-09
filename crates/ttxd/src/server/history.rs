@@ -797,7 +797,8 @@ pub(super) fn segments_held(dir: &Path) -> Option<(u64, u64)> {
         if let Ok(meta) = entry.metadata()
             && meta.is_file()
         {
-            bytes += meta.len();
+            // What it holds, sealed or not.
+            bytes = bytes.saturating_add(ttx_log::logical_len(&entry.path()).unwrap_or(meta.len()));
             newest = newest.max(meta.modified().ok());
         }
     }

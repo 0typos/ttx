@@ -44,7 +44,7 @@ mod contract;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use cli::{Capture, Cli, Command, Dashboard, Debug, Index, Raw, Rule, Session, Store, Token};
@@ -360,6 +360,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         },
         Command::Debug { command } => match command {
             Debug::Dump { segments } => segments.iter().try_for_each(|p| dump(p)),
+            Debug::Unseal { store } => unseal(&store),
             Debug::Cat {
                 from: Some(offset),
                 segments,
@@ -427,6 +428,56 @@ fn frames(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<v1:
         let payload = payload.context("read frame")?;
         ttx_frame::decode(&payload).context("decode frame")
     }))
+}
+
+/// Write every sealed segment under `store` back as a plain one, through a scratch
+/// directory inside it, and say how many. Links are not followed. Only what the daemon
+/// seals is walked: a user's spool copies under `owned/` are never sealed, and a file
+/// there that says it is, is not the daemon's to believe. One that will not unseal is
+/// named and the rest go on.
+fn unseal(store: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::os::unix::net::UnixStream::connect(ttx_api::socket_path()).is_err(),
+        "ttxd is running: stop it first, or it seals them again and reads beside this"
+    );
+
+    // The daemon's own scratch directory, and this one's from a run that was cut off.
+    let scratch = store.join("unsealing");
+    for stale in [store.join("sealing"), scratch.clone()] {
+        match std::fs::remove_dir_all(&stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("remove {}", stale.display()));
+            }
+            _ => {}
+        }
+    }
+    std::fs::create_dir(&scratch).with_context(|| format!("create {}", scratch.display()))?;
+    let (mut unsealed, mut failed) = (0usize, 0usize);
+    let mut todo: Vec<PathBuf> = ["terminals", "host", "runs"]
+        .map(|tree| store.join(tree))
+        .into();
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let (path, Ok(kind)) = (entry.path(), entry.file_type()) else {
+                continue;
+            };
+            if kind.is_dir() {
+                todo.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "seg") {
+                match ttx_log::unseal(&path, &scratch) {
+                    Ok(done) => unsealed += usize::from(done),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("ttx: {} was not unsealed: {e}", path.display());
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_dir(&scratch).with_context(|| format!("remove {}", scratch.display()))?;
+    println!("{unsealed} segments unsealed");
+    anyhow::ensure!(failed == 0, "{failed} segments were not unsealed");
+    Ok(())
 }
 
 fn dump(path: &Path) -> anyhow::Result<()> {

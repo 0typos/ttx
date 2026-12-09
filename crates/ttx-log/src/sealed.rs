@@ -180,10 +180,12 @@ pub fn logical_len(path: &Path) -> io::Result<u64> {
             n => filled += n,
         }
     }
-    if filled == head.len() && is_sealed(&head) {
-        return Ok(u64::from_le_bytes(
-            head[24..].try_into().expect("eight bytes"),
-        ));
+    let claimed = u64::from_le_bytes(head[24..].try_into().expect("eight bytes"));
+
+    // A header that says more than a segment is ever sealed at is not believed: the
+    // file is then no more than its own bytes.
+    if filled == head.len() && is_sealed(&head) && claimed <= MAX_SEALED {
+        return Ok(claimed);
     }
     Ok(file.metadata()?.len())
 }
@@ -214,11 +216,14 @@ impl Sealing {
         if !meta.is_file() || meta.len() > MAX_SEALED {
             return Ok(None);
         }
+        // By its first bytes, before the rest is read: after a start every sealed
+        // segment is asked once.
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut bytes)?;
+        (&mut file).take(8).read_to_end(&mut bytes)?;
         if is_sealed(&bytes) {
             return Ok(None);
         }
+        file.read_to_end(&mut bytes)?;
 
         // The same descriptor's bytes, read as any reader would: a torn or damaged
         // segment keeps its evidence as it lies.
@@ -261,6 +266,20 @@ impl Sealing {
         Ok(Some(sealing))
     }
 
+    /// The segment this would replace.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// The segment's length as it was read.
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "a segment read for sealing is never empty"
+    )]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
     /// Put the sealed file in the segment's place, if the segment is still the file
     /// that was read: the same inode, length and time. `false`: it changed or went, and
     /// nothing was put anywhere.
@@ -278,8 +297,9 @@ impl Sealing {
         if !same {
             return Ok(false);
         }
+        // The directory is not synced, which callers do under a lock: after a crash
+        // the name leads to one file or the other, whole, and both read the same.
         fs::rename(&self.temp, &self.target)?;
-        sync_parent(&self.target)?;
         Ok(true)
     }
 }

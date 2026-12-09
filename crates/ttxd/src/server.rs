@@ -4298,9 +4298,16 @@ fn held(dir: &Path) -> Option<(u64, u64)> {
         if !meta.is_file() {
             continue;
         }
-        bytes += meta.len();
         let name = entry.file_name();
         let name = name.to_string_lossy();
+
+        // A segment counts as what it holds, sealed or not: a recording is no smaller
+        // in a listing, or to a filter on size, for having been sealed.
+        bytes = bytes.saturating_add(if name.ends_with(".seg") {
+            ttx_log::logical_len(&entry.path()).unwrap_or(meta.len())
+        } else {
+            meta.len()
+        });
         if name.ends_with(".seg") || name.ends_with(".out") {
             newest = newest.max(meta.modified().ok());
         }

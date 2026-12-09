@@ -463,6 +463,18 @@ actual disk usage higher. Above 125% of the raw target, the daemon can
 expire eligible raw segments before their text is indexed. Lowering a
 target may permanently remove old history or replay data.
 
+`retention.compress = true` (`--compress`) has the daemon rewrite each segment nothing
+writes to any more as zstd blocks, once, a little each minute: about a fifth of the size
+on any filesystem, with replay, export and search reading it as before. A recording
+lists at the size it holds; the storage totals and the caps count what its files take.
+It is one-way for the binaries: a ttxd or ttx older than this setting skips a sealed
+segment it cannot read. To go back, stop ttxd, run `ttx debug unseal /var/lib/ttx`, and
+take `compress` out of the file, which an older ttxd refuses as a key it does not know,
+before starting the older one. Unsealing needs about five times the sealed bytes free,
+and the caps count what files take: a store that filled to a cap while sealed loses its
+oldest recordings at the first pass after it is unsealed, unless the cap is raised first.
+The text log and anything under `owned/` are not sealed.
+
 Raw recordings come in three kinds. Shells are `ttx shell` recordings,
 with the daemon's observed copy of one once its terminal has closed (the
 daemon's own owner record names the shell's proxy only then; until then

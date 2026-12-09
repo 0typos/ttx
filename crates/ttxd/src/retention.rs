@@ -30,6 +30,8 @@ use ttx_log::tombstone;
 use crate::owned;
 use crate::retention_policy::{Kind, Policy, kind_of, run_owner};
 
+mod compress;
+
 const EVERY: Duration = Duration::from_secs(60);
 
 /// A raw segment, or a run's kept output, that could go.
@@ -75,6 +77,9 @@ pub struct AtStart {
     pub output_max_age: u64,
     /// Bytes one user's run records may hold; zero is no cap.
     pub runs_cap: u64,
+
+    /// Whether finished segments are sealed as zstd blocks (P86).
+    pub compress: bool,
 }
 
 pub fn spawn(
@@ -89,8 +94,13 @@ pub fn spawn(
     let AtStart {
         output_max_age,
         runs_cap,
+        compress,
     } = at_start;
     finish(&data);
+    compress::clear(&data)?;
+    let mut compressor = compress
+        .then(|| compress::Compressor::new(&data))
+        .transpose()?;
     std::thread::Builder::new()
         .name("ttxd-retention".into())
         .spawn(move || {
@@ -103,10 +113,30 @@ pub fn spawn(
                 // grow, and a stale read does no more than keep a copy, or a pty's count, a pass
                 // longer.
                 let owners = crate::server::owners_cached(&data);
+                // Compressed before the lock, which capture's mirror waits on too.
+                let sealing = compressor
+                    .as_mut()
+                    .map(|compressor| compressor.prepare(&data, &open));
                 // A mirror pass and an eviction wait for each other.
                 let _pass = mirror
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let (Some(compressor), Some(sealing)) = (compressor.as_mut(), sealing) {
+                    let sealed = compressor.commit(sealing, &data, &open);
+                    if sealed.segments > 0 {
+                        eprintln!(
+                            "ttxd: sealed {} segments, {} bytes in {}",
+                            sealed.segments, sealed.before, sealed.after
+                        );
+                    }
+                    if let Some(why) = compressor.failed.take() {
+                        health.emit(
+                            "retention-failed",
+                            1,
+                            &format!("a segment could not be sealed: {why}"),
+                        );
+                    }
+                }
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());

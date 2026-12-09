@@ -101,6 +101,14 @@ output_cap = "4G"
 # Flag: --output-max-age.
 output_max_age = "7d"
 
+# true rewrites each segment nothing writes to any more as zstd blocks, once: about a fifth
+# of the size, on any filesystem, read and searched as before. A ttxd older than this cannot
+# read such a segment; `ttx debug unseal` over the store, with ttxd stopped, writes them
+# back.
+# Takes true or false.
+# Flag: --compress.
+# compress = true
+
 # Output kept per destination of a run, half its start and half its end.
 # Takes a size of at least 2 bytes.
 # Flag: --output-max.

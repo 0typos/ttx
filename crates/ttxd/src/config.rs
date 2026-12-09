@@ -105,6 +105,9 @@ struct Cli {
     /// How long after it ended a run's kept output is kept [default: 7d]
     #[arg(long, value_name = "AGE", value_parser = age, help_heading = "Storage and retention")]
     output_max_age: Option<u64>,
+    /// Rewrite each finished segment once as zstd blocks: smaller, and read the same
+    #[arg(long, help_heading = "Storage and retention")]
+    compress: bool,
     /// Output kept per destination of a run, half its start and half its end [default: 5M]
     #[arg(long, value_name = "SIZE", value_parser = output_max,
           help_heading = "Storage and retention")]
@@ -218,6 +221,7 @@ struct RetentionFile {
     output_max: Option<u64>,
     #[serde(default, deserialize_with = "age_key")]
     output_max_age: Option<u64>,
+    compress: Option<bool>,
     #[serde(default)]
     pipes: KindFile,
     #[serde(default)]
@@ -315,6 +319,8 @@ pub struct Options {
     pub output_cap: u64,
     /// Seconds after it ended that kept output is kept; zero is no limit.
     pub output_max_age: u64,
+    /// Whether finished segments are sealed as zstd blocks (P86).
+    pub compress: bool,
     /// Root's rules, from the file alone.
     pub rules: Vec<Rule>,
     /// Print the configuration instead of starting: `Some(annotated)`.
@@ -656,6 +662,13 @@ impl Options {
                 7 * 86400,
                 r.output_max_age,
                 cli.output_max_age,
+            ),
+            compress: pick(
+                s,
+                "retention.compress",
+                false,
+                r.compress,
+                cli.compress.then_some(true),
             ),
             output_max: pick(
                 s,
@@ -1021,6 +1034,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
         example: None,
     },
     Setting {
+        key: "retention.compress",
+        takes: "true or false",
+        flag: "--compress",
+        doc: "true rewrites each segment nothing writes to any more as zstd blocks, once: \
+              about a fifth of the size, on any filesystem, read and searched as before. A \
+              ttxd older than this cannot read such a segment; `ttx debug unseal` over the \
+              store, with ttxd stopped, writes them back.",
+        example: Some("true"),
+    },
+    Setting {
         key: "retention.output_max",
         takes: "a size of at least 2 bytes",
         flag: "--output-max",
@@ -1302,6 +1325,11 @@ impl Options {
             "retention.output_max_age",
             "retention.output_max_age",
             show_age(self.output_max_age),
+        );
+        row(
+            "retention.compress",
+            "retention.compress",
+            self.compress.into(),
         );
         row(
             "retention.output_max",
