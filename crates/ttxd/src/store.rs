@@ -1972,7 +1972,7 @@ fn bound_frames(segment: &Path) -> Option<Vec<v1::Frame>> {
     let (version, rest) = header.split_first_chunk::<4>()?;
     let (len, count) = rest.split_first_chunk::<8>()?;
     if u32::from_le_bytes(*version) != BIND_VERSION
-        || u64::from_le_bytes(*len) != fs::metadata(segment).ok()?.len()
+        || u64::from_le_bytes(*len) != ttx_log::logical_len(segment).ok()?
     {
         return None;
     }
@@ -2128,7 +2128,10 @@ fn replay(
             }
             state.frame(frame)?;
         }
-        if n != newest && whole && fs::metadata(path).is_ok_and(|m| m.len() == reader.offset()) {
+        if n != newest
+            && whole
+            && ttx_log::logical_len(path).is_ok_and(|len| len == reader.offset())
+        {
             keep_bound_frames(path, reader.stream(), reader.offset(), &kept);
         }
     }

@@ -1,0 +1,573 @@
+//! A sealed segment: the bytes of a finished segment, in zstd blocks.
+//!
+//! A segment nothing writes to any more is rewritten once under its own name. The file
+//! starts as a segment does, with version 2, and then holds the length of the bytes it
+//! stands for, a table of blocks and the blocks, each an independent zstd frame of
+//! [`BLOCK`] of those bytes. The bytes are the whole version 1 file, its header
+//! included, so an offset into a segment means the same before and after: the search
+//! index, receipts, ledgers and checkpoints hold such offsets and none is rewritten.
+//!
+//! Nothing here depends on what the filesystem does with the file.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::{MAGIC, Reader, crc32c};
+
+/// The version a sealed segment's header carries.
+pub(crate) const VERSION: u16 = 2;
+
+/// Bytes of the segment one block stands for: a read from a cold offset decodes one.
+const BLOCK: u32 = 256 << 10;
+
+/// The zstd level: a segment is sealed once, in the background, and read at one speed
+/// whatever it was written at.
+const LEVEL: i32 = 19;
+
+/// Magic, version and stream; then the length, the block size and the block count.
+const FIXED: u64 = 6 + 2 + 16 + 8 + 4 + 4;
+
+/// One table entry: a block's compressed length and the CRC-32C of those bytes.
+const ENTRY: u64 = 8;
+
+/// The largest segment sealed, and the most a sealed file may say it stands for: one
+/// rotates at 64M, and is held in memory to be sealed. It bounds the table as well.
+const MAX_SEALED: u64 = 256 << 20;
+
+fn bad(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// Where one block lies in the file.
+struct Block {
+    at: u64,
+    len: u32,
+    crc: u32,
+}
+
+/// A sealed segment's bytes, read and sought as the segment it was.
+pub(crate) struct Blocks {
+    file: File,
+    len: u64,
+    block: u64,
+    table: Vec<Block>,
+    position: u64,
+    /// The block last decoded, by its number.
+    held: Option<(usize, Vec<u8>)>,
+}
+
+impl Blocks {
+    /// Read the header and table of `file`, which starts with a sealed segment's magic
+    /// and version. No field is trusted: the length and block size are bounded before
+    /// anything is sized by them, and the table must fill the file exactly.
+    pub(crate) fn open(mut file: File) -> io::Result<Blocks> {
+        let size = file.metadata()?.len();
+        let mut fixed = [0u8; FIXED as usize];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut fixed)
+            .map_err(|_| bad("sealed segment header cut short"))?;
+        let len = u64::from_le_bytes(fixed[24..32].try_into().expect("eight bytes"));
+        let block = u32::from_le_bytes(fixed[32..36].try_into().expect("four bytes"));
+        let count = u32::from_le_bytes(fixed[36..40].try_into().expect("four bytes"));
+        if block != BLOCK || len > MAX_SEALED {
+            return Err(bad("sealed segment block size or length out of range"));
+        }
+        if u64::from(count) != len.div_ceil(u64::from(block)) {
+            return Err(bad("sealed segment block count does not fit its length"));
+        }
+        let mut at = FIXED + u64::from(count) * ENTRY;
+        if at > size {
+            return Err(bad("sealed segment table cut short"));
+        }
+        let mut raw = vec![0u8; (u64::from(count) * ENTRY) as usize];
+        file.read_exact(&mut raw)?;
+        let mut table = Vec::with_capacity(count as usize);
+        for entry in raw.as_chunks::<{ ENTRY as usize }>().0 {
+            let len = u32::from_le_bytes(entry[..4].try_into().expect("four bytes"));
+            let crc = u32::from_le_bytes(entry[4..].try_into().expect("four bytes"));
+            table.push(Block { at, len, crc });
+            at += u64::from(len);
+        }
+        if at != size {
+            return Err(bad("sealed segment blocks do not fill the file"));
+        }
+        Ok(Blocks {
+            file,
+            len,
+            block: u64::from(block),
+            table,
+            position: 0,
+            held: None,
+        })
+    }
+
+    /// Decode block `n`, which must come out at exactly the length its place gives it.
+    fn decode(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        let entry = &self.table[n];
+        let want = (self.len - n as u64 * self.block).min(self.block) as usize;
+        let mut packed = vec![0u8; entry.len as usize];
+        self.file.seek(SeekFrom::Start(entry.at))?;
+        self.file.read_exact(&mut packed)?;
+        if crc32c(&packed) != entry.crc {
+            return Err(bad("sealed segment block failed its checksum"));
+        }
+        let bytes = zstd::bulk::decompress(&packed, want)
+            .map_err(|_| bad("sealed segment block does not decode"))?;
+        if bytes.len() != want {
+            return Err(bad("sealed segment block decodes to the wrong length"));
+        }
+        Ok(bytes)
+    }
+}
+
+impl Read for Blocks {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.position >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = (self.position / self.block) as usize;
+        if self.held.as_ref().is_none_or(|(held, _)| *held != n) {
+            self.held = Some((n, self.decode(n)?));
+        }
+        let (_, bytes) = self.held.as_ref().expect("decoded above");
+        let from = (self.position % self.block) as usize;
+        let take = buf.len().min(bytes.len() - from);
+        buf[..take].copy_from_slice(&bytes[from..from + take]);
+        self.position += take as u64;
+        Ok(take)
+    }
+}
+
+impl Seek for Blocks {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let position = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
+            SeekFrom::Current(by) => self.position.checked_add_signed(by),
+        };
+        self.position = position.ok_or_else(|| bad("seek before the start of a segment"))?;
+        Ok(self.position)
+    }
+}
+
+/// Whether `head`, the first bytes of a file, begin a sealed segment.
+pub(crate) fn is_sealed(head: &[u8]) -> bool {
+    head.len() >= 8 && &head[..6] == MAGIC && head[6..8] == VERSION.to_le_bytes()
+}
+
+/// The length of the segment at `path` as offsets into it count: the file's own length,
+/// or what a sealed segment stands for. Use it wherever an offset is held against a
+/// segment's size; what the file takes on disk is its metadata.
+///
+/// A final symlink is not followed and nothing but a regular file is read: the store's
+/// names are not all the daemon's own.
+pub fn logical_len(path: &Path) -> io::Result<u64> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(bad("not a regular segment"));
+    }
+    let mut head = [0u8; 32];
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    if filled == head.len() && is_sealed(&head) {
+        return Ok(u64::from_le_bytes(
+            head[24..].try_into().expect("eight bytes"),
+        ));
+    }
+    Ok(file.metadata()?.len())
+}
+
+/// A segment compressed beside the store and proven to read back the same, waiting to
+/// take the segment's place. Dropped without [`commit`](Self::commit), it removes its file.
+#[derive(Debug)]
+pub struct Sealing {
+    temp: PathBuf,
+    target: PathBuf,
+    inode: u64,
+    len: u64,
+    modified: SystemTime,
+    /// The size of the sealed file.
+    pub sealed_len: u64,
+}
+
+impl Sealing {
+    /// Compress the segment at `path` into a file in `temp_dir`, which must be on the
+    /// same filesystem. Nothing is put in place: that is [`commit`](Self::commit), under
+    /// whatever lock keeps the segment from being expired or deleted meanwhile.
+    ///
+    /// `None`: the segment is left as it is, because it is sealed already, does not
+    /// read clean to its end, is larger than one is ever written, or would not be smaller.
+    pub fn prepare(path: &Path, temp_dir: &Path) -> io::Result<Option<Sealing>> {
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_SEALED {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut bytes)?;
+        if is_sealed(&bytes) {
+            return Ok(None);
+        }
+
+        // The same descriptor's bytes, read as any reader would: a torn or damaged
+        // segment keeps its evidence as it lies.
+        file.seek(SeekFrom::Start(0))?;
+        let Ok(mut reader) = Reader::from_file(file, u64::MAX) else {
+            return Ok(None);
+        };
+        if reader.by_ref().any(|frame| frame.is_err()) || reader.offset() != bytes.len() as u64 {
+            return Ok(None);
+        }
+
+        let sealed = pack(&bytes)?;
+        if sealed.len() >= bytes.len() {
+            return Ok(None);
+        }
+
+        // A file of this name already there is another sealing's, or the segment
+        // itself: it is not removed, and this one fails.
+        let name = path.file_name().ok_or_else(|| bad("segment has no name"))?;
+        let temp = temp_dir.join(name);
+        let mut out = scratch(&temp, &meta)?;
+        let sealing = Sealing {
+            temp,
+            target: path.to_owned(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified()?,
+            sealed_len: sealed.len() as u64,
+        };
+        out.write_all(&sealed)?;
+
+        // Read back from the file itself before it may replace anything.
+        let mut back = Vec::with_capacity(bytes.len());
+        Blocks::open(out.try_clone()?)?.read_to_end(&mut back)?;
+        if back != bytes {
+            return Err(bad("sealed segment does not read back as it was written"));
+        }
+        keep_identity(&out, &meta)?;
+        out.sync_all()?;
+        Ok(Some(sealing))
+    }
+
+    /// Put the sealed file in the segment's place, if the segment is still the file
+    /// that was read: the same inode, length and time. `false`: it changed or went, and
+    /// nothing was put anywhere.
+    ///
+    /// The caller answers for the segment having no writer: one that holds it open and
+    /// idle is not seen here, and what it wrote afterwards would go to a file no name
+    /// leads to.
+    pub fn commit(self) -> io::Result<bool> {
+        let same = fs::symlink_metadata(&self.target).is_ok_and(|now| {
+            now.is_file()
+                && now.ino() == self.inode
+                && now.len() == self.len
+                && now.modified().is_ok_and(|at| at == self.modified)
+        });
+        if !same {
+            return Ok(false);
+        }
+        fs::rename(&self.temp, &self.target)?;
+        sync_parent(&self.target)?;
+        Ok(true)
+    }
+}
+
+impl Drop for Sealing {
+    fn drop(&mut self) {
+        // Gone already once committed.
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+/// Write a sealed segment back as it was before it was sealed: the way back to a
+/// binary that reads only version 1. Only with nothing else using the store. `false`:
+/// the segment was not sealed.
+pub fn unseal(path: &Path, temp_dir: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    let mut head = [0u8; 8];
+    if file.read_exact(&mut head).is_err() || !is_sealed(&head) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    Blocks::open(file)?.read_to_end(&mut bytes)?;
+    let name = path.file_name().ok_or_else(|| bad("segment has no name"))?;
+    let temp = temp_dir.join(name);
+    let mut out = scratch(&temp, &meta)?;
+    let placed = out
+        .write_all(&bytes)
+        .and_then(|()| keep_identity(&out, &meta))
+        .and_then(|()| out.sync_all())
+        .and_then(|()| fs::rename(&temp, path));
+    if placed.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    placed?;
+    sync_parent(path)?;
+    Ok(true)
+}
+
+/// `bytes`, a whole segment, as a sealed segment's file.
+fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let blocks: Vec<Vec<u8>> = bytes
+        .chunks(BLOCK as usize)
+        .map(|block| zstd::bulk::compress(block, LEVEL))
+        .collect::<io::Result<_>>()?;
+    let mut sealed = Vec::new();
+    sealed.extend_from_slice(MAGIC);
+    sealed.extend_from_slice(&VERSION.to_le_bytes());
+    sealed.extend_from_slice(
+        bytes
+            .get(8..24)
+            .ok_or_else(|| bad("segment has no header"))?,
+    );
+    sealed.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    sealed.extend_from_slice(&BLOCK.to_le_bytes());
+    sealed.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    for block in &blocks {
+        sealed.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        sealed.extend_from_slice(&crc32c(block).to_le_bytes());
+    }
+    for block in &blocks {
+        sealed.extend_from_slice(block);
+    }
+    Ok(sealed)
+}
+
+/// A new file at `temp` with the mode of the segment it will replace, from its first
+/// byte. It fails where a file of that name is: nothing here removes one it did not make.
+fn scratch(temp: &Path, meta: &fs::Metadata) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(meta.mode() & 0o7777)
+        .open(temp)
+}
+
+/// Give `file` the owner and modification time of the segment it replaces: retention
+/// orders by that time, and a client opens a replay's segment itself.
+fn keep_identity(file: &File, meta: &fs::Metadata) -> io::Result<()> {
+    let now = file.metadata()?;
+    if (now.uid(), now.gid()) != (meta.uid(), meta.gid()) {
+        fchown(file, Some(meta.uid()), Some(meta.gid()))?;
+    }
+    file.set_modified(meta.modified()?)
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) => File::open(dir)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ReadError, Writer};
+    use std::os::unix::fs::PermissionsExt;
+    use ttx_id::Id;
+
+    /// A segment of frames that do not compress to nothing, over several blocks, and
+    /// the offset each frame starts at.
+    fn segment(path: &Path, frames: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut writer = Writer::create(path, Id::now()).expect("create");
+        let mut written = Vec::new();
+        let mut seed = 0x9E37_79B9_u32;
+        for n in 0..frames {
+            let mut payload = format!("frame {n} ").into_bytes();
+            for _ in 0..(n % 7) * 900 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                payload.push(b'a' + (seed >> 24) as u8 % 6);
+            }
+            written.push((writer.position(), payload.clone()));
+            writer.append(&payload).expect("append");
+        }
+        writer.sync().expect("sync");
+        written
+    }
+
+    fn frames(path: &Path, from: u64) -> Vec<Vec<u8>> {
+        Reader::open_at(path, from)
+            .expect("open")
+            .collect::<Result<_, _>>()
+            .expect("frames")
+    }
+
+    #[test]
+    fn a_sealed_segment_reads_as_it_did_from_any_offset_and_unseals_to_the_same_bytes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let temp = tempfile::tempdir_in(dir.path()).expect("temp");
+        let path = dir.path().join("a.seg");
+        let written = segment(&path, 400);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("mode");
+        let before = fs::read(&path).expect("read");
+        assert!(before.len() > 3 * BLOCK as usize, "several blocks");
+        let modified = fs::metadata(&path).expect("meta").modified().expect("time");
+
+        let sealing = Sealing::prepare(&path, temp.path())
+            .expect("prepare")
+            .expect("sealable");
+        assert!(sealing.sealed_len < before.len() as u64);
+        assert!(sealing.commit().expect("commit"));
+
+        let meta = fs::metadata(&path).expect("meta");
+        assert!(meta.len() < before.len() as u64);
+        assert_eq!(meta.modified().expect("time"), modified);
+        assert_eq!(meta.mode() & 0o7777, 0o640);
+        assert_eq!(logical_len(&path).expect("length"), before.len() as u64);
+        for at in [0, 1, 57, 200, 399] {
+            let want: Vec<_> = written[at..].iter().map(|(_, p)| p.clone()).collect();
+            assert_eq!(frames(&path, written[at].0), want, "from frame {at}");
+        }
+        let bounded: Vec<_> = Reader::open_bounded(&path, written[10].0)
+            .expect("open")
+            .collect::<Result<_, _>>()
+            .expect("frames");
+        assert_eq!(bounded.len(), 10);
+        assert!(
+            Sealing::prepare(&path, temp.path())
+                .expect("prepare")
+                .is_none(),
+            "sealed once"
+        );
+
+        assert!(unseal(&path, temp.path()).expect("unseal"));
+        assert_eq!(fs::read(&path).expect("read"), before);
+        assert!(!unseal(&path, temp.path()).expect("unseal"));
+        assert_eq!(fs::read_dir(temp.path()).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn a_segment_that_is_torn_tiny_or_changed_is_left_as_it_lies() {
+        let dir = tempfile::tempdir().expect("dir");
+        let temp = tempfile::tempdir_in(dir.path()).expect("temp");
+
+        let torn = dir.path().join("torn.seg");
+        segment(&torn, 200);
+        let mut bytes = fs::read(&torn).expect("read");
+        bytes.truncate(bytes.len() - 3);
+        fs::write(&torn, &bytes).expect("write");
+        assert!(
+            Sealing::prepare(&torn, temp.path())
+                .expect("prepare")
+                .is_none()
+        );
+
+        let tiny = dir.path().join("tiny.seg");
+        segment(&tiny, 1);
+        assert!(
+            Sealing::prepare(&tiny, temp.path())
+                .expect("prepare")
+                .is_none()
+        );
+
+        // Replaced between the reading and the putting in place: not the file read.
+        let changed = dir.path().join("changed.seg");
+        segment(&changed, 200);
+        let sealing = Sealing::prepare(&changed, temp.path())
+            .expect("prepare")
+            .expect("sealable");
+        let kept = fs::read(&changed).expect("read");
+        fs::remove_file(&changed).expect("remove");
+        fs::write(&changed, &kept).expect("write");
+        assert!(!sealing.commit().expect("commit"));
+        assert_eq!(fs::read(&changed).expect("read"), kept);
+
+        // Gone, as an expiry leaves it: nothing comes back.
+        let gone = dir.path().join("gone.seg");
+        segment(&gone, 200);
+        let sealing = Sealing::prepare(&gone, temp.path())
+            .expect("prepare")
+            .expect("sealable");
+        fs::remove_file(&gone).expect("remove");
+        assert!(!sealing.commit().expect("commit"));
+        assert!(!gone.exists());
+        assert_eq!(fs::read_dir(temp.path()).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn damage_in_a_sealed_segment_is_corruption_and_never_a_writer_at_work() {
+        let dir = tempfile::tempdir().expect("dir");
+        let temp = tempfile::tempdir_in(dir.path()).expect("temp");
+        let path = dir.path().join("a.seg");
+        let written = segment(&path, 400);
+        let sealing = Sealing::prepare(&path, temp.path())
+            .expect("prepare")
+            .expect("sealable");
+        assert!(sealing.commit().expect("commit"));
+        let sealed = fs::read(&path).expect("read");
+
+        // One byte of the last block: every frame before it still reads.
+        let mut flipped = sealed.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 1;
+        fs::write(&path, &flipped).expect("write");
+        let mut reader = Reader::open(&path).expect("open");
+        let read: Vec<_> = reader.by_ref().collect();
+        assert!(read.len() > written.len() / 2);
+        assert!(matches!(read.last(), Some(Err(ReadError::Corrupt { .. }))));
+
+        // Cut short, or with a header that lies: refused at open.
+        fs::write(&path, &sealed[..sealed.len() - 9]).expect("write");
+        assert!(matches!(
+            Reader::open(&path),
+            Err(ReadError::Corrupt { offset: 0 })
+        ));
+        for (field, value) in [(32..36, 1u64), (24..32, MAX_SEALED + 1)] {
+            let mut lying = sealed.clone();
+            let width = field.len();
+            lying[field].copy_from_slice(&value.to_le_bytes()[..width]);
+            fs::write(&path, &lying).expect("write");
+            assert!(matches!(
+                Reader::open(&path),
+                Err(ReadError::Corrupt { offset: 0 })
+            ));
+        }
+
+        // Sealed bytes that end inside a frame, which sealing never writes: still not
+        // `Truncated`, which a caller would wait on.
+        let plain = dir.path().join("plain.seg");
+        segment(&plain, 40);
+        let mut torn = fs::read(&plain).expect("read");
+        torn.truncate(torn.len() - 3);
+        fs::write(&path, pack(&torn).expect("pack")).expect("write");
+        let read: Vec<_> = Reader::open(&path).expect("open").collect();
+        assert_eq!(read.len(), 40);
+        assert!(matches!(read.last(), Some(Err(ReadError::Corrupt { .. }))));
+    }
+
+    #[test]
+    fn a_sealing_never_removes_a_file_it_did_not_make() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.seg");
+        segment(&path, 200);
+        let before = fs::read(&path).expect("read");
+
+        // Its own directory as the scratch one: the name there is the segment.
+        assert!(Sealing::prepare(&path, dir.path()).is_err());
+        assert_eq!(fs::read(&path).expect("read"), before);
+
+        // Another sealing's file of the same name is left to it.
+        let temp = tempfile::tempdir_in(dir.path()).expect("temp");
+        let first = Sealing::prepare(&path, temp.path())
+            .expect("prepare")
+            .expect("sealable");
+        assert!(Sealing::prepare(&path, temp.path()).is_err());
+        assert!(first.commit().expect("commit"));
+        assert_eq!(logical_len(&path).expect("length"), before.len() as u64);
+    }
+}

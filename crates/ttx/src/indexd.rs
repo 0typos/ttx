@@ -655,7 +655,7 @@ fn one(
             .map(|p| format!(
                 "{}:{}",
                 p.file_name().unwrap_or_default().to_string_lossy(),
-                fs::metadata(p).map_or(0, |m| m.len())
+                ttx_log::logical_len(p).unwrap_or(0)
             ))
             .collect::<Vec<_>>()
             .join(",")

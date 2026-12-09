@@ -10,6 +10,9 @@
 //! [`ReadError::Truncated`], so the writer can resume by truncating to that
 //! offset. A CRC mismatch is reported as [`ReadError::Corrupt`] and reading
 //! stops, because nothing after a corrupt frame can be trusted.
+//!
+//! A segment nothing writes to any more may be sealed ([`Sealing`]): the same bytes in
+//! zstd blocks, under the same name. A [`Reader`] reads either, and offsets mean the same.
 
 mod crc32c;
 mod index;
@@ -19,6 +22,7 @@ pub mod packs;
 pub mod piped;
 pub mod removals;
 mod rotating;
+mod sealed;
 pub mod tombstone;
 pub mod unsearchable;
 
@@ -33,6 +37,7 @@ use ttx_id::Id;
 pub use crc32c::crc32c;
 pub use index::{Index, IndexWriter};
 pub use rotating::{Rotating, parse_segment_selection, retained_segments, segment_id};
+pub use sealed::{Sealing, logical_len, unseal};
 
 const MAGIC: &[u8; 6] = b"TTXSEG";
 const VERSION: u16 = 1;
@@ -188,9 +193,55 @@ fn fresh_file(mut file: File) -> io::Result<File> {
     Ok(file)
 }
 
+/// A segment's bytes as its offsets count them: the file, or a sealed one's blocks.
+enum Source {
+    Plain(File),
+    Sealed(sealed::Blocks),
+}
+
+impl Source {
+    /// Take `file` as what its first bytes say it is, positioned at its start.
+    fn open(mut file: File) -> Result<Source, ReadError> {
+        let mut head = [0u8; 8];
+        let filled = match read_fully(&mut file, &mut head) {
+            Ok(filled) => filled,
+            // Shorter than a header: for the header's own reading to say so.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
+            Err(error) => return Err(ReadError::Io(error)),
+        };
+        if sealed::is_sealed(&head[..filled]) {
+            return sealed::Blocks::open(file)
+                .map(Source::Sealed)
+                .map_err(|_| ReadError::Corrupt { offset: 0 });
+        }
+        file.rewind()?;
+        Ok(Source::Plain(file))
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Source::Plain(file) => file.read(buf),
+            Source::Sealed(blocks) => blocks.read(buf),
+        }
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match self {
+            Source::Plain(file) => file.seek(to),
+            Source::Sealed(blocks) => blocks.seek(to),
+        }
+    }
+}
+
 pub struct Reader {
     stream: Id,
-    file: BufReader<File>,
+    file: BufReader<Source>,
+    /// A sealed segment is whole: damage in one is never a writer still at work.
+    sealed: bool,
     offset: u64,
     end: u64,
     done: bool,
@@ -216,16 +267,31 @@ impl Reader {
 
     /// Read from a frame checkpoint up to an earlier snapshot's end.
     pub fn open_bounded_at(path: &Path, offset: u64, end: u64) -> Result<Reader, ReadError> {
-        let mut file = BufReader::new(File::open(path)?);
-        let stream = read_header(&mut (&mut file).take(end))?;
+        let mut reader = Self::from_file(File::open(path)?, end)?;
         let offset = offset.max(HEADER_LEN);
         if offset != HEADER_LEN {
-            file.seek(SeekFrom::Start(offset))?;
+            reader.file.seek(SeekFrom::Start(offset))?;
+            reader.offset = offset;
         }
+        Ok(reader)
+    }
+
+    /// Read an open segment from its first frame, up to `end`.
+    pub(crate) fn from_file(file: File, end: u64) -> Result<Reader, ReadError> {
+        let source = Source::open(file)?;
+        let sealed = matches!(source, Source::Sealed(_));
+        let mut file = BufReader::new(source);
+        let stream = read_header(&mut (&mut file).take(end)).map_err(|error| match error {
+            ReadError::Io(_) | ReadError::Truncated { .. } if sealed => {
+                ReadError::Corrupt { offset: 0 }
+            }
+            error => error,
+        })?;
         Ok(Reader {
             stream,
             file,
-            offset,
+            sealed,
+            offset: HEADER_LEN,
             end,
             done: false,
         })
@@ -287,7 +353,17 @@ impl Reader {
 
     fn stop(&mut self, err: ReadError) -> Option<Result<Vec<u8>, ReadError>> {
         self.done = true;
-        Some(Err(err))
+
+        // Callers take `Truncated` for a writer still at work and try again.
+        Some(Err(match err {
+            ReadError::Truncated { offset } if self.sealed => ReadError::Corrupt { offset },
+            ReadError::Io(error) if self.sealed && error.kind() == io::ErrorKind::InvalidData => {
+                ReadError::Corrupt {
+                    offset: self.offset,
+                }
+            }
+            err => err,
+        }))
     }
 }
 

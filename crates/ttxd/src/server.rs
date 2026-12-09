@@ -319,7 +319,11 @@ pub(crate) fn owners_cached(data: &Path) -> Arc<crate::delete::Owners> {
             let p = e.path();
             match e.metadata() {
                 Ok(m) if m.is_dir() => stack.push(p),
-                Ok(m) if p.extension().is_some_and(|x| x == "seg") => segs.push((p, m.len())),
+                // As offsets count it: a sealed segment is not a shrunken one.
+                Ok(m) if p.extension().is_some_and(|x| x == "seg") => {
+                    let len = ttx_log::logical_len(&p).unwrap_or(m.len());
+                    segs.push((p, len));
+                }
                 _ => {}
             }
         }
@@ -663,7 +667,8 @@ fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bo
                 Ok(None) => hit.raw_expired = true,
                 Ok(Some(paths)) => {
                     hit.replay_via_store = paths.first().is_some_and(|path| {
-                        fs::symlink_metadata(path).is_ok_and(|meta| offset < meta.len())
+                        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+                            && ttx_log::logical_len(path).is_ok_and(|len| offset < len)
                     });
                 }
                 Err(_) => {}
@@ -679,8 +684,8 @@ fn resolve_store_hit(data: &Path, hit: &mut StoreHit, requires_root: bool) -> bo
     let marker = expired_marker(&segment);
     if fs::symlink_metadata(marker).is_ok_and(|m| m.file_type().is_file()) {
         hit.raw_expired = true;
-    } else if fs::symlink_metadata(&segment)
-        .is_ok_and(|m| m.file_type().is_file() && offset < m.len())
+    } else if fs::symlink_metadata(&segment).is_ok_and(|m| m.file_type().is_file())
+        && ttx_log::logical_len(&segment).is_ok_and(|len| offset < len)
         && let Ok(path) = fs::canonicalize(segment)
         && let Some(path) = path.to_str()
         && !path.chars().any(char::is_control)
@@ -779,9 +784,10 @@ fn start_export(
             .ok_or_else(|| Status::failed_precondition("raw segment expired"))?;
         let first = files
             .first()
-            .and_then(|path| std::fs::symlink_metadata(path).ok())
+            .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+            .and_then(|path| ttx_log::logical_len(path).ok())
             .ok_or_else(|| Status::not_found("segment is unavailable"))?;
-        if offset.is_some_and(|offset| offset >= first.len()) {
+        if offset.is_some_and(|offset| offset >= first) {
             return Err(Status::invalid_argument(
                 "offset is outside the retained segment",
             ));
@@ -4263,13 +4269,20 @@ fn indexed_as_is(dir: &Path, source: &str) -> bool {
                 return true;
             }
             // Gone since it was listed: into the pack, where it was counted above.
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
+            // A segment by the length it stands for, as the indexer named it: sealing
+            // one does not make it another.
+            let len = if name.ends_with(".seg") {
+                ttx_log::logical_len(&entry.path())
+            } else {
+                entry.metadata().map(|meta| meta.len())
+            };
+            let len = match len {
+                Ok(len) => len,
                 Err(e) => {
                     return name.ends_with(".out") && e.kind() == std::io::ErrorKind::NotFound;
                 }
             };
-            names(format!("{name}:{}", meta.len()))
+            names(format!("{name}:{len}"))
         })
 }
 

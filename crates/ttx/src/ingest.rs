@@ -1424,7 +1424,7 @@ fn ingest(
         made
     ))
     .chain(segments.iter().map(|p| {
-        let len = fs::metadata(p).map_or(0, |m| m.len());
+        let len = ttx_log::logical_len(p).unwrap_or(0);
         format!(
             "{}:{len}",
             p.file_name().unwrap_or_default().to_string_lossy()
@@ -1657,7 +1657,7 @@ impl HostReader {
     /// Also names the terminals this read said something new about.
     pub(crate) fn read(&mut self, host: &Path) -> (&Host, std::collections::HashSet<String>) {
         let segments = host_segments(host);
-        let size = |seg: &Path| fs::metadata(seg).map_or(0, |file| file.len());
+        let size = |seg: &Path| ttx_log::logical_len(seg).unwrap_or(0);
         // The daemon only appends, and only to its newest segment. Anything
         // else (a segment gone, cut short, changed, or out of order) is replayed whole.
         let newest = self.read.len().saturating_sub(1);

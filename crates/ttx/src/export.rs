@@ -262,7 +262,15 @@ fn snapshot(
                 "{} is not a regular segment",
                 path.display()
             );
-            Ok((path, meta.len()))
+            // The bound is an offset into the segment, not the size of a sealed file;
+            // only the store seals, and its names are never followed.
+            let len = if store {
+                ttx_log::logical_len(&path)
+                    .with_context(|| format!("snapshot {}", path.display()))?
+            } else {
+                meta.len()
+            };
+            Ok((path, len))
         })
         .collect::<anyhow::Result<_>>()?;
     anyhow::ensure!(!is_tombstoned(dir), "recording is deleted");
