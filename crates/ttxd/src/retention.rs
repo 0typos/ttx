@@ -482,35 +482,7 @@ fn expire_unfollowed(seg: &Path, why: &str) -> std::io::Result<()> {
         return Ok(());
     };
     let c = |p: &[u8]| CString::new(p).map_err(std::io::Error::other);
-    let dir_c = c(dir.as_os_str().as_bytes())?;
-    // struct open_how (linux/openat2.h): no link anywhere on the path.
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    let how = OpenHow {
-        flags: (libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_RDONLY) as u64,
-        mode: 0,
-        resolve: libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
-    };
-    // SAFETY: openat2 with a NUL-terminated path and an open_how of the
-    // stated size; the descriptor is owned below.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            libc::AT_FDCWD,
-            dir_c.as_ptr(),
-            &raw const how,
-            size_of::<OpenHow>(),
-        )
-    };
-    let Some(fd) = i32::try_from(fd).ok().filter(|&fd| fd >= 0) else {
-        return Err(std::io::Error::last_os_error());
-    };
-    // SAFETY: open returned a fresh descriptor.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let dir_fd = tombstone::open_unfollowed(dir)?;
     let name = |ext: &str| {
         let mut n = stem.as_bytes().to_vec();
         n.push(b'.');

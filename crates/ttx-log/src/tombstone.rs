@@ -40,6 +40,43 @@ pub fn expiry(segment: &Path) -> Option<String> {
         .map(|n| n.trim().to_owned())
 }
 
+/// Open the directory `dir` with no link followed anywhere on its path: what is then
+/// done by name under the descriptor stays in the directory that was named, whatever
+/// the indexer, which can write `<data>/text/`, swaps in meanwhile.
+pub fn open_unfollowed(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // struct open_how (linux/openat2.h): no link anywhere on the path.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_RDONLY) as u64,
+        mode: 0,
+        resolve: libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
+    };
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: openat2 with a NUL-terminated path and an open_how of the
+    // stated size; the descriptor is owned below.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            dir.as_ptr(),
+            &raw const how,
+            size_of::<OpenHow>(),
+        )
+    };
+    let Some(fd) = i32::try_from(fd).ok().filter(|&fd| fd >= 0) else {
+        return Err(io::Error::last_os_error());
+    };
+    // SAFETY: open returned a fresh descriptor.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
 /// Whether no component of `path` below `data` is a symbolic link: the
 /// indexer can write `<data>/text/` and the daemon must not follow it out.
 pub fn no_links(data: &Path, path: &Path) -> bool {

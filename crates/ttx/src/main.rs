@@ -432,7 +432,7 @@ fn frames(path: &Path) -> anyhow::Result<impl Iterator<Item = anyhow::Result<v1:
 
 /// Write every sealed segment under `store` back as a plain one, through a scratch
 /// directory inside it, and say how many. Links are not followed. Only what the daemon
-/// seals is walked: a user's spool copies under `owned/` are never sealed, and a file
+/// seals is walked, the text log with it: a user's spool copies under `owned/` are never sealed, and a file
 /// there that says it is, is not the daemon's to believe. One that will not unseal is
 /// named and the rest go on.
 fn unseal(store: &Path) -> anyhow::Result<()> {
@@ -453,7 +453,7 @@ fn unseal(store: &Path) -> anyhow::Result<()> {
     }
     std::fs::create_dir(&scratch).with_context(|| format!("create {}", scratch.display()))?;
     let (mut unsealed, mut failed) = (0usize, 0usize);
-    let mut todo: Vec<PathBuf> = ["terminals", "host", "runs"]
+    let mut todo: Vec<PathBuf> = ["terminals", "host", "runs", "text"]
         .map(|tree| store.join(tree))
         .into();
     while let Some(dir) = todo.pop() {

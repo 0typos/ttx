@@ -67,8 +67,6 @@ impl Compressor {
     /// Compress segments that can no longer grow, up to the pass's budget. Nothing in
     /// the store changes: that is [`commit`](Self::commit), under the lock.
     pub(super) fn prepare(&mut self, data: &Path, open: &Mutex<HashSet<Id>>) -> Vec<Sealing> {
-        let terminals = data.join("terminals");
-
         // A reset takes the directory with the rest of the store.
         let _ = fs::DirBuilder::new().mode(0o700).create(&self.scratch);
         self.failed = None;
@@ -76,7 +74,7 @@ impl Compressor {
         let mut prepared = Vec::new();
         let mut left = BUDGET;
         for dir in recording_dirs(data) {
-            for segment in finished(&dir, &terminals, open) {
+            for segment in finished(&dir, data, open) {
                 seen.insert(segment.clone());
                 if left == 0 || self.settled.contains(&segment) {
                     continue;
@@ -117,18 +115,23 @@ impl Compressor {
         data: &Path,
         open: &Mutex<HashSet<Id>>,
     ) -> Sealed {
-        let terminals = data.join("terminals");
         let mut sealed = Sealed::default();
         for sealing in prepared {
             let segment = sealing.target().to_owned();
             let still = segment
                 .parent()
-                .is_some_and(|dir| finished(dir, &terminals, open).contains(&segment));
+                .is_some_and(|dir| finished(dir, data, open).contains(&segment));
             let (before, after) = (sealing.len(), sealing.sealed_len);
             if !still {
                 continue;
             }
-            match sealing.commit() {
+            let text = segment.starts_with(data.join("text"));
+            let placed = if text {
+                sealing.commit_unwritten()
+            } else {
+                sealing.commit()
+            };
+            match placed {
                 Ok(true) => {
                     sealed.segments += 1;
                     sealed.before += before;
@@ -136,17 +139,20 @@ impl Compressor {
                     self.settled.insert(segment);
                 }
                 Ok(false) => {}
-                // Another filesystem under the store, say: said, not tried for ever in silence.
-                Err(e) => self.failed = Some(format!("{}: {e}", segment.display())),
+                // Another filesystem under the store, or one with no leases, say: said
+                // once, and not compressed again each pass until the next start.
+                Err(e) => {
+                    self.failed = Some(format!("{}: {e}", segment.display()));
+                    self.settled.insert(segment);
+                }
             }
         }
         sealed
     }
 }
 
-/// The directories whose segments the daemon alone writes: a terminal's, a run's, a
-/// boot's host log. Not `owned/`, whose store copy grows by byte append from a spool,
-/// and not the text log, whose writer is the indexer.
+/// The directories whose segments are sealed: a terminal's, a run's, a boot's host log,
+/// which the daemon alone writes, and the text log's, which the indexer writes. Not `owned/`, whose store copy grows by byte append from a spool.
 fn recording_dirs(data: &Path) -> Vec<PathBuf> {
     let children = |dir: PathBuf| {
         fs::read_dir(dir)
@@ -159,16 +165,20 @@ fn recording_dirs(data: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = children(data.join("terminals"))
         .chain(children(data.join("host")))
         .chain(children(data.join("runs")).flat_map(children))
+        .chain(super::text_dirs(data))
         .collect();
     dirs.sort();
     dirs
 }
 
 /// The segments of `dir` nothing will write to again: every one but the newest, and
-/// the newest where retention's own rule says it cannot grow. None of a deleted
-/// recording, and none that has expired.
-fn finished(dir: &Path, terminals: &Path, open: &Mutex<HashSet<Id>>) -> Vec<PathBuf> {
-    if tombstone::is_tombstoned(dir) {
+/// the newest where retention's own rule says it cannot grow. In the text log, whose
+/// writer is the indexer, every one nothing holds open for writing: a log opened again
+/// starts a new segment. None of a deleted recording, and none that has expired.
+fn finished(dir: &Path, data: &Path, open: &Mutex<HashSet<Id>>) -> Vec<PathBuf> {
+    // The indexer can write the text log's directories: no link is followed out of them.
+    let text = dir.starts_with(data.join("text"));
+    if tombstone::is_tombstoned(dir) || (text && !tombstone::no_links(data, dir)) {
         return Vec::new();
     }
     let mut segments: Vec<PathBuf> = fs::read_dir(dir)
@@ -180,7 +190,9 @@ fn finished(dir: &Path, terminals: &Path, open: &Mutex<HashSet<Id>>) -> Vec<Path
         .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
         .collect();
     segments.sort();
-    if protect_newest(dir, terminals, open) {
+    if text {
+        segments.retain(|segment| ttx_log::unwritten(segment));
+    } else if protect_newest(dir, &data.join("terminals"), open) {
         segments.pop();
     }
     segments.retain(|segment| !tombstone::expired_marker(segment).exists());
@@ -336,6 +348,30 @@ mod tests {
             [true, true]
         );
         assert_eq!(host.iter().map(sealed).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn the_text_log_is_sealed_but_for_a_segment_its_writer_holds() {
+        let data = tempfile::tempdir().expect("data");
+        let open = Mutex::default();
+        let segments = two_segments(&data.path().join("text/runs/1000"), "run");
+        let sealed = |path: &PathBuf| {
+            ttx_log::logical_len(path).expect("length") != fs::metadata(path).expect("meta").len()
+        };
+        let mut compressor = Compressor::new(data.path()).expect("compressor");
+        let mut pass = || {
+            let prepared = compressor.prepare(data.path(), &open);
+            compressor.commit(prepared, data.path(), &open);
+            segments.iter().map(sealed).collect::<Vec<_>>()
+        };
+
+        let writer = fs::File::options()
+            .append(true)
+            .open(&segments[1])
+            .expect("writer");
+        assert_eq!(pass(), [true, false]);
+        drop(writer);
+        assert_eq!(pass(), [true, true]);
     }
 
     #[test]

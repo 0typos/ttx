@@ -196,6 +196,7 @@ pub fn logical_len(path: &Path) -> io::Result<u64> {
 pub struct Sealing {
     temp: PathBuf,
     target: PathBuf,
+    device: u64,
     inode: u64,
     len: u64,
     modified: SystemTime,
@@ -211,11 +212,17 @@ impl Sealing {
     /// `None`: the segment is left as it is, because it is sealed already, does not
     /// read clean to its end, is larger than one is ever written, or would not be smaller.
     pub fn prepare(path: &Path, temp_dir: &Path) -> io::Result<Option<Sealing>> {
-        let mut file = File::open(path)?;
+        // Not every directory sealed is the daemon's own: no final link is followed,
+        // nothing waits on a pipe, and no more is read than a segment ever holds.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > MAX_SEALED {
             return Ok(None);
         }
+        let mut file = file.take(MAX_SEALED);
         // By its first bytes, before the rest is read: after a start every sealed
         // segment is asked once.
         let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -224,6 +231,7 @@ impl Sealing {
             return Ok(None);
         }
         file.read_to_end(&mut bytes)?;
+        let mut file = file.into_inner();
 
         // The same descriptor's bytes, read as any reader would: a torn or damaged
         // segment keeps its evidence as it lies.
@@ -248,6 +256,7 @@ impl Sealing {
         let sealing = Sealing {
             temp,
             target: path.to_owned(),
+            device: meta.dev(),
             inode: meta.ino(),
             len: meta.len(),
             modified: meta.modified()?,
@@ -290,7 +299,7 @@ impl Sealing {
     pub fn commit(self) -> io::Result<bool> {
         let same = fs::symlink_metadata(&self.target).is_ok_and(|now| {
             now.is_file()
-                && now.ino() == self.inode
+                && (now.dev(), now.ino()) == (self.device, self.inode)
                 && now.len() == self.len
                 && now.modified().is_ok_and(|at| at == self.modified)
         });
@@ -302,6 +311,101 @@ impl Sealing {
         fs::rename(&self.temp, &self.target)?;
         Ok(true)
     }
+
+    /// [`commit`](Self::commit) for a segment another process writes, in a directory it
+    /// can change (the text log, which is the indexer's): no link is followed on the
+    /// way there, the segment is the file that was read and nothing holds it open for
+    /// writing, and the two files change places, so a segment removed meanwhile is not
+    /// put back. `false`: it changed, went or is being written, and nothing was placed.
+    ///
+    /// It rests on a log opened again starting a new segment: what no writer holds now
+    /// is not written again.
+    pub fn commit_unwritten(self) -> io::Result<bool> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let (Some(dir), Some(name)) = (self.target.parent(), self.target.file_name()) else {
+            return Ok(false);
+        };
+        let c = |bytes: &[u8]| std::ffi::CString::new(bytes).map_err(io::Error::other);
+        let (name, temp) = (c(name.as_bytes())?, c(self.temp.as_os_str().as_bytes())?);
+        let dir = crate::tombstone::open_unfollowed(dir)?;
+        // SAFETY: openat on our directory descriptor with a plain name.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(e)
+            };
+        }
+        // SAFETY: openat returned a fresh descriptor.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let now = file.metadata()?;
+        let same = now.is_file()
+            && (now.dev(), now.ino()) == (self.device, self.inode)
+            && now.len() == self.len
+            && now.modified().is_ok_and(|at| at == self.modified);
+
+        // The lease lasts until `file` closes, past the exchange. It tells of a writer
+        // there is; that none comes later rests on a segment only ever being created.
+        if !same || !lease(&file)? {
+            return Ok(false);
+        }
+        // SAFETY: renameat2 with NUL-terminated names and an open directory.
+        let exchanged = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                temp.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        match exchanged {
+            0 => Ok(true),
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::NotFound => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+/// Take a read lease on `file`, which the kernel grants only while nothing holds it
+/// open for writing. `false`: something does. Held until `file` closes.
+fn lease(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // A lease broken while held is signalled, and the signal unhandled ends the
+    // process: it is ignored, the lease being given up within the call that took it.
+    static IGNORED: std::sync::Once = std::sync::Once::new();
+    // SAFETY: a signal disposition, set once.
+    IGNORED.call_once(|| unsafe {
+        libc::signal(libc::SIGIO, libc::SIG_IGN);
+    });
+    // SAFETY: fcntl on an open descriptor.
+    let taken = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) };
+    match taken {
+        0 => Ok(true),
+        _ if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether nothing holds the segment at `path` open for writing, as far as can be told
+/// from outside the lock: [`Sealing::commit_unwritten`] asks again, and it is there
+/// that a filesystem with no leases is an error, so here it passes.
+pub fn unwritten(path: &Path) -> bool {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .is_ok_and(|file| lease(&file).unwrap_or(true))
 }
 
 impl Drop for Sealing {
@@ -468,6 +572,66 @@ mod tests {
         assert!(unseal(&path, temp.path()).expect("unseal"));
         assert_eq!(fs::read(&path).expect("read"), before);
         assert!(!unseal(&path, temp.path()).expect("unseal"));
+        assert_eq!(fs::read_dir(temp.path()).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn a_segment_another_writes_is_sealed_only_once_no_writer_holds_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let temp = tempfile::tempdir_in(dir.path()).expect("temp");
+        let log = dir.path().join("log");
+        fs::create_dir(&log).expect("log");
+        let path = log.join("a.seg");
+        segment(&path, 200);
+        let plain = fs::read(&path).expect("read");
+        let prepare = || {
+            Sealing::prepare(&path, temp.path())
+                .expect("prepare")
+                .expect("worth it")
+        };
+
+        let writer = File::options().append(true).open(&path).expect("writer");
+        assert!(!unwritten(&path));
+        assert!(!prepare().commit_unwritten().expect("commit"));
+        assert_eq!(fs::read(&path).expect("read"), plain, "left to its writer");
+        drop(writer);
+
+        // The directory swapped for a link to another holding the same file.
+        let (aside, other) = (dir.path().join("aside"), dir.path().join("other"));
+        fs::create_dir(&other).expect("other");
+        fs::hard_link(&path, other.join("a.seg")).expect("link");
+        let sealing = prepare();
+        fs::rename(&log, &aside).expect("aside");
+        std::os::unix::fs::symlink(&other, &log).expect("swap");
+        assert!(sealing.commit_unwritten().is_err(), "no link is followed");
+        assert_eq!(fs::read(other.join("a.seg")).expect("read"), plain);
+        fs::remove_file(&log).expect("unswap");
+        fs::rename(&aside, &log).expect("back");
+
+        // A link or a pipe under a segment's name is not read, nor waited on.
+        let (link, pipe) = (log.join("link.seg"), log.join("pipe.seg"));
+        std::os::unix::fs::symlink(&path, &link).expect("link");
+        let name = std::ffi::CString::new(pipe.to_str().expect("utf-8")).expect("name");
+        // SAFETY: mkfifo with a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(Sealing::prepare(&link, temp.path()).is_err());
+        assert!(
+            Sealing::prepare(&pipe, temp.path())
+                .expect("prepare")
+                .is_none()
+        );
+
+        // Removed after it was read: not put back.
+        let sealing = prepare();
+        fs::rename(&path, log.join("gone")).expect("remove");
+        assert!(!sealing.commit_unwritten().expect("commit"));
+        assert!(!path.exists());
+        fs::rename(log.join("gone"), &path).expect("back");
+
+        assert!(unwritten(&path));
+        assert!(prepare().commit_unwritten().expect("commit"));
+        assert!(fs::metadata(&path).expect("meta").len() < plain.len() as u64);
+        assert_eq!(frames(&path, 0).len(), 200);
         assert_eq!(fs::read_dir(temp.path()).expect("list").count(), 0);
     }
 

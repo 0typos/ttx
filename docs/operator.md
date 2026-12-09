@@ -473,7 +473,7 @@ take `compress` out of the file, which an older ttxd refuses as a key it does no
 before starting the older one. Unsealing needs about five times the sealed bytes free,
 and the caps count what files take: a store that filled to a cap while sealed loses its
 oldest recordings at the first pass after it is unsealed, unless the cap is raised first.
-The text log and anything under `owned/` are not sealed.
+The text log is sealed with the rest; anything under `owned/` is not.
 
 Raw recordings come in three kinds. Shells are `ttx shell` recordings,
 with the daemon's observed copy of one once its terminal has closed (the
@@ -516,8 +516,8 @@ Larger text limits retain more searchable history after raw data expires.
 
 The SQLite search index stores each identical rendered text chunk once,
 with a reference for every occurrence. The raw recording segments and
-derived-text archive are currently uncompressed. There is no raw-output
-deduplication or compressed long-term archive tier yet.
+derived-text archive are uncompressed unless `retention.compress` is set.
+There is no raw-output deduplication yet.
 
 ### Open the local dashboard
 
