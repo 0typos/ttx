@@ -1891,15 +1891,7 @@ impl Ttxd for Service {
         let req = request.into_inner();
         self.run_history(uid, move |binary, data| {
             let scope = owner_history_scope(uid, &peer, "the store is searched")?;
-            search_child(
-                binary,
-                data,
-                scope,
-                req.query,
-                req.limit,
-                req.recording,
-                req.filters,
-            )
+            search_child(binary, data, scope, req)
         })
         .await
     }
@@ -1914,15 +1906,15 @@ impl Ttxd for Service {
         self.run_history(uid, move |binary, data| {
             let (owner, id) = grant_recording(&grants, &req.token, uid, binary)?;
             let scope = HistoryScope::OwnedRecording { uid: owner, id };
-            let reply = search_child(
-                binary,
-                data,
-                scope,
-                req.query,
-                req.limit,
-                req.recording,
-                req.filters,
-            )?;
+            let asked = SearchStoreRequest {
+                query: req.query,
+                limit: req.limit,
+                recording: req.recording,
+                filters: req.filters,
+                cursor: req.cursor,
+                oldest_first: req.oldest_first,
+            };
+            let reply = search_child(binary, data, scope, asked)?;
             grant_recording(&grants, &req.token, uid, binary)?;
             Ok(reply)
         })

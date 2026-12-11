@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tonic::Status;
 use ttx_api::v1::{
@@ -117,13 +117,21 @@ pub(super) fn search_child(
     binary: &Path,
     data: &Path,
     scope: HistoryScope,
-    query: String,
-    limit: u32,
-    recording: Option<String>,
-    filters: Option<ttx_api::v1::CommandFilters>,
+    asked: ttx_api::v1::SearchStoreRequest,
 ) -> Result<SearchStoreReply, Status> {
+    let ttx_api::v1::SearchStoreRequest {
+        query,
+        limit,
+        recording,
+        filters,
+        cursor,
+        oldest_first,
+    } = asked;
     if query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
+    }
+    if !matches!(cursor.len(), 0 | 44) {
+        return Err(Status::invalid_argument("invalid search cursor"));
     }
     if let Some(filters) = &filters {
         filters.validate().map_err(Status::invalid_argument)?;
@@ -140,36 +148,64 @@ pub(super) fn search_child(
     if keys.as_ref().is_some_and(Vec::is_empty) {
         return Ok(SearchStoreReply {
             filters_applied: filtered,
+            paged: true,
             ..Default::default()
         });
     }
     let all = keys.is_none();
-    let request = ttx_api::v1::SearchChildRequest {
+    let mut request = ttx_api::v1::SearchChildRequest {
         query,
         keys: keys.clone().unwrap_or_default(),
         limit: limit.clamp(1, 250),
         all,
         filters,
+        search_cursor: cursor,
+        oldest_first,
         ..Default::default()
     };
-    let mut reply: SearchStoreReply = history_child(binary, data, "__search", request)?;
-    if filtered && !reply.filters_applied {
-        return Err(Status::failed_precondition(
-            "update ttx to apply output search metadata filters",
-        ));
-    }
-    reply.filters_applied = filtered;
-    if let Some(keys) = keys {
-        let keys: std::collections::HashSet<_> = keys.into_iter().collect();
-        reply.hits.retain(|h| keys.contains(&h.recording));
-    }
+    let keys: Option<std::collections::HashSet<_>> = keys.map(|keys| keys.into_iter().collect());
     let mut unsearchable = Unsearchables::default();
-    reply.hits.retain_mut(|hit| {
-        !unsearchable.hides_hit(data, hit)
-            && !removed_output(data, hit)
-            && resolve_store_hit(data, hit, requires_root)
-    });
-    Ok(reply)
+    let started = Instant::now();
+    // The page before, where it held nothing to show: what the caller gets if the
+    // search cannot go on from it.
+    let mut reached = None;
+    loop {
+        let paging = !request.search_cursor.is_empty() || oldest_first;
+        let mut reply: SearchStoreReply =
+            match history_child(binary, data, "__search", request.clone()) {
+                Ok(reply) => reply,
+                Err(error) => return reached.ok_or(error),
+            };
+        if filtered && !reply.filters_applied {
+            return Err(Status::failed_precondition(
+                "update ttx to apply output search metadata filters",
+            ));
+        }
+        if paging && !reply.paged {
+            return Err(Status::failed_precondition("update ttx to page a search"));
+        }
+        reply.filters_applied = filtered;
+        if let Some(keys) = &keys {
+            reply.hits.retain(|h| keys.contains(&h.recording));
+        }
+        reply.hits.retain_mut(|hit| {
+            !unsearchable.hides_hit(data, hit)
+                && !removed_output(data, hit)
+                && resolve_store_hit(data, hit, requires_root)
+        });
+
+        // A page none of whose hits may be shown is not handed back empty while there is
+        // time to look further: a caller would ask again for each such page. The time
+        // is short of what a caller waits, with a last child still to run.
+        if !reply.hits.is_empty()
+            || reply.next_cursor.is_empty()
+            || started.elapsed() > Duration::from_millis(1500)
+        {
+            return Ok(reply);
+        }
+        request.search_cursor.clone_from(&reply.next_cursor);
+        reached = Some(reply);
+    }
 }
 
 /// Query derived commands for eligible recordings and check that each still exists.
@@ -854,7 +890,8 @@ mod tests {
 set -eu
 index=${2%/*}
 [ "$1" = "$(/bin/cat "$index/expected-operation")" ]
-/bin/cmp -s "$index/expected-request" -
+# A request other than the expected one is answered only where a test left a reply for it.
+/bin/cmp -s "$index/expected-request" - || exec /bin/cat "$index/reply-next"
 exec /bin/cat "$index/reply"
 "#,
         )
@@ -936,10 +973,12 @@ exec /bin/cat "$index/reply"
                 Path::new("/unused"),
                 store.path(),
                 HistoryScope::Owner(1000),
-                query,
-                1,
-                None,
-                Some(filters),
+                ttx_api::v1::SearchStoreRequest {
+                    query,
+                    limit: 1,
+                    filters: Some(filters),
+                    ..Default::default()
+                },
             )
         };
         let filter = CommandFilters {
@@ -1502,6 +1541,7 @@ exec /bin/cat "$index/reply"
                     },
                 ],
                 filters_applied: true,
+                ..Default::default()
             };
             let worker = history_worker(data, "__search", &request, &reply);
             let scoped = || {
@@ -1509,10 +1549,13 @@ exec /bin/cat "$index/reply"
                     &worker,
                     data,
                     HistoryScope::Owner(1000),
-                    "match".into(),
-                    500,
-                    Some(own.clone()),
-                    Some(filters.clone()),
+                    ttx_api::v1::SearchStoreRequest {
+                        query: "match".into(),
+                        limit: 500,
+                        recording: Some(own.clone()),
+                        filters: Some(filters.clone()),
+                        ..Default::default()
+                    },
                 )
             };
             let result = scoped().expect("scoped search");
@@ -1520,6 +1563,26 @@ exec /bin/cat "$index/reply"
             assert_eq!(result.hits.len(), 1);
             assert_eq!(result.hits[0].recording, own);
             assert!(result.hits[0].replay_requires_root);
+
+            // A page none of whose hits may be shown is followed to the next, and a
+            // worker that did not follow the cursor is not believed.
+            let mut hidden = reply.clone();
+            hidden.hits.remove(0);
+            hidden.next_cursor = vec![1; 44];
+            history_worker(data, "__search", &request, &hidden);
+            let next = data.join("index").join("reply-next");
+            let mut second = reply.clone();
+            std::fs::write(&next, second.encode_to_vec()).expect("an older worker's page");
+            assert_eq!(
+                scoped().unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+            second.paged = true;
+            std::fs::write(&next, second.encode_to_vec()).expect("next page");
+            let result = scoped().expect("search past a hidden page");
+            assert_eq!(result.hits.len(), 1);
+            assert!(result.next_cursor.is_empty());
+            std::fs::remove_file(&next).expect("no second page");
 
             reply.filters_applied = false;
             history_worker(data, "__search", &request, &reply);
@@ -1538,10 +1601,10 @@ exec /bin/cat "$index/reply"
                 &worker,
                 data,
                 HistoryScope::All,
-                "match".into(),
-                0,
-                None,
-                None,
+                ttx_api::v1::SearchStoreRequest {
+                    query: "match".into(),
+                    ..Default::default()
+                },
             )
             .expect("unrestricted search");
             assert!(!result.filters_applied);

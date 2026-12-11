@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -282,8 +282,8 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
                 .await?
                 .into_inner();
             anyhow::ensure!(hits.filters_applied, "update ttxd to search sessions");
-            let hits = hits.hits;
-            complete &= hits.len() < RECORDINGS as usize;
+            let (hits, more) = (hits.hits, hits.next_cursor);
+            complete &= hits.len() < RECORDINGS as usize && more.is_empty();
             for hit in hits {
                 let entry = found.entry(hit.recording).or_default();
                 entry.hits += 1;
@@ -454,25 +454,52 @@ pub(super) async fn search(Query(filter): Query<History>) -> Reply {
     let filters = filter.filters();
     dashboard_call(async {
         let mut daemon = connect().await?;
-        let reply = daemon
-            .search_store(SearchStoreRequest {
-                query: fts_query(&[filter.query.unwrap_or_default()]),
-                limit: PAGE,
-                recording: filter.recording.clone(),
-                filters: filters.clone(),
-            })
-            .await?
-            .into_inner();
-        anyhow::ensure!(
-            filters.is_none() || reply.filters_applied,
-            "update ttxd to filter output matches"
-        );
-        let hits = reply.hits.into_iter().map(|hit| json!({
+        let query = fts_query(&[filter.query.unwrap_or_default()]);
+        let (mut found, mut cursor) = (Vec::new(), Vec::new());
+        let started = Instant::now();
+
+        // A page is what the daemon found in the time one search has: the next goes on
+        // from it, further back, while the pages come quickly. A page asked for late
+        // would outlast the time this reply has.
+        loop {
+            let asked = daemon
+                .search_store(SearchStoreRequest {
+                    query: query.clone(),
+                    limit: PAGE - found.len() as u32,
+                    recording: filter.recording.clone(),
+                    filters: filters.clone(),
+                    cursor: cursor.clone(),
+                    oldest_first: false,
+                })
+                .await;
+            let reply = match asked {
+                Ok(reply) => reply.into_inner(),
+                // What earlier pages found is shown, and said to be short.
+                Err(_) if !found.is_empty() => break,
+                Err(error) => return Err(error.into()),
+            };
+            anyhow::ensure!(
+                filters.is_none() || reply.filters_applied,
+                "update ttxd to filter output matches"
+            );
+            found.extend(reply.hits);
+            cursor = reply.next_cursor;
+            if cursor.is_empty()
+                || found.len() >= PAGE as usize
+                || started.elapsed() > Duration::from_millis(1500)
+            {
+                break;
+            }
+        }
+
+        // Stopped for time with history left: the oldest output was not searched.
+        let unfinished = !cursor.is_empty() && found.len() < PAGE as usize;
+        let hits = found.into_iter().map(|hit| json!({
             "recording": hit.recording, "kind": hit.kind, "time_ms": hit.last_unix_ns / 1_000_000,
             "match": hit.snippet, "command": hit.command, "directory": hit.cwd,
             "command_id": hit.command_id.as_deref().and_then(super::id_string),
         })).collect::<Vec<_>>();
-        Ok(json!({ "hits": hits }))
+        Ok(json!({ "hits": hits, "unfinished": unfinished }))
     })
     .await
 }

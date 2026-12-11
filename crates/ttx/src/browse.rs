@@ -151,12 +151,20 @@ impl Screen {
                 }
             }
             View::Output if query.is_empty() => Rows::Output(Vec::new()),
-            View::Output => Rows::Output(
-                search_store(std::slice::from_ref(&query), recording.clone(), None)?
-                    .into_iter()
-                    .map(SearchResult::from)
-                    .collect(),
-            ),
+            View::Output => {
+                let mut rows = Vec::new();
+                search_store(
+                    std::slice::from_ref(&query),
+                    recording.clone(),
+                    None,
+                    false,
+                    |hits| {
+                        rows.extend(hits.into_iter().map(SearchResult::from));
+                        Ok(())
+                    },
+                )?;
+                Rows::Output(rows)
+            }
         };
         Ok(Self {
             view,

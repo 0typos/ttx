@@ -1454,7 +1454,13 @@ ttx index commands --store --id "$command_id" --json
 ttx index commands --store --exit 2 --directory /src --min-duration-ms 100 --json
 ttx search --store --exit 2 --directory /src 'config unavailable'
 ttx search --store --kind shells --since 2d --command 'cargo *' 'error'
+ttx search --store --oldest --pretty 'config unavailable'
 ```
+
+A search prints its newest hits first, as it finds them, and reads further back
+until it has 50 or history ends; `--oldest` starts from the oldest instead. A
+word that is everywhere answers at once. A filter that few hits pass takes as
+long as the history it has to read, and prints what it finds on the way.
 
 Command listings keep the existing table format unless you pass `--json`.
 `--match` filters on a literal command input substring. `--id` selects one

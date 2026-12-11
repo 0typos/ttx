@@ -2744,6 +2744,7 @@ async function searchHistory(query) {
       // The daemon ties these filters to commands, and leaves out output it cannot tie to one.
       Object.keys(asked).some(name => name !== "kind") ? "Filters on exit, directory, time or duration leave out output that is not tied to a command." : "",
       untold.length && found.loose.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output outside a command.` : "",
+      data.unfinished ? "The search ran out of time before the oldest output: narrow it to reach further back." : "",
       failed ? `Some commands could not be looked up (${failed}); their matches are listed outside a command. Search again in a moment.` : ""].filter(Boolean).join(" "));
   } catch (error) {
     if (request !== searchRequest) return;

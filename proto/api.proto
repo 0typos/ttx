@@ -534,6 +534,10 @@ message SearchStoreRequest {
   uint32 limit = 2;
   optional string recording = 3;
   optional CommandFilters filters = 4;
+  // A reply's `next_cursor`: the hits after that page. Empty: from the newest, or
+  // with `oldest_first` the oldest. A reply says with `paged` that it took both.
+  bytes cursor = 5;
+  bool oldest_first = 6;
 }
 
 message SearchGrantedStoreRequest {
@@ -542,6 +546,8 @@ message SearchGrantedStoreRequest {
   string token = 3;
   optional string recording = 4;
   optional CommandFilters filters = 5;
+  bytes cursor = 6;
+  bool oldest_first = 7;
 }
 
 message ListStoreCommandsRequest {
@@ -844,6 +850,12 @@ message StoreHit {
 message SearchStoreReply {
   repeated StoreHit hits = 1;
   bool filters_applied = 2;
+  // Where the next page starts. Empty: nothing lies further. A page may hold fewer
+  // hits than asked for, or none, and still have more after it: a search gives what it
+  // found in the time it has, and says how far it got.
+  bytes next_cursor = 3;
+  // The request's `cursor` and `oldest_first` were followed.
+  bool paged = 4;
 }
 
 // What ttxd asks its sandboxed history child, on stdin. The worker
@@ -869,6 +881,9 @@ message SearchChildRequest {
   reserved "patterns";
   // For the command worker, with `all`: leave out the commands of runs.
   bool terminals_only = 13;
+  // For the search worker: a search request's `cursor` and `oldest_first`.
+  bytes search_cursor = 14;
+  bool oldest_first = 15;
 }
 
 message WatchCommandsRequest {

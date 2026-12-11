@@ -5,7 +5,7 @@
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes128Gcm, Nonce};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use ttx_id::Id;
 
 use super::{Error, Index, SCHEMA_VERSION, sql_u64};
@@ -108,6 +108,73 @@ fn seal(secret: [u8; 16], cursor: CommandCursor, scope: &[u8]) -> Result<String,
         )
         .map_err(|_| Error::CommandJournalUnavailable)?;
     Ok(URL_SAFE_NO_PAD.encode([nonce.as_slice(), &encrypted].concat()))
+}
+
+/// Seal where a search got to: the reference a walk stopped at may be in a recording
+/// the caller cannot read, and its time and row are not theirs to learn. None: an index
+/// an older ttx made holds no key, and serves a first page only.
+pub(super) fn seal_position(conn: &Connection, at: (i64, i64)) -> Result<Option<Vec<u8>>, Error> {
+    let Some(secret) = position_key(conn)? else {
+        return Ok(None);
+    };
+    let mut nonce = [0; 12];
+    OsRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| Error::CommandJournalUnavailable)?;
+    let msg = [at.0.to_be_bytes(), at.1.to_be_bytes()].concat();
+    let sealed = Aes128Gcm::new(&secret.into())
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: &msg,
+                aad: POSITION,
+            },
+        )
+        .map_err(|_| Error::CommandJournalUnavailable)?;
+    Ok(Some([nonce.as_slice(), &sealed].concat()))
+}
+
+/// The position `seal_position` sealed in this index.
+pub(super) fn unseal_position(conn: &Connection, token: &[u8]) -> Result<(i64, i64), Error> {
+    let opened = token.split_first_chunk::<12>().and_then(|(nonce, sealed)| {
+        let secret = position_key(conn).ok()??;
+        Aes128Gcm::new(&secret.into())
+            .decrypt(
+                &Nonce::from(*nonce),
+                Payload {
+                    msg: sealed,
+                    aad: POSITION,
+                },
+            )
+            .ok()
+    });
+    let at: [u8; 16] = opened
+        .and_then(|at| at.try_into().ok())
+        .ok_or(Error::CommandCursorExpired)?;
+    let (t, id) = at.split_at(8);
+    Ok((
+        i64::from_be_bytes(t.try_into().unwrap_or_default()),
+        i64::from_be_bytes(id.try_into().unwrap_or_default()),
+    ))
+}
+
+/// What a sealed search position is bound to, apart from a command cursor.
+const POSITION: &[u8] = b"search position";
+
+fn position_key(conn: &Connection) -> Result<Option<[u8; 16]>, Error> {
+    let held: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'command_cursor_key')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !held {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT secret FROM command_cursor_key", [], |row| {
+            row.get(0)
+        })
+        .optional()?)
 }
 
 /// A token is only valid in the epoch and access scope that issued it.

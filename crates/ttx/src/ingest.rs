@@ -13,6 +13,7 @@
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -118,6 +119,9 @@ pub struct SearchArgs {
     /// JSON (the default), as other commands take it.
     #[arg(short, long, conflicts_with = "pretty")]
     pub json: bool,
+    /// Oldest hits first; without it, the newest
+    #[arg(long)]
+    pub oldest: bool,
     /// Words every hit holds; `word*` matches a prefix.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub query: Vec<String>,
@@ -209,6 +213,7 @@ pub fn search(args: SearchArgs) -> anyhow::Result<()> {
         filters,
         pretty,
         query,
+        oldest,
         ..
     } = args;
     let filters = filters.active()?;
@@ -218,43 +223,55 @@ pub fn search(args: SearchArgs) -> anyhow::Result<()> {
         "--recording and filters need --store"
     );
     let args = query.as_slice();
-    let hits = if store {
-        if recording.is_some() {
-            require_store_selectors(recording.clone())?;
-        }
-        search_store(args, recording, filters)?
-            .into_iter()
-            .map(SearchResult::from)
-            .collect()
-    } else {
-        let db = match db {
-            Some(path) => path,
-            None => default_db()?,
-        };
-        open(&db)?
-            .search(&fts_query(args), 50)
-            .context("search")?
-            .into_iter()
-            .map(SearchResult::from)
-            .collect::<Vec<_>>()
-    };
     let out = std::io::stdout();
     let color = out.is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref());
     let mut out = out.lock();
-    if pretty {
-        if hits.is_empty() {
-            writeln!(out, "No matches.")?;
-        }
-        for (n, hit) in hits.iter().enumerate() {
-            if n != 0 {
+
+    // A page of hits is printed as it arrives; the one JSON document, at the end.
+    let (mut shown, mut items) = (0, Vec::new());
+    let mut show = |hits: Vec<SearchResult>| -> anyhow::Result<()> {
+        for hit in hits {
+            if !pretty {
+                items.push(hit.json());
+                continue;
+            }
+            if shown != 0 {
                 writeln!(out)?;
             }
             hit.write_pretty(&mut out, color)?;
+            shown += 1;
+        }
+        Ok(out.flush()?)
+    };
+    if store {
+        if recording.is_some() {
+            require_store_selectors(recording.clone())?;
+        }
+        search_store(args, recording, filters, oldest, |hits| {
+            show(hits.into_iter().map(SearchResult::from).collect())
+        })?;
+    } else {
+        let db = match db {
+            Some(path) => path,
+            None => default_db()?,
+        };
+        let page = ttx_index::SearchPage {
+            oldest_first: oldest,
+            ..Default::default()
+        };
+        let all = ttx_index::CommandFilters::default();
+        let found = open(&db)?
+            .search_page(&fts_query(args), None, 50, &all, &page)
+            .context("search")?;
+        show(found.hits.into_iter().map(SearchResult::from).collect())?;
+    }
+    if pretty {
+        if shown == 0 {
+            writeln!(out, "No matches.")?;
         }
     } else {
-        let items: Vec<_> = hits.iter().map(SearchResult::json).collect();
         let json = crate::json::object("ttx.search/1", json!({ "items": items }));
         writeln!(out, "{json}")?;
     }
@@ -1080,40 +1097,63 @@ pub(crate) fn search_store(
     words: &[String],
     recording: Option<String>,
     filters: Option<ttx_api::v1::CommandFilters>,
-) -> anyhow::Result<Vec<StoreHit>> {
+    oldest_first: bool,
+    mut page: impl FnMut(Vec<StoreHit>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    const LIMIT: usize = 50;
     let query = fts_query(words);
     let token = crate::client::optional_grant()?;
-    let reply = crate::client::with_daemon(async move |mut c| {
-        let r = if let Some(token) = token {
-            c.search_granted_store(ttx_api::v1::SearchGrantedStoreRequest {
-                query,
-                limit: 50,
-                token,
-                recording: recording.clone(),
-                filters: filters.clone(),
-            })
-            .await
-        } else {
-            c.search_store(ttx_api::v1::SearchStoreRequest {
-                query,
-                limit: 50,
-                recording: recording.clone(),
-                filters: filters.clone(),
-            })
-            .await
+    crate::client::with_daemon(async move |mut c| {
+        let (mut cursor, mut found) = (Vec::new(), 0);
+
+        // A page is what the daemon found in the time one search has: the next goes
+        // on from it, further back, until there are enough or nothing is left.
+        loop {
+            let limit = u32::try_from(LIMIT - found).unwrap_or(1);
+            let r = if let Some(token) = token.clone() {
+                c.search_granted_store(ttx_api::v1::SearchGrantedStoreRequest {
+                    query: query.clone(),
+                    limit,
+                    token,
+                    recording: recording.clone(),
+                    filters: filters.clone(),
+                    cursor,
+                    oldest_first,
+                })
+                .await
+            } else {
+                c.search_store(ttx_api::v1::SearchStoreRequest {
+                    query: query.clone(),
+                    limit,
+                    recording: recording.clone(),
+                    filters: filters.clone(),
+                    cursor,
+                    oldest_first,
+                })
+                .await
+            }
+            .map_err(crate::json::status)?;
+            let mut reply = r.into_inner();
+            anyhow::ensure!(
+                filters.is_none() || reply.filters_applied,
+                "update ttxd to use output search metadata filters"
+            );
+            anyhow::ensure!(
+                !oldest_first || reply.paged,
+                "update ttxd to search oldest first"
+            );
+            if let Some(key) = &recording {
+                reply.hits.retain(|hit| hit.recording == *key);
+            }
+            reply.hits.truncate(LIMIT - found);
+            found += reply.hits.len();
+            page(reply.hits)?;
+            cursor = reply.next_cursor;
+            if cursor.is_empty() || found >= LIMIT {
+                return Ok(());
+            }
         }
-        .map_err(crate::json::status)?;
-        let mut reply = r.into_inner();
-        anyhow::ensure!(
-            filters.is_none() || reply.filters_applied,
-            "update ttxd to use output search metadata filters"
-        );
-        if let Some(key) = recording {
-            reply.hits.retain(|hit| hit.recording == key);
-        }
-        Ok(reply)
-    })?;
-    Ok(reply.hits)
+    })
 }
 
 /// At most 2 KiB of a history field, at a character boundary: 250 rows fit
@@ -1140,11 +1180,21 @@ pub fn search_child(args: &[String]) -> anyhow::Result<()> {
     let limit = usize::try_from(req.limit).unwrap_or(50);
     let filters = index_filters(req.filters.as_ref())?;
     let keys = (!req.all).then_some(req.keys.as_slice());
-    let hits = idx
-        .search_filtered(&req.query, keys, limit, &filters)
+    let page = ttx_index::SearchPage {
+        after: Some(req.search_cursor).filter(|cursor| !cursor.is_empty()),
+        oldest_first: req.oldest_first,
+        // Well under the daemon's limit on this child, so a long walk is answered with
+        // how far it got and not killed with nothing.
+        budget: Some(Duration::from_secs(1)),
+    };
+    let found = idx
+        .search_page(&req.query, keys, limit, &filters, &page)
         .context("search")?;
     let reply = ttx_api::v1::SearchStoreReply {
-        hits: hits
+        next_cursor: found.next.unwrap_or_default(),
+        paged: true,
+        hits: found
+            .hits
             .into_iter()
             .map(|h| {
                 let (segment, offset) = h.seen.from.map_or((Vec::new(), None), |(id, offset)| {
