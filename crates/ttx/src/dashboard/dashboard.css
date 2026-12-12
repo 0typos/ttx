@@ -325,6 +325,7 @@ button.play-command, #terminal-replay { color: var(--magenta); border-color: col
 #replay-share { inline-size: 6rem; accent-color: var(--magenta); }
 #replay-title { color: var(--magenta); font: 700 .72rem var(--mono); letter-spacing: .12em; text-transform: uppercase; }
 #replay-status { flex: 1; margin: 0; min-width: 0; }
+#replay-status:not(:empty) { order: 1; flex-basis: 100%; padding-block: .35rem; color: var(--ink); }
 #replay button { min-height: 1.7rem; padding-block: .1rem; }
 /* Unpinned, the replay is a sheet that slides in from the right over the page, the full height below the header. */
 #replay[data-overlay] { position: fixed; z-index: 4; inset-block: var(--header-offset) 0; inset-inline-end: 0; align-self: auto; max-block-size: none; inline-size: calc(var(--share, 45) * 1vw); min-inline-size: min(22rem, 100vw); max-inline-size: 100vw; box-shadow: -1.5rem 0 3rem rgb(0 0 0 / .55); translate: 100% 0; visibility: hidden; transition: translate .16s ease-out, visibility 0s .16s; }
@@ -413,6 +414,7 @@ summary { cursor: pointer; }
   .session-cells .session-row-title { flex-basis: 100%; }
   .session-row.session-cells > .meta { overflow: visible; }
   .session-cells > :nth-child(5)::after { content: " cmds"; }
+  .session-cells > :nth-child(6)::after { content: " log"; }
   .session-add, .session-more { min-height: 2.25rem; min-width: 2.25rem; }
   #terminal-detail { min-height: 38rem; }
   .cond-rows { overflow-x: auto; }

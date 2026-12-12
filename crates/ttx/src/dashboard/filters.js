@@ -138,9 +138,17 @@ const Filters = (() => {
 // What is not such a word is `stray`.
   // Only a single `/…/` is an expression, so a path such as /usr/bin is read as the text it is.
   const WORD = /(-?)([A-Za-z_]+):([=~<>]?)(?:"([^"]*)"|\/((?:\\.|[^/\\])+)\/(?=\s|$)|(\S+))|(\S+)/g;
+  // Stored conditions, profiles and typed conditions all accept previous column names.
+  function fieldName(name, fields) {
+    if (name === "label" && fields.name && !fields.label) return "name";
+    if (name === "output" && fields.log && !fields.output) return "log";
+    return name;
+  }
+
   function parse(line, fields) {
     const out = { conditions: [], stray: [] };
-    for (const [, minus, name, mark, quoted, pattern, bare, other] of line.matchAll(WORD)) {
+    for (const [, minus, word, mark, quoted, pattern, bare, other] of line.matchAll(WORD)) {
+      const name = fieldName(word, fields);
       if (other?.toLowerCase() === "or") out.conditions.push({ or: true });
       else if (other !== undefined) out.stray.push(other);
       else if (name === "profile" && !minus) out.conditions.push({ profile: quoted ?? bare ?? pattern });
@@ -169,7 +177,7 @@ const Filters = (() => {
     return `${hide ? "-" : ""}${field}:${body}`;
   }
 
-  return { OPS, norm, slug, hasWords, span, range, resolve, parse, format };
+  return { OPS, norm, slug, hasWords, span, range, resolve, fieldName, parse, format };
 })();
 
 if (typeof module !== "undefined") module.exports = Filters;

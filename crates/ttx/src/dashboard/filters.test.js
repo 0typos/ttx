@@ -175,6 +175,16 @@ test("a typed line becomes conditions and profile names in the order typed, and 
   assert.deepEqual(read.stray, ["loose", "words"]);
 });
 
+test("old session output filters still measure the log, including their size operators", () => {
+  const cabinet = { log: { type: "bytes", get: item => item.bytes } };
+  const { conditions } = parse("output:>1K", cabinet);
+  assert.equal(format(conditions[0], cabinet), "log:>1K");
+  const { pass } = resolve(conditions, cabinet, NOW);
+  assert.ok(pass({ bytes: 2048 }));
+  assert.ok(!pass({ bytes: 512 }));
+  assert.equal(parse("output:0", { output: cabinet.log }).conditions[0].field, "output");
+});
+
 test("a typed path is text, not an expression", () => {
   assert.deepEqual(parse("label:/usr/local/bin", fields).conditions, [show("label", "contains", "/usr/local/bin")]);
 });

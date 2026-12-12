@@ -1010,7 +1010,7 @@ function renderMeta() {
     live?.foreground && live.foreground !== live.session ? `${live.foreground} in front` : null,
     listed.created_ms == null ? null : going ? `since ${ran(listed.created_ms)}` : listed.ended_ms > listed.created_ms ? `ran ${span(listed.ended_ms - listed.created_ms)}` : null,
     listed.commands == null ? null : count(listed.commands, "command"),
-    listed.bytes ? size(listed.bytes) : null,
+    listed.bytes ? `${size(listed.bytes)} log` : null,
     !latest ? null : due ? `kept until ${due}` : maxAge === "0" ? "kept while its kind has room" : `kept ${age(maxAge)} after its last write`,
   ].filter(Boolean).join(" · "));
   const mine = tagsOf(metaId).filter(tag => tag !== HIDE && tag !== HIGHLIGHT);
@@ -1153,7 +1153,7 @@ function filterPanel({ key, host, fields, changed }) {
     return node;
   };
   // What a field or a value was called before it was renamed is read as what it is called now.
-  const renamed = cond => ({ ...cond, field: cond.field === "label" && fields.name && !fields.label ? "name" : cond.field,
+  const renamed = cond => ({ ...cond, field: Filters.fieldName(cond.field, fields),
     value: cond.field === "mark" && Filters.norm(cond.value) === "highlighted" ? "starred" : cond.value });
   let list = cleanConditions(filterSets[key]).map((cond, at) => ({ ...renamed(cond), from: String(filterSets[key][at]?.from ?? "builder") }));
   let result = Filters.resolve(list, fields);
@@ -1403,7 +1403,7 @@ function renderTerminals(sessions) {
   }
   renderLive();
   renderRecordings();
-  updateLiveButton();
+  updateReplayControls();
   updateFollowing();
   // A label given elsewhere shows in the heading.
   const named = JSON.stringify(watched.map(terminal => labelOf(terminal.recording) ?? labelOf(terminal.id)));
@@ -1413,8 +1413,7 @@ function renderTerminals(sessions) {
 }
 
 
-// What the list of recordings knows of a live session: how many commands so far, how much it has
-// written and when it began. A find lists matches, not these, so then nothing is said.
+// A find lists matches instead of the session's command count, log size and start.
 const liveFacts = item => recordingFilter === null ? recordingRows.find(row => row.recording === item.recording || row.recording === item.managed) : undefined;
 
 function liveRow(item) {
@@ -1422,7 +1421,7 @@ function liveRow(item) {
   const named = labelOf(item.recording);
   const listed = liveFacts(item);
   const meta = [named ? title : null, item.session, item.foreground && item.foreground !== item.session ? item.foreground : null,
-    listed?.commands == null ? null : count(listed.commands, "command"), listed?.bytes ? size(listed.bytes) : null,
+    listed?.commands == null ? null : count(listed.commands, "command"), listed?.bytes ? `${size(listed.bytes)} log` : null,
     listed?.created_ms ? `since ${ran(listed.created_ms)}` : null,
     listed?.by ?? (item.owner == null ? null : `UID ${item.owner}`)].filter(Boolean).join(" · ");
   return sessionRow(item.recording, named ?? title, meta, item.paused ? "Paused" : "Live", true, item.paused, title);
@@ -1698,8 +1697,8 @@ const cabinetFields = {
   ended: { type: "time", get: item => item.ended_ms },
   took: { type: "span", get: item => item.ended_ms > item.created_ms ? item.ended_ms - item.created_ms : null },
   cmds: { type: "number", get: item => item.commands },
-  // A session that wrote nothing is listed with no size: `output:0` finds it.
-  output: { type: "bytes", get: item => item.bytes ?? 0 },
+  // Segment bytes include metadata. A run's output is stored separately.
+  log: { type: "bytes", get: item => item.bytes },
   group: { type: "text", get: () => null, missing: "the groups a session belonged to are not recorded yet" },
 };
 
@@ -2002,7 +2001,9 @@ function commandEntries(id, commands, keepExpanded = false) {
     const when = row.querySelector(".command-when");
     const fraction = neighbours.some(other => within(item, other, 1000000000n))
       ? ` .${String(item.started_ms % 1000).padStart(3, "0")}` : "";
-    when.textContent = [item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
+    const output = item.output_bytes > 0 ? `${size(item.output_bytes)} out` : null;
+    row.toggleAttribute("data-output", Boolean(output));
+    when.textContent = [output, item.ended_ms == null ? null : span(item.ended_ms - item.started_ms), clock(item.started_ms) + fraction].filter(Boolean).join(" · ");
     const moment = neighbours.some(other => within(item, other, 1000000n));
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
     if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
@@ -2209,6 +2210,7 @@ function switchView(mode, show = true) {
   byId("terminal-detail").hidden = !watched.length;
   commandEntries("terminal-commands", tapeRows(), false);
   if (!watched.length) {
+    showWhole();
     remember();
     return markSession();
   }
@@ -2300,6 +2302,7 @@ function closeSessions() {
   for (const recording of [...replays.keys()]) stopReplay(recording);
   focusReplay();
   watched = [];
+  showWhole();
   tapeSnapshot = "";
   openedFor = "";
   commandEntries("terminal-commands", []);
@@ -2345,6 +2348,7 @@ const tapeFields = {
   exit: { type: "text", get: ruleFields.exit },
   session: { type: "text", loose: true, get: ruleFields.session },
   any: { type: "text", loose: true, get: ruleFields.any },
+  output: { type: "bytes", get: item => item.output_bytes },
   started: { type: "time", get: item => item.started_ms },
   took: { type: "span", get: item => item.ended_ms == null ? null : item.ended_ms - item.started_ms },
 };
@@ -2365,56 +2369,72 @@ function tapeRows(all = false) {
     });
 }
 
-// The sessions whose first command has been opened for the viewer: done once each time they
+// The sessions whose initial command has been opened for the viewer: done once each time they
 // come into view, so a command the viewer then closes stays closed.
 let openedFor = "";
-// Everything one terminal showed, as text on the page: for a terminal no commands were found
-// in, and for reading without the replay. Asked for when its fold is opened, and again when
-// the session in view changes under an open fold. A run has no terminal to show.
-const whole = { recording: null, raw: "", view: "text" };
+// Everything one terminal showed, including text outside the indexed commands.
+let whole = { recording: null, view: "text" };
+const noOutput = notice => notice ? `No terminal output is available. ${notice}`
+  : "No terminal output was recorded. The log includes session metadata.";
+const interruption = marker => /^(gap:|paused$|untracked$|private$)/.test(marker);
+
 function showWhole() {
   const fold = byId("whole-output");
   const recording = watched.length === 1 && !watched[0].recording?.startsWith("runs/") ? watched[0].recording : null;
   fold.hidden = !recording;
-  if (recording === whole.recording) return;
-  Object.assign(whole, { recording, raw: "" });
+  const page = watched[0]?.page;
+  const ready = Boolean(page?.loaded || page?.note);
+  if (recording === whole.recording && (!ready || whole.ready)) return;
+  whole.abort?.abort();
+  whole = { recording, raw: "", text: "", view: whole.view, ready };
+  fold.parentElement.scrollTop = 0;
   byId("whole-text").textContent = "";
+  byId("whole-text").parentElement.hidden = true;
   label("whole-size", "");
   label("whole-status", "");
-  // With no commands to list, the text is what there is to read: the fold opens by itself,
-  // and its opening asks for the text. One left open asks here.
+  // The command page also works when the session was opened from search, without a listing.
   const was = fold.open;
-  fold.open = was || recordingRows.find(row => row.recording === recording)?.commands === 0;
-  if (recording && was) loadWhole();
+  fold.open = Boolean(recording && ready && !page.rows().length);
+  if (fold.open && was) loadWhole();
 }
 function drawWhole() {
   for (const toggle of document.querySelectorAll("[data-whole]")) toggle.setAttribute("aria-pressed", String(toggle.dataset.whole === whole.view));
   const output = byId("whole-text");
   if (whole.view === "styled") output.replaceChildren(styledText(whole.raw));
-  else output.textContent = whole.view === "raw" ? pictured(whole.raw) : plainText(whole.raw);
+  else output.textContent = whole.view === "raw" ? pictured(whole.raw) : whole.text;
 }
 async function loadWhole() {
-  const recording = whole.recording;
+  const { recording } = whole;
   if (!recording) return;
+  whole.abort?.abort();
+  whole.abort = new AbortController();
+  const { signal } = whole.abort;
   label("whole-status", "Loading…");
   try {
-    const { events, cut } = await castEvents(replayPath(recording), undefined, recording);
-    if (recording !== whole.recording) return;
+    const { events, cut, notice } = await castEvents(replayPath(recording), undefined, recording, signal);
+    if (signal.aborted) return;
     whole.raw = events.map(event => event[2]).join("").slice(0, outputLimit);
-    label("whole-size", `· ${size(whole.raw.length)}`);
+    whole.text = plainText(whole.raw);
+    byId("whole-text").parentElement.hidden = !whole.raw;
+    const bytes = new TextEncoder().encode(whole.raw).length;
+    label("whole-size", `· ${size(bytes)}${cut ? "+" : ""}`);
     label("whole-status", [
-      whole.raw ? "" : "This terminal showed nothing.",
+      !whole.raw ? noOutput(notice)
+        : !whole.text.trim() ? "No visible text remains. Choose raw to inspect control characters and whitespace." : "",
       cut ? `The first ${size(outputLimit)} is shown. Use the replay or ttx store export for the rest.` : "",
       whole.raw.includes("\x1b[?1049h") ? "A full-screen program drew here: its screens do not read as lines. Use the replay for those." : "",
     ].filter(Boolean).join(" "));
     drawWhole();
   } catch (error) {
-    if (recording !== whole.recording) return;
+    if (signal.aborted) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     label("whole-status", error.status === 429 ? "The server is busy with other replays. Close and open this to try again." : error.message);
   }
 }
-byId("whole-output").addEventListener("toggle", event => { if (event.target.open) loadWhole(); });
+byId("whole-output").addEventListener("toggle", event => {
+  if (event.target.open) loadWhole();
+  else whole.abort?.abort();
+});
 for (const toggle of document.querySelectorAll("[data-whole]")) toggle.addEventListener("click", () => {
   whole.view = whole.view === toggle.dataset.whole ? "text" : toggle.dataset.whole;
   drawWhole();
@@ -2427,11 +2447,20 @@ function renderTape() {
   const snapshot = JSON.stringify([rows, watched.map(terminal => terminal.title)]);
   if (snapshot !== tapeSnapshot) commandEntries("terminal-commands", rows, true);
   tapeSnapshot = snapshot;
-  // A session opens with its first command unfolded, so there is output to read at once.
+  // A launcher or a final cleanup command often prints nothing. Prefer a command with
+  // known output in the order on screen, keeping the first row for older indexes.
   const inView = watched.map(terminal => terminal.recording).join("\n");
   if (rows.length && openedFor !== inView && watched.every(terminal => terminal.page?.loaded)) {
     openedFor = inView;
-    byId("terminal-commands").querySelector(".command-fold")?.setAttribute("open", "");
+    const list = byId("terminal-commands");
+    const fold = list.querySelector("[data-output] .command-fold") ?? list.querySelector(".command-fold");
+    if (fold) {
+      if (whole.recording === inView && !tapeFilters.active()) whole.initial = fold;
+      fold.open = true;
+      const pane = list.parentElement;
+      const top = fold.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
+      pane.scrollTop = top > pane.clientHeight / 2 ? top : 0;
+    }
   }
   byId("older-terminal").hidden = !watched.some(({ page }) => page?.more());
   const loaded = tapeFilters?.active() ? tapeRows(true).length : rows.length;
@@ -2440,8 +2469,7 @@ function renderTape() {
     ?? (rows.length || watched.some(({ page }) => !page?.loaded) ? ""
       : loaded ? "No loaded command passes the filters. Load older commands, or change the filters."
         : watched.every(terminal => terminal.recording?.startsWith("runs/")) ? "No indexed commands found."
-        // A terminal no shell prompt was seen in still has all it showed: the replay plays it.
-        : "No commands were recognised in this terminal, so there is nothing to list. Everything it showed is under All output as text above, or press Replay output to watch it."));
+        : "No commands were recognised in this terminal."));
 }
 
 function updateFollowing() {
@@ -2998,14 +3026,15 @@ function showOutput(panel, value = panel.text) {
   const { element } = panel;
   const view = panel.raw ? panel.view ?? "text" : "text";
   // Where the bytes are in hand and draw lines, the command's own lines are told from the prompt's.
-  const lines = panel.raw && !panel.screen && typeof value === "string" ? value.split("\n") : null;
+  // Exact exports contain no command echo. A line ending in the command is real output.
+  const lines = panel.raw && !panel.screen && !panel.exact && typeof value === "string" ? value.split("\n") : null;
   const own = lines && ownLines(lines, panel.item.command, panel.prompt ? plainText(panel.prompt) : null);
   panel.typed = own?.lead ?? null;
   const lead = showPrompt && panel.prompt ? `${panel.prompt}\n` : "";
   // The typed line is among the lines themselves where the cut did not find it apart.
   const from = own ? (showPrompt && !panel.prompt ? Math.max(0, own.from - 1) : own.from) : 0;
   const to = own && !showPrompt ? own.to : Infinity;
-  panel.shown = lines ? (lead ? `${plainText(lead)}\n` : "") + lines.slice(from, to).join("\n") : value ?? "";
+  panel.shown = (lead ? `${plainText(lead)}\n` : "") + (lines ? lines.slice(from, to).join("\n") : value ?? "");
   for (const name of ["raw", "styled"]) {
     const toggle = element.querySelector(`.${name}-toggle`);
     // A full-screen program's bytes draw a screen, not lines: there is nothing to colour line by line.
@@ -3013,11 +3042,12 @@ function showOutput(panel, value = panel.text) {
     toggle.setAttribute("aria-pressed", String(view === name));
   }
   const prompt = element.querySelector(".prompt-toggle");
-  prompt.hidden = !lines;
+  prompt.hidden = !lines && !panel.prompt;
   prompt.setAttribute("aria-pressed", String(showPrompt));
   const output = element.querySelector(".command-output");
   if (view === "styled") output.replaceChildren(lead ? styledText(lead + panel.raw) : styledText(panel.raw, from, to));
   else output.textContent = view === "raw" ? pictured(lead + panel.raw) : panel.shown;
+  output.hidden = !output.textContent;
   element.querySelector("[data-copy=output]").hidden = !(view !== "text" || panel.shown);
 }
 
@@ -3058,15 +3088,16 @@ function showFacts(panel) {
 // Stream a cast and keep its output events between the bounds `range` derives from the header.
 // Output before `counted` is only lead-in for finding a command, so just its tail is kept.
 // With `recording`, the session's cast is read from the copy its replay keeps, when it has one.
-async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], recording = null) {
+async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], recording = null, signal) {
   // A cast already here whole is read from memory; otherwise the read stops at the range's end.
   const kept = recording && castKept(recording);
-  const response = kept ? new Response(kept.text) : await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store" });
+  const response = kept ? new Response(kept.text) : await fetch(path, { headers: { "X-Ttx-Access": key }, cache: "no-store", signal });
   if (!response.ok) {
     throw Object.assign(new Error(await response.text() || `HTTP ${response.status}`), { status: response.status });
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   const events = [];
+  let notice;
   let [from, to, counted] = range({});
   let rest = "";
   let lead = 0;
@@ -3078,13 +3109,14 @@ async function castEvents(path, range = () => [-Infinity, Infinity, -Infinity], 
       const event = JSON.parse(line);
       if (!Array.isArray(event)) [from, to, counted] = range(event);
       else if (event[0] > to) break read;
+      else if (event[1] === "m" && interruption(event[2])) notice ??= event[2];
       else if (event[1] !== "o" || event[0] < from) continue;
       else if (event[0] >= counted) length += events[events.push(event) - 1][2].length;
       else for (lead += events[events.push(event) - 1][2].length; lead > 1 << 18 && events.length > 1;) lead -= events.shift()[2].length;
     }
   }
   await reader.cancel();
-  return { events, cut: length > outputLimit };
+  return { events, cut: length > outputLimit, notice };
 }
 
 // Cut one command's output out of its session's events, for commands the daemon cannot export alone.
@@ -3150,10 +3182,10 @@ async function loadPiped(panel) {
     }
     if (!current()) return;
     panel.raw = found.events.map(event => event[2]).join("").slice(0, outputLimit);
+    panel.exact = true;
     panel.full = plainText(panel.raw);
-    element.querySelector(".command-output").hidden = false;
     showOutput(panel, panel.full);
-    status.textContent = panel.full.trim() ? "" : "It wrote nothing.";
+    status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose raw to inspect the bytes." : "This command wrote nothing.";
     // Ended, but its end not yet kept: asked again on the next refresh.
     if (panel.raw.includes("is still being written]")) panel.full = undefined;
   } catch (error) {
@@ -3210,6 +3242,7 @@ async function loadFullOutput(panel) {
         if (base) panel.prompt = markedPrompt(lead.events, item.command, item.started_ms / 1000 - base);
       } catch {}
     }
+    panel.exact = Boolean(found);
     if (!found) {
       // Others are cut from the session's cast, with a minute of lead-in to find the typed line.
       let base;
@@ -3227,6 +3260,11 @@ async function loadFullOutput(panel) {
     }
     if (!current()) return;
     panel.raw = found.raw.slice(0, outputLimit);
+    if (!panel.exact && !panel.raw && panel.text?.trim()) {
+      panel.source = "The index's screen preview";
+      status.textContent = "Showing the indexed preview. The recording could not isolate this command.";
+      return;
+    }
     if (found.raw.includes("\x1b[?1049h")) {
       status.textContent = "Full-screen program · showing its indexed screen. Use the replay for the rest.";
       panel.source = "The index's screen preview";
@@ -3237,13 +3275,25 @@ async function loadFullOutput(panel) {
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
     status.textContent = found.cut ? `First ${size(outputLimit)} shown. Use the replay or ttx store export for the rest.`
-      : panel.full ? note : "This command printed nothing.";
+      : panel.shown.trim() ? note : panel.raw ? "No visible command text. Choose raw to inspect the bytes."
+        : item.output_bytes === 0 ? "This command printed nothing." : "No output could be isolated for this command.";
   } catch (error) {
     // A busy server is worth another try when the fold is next opened.
     if (error.status === 429) panel.full = undefined;
     if (current()) status.textContent = [status.textContent, `The whole output is unavailable: ${error.message}`].filter(Boolean).join(" · ");
   } finally {
-    if (current()) showFacts(panel);
+    if (current()) {
+      showFacts(panel);
+      // A terminal can have output outside its commands, including before the first prompt.
+      if (fold === whole.initial) {
+        whole.initial = null;
+        if (fold.open && !panel.shown?.trim()) {
+          const transcript = byId("whole-output");
+          transcript.open = true;
+          transcript.parentElement.scrollTop = 0;
+        }
+      }
+    }
   }
 }
 
@@ -3545,7 +3595,7 @@ function showInReplay(recording, ms, play = false, row = null, fresh = true) {
   if (state && !state.shell && !state.following && (ms === null || ms <= state.fetched) && !(fresh && play && activeRecording(recording))) {
     focusReplay(recording);
     if (state.player) return seekReplay(state, ms, play, row);
-    if (!state.failed) {
+    if (!state.failed && !state.empty) {
       Object.assign(state, { at: ms ?? state.at, play: state.play || play, row: row ?? state.row });
       return;
     }
@@ -3583,10 +3633,12 @@ function lateEnvironment(lines) {
   }));
 }
 
-function updateLiveButton() {
+function updateReplayControls() {
   const button = byId("replay-live");
   button.hidden = !replay || (!replay.live && !activeRecording(replay.recording));
   button.setAttribute("aria-pressed", String(Boolean(replay?.live)));
+  byId("terminal-replay").hidden = Boolean(replay?.empty && button.hidden);
+  byId("stream-play").hidden = Boolean(replay?.empty && watched.length === 1);
 }
 
 // Bring one session's replay to the front. The others pause where they are.
@@ -3599,7 +3651,7 @@ function focusReplay(recording) {
   }
   replay = replays.get(recording) ?? null;
   label("replay-status", replay?.note ?? "");
-  updateLiveButton();
+  updateReplayControls();
   showEnvironment();
   if (!replay) markPlaying(null);
 }
@@ -3700,16 +3752,30 @@ async function fillReplay(current) {
     const marks = current.marks = [];
     let previous = 0;
     let trimmed = 0;
+    let output = false;
     for (const line of lines.slice(1)) {
       const time = parseFloat(line.slice(1));
       if (Number.isNaN(time)) continue;
       trimmed += Math.max(0, time - previous - idle);
       previous = time;
+      if (current.firstText == null && /^\[[^,]*,\s*"o"/.test(line)) {
+        const data = JSON.parse(line)[2];
+        output ||= Boolean(data);
+        if (plainText(data).trim()) current.firstText = time - trimmed;
+      }
       if (line.includes("]133;C")) current.starts.push(current.times.length);
       current.times.push(time);
       current.cuts.push(trimmed);
       if (/^\[[^,]*,\s*"m"/.test(line)) marks.push([time - trimmed, JSON.parse(line)[2], null]);
     }
+
+    // A valid capture can contain only metadata. The player rejects an eventless cast.
+    if (!output) {
+      current.empty = true;
+      if (replay === current) updateReplayControls();
+      return replayNote(current, noOutput(marks.find(([, name]) => interruption(name))?.[1]));
+    }
+
     // Passing markers drops the cast's own, so they are merged with one per loaded command.
     for (const item of tapeRows()) {
       const time = item.recording === recording ? castTime(current, item.started_ms) : null;
@@ -3810,7 +3876,7 @@ function showLive(recording) {
     if (replays.get(recording) !== current) return;
     current.live = false;
     if (!current.player) current.abort.abort();
-    if (replay === current) updateLiveButton();
+    if (replay === current) updateReplayControls();
     if (!current.failed) replayNote(current, `Live view ended. ${event.reason || "The connection closed."}`);
   });
   current.ready = (async () => {
@@ -3900,9 +3966,14 @@ function castTime({ base, times, cuts, starts }, ms) {
 async function seekReplay(state, ms, play, row = null) {
   const { player } = state;
   const time = ms === 0 ? 0 : ms === null ? null : castTime(state, ms);
-  replayNote(state, ms && time === null ? "The retained recording does not cover this moment." : "");
-  if (time !== null) {
-    await player.seek(time);
+  replayNote(state, ms && time === null ? "The retained recording does not cover this moment."
+    : state.firstText == null ? "Only control characters or whitespace were recorded. Choose raw under All output as text." : "");
+  if (time !== null || !play) {
+    // The player trims idle time in milliseconds. Aim a microsecond past the first
+    // visible event so rounding cannot leave a paused preview on the blank frame.
+    const first = state.firstText == null ? 0 : state.firstText + .000001;
+    await player.seek(play ? time : Math.max(time ?? 0, first));
+    if (time === null) return;
     state.chosen = row;
     if (replay === state) markPlaying(row);
   }

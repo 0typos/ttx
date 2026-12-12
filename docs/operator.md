@@ -1055,8 +1055,10 @@ day groups its runs under the program that launched them (`claude`, `codex`,
 `make`), each with how many times it launched and how many commands those
 ran, and **no commands**, also folded: typed at, with no command to list (a
 shell where nothing was run), and each still replays. A kind with nothing in it is not listed; a click on a heading orders the sessions within each day by that
-column, and a second click turns the order round. The headings are: name or short id, kind, start, duration, commands, and the
-raw output still held. Kind is the shell seen writing to the terminal
+column, and a second click turns the order round. The columns show the name or
+short id, kind, start, duration, command count and **Log** size. The log includes
+metadata even for a silent session. Jobs without a terminal keep their output
+separately. Kind is the shell seen writing to the terminal
 (`fish`, `bash`), `ttx shell` for a managed one, and otherwise a guess from
 whether commands were found; how a terminal was launched is not recorded.
 The menu button, the **ttx** name or the backtick key folds the cabinet away
@@ -1076,11 +1078,10 @@ the last directly. The same keys act without the menu on the row the keyboard
 is on, or on the selected session: **x** hides it and, on a hidden one, shows
 it again. Hiding the session being looked at moves on to the one that takes
 its place in the list, and selects it. A live session's row says how many commands it has run so
-far, how much it has written and when it began. A run that is still going
+far, its log size and when it began. A run that is still going
 (a `ttx exec` without a terminal, or what an agent started) says **Running**
 beside its name, with the commands of it that have not ended; one that says
-nothing has finished. `output:0` in the cabinet's filters finds the sessions
-that wrote nothing. Clicking a session selects it: it opens on the
+nothing has finished. Clicking a session selects it: it opens on the
 right and stays where it is in the list, so the list can be read on. A
 followed session also stays in place, marked with a magenta diamond, and is
 listed again under **Following**. **Selected** and **Following** above the
@@ -1112,10 +1113,14 @@ one with the **Builder** (pick each part) or **Type** it as `field:value`
 words: a leading `-` hides, `/…/` is a regular expression, `"…"` holds spaces,
 `>5` and `<10M` are over and under, `7d` is within the last seven days and
 `2026-11-20..2026-11-25` a range of days with either end optional. The
-cabinet filters by `label`, `tag`, `mark` (highlighted, hidden, none),
-`origin`, `kind`, `by`, `started`, `ended`, `took`, `cmds` and `output`; the
-commands by `command`, `directory`, `exit`, `session`, `any`, `started` and
-`took`. Filters act on what the page has loaded, not on the server.
+cabinet filters by `name`, `tag`, `mark` (starred, hidden, none), `origin`,
+`kind`, `by`, `held`, `started`, `ended`, `took`, `cmds` and `log`. Existing
+cabinet filters named `output` still measure log size. Missing sizes no longer
+count as zero. A session's commands
+can be filtered by `command`, `directory`, `exit`, `session`, `any`, `started`,
+`took` and `output`. Use `output:>0` for commands known to have written output
+or `output:0` for silent commands. Unknown sizes match neither condition.
+Both lists filter the rows already loaded.
 
 Conditions are numbered in the order added and read in that order. Every
 "show" must match and no "hide" may. A later condition wins over an earlier
@@ -1245,8 +1250,9 @@ Select a session to read its commands as a tape in the middle of the
 window, between the session cabinet on the left and its replay on the
 right (below it in a narrow window). A command is cut to one line, except the one
 the keyboard is on, which is shown whole; with the keyboard on none of a
-session's commands, the first is. A session opens with its first command
-unfolded, so its output is there to read; closed, it stays closed. Each line carries its exit state,
+session's commands, the first is. A session opens the first listed command
+with a positive output byte count, or the first command when no such count
+is available. A positive count appears beside the duration. Each line carries its exit state,
 duration, and start time, and expands to show captured output up to 4 MiB,
 including supported terminal colors. Use the prompt toggle to show the
 shell prompt when available. **Filters** narrow the commands
@@ -1306,8 +1312,10 @@ dashboard still holds them.
 
 Above an open terminal's commands, **All output as text** shows everything it wrote, read
 from its recording when the fold is opened: as plain text, as displayed with colours (`ansi`),
-or as the bytes captured (`raw`), the first 4 MiB of it. It opens by itself for a terminal
-no commands were found in. A full-screen program's screens do not read as lines; the replay
+or as the bytes captured (`raw`), the first 4 MiB of it. It opens automatically
+when no commands were found or the initial command has no visible text and no
+command filters are active. A paused replay skips initial silence to show the
+first text. A full-screen program's screens do not read as lines; the replay
 shows those. **Replay output** beside the sort opens the replay and plays from the start.
 
 The replay takes the right third of an open session. Its **Size**
