@@ -457,6 +457,10 @@ fn pass(
                 open.remove(&dir);
                 eprintln!("ttx indexd: {}: {e:#}", dir.display());
                 forgotten &= !removed.iter().any(|(gone, _)| *gone == dir);
+                if let Err(e) = forget_stale(data, &dir, idx, &owed) {
+                    eprintln!("ttx indexd: cannot withdraw {}: {e:#}", dir.display());
+                    forgotten = false;
+                }
             }
         }
     }
@@ -514,6 +518,76 @@ pub fn text_dir(data: &Path, dir: &Path) -> Option<PathBuf> {
         .then(|| data.join("text").join(relative))
 }
 
+/// The canonical recording id and the key used for this recording in the root index.
+fn recording_key(data: &Path, dir: &Path) -> Option<(String, String)> {
+    let id = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.parse::<Id>().ok())
+        .map(|id| id.to_string())?;
+    // Its key in the root index: an owned recording under its uid, as two
+    // uids' spools may name one id.
+    let run = dir.starts_with(data.join("runs"));
+    let key = match dir.parent().and_then(|u| u.file_name()) {
+        Some(uid) if dir.starts_with(data.join("owned")) => {
+            format!("owned/{}/{id}", uid.to_string_lossy())
+        }
+        Some(uid) if run => format!("runs/{}/{id}", uid.to_string_lossy()),
+        _ => id.clone(),
+    };
+    Some((id, key))
+}
+
+/// Number of derived segments intentionally expired, including any awaiting unlink.
+fn expired_text(text: &Path) -> std::io::Result<usize> {
+    match fs::read_dir(text) {
+        Ok(mut entries) => entries.try_fold(0, |n, entry| {
+            let expired = entry?.path().extension().is_some_and(|x| x == "expired");
+            Ok::<_, std::io::Error>(n + usize::from(expired))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+/// The removal ledger's contribution to the source stamp.
+fn removed_output(dir: &Path) -> String {
+    let removed = ttx_log::removals::removed_commands(dir);
+    let mut without: Vec<u64> = removed.keys().copied().collect();
+    without.sort_unstable();
+    if without.is_empty() {
+        String::new()
+    } else {
+        format!(", removed {without:?}")
+    }
+}
+
+/// Preserve the last good index on read errors, except where it could expose withdrawn
+/// history. Check again here because a failure can precede even the directory listing.
+fn forget_stale(data: &Path, dir: &Path, idx: &mut Index, owed: &Path) -> anyhow::Result<()> {
+    let Some((_, key)) = recording_key(data, dir) else {
+        return Ok(());
+    };
+    let Some(source) = idx.ingested(&key)? else {
+        return Ok(());
+    };
+    if source == ttx_index::DELETED {
+        return Ok(());
+    }
+    if !ttx_log::tombstone::is_tombstoned(dir)
+        && !newly_removed(Some(&source), &removed_output(dir))
+    {
+        let text = text_dir(data, dir).context("a recording outside the store")?;
+        let count = expired_text(&text)?;
+        if count == 0 || source.contains(&format!(", text expired {count},")) {
+            return Ok(());
+        }
+    }
+    fs::write(owed, b"")?;
+    idx.forget(&key)?;
+    Ok(())
+}
+
 /// Index one recording.
 #[expect(clippy::too_many_arguments, reason = "the pass's shared state")]
 fn one(
@@ -527,24 +601,10 @@ fn one(
     open: &mut HashMap<PathBuf, Open>,
     settled: &mut HashMap<PathBuf, Settled>,
 ) -> anyhow::Result<()> {
-    let Some(id) = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.parse::<Id>().ok())
-        .map(|id| id.to_string())
-    else {
+    let Some((id, key)) = recording_key(data, dir) else {
         return Ok(());
     };
-    // Its key in the root index: an owned recording under its uid, as two
-    // uids' spools may name one id.
     let run = dir.starts_with(data.join("runs"));
-    let key = match dir.parent().and_then(|u| u.file_name()) {
-        Some(uid) if dir.starts_with(data.join("owned")) => {
-            format!("owned/{}/{id}", uid.to_string_lossy())
-        }
-        Some(uid) if run => format!("runs/{}/{id}", uid.to_string_lossy()),
-        _ => id.clone(),
-    };
     let text = text_dir(data, dir).context("a recording outside the store")?;
     // Read before the files are, so a change during the pass is a later stamp.
     let changed = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
@@ -588,14 +648,7 @@ fn one(
         .cloned()
         .collect();
     segments.sort();
-    let text_expired = match fs::read_dir(&text) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "expired"))
-            .count(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e.into()),
-    };
+    let text_expired = expired_text(&text)?;
     let facts = if observed {
         host.facts.get(&id).map_or(&[][..], Vec::as_slice)
     } else {
@@ -636,14 +689,7 @@ fn one(
     outputs.dedup();
     // What the ledger says was removed from the run's commands: the first word on their
     // output, whatever of it the files or the text log still hold.
-    let removed = ttx_log::removals::removed_commands(dir);
-    let mut without: Vec<u64> = removed.keys().copied().collect();
-    without.sort_unstable();
-    let without = if without.is_empty() {
-        String::new()
-    } else {
-        format!(", removed {without:?}")
-    };
+    let without = removed_output(dir);
     let source = format!(
         "rules {}, facts {} to {}, assertions {}, expired {expired:?}, text expired {text_expired}, output {outputs:?}{without}, {}{closure}",
         ttx_model::RULE_VERSION,
@@ -674,7 +720,9 @@ fn one(
         return Ok(());
     }
     // Once per removal: an open run changes at every command, and a scrub is the whole index.
-    if newly_removed(ingested.as_deref(), &without) {
+    let must_scrub = ingested.as_deref() != Some(ttx_index::DELETED)
+        && newly_removed(ingested.as_deref(), &without);
+    if must_scrub {
         // Its text leaves the index as the run is derived again here, and the database's
         // pages only with a scrub, which no tombstone asks for.
         fs::write(owed, b"")?;
@@ -739,7 +787,7 @@ fn index_one(
             dir.to_owned(),
             Open {
                 session,
-                log: TextLog::open(text, key),
+                log: TextLog::open(text, key)?,
                 seen: Instant::now(),
                 text_expired,
                 indexed_prefix: None,
@@ -1350,7 +1398,8 @@ mod tests {
             missing.clone(),
             Open {
                 session: Session::keyed(&missing_key, &missing_key).expect("cached session"),
-                log: TextLog::open(&text_dir(data.path(), &missing).unwrap(), &missing_key),
+                log: TextLog::open(&text_dir(data.path(), &missing).unwrap(), &missing_key)
+                    .expect("text log"),
                 seen: Instant::now(),
                 text_expired: 0,
                 indexed_prefix: None,
@@ -1554,11 +1603,25 @@ mod tests {
         // the logged text still there, and neither is indexed.
         let removal = Removal::output(&name, 1, (segment.to_bytes(), starts[&1]), 1000, 9);
         removals::append(dir.parent().expect("parent"), &[removal], true).expect("ledger");
+
+        // A failed rebuild must not keep a removed command's output searchable.
+        let text = text_dir(data.path(), &dir).expect("text");
+        let damaged = text.join("damaged.seg");
+        let saved = data.path().join("saved");
+        fs::rename(&text, &saved).expect("save text");
+        fs::write(&text, b"not a directory").expect("obstruct traversal");
+        pass(data.path(), &db, &mut idx, &mut open).expect("failed traversal isolated");
+        assert_eq!(hits(&idx, "output1word"), 0);
+        fs::remove_file(&text).expect("unblock");
+        fs::rename(saved, &text).expect("restore");
+        fs::write(&damaged, b"bad header").expect("damage");
+        pass(data.path(), &db, &mut idx, &mut open).expect("failed run isolated");
+        assert_eq!(hits(&idx, "output1word"), 0);
+        fs::remove_file(damaged).expect("repair");
         pass(data.path(), &db, &mut idx, &mut open).expect("pass");
         let found = |idx: &Index| (hits(idx, "output1word"), hits(idx, "output2word"));
         assert_eq!(found(&idx), (0, 1));
         // Then as the daemon finishes it: the run's text, then the file.
-        let text = text_dir(data.path(), &dir).expect("text");
         fs::remove_dir_all(&text).expect("text");
         fs::remove_file(ttx_log::piped::path(&dir, 1, 0)).expect("file");
         pass(data.path(), &db, &mut idx, &mut open).expect("pass");
@@ -2345,7 +2408,7 @@ mod tests {
         // The text log as a pre-v7 indexer wrote it: the same command under its old id.
         let middle = Id::from_u128(20);
         let text = text_dir(data.path(), &dir).expect("text dir");
-        let mut log = TextLog::open(&text, "t");
+        let mut log = TextLog::open(&text, "t").expect("text log");
         let (_, frozen) = log.frozen(&[middle]);
         let [logged] = frozen.as_slice() else {
             panic!("one command spans the middle: {frozen:?}");
@@ -2369,6 +2432,52 @@ mod tests {
         assert_eq!(commands.len(), 1, "one command at that start: {commands:?}");
         assert_eq!(Id::from_bytes(commands[0].id), logged.id, "re-derived, v7");
         assert_eq!(commands[0].text.as_deref(), Some("make"));
+    }
+
+    #[test]
+    fn damaged_frozen_text_keeps_the_last_good_index_and_retries_after_repair() {
+        let data = tempfile::tempdir().expect("store");
+        let id = Id::now().to_string();
+        let dir = data.path().join("terminals").join(&id);
+        fs::create_dir_all(&dir).expect("recording");
+        let old = segment(&dir, 1_000, "oldword");
+        segment(&dir, 2_000, "newword");
+        let db = data.path().join("index.sqlite");
+        let mut idx = ingest::open(&db).expect("index");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("initial pass");
+        let source = idx.ingested(&id).expect("stamp");
+        let old_hits = hits(&idx, "oldword");
+        assert!(old_hits > 0);
+
+        let text = text_dir(data.path(), &dir).expect("text directory");
+        let log = fs::read_dir(&text)
+            .expect("text files")
+            .map(|e| e.expect("entry").path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .expect("text segment");
+        let scratch = tempfile::tempdir_in(data.path()).expect("scratch");
+        assert!(
+            ttx_log::Sealing::prepare(&log, scratch.path())
+                .expect("prepare")
+                .expect("sealable")
+                .commit()
+                .expect("seal")
+        );
+        let good = fs::read(&log).expect("sealed text");
+        let mut damaged = good.clone();
+        *damaged.last_mut().expect("block") ^= 1;
+        fs::write(&log, damaged).expect("damage");
+        fs::write(ttx_log::tombstone::expired_marker(&old), "retention").expect("mark");
+        fs::remove_file(old).expect("evict raw");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new())
+            .expect("other recordings still index");
+        assert_eq!(hits(&idx, "oldword"), old_hits);
+        assert_eq!(idx.ingested(&id).unwrap(), source);
+
+        fs::write(&log, good).expect("repair");
+        pass(data.path(), &db, &mut idx, &mut HashMap::new()).expect("retry");
+        assert_ne!(idx.ingested(&id).unwrap(), source);
+        assert!(hits(&idx, "oldword") > 0);
     }
 
     #[test]
@@ -2401,6 +2510,14 @@ mod tests {
         let mut next = ttx_log::Rotating::open(&text).expect("next derived segment");
         next.sync().expect("sync");
         fs::write(ttx_log::tombstone::expired_marker(&log), "retention").expect("mark text");
+
+        // An unreadable sibling must not keep expired text searchable.
+        let damaged = text.join("damaged.seg");
+        fs::write(&damaged, b"bad header").expect("damage");
+        pass(data.path(), &db, &mut idx, &mut open).expect("failed pass");
+        assert_eq!(hits(&idx, "oldword"), 0);
+        fs::remove_file(damaged).expect("repair");
+
         // The marker is durable before the daemon removes the segment.
         pass(data.path(), &db, &mut idx, &mut open).expect("text expiry pass");
         assert_eq!(hits(&idx, "oldword"), 0);

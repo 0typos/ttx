@@ -168,6 +168,12 @@ impl Runs {
         let root = root.join("runs");
         for uid in directories(&root) {
             for run in directories(&uid) {
+                // A crash during readback leaves the original output in place.
+                if let Err(e) = fs::remove_file(run.join(crate::piped::READBACK))
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
+                }
                 if !tombstone::is_tombstoned(&run) && !run.join(CLOSED).exists() {
                     close(&run)?;
                 }
@@ -919,8 +925,11 @@ mod tests {
             runs_of(root.path(), 1000, (6, 88))[0].clone(),
         ];
         tombstone::bury(&dirs[1], "deleted\n").expect("bury");
+        let staged = dirs[0].join(crate::piped::READBACK);
+        fs::write(&staged, b"partial readback").expect("stage");
         drop(runs);
         let mut runs = Runs::open(root.path(), "boot".into()).expect("reopen");
+        assert!(!staged.exists());
         assert!(dirs[0].join(CLOSED).is_file());
         assert!(
             !dirs[1].join(CLOSED).exists(),

@@ -8,7 +8,7 @@ use std::io;
 use std::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -23,11 +23,14 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 const SYNC_SOON: Duration = Duration::from_millis(50);
 
 pub struct Spool {
-    tx: Option<SyncSender<v1::Frame>>,
-    /// Frames the queue refused since the writer last reported.
+    tx: Option<SyncSender<(u64, v1::Frame)>>,
+
+    /// Total refusals, sampled at enqueue so a gap follows the frames ahead of it.
     refused: Arc<AtomicU64>,
+
     /// The last write failed (a full disk): the proxy tells the human.
     failing: Arc<AtomicBool>,
+
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -78,7 +81,8 @@ impl Spool {
     /// Queue a frame; never blocks.
     pub fn record(&self, frame: v1::Frame) {
         let Some(tx) = &self.tx else { return };
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(frame) {
+        let before = self.refused.load(Ordering::Relaxed);
+        if tx.try_send((before, frame)).is_err() {
             self.refused.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -112,7 +116,7 @@ impl Drop for Spool {
 
 fn write(
     mut segment: Rotating,
-    rx: &mpsc::Receiver<v1::Frame>,
+    rx: &mpsc::Receiver<(u64, v1::Frame)>,
     refused: &AtomicU64,
     failing: &AtomicBool,
     mut on_change: impl FnMut(bool),
@@ -129,6 +133,7 @@ fn write(
     // After a failure, conservatively report everything not yet confirmed.
     let mut pending = 0u64;
     let mut failed = 0u64;
+    let mut reported = 0u64;
     let mut synced = Instant::now();
     let mut cost = Duration::ZERO;
     loop {
@@ -139,6 +144,9 @@ fn write(
             SYNC_SOON.max(cost * 10).min(SYNC_EVERY)
         };
         let wait = every.saturating_sub(synced.elapsed());
+
+        // On timeout only this earlier count is safe: another burst may already be queued.
+        let before_wait = refused.load(Ordering::Relaxed);
         let received = rx.recv_timeout(wait);
         // Written means on disk: only a sync that succeeds with nothing
         // owed says the recording works again (appends are buffered).
@@ -161,9 +169,14 @@ fn write(
             synced = Instant::now();
         }
         // A tick also retries the gap while the terminal is idle.
-        let frame = received.ok();
+        let (total, frame) = match received {
+            Ok((total, frame)) => (total, Some(frame)),
+            Err(RecvTimeoutError::Timeout) => (before_wait, None),
+            Err(RecvTimeoutError::Disconnected) => (refused.load(Ordering::Relaxed), None),
+        };
         at = frame.as_ref().and_then(|f| f.time).or(at);
-        let backlog = refused.swap(0, Ordering::Relaxed);
+        let backlog = total.saturating_sub(reported);
+        reported += backlog;
         let owed = [
             (backlog, "spool backlog"),
             (take(&mut failed), "storage unavailable (possible loss)"),
@@ -330,6 +343,38 @@ mod tests {
             .filter_map(|f| f.time.map(|t| t.mono_ns))
             .collect();
         assert!(times.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_backlog_gap_follows_every_frame_already_queued() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().expect("spool directory");
+        let mut segment = Rotating::open(dir.path()).expect("open");
+        segment.sync().expect("write header");
+
+        // Stop the first write until the next QUEUE frames and three refusals are in.
+        let gate = Arc::new(Barrier::new(2));
+        let writer = Arc::clone(&gate);
+        let first = AtomicBool::new(true);
+        segment.set_gate(Arc::new(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                writer.wait();
+                writer.wait();
+            }
+            Ok(())
+        }));
+        let spool = Spool::start(segment).expect("start");
+        spool.record(output(0));
+        gate.wait();
+        for n in 1..=QUEUE + 3 {
+            spool.record(output(n as u64));
+        }
+        gate.wait();
+        spool.finish_checked().expect("finish");
+        let got = read(dir.path());
+        assert_eq!(got.len(), QUEUE + 2);
+        assert!(matches!(&got[QUEUE + 1].body, Some(Body::Gap(g)) if g.dropped == 3));
     }
 
     #[test]

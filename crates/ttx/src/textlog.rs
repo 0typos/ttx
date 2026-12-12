@@ -11,10 +11,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use ttx_frame::v1::{self, frame::Body};
 use ttx_id::Id;
 use ttx_index::{COMMAND_SCREEN, PIPED, Seen};
-use ttx_log::{Reader, Rotating};
+use ttx_log::{ReadError, Reader, Rotating};
 use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
 pub const ALTERNATE_SCREEN: &str = "alternate-screen";
@@ -65,7 +66,7 @@ fn chunk_key(seen: &Seen, previous: Option<ChunkKey>) -> ChunkKey {
 impl TextLog {
     /// Open the log in `dir` (created on the first record), reading what is
     /// there.
-    pub fn open(dir: &Path, terminal: &str) -> TextLog {
+    pub fn open(dir: &Path, terminal: &str) -> anyhow::Result<TextLog> {
         let mut log = TextLog {
             dir: dir.to_owned(),
             w: None,
@@ -78,27 +79,42 @@ impl TextLog {
             commands: HashMap::new(),
             submissions: HashMap::new(),
         };
-        let mut segs: Vec<PathBuf> = fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension().is_some_and(|e| e == "seg")
-                    && !ttx_log::tombstone::expired_marker(p).exists()
-            })
-            .collect();
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(log),
+            Err(e) => return Err(e.into()),
+        };
+        let mut segs = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "seg")
+                && !ttx_log::tombstone::expired_marker(&path).try_exists()?
+            {
+                segs.push(path);
+            }
+        }
         segs.sort();
         for seg in segs {
-            let Ok(reader) = Reader::open(&seg) else {
-                continue;
+            let at = || format!("read derived text {}", seg.display());
+            let reader = match Reader::open(&seg) {
+                // Rotation creates the pair before flushing either header. A committed
+                // segment has its sidecar synced before the index stamp can advance.
+                Err(ReadError::BadMagic)
+                    if fs::metadata(&seg)?.len() == 0
+                        && fs::metadata(seg.with_extension("idx"))?.len() == 0 =>
+                {
+                    continue;
+                }
+                result => result.with_context(at)?,
             };
             for payload in reader {
-                // A torn tail is a record the writer never finished.
-                let Ok(payload) = payload else { break };
-                let Ok(frame) = ttx_frame::decode(&payload) else {
-                    continue;
+                // A torn final frame in a plain segment was never committed.
+                // A sealed segment cannot grow, so its reader reports damage instead.
+                let payload = match payload {
+                    Err(ReadError::Truncated { .. }) => break,
+                    other => other.with_context(at)?,
                 };
+                let frame = ttx_frame::decode(&payload).with_context(at)?;
                 match frame.body {
                     Some(Body::Chunk(c)) => {
                         let seen = seen_of(terminal, &c);
@@ -131,7 +147,7 @@ impl TextLog {
                 }
             }
         }
-        log
+        Ok(log)
     }
 
     /// Log the session's final chunks not handled yet. A session replaying
@@ -468,6 +484,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_segment_with_both_headers_still_buffered_can_be_empty() {
+        let dir = tempfile::tempdir().expect("archive");
+        let mut log = TextLog::open(dir.path(), "t").expect("new log");
+        let chunk = (seen(1, [1; 16]), "retained".to_owned());
+        log.chunks(std::slice::from_ref(&chunk), false)
+            .expect("chunk");
+        log.sync().expect("sync");
+        drop(log);
+
+        let path = dir.path().join(format!("{}.seg", Id::now()));
+        fs::File::create_new(&path).expect("buffered segment");
+        fs::File::create_new(path.with_extension("idx")).expect("buffered index");
+        let log = TextLog::open(dir.path(), "t").expect("abandoned writer");
+        assert_eq!(log.text(vec![], 0), [chunk]);
+
+        fs::write(path.with_extension("idx"), b"written").expect("sidecar");
+        assert!(TextLog::open(dir.path(), "t").is_err());
+    }
+
+    #[test]
     fn a_command_rederived_under_a_new_id_replaces_its_old_record() {
         let dir = tempfile::tempdir().expect("archive");
         let seg = Id::from_u128(1);
@@ -475,7 +511,7 @@ mod tests {
             id: Id::from_u128(5),
             ..command(seg, 5, "make")
         };
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.records(&[], std::slice::from_ref(&old))
             .expect("old id");
         let new = Command {
@@ -490,7 +526,13 @@ mod tests {
             std::slice::from_ref(&new),
             "without a reload"
         );
-        assert_eq!(TextLog::open(dir.path(), "t").frozen(&[seg]).1, [new]);
+        assert_eq!(
+            TextLog::open(dir.path(), "t")
+                .expect("text log")
+                .frozen(&[seg])
+                .1,
+            [new]
+        );
     }
 
     #[test]
@@ -499,7 +541,7 @@ mod tests {
         let seg = Id::from_u128(1);
         let v7 = Id::from_parts(1_700_000_000_123, 0xabc_def);
         let old_id = Id::from_u128(v7.as_u128() & !((0xf << 76) | (0b11 << 62)));
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         let old = Command {
             id: old_id,
             submission: Some(old_id),
@@ -508,7 +550,9 @@ mod tests {
         log.records(&[], std::slice::from_ref(&old))
             .expect("old id");
         log.sync().expect("sync");
-        let (_, frozen) = TextLog::open(dir.path(), "t").frozen(&[seg]);
+        let (_, frozen) = TextLog::open(dir.path(), "t")
+            .expect("text log")
+            .frozen(&[seg]);
         assert_eq!(
             frozen,
             [Command {
@@ -524,7 +568,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("archive");
         let segment = Id::from_u128(1).to_bytes();
         let old = (seen(90, segment), "existing screen text".into());
-        let mut initial = TextLog::open(dir.path(), "t");
+        let mut initial = TextLog::open(dir.path(), "t").expect("text log");
         initial
             .chunks(std::slice::from_ref(&old), false)
             .expect("old archive");
@@ -553,12 +597,12 @@ mod tests {
             old.clone(),
         ];
         for _ in 0..2 {
-            let mut log = TextLog::open(dir.path(), "t");
+            let mut log = TextLog::open(dir.path(), "t").expect("text log");
             log.chunks(&replay, true).expect("backfill");
             log.chunks(&replay, true).expect("resume the same backfill");
             log.sync().expect("sync");
         }
-        let expired = TextLog::open(dir.path(), "t");
+        let expired = TextLog::open(dir.path(), "t").expect("text log");
         assert_eq!(
             expired.text(Vec::new(), 0),
             [old, screen, alternate.clone(), alternate]
@@ -575,12 +619,16 @@ mod tests {
         let mut chunks: Vec<(Seen, String)> =
             (0..3).map(|i| (seen(1, f1), format!("one {i}"))).collect();
         chunks.extend((0..2).map(|i| (seen(2, f2), format!("two {i}"))));
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.chunks(&chunks[..2], false)
             .expect("as far as the session got");
         log.chunks(&chunks, false).expect("its whole list, later");
         log.sync().expect("sync");
-        assert_eq!(TextLog::open(dir.path(), "t").chunks, chunks, "each once");
+        assert_eq!(
+            TextLog::open(dir.path(), "t").expect("text log").chunks,
+            chunks,
+            "each once"
+        );
         let archive = fs::read_dir(dir.path())
             .expect("archive directory")
             .flatten()
@@ -601,12 +649,15 @@ mod tests {
 
         // A replay after a restart: frame 1 is before the last logged cut
         // frame and is skipped; frame 2 is the seam, logged again.
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.chunks(&chunks, false).expect("replayed");
         log.sync().expect("sync");
         let mut want = chunks.clone();
         want.extend(chunks[3..].iter().cloned());
-        assert_eq!(TextLog::open(dir.path(), "t").chunks, want);
+        assert_eq!(
+            TextLog::open(dir.path(), "t").expect("text log").chunks,
+            want
+        );
     }
 
     #[test]
@@ -615,12 +666,12 @@ mod tests {
         let (first, start, end) = (Id::from_u128(1), Id::from_u128(2), Id::from_u128(3));
         let mut entry = command(start, 1, "make");
         entry.output = OutputBounds::new(entry.start, entry.start, first, end);
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.records(&[], std::slice::from_ref(&entry))
             .expect("records");
         log.sync().expect("archive");
         drop(log);
-        let log = TextLog::open(dir.path(), "t");
+        let log = TextLog::open(dir.path(), "t").expect("text log");
         for expired in [first, end] {
             assert_eq!(
                 log.frozen(&[expired]).1.as_slice(),
@@ -645,13 +696,13 @@ mod tests {
                 "archived text".into(),
             )
         };
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.records(&[], &[screen.clone(), ordinary])
             .expect("commands");
         log.chunks(&[chunk(10, COMMAND_SCREEN), chunk(11, "committed")], false)
             .expect("archived output");
         log.sync().expect("sync");
-        let log = TextLog::open(dir.path(), "t");
+        let log = TextLog::open(dir.path(), "t").expect("text log");
 
         assert_eq!(log.frozen(&[before, middle]).1, [screen]);
         assert!(log.frozen(&[before, after]).1.is_empty());
@@ -674,7 +725,7 @@ mod tests {
         };
         let submitted = submission(old, 21, "make");
         let updated = submission(old, 21, "make all");
-        let mut log = TextLog::open(dir.path(), "t");
+        let mut log = TextLog::open(dir.path(), "t").expect("text log");
         log.records(
             &[submitted, submission(kept, 42, "ls")],
             &[command(old, 1, "make"), command(kept, 5, "ls")],
@@ -687,7 +738,7 @@ mod tests {
         )
         .expect("again");
         log.sync().expect("sync");
-        let log = TextLog::open(dir.path(), "t");
+        let log = TextLog::open(dir.path(), "t").expect("text log");
         let (submissions, cmds) = log.frozen(&[old]);
         assert_eq!(submissions, [updated]);
         assert_eq!(cmds.len(), 1);

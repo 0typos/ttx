@@ -67,15 +67,80 @@ struct Dest {
     /// A local regular file the command wrote to, held by name, and where its writes began.
     held: Option<(File, u64)>,
     out: Option<File>,
-    /// Past the last byte received, and how many were.
+    /// Past the highest byte received, even if two chunks overlap.
     next: u64,
-    received: u64,
     /// Bytes were not sent, or not held.
     gaps: bool,
     /// Where the latest chunks began: one given a place already taken is put after the rest.
     recent: VecDeque<u64>,
-    tail: VecDeque<Record>,
+    /// Original offset for overlap precedence, then the bytes still held after trimming.
+    tail: VecDeque<(u64, Record)>,
     tail_len: u64,
+}
+
+impl Dest {
+    /// Keep the last `limit` distinct bytes by offset. Two CPUs can deliver in either order.
+    fn keep_tail(
+        &mut self,
+        ts_unix_ns: u64,
+        start: u64,
+        mut at: u64,
+        mut bytes: &[u8],
+        limit: u64,
+    ) {
+        let mut i = self.tail.len();
+        if let Some((_, last)) = self.tail.back()
+            && last.offset + last.data.len() as u64 > at
+        {
+            i = self.tail.partition_point(|(offset, _)| *offset <= start);
+
+            // As in Piped::parts, the earlier range supplies the overlapping bytes.
+            if i > 0 {
+                let (_, prev) = &self.tail[i - 1];
+                let skip = (prev.offset + prev.data.len() as u64).saturating_sub(at);
+                if skip >= bytes.len() as u64 {
+                    return;
+                }
+                at += skip;
+                bytes = &bytes[skip as usize..];
+            }
+            let end = at + bytes.len() as u64;
+            while let Some((_, next)) = self.tail.get(i)
+                && next.offset < end
+            {
+                self.trim_tail(i, end - next.offset);
+            }
+        }
+        self.tail.insert(
+            i,
+            (
+                start,
+                Record {
+                    ts_unix_ns,
+                    offset: at,
+                    kind: Kind::Data,
+                    data: bytes.to_vec(),
+                },
+            ),
+        );
+        self.tail_len += bytes.len() as u64;
+        while self.tail_len > limit {
+            self.trim_tail(0, self.tail_len - limit);
+        }
+    }
+
+    /// Drop up to `n` bytes from the start of one retained range.
+    fn trim_tail(&mut self, i: usize, n: u64) {
+        let (_, record) = &mut self.tail[i];
+        let cut = n.min(record.data.len() as u64);
+        if cut == record.data.len() as u64 {
+            self.tail.remove(i);
+        } else {
+            record.data.drain(..cut as usize);
+            record.offset += cut;
+        }
+        self.tail_len -= cut;
+    }
 }
 
 /// A destination's file to hold, for reading back at the end: what `link` (a process's
@@ -231,7 +296,6 @@ impl Piped {
             dest.gaps = true;
         }
         dest.next = dest.next.max(offset + len);
-        dest.received += len;
         let (mut at, mut rest) = (offset, bytes);
         if at < half {
             let n = (half - at).min(len) as usize;
@@ -259,30 +323,9 @@ impl Piped {
             dest.gaps = true;
             return;
         }
-        dest.tail.push_back(Record {
-            ts_unix_ns,
-            offset: at,
-            kind: Kind::Data,
-            data: rest.to_vec(),
-        });
-        dest.tail_len += rest.len() as u64;
-        self.tail_held += rest.len() as u64;
-        // Only the last half is kept: the front of the oldest goes first.
-        while dest.tail_len > half {
-            let over = dest.tail_len - half;
-            let front = dest
-                .tail
-                .front_mut()
-                .expect("a tail over its half has a record");
-            let cut = over.min(front.data.len() as u64);
-            front.data.drain(..cut as usize);
-            front.offset += cut;
-            if front.data.is_empty() {
-                dest.tail.pop_front();
-            }
-            dest.tail_len -= cut;
-            self.tail_held -= cut;
-        }
+        self.tail_held -= dest.tail_len;
+        dest.keep_tail(ts_unix_ns, offset, at, rest, half);
+        self.tail_held += dest.tail_len;
     }
 
     /// The run directory command `cid`'s output goes to, and the command, while it is followed.
@@ -411,55 +454,49 @@ impl Piped {
         kind: Kind,
     ) {
         self.tail_held -= dest.tail_len;
-        // Chunks of two writers can come in either order.
-        dest.tail.make_contiguous().sort_by_key(|r| r.offset);
         let half = self.max / 2;
+        let mut confirmed = seen.unwrap_or_default().max(dest.next);
+        let end = |offset| Record {
+            ts_unix_ns,
+            offset,
+            kind,
+            data: Vec::new(),
+        };
         let filled = dest
             .held
             .take()
             .and_then(|(held, start)| read_back(&held, uid, start, half))
-            .filter(|(region, _)| dest.gaps || *region != dest.received);
-        let records: Vec<Record> = match filled {
-            Some((region, parts)) => {
-                // What the file has replaces what the kernel sent.
-                if let Some(out) = &dest.out
-                    && out.set_len(0).is_err()
-                {
-                    self.failed += 1;
-                    return;
-                }
-                parts
-                    .into_iter()
-                    .map(|(offset, data)| Record {
-                        ts_unix_ns,
-                        offset,
-                        kind: Kind::File,
-                        data,
-                    })
-                    .chain([Record {
-                        ts_unix_ns,
-                        offset: region,
-                        kind,
-                        data: Vec::new(),
-                    }])
-                    .collect()
-            }
-            None => std::mem::take(&mut dest.tail)
+            .filter(|(region, _)| *region >= confirmed && (dest.gaps || *region > dest.next));
+        let attempted = filled.is_some();
+        if let Some((region, parts)) = filled {
+            let records = parts
                 .into_iter()
-                .chain([Record {
+                .map(|(offset, data)| Record {
                     ts_unix_ns,
-                    offset: seen.unwrap_or(dest.next).max(dest.next),
-                    kind,
-                    data: Vec::new(),
-                }])
-                .collect(),
-        };
+                    offset,
+                    kind: Kind::File,
+                    data,
+                })
+                .chain([end(region)]);
+            if replace(dir, cid, slot, records).is_ok() {
+                return;
+            }
+
+            // If staging failed, finish what we already captured.
+            confirmed = region;
+            self.failed += 1;
+        }
+        let records: Vec<_> = std::mem::take(&mut dest.tail)
+            .into_iter()
+            .map(|(_, record)| record)
+            .chain([end(confirmed)])
+            .collect();
         // Nothing kept: its end is a line among its run's ends, not a file of its own.
         let wrote = match &records[..] {
             [end] if dest.out.is_none() => end_alone(dir, cid, slot, end),
             _ => write(&mut dest, dir, cid, slot, &records),
         };
-        if wrote.is_err() {
+        if wrote.is_err() && !attempted {
             self.failed += 1;
         }
     }
@@ -513,6 +550,38 @@ fn write(
     dest.out.as_mut().expect("made above").write_all(&bytes)
 }
 
+/// Only the capture loop stages readback, one destination at a time.
+pub(crate) const READBACK: &str = ".ttx-readback";
+
+/// Replace captured bytes only after the entire replacement was written successfully.
+fn replace(
+    dir: &std::path::Path,
+    cid: u64,
+    slot: u8,
+    mut records: impl Iterator<Item = Record>,
+) -> io::Result<()> {
+    let path = piped::path(dir, cid, slot);
+    let removed = || gone(dir, cid) || tombstone::expired_marker(&path).exists();
+    if removed() {
+        return Ok(());
+    }
+    let temp = dir.join(READBACK);
+    let mut file = File::create_new(&temp)?;
+    let placed = records
+        .try_for_each(|r| file.write_all(&r.encode()))
+        .and_then(|()| fs::rename(&temp, &path));
+    if let Err(e) = placed {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+
+    // A deletion or expiry between the first check and the rename wins.
+    if removed() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Bytes at an offset.
 type Part = (u64, Vec<u8>);
 
@@ -531,8 +600,8 @@ fn read_back(held: &File, uid: u32, start: u64, half: u64) -> Option<(u64, Vec<P
     let region = size.checked_sub(start)?;
     let mut read = |from: u64, n: u64| -> Option<Vec<u8>> {
         file.seek(SeekFrom::Start(start + from)).ok()?;
-        let mut data = Vec::with_capacity(n as usize);
-        (&mut file).take(n).read_to_end(&mut data).ok()?;
+        let mut data = vec![0; n as usize];
+        file.read_exact(&mut data).ok()?;
         Some(data)
     };
     let head = region.min(half);
@@ -540,6 +609,10 @@ fn read_back(held: &File, uid: u32, start: u64, half: u64) -> Option<(u64, Vec<P
     if region > head {
         let from = (region - half).max(head);
         parts.push((from, read(from, region - from)?));
+    }
+    let after = file.metadata().ok()?;
+    if after.uid() != uid || after.len() != size {
+        return None;
     }
     parts.retain(|(_, data)| !data.is_empty());
     Some((region, parts))
@@ -615,6 +688,178 @@ mod tests {
         piped.data(1, 6, 1, 0, b"x");
         assert_eq!(piped.strays, 1);
         assert!(piped.cmds[&6].slots[1].is_none());
+    }
+
+    #[test]
+    fn the_tail_keeps_the_highest_offsets_in_any_arrival_order() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(8);
+        let pipe = stdio(1, v1::stdio::Kind::Pipe);
+        let chunks = [(0, b"ABCD"), (4, b"EFGH"), (8, b"IJKL")];
+        for (cid, order) in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cid = cid as u64 + 1;
+            piped.follow(
+                cid,
+                (50, own()),
+                run.path().into(),
+                std::slice::from_ref(&pipe),
+                [None, None],
+            );
+            for i in order {
+                let (offset, bytes) = chunks[i];
+                piped.data(1, cid, 0, offset, bytes);
+            }
+            piped.end(2, cid, 0, 12);
+            let p = kept(run.path(), cid, 0);
+            assert_eq!(
+                p.text(|n| format!("[{n}]").into_bytes()),
+                b"ABCD[4]IJKL",
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_chunks_do_not_use_the_tail_budget_twice() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(8);
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::Pipe)],
+            [None, None],
+        );
+        piped.data(1, 5, 0, 6, b"gh");
+        piped.data(2, 5, 0, 4, b"efg");
+        piped.data(3, 5, 0, 5, b"fg");
+        piped.end(4, 5, 0, 8);
+        let p = kept(run.path(), 5, 0);
+        assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"[4]efgh");
+        assert_eq!(p.kept(), 4);
+    }
+
+    #[test]
+    fn trimming_a_tail_does_not_change_which_overlapping_bytes_win() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let mut piped = Piped::new(8);
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::Pipe)],
+            [None, None],
+        );
+        piped.data(1, 5, 0, 4, b"abcd");
+        piped.data(2, 5, 0, 6, b"efgh");
+        piped.data(3, 5, 0, 5, b"WXYZ");
+        piped.end(4, 5, 0, 10);
+        let p = kept(run.path(), 5, 0);
+        assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"[6]cdZh");
+    }
+
+    #[test]
+    fn overlapping_writes_do_not_hide_file_growth() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::NamedTempFile::new().expect("file");
+        fs::write(out.path(), b"abcdefg").expect("write");
+        let mut piped = Piped::new(8);
+        let held = File::open(out.path()).expect("hold");
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::File)],
+            [Some(held), None],
+        );
+        piped.data(1, 5, 0, 0, b"abcd");
+        piped.data(2, 5, 0, 2, b"cdef");
+        piped.end(3, 5, 0, 7);
+        assert_eq!(kept(run.path(), 5, 0).text(|_| b"!".to_vec()), b"abcdefg");
+    }
+
+    #[test]
+    fn a_shortened_file_cannot_erase_what_the_kernel_saw() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::NamedTempFile::new().expect("file");
+        let mut piped = Piped::new(8);
+        let file = stdio(1, v1::stdio::Kind::File);
+        for (cid, len) in [(1, 0), (2, 3), (3, 6)] {
+            let held = File::open(out.path()).expect("hold");
+            piped.follow(
+                cid,
+                (50, own()),
+                run.path().into(),
+                std::slice::from_ref(&file),
+                [Some(held), None],
+            );
+            fs::write(out.path(), b"abcdefgh").expect("write");
+            piped.data(1, cid, 0, 0, b"abcd");
+            out.as_file().set_len(len).expect("truncate");
+            piped.end(2, cid, 0, 8);
+            let p = kept(run.path(), cid, 0);
+            assert_eq!(
+                p.text(|n| format!("[{n}]").into_bytes()),
+                b"abcd[4]",
+                "length {len}"
+            );
+            assert_eq!(p.seen(), Some(8));
+        }
+    }
+
+    #[test]
+    fn readback_cannot_restore_an_expired_destination() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::NamedTempFile::new().expect("file");
+        fs::write(out.path(), b"abcdefgh").expect("write");
+        let mut piped = Piped::new(8);
+        let held = File::open(out.path()).expect("hold");
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::File)],
+            [Some(held), None],
+        );
+        piped.data(1, 5, 0, 0, b"abc");
+        let path = piped::path(run.path(), 5, 0);
+        fs::write(tombstone::expired_marker(&path), "retention").expect("mark");
+        fs::remove_file(&path).expect("expire");
+        piped.end(2, 5, 0, 3);
+        assert_eq!(piped::find(run.path(), 5, 0), Found::Expired);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_readback_write_preserves_the_original_head_and_tail() {
+        let run = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::NamedTempFile::new().expect("file");
+        fs::write(out.path(), b"abcdefgh").expect("write");
+        let mut piped = Piped::new(6);
+        let held = File::open(out.path()).expect("hold");
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::File)],
+            [Some(held), None],
+        );
+        piped.data(1, 5, 0, 0, b"abcd");
+        fs::create_dir(run.path().join(READBACK)).expect("prevent staging");
+        piped.end(2, 5, 0, 4);
+        let p = kept(run.path(), 5, 0);
+        assert_eq!(p.text(|n| format!("[{n}]").into_bytes()), b"abcd[4]");
+        assert_eq!(piped.failed, 1);
     }
 
     #[test]

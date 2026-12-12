@@ -84,6 +84,58 @@ fn ttx(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn unseal_reports_an_incomplete_walk_and_still_converts_readable_segments() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("store");
+    let text = dir.path().join("text");
+    fs::create_dir(&text).expect("text directory");
+    let path = text.join("good.seg");
+    let mut writer = Writer::create(&path, Id::now()).expect("segment");
+    writer.append(&[42; 4096]).expect("frame");
+    writer.sync().expect("sync");
+    drop(writer);
+    let good = fs::read(&path).expect("plain segment");
+    let scratch = tempfile::tempdir_in(dir.path()).expect("scratch");
+    assert!(
+        ttx_log::Sealing::prepare(&path, scratch.path())
+            .expect("prepare")
+            .expect("sealable")
+            .commit()
+            .expect("seal")
+    );
+    let bad = text.join("bad.seg");
+    fs::write(&bad, b"TTXSEG").expect("short header");
+    let runs = dir.path().join("runs");
+    fs::write(&runs, b"not a directory").expect("invalid tree");
+    symlink(&bad, text.join("link.seg")).expect("link");
+    let unseal = || {
+        Command::new(env!("CARGO_BIN_EXE_ttx"))
+            .env("TTX_SOCKET", dir.path().join("absent.sock"))
+            .args(["debug", "unseal"])
+            .arg(dir.path())
+            .output()
+            .expect("unseal")
+    };
+    let out = unseal();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "an incomplete scan must fail");
+    assert!(
+        error.contains("bad.seg") && error.contains("runs"),
+        "{error}"
+    );
+    assert!(!error.contains("link.seg"));
+    assert_eq!(fs::read(path).expect("unsealed"), good);
+
+    fs::remove_file(bad).expect("remove damaged fixture");
+    fs::remove_file(runs).expect("remove invalid tree");
+    let out = unseal();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"0 segments unsealed\n");
+}
+
+#[test]
 fn cat_emits_only_the_output_bytes_in_order() {
     let dir = tempfile::tempdir().expect("tempdir");
     let seg = dir.path().join("a.seg");

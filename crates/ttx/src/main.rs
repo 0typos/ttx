@@ -123,7 +123,7 @@ fn migrate_ids() {
     let me = unsafe { libc::geteuid() };
     let state = shell::state_home().map(|home| home.join("ttx"));
     let spool = std::env::var_os("TTX_SPOOL")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .filter(|spool| {
             state
                 .as_ref()
@@ -173,7 +173,7 @@ fn spool_covered_by_state(spool: &Path, state: &Path) -> bool {
 /// Print `message` unless `stamp` says it was said in the last day: a failure that stays
 /// would otherwise follow every command onto stderr, scripts' and `--json` ones' included.
 /// Whether it was printed.
-fn say_daily(stamp: Option<std::path::PathBuf>, message: &str) -> bool {
+fn say_daily(stamp: Option<PathBuf>, message: &str) -> bool {
     let said = stamp.as_ref().is_some_and(|stamp| {
         std::fs::read_to_string(stamp).is_ok_and(|said| said == message)
             && std::fs::metadata(stamp)
@@ -453,30 +453,53 @@ fn unseal(store: &Path) -> anyhow::Result<()> {
     }
     std::fs::create_dir(&scratch).with_context(|| format!("create {}", scratch.display()))?;
     let (mut unsealed, mut failed) = (0usize, 0usize);
-    let mut todo: Vec<PathBuf> = ["terminals", "host", "runs", "text"]
-        .map(|tree| store.join(tree))
-        .into();
+    let mut report = |path: &Path, error: std::io::Error| {
+        failed += 1;
+        eprintln!("ttx: could not unseal {}: {error}", path.display());
+    };
+    let mut todo = vec![store.to_owned()];
     while let Some(dir) = todo.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let (path, Ok(kind)) = (entry.path(), entry.file_type()) else {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                report(&dir, e);
                 continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    report(&dir, e);
+                    continue;
+                }
             };
-            if kind.is_dir() {
-                todo.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "seg") {
-                match ttx_log::unseal(&path, &scratch) {
-                    Ok(done) => unsealed += usize::from(done),
-                    Err(e) => {
-                        failed += 1;
-                        eprintln!("ttx: {} was not unsealed: {e}", path.display());
+            if dir == store
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some("terminals" | "host" | "runs" | "text")
+                )
+            {
+                continue;
+            }
+            let path = entry.path();
+            match entry.file_type() {
+                Err(e) => report(&path, e),
+                Ok(kind) if kind.is_dir() => todo.push(path),
+                Ok(_) if dir == store => report(&path, std::io::ErrorKind::NotADirectory.into()),
+                Ok(kind) if kind.is_file() && path.extension().is_some_and(|ext| ext == "seg") => {
+                    match ttx_log::unseal(&path, &scratch) {
+                        Ok(done) => unsealed += usize::from(done),
+                        Err(e) => report(&path, e),
                     }
                 }
+                Ok(_) => {}
             }
         }
     }
     std::fs::remove_dir(&scratch).with_context(|| format!("remove {}", scratch.display()))?;
     println!("{unsealed} segments unsealed");
-    anyhow::ensure!(failed == 0, "{failed} segments were not unsealed");
+    anyhow::ensure!(failed == 0, "unseal incomplete (failures: {failed})");
     Ok(())
 }
 

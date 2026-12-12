@@ -422,14 +422,20 @@ impl Drop for Sealing {
 /// binary that reads only version 1. Only with nothing else using the store. `false`:
 /// the segment was not sealed.
 pub fn unseal(path: &Path, temp_dir: &Path) -> io::Result<bool> {
-    let mut file = File::open(path)?;
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
     let meta = file.metadata()?;
-    let mut head = [0u8; 8];
-    if file.read_exact(&mut head).is_err() || !is_sealed(&head) {
+    let mut head = [0u8; crate::HEADER_LEN as usize];
+    file.read_exact(&mut head)?;
+    if !is_sealed(&head) {
+        crate::read_header(&mut &head[..]).map_err(io::Error::other)?;
         return Ok(false);
     }
     let mut bytes = Vec::new();
     Blocks::open(file)?.read_to_end(&mut bytes)?;
+    crate::read_header(&mut &bytes[..]).map_err(io::Error::other)?;
     let name = path.file_name().ok_or_else(|| bad("segment has no name"))?;
     let temp = temp_dir.join(name);
     let mut out = scratch(&temp, &meta)?;
