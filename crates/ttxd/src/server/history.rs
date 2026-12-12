@@ -126,6 +126,8 @@ pub(super) fn search_child(
         filters,
         cursor,
         oldest_first,
+        started_since_unix_ns,
+        started_before_unix_ns,
     } = asked;
     if query.len() > 4096 {
         return Err(Status::invalid_argument("a query is at most 4 KiB"));
@@ -140,6 +142,12 @@ pub(super) fn search_child(
     let mut keys = scope.keys(data);
     let requires_root = keys.is_some();
     restrict_recording(data, &mut keys, recording)?;
+    let window = (started_since_unix_ns, started_before_unix_ns);
+    let windowed = window != (None, None);
+    if windowed {
+        let keys = keys.get_or_insert_with(|| recording_keys(data, false));
+        retain_window(data, keys, window, true);
+    }
     if let Some(filters) = filters.as_ref().filter(|f| f.on_recordings()) {
         let mut kept = keys.unwrap_or_else(|| live_recording_keys(data));
         retain_recordings(data, &mut kept, filters);
@@ -147,7 +155,7 @@ pub(super) fn search_child(
     }
     if keys.as_ref().is_some_and(Vec::is_empty) {
         return Ok(SearchStoreReply {
-            filters_applied: filtered,
+            filters_applied: filtered || windowed,
             paged: true,
             ..Default::default()
         });
@@ -184,7 +192,7 @@ pub(super) fn search_child(
         if paging && !reply.paged {
             return Err(Status::failed_precondition("update ttx to page a search"));
         }
-        reply.filters_applied = filtered;
+        reply.filters_applied = filtered || windowed;
         if let Some(keys) = &keys {
             reply.hits.retain(|h| keys.contains(&h.recording));
         }
@@ -241,11 +249,6 @@ pub(super) fn commands_child(
     }
     let window = (req.started_since_unix_ns, req.started_before_unix_ns);
     let windowed = window != (None, None);
-    if windowed && !req.recordings_only {
-        return Err(Status::invalid_argument(
-            "a start window is for a listing of recordings",
-        ));
-    }
     let mut keys = scope.keys(data);
     restrict_recording(data, &mut keys, req.recording.clone())?;
     let limit = req.limit.clamp(1, 250);
@@ -266,6 +269,7 @@ pub(super) fn commands_child(
     // does not know the question and says so by leaving `all_applied` unset.
     // With no index yet there is nothing to ask: the listed path answers an empty store.
     let everything = keys.is_none()
+        && !windowed
         && !req.recordings_only
         && req.filters.as_ref().is_none_or(|f| !f.on_recordings())
         && data.join("index/index.sqlite").is_file();
@@ -284,18 +288,18 @@ pub(super) fn commands_child(
     let every = keys.is_none();
     let mut keys = match &unlisted {
         Some(_) => Vec::new(),
-        None => keys.unwrap_or_else(|| recording_keys(data, !req.recordings_only)),
+        None => keys.unwrap_or_else(|| recording_keys(data, !req.recordings_only && !windowed)),
     };
     if req.terminals_only && req.recording.is_none() {
         keys.retain(|key| !key.starts_with("runs/"));
+    }
+    if windowed {
+        retain_window(data, &mut keys, window, !req.recordings_only);
     }
     if let Some(filters) = req.filters.as_ref().filter(|f| f.on_recordings()) {
         retain_recordings(data, &mut keys, filters);
     }
     if req.recordings_only {
-        if windowed {
-            keys.retain(|key| started_within(key, window));
-        }
         let recordings = list_recordings(
             binary,
             data,
@@ -313,7 +317,7 @@ pub(super) fn commands_child(
     let listed = unlisted.is_none();
     if listed && keys.is_empty() {
         return Ok(ListStoreCommandsReply {
-            filters_applied: req.filters.is_some(),
+            filters_applied: req.filters.is_some() || windowed,
             page_applied: req.page_before.is_some(),
             ..Default::default()
         });
@@ -374,7 +378,7 @@ pub(super) fn commands_child(
     Ok(ListStoreCommandsReply {
         commands: reply.commands,
         recordings: None,
-        filters_applied: req.filters.is_some(),
+        filters_applied: req.filters.is_some() || windowed,
         page_applied: req.page_before.is_some(),
         next_page_before,
         all_applied: false,
@@ -418,11 +422,12 @@ fn list_recordings(
     newest_recordings_first(&mut keys);
     // The index counts each one's commands. A list is still a list without them: the
     // index may not be built yet, or the installed ttx may predate the question.
-    let count = |keys: Vec<String>, all: bool| {
+    let count = |keys: Vec<String>, all: bool, presence: bool| {
         let request = ttx_api::v1::SearchChildRequest {
             keys,
             all,
             counts: true,
+            limit: u32::from(presence),
             ..Default::default()
         };
         history_child::<ListStoreCommandsReply>(binary, data, "__commands", request)
@@ -438,13 +443,17 @@ fn list_recordings(
     // not know it and leaves the listed question to ask; a listing narrowed to a few asks
     // that one outright, as does a store with no index yet.
     let unnarrowed = every && query.is_empty() && data.join("index/index.sqlite").is_file();
-    let counted = (req.facts && !keys.is_empty())
+    // Beyond two quotas per kind, probe for presence first. Only recordings
+    // selected below need an exact count, which can visit millions of commands.
+    let runs = keys.iter().filter(|key| key.starts_with("runs/")).count();
+    let presence = runs.max(keys.len() - runs) > limit * 2;
+    let mut counted = (req.facts && !keys.is_empty())
         .then(|| {
             unnarrowed
-                .then(|| count(Vec::new(), true))
+                .then(|| count(Vec::new(), true, presence))
                 .flatten()
                 .filter(|reply| reply.all_applied)
-                .or_else(|| count(keys.clone(), false))?
+                .or_else(|| count(keys.clone(), false, presence))?
                 .recordings
                 .map(|counted| counted.facts)
         })
@@ -479,6 +488,10 @@ fn list_recordings(
     keys.append(&mut runs);
     // One list again, newest first, as its readers take it.
     newest_recordings_first(&mut keys);
+    if presence && counted.is_some() && !keys.is_empty() {
+        // A failed recount means unknown. A presence flag is never a displayed count.
+        counted = count(keys.clone(), false, false).and_then(|reply| Some(reply.recordings?.facts));
+    }
     let labels = keys
         .iter()
         .filter_map(|key| Some((key.clone(), labels.get(key)?.clone())))
@@ -568,6 +581,21 @@ pub(super) fn started_within(key: &str, (since, before): (Option<u64>, Option<u6
     let started = id.unix_millis().saturating_mul(1_000_000);
     // `since` within the millisecond it started still takes it.
     since.is_none_or(|s| started >= s - s % 1_000_000) && before.is_none_or(|b| started < b)
+}
+
+/// Check availability only inside the window. Recording listings check it at the cut.
+fn retain_window(
+    data: &Path,
+    keys: &mut Vec<String>,
+    window: (Option<u64>, Option<u64>),
+    live: bool,
+) {
+    keys.retain(|key| {
+        started_within(key, window)
+            && (!live
+                || RecordingKey::parse(key)
+                    .is_some_and(|key| recording_available(data, &key.dir(data))))
+    });
 }
 
 /// Sort all recording key forms by their shared time-ordered ID suffix.
@@ -1195,7 +1223,7 @@ exec /bin/cat "$index/reply-next"
             std::fs::create_dir_all(data.join("terminals").join(key)).expect("observed");
         }
         std::fs::create_dir_all(data.join(&middle)).expect("owned");
-        let labels = Mutex::new(Labels::load(data));
+        let labels = Mutex::new(Labels::default());
         let list = |recordings_only, since: Option<u64>, before: Option<u64>| {
             commands_child(
                 Path::new("/unused"),
@@ -1251,12 +1279,45 @@ exec /bin/cat "$index/reply-next"
             [middle.as_str()],
             "since inside the millisecond the id keeps"
         );
-        assert_eq!(
-            list(false, Some(1_000), None)
-                .expect_err("a window on commands")
-                .code(),
-            tonic::Code::InvalidArgument
-        );
+        let none = list(false, Some(4_000), None).expect("window on commands");
+        assert!(none.filters_applied && none.commands.is_empty());
+
+        let output = search_child(
+            Path::new("/unused"),
+            data,
+            HistoryScope::All,
+            ttx_api::v1::SearchStoreRequest {
+                started_since_unix_ns: Some(4_000_000_000),
+                ..Default::default()
+            },
+        )
+        .expect("empty output window");
+        assert!(output.filters_applied && output.hits.is_empty());
+
+        // The 201st matching label is still in reach when the window narrows first.
+        labels.lock().unwrap().set(&old, "build", false).unwrap();
+        for ms in 4_000..4_200 {
+            std::fs::create_dir_all(data.join("terminals").join(at(ms))).expect("newer");
+            labels.lock().unwrap().set(&at(ms), "build", false).unwrap();
+        }
+        let named = commands_child(
+            Path::new("/unused"),
+            data,
+            HistoryScope::All,
+            &ListStoreCommandsRequest {
+                recordings_only: true,
+                query: "build".into(),
+                limit: 200,
+                started_before_unix_ns: Some(2_000_000_000),
+                ..Default::default()
+            },
+            &labels,
+        )
+        .unwrap()
+        .recordings
+        .unwrap();
+        assert_eq!(named.keys, [old.as_str()]);
+        assert_eq!(named.labels[&old], "build");
     }
 
     #[test]
@@ -1370,8 +1431,63 @@ exec /bin/cat "$index/reply-next"
             assert_eq!(result.facts[&observed].bytes, retained.len());
 
             let plain = list(false);
-            assert_eq!(plain.keys, [run, own]);
+            assert_eq!(plain.keys, [run.clone(), own.clone()]);
             assert!(plain.facts.is_empty());
+
+            // Another busy terminal exceeds the quotas. Probe all four, then count
+            // only the three retained, including the quiet owned terminal.
+            let older = Id::from_u128(3).to_string();
+            std::fs::create_dir_all(data.join("terminals").join(&older)).unwrap();
+            let retained = vec![run.clone(), own, observed.clone()];
+            let mut candidates = retained.clone();
+            candidates.push(older.clone());
+            let counts = |keys: Vec<String>, limit| SearchChildRequest {
+                keys,
+                counts: true,
+                limit,
+                ..Default::default()
+            };
+            let reply = |commands: Vec<(String, u64)>| ListStoreCommandsReply {
+                recordings: Some(StoreRecordings {
+                    facts: commands
+                        .into_iter()
+                        .map(|(key, n)| {
+                            (
+                                key,
+                                RecordingFacts {
+                                    commands: Some(n),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            history_worker(
+                data,
+                "__commands",
+                &counts(candidates, 1),
+                &reply(vec![(run.clone(), 1), (observed.clone(), 1), (older, 1)]),
+            );
+            let before = list(true);
+            assert_eq!(before.keys, retained);
+            assert!(before.facts.values().all(|facts| facts.commands.is_none()));
+            std::fs::write(
+                data.join("index/expected-next"),
+                counts(retained.clone(), 0).encode_to_vec(),
+            )
+            .unwrap();
+            std::fs::write(
+                data.join("index/reply-next"),
+                reply(vec![(run.clone(), 3), (observed.clone(), 7)]).encode_to_vec(),
+            )
+            .unwrap();
+            let after = list(true);
+            assert_eq!(after.keys, retained);
+            assert_eq!(after.facts[&run].commands, Some(3));
+            assert_eq!(after.facts[&observed].commands, Some(7));
         });
     }
 

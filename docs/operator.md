@@ -1066,10 +1066,10 @@ to the left and brings it back, and the browser remembers which. **?** lists
 the keys. **Find** at the top of the cabinet searches every retained session for command
 text, output, or a session label; the cabinet's **Filters** then narrow what is listed, and a filter on
 `started` also narrows the window Find searches.
-Search reads at most 600 matching commands, 200 output matches, and 200
-recordings for label matching. The dashboard flags some truncated searches.
-Label lookup applies the time window after selecting the newest matching
-recordings, so an older label match can be omitted without that indicator.
+The window uses the session start, even when a matching command ran later.
+Find applies it before reading up to 600 matching commands, 200 output
+matches and, for labels, 200 terminals and 200 runs. Narrow the window
+to reach older sessions when Find reports an incomplete search.
 
 Each session in the cabinet ends in a **⋯** button for its actions, each with
 a key: star it (**s**), hide it (**x**), name it (**n**), and follow it
@@ -1165,9 +1165,10 @@ read; **Load older commands** carries on from there.
 What is found is one list in the style of a session's commands: a command
 found by its text or by what it printed, each unfolding to its output, with
 the session it ran in beside its time and the lines that matched under it.
-The index says which session and when a line was printed, not which command
-printed it, so the page looks the command up by its text and that time. A
-match it cannot place (output from before a command was recognised, from a
+The page shows excerpts as they arrive and looks up commands independently
+by recording and command ID. It follows unfinished output pages for up to
+eight requests or about 1.5 seconds, then **Load older output** continues the
+search. A match it cannot place (output from before a command was recognised, from a
 full-screen program, or of a command it could not find again) is listed in
 the fold **Output outside a command**. A filter on exit, directory, time or
 duration leaves out output that is not tied to a command, and a condition on

@@ -1913,6 +1913,7 @@ impl Ttxd for Service {
                 filters: req.filters,
                 cursor: req.cursor,
                 oldest_first: req.oldest_first,
+                ..Default::default()
             };
             let reply = search_child(binary, data, scope, asked)?;
             grant_recording(&grants, &req.token, uid, binary)?;

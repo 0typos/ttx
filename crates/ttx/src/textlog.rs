@@ -6,10 +6,12 @@
 //! derived from it is what this log says (frozen under the rules of the
 //! time); what was derived from raw still kept is derived again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use anyhow::Context;
 use ttx_frame::v1::{self, frame::Body};
@@ -20,9 +22,16 @@ use ttx_model::{Command, Coord, Method, OutputBounds, Submission};
 
 pub const ALTERNATE_SCREEN: &str = "alternate-screen";
 
+const CONFIRMED: &str = "confirmed";
+
+type SyncedWriter = (Rotating, mpsc::Receiver<(Id, u64)>);
+
 pub struct TextLog {
     dir: PathBuf,
-    w: Option<Rotating>,
+    w: Option<SyncedWriter>,
+    /// Complete logical frames, independent of compression and the rebuildable index.
+    confirmed: BTreeMap<String, u64>,
+    changed: bool,
     /// The order key of the last chunk logged: chunks are final once
     /// flushed, so a replay re-renders them and only later ones are new.
     last_chunk: Option<ChunkKey>,
@@ -70,6 +79,8 @@ impl TextLog {
         let mut log = TextLog {
             dir: dir.to_owned(),
             w: None,
+            confirmed: BTreeMap::new(),
+            changed: false,
             last_chunk: None,
             command_screens: HashSet::new(),
             unmatched_alternate_screens: HashMap::new(),
@@ -84,19 +95,44 @@ impl TextLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(log),
             Err(e) => return Err(e.into()),
         };
+        let previous: BTreeMap<String, u64> = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(CONFIRMED))
+        {
+            Ok(file) => serde_json::from_reader(io::BufReader::new(file))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e.into()),
+        };
         let mut segs = Vec::new();
         for entry in entries {
-            let path = entry?.path();
+            let entry = entry?;
+            let path = entry.path();
+            // Before length records, a synced index header is the remaining
+            // evidence of a missing segment. Retention leaves an explicit marker.
+            if previous.is_empty()
+                && path.extension().is_some_and(|e| e == "idx")
+                && entry.metadata()?.len() > 0
+                && !path.with_extension("seg").try_exists()?
+                && !path.with_extension("expired").try_exists()?
+            {
+                anyhow::bail!("missing derived segment for {}", path.display());
+            }
             if path.extension().is_some_and(|e| e == "seg")
                 && !ttx_log::tombstone::expired_marker(&path).try_exists()?
             {
+                anyhow::ensure!(
+                    entry.file_type()?.is_file(),
+                    "invalid text segment {}",
+                    path.display()
+                );
                 segs.push(path);
             }
         }
         segs.sort();
         for seg in segs {
             let at = || format!("read derived text {}", seg.display());
-            let reader = match Reader::open(&seg) {
+            let mut reader = match Reader::open(&seg) {
                 // Rotation creates the pair before flushing either header. A committed
                 // segment has its sidecar synced before the index stamp can advance.
                 Err(ReadError::BadMagic)
@@ -107,11 +143,17 @@ impl TextLog {
                 }
                 result => result.with_context(at)?,
             };
-            for payload in reader {
-                // A torn final frame in a plain segment was never committed.
-                // A sealed segment cannot grow, so its reader reports damage instead.
+            let id = reader.stream().to_string();
+            for payload in reader.by_ref() {
+                // An unfinished append is safe only beyond the synced boundary checked below.
                 let payload = match payload {
-                    Err(ReadError::Truncated { .. }) => break,
+                    Err(ReadError::Truncated { .. })
+                        if previous.contains_key(&id)
+                            || fs::metadata(seg.with_extension("idx"))
+                                .is_ok_and(|m| m.len() == 0) =>
+                    {
+                        break;
+                    }
                     other => other.with_context(at)?,
                 };
                 let frame = ttx_frame::decode(&payload).with_context(at)?;
@@ -146,8 +188,29 @@ impl TextLog {
                     _ => {}
                 }
             }
+            log.confirmed.insert(id, reader.offset());
         }
+        for (id, end) in &previous {
+            let id = Id::parse_canonical(id).context("invalid confirmed segment id")?;
+            if !dir.join(format!("{id}.expired")).try_exists()? {
+                anyhow::ensure!(
+                    log.confirmed.get(&id.to_string()).is_some_and(|n| n >= end),
+                    "missing or shortened derived segment {id}, expected {end} bytes"
+                );
+            }
+        }
+        log.changed = previous != log.confirmed;
         Ok(log)
+    }
+
+    /// Re-read before relying on archived frames, keeping this writer's feed position.
+    pub fn verify(&self, terminal: &str) -> anyhow::Result<()> {
+        let disk = Self::open(&self.dir, terminal)?;
+        anyhow::ensure!(
+            disk.confirmed == self.confirmed,
+            "derived archive changed during capture"
+        );
+        Ok(())
     }
 
     /// Log the session's final chunks not handled yet. A session replaying
@@ -271,7 +334,22 @@ impl TextLog {
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
-        self.w.as_mut().map_or(Ok(()), Rotating::sync)
+        if let Some((writer, synced)) = &mut self.w {
+            writer.sync()?;
+
+            // A rotation may have synced more than one segment since the previous batch.
+            for (id, end) in synced.try_iter() {
+                self.changed |= self.confirmed.insert(id.to_string(), end) != Some(end);
+            }
+        }
+        if self.changed {
+            crate::indexd::write_atomic(
+                &self.dir.join(CONFIRMED),
+                &serde_json::to_vec(&self.confirmed)?,
+            )?;
+            self.changed = false;
+        }
+        Ok(())
     }
 
     /// The text once any raw is gone: a chunk's lines may have been printed
@@ -344,9 +422,16 @@ impl TextLog {
 
     /// Append a derived frame, opening the archive writer on its first write.
     fn append(&mut self, body: Body) -> io::Result<()> {
-        let writer = match self.w {
+        let (writer, _) = match self.w {
             Some(ref mut writer) => writer,
-            None => self.w.insert(Rotating::open(&self.dir)?),
+            None => {
+                let mut writer = Rotating::open(&self.dir)?;
+                let (send, synced) = mpsc::channel();
+                writer.on_sync(move |id, end, _| {
+                    let _ = send.send((id, end));
+                });
+                self.w.insert((writer, synced))
+            }
         };
         let frame = v1::Frame {
             time: None,
@@ -481,6 +566,32 @@ mod tests {
             stdio: None,
             cid: None,
         }
+    }
+
+    #[test]
+    fn a_partial_append_beyond_the_confirmed_text_is_ignored() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = (seen(1, [1; 16]), "intact".to_owned());
+        let mut log = TextLog::open(dir.path(), "t").unwrap();
+        log.chunks(std::slice::from_ref(&chunk), false).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let path = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "seg"))
+            .unwrap();
+        fs::File::options()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(&[1, 0])
+            .unwrap();
+        assert_eq!(
+            TextLog::open(dir.path(), "t").unwrap().text(vec![], 0),
+            [chunk]
+        );
     }
 
     #[test]

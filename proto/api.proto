@@ -538,6 +538,9 @@ message SearchStoreRequest {
   // with `oldest_first` the oldest. A reply says with `paged` that it took both.
   bytes cursor = 5;
   bool oldest_first = 6;
+  // Narrow by the recording's start before paging, as in ListStoreCommandsRequest.
+  optional uint64 started_since_unix_ns = 7;
+  optional uint64 started_before_unix_ns = 8;
 }
 
 message SearchGrantedStoreRequest {
@@ -567,12 +570,12 @@ message ListStoreCommandsRequest {
   bool facts = 9;
   // With no one recording named: leave runs (commands that had no terminal) out.
   bool terminals_only = 10;
-  // With recordings_only, and only there: list only recordings started at or after
+  // List only recordings or commands from recordings started at or after
   // `started_since_unix_ns` and before `started_before_unix_ns` (either bound alone is
   // open on the other side), a recording's start being the time in its id, to the
   // millisecond (a bound inside that millisecond takes it as since). Applied before
   // `limit`, so a listing reaches recordings however old; the reply's `filters_applied`
-  // says it was (a daemon before it ignores the fields). Command filters stay refused there.
+  // says it was. With recordings_only, command filters are still refused.
   optional uint64 started_since_unix_ns = 11;
   optional uint64 started_before_unix_ns = 12;
 }
@@ -873,6 +876,7 @@ message SearchChildRequest {
   bytes cursor_scope = 8;
   optional CommandPageBefore page_before = 9;
   // For the command worker: count each key's commands instead of listing them.
+  // With limit = 1 only presence is needed. Older workers return full counts.
   bool counts = 10;
   // For the command worker: for each key the index has taken in, whether it holds a
   // command and whether every one passes the command filters of `filters`.

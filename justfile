@@ -26,9 +26,9 @@ check:
     cargo test --all-targets
     just check-ebpf
 
-# The dashboard's filter rules, which have no page to run in. Needs Node; not part of `check`.
+# Dashboard filter rules and history handlers, without a running server.
 check-dashboard:
-    node --test crates/ttx/src/dashboard/filters.test.js
+    node --test crates/ttx/src/dashboard/*.test.js
     node --check crates/ttx/src/dashboard/dashboard.js
 
 # The eBPF crate is a detached workspace built for the BPF target by

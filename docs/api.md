@@ -56,15 +56,14 @@ they happen; `WatchCommands` sends a cursor to resume from), `WatchLive` and
   pipe or socket that the daemon followed to its end, or were closed. It
   is absent where that is not known, so "wrote nothing" is
   `output_bytes == 0`, never absence.
-- A listing of recordings (`recordings_only`) takes a start window,
+- `ListStoreCommands` and `SearchStore` take a recording start window,
   `started_since_unix_ns` (inclusive) and `started_before_unix_ns`
   (exclusive): a recording's start is the time in its id, kept to the
   millisecond, so `since` is matched at that precision. The window is
   applied before `limit`, so it reaches recordings however old, and the
-  reply's `filters_applied` says it was; a daemon from before it ignores the
-  fields and leaves it false. A window on a listing of commands is refused,
-  and command filters on a listing of recordings still are (`metadata
-  filters require commands`).
+  reply's `filters_applied` acknowledges filtering. To detect older daemons,
+  send the window alone without command filters. Command filters still
+  require commands and cannot be used with `recordings_only`.
 - `ExtendKey` takes `later_only`: the daemon refuses, changing nothing, an
   expiry that is not later than the issuer's current one, checked and moved
   under one lock, so a later extension made meanwhile is never undone by a

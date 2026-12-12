@@ -57,6 +57,7 @@ const labels = new Map();
 let recordingRows = [];
 // The version of the whole listing those rows are, which the server then sends by what changed.
 let listingVersion = null;
+let listingWindowed = false;
 // The live terminals as last sent: a report leaves out a section that has not changed.
 let shownSessions = null;
 // The runs still going, by recording: commands started without a terminal, as `ttx exec` or an
@@ -1692,8 +1693,7 @@ const cabinetFields = {
   kind: { type: "text", get: item => sessionKind(item) },
   by: { type: "text", get: item => item.by ?? "" },
   held: { type: "text", many: true, get: item => item.held_by ?? [] },
-  // What a find lists has no start, only when its newest match was.
-  started: { type: "time", get: item => item.created_ms ?? item.last_ms },
+  started: { type: "time", get: item => item.created_ms },
   ended: { type: "time", get: item => item.ended_ms },
   took: { type: "span", get: item => item.ended_ms > item.created_ms ? item.ended_ms - item.created_ms : null },
   cmds: { type: "number", get: item => item.commands },
@@ -1746,9 +1746,7 @@ function renderRecordings() {
   const base = found ? recordingRows : recordingRows.filter(item => !activeRecording(item.recording));
   const listed = base.filter(item => cabinetFilters?.pass(item) ?? true);
   cabinetFilters?.note(cabinetFilters.active() ? `${listed.length} of ${count(base.length, "session")}` : "");
-  const none = "No recorded session passes the filters.";
-  if (base.length && !listed.length) label("recording-status", none);
-  else if (byId("recording-status").textContent === none) label("recording-status", "");
+  byId("recording-filter-empty").hidden = !base.length || Boolean(listed.length);
   const { key: order, down } = sessionSort;
   const by = sessionKeys[order];
   const rows = listed.toSorted((a, b) => {
@@ -1872,14 +1870,12 @@ async function refreshRecordings(force = false) {
   recordingRefreshAt = Date.now() + 15000;
   const filter = recordingFilter;
   const params = new URLSearchParams();
-  if (filter) {
-    params.set("query", filter.query);
-    // The cabinet's own filter on when a session started narrows what the server looks through.
-    const [since, before] = cabinetFilters?.span("started") ?? [];
-    if (Number.isFinite(since)) params.set("since_ms", Math.floor(since));
-    if (Number.isFinite(before)) params.set("before_ms", Math.floor(before) + 1);
-  }
-  if (!filter && listingVersion !== null) params.set("version", listingVersion);
+  if (filter) params.set("query", filter.query);
+  const [since, before] = cabinetFilters?.span("started") ?? [];
+  listingWindowed = Number.isFinite(since) || Number.isFinite(before);
+  if (Number.isFinite(since)) params.set(filter ? "since_ms" : "started_since_ms", Math.max(0, Math.floor(since)));
+  if (Number.isFinite(before)) params.set(filter ? "before_ms" : "started_before_ms", Math.max(0, Math.floor(before) + 1));
+  if (!filter && !listingWindowed && listingVersion !== null) params.set("version", listingVersion);
   try {
     const data = await api(filter ? `/api/sessions?${params}` : `/api/recordings?${params}`);
     if (request !== recordingRequest) return;
@@ -1889,9 +1885,11 @@ async function refreshRecordings(force = false) {
       for (const item of data.recordings) rows.set(item.recording, item);
       recordingRows = [...rows.values()];
     } else recordingRows = filter ? data.sessions : data.recordings;
-    listingVersion = filter ? null : data.version ?? null;
-    label("recording-status", !recordingRows.length ? (filter ? "No sessions match." : "No recorded sessions yet.")
-      : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · from the newest matches only. Add a started filter for the rest."}`
+    listingVersion = filter || listingWindowed ? null : data.version ?? null;
+    label("recording-status", filter && !data.complete && !recordingRows.length
+      ? "No matches so far. Search is incomplete. Narrow the session start range to look further."
+      : !recordingRows.length ? (filter || listingWindowed ? "No sessions match." : "No recorded sessions yet.")
+      : filter ? `${count(recordingRows.length, "session")}${data.complete ? "" : " · incomplete. Narrow the session start range to look further."}`
       : [true, false].some(run => recordingRows.filter(item => item.commands !== 0 && isRun(item) === run).length >= data.limit) ? `Showing the newest ${data.limit} sessions with commands. Find by text for older ones.` : "");
     renderRecordings();
   } catch (error) {
@@ -1977,9 +1975,10 @@ function commandEntries(id, commands, keepExpanded = false) {
         fold.append(head);
         fold.ontoggle = () => {
           if (!fold.isConnected) return;
+          const automatic = automaticFolds.delete(fold);
           if (fold.open) {
             openCommand(item, fold);
-            if (id === "terminal-commands") showInReplay(item.recording, item.started_ms, false, key);
+            if (id === "terminal-commands" && !automatic) showInReplay(item.recording, item.started_ms, false, key);
           }
           else if (row.hasAttribute("data-rotated")) {
             outputPanels.delete(fold);
@@ -2041,6 +2040,15 @@ function stopTail() {
   ending.socket.close();
 }
 
+// Only an intentional expansion should seek. The queued toggle can run after
+// a replay has already started at an explicit search hit.
+const automaticFolds = new WeakSet();
+function expandAutomatically(fold) {
+  if (fold.open) return;
+  automaticFolds.add(fold);
+  fold.open = true;
+}
+
 // With Follow on, open the newest command still running in the list in view and show what it
 // writes as it writes it. One at a time: the daemon lets few terminals be watched at once.
 function follow(id, commands) {
@@ -2050,7 +2058,7 @@ function follow(id, commands) {
   const fold = [...byId(id).children].find(row => row.dataset.invocation === invocation(item))?.querySelector(".command-fold");
   if (!fold) return;
   stopTail();
-  fold.open = true;
+  expandAutomatically(fold);
   openCommand(item, fold);
   const panel = outputPanels.get(fold);
   const socket = new WebSocket(`${location.origin.replace("http", "ws")}/api/live/${activeRecording(item.recording).recording}`);
@@ -2403,15 +2411,16 @@ function drawWhole() {
   if (whole.view === "styled") output.replaceChildren(styledText(whole.raw));
   else output.textContent = whole.view === "raw" ? pictured(whole.raw) : whole.text;
 }
-async function loadWhole() {
+async function loadWhole(fresh = false) {
   const { recording } = whole;
   if (!recording) return;
   whole.abort?.abort();
+  whole.live = Boolean(castLive(recording));
   whole.abort = new AbortController();
   const { signal } = whole.abort;
   label("whole-status", "Loading…");
   try {
-    const { events, cut, notice } = await castEvents(replayPath(recording), undefined, recording, signal);
+    const { events, cut, notice } = await castEvents(replayPath(recording), undefined, fresh ? null : recording, signal);
     if (signal.aborted) return;
     whole.raw = events.map(event => event[2]).join("").slice(0, outputLimit);
     whole.text = plainText(whole.raw);
@@ -2432,8 +2441,10 @@ async function loadWhole() {
   }
 }
 byId("whole-output").addEventListener("toggle", event => {
-  if (event.target.open) loadWhole();
-  else whole.abort?.abort();
+  if (event.target.open) {
+    whole.initial = null;
+    loadWhole();
+  } else whole.abort?.abort();
 });
 for (const toggle of document.querySelectorAll("[data-whole]")) toggle.addEventListener("click", () => {
   whole.view = whole.view === toggle.dataset.whole ? "text" : toggle.dataset.whole;
@@ -2456,7 +2467,7 @@ function renderTape() {
     const fold = list.querySelector("[data-output] .command-fold") ?? list.querySelector(".command-fold");
     if (fold) {
       if (whole.recording === inView && !tapeFilters.active()) whole.initial = fold;
-      fold.open = true;
+      expandAutomatically(fold);
       const pane = list.parentElement;
       const top = fold.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop;
       pane.scrollTop = top > pane.clientHeight / 2 ? top : 0;
@@ -2543,8 +2554,9 @@ function commandPage(older, filter, follow, render, signal) {
           loadedOlder = false;
           rows = data.commands;
         } else {
-          const [ns, id] = data.next.split("-");
-          const oldest = BigInt(ns);
+          const separator = data.next.indexOf("-");
+          const oldest = BigInt(data.next.slice(0, separator));
+          const id = data.next.slice(separator + 1);
           rows = [...data.commands, ...rows.filter(item => {
             const time = BigInt(item.started_ns);
             return time < oldest || (time === oldest && item.id < id);
@@ -2771,24 +2783,16 @@ function commandPath(id, recording) {
   return "/api/commands/" + encodeURIComponent(id) + "/" + recording.split("/").map(encodeURIComponent).join("/");
 }
 
-async function loadOutput() {
-  if (!found || found.loading) return;
-  const { filter, abort: { signal }, hits, details, next } = found;
-  const button = byId("older-output");
-  button.disabled = found.loading = true;
-  found.error = "";
-  label("search-status", "Searching output…");
+// One lookup at a time, independent of paging. Newly arrived hits join the same queue.
+async function resolveHits(search) {
+  if (search.resolving) return;
+  search.resolving = true;
+  search.resolved ??= 0;
+  const { hits, details, abort: { signal } } = search;
+  let changed = 0;
   try {
-    const params = new URLSearchParams(filter);
-    if (next) params.set("cursor", next);
-    const data = await api("/api/search?" + params, { signal });
-    if (signal.aborted) return;
-    found.next = data.next;
-    hits.push(...data.hits);
-
-    // Show excerpts immediately. Resolve each missing invocation just once, one at a time.
-    renderFound();
-    for (const { command_id: id, recording } of data.hits) {
+    while (search.resolved < hits.length && !signal.aborted) {
+      const { command_id: id, recording } = hits[search.resolved++];
       if (!id) continue;
       const key = invocation({ id, recording });
       if (details.has(key)) continue;
@@ -2796,23 +2800,53 @@ async function loadOutput() {
         const row = await api(commandPath(id, recording), { signal });
         if (signal.aborted) return;
         if (invocation(row) === key) details.set(key, row);
+        if (++changed % 8 === 0) renderFound();
       } catch (error) {
-        if (signal.aborted || error.status === 401) throw error;
-        details.set(key, null);
+        if (signal.aborted) return;
+        if (error.status === 401) return lock("The session expired. Sign in again.");
+        if (!details.has(key)) details.set(key, null);
         if (error.status === 404) continue;
-        found.lookupError = true;
-        break;
+        search.lookupError = true;
       }
+    }
+  } finally {
+    search.resolving = false;
+    if (!signal.aborted && (changed % 8 || search.lookupError)) renderFound();
+  }
+}
+
+async function loadOutput() {
+  if (!found || found.loading) return;
+  const search = found;
+  const { filter, abort: { signal }, hits } = search;
+  const button = byId("older-output");
+  button.disabled = search.loading = true;
+  search.error = "";
+  label("search-status", "Searching output…");
+  try {
+    const deadline = performance.now() + 1500;
+    const params = new URLSearchParams(filter);
+    for (let page = 0; page < SEARCH_PAGES; page++) {
+      const cursor = search.next;
+      if (cursor) params.set("cursor", cursor);
+      const data = await api("/api/search?" + params, { signal });
+      if (signal.aborted) return;
+      if (cursor && data.next === cursor) throw new Error("Output search could not advance.");
+      search.next = data.next;
+      hits.push(...data.hits);
+      renderFound();
+      void resolveHits(search);
+      if (!data.unfinished || !data.next || performance.now() >= deadline) break;
     }
   } catch (error) {
     if (signal.aborted) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    found.error = error.message;
+    search.error = error.message;
   } finally {
     if (!signal.aborted) {
-      button.disabled = found.loading = false;
-      button.hidden = !found.next && !found.error;
-      button.textContent = found.error ? "Retry output search" : "Load older output";
+      button.disabled = search.loading = false;
+      button.hidden = !search.next && !search.error;
+      button.textContent = search.error ? "Retry output search" : "Load older output";
       renderFound();
     }
   }
@@ -2851,6 +2885,16 @@ function openCommand(item, fold) {
   if (!panel.loaded || !panel.item.ended || panel.full === undefined) return refreshCommand(panel);
 }
 
+// A terminal can have output before its first prompt or outside any command.
+function revealTranscript(panel) {
+  if (panel.fold !== whole.initial) return;
+  whole.initial = null;
+  if (!panel.fold.open || panel.shown?.trim() || tapeFilters.active()) return;
+  const transcript = byId("whole-output");
+  transcript.open = true;
+  transcript.parentElement.scrollTop = 0;
+}
+
 async function refreshCommand(panel) {
   if (panel.loading || outputPanels.get(panel.fold) !== panel) return;
   panel.loading = true;
@@ -2884,11 +2928,13 @@ async function refreshCommand(panel) {
       showOutput(panel, detail.output);
       if (detail.ended && panel.full === undefined) loadFullOutput(panel);
     }
+    if (!detail.ended) revealTranscript(panel);
   } catch (error) {
     if (outputPanels.get(panel.fold) !== panel) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
     if (error.status === 404) {
       showOutput(panel, null);
+      revealTranscript(panel);
       element.querySelector("[data-copy=export]").hidden = true;
     }
     status.textContent = error.message;
@@ -3185,7 +3231,8 @@ async function loadPiped(panel) {
     panel.exact = true;
     panel.full = plainText(panel.raw);
     showOutput(panel, panel.full);
-    status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose raw to inspect the bytes." : "This command wrote nothing.";
+    status.textContent = panel.full.trim() ? "" : panel.raw ? "No visible text. Choose raw to inspect the bytes."
+      : item.output_bytes === 0 ? "This command wrote nothing." : "No captured output is available for this command.";
     // Ended, but its end not yet kept: asked again on the next refresh.
     if (panel.raw.includes("is still being written]")) panel.full = undefined;
   } catch (error) {
@@ -3284,15 +3331,7 @@ async function loadFullOutput(panel) {
   } finally {
     if (current()) {
       showFacts(panel);
-      // A terminal can have output outside its commands, including before the first prompt.
-      if (fold === whole.initial) {
-        whole.initial = null;
-        if (fold.open && !panel.shown?.trim()) {
-          const transcript = byId("whole-output");
-          transcript.open = true;
-          transcript.parentElement.scrollTop = 0;
-        }
-      }
+      revealTranscript(panel);
     }
   }
 }
@@ -3388,7 +3427,9 @@ async function refresh() {
 
 async function refreshDetails(force = false) {
   await refreshTerminal();
-  await Promise.allSettled([refreshOutputs(force), document.body.dataset.view === "history" ? historyPage?.refresh() : null]);
+  const reload = whole.recording && byId("whole-output").open && (force || (whole.live && !castLive(whole.recording)));
+  await Promise.allSettled([refreshOutputs(force), reload ? loadWhole(true) : null,
+    document.body.dataset.view === "history" ? historyPage?.refresh() : null]);
   await refreshRecordings(force);
 }
 
@@ -3994,9 +4035,7 @@ async function playStream() {
   }
   const token = streaming = {};
   label("stream-play", "Stop commands");
-  const rows = tapeRows().toReversed();
-  const on = byId("terminal-commands").querySelector("[aria-current]")?.dataset.invocation;
-  for (const item of rows.slice(Math.max(0, rows.findIndex(item => invocation(item) === on)))) {
+  for (const item of tapeRows().toReversed()) {
     // Anything the viewer does to the replays or the sessions ends the run before it acts again.
     if (streaming !== token) return;
     // A session that left the view, or whose replay failed, is passed over.
@@ -4538,6 +4577,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Enter" && event.target.matches?.("summary.command-head")) event.preventDefault();
 });
 function findSessions(filter) {
+  recordingsEarly = 0;
   recordingFilter = filter;
   recordingRows = [];
   listingVersion = null;
@@ -4561,8 +4601,12 @@ cabinetFilters = filterPanel({
   key: "cabinet", host: byId("cabinet-filters"), fields: cabinetFields,
   changed() {
     renderRecordings();
-    // A find in progress is asked again, in case when a session started is now filtered differently.
-    if (recordingFilter) refreshRecordings(true);
+
+    // Clearing the window also needs a fresh, unrestricted listing.
+    if (listingWindowed || cabinetFilters?.span("started")) {
+      recordingsEarly = 0;
+      refreshRecordings(true);
+    }
   },
 });
 searchFilters = filterPanel({

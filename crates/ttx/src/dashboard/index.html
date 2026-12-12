@@ -59,6 +59,7 @@
         <details id="recorded-box" class="bucket" open>
           <summary class="rail-heading"><span id="recordings-title">Recorded</span> <span id="recorded-count"></span></summary>
           <p id="recording-status" class="meta" role="status"></p>
+          <p id="recording-filter-empty" class="meta" hidden>No sessions in these results pass the filters.</p>
           <div id="session-cols" class="session-cols" role="group" aria-label="Order recorded sessions by"><button type="button" data-sort="name">Session</button><button type="button" data-sort="kind">Kind</button><button type="button" data-sort="started">Started</button><button type="button" data-sort="took" class="num">Took</button><button type="button" data-sort="cmds" class="num">Cmds</button><button type="button" data-sort="bytes" class="num" title="Recording log size includes metadata even for silent sessions. Output from jobs without a terminal is stored separately.">Log</button></div>
           <div id="recordings"></div>
         </details>

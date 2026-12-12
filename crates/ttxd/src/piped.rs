@@ -18,9 +18,8 @@ use ttx_frame::v1;
 use ttx_log::piped::{self, Kind, Record};
 use ttx_log::tombstone;
 
-/// Tail bytes held in memory for every command at once: past it a tail keeps no more, and
-/// says where it lost bytes. At the default 5M a destination, that is some 25 full tails
-/// written at once; raise it with the default if that many is ever usual.
+/// Shared budget for tail queues and their byte buffers. When space runs out a
+/// destination keeps its latest ranges and the missing offsets show as a gap.
 const TAIL_HELD: u64 = 64 << 20;
 /// Commands followed at once: past it, a new one's output is not kept.
 const FOLLOWED: usize = 4096;
@@ -76,9 +75,37 @@ struct Dest {
     /// Original offset for overlap precedence, then the bytes still held after trimming.
     tail: VecDeque<(u64, Record)>,
     tail_len: u64,
+    tail_capacity: u64,
 }
 
 impl Dest {
+    // Reserve headroom for deque growth so crossing a power of two does not evict
+    // the entire tail. Count buffer capacity even after a partial overlap.
+    fn charge(&self) -> u64 {
+        self.tail_capacity + (2 * self.tail.len() * size_of::<(u64, Record)>()) as u64
+    }
+
+    fn fit(&mut self, budget: u64) {
+        while self.charge() > budget {
+            let (_, first) = self.tail.front_mut().expect("charged tail has a range");
+
+            // A trimmed suffix may fit once we release its former prefix.
+            let held = first.data.capacity();
+            if held > first.data.len() {
+                first.data.shrink_to_fit();
+                self.tail_capacity -= (held - first.data.capacity()) as u64;
+                if self.charge() <= budget {
+                    break;
+                }
+            }
+            self.gaps = true;
+            self.trim_tail(0, u64::MAX);
+        }
+        if self.tail.capacity() > 2 * self.tail.len() {
+            self.tail.shrink_to_fit();
+        }
+    }
+
     /// Keep the last `limit` distinct bytes by offset. Two CPUs can deliver in either order.
     fn keep_tail(
         &mut self,
@@ -111,6 +138,8 @@ impl Dest {
                 self.trim_tail(i, end - next.offset);
             }
         }
+        let data = bytes.to_vec();
+        self.tail_capacity += data.capacity() as u64;
         self.tail.insert(
             i,
             (
@@ -119,7 +148,7 @@ impl Dest {
                     ts_unix_ns,
                     offset: at,
                     kind: Kind::Data,
-                    data: bytes.to_vec(),
+                    data,
                 },
             ),
         );
@@ -134,6 +163,7 @@ impl Dest {
         let (_, record) = &mut self.tail[i];
         let cut = n.min(record.data.len() as u64);
         if cut == record.data.len() as u64 {
+            self.tail_capacity -= record.data.capacity() as u64;
             self.tail.remove(i);
         } else {
             record.data.drain(..cut as usize);
@@ -238,7 +268,7 @@ impl Piped {
         if let Some(cmd) = self.cmds.remove(&cid) {
             self.tgids.remove(&cmd.tgid);
             for dest in cmd.slots.into_iter().flatten() {
-                self.tail_held -= dest.tail_len;
+                self.tail_held -= dest.charge();
             }
             dir = cmd.dir;
         }
@@ -307,7 +337,7 @@ impl Piped {
             };
             if write(dest, &cmd.dir, cid, slot, &[record]).is_err() {
                 self.failed += 1;
-                self.tail_held -= dest.tail_len;
+                self.tail_held -= dest.charge();
                 cmd.slots[usize::from(slot)] = None;
                 return;
             }
@@ -317,15 +347,10 @@ impl Piped {
         if rest.is_empty() {
             return;
         }
-        // Past what every tail may hold, one that would grow keeps no more; one already at its
-        // half gives up as much as it takes.
-        if self.tail_held + rest.len() as u64 > TAIL_HELD && dest.tail_len < half {
-            dest.gaps = true;
-            return;
-        }
-        self.tail_held -= dest.tail_len;
+        self.tail_held -= dest.charge();
         dest.keep_tail(ts_unix_ns, offset, at, rest, half);
-        self.tail_held += dest.tail_len;
+        dest.fit(TAIL_HELD - self.tail_held);
+        self.tail_held += dest.charge();
     }
 
     /// The run directory command `cid`'s output goes to, and the command, while it is followed.
@@ -413,7 +438,7 @@ impl Piped {
         for slot in 0..2u8 {
             if let Some(dest) = cmd.slots[usize::from(slot)].take() {
                 if deleted {
-                    self.tail_held -= dest.tail_len;
+                    self.tail_held -= dest.charge();
                 } else {
                     self.finish(
                         now_unix_ns,
@@ -453,7 +478,7 @@ impl Piped {
         seen: Option<u64>,
         kind: Kind,
     ) {
-        self.tail_held -= dest.tail_len;
+        self.tail_held -= dest.charge();
         let half = self.max / 2;
         let mut confirmed = seen.unwrap_or_default().max(dest.next);
         let end = |offset| Record {
@@ -688,6 +713,52 @@ mod tests {
         piped.data(1, 6, 1, 0, b"x");
         assert_eq!(piped.strays, 1);
         assert!(piped.cmds[&6].slots[1].is_none());
+    }
+
+    #[test]
+    fn tiny_writes_share_the_tail_budget_and_keep_the_newest_bytes() {
+        let run = tempfile::tempdir().unwrap();
+        let mut piped = Piped::new(1024);
+        // Simulate other destinations using all but 1 KiB.
+        let others = TAIL_HELD - 1024;
+        piped.tail_held = others;
+        piped.follow(
+            5,
+            (50, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::Pipe)],
+            [None, None],
+        );
+        for offset in 512..1024 {
+            piped.data(offset, 5, 0, offset, &[offset as u8]);
+        }
+        let dest = piped.cmds[&5].slots[0].as_ref().unwrap();
+        let storage = dest.tail.capacity() * size_of::<(u64, Record)>()
+            + dest
+                .tail
+                .iter()
+                .map(|(_, record)| record.data.capacity())
+                .sum::<usize>();
+        assert!(storage <= 1024, "tail used {storage} bytes");
+        piped.end(1024, 5, 0, 1024);
+        let p = kept(run.path(), 5, 0);
+        assert!(p.text(|_| b"gap".to_vec()).ends_with(&[254, 255]));
+        assert_eq!(p.seen(), Some(1024));
+        assert_eq!(piped.tail_held, others);
+
+        piped.follow(
+            6,
+            (60, own()),
+            run.path().into(),
+            &[stdio(1, v1::stdio::Kind::Pipe)],
+            [None, None],
+        );
+        piped.data(1, 6, 0, 512, &[42; 4096]);
+        piped.end(2, 6, 0, 4608);
+        let bulk = kept(run.path(), 6, 0);
+        assert_eq!(bulk.kept(), 512);
+        assert_eq!(bulk.text(|_| Vec::new()), vec![42; 512]);
+        assert_eq!(piped.tail_held, others);
     }
 
     #[test]

@@ -203,7 +203,7 @@ fn created_ms(key: &str) -> Option<u64> {
 /// Pages of matching commands read before a session search reports itself partial.
 const SESSION_PAGES: usize = 3;
 
-/// Narrow sessions to a window of command start times and to text they contain.
+/// Narrow sessions to a window of recording start times and to text they contain.
 #[derive(Deserialize)]
 pub(super) struct Sessions {
     query: Option<String>,
@@ -231,15 +231,13 @@ impl Found {
     }
 }
 
-/// Find the sessions whose commands started in a window, or whose commands or output hold text.
+/// Find sessions started in a window by their commands, output or names.
 pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
     let _turn = turn().await;
     let query = find.query.unwrap_or_default();
-    let filters = CommandFilters {
-        since_unix_ns: find.since_ms.map(|ms| ms.saturating_mul(1_000_000)),
-        before_unix_ns: find.before_ms.map(|ms| ms.saturating_mul(1_000_000)),
-        ..Default::default()
-    };
+    let started_since_unix_ns = find.since_ms.map(|ms| ms.saturating_mul(1_000_000));
+    let started_before_unix_ns = find.before_ms.map(|ms| ms.saturating_mul(1_000_000));
+    let windowed = started_since_unix_ns.is_some() || started_before_unix_ns.is_some();
     dashboard_call(async {
         let mut daemon = connect().await?;
         let mut found = HashMap::<String, Found>::new();
@@ -249,7 +247,8 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
             let reply = daemon
                 .list_store_commands(ListStoreCommandsRequest {
                     query: query.clone(),
-                    filters: Some(filters.clone()),
+                    started_since_unix_ns,
+                    started_before_unix_ns,
                     page_before,
                     limit: RECORDINGS,
                     ..Default::default()
@@ -261,7 +260,10 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
                 Err(_) if !found.is_empty() => break,
                 Err(error) => return Err(error.into()),
             };
-            anyhow::ensure!(reply.filters_applied, "update ttxd to search sessions");
+            anyhow::ensure!(
+                !windowed || reply.filters_applied,
+                "update ttxd to search sessions"
+            );
             for row in reply.commands {
                 let entry = found.entry(row.recording).or_default();
                 entry.commands += 1;
@@ -278,12 +280,16 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
                 .search_store(SearchStoreRequest {
                     query: fts_query(std::slice::from_ref(&query)),
                     limit: RECORDINGS,
-                    filters: Some(filters),
+                    started_since_unix_ns,
+                    started_before_unix_ns,
                     ..Default::default()
                 })
                 .await?
                 .into_inner();
-            anyhow::ensure!(hits.filters_applied, "update ttxd to search sessions");
+            anyhow::ensure!(
+                !windowed || hits.filters_applied,
+                "update ttxd to search sessions"
+            );
             let (hits, more) = (hits.hits, hits.next_cursor);
             complete &= hits.len() < RECORDINGS as usize && more.is_empty();
             for hit in hits {
@@ -297,14 +303,29 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
             let named = daemon
                 .list_store_commands(ListStoreCommandsRequest {
                     recordings_only: true,
+                    started_since_unix_ns,
+                    started_before_unix_ns,
                     query: query.clone(),
                     limit: RECORDINGS,
                     ..Default::default()
                 })
                 .await?
-                .into_inner()
+                .into_inner();
+            anyhow::ensure!(
+                !windowed || named.filters_applied,
+                "update ttxd to list sessions by start time"
+            );
+            let named = named
                 .recordings
-                .unwrap_or_default();
+                .ok_or_else(|| anyhow::anyhow!("update ttxd to list retained sessions"))?;
+
+            // Terminals and runs have independent limits and no continuation token.
+            let runs = named
+                .keys
+                .iter()
+                .filter(|key| key.starts_with("runs/"))
+                .count();
+            complete &= runs.max(named.keys.len() - runs) < RECORDINGS as usize;
             let wanted = query.to_uppercase();
             for (key, label) in named.labels {
                 // The listing also matches keys, which is not what was asked for here.
@@ -335,7 +356,7 @@ pub(super) async fn sessions(Query(find): Query<Sessions>) -> Reply {
 /// Describe one found session for the browser.
 fn session_json((recording, found): (String, Found)) -> Value {
     json!({
-        "recording": recording, "commands": found.commands, "hits": found.hits,
+        "recording": recording, "created_ms": created_ms(&recording), "commands": found.commands, "hits": found.hits,
         "last_ms": found.last_ms, "sample": found.sample, "label": found.label,
     })
 }
@@ -484,6 +505,7 @@ pub(super) async fn search(Query(filter): Query<History>) -> Reply {
                 filters: filters.clone(),
                 cursor,
                 oldest_first: false,
+                ..Default::default()
             })
             .await?
             .into_inner();
@@ -627,6 +649,16 @@ mod tests {
     fn asked(query: &str) -> Option<CommandFilters> {
         let uri: Uri = format!("/api/history?{query}").parse().unwrap();
         Query::<History>::try_from_uri(&uri).unwrap().0.filters()
+    }
+
+    #[test]
+    fn a_session_can_start_before_midnight_and_match_after_it() {
+        let key = format!("owned/1000/{}", ttx_id::Id::from_parts(86_399_999, 1));
+        let mut found = super::Found::default();
+        found.note(86_400_001_000_000, Some("next day"));
+        let row = super::session_json((key, found));
+        assert_eq!(row["created_ms"], 86_399_999);
+        assert_eq!(row["last_ms"], 86_400_001);
     }
 
     #[test]

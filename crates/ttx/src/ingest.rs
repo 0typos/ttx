@@ -1129,6 +1129,7 @@ pub(crate) fn search_store(
                     filters: filters.clone(),
                     cursor,
                     oldest_first,
+                    ..Default::default()
                 })
                 .await
             }
@@ -1282,8 +1283,13 @@ pub fn commands_child(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     if req.counts {
-        let facts = idx
-            .command_counts_in((!req.all).then_some(req.keys.as_slice()))?
+        let keys = (!req.all).then_some(req.keys.as_slice());
+        let counts = if req.limit == 1 {
+            idx.command_presence_in(keys)?
+        } else {
+            idx.command_counts_in(keys)?
+        };
+        let facts = counts
             .into_iter()
             .map(|(key, commands)| {
                 let facts = ttx_api::v1::RecordingFacts {
@@ -1584,10 +1590,17 @@ impl OwnedProxies {
     pub(crate) fn read(&mut self, dirs: &[String]) -> std::collections::HashSet<(String, u32)> {
         let mut listed = std::collections::HashSet::new();
         for dir in dirs {
+            if Path::new(dir).is_symlink() {
+                continue;
+            }
             let Ok(entries) = fs::read_dir(dir) else {
                 continue;
             };
-            for t in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let t = entry.path();
                 if !self.seen.contains_key(&t)
                     && let Some(proxy) = owned_proxy(&t)
                 {
@@ -1643,6 +1656,9 @@ pub(crate) fn first_master_writer(segments: &[PathBuf]) -> Option<u32> {
 
 /// The daemon's host segments in replay order.
 fn host_segments(host: &Path) -> Vec<PathBuf> {
+    if host.is_symlink() {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(host) else {
         return Vec::new();
     };
@@ -1650,16 +1666,20 @@ fn host_segments(host: &Path) -> Vec<PathBuf> {
     let mut segments: Vec<PathBuf> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        let Ok(kind) = e.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
             if let Ok(inner) = fs::read_dir(&p) {
                 segments.extend(
                     inner
                         .flatten()
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
                         .map(|e| e.path())
                         .filter(|p| p.extension().is_some_and(|e| e == "seg")),
                 );
             }
-        } else if p.extension().is_some_and(|e| e == "seg") {
+        } else if kind.is_file() && p.extension().is_some_and(|e| e == "seg") {
             segments.push(p);
         }
     }
@@ -1697,6 +1717,8 @@ pub(crate) struct HostReader {
     /// Where the ledgers of removals were read to: a deleted run or observed recording
     /// has no directory to visit, and is forgotten by its ledger line.
     pub(crate) removals: ttx_log::removals::Follower,
+    /// Failed withdrawals may have no directory to bring them back on a sweep.
+    pub(crate) retry_withdrawals: HashSet<PathBuf>,
 }
 
 impl HostReader {
@@ -1726,6 +1748,8 @@ impl HostReader {
         if !appended {
             *self = Self {
                 owned: std::mem::take(&mut self.owned),
+                removals: std::mem::take(&mut self.removals),
+                retry_withdrawals: std::mem::take(&mut self.retry_withdrawals),
                 ..Self::default()
             };
         }
@@ -2222,6 +2246,11 @@ mod tests {
                 .unwrap();
             segment.sync().unwrap();
         }
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&recording, linked.path().join("alias")).unwrap();
+        assert!(owned_proxies(&[linked.path().display().to_string()]).is_empty());
+        assert!(host_segments(linked.path()).is_empty());
+        assert!(host_segments(&linked.path().join("alias")).is_empty());
         let dirs = [root.path().display().to_string()];
         assert_eq!(owned_proxies(&dirs), HashSet::from([expected.clone()]));
         // Read once and remembered: its segments are not opened again, and a recording

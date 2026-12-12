@@ -350,8 +350,8 @@ pub struct SearchPage {
     /// the newest (or oldest).
     pub after: Option<Vec<u8>>,
     pub oldest_first: bool,
-    /// Once the matching text is found, a walk of history stops after this long with
-    /// what it found, and says where it got to.
+    /// Time for setup and walking history. Checked between stretches so even
+    /// a short budget advances to a new cursor.
     pub budget: Option<Duration>,
 }
 
@@ -1224,19 +1224,39 @@ impl Index {
         self.command_counts_in(Some(keys))
     }
 
-    /// As [`Self::command_counts`], of every recording where `keys` is none: one grouped read
-    /// of the commands, for a caller that may read them all.
+    /// As [`Self::command_counts`], of every recording where `keys` is none.
     pub fn command_counts_in(&self, keys: Option<&[String]>) -> Result<Vec<(String, u64)>, Error> {
+        self.count_recordings(keys, false)
+    }
+
+    /// As [`Self::command_counts_in`], stopping at the first command of each recording.
+    pub fn command_presence_in(
+        &self,
+        keys: Option<&[String]>,
+    ) -> Result<Vec<(String, u64)>, Error> {
+        self.count_recordings(keys, true)
+    }
+
+    fn count_recordings(
+        &self,
+        keys: Option<&[String]>,
+        presence: bool,
+    ) -> Result<Vec<(String, u64)>, Error> {
         let filter = match keys {
             Some(keys) => {
                 self.allow_keys(keys)?;
-                "WHERE p.key IN (SELECT key FROM temp.allowed)"
+                "AND p.key IN (SELECT key FROM temp.allowed)"
             }
             None => "",
         };
+        let count = if presence {
+            "1"
+        } else {
+            "(SELECT count(*) FROM executions e WHERE e.place = p.id)"
+        };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT p.key, COUNT(*) FROM executions e JOIN places p ON p.id = e.place
-             {filter} GROUP BY e.place"
+            "SELECT p.key, {count} FROM places p
+             WHERE EXISTS (SELECT 1 FROM executions e WHERE e.place = p.id) {filter}"
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
@@ -1343,26 +1363,51 @@ impl Index {
         let Some(by_text) = self.text_test(text, !metadata.commands.is_empty())? else {
             return Ok(Vec::new());
         };
+        let (limit, page_ns, page_id) = (
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            page_before.map(|p| p.0),
+            page_before.map(|p| p.1),
+        );
+
+        // Keep the tuple comparison visible to the planner so deep pages seek to the cursor.
+        let cursor = if page_before.is_some() {
+            "AND (cmd.start_ns, cmd.id) < (:page_ns, :page_id)"
+        } else {
+            "AND :page_ns IS NULL AND :page_id IS NULL"
+        };
+
+        // Only drive a scoped listing by time if the next few rows can fill the page.
+        // Otherwise seek by recording, even if its last command was years ago.
+        let dense = only_allowed && !terminals_only && id.is_none() && by_text.is_empty()
+            && *metadata == CommandFilters::default() && (1..=250).contains(&limit)
+            && self.conn.prepare(&format!(
+                "SELECT 1 FROM (
+                    SELECT cmd.place FROM executions cmd WHERE TRUE {cursor}
+                    ORDER BY cmd.start_ns DESC, cmd.id DESC LIMIT :probe
+                 ) cmd WHERE TRUE {filter} LIMIT 1 OFFSET :last"
+            ))?.exists(named_params! {
+                ":page_ns": page_ns, ":page_id": page_id, ":probe": limit * 8, ":last": limit - 1,
+            })?;
+        let by_time = if dense {
+            "INDEXED BY executions_start"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT p.key, cmd.start_ns, cmd.end_ns, cl.text, cmd.exit, cd.path, cmd.method,
                     cmd.id, cmd.principal, cmd.pid, cmd.ppid, cs.stdio, cmd.cid, cmd.output_bytes
-             FROM executions cmd JOIN places p ON p.id = cmd.place
+             FROM executions cmd {by_time} JOIN places p ON p.id = cmd.place
              {COMMAND_PARTS}
              LEFT JOIN stdios cs ON cs.id = cmd.stdio
              WHERE TRUE {by_text}
                {by_id}
-               AND (:page_ns IS NULL OR (cmd.start_ns, cmd.id) < (:page_ns, :page_id))
+               {cursor}
                {COMMAND_FILTERS}
                {filter}
                {without_runs}
              ORDER BY cmd.start_ns DESC, cmd.id DESC LIMIT :limit"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let (limit, page_ns, page_id) = (
-            i64::try_from(limit).unwrap_or(i64::MAX),
-            page_before.map(|p| p.0),
-            page_before.map(|p| p.1),
-        );
         let mut params = metadata.params().to_vec();
         params.extend_from_slice(named_params! {
             ":limit": limit, ":id": id, ":page_ns": page_ns, ":page_id": page_id,
@@ -1636,13 +1681,10 @@ impl Index {
         );
 
         // The hits are picked first, in order, and only theirs are given a snippet: a
-        // word in a million references is otherwise a million of each. The text that
-        // matches is found once. Its references are then read in the order asked for:
-        // all of them and sorted where they are few, or the recordings searched hold
-        // few; otherwise the references are walked by time a stretch at a time, so
-        // the first hits cost what lies before them and not what matches in all. With
-        // a command predicate the candidates of a stretch are set down in order with
-        // what finds a command, and the commands looked up in that order to the limit.
+        // word in a million references is otherwise a million of each. Sort small
+        // sets of matches or scoped references. For a broad query, walk by time
+        // and test the text of each candidate. Apply exact command predicates
+        // to one stretch at a time, in order, up to the remaining limit.
         let (past, within, order, start, end) = if page.oldest_first {
             (">", "<=", "ASC", (i64::MIN, i64::MIN), (i64::MAX, i64::MAX))
         } else {
@@ -1654,6 +1696,7 @@ impl Index {
                 (i64::MIN, i64::MIN),
             )
         };
+        let deadline = page.budget.map(|budget| Instant::now() + budget);
         let _snapshot = self.conn.unchecked_transaction()?;
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS matches(id INTEGER PRIMARY KEY);
@@ -1663,11 +1706,24 @@ impl Index {
              CREATE TEMP TABLE IF NOT EXISTS picks(n INTEGER PRIMARY KEY, ref, last_unix_ns);
              DELETE FROM temp.matches; DELETE FROM temp.hits; DELETE FROM temp.picks;",
         )?;
-        self.conn.execute(
-            "INSERT INTO temp.matches SELECT rowid FROM text_fts WHERE text_fts MATCH ?1",
-            [query],
+        // An index made by an older ttx and only read has no references by time.
+        let timed = self
+            .conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'chunk_refs_time'")?
+            .exists([])?;
+
+        // A prefix expands to many terms. Do that once, never once per reference.
+        // Older indexes also need all matches, since they cannot walk by time.
+        let cap = if timed && !query.contains('*') {
+            self.sorted.max(1)
+        } else {
+            -1
+        };
+        let matches = self.conn.execute(
+            "INSERT INTO temp.matches SELECT rowid FROM text_fts WHERE text_fts MATCH ?1 LIMIT ?2",
+            params![query, cap],
         )?;
-        let deadline = page.budget.map(|budget| Instant::now() + budget);
+        let broad = i64::try_from(matches).ok() == Some(cap);
         let fewer = |from: &str| -> Result<bool, Error> {
             let n: i64 = self.conn.query_row(
                 &format!("SELECT count(*) FROM (SELECT 1 FROM {from} LIMIT ?1)"),
@@ -1678,13 +1734,8 @@ impl Index {
         };
         const BY_MATCH: &str = "temp.matches m CROSS JOIN chunk_refs r ON r.chunk = m.id";
 
-        // An index made by an older ttx and only read has no references by time.
-        let timed = self
-            .conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'chunk_refs_time'")?
-            .exists([])?;
         let mut window = String::new();
-        let sorted = if !timed || fewer(BY_MATCH)? {
+        let sorted = if !timed || (!broad && fewer(BY_MATCH)?) {
             Some(BY_MATCH)
         } else if only_allowed && fewer(&format!("chunk_refs r WHERE TRUE {filter}"))? {
             Some("chunk_refs r INDEXED BY chunk_refs_place")
@@ -1709,6 +1760,11 @@ impl Index {
             None
         };
         let source = sorted.unwrap_or("chunk_refs r INDEXED BY chunk_refs_time");
+        let matching = if broad {
+            "EXISTS (SELECT 1 FROM text_fts WHERE rowid = r.chunk AND text_fts MATCH :query)"
+        } else {
+            "r.chunk IN (SELECT id FROM temp.matches)"
+        };
         let mut fill = self.conn.prepare(&format!(
             "INSERT INTO temp.hits(ref, place, kind, first_unix_ns, last_unix_ns,
                                    from_segment, range_start, from_offset)
@@ -1717,7 +1773,7 @@ impl Index {
                FROM {source}
               WHERE (r.last_unix_ns, r.id) {past} (:t, :id)
                 AND (r.last_unix_ns, r.id) {within} (:edge_t, :edge_id)
-                AND r.chunk IN (SELECT id FROM temp.matches) {window} {filter} {kinds}
+                AND {matching} {window} {filter} {kinds}
               ORDER BY r.last_unix_ns {order}, r.id {order} LIMIT :cap"
         ))?;
         let mut edge_of = sorted
@@ -1753,7 +1809,14 @@ impl Index {
 
         // A stretch grows while it finds too little, and stays small enough under a
         // command predicate that the deadline is looked at between its lookups.
-        let (mut stretch, longest) = (4096_i64, if exact { 1 << 16 } else { 1 << 20 });
+        let mut stretch = 4096_i64;
+        let longest = if broad {
+            stretch
+        } else if exact {
+            1 << 16
+        } else {
+            1 << 20
+        };
         let mut picked = 0_i64;
         let next = loop {
             let edge: Option<SearchCursor> = match &mut edge_of {
@@ -1767,11 +1830,16 @@ impl Index {
             };
             let to = edge.unwrap_or(end);
             let left = limit - picked;
-            fill.execute(named_params! {
-                ":t": at.0, ":id": at.1, ":edge_t": to.0, ":edge_id": to.1,
-                // Every candidate of the stretch, where its command may yet drop it.
-                ":cap": if exact { -1 } else { left },
-            })?;
+            // Take every candidate when the command predicate may still drop it.
+            let cap = if exact { -1 } else { left };
+            let mut bounds = named_params! {
+                ":t": at.0, ":id": at.1, ":edge_t": to.0, ":edge_id": to.1, ":cap": cap,
+            }
+            .to_vec();
+            if broad {
+                bounds.push((":query", &query));
+            }
+            fill.execute(bounds.as_slice())?;
             let mut params = if exact {
                 metadata.params().to_vec()
             } else {
@@ -1965,6 +2033,23 @@ mod tests {
             .execute_batch("DROP INDEX chunk_refs_time")
             .expect("an older index");
         assert_eq!(idx.paged("needle", None, 301, false), expected[0]);
+    }
+
+    #[test]
+    fn a_prefix_walk_can_resume_beyond_a_stretch_without_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = Index::open(&dir.path().join("index.sqlite")).unwrap();
+        let text: Vec<_> = (0..4100)
+            .map(|n| {
+                let word = if n < 4 { "file" } else { "other" };
+                (seen("a", n), format!("{word}{n}"))
+            })
+            .collect();
+        let refs: Vec<_> = text.iter().map(|(s, t)| (s.clone(), t.as_str())).collect();
+        idx.replace("a", "s", &chunks(&refs)).unwrap();
+        idx.sorted = 2;
+        assert_eq!(idx.paged(r#""file"*"#, None, 2, false), [4, 3, 2, 1]);
+        assert_eq!(idx.paged(r#""file"*"#, None, 2, true), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -2452,6 +2537,10 @@ mod tests {
         idx.replace("empty", "segment", &Derived::default())
             .expect("an empty recording");
         let keys = ["mine".into(), "empty".into(), "none".into()];
+        assert_eq!(
+            idx.command_presence_in(Some(&keys)).unwrap(),
+            [("mine".into(), 1)]
+        );
         let verdicts = |patterns: &[&str]| {
             let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
             let filters = CommandFilters {
@@ -2530,6 +2619,11 @@ mod tests {
         }
         let keys = ["mine".to_string()];
         let filters = CommandFilters::default();
+        assert_eq!(
+            idx.command_presence_in(Some(&keys)).unwrap(),
+            [("mine".into(), 1)]
+        );
+        assert_eq!(idx.command_counts(&keys).unwrap(), [("mine".into(), 3)]);
         let first = idx
             .page_commands_in(&keys, 2, "echo", None, &filters, None)
             .unwrap();
@@ -2539,6 +2633,15 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = first.iter().chain(&older).map(|row| row.id).collect();
         assert_eq!(ids, [3, 2, 1].map(|id| Id::from_u128(id).to_bytes()));
+
+        // A scoped time walk and a selective lookup agree across equal timestamps.
+        for limit in [2, 10] {
+            let rows = idx
+                .page_commands_in(&keys, limit, "", None, &filters, Some((100, &ids[0])))
+                .unwrap();
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids[1..]);
+        }
+
         // With no list every recording is read, and one command is found by its id.
         let all = idx
             .page_commands(None, false, 10, "", None, &filters, None)
