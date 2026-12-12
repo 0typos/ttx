@@ -4,18 +4,20 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ttx_api::v1::{
     CommandFilters, CommandPageBefore, ExportCommandRequest, ExportStoreRequest,
-    ListStoreCommandsRequest, SearchStoreRequest,
+    ListStoreCommandsRequest, SearchStoreRequest, StoreHit,
 };
 
 use super::{Dashboard, Reply, access, command_json, dashboard_call, parse_id};
@@ -345,6 +347,8 @@ pub(super) struct History {
     recording: Option<String>,
     query: Option<String>,
     before: Option<String>,
+    /// Opaque position in the output search, independent of command paging.
+    cursor: Option<String>,
     /// A listing of recordings: those started in this window, in Unix milliseconds.
     started_since_ms: Option<u64>,
     started_before_ms: Option<u64>,
@@ -360,6 +364,22 @@ pub(super) struct History {
 }
 
 impl History {
+    fn output_cursor(&self) -> Result<Vec<u8>, (StatusCode, String)> {
+        let Some(token) = &self.cursor else {
+            return Ok(Vec::new());
+        };
+        URL_SAFE_NO_PAD
+            .decode(token)
+            .ok()
+            .filter(|bytes| bytes.len() == 44)
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid output search cursor".into(),
+                )
+            })
+    }
+
     /// The daemon's filters for what was asked, or none where nothing narrows the search: an
     /// older daemon is then never asked for filters it does not know.
     fn filters(&self) -> Option<CommandFilters> {
@@ -450,58 +470,43 @@ fn bad_position() -> (StatusCode, String) {
 
 /// Search across indexed output, keeping the matched excerpt separate.
 pub(super) async fn search(Query(filter): Query<History>) -> Reply {
+    let cursor = filter.output_cursor()?;
     let _turn = turn().await;
     let filters = filter.filters();
+    let resumed = !cursor.is_empty();
     dashboard_call(async {
         let mut daemon = connect().await?;
-        let query = fts_query(&[filter.query.unwrap_or_default()]);
-        let (mut found, mut cursor) = (Vec::new(), Vec::new());
-        let started = Instant::now();
-
-        // A page is what the daemon found in the time one search has: the next goes on
-        // from it, further back, while the pages come quickly. A page asked for late
-        // would outlast the time this reply has.
-        loop {
-            let asked = daemon
-                .search_store(SearchStoreRequest {
-                    query: query.clone(),
-                    limit: PAGE - found.len() as u32,
-                    recording: filter.recording.clone(),
-                    filters: filters.clone(),
-                    cursor: cursor.clone(),
-                    oldest_first: false,
-                })
-                .await;
-            let reply = match asked {
-                Ok(reply) => reply.into_inner(),
-                // What earlier pages found is shown, and said to be short.
-                Err(_) if !found.is_empty() => break,
-                Err(error) => return Err(error.into()),
-            };
-            anyhow::ensure!(
-                filters.is_none() || reply.filters_applied,
-                "update ttxd to filter output matches"
-            );
-            found.extend(reply.hits);
-            cursor = reply.next_cursor;
-            if cursor.is_empty()
-                || found.len() >= PAGE as usize
-                || started.elapsed() > Duration::from_millis(1500)
-            {
-                break;
-            }
-        }
-
-        // Stopped for time with history left: the oldest output was not searched.
-        let unfinished = !cursor.is_empty() && found.len() < PAGE as usize;
-        let hits = found.into_iter().map(|hit| json!({
-            "recording": hit.recording, "kind": hit.kind, "time_ms": hit.last_unix_ns / 1_000_000,
-            "match": hit.snippet, "command": hit.command, "directory": hit.cwd,
-            "command_id": hit.command_id.as_deref().and_then(super::id_string),
-        })).collect::<Vec<_>>();
-        Ok(json!({ "hits": hits, "unfinished": unfinished }))
+        let reply = daemon
+            .search_store(SearchStoreRequest {
+                query: fts_query(&[filter.query.unwrap_or_default()]),
+                limit: PAGE,
+                recording: filter.recording,
+                filters: filters.clone(),
+                cursor,
+                oldest_first: false,
+            })
+            .await?
+            .into_inner();
+        anyhow::ensure!(
+            filters.is_none() || reply.filters_applied,
+            "update ttxd to filter output matches"
+        );
+        anyhow::ensure!(!resumed || reply.paged, "update ttxd to load older output");
+        Ok(output_page(reply.hits, &reply.next_cursor))
     })
     .await
+}
+
+/// A full page can have a successor, and a timed slice can be empty with more to read.
+fn output_page(found: Vec<StoreHit>, cursor: &[u8]) -> Value {
+    let next = (!cursor.is_empty()).then(|| URL_SAFE_NO_PAD.encode(cursor));
+    let unfinished = next.is_some() && found.len() < PAGE as usize;
+    let hits = found.into_iter().map(|hit| json!({
+        "recording": hit.recording, "kind": hit.kind, "time_ms": hit.last_unix_ns / 1_000_000,
+        "match": hit.snippet, "command": hit.command, "directory": hit.cwd,
+        "command_id": hit.command_id.as_deref().and_then(super::id_string),
+    })).collect::<Vec<_>>();
+    json!({ "hits": hits, "next": next, "unfinished": unfinished })
 }
 
 /// Limit the cast to one command when invoked from command details.
@@ -622,6 +627,33 @@ mod tests {
     fn asked(query: &str) -> Option<CommandFilters> {
         let uri: Uri = format!("/api/history?{query}").parse().unwrap();
         Query::<History>::try_from_uri(&uri).unwrap().0.filters()
+    }
+
+    #[test]
+    fn a_full_or_empty_page_can_still_have_output_to_search() {
+        use ttx_api::v1::StoreHit;
+
+        for n in [0, super::PAGE as usize] {
+            let cursor = vec![0xff; 44];
+            let page = super::output_page(vec![StoreHit::default(); n], &cursor);
+            let token = page["next"].as_str().expect("more output");
+            let uri = format!("/api/search?cursor={token}&exit=1")
+                .parse()
+                .unwrap();
+            let Query(filter) = Query::<History>::try_from_uri(&uri).unwrap();
+            assert_eq!(filter.output_cursor().unwrap(), cursor);
+            assert_eq!(filter.filters().unwrap().exit, Some(1));
+            assert_eq!(page["hits"].as_array().unwrap().len(), n);
+        }
+        assert!(super::output_page(vec![], &[])["next"].is_null());
+        let uri = "/api/search?cursor=!invalid".parse().unwrap();
+        assert!(
+            Query::<History>::try_from_uri(&uri)
+                .unwrap()
+                .0
+                .output_cursor()
+                .is_err()
+        );
     }
 
     #[test]

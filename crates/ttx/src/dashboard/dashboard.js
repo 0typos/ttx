@@ -74,7 +74,7 @@ const castRoom = 16 << 20;
 const liveSeen = new Map();
 let reportsSince = null;
 let historyPage = null;
-let searchRequest = 0;
+let found = null;
 // One replay per watched session, keyed by recording. `replay` is the one in front.
 const replays = new Map();
 let replay = null;
@@ -91,8 +91,12 @@ function remember() {
 }
 // The control that goes between the session picked and those followed says which is in view.
 function renderViewing() {
-  for (const control of byId("viewing").querySelectorAll("button")) control.setAttribute("aria-pressed", String(control.dataset.view === viewing));
-  label("viewing-count", sets.follow.length || "");
+  for (const control of byId("viewing").querySelectorAll("[data-view]")) control.setAttribute("aria-pressed", String(control.dataset.view === viewing));
+  byId("viewing").querySelector('[data-view="peek"]').textContent = sets.peek.length ? "Selected session" : "Overview";
+  byId("back-latest").hidden = viewing !== "peek" || !sets.peek.length;
+  byId("empty-following").hidden = viewing !== "follow" || sets.follow.length > 0;
+  byId("session-placeholder").hidden = viewing !== "peek" || sets.peek.length > 0;
+  label("viewing-count", sets.follow.length);
 }
 const raw = byId("raw-input");
 const text = byId("text-input");
@@ -528,7 +532,7 @@ function showControl() {
   byId("send-form").hidden = !here;
   if (!here) return;
   const left = control.seconds;
-  label("send-left", `Leave to type ends in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
+  label("send-left", `Typing access expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`);
 }
 
 // The id a session is deleted by: the last part of its key.
@@ -622,9 +626,10 @@ function rowTable(host, columns, heads, rows, none) {
   const line = (cells, className = "") => {
     const row = Object.assign(document.createElement("div"), { className });
     row.setAttribute("role", "row");
-    row.append(...cells.map(cell => {
+    row.append(...cells.map((cell, index) => {
       const span = document.createElement("span");
       span.setAttribute("role", className === "head" ? "columnheader" : "cell");
+      if (className !== "head" && className !== "group" && heads[index]) span.dataset.column = heads[index];
       span.append(cell ?? "");
       return span;
     }));
@@ -1263,7 +1268,7 @@ function filterPanel({ key, host, fields, changed }) {
   const name = el("input", { type: "text", maxLength: 64, autocomplete: "off", spellcheck: false, placeholder: "Name this filter set…" });
   name.setAttribute("aria-label", "Name for a new profile");
   const save = el("form", { className: "profile-save" }, name, el("button", { className: "secondary", type: "submit", textContent: "Save as profile" }),
-    Object.assign(button("Clear", () => set([])), { title: "Remove every condition here" }));
+    Object.assign(button("Clear filters", () => set([])), { title: "Remove every condition here" }));
   // A profile holds what is in effect and nothing else: it stands on its own, whatever it was built from.
   save.onsubmit = event => {
     event.preventDefault();
@@ -1282,7 +1287,7 @@ function filterPanel({ key, host, fields, changed }) {
 
   const profileFold = el("details", { className: "fold" }, el("summary", {}, "Profiles ", profileCount), profileNone, profileList);
   const filterFold = el("details", { className: "fold" }, el("summary", {}, "Filters ", counted, " ", warned), add, status, rows, droppedFold, save);
-  host.append(profileFold, filterFold);
+  host.prepend(filterFold, profileFold);
 
   function draw() {
     const { kept, dropped } = current();
@@ -1340,6 +1345,10 @@ function filterPanel({ key, host, fields, changed }) {
 
   const panel = {
     draw,
+    open() {
+      filterFold.open = true;
+      mode.focus();
+    },
     pass: (item, applies) => current().pass(item, applies),
     active: () => current().kept.length,
     conditions: () => current().kept.map(({ cond }) => cond),
@@ -1394,6 +1403,7 @@ function renderTerminals(sessions) {
   }
   renderLive();
   renderRecordings();
+  updateLiveButton();
   updateFollowing();
   // A label given elsewhere shows in the heading.
   const named = JSON.stringify(watched.map(terminal => labelOf(terminal.recording) ?? labelOf(terminal.id)));
@@ -1621,6 +1631,7 @@ function markRows() {
 }
 
 function activeRecording(key) {
+  if (!key) return;
   return liveTerminals.get(key) ?? [...liveTerminals.values()].find(item => item.managed === key);
 }
 
@@ -1822,7 +1833,7 @@ function renderRecordings() {
       if (!mine.length) return [];
       const days = [...Map.groupBy(mine, item => new Date(item.created_ms).toDateString())].sort(([a], [b]) => (new Date(b) - new Date(a)) * way);
       // Programs can start commands, and open terminals, by the hundred, and what has no commands is seldom wanted: those wait folded.
-      const folded = type === "terminals" || type === "no terminal" || type === "no commands";
+      const folded = type === "no terminal" || type === "no commands" || (type === "terminals" && mine.length > 12);
       return [cabinetFold(type === "no commands" ? "origin quiet" : "origin", type, !folded, type, mine.filter(item => !hidden(item)).length, ...days.map(([day, items], index) => {
         const kept = items.filter(item => !hidden(item)).sort((a, b) => hasTag(b.recording, HIGHLIGHT) - hasTag(a.recording, HIGHLIGHT));
         const away = items.filter(hidden);
@@ -1893,20 +1904,27 @@ async function refreshRecordings(force = false) {
   }
 }
 
-// The session cabinet slides in from the left, is out of reach while away, and stays how the viewer left it.
+// The side-by-side preference shouldn't leave the commands covered on a smaller screen.
+const overlayDrawer = matchMedia("(max-width: 72rem)");
+function drawerPreferred() {
+  if (overlayDrawer.matches) return false;
+  try { return localStorage.getItem("ttx-drawer") !== "0"; } catch { return true; }
+}
+overlayDrawer.addEventListener("change", () => {
+  if (key) setDrawer(drawerPreferred(), false);
+});
 function setDrawer(open, remember = true) {
   const drawer = byId("drawer");
   const inside = drawer.contains(document.activeElement);
-  if (remember) try { localStorage.setItem("ttx-drawer", Number(open)); } catch {}
+  if (remember && !overlayDrawer.matches) try { localStorage.setItem("ttx-drawer", Number(open)); } catch {}
   drawer.inert = !open;
   drawer.toggleAttribute("data-open", open);
   byId("drawer-toggle").setAttribute("aria-expanded", String(open));
-  if (open) {
+  if (open && document.body.dataset.view === "session-list") {
     refreshRecordings(true);
     // The keyboard goes to the sessions, not into the Find box: single keys move about, and typed
     // into a field they would only be letters.
-    keyPane = "cabinet";
-    drawer.querySelector(".session-row")?.focus({ preventScroll: true });
+    if (remember) (stepRows()[0] ?? byId("recording-query")).focus({ preventScroll: true });
   } else if (inside) {
     byId("drawer-toggle").focus();
   }
@@ -1934,7 +1952,8 @@ function commandEntries(id, commands, keepExpanded = false) {
   let position = list.firstElementChild;
   // Commands that had no terminal read best under what started them: listed so unless the
   // viewer chose another order.
-  const order = sortBy === "newest" && list.id === "terminal-commands" && commands.length && commands.every(item => item.method === "kernel-argv") ? "process" : sortBy;
+  const order = id === "history-commands" ? "newest"
+    : sortBy === "newest" && id === "terminal-commands" && commands.length && commands.every(item => item.method === "kernel-argv") ? "process" : sortBy;
   const shown = order === "process" ? byProcess(commands) : order === "newest" ? commands : commands.toSorted(sorts[order]);
   // By start time, neighbours within a millisecond are one moment, and within a second need its fraction.
   const within = (a, b, ns) => a && b && (order === "newest" || order === "oldest")
@@ -1988,9 +2007,9 @@ function commandEntries(id, commands, keepExpanded = false) {
     when.title = commandTime(item) + (moment ? " · started within a millisecond of its neighbour: their order is not certain" : "");
     if (moment) row.dataset.moment = ""; else delete row.dataset.moment;
     // Among several sessions each command says which one it came from.
-    const session = id === "history-commands" ? labelOf(item.recording) ?? item.recording.slice(-7).toLowerCase()
+    const session = id !== "terminal-commands" && item.recording ? labelOf(item.recording) ?? item.recording.slice(-7).toLowerCase()
       : id === "terminal-commands" && watched.length > 1 ? watched.find(terminal => terminal.recording === item.recording)?.title : null;
-    if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session }));
+    if (session) when.prepend(Object.assign(document.createElement("b"), { className: "command-session", textContent: session, title: session }));
     row.querySelector(".command-name").title = item.command ?? "";
     row.querySelector(".command-meta").textContent = exitOf(item);
     previous.delete(key);
@@ -2122,7 +2141,7 @@ function showDetail() {
 async function openTerminal(id, title, live, focus = true, at = null, add = false) {
   if (add) return followSession(id, title, live);
   // The cabinet covers a narrow window, so it steps aside there.
-  if (window.matchMedia("(max-width: 56rem)").matches) setDrawer(false, false);
+  if (overlayDrawer.matches) setDrawer(false, false);
   // What is picked is looked at alone: those followed are left as they are, out of view.
   switchView("peek", false);
   closeSessions();
@@ -2188,7 +2207,6 @@ function switchView(mode, show = true) {
   openedFor = "";
   if (!show) return;
   byId("terminal-detail").hidden = !watched.length;
-  byId("session-placeholder").hidden = watched.length > 0;
   commandEntries("terminal-commands", tapeRows(), false);
   if (!watched.length) {
     remember();
@@ -2241,7 +2259,7 @@ function heading() {
   showDelete();
   // Commands without a terminal have no output to follow and no prompt to show.
   const bare = watched.length > 0 && watched.every(terminal => terminal.recording?.startsWith("runs/"));
-  for (const dead of document.querySelectorAll(".tape-tools:not(:has(.feed-runs)) :is(.follow, .prompts, #replay-open)")) dead.hidden = bare;
+  for (const control of byId("terminal-detail").querySelectorAll(".prompts, #replay-open")) control.hidden = bare;
   // Any signed-in viewer may name a session. Its label is plain text until the pencil is pressed,
   // and a field opened for one session does not stay open on the next.
   const form = byId("label-form");
@@ -2287,13 +2305,12 @@ function closeSessions() {
   commandEntries("terminal-commands", []);
   remember();
   byId("terminal-detail").hidden = true;
-  byId("session-placeholder").hidden = false;
   markSession();
 }
 
 function loadTerminalPage(terminal) {
   heading();
-  const page = terminal.page = commandPage("terminal-commands", null, "older-terminal", { recording: terminal.recording }, true, renderTape);
+  const page = terminal.page = commandPage("older-terminal", { recording: terminal.recording }, true, renderTape);
   byId("older-terminal").onclick = () => { for (const { page } of watched) page?.older(); };
   return page.load().then(() => {
     if (terminal.page !== page || !watched.includes(terminal)) return;
@@ -2431,11 +2448,12 @@ function updateFollowing() {
   if (!watched.length) return;
   markSession();
   const live = watched.map(terminal => activeRecording(terminal.id)).filter(Boolean);
+  byId("terminal-detail").querySelector(".follow").hidden = !live.length;
   byId("terminal-follow").toggleAttribute("data-live", live.length > 0);
   const going = watched.filter(terminal => openRuns.has(terminal.recording)).length;
   label("terminal-follow", going ? `Still running${watched.length > 1 ? `: ${going} of ${watched.length}` : ""}. Commands appear as the index updates.`
-    : !live.length ? "Viewing retained command history."
-    : watched.length === 1 ? "Following this session. Commands appear as the index updates."
+    : !live.length ? ""
+    : watched.length === 1 ? "New commands appear as they are indexed."
     : `Following ${count(live.length, "live session")} of ${watched.length}. Commands appear as the index updates.`);
 }
 
@@ -2469,7 +2487,7 @@ async function refreshTerminal() {
 }
 
 // One paged listing. `render` shows its rows; a watched session's page feeds the shared stream instead.
-function commandPage(list, status, older, filter, follow = false, render = (rows, changed) => changed && commandEntries(list, rows, true)) {
+function commandPage(older, filter, follow, render, signal) {
   let next = null;
   let loadedOlder = false;
   let loading = false;
@@ -2484,7 +2502,7 @@ function commandPage(list, status, older, filter, follow = false, render = (rows
     try {
       const params = new URLSearchParams(filter);
       if (append) params.set("before", next);
-      const data = await api(`/api/history?${params}`);
+      const data = await api(`/api/history?${params}`, { signal });
       if (!current()) return;
       let reset = false;
       if (append) {
@@ -2515,13 +2533,12 @@ function commandPage(list, status, older, filter, follow = false, render = (rows
       button.hidden = !next;
       page.loaded = true;
       page.note = reset ? "New activity moved the first page. Load older commands to review earlier entries." : "";
-      if (status) label(status, page.note || (rows.length ? "" : next ? "No retained commands on this page." : "No indexed commands found."));
       render(rows, changed);
       return true;
     } catch (error) {
       if (!current()) return;
       page.note = error.message;
-      if (status) label(status, error.message);
+      if (error.status === 401) return lock("The session expired. Sign in again.");
       render(rows, false);
     } finally {
       loading = false;
@@ -2593,11 +2610,6 @@ function searchNarrow() {
   return { asked, sent };
 }
 
-// What a search found, as one list in the style of a session's commands: the commands whose text
-// matched (`byText`, a page at a time), the commands an output match was placed under (`byOutput`),
-// the matched lines of each by invocation (`lines`), and the matches that could not be placed (`loose`).
-let found = { byText: [], byOutput: [], lines: new Map(), loose: [], terms: [] };
-
 // A matched line with its matches marked. The index brackets each match; brackets that hold no
 // query term were in the output itself.
 function matchLine(text, terms) {
@@ -2610,19 +2622,53 @@ function matchLine(text, terms) {
   return line;
 }
 
+// Use the recording and command ID supplied by the index. Two runs of the same command
+// can overlap, and a timestamp alone cannot tell which run produced a line.
 function renderFound() {
-  const seen = new Set();
-  const all = [...found.byText, ...found.byOutput].filter(item => !seen.has(invocation(item)) && seen.add(invocation(item)));
+  const { query, hits, details, sent } = found;
+  const commands = new Map(historyPage.rows().map(row => [invocation(row), row]));
+  const lines = new Map();
+  const loose = [];
+  const untold = cond => cond.field === "exit" || cond.field === "took";
+  for (const hit of hits) {
+    const id = invocation({ recording: hit.recording, id: hit.command_id });
+    const row = hit.command_id && (commands.get(id) ?? details.get(id));
+    if (!row) {
+      // Loose output has no exit code or duration. The server already checked sent filters.
+      if (searchFilters.pass(hit, cond => !sent.has(cond) && !untold(cond))) loose.push(hit);
+      continue;
+    }
+    // A later refresh can move this command off the first page while the hit is still shown.
+    details.set(id, row);
+    commands.set(id, row);
+    if (!lines.has(id)) lines.set(id, []);
+    lines.get(id).push(hit.match);
+  }
+  const all = [...commands.values()].filter(row => !query || lines.has(invocation(row)) || Filters.hasWords(row.command ?? "", query));
   const shown = all.filter(item => searchFilters.pass(item)).sort(sorts.newest);
   searchFilters.note(searchFilters.active() ? `${shown.length} of ${count(all.length, "loaded command")}` : "");
-  if (all.length && !shown.length && !historyPage?.note) label("history-status", "No loaded command passes the filters. Load older commands, or change the filters.");
   commandEntries("history-commands", shown, true);
-  // The line that matched sits under its command, outside the fold: it is why the command is here.
+  let matches = loose.length;
   for (const row of byId("history-commands").children) {
     for (const old of row.querySelectorAll(":scope > .match-line")) old.remove();
-    row.append(...(found.lines.get(row.dataset.invocation) ?? []).map(text => matchLine(text, found.terms)));
+    const snippets = lines.get(row.dataset.invocation) ?? [];
+    matches += snippets.length;
+    row.append(...snippets.map(text => matchLine(text, found.terms)));
   }
-  renderLoose();
+  renderLoose(loose);
+  const more = historyPage.more() || found.next;
+  const complete = historyPage.loaded && !historyPage.note && !found.loading && !found.error && !more;
+  const empty = !shown.length && !matches && complete;
+  label("history-status", historyPage.note || (empty ? "No matches. Try another word or adjust the filters."
+    : !historyPage.loaded ? "Searching commands…" : count(shown.length, "command") + (historyPage.more() ? " shown · more available" : "")));
+  const notice = [
+    matches || (!empty && !found.loading && !found.error) ? count(matches, "output match", "es") : "",
+    found.error || (found.loading ? "Searching output…" : found.next ? "More output available" : ""),
+    found.lookupError ? "Some command details were unavailable. Their output is listed separately." : "",
+    Object.keys(found.filter).some(key => key !== "kind" && key !== "query") ? "Command filters exclude output without an identified command." : "",
+    loose.length && searchFilters.conditions().some(cond => !sent.has(cond) && untold(cond)) ? "Exit and duration filters cannot be checked on unassigned output." : "",
+  ];
+  label("search-status", query ? notice.filter(Boolean).join(" · ") : "");
   return shown.length;
 }
 
@@ -2632,10 +2678,10 @@ const SEARCH_SHOWN = 50;
 const SEARCH_PAGES = 8;
 
 // The matches a search could not place under a command, session by session.
-function renderLoose() {
-  byId("search-output").hidden = !found.loose.length;
-  label("loose-count", found.loose.length ? `· ${found.loose.length}` : "");
-  byId("output-matches").replaceChildren(...[...Map.groupBy(found.loose, item => item.recording)].flatMap(([recording, hits]) => {
+function renderLoose(loose) {
+  byId("search-output").hidden = !loose.length;
+  label("loose-count", loose.length ? `· ${loose.length}` : "");
+  byId("output-matches").replaceChildren(...[...Map.groupBy(loose, item => item.recording)].flatMap(([recording, hits]) => {
     const head = Object.assign(document.createElement("li"), { className: "match-session" });
     head.append(labelOf(recording) ?? recording.slice(-7).toLowerCase(),
       Object.assign(document.createElement("span"), { className: "meta", textContent: ` · ${[foundOrigin(recording)].flat().at(-1)} · ${count(hits.length, "match", "es")}` }));
@@ -2653,103 +2699,94 @@ function renderLoose() {
   }));
 }
 
-function loadHistory(query = "") {
-  found = { byText: [], byOutput: [], lines: new Map(), loose: [], terms: query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean) };
-  renderFound();
-  byId("older-history").hidden = true;
-  // Filters alone list commands, but only while the search page is the one in view: kept
-  // filters must not have every other page asking the daemon for a search it does not show.
-  const wanted = query || (searchFilters?.active() && document.body.dataset.view === "history");
-  label("history-status", wanted ? "Loading indexed commands…" : "");
-  if (!wanted) {
-    historyPage = null;
-    return;
-  }
-  let pages = 0;
-  // Told once the loading that follows on its own has come to rest: what is asked next waits for it.
-  let rested = () => {};
-  const page = commandPage("history-commands", "history-status", "older-history", { ...(query && { query }), ...searchNarrow().asked }, false, rows => {
-    // The daemon finds the text anywhere in a command: here it must be there as whole words,
-    // so `ps` does not bring back `git push upstream`.
-    found.byText = query ? rows.filter(item => Filters.hasWords(item.command ?? "", query)) : rows;
-    const shown = renderFound();
-    if (rows.length && !found.byText.length && !page.note) label("history-status", page.more() ? "No command on this page has that as a whole word. Load older commands." : "No command has that as a whole word.");
-    // Older pages are read, one after another, until there is a screenful or nothing older. The
-    // next is asked for once this one has been taken in.
-    if (page === historyPage && shown < SEARCH_SHOWN && page.more() && !page.note && ++pages < SEARCH_PAGES) setTimeout(() => page === historyPage ? page.older() : rested());
-    else rested();
-  });
-  historyPage = page;
-  return new Promise(done => {
-    rested = done;
-    page.load();
-  });
+function clearResults() {
+  found?.abort.abort();
+  historyPage = null;
+  found = null;
+  commandEntries("history-commands", []);
+  renderLoose([]);
+  byId("search-output").open = true;
+  byId("older-history").hidden = byId("older-output").hidden = true;
+  byId("search-results").hidden = true;
+  label("history-status", "");
+  label("search-status", "");
+  searchFilters.note("");
 }
 
-// Place each output match under the command that printed it. A match names its session, a time
-// and the command's text, not the command, so the command is looked for: the newest of that
-// text in that session to have started by then and not ended well before.
-// shortcut: by text and time, which can miss; exact once a match carries its command's id
-// (docs/dashboard-backend-deferred.md).
-async function placeHits(hits, request) {
-  // One at a time: the daemon serves each of its users two history requests at once, and the
-  // rest of the page, and any other dashboard open on this host, share them.
-  let failed = "";
-  for (const group of Map.groupBy(hits, hit => JSON.stringify([hit.recording, hit.command])).values()) {
-    const [{ recording, command }] = group;
-    let rows = [];
-    if (command && command.length <= 1000 && !failed) {
-      const before_ms = Math.max(...group.map(hit => hit.time_ms)) + 1000;
+// The two searches share a snapshot of the filters and a cancellation signal. Each can
+// deliver results while the other is still waiting, within the dashboard's two turns.
+function searchHistory(query) {
+  clearResults();
+  byId("clear-search").hidden = !query;
+  if (!query && (!searchFilters?.active() || document.body.dataset.view !== "history")) return;
+  byId("search-results").hidden = false;
+
+  const { asked, sent } = searchNarrow();
+  const abort = new AbortController();
+  const filter = { ...(query && { query }), ...asked };
+  found = { query, filter, sent, abort, hits: [], details: new Map(), terms: query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean) };
+  let pages = 0;
+  const page = commandPage("older-history", filter, false, () => {
+    const shown = renderFound();
+    if (shown < SEARCH_SHOWN && page.more() && !page.note && ++pages < SEARCH_PAGES) {
+      setTimeout(() => { if (page === historyPage) page.older(); });
+    }
+  }, abort.signal);
+  historyPage = page;
+  label("history-status", "Searching commands…");
+  label("search-status", "");
+  page.load();
+  if (query) loadOutput();
+}
+
+function commandPath(id, recording) {
+  return "/api/commands/" + encodeURIComponent(id) + "/" + recording.split("/").map(encodeURIComponent).join("/");
+}
+
+async function loadOutput() {
+  if (!found || found.loading) return;
+  const { filter, abort: { signal }, hits, details, next } = found;
+  const button = byId("older-output");
+  button.disabled = found.loading = true;
+  found.error = "";
+  label("search-status", "Searching output…");
+  try {
+    const params = new URLSearchParams(filter);
+    if (next) params.set("cursor", next);
+    const data = await api("/api/search?" + params, { signal });
+    if (signal.aborted) return;
+    found.next = data.next;
+    hits.push(...data.hits);
+
+    // Show excerpts immediately. Resolve each missing invocation just once, one at a time.
+    renderFound();
+    for (const { command_id: id, recording } of data.hits) {
+      if (!id) continue;
+      const key = invocation({ id, recording });
+      if (details.has(key)) continue;
       try {
-        rows = (await api(`/api/history?${new URLSearchParams({ recording, query: command, before_ms })}`)).commands;
+        const row = await api(commandPath(id, recording), { signal });
+        if (signal.aborted) return;
+        if (invocation(row) === key) details.set(key, row);
       } catch (error) {
-        if (error.status === 401) throw error;
-        // A daemon that is refusing is not asked again for the rest: they are listed unplaced, and why is said.
-        failed = error.message;
+        if (signal.aborted || error.status === 401) throw error;
+        details.set(key, null);
+        if (error.status === 404) continue;
+        found.lookupError = true;
+        break;
       }
     }
-    if (request !== searchRequest) return failed;
-    for (const hit of group) {
-      const row = rows.find(item => item.command === hit.command && item.started_ms <= hit.time_ms + 1000 && (item.ended_ms == null || item.ended_ms >= hit.time_ms - 5000));
-      if (!row) { found.loose.push(hit); continue; }
-      if (!found.lines.has(invocation(row))) found.byOutput.push(row);
-      found.lines.set(invocation(row), [...(found.lines.get(invocation(row)) ?? []), hit.match]);
-    }
-  }
-  return failed;
-}
-
-async function searchHistory(query) {
-  const request = ++searchRequest;
-  byId("search-results").hidden = !query && !searchFilters?.active();
-  byId("clear-search").hidden = !query;
-  label("search-status", "");
-  // One request after another, commands first: see placeHits.
-  await loadHistory(query);
-  if (!query || request !== searchRequest) return;
-  label("search-status", "Searching indexed output…");
-  try {
-    const { asked, sent } = searchNarrow();
-    const data = await api(`/api/search?${new URLSearchParams({ query, ...asked })}`);
-    if (request !== searchRequest) return;
-    const failed = await placeHits(data.hits, request);
-    if (request !== searchRequest) return;
-    // A match left outside a command carries no exit code or duration. What the server was sent
-    // it has answered; a condition on those it was not sent cannot be told of such a match.
-    const untold = searchFilters.conditions().filter(cond => !sent.has(cond) && (cond.field === "exit" || cond.field === "took"));
-    const placed = data.hits.length - found.loose.length;
-    found.loose = found.loose.filter(item => searchFilters.pass(item, cond => !sent.has(cond) && !untold.includes(cond))).sort((a, b) => b.time_ms - a.time_ms);
-    renderFound();
-    label("search-status", [!data.hits.length ? "No indexed output matches." : `${count(data.hits.length, "output match", "es")}: ${placed} under ${placed === 1 ? "its command" : "their commands"}${found.loose.length ? `, ${found.loose.length} outside one` : ""}.`,
-      // The daemon ties these filters to commands, and leaves out output it cannot tie to one.
-      Object.keys(asked).some(name => name !== "kind") ? "Filters on exit, directory, time or duration leave out output that is not tied to a command." : "",
-      untold.length && found.loose.length ? `${count(untold.length, "condition")} on exit or duration cannot be checked on output outside a command.` : "",
-      data.unfinished ? "The search ran out of time before the oldest output: narrow it to reach further back." : "",
-      failed ? `Some commands could not be looked up (${failed}); their matches are listed outside a command. Search again in a moment.` : ""].filter(Boolean).join(" "));
   } catch (error) {
-    if (request !== searchRequest) return;
+    if (signal.aborted) return;
     if (error.status === 401) return lock("The session expired. Sign in again.");
-    label("search-status", error.message);
+    found.error = error.message;
+  } finally {
+    if (!signal.aborted) {
+      button.disabled = found.loading = false;
+      button.hidden = !found.next && !found.error;
+      button.textContent = found.error ? "Retry output search" : "Load older output";
+      renderFound();
+    }
   }
 }
 
@@ -2790,10 +2827,9 @@ async function refreshCommand(panel) {
   if (panel.loading || outputPanels.get(panel.fold) !== panel) return;
   panel.loading = true;
   const { element, item } = panel;
-  const recording = item.recording.split("/").map(encodeURIComponent).join("/");
   const status = element.querySelector(".command-status");
   try {
-    const detail = await api(`/api/commands/${encodeURIComponent(item.id)}/${recording}`);
+    const detail = await api(commandPath(item.id, item.recording));
     if (outputPanels.get(panel.fold) !== panel) return;
     panel.item = detail;
     panel.loaded = true;
@@ -3253,23 +3289,24 @@ function showView(focus = false) {
   for (const id of ["session-list", "history", "storage", "access", "config"]) byId(id).hidden = id !== view;
   if (view === "access" && key) loadAccess();
   if (view === "config" && key) loadConfig();
-  // The search page's filters are asked of the daemon when the page is come to, not before.
-  if (view === "history" && key && !historyPage && searchFilters?.active()) searchHistory(byId("search-query").value.trim());
   // The session cabinet belongs to the sessions it opens: every other page has the window to itself.
   document.body.dataset.view = view;
+  if (overlayDrawer.matches && view !== "session-list") setDrawer(false, false);
+  if (view === "history" && key && !historyPage) searchHistory(byId("search-query").value.trim());
   for (const link of byId("dashboard-nav").querySelectorAll("a")) {
     if (link.hash === `#${view}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   if (focus) {
     refreshOutputs(false);
-    byId(view).querySelector("h1").focus({ preventScroll: true });
+    (view === "history" ? byId("search-query") : byId(view).querySelector("h1")).focus({ preventScroll: true });
     window.scrollTo(0, 0);
   }
 }
 
 function showConnection(error) {
-  label("connection", error ? "Daemon unavailable" : `Live · may ${mayDelete ? "manage and delete" : manageRetention ? "manage" : "read"}`);
+  const scope = mayDelete ? "Manage & delete" : manageRetention ? "Manage" : control ? "Monitor" : "Read only";
+  label("connection", error ? "Daemon unavailable" : scope + (control ? " + typing" : ""));
   byId("connection").dataset.state = error ? "error" : "live";
   byId("report-error").hidden = !error;
   if (error) {
@@ -3331,8 +3368,7 @@ function lock(message = "") {
   byId("key-dialog").close();
   for (const id of ["keys", "tokens", "signins", "passkeys", "capture-rules", "key-facts", "key-uses"]) byId(id).replaceChildren();
   restore = null;
-  historyPage = null;
-  searchRequest++;
+  clearResults();
   recordingRequest++;
   recordingRefreshAt = recordingsEarly = 0;
   casts.clear();
@@ -3350,8 +3386,7 @@ function lock(message = "") {
   delete byId("sessions").dataset.snapshot;
   renderRecordings();
   outputPanels.clear();
-  byId("output-matches").replaceChildren();
-  for (const id of ["terminal-commands", "history-commands", "commands"]) commandEntries(id, []);
+  for (const id of ["terminal-commands", "commands"]) commandEntries(id, []);
   byId("dashboard").hidden = true;
   byId("dashboard-nav").hidden = true;
   byId("session-placeholder").hidden = false;
@@ -3396,16 +3431,14 @@ function connect() {
       byId("unlock").hidden = true;
       byId("dashboard").hidden = false;
       byId("dashboard-nav").hidden = false;
+      byId("search-query").value = "";
       showView(focusAfterSignIn);
       try { restore = sessionStorage.getItem(openKey); } catch {}
-      let folded = false;
-      try { folded = localStorage.getItem("ttx-drawer") === "0"; } catch {}
-      setDrawer(!folded);
+      renderViewing();
+      setDrawer(drawerPreferred(), false);
       focusAfterSignIn = false;
       byId("refresh").hidden = false;
       byId("sign-out").hidden = false;
-      byId("search-query").value = "";
-      searchHistory("");
     }
     showConnection(error);
     if (!report) return;
@@ -3550,6 +3583,12 @@ function lateEnvironment(lines) {
   }));
 }
 
+function updateLiveButton() {
+  const button = byId("replay-live");
+  button.hidden = !replay || (!replay.live && !activeRecording(replay.recording));
+  button.setAttribute("aria-pressed", String(Boolean(replay?.live)));
+}
+
 // Bring one session's replay to the front. The others pause where they are.
 function focusReplay(recording) {
   for (const [name, state] of replays) {
@@ -3560,7 +3599,7 @@ function focusReplay(recording) {
   }
   replay = replays.get(recording) ?? null;
   label("replay-status", replay?.note ?? "");
-  byId("replay-live").setAttribute("aria-pressed", String(Boolean(replay?.live)));
+  updateLiveButton();
   showEnvironment();
   if (!replay) markPlaying(null);
 }
@@ -3581,7 +3620,7 @@ function replayShell(recording) {
   const known = replays.get(recording);
   if (known) return known;
   const box = Object.assign(document.createElement("div"), { className: "player-box", hidden: true });
-  const tab = Object.assign(button(watched.find(terminal => terminal.recording === recording)?.title ?? recording, () => {
+  const tab = Object.assign(button(labelOf(recording) ?? watched.find(terminal => terminal.recording === recording)?.title ?? recording, () => {
     stopStream();
     wantReplay(recording);
   }), { className: "" });
@@ -3771,7 +3810,7 @@ function showLive(recording) {
     if (replays.get(recording) !== current) return;
     current.live = false;
     if (!current.player) current.abort.abort();
-    if (replay === current) byId("replay-live").setAttribute("aria-pressed", "false");
+    if (replay === current) updateLiveButton();
     if (!current.failed) replayNote(current, `Live view ended. ${event.reason || "The connection closed."}`);
   });
   current.ready = (async () => {
@@ -4020,21 +4059,25 @@ function codeCommand() {
   else if (byId("opt-manage").checked) parts.push("--manage-retention");
   const tty = byId("opt-control-tty");
   const terminal = tty.value.trim();
-  const goodTty = /^(pts\d{1,6}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(terminal);
+  const goodTty = /^pts\d{1,6}$/.test(terminal) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(terminal);
   tty.setAttribute("aria-invalid", byId("opt-control").checked && !goodTty ? "true" : "false");
   if (byId("opt-control").checked) {
     if (goodTty) parts.push("--control", terminal);
-    else notes.push("Name the terminal as ptsN or its recording id.");
+    else notes.push("Enter a terminal such as pts3 or its recording ID.");
   }
   const named = byId("opt-enroll-name");
   const name = named.value.trim();
-  const goodName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name);
+  const goodName = /^[a-z0-9][a-z0-9-]{0,31}$/.test(name);
   named.setAttribute("aria-invalid", byId("opt-enroll").checked && !goodName ? "true" : "false");
   if (byId("opt-enroll").checked) {
     if (goodName) parts.push("--enroll", name);
-    else notes.push("A passkey name is letters, digits, dots, dashes and underscores.");
+    else notes.push("Use 1–32 lowercase letters, digits or hyphens. Start with a letter or digit.");
   }
   if (byId("opt-no-open").checked) parts.push("--no-open");
+  const typing = byId("opt-control").checked;
+  label("code-scope", [del ? "Manage & delete" : byId("opt-manage").checked ? "Manage" : typing ? "" : "Read only",
+    typing ? "Terminal typing" : "", byId("opt-enroll").checked ? "Named passkey" : ""].filter(Boolean).join(" · "));
+  byId("copy-code-command").disabled = notes.length > 0;
   byId("code-command").textContent = parts.join(" ");
   label("code-command-note", notes.join(" "));
 }
@@ -4192,7 +4235,13 @@ byId("limits-cancel").onclick = () => editLimits(false);
 byId("refresh").addEventListener("click", refresh);
 byId("notices-clear").onclick = () => clearNotices(Math.max(...notices.map(item => item.time_ms)));
 byId("notices-restore").onclick = () => clearNotices(0);
-for (const control of byId("viewing").querySelectorAll("button")) control.onclick = () => switchView(control.dataset.view);
+for (const control of byId("viewing").querySelectorAll("[data-view]")) control.onclick = () => switchView(control.dataset.view);
+byId("back-latest").onclick = () => {
+  closeSessions();
+  byId("command-title").focus();
+};
+byId("browse-following").onclick = () => setDrawer(true);
+byId("show-help").onclick = () => byId("help").showModal();
 byId("stream-play").addEventListener("click", playStream);
 window.addEventListener("hashchange", () => { if (!byId("dashboard").hidden) showView(true); });
 for (const el of document.querySelectorAll(".filters button")) el.onclick = () => setFilter(el.dataset.filter);
@@ -4381,7 +4430,8 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "/") {
     event.preventDefault();
     go("history");
-    return byId("search-query").focus();
+    byId("search-query").focus();
+    return byId("search-query").select();
   }
   // Left and right between the panes that are open.
   const side = { h: -1, l: 1 }[event.key];
@@ -4480,16 +4530,30 @@ byId("replay-share").addEventListener("input", event => replayView(event.target.
 byId("zoom-fit").addEventListener("click", () => replayView(45));
 replayView();
 byId("drawer-toggle").addEventListener("click", () => setDrawer(!byId("drawer").hasAttribute("data-open")));
-// Signed in, the name opens and closes the session list too.
+// On other pages the brand links back to Sessions.
 document.querySelector(".brand").addEventListener("click", event => {
-  if (byId("dashboard-nav").hidden) return;
+  if (byId("dashboard-nav").hidden || document.body.dataset.view !== "session-list") return;
   event.preventDefault();
   byId("drawer-toggle").click();
 });
 byId("drawer-close").addEventListener("click", () => setDrawer(false));
+byId("older-output").onclick = loadOutput;
+byId("search-query").addEventListener("keydown", event => {
+  if (event.isComposing) return;
+  if (event.key === "Escape") event.target.blur();
+  if (event.key === "ArrowDown") {
+    const first = byId("search-results").querySelector("summary.command-head, #output-matches button");
+    if (first) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+});
 byId("search").addEventListener("submit", (event) => {
   event.preventDefault();
-  searchHistory(byId("search-query").value.trim());
+  const query = byId("search-query").value.trim();
+  searchHistory(query);
+  if (!query && !searchFilters.active()) searchFilters.open();
 });
 byId("clear-search").addEventListener("click", () => {
   byId("search-query").value = "";
@@ -4513,6 +4577,7 @@ byId("delete-form").addEventListener("submit", async event => {
     });
     closeSession(terminal);
     casts.clear();
+    clearResults();
     label("delete-status", removed?.length ? `Deleted ${removed.join(", ")}.` : "Already deleted.");
     byId("sessions").dataset.snapshot = "";
     refreshRecordings(true);
@@ -4547,6 +4612,7 @@ async function clearRecordings(body, path = "/api/prune") {
     // Whatever was said, some may be gone: the lists are asked for again.
     closeSessions();
     casts.clear();
+    clearResults();
     byId("sessions").dataset.snapshot = "";
     refreshRecordings(true);
   }
@@ -4781,9 +4847,7 @@ if (key) {
   connect();
   // The cabinet's listing is the slowest part of the first view: it is asked for with the stream,
   // not after its first report.
-  let folded = false;
-  try { folded = localStorage.getItem("ttx-drawer") === "0"; } catch {}
-  if (!folded) {
+  if (drawerPreferred()) {
     refreshRecordings(true);
     recordingsEarly = Date.now();
   }

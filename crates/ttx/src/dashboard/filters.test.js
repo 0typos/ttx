@@ -9,6 +9,7 @@ const HOUR = 3600e3;
 const NOW = new Date(2026, 10, 25, 15).getTime();
 const fields = {
   origin: { type: "text", get: item => item.origin },
+  directory: { type: "text", loose: true, get: item => item.directory },
   label: { type: "text", loose: true, get: item => item.label },
   tag: { type: "text", many: true, get: item => item.tags },
   started: { type: "time", get: item => item.started },
@@ -52,6 +53,17 @@ test("an item can be passed through only the conditions that apply to it", () =>
   assert.equal(pass(uncounted), false, "a field the item lacks matches no show");
   assert.equal(pass(uncounted, cond => cond.field !== "cmds"), true);
   assert.equal(pass({ origin: "ttx exec" }, cond => cond.field !== "cmds"), false, "the rest still apply");
+});
+
+test("exact directory filters keep case and punctuation through alternatives and exclusions", () => {
+  const paths = ["/src/foo-bar", "/src/Foo-Bar", "/src/foo_bar", "/src/foo bar"];
+  const pick = show("directory", "is", paths[0]);
+  const result = run(pick, { or: true }, show("origin", "is", "ttx shell"));
+  assert.deepEqual(paths.filter(directory => result.pass({ directory })), [paths[0]]);
+  assert.equal(result.pass(shell), true);
+  const exclude = run(...paths.slice(1).map(path => hide("directory", "is", path)));
+  assert.deepEqual(paths.filter(directory => exclude.pass({ directory })), [paths[0]]);
+  assert.equal(run(show("origin", "is", "TTX-SHELL")).pass(shell), true);
 });
 
 test("no conditions let everything through", () => {

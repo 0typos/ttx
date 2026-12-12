@@ -65,7 +65,7 @@ const Filters = (() => {
   }
 
   // What a condition asks of an item, or the reason it cannot be read.
-  function compile({ op, value }, field, now) {
+  function compile({ field: name, op, value }, field, now) {
     const text = String(value ?? "").trim();
     if (!OPS[field.type].includes(op)) throw new Error(`"${op}" does not apply to this field`);
     if (!text) throw new Error("it has no value");
@@ -76,6 +76,8 @@ const Filters = (() => {
         try { pattern = new RegExp(text, "i"); } catch { throw new Error("its value is not a regular expression"); }
         return any(held => pattern.test(held));
       }
+      // The daemon compares directory paths literally, even in a filter with alternatives.
+      if (name === "directory" && op === "is") return any(held => held === text);
       const want = norm(text);
       return any(op === "is" ? held => norm(held) === want : held => hasWords(held, text));
     }
@@ -111,7 +113,8 @@ const Filters = (() => {
       for (let i = kept.length - 1; i >= 0; i--) {
         const old = kept[i].cond;
         if (old.field !== cond.field) continue;
-        const same = old.op === cond.op && (cond.op === "matches" ? old.value === cond.value : norm(old.value) === norm(cond.value));
+        const literal = cond.op === "matches" || (cond.field === "directory" && cond.op === "is");
+        const same = old.op === cond.op && (literal ? old.value === cond.value : norm(old.value) === norm(cond.value));
         const reason = same ? (Boolean(old.hide) === Boolean(cond.hide) ? `Same as #${at}.` : `Opposed by #${at}, added later.`)
           : !field.many && !old.hide && !cond.hide && PINS.has(old.op) && PINS.has(cond.op) ? `Replaced by #${at}: same field, added later.` : null;
         if (!reason) continue;
