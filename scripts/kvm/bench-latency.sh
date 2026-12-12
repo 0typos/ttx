@@ -21,7 +21,10 @@ for ((i=0; i<20; i++)); do
     script -qec "/tmp/lateB$i 3" /dev/null >/dev/null &
     begin=$(now)
     until ttx list --tree 2>/dev/null | grep -q "lateB$i"; do
-        (( $(now) - begin < 5000000 )) || { echo "TTX-BENCH latency run=$i never seen"; ttx list --tree | head -20; break; }
+        if (( $(now) - begin >= 5000000 )); then
+            ttx list --tree | head -20 || true
+            fail "latency run=$i never seen"
+        fi
     done
     echo "TTX-BENCH latency run=$i us=$(( $(now) - begin ))"
 done

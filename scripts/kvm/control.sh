@@ -50,23 +50,24 @@ a 'echo DARK-THREE'; dark 'DARK-THREE'
 count 'the timed pause ended' 1
 count 'marker   resumed pts0' 2
 # Typing: refused while dark, at a hidden prompt, and when switched off.
-ask 1 '' ttx send pts0 'echo NOPE-ONE\r'
+ask 1 'capture is paused' ttx send --keys pts0 'echo NOPE-ONE\r'
 ask 0 'pts0 tracked again' ttx capture track pts0
 # A pause without a time holds until it is ended.
 ask 0 'pts0 paused' ttx capture pause pts0 hold
 a 'echo DARK-HOLD' 0.5; dark 'DARK-HOLD'
+count 'input-refused' 1
 count 'the timed pause ended' 1
 ask 0 'pts0 resumed' ttx capture resume pts0
-ask 0 'handed 15 bytes' ttx send pts0 'echo TYPED-ONE\r'
+ask 0 'handed 15 bytes' ttx send --keys pts0 'echo TYPED-ONE\r'
 settle; kept 'TYPED-ONE'
 count 'marker   input pts0' 1
 host; grep -qF '15 of 15 bytes from root' /tmp/host.txt || fail "typed input is not noted with its sender"
 a 'read -s hidden'
-ask 1 'without echo' ttx send pts0 'secret\r'
+ask 1 'without echo' ttx send --keys pts0 'secret\r'
 a 'x'
-host; grep -qF 'input-refused' /tmp/host.txt || fail "a refused request is not noted"
+count 'input-refused' 2
 ask 0 'typing into terminals that are not a ttx shell: off' ttx capture level --input off
-ask 1 '' ttx send pts0 'echo NOPE-TWO\r'
+ask 1 'typing into terminals that are not a ttx shell is off' ttx send --keys pts0 'echo NOPE-TWO\r'
 ask 0 'typing into terminals that are not a ttx shell: on' ttx capture level --input on
 dark 'NOPE-ONE'; dark 'NOPE-TWO'; dark 'secret'
 

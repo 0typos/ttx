@@ -5,4 +5,5 @@
     check = cargo clippy --all-targets -- -D warnings
     check = cargo test --all-targets
     check = just check-ebpf
+    check = just check-dashboard
     check = just check-spikes

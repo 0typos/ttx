@@ -25,6 +25,7 @@ managed=$!
 recording=
 for ((attempt=0; attempt<60; attempt++)); do
     for segment in /var/lib/ttx/terminals/*/*.seg; do
+        [[ -f "$segment" ]] || continue
         if grep -aq 'TTX-MIX-OBSERVED-0000' "$segment"; then
             dir=${segment%/*}
             recording=${dir##*/}
@@ -71,7 +72,9 @@ count_markers() {
 count_markers OBSERVED /var/lib/ttx/terminals
 count_markers MANAGED /var/lib/ttx/owned
 echo TTX-MIX-STOP-COUNTERS
-read -r byte_drops meta_drops lost_bytes </var/lib/ttx/clean-stop || true
+counters=$(cat /var/lib/ttx/clean-stop) || fail "missing clean-stop counters"
+[[ "$counters" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || fail "bad clean-stop counters: $counters"
+read -r byte_drops meta_drops lost_bytes <<<"$counters"
 printf "tty_reports=%s meta_reports=%s tty_lost_bytes=%s\n" "$byte_drops" "$meta_drops" "$lost_bytes"
 grep -ral 'TTX-MIX-PIPE' /var/lib/ttx/runs --include='*.out' > /tmp/pipes
 packet_paths=0
@@ -81,14 +84,15 @@ printf 'TTX-MIX-PIPE-RECORDINGS=%s\n' "$packet_paths"
 # with neither count above zero is unexplained.
 logged() {
     local n=0 count
-    while read -r _ count _; do n=$((n + count)); done < <(grep -o "ttxd: [0-9]* $1" /tmp/daemon.err || true)
+    sed -nE "s/.*ttxd: ([0-9]+) $1.*/\\1/p" /tmp/daemon.err >/tmp/counts || return 1
+    while read -r count; do n=$((n + count)); done </tmp/counts || return 1
     echo "$n"
 }
-unrecorded=$(logged 'commands without a terminal went unrecorded')
-unkept=$(logged "commands' output went unkept")
+unrecorded=$(logged 'commands without a terminal went unrecorded') || fail "cannot count unrecorded commands"
+unkept=$(logged "commands' output went unkept") || fail "cannot count unkept output"
 printf 'TTX-MIX-KERNEL-LOSS args=%s unfollowed=%s\n' "$unrecorded" "$unkept"
 mapfile -t paths </tmp/pipes
-gaps=$(gapcheck "${paths[@]}")
+gaps=$(gapcheck "${paths[@]}") || fail "pipe gap check failed: $gaps"
 echo "$gaps"
 [[ "$byte_drops $meta_drops $lost_bytes" == "0 0 0" ]] || fail "terminal capture lost data: $byte_drops $meta_drops $lost_bytes"
 [[ "$packet_paths" == 20 ]] || {
