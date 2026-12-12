@@ -1683,10 +1683,28 @@ impl Index {
             .conn
             .prepare("SELECT 1 FROM sqlite_master WHERE name = 'chunk_refs_time'")?
             .exists([])?;
+        let mut window = String::new();
         let sorted = if !timed || fewer(BY_MATCH)? {
             Some(BY_MATCH)
         } else if only_allowed && fewer(&format!("chunk_refs r WHERE TRUE {filter}"))? {
             Some("chunk_refs r INDEXED BY chunk_refs_place")
+        } else if metadata.since.is_some() || metadata.before.is_some() {
+            // The window bounds command starts, not the last sighting of output.
+            // Seek by start time, then read whole recordings only if both the
+            // command range and those recordings are small. Keep the scope and
+            // exact command checks even when a recording overlaps the window.
+            let since = metadata.since.unwrap_or(i64::MIN);
+            let mut range = format!("executions WHERE start_ns >= {since}");
+            if let Some(before) = metadata.before {
+                range.push_str(&format!(" AND start_ns < {before}"));
+            }
+            let places = format!("AND r.place IN (SELECT place FROM {range})");
+            if fewer(&range)? && fewer(&format!("chunk_refs r WHERE TRUE {places}"))? {
+                window = places;
+                Some("chunk_refs r INDEXED BY chunk_refs_place")
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1699,7 +1717,7 @@ impl Index {
                FROM {source}
               WHERE (r.last_unix_ns, r.id) {past} (:t, :id)
                 AND (r.last_unix_ns, r.id) {within} (:edge_t, :edge_id)
-                AND r.chunk IN (SELECT id FROM temp.matches) {filter} {kinds}
+                AND r.chunk IN (SELECT id FROM temp.matches) {window} {filter} {kinds}
               ORDER BY r.last_unix_ns {order}, r.id {order} LIMIT :cap"
         ))?;
         let mut edge_of = sorted
@@ -1947,6 +1965,90 @@ mod tests {
             .execute_batch("DROP INDEX chunk_refs_time")
             .expect("an older index");
         assert_eq!(idx.paged("needle", None, 301, false), expected[0]);
+    }
+
+    #[test]
+    fn command_windows_keep_late_output_and_resume_past_empty_pages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut idx = Index::open(&dir.path().join("i.sqlite")).expect("open");
+        let screens = [12, 15, 19].map(|t| {
+            (
+                Seen {
+                    kind: COMMAND_SCREEN.into(),
+                    ..seen("a", t)
+                },
+                "needle",
+            )
+        });
+        idx.replace("a", "s", &chunks(&screens)).expect("screens");
+        idx.replace("b", "s", &chunks(&[(seen("b", 30), "needle")]))
+            .expect("noise");
+        idx.conn
+            .execute_batch(
+                "INSERT INTO executions(id, place, start_segment, start_offset, start_byte,
+                                    start_ns, end_ns, exit, method, rule_version)
+             SELECT zeroblob(16), id, zeroblob(16), 0, 0, 10, 20, 3, 'osc133', 1
+               FROM places WHERE key = 'a';
+             WITH RECURSIVE times(t) AS (VALUES(1) UNION ALL SELECT t+1 FROM times WHERE t<4096)
+             INSERT INTO chunk_refs(chunk, place, kind, first_unix_ns, last_unix_ns)
+             SELECT r.chunk, r.place, r.kind, t+30, t+31 FROM chunk_refs r, times
+              WHERE r.place = (SELECT id FROM places WHERE key='b');",
+            )
+            .expect("one command and a full stretch of newer unrelated output");
+        let filters = CommandFilters {
+            since: Some(10),
+            before: Some(11),
+            exit: Some(3),
+            ..Default::default()
+        };
+
+        // Only b is allowed, but only a has a command in the window.
+        idx.sorted = 4;
+        let scoped = idx
+            .search_page(
+                "needle",
+                Some(&["b".into()]),
+                2,
+                &filters,
+                &SearchPage::default(),
+            )
+            .expect("scoped window");
+        assert!(scoped.hits.is_empty() && scoped.next.is_none());
+
+        // With a zero budget the walk must resume after the empty first stretch.
+        for threshold in [4, 0] {
+            idx.sorted = threshold;
+            for oldest_first in [false, true] {
+                let mut page = SearchPage {
+                    oldest_first,
+                    budget: Some(Duration::ZERO),
+                    after: None,
+                };
+                let mut times = Vec::new();
+                for n in 0..6 {
+                    let found = idx
+                        .search_page("needle", None, 2, &filters, &page)
+                        .expect("page");
+                    if n == 0 && !oldest_first {
+                        assert_eq!(found.hits.len(), if threshold == 0 { 0 } else { 2 });
+                    }
+                    times.extend(found.hits.iter().map(|h| h.seen.last_unix_ns));
+                    page.after = found.next;
+                    if page.after.is_none() {
+                        break;
+                    }
+                }
+                assert!(page.after.is_none());
+                assert_eq!(
+                    times,
+                    if oldest_first {
+                        [13, 16, 20]
+                    } else {
+                        [20, 16, 13]
+                    }
+                );
+            }
+        }
     }
 
     fn seen(terminal: &str, t: u64) -> Seen {

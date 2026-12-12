@@ -886,13 +886,17 @@ mod tests {
         let worker = data.join("worker");
         std::fs::write(
             &worker,
-            r#"#!/bin/sh
-set -eu
+            r#"#!/bin/bash
+set -euo pipefail
 index=${2%/*}
 [ "$1" = "$(/bin/cat "$index/expected-operation")" ]
-# A request other than the expected one is answered only where a test left a reply for it.
-/bin/cmp -s "$index/expected-request" - || exec /bin/cat "$index/reply-next"
-exec /bin/cat "$index/reply"
+# Preserve binary protobuf bytes, including NULs, for both comparisons.
+request=$(/bin/base64)
+if [[ $request == "$(/bin/base64 < "$index/expected-request")" ]]; then
+    exec /bin/cat "$index/reply"
+fi
+[[ -f "$index/expected-next" && $request == "$(/bin/base64 < "$index/expected-next")" ]]
+exec /bin/cat "$index/reply-next"
 "#,
         )
         .expect("worker");
@@ -1571,6 +1575,10 @@ exec /bin/cat "$index/reply"
             hidden.next_cursor = vec![1; 44];
             history_worker(data, "__search", &request, &hidden);
             let next = data.join("index").join("reply-next");
+            let mut follow = request.clone();
+            follow.search_cursor.clone_from(&hidden.next_cursor);
+            std::fs::write(next.with_file_name("expected-next"), follow.encode_to_vec())
+                .expect("exact follow-up request");
             let mut second = reply.clone();
             std::fs::write(&next, second.encode_to_vec()).expect("an older worker's page");
             assert_eq!(
